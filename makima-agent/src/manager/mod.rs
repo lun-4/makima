@@ -605,10 +605,11 @@ impl AgentManagerHandle {
             .iter()
             .filter_map(|(agent, scope)| {
                 let agent = (*agent)?;
-                (scope
-                    .admitted
-                    .values()
-                    .any(|origin| !scope.holds_input(origin))
+                ((!scope.compacts.is_empty()
+                    || scope
+                        .admitted
+                        .values()
+                        .any(|origin| !scope.holds_input(origin)))
                     && graph.nodes.get(&agent).is_some_and(|node| {
                         node.lifecycle == GraphLifecycle::Dormant
                             && node.residency == AgentResidency::Dormant
@@ -754,6 +755,23 @@ impl AgentManagerHandle {
             }
             drop(terminal);
             count += 1;
+        }
+        if !scope.compacts.is_empty() {
+            self.0
+                .journal
+                .commit(JournalCommit {
+                    changes: scope
+                        .compacts
+                        .keys()
+                        .map(|&id| JournalChange {
+                            agent: Some(agent_id),
+                            generation: scope.generation,
+                            change: StateChange::CompactSettled { id },
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .map_err(|error| ManagerError::Persistence(error.to_string()))?;
         }
         if count != 0 {
             self.0.reaped.notify(usize::MAX);
@@ -1095,6 +1113,13 @@ impl AgentManagerHandle {
             .collect::<Result<Vec<_>, ManagerError>>()?;
         let restoration = ActorRestoration {
             admitted,
+            compacts: scope.map_or_else(Vec::new, |scope| {
+                scope
+                    .compacts
+                    .iter()
+                    .map(|(id, instructions)| (*id, instructions.clone()))
+                    .collect()
+            }),
             input_held: scope.is_some_and(|scope| scope.input_held),
             preambles: scope.map_or_else(Vec::new, |scope| scope.preambles.clone()),
             history,

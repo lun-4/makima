@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     slice,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -23,6 +23,7 @@ use futures_lite::future::{or, poll_once, yield_now};
 use makima_providers::{Message, Model, ObservationSource, provider::unconfigured};
 use makima_providers::{TokenUsage, provider::BoxFuture};
 use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::id::MakimaId;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
     StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredTurnOrigin,
@@ -58,6 +59,7 @@ const INITIALIZATION_ERROR: &str = "initialization rejected";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const RETAINED_AGENTS: usize = 4;
 const DETACH_TIMEOUT: Duration = Duration::from_secs(1);
+const COMPACT_INSTRUCTIONS: &str = "keep the API notes";
 const PUBLICATION_PLUGIN: &str = "detach-publication";
 const PUBLICATION_VERSION: u32 = 2;
 const PUBLICATION_VALUE: &str = "published candidate";
@@ -2521,6 +2523,146 @@ fn continuation_backend() -> MockBackend {
                 ))
             })
         })
+}
+
+fn queued_compacts(journal: &SessionJournal, agent: AgentId) -> usize {
+    journal
+        .snapshot()
+        .fold()
+        .unwrap()
+        .scopes
+        .get(&Some(agent))
+        .map_or(0, |scope| scope.compacts.len())
+}
+
+#[test_case(false; "between_turns")]
+#[test_case(true; "compact_only")]
+fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
+    smol::block_on(async {
+        let records = records();
+        let id = records[0].id;
+        let journal = journal(&records);
+        let first = TurnId::generate();
+        let compact = MakimaId::generate();
+        let second = TurnId::generate();
+        let admitted = |turn| JournalChange {
+            agent: Some(id),
+            generation: 0,
+            change: StateChange::Admitted {
+                turn,
+                origin: StoredTurnOrigin::User,
+            },
+        };
+        let queued = JournalChange {
+            agent: Some(id),
+            generation: 0,
+            change: StateChange::CompactQueued {
+                id: compact,
+                instructions: Some(COMPACT_INSTRUCTIONS.into()),
+            },
+        };
+        let (changes, turns) = if compact_only {
+            (vec![queued], Vec::new())
+        } else {
+            (
+                vec![admitted(first), queued, admitted(second)],
+                vec![first, second],
+            )
+        };
+        journal
+            .commit(JournalCommit {
+                changes,
+                ..Default::default()
+            })
+            .unwrap();
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        assert_eq!(manager.pending_continuation_agents().unwrap(), vec![id]);
+        assert_eq!(manager.pending_continuation_count().unwrap(), turns.len());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let backend = {
+            let seen = Arc::clone(&seen);
+            let journal = Arc::clone(&journal);
+            MockBackend::STRICT
+                .with_noop_controls()
+                .with_turn(move |_, context, _, _| {
+                    let turn = context.turn_id.unwrap();
+                    seen.lock()
+                        .unwrap()
+                        .push((turn, queued_compacts(&journal, id)));
+                    Box::pin(async move {
+                        BackendResult::EnteredRun(crate::TurnOutcome::completed(
+                            context.agent_id,
+                            turn,
+                            TokenUsage::default(),
+                            0,
+                            crate::DoneReason::EndTurn,
+                        ))
+                    })
+                })
+        };
+        let (release, ready) = flume::bounded(1);
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    start: Some(ready),
+                    backend: Box::new(backend),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let tickets: Vec<_> = turns
+            .iter()
+            .map(|turn| actor.turn_ticket(*turn).unwrap())
+            .collect();
+        release.send(()).unwrap();
+        for ticket in tickets {
+            ticket.wait().await;
+        }
+        poll_until(SHUTDOWN_TIMEOUT, || {
+            (queued_compacts(&journal, id) == 0).then_some(())
+        })
+        .await
+        .unwrap();
+        let expected = if compact_only {
+            Vec::new()
+        } else {
+            vec![(first, 1), (second, 0)]
+        };
+        assert_eq!(*seen.lock().unwrap(), expected);
+        assert!(
+            manager
+                .shutdown(SHUTDOWN_TIMEOUT)
+                .await
+                .timed_out
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn continuation_off_settles_queued_compacts() {
+    let records = records();
+    let id = records[0].id;
+    let journal = journal(&records);
+    journal
+        .commit(JournalCommit {
+            changes: vec![JournalChange {
+                agent: Some(id),
+                generation: 0,
+                change: StateChange::CompactQueued {
+                    id: MakimaId::generate(),
+                    instructions: None,
+                },
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let manager = restore(&journal, AgentLimits::default()).unwrap();
+    assert_eq!(manager.suppress_root_continuations().unwrap(), 0);
+    assert_eq!(queued_compacts(&journal, id), 0);
+    assert!(manager.pending_continuation_agents().unwrap().is_empty());
 }
 
 #[test]

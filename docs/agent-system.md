@@ -74,6 +74,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 | Transcripts and observations | `Msg` records with stable message and agent IDs. Compactions and forks are separate records. |
 | Tool outputs and posts | `Out` and `Post` records. Posts refer to messages by ID. |
 | Turn admissions, outcomes and deliveries | Journal records. Recovery continues unfinished turns by default. Terminal delivery records prevent duplicate observations after restart and compaction. |
+| Queued compact requests | `CompactQueued` and `CompactSettled` records. Recovery queues unsettled requests again in admission order with continued turns. A compaction interrupted mid-run runs again; one pulled into a running turn is settled when it starts. |
 | Model, thinking, effective fast setting, workflow, cwd and resolved mode | Per-agent `Config` records. Provider instances, model capabilities, runtime generations and caches are rebuilt. The spawn ceiling remains separate from mutable mode configuration. |
 | Deferred fast intent | A model-pinned internal Config option. Discovery consumes the intent with the committed setting change. |
 | Plugin options | All current values belong to Config history. Resume applies values whose current definitions declare persistence. |

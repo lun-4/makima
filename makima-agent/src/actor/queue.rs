@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use super::{ActorInner, ActorWork, PendingQueueEntry, TurnAdmission, TurnOrigin};
 use crate::types::TurnId;
 use crate::{AgentInput, ExtractedCommand};
+use makima_storage::id::MakimaId;
 
 /// Neutral projection of one queued item, enough for the TUI to draw the
 /// queue panel without importing UI types.
@@ -102,7 +103,10 @@ impl ActorQueue {
         }
     }
 
-    pub(super) fn remove_compact(&self, operation_id: u64) -> Option<PendingQueueEntry> {
+    pub(super) fn remove_compact(
+        &self,
+        operation_id: u64,
+    ) -> Option<(MakimaId, PendingQueueEntry)> {
         let mut items = self.items.lock_unpoisoned();
         let index = items.iter().position(
             |work| matches!(work, ActorWork::Compact { operation_id: id, .. } if *id == operation_id),
@@ -111,12 +115,16 @@ impl ActorQueue {
             ActorWork::Compact {
                 run_id,
                 instructions,
+                journal_id,
                 ..
-            } => Some(PendingQueueEntry::Compact {
-                operation_id,
-                run_id,
-                instructions,
-            }),
+            } => Some((
+                journal_id,
+                PendingQueueEntry::Compact {
+                    operation_id,
+                    run_id,
+                    instructions,
+                },
+            )),
             _ => None,
         }
     }
@@ -252,7 +260,7 @@ impl ActorQueue {
     }
 
     /// Extracts a same-policy compaction without crossing ordered work.
-    pub(crate) fn pop_interrupt(&self, generation: u64) -> Option<ExtractedCommand> {
+    pub(crate) fn pop_interrupt(&self, generation: u64) -> Option<(ExtractedCommand, MakimaId)> {
         let mut items = self.items.lock_unpoisoned();
         match items.front() {
             Some(ActorWork::Compact {
@@ -262,9 +270,11 @@ impl ActorQueue {
             _ => return None,
         }
         match items.pop_front()? {
-            ActorWork::Compact { instructions, .. } => {
-                Some(ExtractedCommand::Compact(instructions))
-            }
+            ActorWork::Compact {
+                instructions,
+                journal_id,
+                ..
+            } => Some((ExtractedCommand::Compact(instructions), journal_id)),
             _ => unreachable!("front was matched as compact"),
         }
     }
@@ -306,9 +316,13 @@ impl crate::InterruptSource for InterruptQueue {
 
     fn poll(&self) -> Option<ExtractedCommand> {
         let state = self.inner.state.lock_unpoisoned();
-        (state.cancellation_generation == self.cancellation_generation)
-            .then(|| self.inner.queue.pop_interrupt(self.policy_generation))
-            .flatten()
+        if state.cancellation_generation != self.cancellation_generation {
+            return None;
+        }
+        let (command, journal_id) = self.inner.queue.pop_interrupt(self.policy_generation)?;
+        drop(state);
+        self.inner.settle_compacts([journal_id]);
+        Some(command)
     }
 }
 
@@ -318,6 +332,7 @@ mod tests {
     use crate::ExtractedCommand;
     use crate::actor::{ActorWork, ControlWork};
     use crate::types::{ActorWorkIdentity, ActorWorkKind, AgentId};
+    use makima_storage::id::MakimaId;
 
     const INSTRUCTIONS: &str = "retain decisions";
     const CONTROL: &str = "boundary";
@@ -336,6 +351,7 @@ mod tests {
                 },
                 generation,
             ),
+            journal_id: MakimaId::generate(),
         }
     }
 
@@ -347,7 +363,7 @@ mod tests {
         let extracted = queue.pop_interrupt(generation);
         assert_eq!(extracted.is_some(), compatible);
         assert_eq!(queue.len(), usize::from(!compatible));
-        if let Some(ExtractedCommand::Compact(instructions)) = extracted {
+        if let Some((ExtractedCommand::Compact(instructions), _)) = extracted {
             assert_eq!(instructions.as_deref(), Some(INSTRUCTIONS));
         } else {
             assert!(!compatible);
@@ -373,7 +389,7 @@ mod tests {
         assert!(matches!(queue.pop(), Some(ActorWork::Control(_))));
         assert!(matches!(
             queue.pop_interrupt(1),
-            Some(ExtractedCommand::Compact(_))
+            Some((ExtractedCommand::Compact(_), _))
         ));
         assert!(queue.is_empty());
     }
@@ -386,12 +402,12 @@ mod tests {
         assert!(queue.pop_interrupt(2).is_none());
         assert!(matches!(
             queue.pop_interrupt(1),
-            Some(ExtractedCommand::Compact(_))
+            Some((ExtractedCommand::Compact(_), _))
         ));
         assert!(queue.pop_interrupt(1).is_none());
         assert!(matches!(
             queue.pop_interrupt(2),
-            Some(ExtractedCommand::Compact(_))
+            Some((ExtractedCommand::Compact(_), _))
         ));
         assert!(queue.is_empty());
     }

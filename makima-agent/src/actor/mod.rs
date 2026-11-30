@@ -213,6 +213,7 @@ pub enum ActorWork {
         generation: u64,
         policy: Option<Arc<EffectiveAgentConfig>>,
         work: ActorWorkIdentity,
+        journal_id: MakimaId,
     },
 }
 
@@ -522,6 +523,39 @@ impl ActorInner {
         }
         Ok(())
     }
+
+    /// Records that queued compacts left the queue. A suspended actor keeps
+    /// them, so they run again after restart. Must not hold the state lock.
+    pub(crate) fn settle_compacts(&self, ids: impl IntoIterator<Item = MakimaId>) {
+        if self.state.lock_unpoisoned().suspended {
+            return;
+        }
+        self.record_compacts_settled(ids);
+    }
+
+    pub(crate) fn record_compacts_settled(&self, ids: impl IntoIterator<Item = MakimaId>) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        let changes: Vec<_> = ids
+            .into_iter()
+            .map(|id| JournalChange {
+                agent: Some(self.agent_id),
+                generation: 0,
+                change: StateChange::CompactSettled { id },
+            })
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        if let Err(error) = journal.commit(JournalCommit {
+            incarnations: self.journal_incarnation.clone().into_iter().collect(),
+            changes,
+            ..Default::default()
+        }) {
+            tracing::warn!(%error, agent_id = %self.agent_id, "queued compact settlement could not be journaled");
+        }
+    }
 }
 
 pub(crate) struct ProcessingWork {
@@ -627,6 +661,7 @@ enum ActorOperation {
         run_id: u64,
         instructions: Option<String>,
         presentation_id: u64,
+        journal_id: MakimaId,
     },
 }
 
@@ -668,6 +703,10 @@ fn settle_deferred(
     admissions: Vec<ActorOperation>,
     reason: TurnCancellationReason,
 ) {
+    inner.settle_compacts(admissions.iter().filter_map(|admission| match admission {
+        ActorOperation::Compact { journal_id, .. } => Some(*journal_id),
+        _ => None,
+    }));
     for admission in admissions {
         if let ActorOperation::Prepared(pending) = admission {
             pending.fail(ActorError::PolicyCancelled);
@@ -1036,6 +1075,7 @@ fn materialize(
             run_id,
             instructions,
             presentation_id,
+            journal_id,
         } => inner.queue.push(ActorWork::Compact {
             operation_id: id,
             run_id,
@@ -1047,6 +1087,7 @@ fn materialize(
                 ActorWorkKind::Compact { operation_id: id },
                 presentation_id,
             ),
+            journal_id,
         }),
         ActorOperation::Control { control, .. } => inner.queue.push(ActorWork::Control(control)),
         ActorOperation::Prepared(_) => unreachable!(),
@@ -1096,6 +1137,18 @@ impl ActorState {
     fn reserve_presentation(&mut self, displayed: u64) -> u64 {
         self.presentation = self.presentation.max(displayed) + 1;
         self.presentation
+    }
+
+    fn push_compact(&mut self, run_id: u64, instructions: Option<String>, journal_id: MakimaId) {
+        self.next_operation_id = self.next_operation_id.wrapping_add(1);
+        let presentation_id = self.reserve_presentation(0);
+        self.operations.push_back(ActorOperation::Compact {
+            id: self.next_operation_id,
+            run_id,
+            instructions,
+            presentation_id,
+            journal_id,
+        });
     }
 
     /// Uses the presentation the frontend already holds, or allocates one.
@@ -1663,6 +1716,10 @@ fn terminalize_work(
     drained: Vec<ActorWork>,
     reason: TurnCancellationReason,
 ) {
+    inner.settle_compacts(drained.iter().filter_map(|work| match work {
+        ActorWork::Compact { journal_id, .. } => Some(*journal_id),
+        _ => None,
+    }));
     for work in drained {
         if let ActorWork::Turn(admission) = work {
             let outcome = cancelled_outcome(inner.agent_id, admission.turn_id, reason);
@@ -1826,6 +1883,8 @@ pub struct RestoredTurnAdmission {
 
 pub struct ActorRestoration {
     pub admitted: Vec<RestoredTurnAdmission>,
+    /// Queued compacts by journal id, in queue order.
+    pub compacts: Vec<(MakimaId, Option<String>)>,
     pub input_held: bool,
     pub preambles: Vec<(MakimaId, String)>,
     pub history: HistorySnapshot,
@@ -2051,8 +2110,15 @@ impl AgentActorHandle {
                 .admitted
                 .last()
                 .map(|admission| admission.turn_id);
+            let mut compacts = restoration.compacts.into_iter().peekable();
             for admission in restoration.admitted {
                 let turn_id = admission.turn_id;
+                while let Some((journal_id, instructions)) =
+                    compacts.next_if(|(id, _)| *id < turn_id.makima_id())
+                {
+                    let run_id = state.reserve_presentation(0);
+                    state.push_compact(run_id, instructions, journal_id);
+                }
                 let ticket = TurnTicket::new(turn_id, Arc::clone(&inner.identity))
                     .with_provenance(admission.provenance);
                 state.turn_work.insert(turn_id, admission.work);
@@ -2099,6 +2165,10 @@ impl AgentActorHandle {
                         presentation,
                     ),
                 });
+            }
+            for (journal_id, instructions) in compacts {
+                let run_id = state.reserve_presentation(0);
+                state.push_compact(run_id, instructions, journal_id);
             }
             let manager = inner
                 .managed_admission
@@ -2454,17 +2524,23 @@ impl AgentActorHandle {
         }) && let ActorOperation::Compact {
             run_id,
             instructions,
+            journal_id,
             ..
         } = state.operations.remove(index)?
         {
             drive_operations(&self.inner, &mut state);
+            drop(state);
+            self.inner.settle_compacts([journal_id]);
             return Some(PendingQueueEntry::Compact {
                 operation_id,
                 run_id,
                 instructions,
             });
         }
-        self.inner.queue.remove_compact(operation_id)
+        let (journal_id, entry) = self.inner.queue.remove_compact(operation_id)?;
+        drop(state);
+        self.inner.settle_compacts([journal_id]);
+        Some(entry)
     }
 
     pub(crate) fn record_preamble(&self, message: String) -> Result<(), ActorError> {
@@ -3222,15 +3298,12 @@ impl AgentActorHandle {
         {
             return Ok(());
         }
-        state.next_operation_id = state.next_operation_id.wrapping_add(1);
-        let after = state.next_operation_id;
-        let presentation_id = state.reserve_presentation(0);
-        state.operations.push_back(ActorOperation::Compact {
-            id: after,
-            run_id,
-            instructions,
-            presentation_id,
-        });
+        let journal_id = MakimaId::generate();
+        self.inner.record_input_change(StateChange::CompactQueued {
+            id: journal_id,
+            instructions: instructions.clone(),
+        })?;
+        state.push_compact(run_id, instructions, journal_id);
         drive_operations(&self.inner, &mut state);
         Ok(())
     }

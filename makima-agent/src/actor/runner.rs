@@ -251,10 +251,12 @@ impl Runner {
                 generation,
                 policy,
                 work,
+                journal_id,
                 ..
             } => {
                 self.run_compact(run_id, instructions.as_deref(), generation, policy, work)
-                    .await
+                    .await;
+                self.inner.settle_compacts([journal_id]);
             }
         }
         None

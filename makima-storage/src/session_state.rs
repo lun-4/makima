@@ -88,6 +88,13 @@ pub enum StateChange {
     Compaction {
         epoch: u64,
     },
+    CompactQueued {
+        id: MakimaId,
+        instructions: Option<String>,
+    },
+    CompactSettled {
+        id: MakimaId,
+    },
 }
 
 fn plugin_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -323,6 +330,7 @@ pub struct StoredScopeState {
     pub joined_inputs: BTreeMap<TurnId, BTreeMap<MakimaId, StoredJoinedInput>>,
     pub results: VecDeque<(TurnId, StoredTurnResult)>,
     pub deliveries: BTreeMap<(AgentId, TurnId), StoredDeliveryOp>,
+    pub compacts: BTreeMap<MakimaId, Option<String>>,
 }
 
 impl StoredScopeState {
@@ -363,6 +371,7 @@ struct ReducedScope {
     results: Arc<VecDeque<(TurnId, StoredTurnResult)>>,
     deliveries: OrdMap<(AgentId, TurnId), Arc<StoredDeliveryOp>>,
     delivery_sequences: OrdMap<(AgentId, TurnId), u64>,
+    compacts: OrdMap<MakimaId, Arc<Option<String>>>,
 }
 
 impl ReducedScope {
@@ -421,6 +430,11 @@ impl ReducedScope {
                 .deliveries
                 .iter()
                 .map(|(key, value)| (*key, value.as_ref().clone()))
+                .collect(),
+            compacts: self
+                .compacts
+                .iter()
+                .map(|(id, instructions)| (*id, instructions.as_ref().clone()))
                 .collect(),
         }
     }
@@ -655,6 +669,12 @@ impl SessionStateReducer {
                     .ok_or(StateFoldError::MissingCompactionAgent { seq })?;
                 self.compactions.insert(agent, (seq, *epoch));
             }
+            StateChange::CompactQueued { id, instructions } => {
+                scope.compacts.insert(*id, Arc::new(instructions.clone()));
+            }
+            StateChange::CompactSettled { id } => {
+                scope.compacts.remove(id);
+            }
         }
         self.scopes.insert(record.agent, scope);
         Ok(())
@@ -720,7 +740,11 @@ pub fn validate_record(record: &StoredStateRecord) -> Result<(), StateFoldError>
         StateChange::Preamble { .. } if record.agent.is_none() => {
             Err(StateFoldError::MissingPreambleAgent { seq })
         }
-        StateChange::Compaction { .. } if record.agent.is_none() => {
+        StateChange::Compaction { .. }
+        | StateChange::CompactQueued { .. }
+        | StateChange::CompactSettled { .. }
+            if record.agent.is_none() =>
+        {
             Err(StateFoldError::MissingCompactionAgent { seq })
         }
         _ => Ok(()),
@@ -858,6 +882,45 @@ mod tests {
         let scope = &restored.scopes[&Some(agent)];
         assert!(scope.turn_inputs.is_empty());
         assert_eq!(scope.admitted.contains_key(&turn), !terminal);
+    }
+
+    #[test_case(false, Some("keep the API notes"); "pending_with_instructions")]
+    #[test_case(false, None; "pending_without_instructions")]
+    #[test_case(true, None; "settled")]
+    fn queued_compact_survives_roundtrip_until_settled(settled: bool, instructions: Option<&str>) {
+        let agent = AgentId::generate();
+        let id = MakimaId::generate();
+        let mut records = vec![state(
+            1,
+            Some(agent),
+            json!({"kind":"compact_queued", "id":id, "instructions":instructions}),
+        )];
+        if settled {
+            records.push(state(
+                2,
+                Some(agent),
+                json!({"kind":"compact_settled", "id":id}),
+            ));
+        }
+        let compacts = &fold(&records).scopes[&Some(agent)].compacts;
+        if settled {
+            assert!(compacts.is_empty());
+        } else {
+            assert_eq!(compacts[&id].as_deref(), instructions);
+        }
+    }
+
+    #[test]
+    fn queued_compact_requires_an_agent() {
+        let record = state(
+            1,
+            None,
+            json!({"kind":"compact_queued", "id":MakimaId::generate(), "instructions":null}),
+        );
+        assert_eq!(
+            SessionStateView::fold(&[record], &[]),
+            Err(StateFoldError::MissingCompactionAgent { seq: 1 })
+        );
     }
 
     #[test_case(false ; "released")]

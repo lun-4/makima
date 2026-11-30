@@ -111,6 +111,11 @@ impl TurnId {
     pub fn created_at(&self) -> Option<SystemTime> {
         self.0.created_at()
     }
+
+    /// The underlying id, which orders by creation time against other ids.
+    pub fn makima_id(&self) -> MakimaId {
+        self.0
+    }
 }
 
 impl fmt::Display for TurnId {

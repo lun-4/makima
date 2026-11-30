@@ -691,6 +691,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
                 input_held: false,
                 preambles: Vec::new(),
                 admitted: Vec::new(),
+                compacts: Vec::new(),
                 history: history.clone(),
                 results: vec![result.clone()],
                 deliveries: vec![pending_delivery],
@@ -6209,6 +6210,67 @@ fn unjournaled_admission_is_refused() {
             if error == JournalError::StaleIncarnation(agent.id()).to_string()));
         assert!(actor.latest_ticket().is_none());
         assert_eq!(journal.snapshot().state, before);
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn queued_compacts_are_journaled_until_removed_or_run() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let state = Arc::clone(&backend.state);
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = manager
+            .create_root(Vec::new(), None, Box::new(backend))
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let journal = manager.journal();
+        let queued = || {
+            journal
+                .snapshot()
+                .fold()
+                .unwrap()
+                .scopes
+                .get(&Some(agent.id()))
+                .map_or(0, |scope| scope.compacts.len())
+        };
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(7, None).unwrap();
+        actor.push_compact(8, None).unwrap();
+        assert_eq!(queued(), 2);
+        let removed = actor
+            .pending_queue()
+            .into_iter()
+            .find_map(|entry| match entry {
+                super::PendingQueueEntry::Compact {
+                    operation_id,
+                    run_id: 7,
+                    ..
+                } => Some(operation_id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(actor.remove_pending_compact(removed).is_some());
+        assert_eq!(queued(), 1);
+        gate.open();
+        assert!(matches!(
+            running.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        until(|| queued() == 0).await;
         actor.shutdown();
     });
 }
