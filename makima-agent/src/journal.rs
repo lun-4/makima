@@ -578,6 +578,7 @@ pub(crate) struct JournalState {
     delivery_bytes: BTreeMap<(AgentId, AgentId, TurnId), usize>,
     delivery_envelopes: BTreeMap<(AgentId, AgentId, TurnId), (u64, Arc<ChildDelivery>)>,
     checkpoint_error: Option<String>,
+    admission_errors: BTreeMap<(AgentId, TurnId), String>,
     conversion_errors: BTreeMap<(AgentId, TurnId), String>,
     last_failed_conversion: Option<((AgentId, TurnId), String)>,
     incarnations: BTreeMap<AgentId, u64>,
@@ -854,6 +855,7 @@ impl Default for SessionJournal {
                 delivery_bytes: BTreeMap::new(),
                 delivery_envelopes: BTreeMap::new(),
                 checkpoint_error: None,
+                admission_errors: BTreeMap::new(),
                 conversion_errors: BTreeMap::new(),
                 last_failed_conversion: None,
                 incarnations: BTreeMap::new(),
@@ -1321,6 +1323,7 @@ impl SessionJournal {
             })
             .or_else(|| self.writer_error.lock_unpoisoned().clone())
             .or_else(|| state.checkpoint_error.clone())
+            .or_else(|| state.admission_errors.values().next().cloned())
             .or_else(|| {
                 state
                     .last_failed_conversion
@@ -1335,6 +1338,16 @@ impl SessionJournal {
 
     pub fn set_checkpoint_error(&self, error: Option<String>) {
         self.lock().checkpoint_error = error;
+    }
+
+    /// Reports a turn that runs without its admission journaled, until that
+    /// turn's terminal checkpoint saves it.
+    pub(crate) fn set_admission_error(&self, agent: AgentId, turn: TurnId, error: String) {
+        self.lock().admission_errors.insert((agent, turn), error);
+    }
+
+    pub(crate) fn clear_admission_error(&self, agent: AgentId, turn: TurnId) {
+        self.lock().admission_errors.remove(&(agent, turn));
     }
 
     pub(crate) fn listen_for_progress(&self) -> EventListener {
@@ -4583,5 +4596,26 @@ mod tests {
         assert!(journal.pending_revision().is_some());
         journal.complete(pending, vec![admitted(agent)]).unwrap();
         assert_eq!(journal.snapshot().state.iter().len(), 1);
+    }
+
+    #[test_case(true; "own_turn_saved")]
+    #[test_case(false; "other_turn_saved")]
+    fn admission_error_clears_only_with_its_turn(own_turn: bool) {
+        const ADMISSION_ERROR: &str = "admission lost";
+        let journal = SessionJournal::default();
+        let agent = AgentId::generate();
+        let unjournaled = TurnId::generate();
+        journal.set_admission_error(agent, unjournaled, ADMISSION_ERROR.into());
+        journal.set_checkpoint_error(None);
+        let saved = if own_turn {
+            unjournaled
+        } else {
+            TurnId::generate()
+        };
+        journal.clear_admission_error(agent, saved);
+        assert_eq!(
+            journal.persistence_error(),
+            (!own_turn).then(|| ADMISSION_ERROR.to_owned())
+        );
     }
 }

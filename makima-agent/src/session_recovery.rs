@@ -547,6 +547,22 @@ impl RecoveryCandidate {
                 commit.push(SessionRecord::State { d: record });
                 records.extend(SessionRecord::group(commit));
             }
+            if continue_turns {
+                continue;
+            }
+            for &id in scope.compacts.keys() {
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                let record = StoredStateRecord {
+                    seq,
+                    agent: Some(agent),
+                    generation: scope.generation,
+                    change: StateChange::CompactSettled { id },
+                };
+                session.push_state(record.clone());
+                records.push(SessionRecord::State { d: record });
+            }
         }
         let journal = Arc::new(
             SessionJournal::from_session(&session).map_err(|error| failure(error.to_string()))?,
@@ -1434,6 +1450,47 @@ pub(crate) mod tests {
                 again.session().subagent_messages(),
                 recovered.session().subagent_messages()
             );
+        });
+    }
+
+    #[test_case(false; "continuation_disabled")]
+    #[test_case(true; "continuation_enabled")]
+    fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) {
+        const GENERATION: u64 = 5;
+        smol::block_on(async {
+            let directory = TempDir::new().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let (mut session, root, child, _, _) = fixture();
+            for agent in [root, child] {
+                session.push_state(StoredStateRecord {
+                    seq: session.next_state_seq(),
+                    agent: Some(agent),
+                    generation: GENERATION,
+                    change: StateChange::CompactQueued {
+                        id: MakimaId::generate(),
+                        instructions: None,
+                    },
+                });
+            }
+            let id = session.id;
+            session.save(&storage).unwrap();
+            let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
+            for reopen_continues in [continue_turns, true] {
+                let loaded = StoredSession::load(id, &storage).unwrap();
+                let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+                let recovered =
+                    RecoveryCandidate::prepare_with_continuation(loaded, reopen_continues)
+                        .unwrap()
+                        .publish(&writer, CheckpointPublication::default(), claim())
+                        .await
+                        .unwrap();
+                let view = recovered.session().latest_state().unwrap();
+                for agent in [root, child] {
+                    let scope = &view.scopes[&Some(agent)];
+                    assert_eq!(scope.compacts.len(), usize::from(continue_turns));
+                    assert_eq!(scope.generation, GENERATION);
+                }
+            }
         });
     }
 

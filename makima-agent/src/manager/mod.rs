@@ -605,11 +605,7 @@ impl AgentManagerHandle {
             .iter()
             .filter_map(|(agent, scope)| {
                 let agent = (*agent)?;
-                ((!scope.compacts.is_empty()
-                    || scope
-                        .admitted
-                        .values()
-                        .any(|origin| !scope.holds_input(origin)))
+                (scope.has_pending_continuation()
                     && graph.nodes.get(&agent).is_some_and(|node| {
                         node.lifecycle == GraphLifecycle::Dormant
                             && node.residency == AgentResidency::Dormant

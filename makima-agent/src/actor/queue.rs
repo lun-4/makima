@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use super::{ActorInner, ActorWork, PendingQueueEntry, TurnAdmission, TurnOrigin};
+use crate::agent::CompactSettlements;
 use crate::types::TurnId;
 use crate::{AgentInput, ExtractedCommand};
 use makima_storage::id::MakimaId;
@@ -103,10 +104,21 @@ impl ActorQueue {
         }
     }
 
-    pub(super) fn remove_compact(
-        &self,
-        operation_id: u64,
-    ) -> Option<(MakimaId, PendingQueueEntry)> {
+    pub(super) fn compact_journal_id(&self, operation_id: u64) -> Option<MakimaId> {
+        self.items
+            .lock_unpoisoned()
+            .iter()
+            .find_map(|work| match work {
+                ActorWork::Compact {
+                    operation_id: id,
+                    journal_id,
+                    ..
+                } if *id == operation_id => Some(*journal_id),
+                _ => None,
+            })
+    }
+
+    pub(super) fn remove_compact(&self, operation_id: u64) -> Option<PendingQueueEntry> {
         let mut items = self.items.lock_unpoisoned();
         let index = items.iter().position(
             |work| matches!(work, ActorWork::Compact { operation_id: id, .. } if *id == operation_id),
@@ -115,16 +127,12 @@ impl ActorQueue {
             ActorWork::Compact {
                 run_id,
                 instructions,
-                journal_id,
                 ..
-            } => Some((
-                journal_id,
-                PendingQueueEntry::Compact {
-                    operation_id,
-                    run_id,
-                    instructions,
-                },
-            )),
+            } => Some(PendingQueueEntry::Compact {
+                operation_id,
+                run_id,
+                instructions,
+            }),
             _ => None,
         }
     }
@@ -293,6 +301,7 @@ pub struct InterruptQueue {
     inner: Arc<ActorInner>,
     cancellation_generation: u64,
     policy_generation: u64,
+    settlements: CompactSettlements,
 }
 
 impl InterruptQueue {
@@ -300,11 +309,13 @@ impl InterruptQueue {
         inner: Arc<ActorInner>,
         cancellation_generation: u64,
         policy_generation: u64,
+        settlements: CompactSettlements,
     ) -> Self {
         Self {
             inner,
             cancellation_generation,
             policy_generation,
+            settlements,
         }
     }
 }
@@ -320,8 +331,9 @@ impl crate::InterruptSource for InterruptQueue {
             return None;
         }
         let (command, journal_id) = self.inner.queue.pop_interrupt(self.policy_generation)?;
-        drop(state);
-        self.inner.settle_compacts([journal_id]);
+        self.settlements
+            .lock_unpoisoned()
+            .push((journal_id, self.policy_generation));
         Some(command)
     }
 }

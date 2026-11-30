@@ -377,25 +377,27 @@ impl ActorInner {
         ticket: TurnTicket,
         input: Option<&AgentInput>,
         release_input: bool,
+        generation: u64,
     ) -> Result<(), ActorError> {
-        self.journal_admission(turn_id, &ticket, input, release_input)?;
+        self.journal_admission(turn_id, &ticket, input, release_input, generation)?;
         self.register_ticket(turn_id, ticket);
         Ok(())
     }
 
     /// For admissions that cannot be refused once reached: the turn still
-    /// runs, and the failure is shown as a persistence error until the
+    /// runs, and the failure is shown as a persistence error until this
     /// turn's terminal checkpoint saves its history.
     pub(crate) fn admit_ticket_flagging_failure(
         &self,
         turn_id: TurnId,
         ticket: TurnTicket,
         input: Option<&AgentInput>,
+        generation: u64,
     ) {
-        if let Err(error) = self.journal_admission(turn_id, &ticket, input, false) {
+        if let Err(error) = self.journal_admission(turn_id, &ticket, input, false, generation) {
             tracing::warn!(%error, agent_id = %self.agent_id, %turn_id, "turn admission could not be journaled");
             if let Some(journal) = &self.journal {
-                journal.set_checkpoint_error(Some(error.to_string()));
+                journal.set_admission_error(self.agent_id, turn_id, error.to_string());
             }
         }
         self.register_ticket(turn_id, ticket);
@@ -407,11 +409,12 @@ impl ActorInner {
         ticket: &TurnTicket,
         input: Option<&AgentInput>,
         release_input: bool,
+        generation: u64,
     ) -> Result<(), ActorError> {
         let Some(journal) = &self.journal else {
             return Ok(());
         };
-        self.record_admission_input(journal, turn_id, ticket, input, release_input)
+        self.record_admission_input(journal, turn_id, ticket, input, release_input, generation)
             .map_err(ActorError::WorkAdmission)
     }
 
@@ -427,6 +430,7 @@ impl ActorInner {
         ticket: &TurnTicket,
         input: Option<&AgentInput>,
         release_input: bool,
+        generation: u64,
     ) -> Result<(), String> {
         let input = input
             .map(serde_json::to_value)
@@ -437,7 +441,7 @@ impl ActorInner {
                 incarnations: self.journal_incarnation.clone().into_iter().collect(),
                 changes: vec![JournalChange {
                     agent: Some(self.agent_id),
-                    generation: 0,
+                    generation,
                     change: StateChange::Admitted {
                         turn: turn_id,
                         origin: ticket.provenance().origin.clone().into(),
@@ -446,7 +450,7 @@ impl ActorInner {
                 .into_iter()
                 .chain(input.map(|input| JournalChange {
                     agent: Some(self.agent_id),
-                    generation: 0,
+                    generation,
                     change: StateChange::TurnInput {
                         turn: turn_id,
                         input: Some(input),
@@ -456,7 +460,7 @@ impl ActorInner {
                 }))
                 .chain(release_input.then_some(JournalChange {
                     agent: Some(self.agent_id),
-                    generation: 0,
+                    generation,
                     change: StateChange::InputHold { held: false },
                 }))
                 .collect(),
@@ -489,32 +493,35 @@ impl ActorInner {
         let bytes = submission_bytes(input)?;
         state.check_instruction_capacity(bytes)?;
         if pending {
-            self.record_input_change(StateChange::TurnInput {
-                turn,
-                input: Some(
-                    serde_json::to_value(input).map_err(|_| ActorError::InvalidInstruction)?,
-                ),
-                promoted: None,
-                preambles: state.preambles.iter().map(|(id, _)| *id).collect(),
-            })?;
+            self.record_input_change(
+                state.policy_generation,
+                StateChange::TurnInput {
+                    turn,
+                    input: Some(
+                        serde_json::to_value(input).map_err(|_| ActorError::InvalidInstruction)?,
+                    ),
+                    promoted: None,
+                    preambles: state.preambles.iter().map(|(id, _)| *id).collect(),
+                },
+            )?;
             state.preambles.clear();
             self.register_ticket(turn, ticket);
             state.input_held = false;
         } else {
-            self.admit_ticket(turn, ticket, Some(input), release)?;
+            self.admit_ticket(turn, ticket, Some(input), release, state.policy_generation)?;
             state.input_held &= !release;
         }
         Ok(bytes)
     }
 
-    fn record_input_change(&self, change: StateChange) -> Result<(), ActorError> {
+    fn record_input_change(&self, generation: u64, change: StateChange) -> Result<(), ActorError> {
         if let Some(journal) = &self.journal {
             journal
                 .commit(JournalCommit {
                     incarnations: self.journal_incarnation.clone().into_iter().collect(),
                     changes: vec![JournalChange {
                         agent: Some(self.agent_id),
-                        generation: 0,
+                        generation,
                         change,
                     }],
                     ..Default::default()
@@ -524,36 +531,50 @@ impl ActorInner {
         Ok(())
     }
 
-    /// Records that queued compacts left the queue. A suspended actor keeps
-    /// them, so they run again after restart. Must not hold the state lock.
+    /// Records that queued compacts left the queue without running. A
+    /// suspended actor keeps them, so they run again after restart; the
+    /// decision and the write share the state lock so suspension cannot
+    /// slip between them. Must not hold the state lock.
     pub(crate) fn settle_compacts(&self, ids: impl IntoIterator<Item = MakimaId>) {
-        if self.state.lock_unpoisoned().suspended {
+        let state = self.state.lock_unpoisoned();
+        if state.suspended {
             return;
         }
-        self.record_compacts_settled(ids);
+        if let Err(error) = self.record_compacts_settled(state.policy_generation, ids) {
+            tracing::warn!(%error, agent_id = %self.agent_id, "queued compact settlement could not be journaled");
+        }
     }
 
-    pub(crate) fn record_compacts_settled(&self, ids: impl IntoIterator<Item = MakimaId>) {
+    fn record_compacts_settled(
+        &self,
+        generation: u64,
+        ids: impl IntoIterator<Item = MakimaId>,
+    ) -> Result<(), ActorError> {
         let Some(journal) = &self.journal else {
-            return;
+            return Ok(());
         };
         let changes: Vec<_> = ids
             .into_iter()
-            .map(|id| JournalChange {
-                agent: Some(self.agent_id),
-                generation: 0,
-                change: StateChange::CompactSettled { id },
-            })
+            .map(|id| self.compact_settled(id, generation))
             .collect();
         if changes.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Err(error) = journal.commit(JournalCommit {
-            incarnations: self.journal_incarnation.clone().into_iter().collect(),
-            changes,
-            ..Default::default()
-        }) {
-            tracing::warn!(%error, agent_id = %self.agent_id, "queued compact settlement could not be journaled");
+        journal
+            .commit(JournalCommit {
+                incarnations: self.journal_incarnation.clone().into_iter().collect(),
+                changes,
+                ..Default::default()
+            })
+            .map(|_| ())
+            .map_err(|error| ActorError::WorkAdmission(error.to_string()))
+    }
+
+    fn compact_settled(&self, id: MakimaId, generation: u64) -> JournalChange {
+        JournalChange {
+            agent: Some(self.agent_id),
+            generation,
+            change: StateChange::CompactSettled { id },
         }
     }
 }
@@ -1099,7 +1120,9 @@ impl ActorState {
         if self.input_held == held {
             return;
         }
-        if let Err(error) = inner.record_input_change(StateChange::InputHold { held }) {
+        if let Err(error) =
+            inner.record_input_change(self.policy_generation, StateChange::InputHold { held })
+        {
             tracing::warn!(%error, agent_id = %inner.agent_id, held, "input hold could not be journaled");
         }
         self.input_held = held;
@@ -1627,6 +1650,7 @@ fn retire_and_publish(
                 } else {
                     if let Some(journal) = &inner.journal {
                         journal.set_checkpoint_error(None);
+                        journal.clear_admission_error(inner.agent_id, turn_id);
                     }
                     outcome
                 };
@@ -1641,6 +1665,7 @@ fn retire_and_publish(
                     replace_terminal_outcome(&inner, ticket.as_ref(), &outcome);
                     outcome
                 } else {
+                    journal.clear_admission_error(inner.agent_id, turn_id);
                     outcome
                 };
                 publish_terminal(&inner, turn_id, outcome, ticket, sender);
@@ -2517,30 +2542,49 @@ impl AgentActorHandle {
         entries
     }
 
+    /// Journals the removal before dropping the request, so a removal that
+    /// cannot be saved leaves it queued and returns `None`, like
+    /// [`Self::remove_submission`].
     pub fn remove_pending_compact(&self, operation_id: u64) -> Option<PendingQueueEntry> {
         let mut state = self.inner.state.lock_unpoisoned();
-        if let Some(index) = state.operations.iter().position(|operation| {
-            operation.id() == operation_id && matches!(operation, ActorOperation::Compact { .. })
-        }) && let ActorOperation::Compact {
+        let deferred = state
+            .operations
+            .iter()
+            .enumerate()
+            .find_map(|(index, operation)| match operation {
+                ActorOperation::Compact { id, journal_id, .. } if *id == operation_id => {
+                    Some((index, *journal_id))
+                }
+                _ => None,
+            });
+        let journal_id = match deferred {
+            Some((_, journal_id)) => journal_id,
+            None => self.inner.queue.compact_journal_id(operation_id)?,
+        };
+        if let Err(error) = self
+            .inner
+            .record_compacts_settled(state.policy_generation, [journal_id])
+        {
+            tracing::warn!(%error, agent_id = %self.inner.agent_id, operation_id, "queued compact removal could not be journaled");
+            return None;
+        }
+        let Some((index, _)) = deferred else {
+            return self.inner.queue.remove_compact(operation_id);
+        };
+        let Some(ActorOperation::Compact {
             run_id,
             instructions,
-            journal_id,
             ..
-        } = state.operations.remove(index)?
-        {
-            drive_operations(&self.inner, &mut state);
-            drop(state);
-            self.inner.settle_compacts([journal_id]);
-            return Some(PendingQueueEntry::Compact {
-                operation_id,
-                run_id,
-                instructions,
-            });
-        }
-        let (journal_id, entry) = self.inner.queue.remove_compact(operation_id)?;
-        drop(state);
-        self.inner.settle_compacts([journal_id]);
-        Some(entry)
+        }) = state.operations.remove(index)
+        else {
+            return None;
+        };
+        drive_operations(&self.inner, &mut state);
+        Some(PendingQueueEntry::Compact {
+            operation_id,
+            run_id,
+            instructions,
+        })
     }
 
     pub(crate) fn record_preamble(&self, message: String) -> Result<(), ActorError> {
@@ -2549,10 +2593,13 @@ impl AgentActorHandle {
             return Err(lifecycle_error(state.lifecycle));
         }
         let id = MakimaId::generate();
-        self.inner.record_input_change(StateChange::Preamble {
-            id,
-            message: message.clone(),
-        })?;
+        self.inner.record_input_change(
+            state.policy_generation,
+            StateChange::Preamble {
+                id,
+                message: message.clone(),
+            },
+        )?;
         state.preambles.push((id, message));
         Ok(())
     }
@@ -2588,6 +2635,7 @@ impl AgentActorHandle {
                     .any(|entry| entry.presentation.id == id))
             .then_some(*turn_id)
         })?;
+        let generation = state.policy_generation;
         let inbox = state.instructions.get_mut(&turn_id)?;
         if let Some(index) = inbox
             .pending
@@ -2596,11 +2644,14 @@ impl AgentActorHandle {
         {
             if let Some(id) = inbox.pending[index].journal_id {
                 self.inner
-                    .record_input_change(StateChange::JoinedInput {
-                        turn: turn_id,
-                        id,
-                        input: None,
-                    })
+                    .record_input_change(
+                        generation,
+                        StateChange::JoinedInput {
+                            turn: turn_id,
+                            id,
+                            input: None,
+                        },
+                    )
                     .ok()?;
             }
             return inbox.pending.remove(index).map(|entry| entry.presentation);
@@ -2628,12 +2679,15 @@ impl AgentActorHandle {
             && let Some(id) = entry.journal_id
         {
             self.inner
-                .record_input_change(StateChange::TurnInput {
-                    turn: turn_id,
-                    input: Some(serde_json::to_value(&entry.input).ok()?),
-                    promoted: Some(id),
-                    preambles: Vec::new(),
-                })
+                .record_input_change(
+                    state.policy_generation,
+                    StateChange::TurnInput {
+                        turn: turn_id,
+                        input: Some(serde_json::to_value(&entry.input).ok()?),
+                        promoted: Some(id),
+                        preambles: Vec::new(),
+                    },
+                )
                 .ok()?;
         }
         let submission = state.instructions.get_mut(&turn_id)?.initial.take()?;
@@ -2967,14 +3021,17 @@ impl AgentActorHandle {
                     let id = MakimaId::generate();
                     let payload =
                         serde_json::to_value(&input).map_err(|_| ActorError::InvalidInstruction)?;
-                    self.inner.record_input_change(StateChange::JoinedInput {
-                        turn: target,
-                        id,
-                        input: Some(StoredJoinedInput {
-                            input: payload,
-                            mcp_startup_notice: options.mcp_startup_notice,
-                        }),
-                    })?;
+                    self.inner.record_input_change(
+                        state.policy_generation,
+                        StateChange::JoinedInput {
+                            turn: target,
+                            id,
+                            input: Some(StoredJoinedInput {
+                                input: payload,
+                                mcp_startup_notice: options.mcp_startup_notice,
+                            }),
+                        },
+                    )?;
                     Some(id)
                 } else {
                     None
@@ -3299,10 +3356,13 @@ impl AgentActorHandle {
             return Ok(());
         }
         let journal_id = MakimaId::generate();
-        self.inner.record_input_change(StateChange::CompactQueued {
-            id: journal_id,
-            instructions: instructions.clone(),
-        })?;
+        self.inner.record_input_change(
+            state.policy_generation,
+            StateChange::CompactQueued {
+                id: journal_id,
+                instructions: instructions.clone(),
+            },
+        )?;
         state.push_compact(run_id, instructions, journal_id);
         drive_operations(&self.inner, &mut state);
         Ok(())

@@ -2642,7 +2642,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
 }
 
 #[test]
-fn continuation_off_settles_queued_compacts() {
+fn suppressed_root_continuations_settle_queued_compacts() {
     let records = records();
     let id = records[0].id;
     let journal = journal(&records);

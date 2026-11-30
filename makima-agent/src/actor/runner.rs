@@ -2,6 +2,7 @@
 //! the backend, and wakes on pushes and lifecycle changes.
 
 use makima_domain::LockExt;
+use std::mem;
 use std::sync::Arc;
 
 use futures_lite::future::{self};
@@ -254,12 +255,24 @@ impl Runner {
                 journal_id,
                 ..
             } => {
+                self.history
+                    .compact_settlements()
+                    .lock_unpoisoned()
+                    .push((journal_id, generation));
                 self.run_compact(run_id, instructions.as_deref(), generation, policy, work)
                     .await;
-                self.inner.settle_compacts([journal_id]);
+                self.settle_unfinished_compacts();
             }
         }
         None
+    }
+
+    /// Settles compact requests whose compaction did not complete; a
+    /// completed one was settled with the compacted history.
+    fn settle_unfinished_compacts(&self) {
+        let unfinished = mem::take(&mut *self.history.compact_settlements().lock_unpoisoned());
+        self.inner
+            .settle_compacts(unfinished.into_iter().map(|(id, _)| id));
     }
 
     /// Runs one admitted turn. Strictly serial: the runner never starts the
@@ -414,6 +427,7 @@ impl Runner {
                 }),
             });
         }
+        let settlements = self.history.compact_settlements();
         let backend = self.backend.run_turn(
             ActorHistory::new(&mut self.history),
             TurnContext {
@@ -430,6 +444,7 @@ impl Runner {
                     Arc::clone(&self.inner),
                     popped_generation,
                     admission.generation,
+                    settlements,
                 )) as Arc<dyn InterruptSource>),
                 inbox: Some(super::inbox::ActorTurnInbox::source(
                     &self.inner,
@@ -450,6 +465,7 @@ impl Runner {
             (None, None) => backend.await,
             _ => unreachable!("managed guard and context are created together"),
         };
+        self.settle_unfinished_compacts();
         let history_ready = matches!(&result, BackendResult::EnteredRun(_));
         let outcome = match result {
             BackendResult::EnteredRun(outcome) => outcome,

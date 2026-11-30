@@ -12,6 +12,7 @@ pub use admission::{
     PROMPT_INPUTS_CLOSED, PROMPT_SLOTS_CLOSED, PromptContext, PromptSlotSource, TurnSetup,
 };
 pub use compaction::compact;
+pub(crate) use history::CompactSettlements;
 pub use history::{
     History, HistorySnapshot, RESTART_TOOL_INTERRUPTION, SharedMessages, UNAVAILABLE_RESULT,
     USER_TOOL_INTERRUPTION, close_dangling_tool_calls,

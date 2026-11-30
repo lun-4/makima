@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::iter;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use async_lock::RwLockReadGuardArc;
+use makima_domain::LockExt;
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER, Message,
     MessageKind, Role, TokenUsage,
@@ -30,6 +32,9 @@ pub const RESTART_TOOL_INTERRUPTION: &str = "This tool call was interrupted when
 
 pub type HistorySnapshot = makima_storage::sessions::HistorySnapshot<Message>;
 pub type SharedMessages = Arc<ArcSwap<HistorySnapshot>>;
+/// Queued compact requests, by journal id and policy generation, that the
+/// next compaction of the history settles in its own journal commit.
+pub(crate) type CompactSettlements = Arc<Mutex<Vec<(MakimaId, u64)>>>;
 
 pub struct History {
     /// The value the mirror publishes, held whole so the two can never
@@ -43,6 +48,7 @@ pub struct History {
     /// persistence: a rollback restores messages, never a conversation that
     /// may already have been ended.
     conversation: ConversationState,
+    compact_settlements: CompactSettlements,
 }
 
 impl History {
@@ -57,6 +63,7 @@ impl History {
             incarnation: None,
             explicit_user_input: None,
             conversation,
+            compact_settlements: CompactSettlements::default(),
         }
     }
 
@@ -72,6 +79,7 @@ impl History {
             incarnation: None,
             explicit_user_input: None,
             conversation,
+            compact_settlements: CompactSettlements::default(),
         }
     }
 
@@ -477,24 +485,39 @@ impl History {
         self.snapshot.messages = Arc::new(messages);
         self.snapshot.compacted = true;
         let ended = self.set_conversation(ConversationState::fresh(None));
+        let settled = mem::take(&mut *self.compact_settlements.lock_unpoisoned());
         let changes = self
             .journal
             .as_ref()
-            .map(|(agent, _)| JournalChange {
-                agent: Some(*agent),
-                generation: self.snapshot.epoch,
-                change: StateChange::Compaction {
-                    epoch: self.snapshot.epoch,
-                },
+            .map(|(agent, _)| {
+                let compaction = JournalChange {
+                    agent: Some(*agent),
+                    generation: self.snapshot.epoch,
+                    change: StateChange::Compaction {
+                        epoch: self.snapshot.epoch,
+                    },
+                };
+                let settlements = settled.iter().map(|&(id, generation)| JournalChange {
+                    agent: Some(*agent),
+                    generation,
+                    change: StateChange::CompactSettled { id },
+                });
+                iter::once(compaction).chain(settlements).collect()
             })
-            .into_iter()
-            .collect();
+            .unwrap_or_default();
         if let Err(error) = self.publish_with_epoch(true, changes) {
             self.snapshot = previous_snapshot;
             self.conversation = previous_conversation;
+            self.compact_settlements
+                .lock_unpoisoned()
+                .splice(0..0, settled);
             return Err(error.into());
         }
         Ok(ended.sent.map(|_| ended.id))
+    }
+
+    pub(crate) fn compact_settlements(&self) -> CompactSettlements {
+        Arc::clone(&self.compact_settlements)
     }
 
     pub(crate) fn journal(&self) -> Option<&Arc<SessionJournal>> {

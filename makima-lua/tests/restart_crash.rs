@@ -38,6 +38,7 @@ const PARENT: &str = "crash parent";
 const DESCENDANT: &str = "crash descendant";
 const REPLY: &str = "completed before crash";
 const SPAWN_TOOL: &str = "crash_spawn";
+const COMPACT_INSTRUCTIONS: &str = "keep the crash compaction notes";
 const PARTIAL: &str = "uncommitted streaming text before crash";
 const TASK_PLUGIN: &str = "task";
 const TASK_SPAWN: &str = "task_spawn";
@@ -556,6 +557,73 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
         let outcome = smol::block_on(common::bounded_at("resumed child ticket", ticket.wait()));
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
     }
+    smol::block_on(common::bounded_at(
+        "settle reopened graph",
+        host.manager.wait_settled(),
+    ));
+    assert!(requests.is_empty());
+}
+
+#[test]
+fn child_with_only_a_queued_compact_wakes_after_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(tmp.path().into());
+    let mut session = TestSession::new(
+        &common::default_model().spec(),
+        tmp.path().to_str().unwrap(),
+    );
+    session.save(&state).unwrap();
+    let fs = Arc::new(InMemoryFs::new());
+    fs.seed(
+        &tmp.path().join("plugins").join(format!("{PLUGIN}.lua")),
+        SOURCE
+            .replace("__IDS_PATH__", &json!(tmp.path().join(IDS)).to_string())
+            .into_bytes(),
+    );
+    let (send, requests) = flume::unbounded();
+    let host = RestartHost::open_with_provider(
+        tmp.path(),
+        session.id,
+        fs,
+        vec![PLUGIN.into()],
+        Arc::new(GatedProvider {
+            requests: send,
+            calls: AtomicUsize::new(0),
+            first_stream_drop: None,
+        }),
+    );
+    command(&host, "joined_parent");
+    let child: AgentId = ids(&host)["parent"].as_str().unwrap().parse().unwrap();
+    host.manager
+        .actor(child)
+        .unwrap()
+        .push_compact(1, Some(COMPACT_INSTRUCTIONS.into()))
+        .unwrap();
+    let blocked = request(&requests, "child compaction before crash");
+    assert!(contains(&blocked, COMPACT_INSTRUCTIONS));
+    let queued_compacts = |host: &RestartHost| {
+        host.manager
+            .journal()
+            .snapshot()
+            .fold()
+            .unwrap()
+            .scopes
+            .get(&Some(child))
+            .map_or(0, |scope| scope.compacts.len())
+    };
+    assert_eq!(queued_compacts(&host), 1);
+    let host = host.crash_restart_host(tmp.path());
+    drop(blocked);
+    let resumed = restored_request(&host, &requests, "compact-only child wake after crash");
+    assert!(contains(&resumed, COMPACT_INSTRUCTIONS));
+    resumed.reply.send(common::canned_reply(REPLY)).unwrap();
+    smol::block_on(common::bounded_at(
+        "restored compaction settles",
+        poll_until(RESTORED_REQUEST_TIMEOUT, || {
+            (queued_compacts(&host) == 0).then_some(())
+        }),
+    ))
+    .unwrap();
     smol::block_on(common::bounded_at(
         "settle reopened graph",
         host.manager.wait_settled(),

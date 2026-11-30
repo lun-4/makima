@@ -337,6 +337,15 @@ impl StoredScopeState {
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
         self.input_held && *origin == StoredTurnOrigin::User
     }
+
+    /// Whether restoring this scope has work to run without waiting for the user.
+    pub fn has_pending_continuation(&self) -> bool {
+        !self.compacts.is_empty()
+            || self
+                .admitted
+                .values()
+                .any(|origin| !self.holds_input(origin))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

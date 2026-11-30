@@ -22,6 +22,7 @@ use makima_storage::session_state::{
     StoredTurnOrigin, StoredTurnProvenance,
 };
 use serde_json::Value;
+use test_case::test_case;
 
 fn test_image() -> ImageSource {
     ImageSource::new(ImageMediaType::Png, Arc::from("dGVzdA=="))
@@ -52,6 +53,7 @@ use std::borrow::Cow;
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
+const COMPACTED: &str = "compacted summary";
 const SETUP_ERROR: &str = "configuration unavailable";
 const BILLED_COST: f64 = 0.007;
 const BILLED_LIST_COST: f64 = 0.009;
@@ -102,6 +104,10 @@ struct ScriptedState {
     controls: Mutex<Vec<String>>,
     compacts: AtomicU32,
     compact_fails: std::sync::atomic::AtomicBool,
+    compact_replaces: std::sync::atomic::AtomicBool,
+    /// `Some(replaces)` makes a turn extract a queued compact after its gate
+    /// and, when `replaces`, compact the history for it.
+    interrupt_compaction: Mutex<Option<bool>>,
     compact_policies: Mutex<Vec<(Option<bool>, u64)>>,
     compact_modes: Mutex<Vec<Option<AgentMode>>>,
     entered: AtomicU32,
@@ -117,6 +123,7 @@ struct ScriptedState {
 pub(super) struct ScriptedBackend {
     state: Arc<ScriptedState>,
     gate: Option<Arc<Gate>>,
+    compact_gate: Option<Arc<Gate>>,
     outcomes: Mutex<Vec<BackendResult>>,
     preparation: Option<super::AdmissionPreparation>,
     readiness: Option<super::PreparedReadiness>,
@@ -161,6 +168,7 @@ impl ScriptedBackend {
         Self {
             state: Arc::new(ScriptedState::default()),
             gate: None,
+            compact_gate: None,
             outcomes: Mutex::new(Vec::new()),
             preparation: None,
             readiness: None,
@@ -882,6 +890,17 @@ impl ActorBackend for ScriptedBackend {
             if let Some(gate) = &self.gate {
                 gate.wait().await;
             }
+            let interrupt_compaction = *self.state.interrupt_compaction.lock().unwrap();
+            if let Some(replaces) = interrupt_compaction
+                && let Some(crate::ExtractedCommand::Compact(_)) =
+                    context.interrupt.as_ref().and_then(|source| source.poll())
+                && replaces
+            {
+                history
+                    .replace_compacted(vec![Message::user(COMPACTED.into())])
+                    .await
+                    .unwrap();
+            }
             if let Some(inbox) = &context.inbox {
                 let mut batch = history.input_batch().await;
                 inbox.take_initial_submission();
@@ -943,10 +962,20 @@ impl ActorBackend for ScriptedBackend {
                 .lock()
                 .unwrap()
                 .push(context.policy.as_ref().map(|policy| policy.mode.clone()));
-            history
-                .push(Message::user("compact".to_owned()))
-                .await
-                .unwrap();
+            if self.state.compact_replaces.load(Ordering::SeqCst) {
+                history
+                    .replace_compacted(vec![Message::user(COMPACTED.into())])
+                    .await
+                    .unwrap();
+            } else {
+                history
+                    .push(Message::user("compact".to_owned()))
+                    .await
+                    .unwrap();
+            }
+            if let Some(gate) = &self.compact_gate {
+                gate.wait().await;
+            }
             if self.state.compact_fails.load(Ordering::SeqCst) {
                 BackendResult::ControlFailed
             } else {
@@ -6271,6 +6300,220 @@ fn queued_compacts_are_journaled_until_removed_or_run() {
         ));
         until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
         until(|| queued() == 0).await;
+        actor.shutdown();
+    });
+}
+
+fn compact_scope(journal: &SessionJournal, agent: AgentId) -> StoredScopeState {
+    journal
+        .snapshot()
+        .fold()
+        .unwrap()
+        .scopes
+        .get(&Some(agent))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn settled_with_compaction(journal: &SessionJournal) -> bool {
+    let snapshot = journal.snapshot();
+    snapshot
+        .state
+        .iter()
+        .zip(snapshot.state.iter().skip(1))
+        .any(|(compaction, settled)| {
+            matches!(
+                (&compaction.change, &settled.change),
+                (
+                    StateChange::Compaction { .. },
+                    StateChange::CompactSettled { .. }
+                )
+            )
+        })
+}
+
+fn pending_compacts(actor: &AgentActorHandle) -> Vec<u64> {
+    actor
+        .pending_queue()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            super::PendingQueueEntry::Compact { operation_id, .. } => Some(operation_id),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn journaled_root(
+    backend: ScriptedBackend,
+) -> (AgentManagerHandle, AgentActorHandle, Arc<SessionJournal>) {
+    let manager = AgentManagerHandle::new(Default::default()).unwrap();
+    let agent = manager
+        .create_root(Vec::new(), None, Box::new(backend))
+        .await
+        .unwrap();
+    let actor = agent.actor().unwrap();
+    actor
+        .initialize_config(super::EffectiveAgentConfig::new(
+            policy(false),
+            AgentMode::Build,
+        ))
+        .unwrap();
+    let journal = manager.journal();
+    (manager, actor, journal)
+}
+
+#[test_case(true; "completed_with_its_compaction")]
+#[test_case(false; "unfinished_after_the_run")]
+fn standalone_compact_settlement(replaces: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            compact_gate: Some(Arc::clone(&gate)),
+            ..ScriptedBackend::new()
+        };
+        backend
+            .state
+            .compact_replaces
+            .store(replaces, Ordering::SeqCst);
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        actor.push_compact(1, None).unwrap();
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        if replaces {
+            until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        } else {
+            assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        }
+        gate.open();
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert_eq!(settled_with_compaction(&journal), replaces);
+        actor.shutdown();
+    });
+}
+
+#[test_case(true; "compacted")]
+#[test_case(false; "extracted_without_compacting")]
+fn interrupt_compact_settles_with_its_turn(replaces: bool) {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        *backend.state.interrupt_compaction.lock().unwrap() = Some(replaces);
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        gate.open();
+        assert!(matches!(
+            running.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert_eq!(state.compacts.load(Ordering::SeqCst), 0);
+        assert_eq!(settled_with_compaction(&journal), replaces);
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn prepared_turn_orders_before_compact_queued_behind_it() {
+    const PREPARED: &str = "prepared before compact";
+    smol::block_on(async {
+        let (start, wait) = flume::bounded(1);
+        let (manager, actor) = managed_actor(ScriptedBackend::new(), Some(wait)).await;
+        let journal = manager.journal();
+        let operation = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PREPARED),
+                event_sender: None,
+                correlation: PREPARED.into(),
+            }))
+            .unwrap();
+        actor.push_compact(1, None).unwrap();
+        let ticket = operation
+            .commit_when_ready(None)
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        let scope = compact_scope(&journal, actor.agent_id());
+        assert!(scope.admitted.contains_key(&ticket.turn_id()));
+        let [compact] = scope.compacts.keys().copied().collect::<Vec<_>>()[..] else {
+            panic!("one compact must stay queued behind the prepared turn");
+        };
+        assert!(ticket.turn_id().makima_id() < compact);
+        start.send(()).unwrap();
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+    });
+}
+
+#[test]
+fn compact_records_keep_the_policy_generation() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        actor
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(fast_change(true)))
+            .await
+            .unwrap();
+        let generation = actor.config_snapshot().unwrap().generation;
+        assert_ne!(generation, 0);
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        assert_eq!(compact_scope(&journal, agent).generation, generation);
+        let [operation_id] = pending_compacts(&actor)[..] else {
+            panic!("one compact must be queued");
+        };
+        assert!(actor.remove_pending_compact(operation_id).is_some());
+        let scope = compact_scope(&journal, agent);
+        assert!(scope.compacts.is_empty());
+        assert_eq!(scope.generation, generation);
+        gate.open();
+        running.wait().await;
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn unjournaled_compact_removal_keeps_the_request_queued() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        let [operation_id] = pending_compacts(&actor)[..] else {
+            panic!("one compact must be queued");
+        };
+        let incarnation = journal.incarnation(agent);
+        journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+        assert!(actor.remove_pending_compact(operation_id).is_none());
+        assert_eq!(pending_compacts(&actor), vec![operation_id]);
+        assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        journal.set_incarnation(agent, incarnation.reservation);
+        assert!(actor.remove_pending_compact(operation_id).is_some());
+        assert!(compact_scope(&journal, agent).compacts.is_empty());
+        gate.open();
+        running.wait().await;
         actor.shutdown();
     });
 }

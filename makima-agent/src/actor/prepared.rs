@@ -276,6 +276,9 @@ pub(super) struct PreparedOperation {
     /// Presentation reserved at admission. The turn id is stamped when this
     /// operation commits into a real turn.
     identity: ActorWorkIdentity,
+    /// Allocated with the queue slot, so the turn orders by id before work
+    /// queued behind it, as restore replays it.
+    turn_id: TurnId,
 }
 
 pub struct PreparedOperationTicket {
@@ -416,6 +419,7 @@ impl AgentActorHandle {
                 _trigger: trigger,
                 publication: None,
                 identity,
+                turn_id: TurnId::generate(),
             })));
         Ok(PreparedOperationTicket {
             inner: Arc::clone(&self.inner),
@@ -867,10 +871,15 @@ impl PreparedOperation {
         state.delivery_suspended = false;
         inner.queue.notify();
         let ticket = self.turn.take().map(|turn| {
-            let turn_id = TurnId::generate();
+            let turn_id = self.turn_id;
             state.turn_work.insert(turn_id, self.work);
             let ticket = TurnTicket::new(turn_id, Arc::clone(&inner.identity));
-            inner.admit_ticket_flagging_failure(turn_id, ticket.clone(), Some(&turn.input));
+            inner.admit_ticket_flagging_failure(
+                turn_id,
+                ticket.clone(),
+                Some(&turn.input),
+                state.policy_generation,
+            );
             materialize(
                 inner,
                 state,
