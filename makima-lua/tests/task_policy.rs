@@ -73,6 +73,10 @@ const RETENTION_FOLLOWUP_REPLY: &str = "first task followup result";
 const RETIRE_CYCLES: usize = 3;
 const RETIRE_DESCRIPTION_BYTES: usize = MAX_PLUGIN_VALUE_BYTES / 2;
 const ROLLBACK_RETAINED_LIMIT: usize = 2;
+const ROOT_ONLY_RETAINED_LIMIT: usize = 1;
+const RETENTION_LIMIT_ERR: &str =
+    "retention_limit: agent graph has the configured maximum of 1 retained identities";
+const RETENTION_LIMIT_HINT: &str = ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents.";
 const ROLLBACK_FAILED_ATTEMPTS: usize = 4;
 const STATE_SIZE_ERROR: &str = "state value exceeds maximum encoded size";
 const UNKNOWN_TASK_ERR: &str = "unknown task_id";
@@ -1625,6 +1629,23 @@ fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
     assert_eq!(original["status"], "done");
     assert_eq!(original["result"]["turn_id"], first["turn_id"]);
     assert_eq!(original["result"]["text"], RETENTION_CHILD_REPLIES[0]);
+}
+
+#[test]
+fn retention_limit_points_to_task_retire() {
+    let provider = Arc::new(common::CannedProvider::new(Vec::new()));
+    let (ctx, _events, _cancel) = common::ctx_with_provider(provider);
+    let (reg, _host, ctx) = load_real_driver_host_with_limits(
+        &ctx,
+        AgentLimits {
+            max_retained_agents: ROOT_ONLY_RETAINED_LIMIT,
+            ..AgentLimits::default()
+        },
+        "",
+    );
+    let error =
+        common::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, task_input(TASK_PROMPT, None)).unwrap_err();
+    assert!(error.contains(&format!("{RETENTION_LIMIT_ERR}{RETENTION_LIMIT_HINT}")));
 }
 
 #[test]

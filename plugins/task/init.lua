@@ -15,6 +15,9 @@ local QUOTE_BAR = "│ "
 local SEND_FAILED_PREFIX = "Send failed: "
 local SPAWN_FAILED_PREFIX = "Spawn failed: "
 local DESPAWN_FAILED_PREFIX = "Despawn failed: "
+local RETENTION_LIMIT_ERR = "retention_limit:"
+local RETENTION_LIMIT_HINT =
+  ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents."
 local DETAILS_HINT = "Details (click to expand)"
 local BODY_INDENT_COLS = 4
 local MIN_MD_WIDTH = 20
@@ -231,6 +234,10 @@ local function spawn(spec, input, ctx)
   local caller_id = caller:id()
   local agent, spawn_err = makima.agent.spawn(ctx, spawn_options(spec, input))
   if not agent then
+    spawn_err = tostring(spawn_err)
+    if spawn_err:find(RETENTION_LIMIT_ERR, 1, true) == 1 then
+      spawn_err = spawn_err .. RETENTION_LIMIT_HINT
+    end
     return nil, spawn_err
   end
   local task_id = agent:id()
