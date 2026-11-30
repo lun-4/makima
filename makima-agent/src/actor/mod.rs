@@ -368,21 +368,50 @@ impl ActorInner {
             .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
-    /// Registers a live ticket and records it as the most recently admitted turn.
+    /// Journals the admission, then registers the ticket. A turn whose
+    /// admission is not journaled would be lost on restart, so it is refused.
     pub(crate) fn admit_ticket(
         &self,
         turn_id: TurnId,
         ticket: TurnTicket,
         input: Option<&AgentInput>,
         release_input: bool,
+    ) -> Result<(), ActorError> {
+        self.journal_admission(turn_id, &ticket, input, release_input)?;
+        self.register_ticket(turn_id, ticket);
+        Ok(())
+    }
+
+    /// For admissions that cannot be refused once reached: the turn still
+    /// runs, and the failure is shown as a persistence error until the
+    /// turn's terminal checkpoint saves its history.
+    pub(crate) fn admit_ticket_flagging_failure(
+        &self,
+        turn_id: TurnId,
+        ticket: TurnTicket,
+        input: Option<&AgentInput>,
     ) {
-        if let Some(journal) = &self.journal
-            && let Err(error) =
-                self.record_admission_input(journal, turn_id, &ticket, input, release_input)
-        {
+        if let Err(error) = self.journal_admission(turn_id, &ticket, input, false) {
             tracing::warn!(%error, agent_id = %self.agent_id, %turn_id, "turn admission could not be journaled");
+            if let Some(journal) = &self.journal {
+                journal.set_checkpoint_error(Some(error.to_string()));
+            }
         }
         self.register_ticket(turn_id, ticket);
+    }
+
+    fn journal_admission(
+        &self,
+        turn_id: TurnId,
+        ticket: &TurnTicket,
+        input: Option<&AgentInput>,
+        release_input: bool,
+    ) -> Result<(), ActorError> {
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        self.record_admission_input(journal, turn_id, ticket, input, release_input)
+            .map_err(ActorError::WorkAdmission)
     }
 
     fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
@@ -471,7 +500,7 @@ impl ActorInner {
             self.register_ticket(turn, ticket);
             state.input_held = false;
         } else {
-            self.admit_ticket(turn, ticket, Some(input), release);
+            self.admit_ticket(turn, ticket, Some(input), release)?;
             state.input_held &= !release;
         }
         Ok(bytes)

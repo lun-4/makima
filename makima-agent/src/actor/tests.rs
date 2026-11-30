@@ -35,7 +35,7 @@ use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
     CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance,
 };
-use crate::journal::SessionJournal;
+use crate::journal::{JournalError, SessionJournal};
 use crate::test_util::poll_until;
 use crate::tools::DescriptionContext;
 use crate::tools::{
@@ -6181,5 +6181,34 @@ fn delivery_arrival_during_finalization() {
         }
         parent.close();
         task.await;
+    });
+}
+
+#[test]
+fn unjournaled_admission_is_refused() {
+    const PROMPT: &str = "lost after restart";
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = manager
+            .create_root(Vec::new(), None, Box::new(ScriptedBackend::new()))
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let journal = manager.journal();
+        let incarnation = journal.incarnation(agent.id());
+        journal.set_incarnation(agent.id(), incarnation.reservation.wrapping_add(1));
+        let before = journal.snapshot().state;
+        let result = actor.admit_turn(input(PROMPT), None, PROMPT.into());
+        assert!(matches!(result, Err(ActorError::WorkAdmission(error))
+            if error == JournalError::StaleIncarnation(agent.id()).to_string()));
+        assert!(actor.latest_ticket().is_none());
+        assert_eq!(journal.snapshot().state, before);
+        actor.shutdown();
     });
 }
