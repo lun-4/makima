@@ -6,6 +6,7 @@ local CHILD_ID = "child-agent"
 local SAVE_FAILED = "disk full"
 local PRINT_SAVES_NOTHING = "print saves no preferences"
 local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
+local UNVERIFIED = "default saved, could not verify: another process is using it"
 local CLICK_HIGH = { { type = "click", row = 1, col = 12 } }
 
 -- Runs the selector against an agent: the root unless `target.child`, whose
@@ -128,6 +129,11 @@ case("a_save_held_by_another_process_is_pending_not_failed", function()
   local _, saved, _, flashed = selector(CLICK_HIGH, { save_err = SAVE_PENDING })
   eq(saved, nil)
   eq(flashed, "Thinking: high (default pending: another process is saving, will retry)")
+end)
+
+case("a_save_that_landed_but_could_not_be_verified_does_not_promise_a_retry", function()
+  local _, _, _, flashed = selector(CLICK_HIGH, { save_err = UNVERIFIED })
+  eq(flashed, "Thinking: high (" .. UNVERIFIED .. ")")
 end)
 
 case("a_child_level_is_applied_but_never_saved", function()

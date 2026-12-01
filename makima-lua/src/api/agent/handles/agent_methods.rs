@@ -17,6 +17,7 @@ use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_providers::CompleteModelSelection;
 use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::defaults::DefaultsStore;
 use mlua::{IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue};
 
 use super::authority::{authorize, destination_template, lookup, observe, retire_closed};
@@ -561,11 +562,18 @@ async fn agent_set_model(
         })
         .flatten();
     let predecessor_thinking = Arc::new(Mutex::new(None));
+    let reselection_order = reselection
+        .as_ref()
+        .map(|(state_dir, ..)| DefaultsStore::shared(state_dir));
+    let sequence = Arc::new(Mutex::new(0));
     let commit = orchestration::commit_config_change(
         &*services,
         &target,
         async |publication, predecessor| {
             *predecessor_thinking.lock_unpoisoned() = Some(predecessor.thinking);
+            if let Some(store) = &reselection_order {
+                *sequence.lock_unpoisoned() = store.next_sequence();
+            }
             let claim = ctx.agent_publication_claim(&lua, &target, &publication)?;
             let mut captured = template.to_tool_context();
             captured.apply_effective_config(&predecessor);
@@ -591,6 +599,7 @@ async fn agent_set_model(
             &root,
             &coordinator,
             commit.config.thinking,
+            *sequence.lock_unpoisoned(),
         );
     }
     Ok((Some(selection_table(&lua, &commit.config)?), None))

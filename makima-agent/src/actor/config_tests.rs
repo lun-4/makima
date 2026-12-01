@@ -1748,6 +1748,7 @@ fn a_reselection_saves_only_what_the_published_root_still_holds(
             &actor,
             &coordinator,
             ThinkingConfig::Effort(Effort::High),
+            DefaultsStore::shared(&dir).next_sequence(),
         );
         assert_eq!(
             DefaultsStore::shared(&dir).current().thinking.is_some(),
@@ -1756,6 +1757,54 @@ fn a_reselection_saves_only_what_the_published_root_still_holds(
         if !replaced {
             coordinator.close().await.unwrap();
         }
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn a_late_reselection_never_overwrites_another_roots_newer_choice() {
+    smol::block_on(async {
+        let high = ThinkingConfig::Effort(Effort::High);
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let mut settings = policy(false);
+        settings.thinking = ThinkingConfig::Effort(Effort::Low);
+        actor
+            .initialize_config(EffectiveAgentConfig::new(settings, AgentMode::Build))
+            .unwrap();
+        let session_id = MakimaId::generate();
+        let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
+        let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
+            session_id,
+            catalog: Default::default(),
+            definitions: builtin_option_definitions(
+                "test/model",
+                [Arc::from("test/model")],
+                false,
+                false,
+                false,
+                ThinkingConfig::Off,
+            ),
+            persisted_options: Default::default(),
+            model_policy: Arc::default(),
+            checkpoint,
+            mailbox: SessionMailbox::new(session_id),
+        })
+        .unwrap();
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let store = DefaultsStore::shared(&dir);
+        let reselected = store.next_sequence();
+        assert!(store.record_ordered(store.next_sequence(), || true, None, Some(high.into())));
+        reselect_thinking(
+            &dir,
+            &actor,
+            &coordinator,
+            ThinkingConfig::Effort(Effort::Low),
+            reselected,
+        );
+        assert_eq!(store.current().thinking, Some(high.into()));
+        coordinator.close().await.unwrap();
         actor.close();
         task.await;
     });

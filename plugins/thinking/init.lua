@@ -13,6 +13,8 @@ local NO_SELECTOR = "the selector needs the TUI; pass a level, e.g. /thinking hi
 local PRINT_SAVES_NOTHING = "print saves no preferences"
 -- makima.session.confirm_default_thinking's answer while another process holds the lock.
 local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
+-- The save landed, but another process kept it from being read back.
+local UNVERIFIED = "default saved, could not verify: another process is using it"
 
 local function index_of(list, value)
   for i, v in ipairs(list) do
@@ -87,6 +89,8 @@ local function set_thinking(ctx, agent, mode)
     makima.ui.flash(applied .. " (default for new sessions)")
   elseif default_err == PRINT_SAVES_NOTHING then
     makima.ui.flash(applied)
+  elseif default_err == UNVERIFIED then
+    makima.ui.flash(applied .. " (" .. UNVERIFIED .. ")")
   elseif default_err == SAVE_PENDING then
     makima.ui.flash(applied .. " (default pending: another process is saving, will retry)")
   else

@@ -110,20 +110,24 @@ pub(crate) fn follow_root(
 }
 
 /// Saves `level` as the default thinking for a root that was just given the
-/// level it already had, which commits nothing for [`follow_root`] to see. It
-/// records under the actor lock, ordered with the root's commits, and only
-/// while the root still has `level` and its session is published, so a newer
-/// commit, or the root's replacement, is never overwritten by a late call.
+/// level it already had, which commits nothing for [`follow_root`] to see.
+/// `sequence` is [`DefaultsStore::next_sequence`] taken when the reselection
+/// happened. It records under the actor lock, ordered with the root's
+/// commits, and only while the root still has `level` and its session is
+/// published, and the store drops it when another root recorded a newer
+/// choice meanwhile, so a late call never overwrites one.
 pub fn reselect_thinking(
     storage: &StateDir,
     root: &AgentActorHandle,
     coordinator: &SessionCoordinatorHandle,
     level: ThinkingConfig,
+    sequence: u64,
 ) {
     let store = DefaultsStore::shared(storage);
     let recorded = root.with_committed_config(|config| {
         config.is_some_and(|config| config.thinking == level)
-            && store.record_while(
+            && store.record_ordered(
+                sequence,
                 || coordinator.is_published(),
                 None,
                 Some(StoredThinking::from(level)),
@@ -137,7 +141,13 @@ pub fn reselect_thinking(
 /// Records only while `published` holds, checked under the store's own lock,
 /// so a replaced root cannot record after its replacement did.
 fn save(store: &Arc<DefaultsStore>, published: &impl Fn() -> bool, values: &SavedDefaults) {
-    if store.record_while(published, values.model.as_deref(), values.thinking) {
+    let sequence = store.next_sequence();
+    if store.record_ordered(
+        sequence,
+        published,
+        values.model.as_deref(),
+        values.thinking,
+    ) {
         let store = Arc::clone(store);
         smol::unblock(move || store.persist()).detach();
     }
