@@ -122,8 +122,10 @@ struct Recorded {
     unsaved: SavedDefaults,
     revision: u64,
     persisted: u64,
-    /// The newest sequence recorded; an older one is a stale choice.
-    newest: u64,
+    /// The newest sequence recorded for the model and for the thinking; an
+    /// older one is a stale choice of that field alone.
+    newest_model: u64,
+    newest_thinking: u64,
     /// Modification times of the model and prefs files as last read or written.
     stamp: FileStamp,
 }
@@ -160,7 +162,8 @@ impl DefaultsStore {
                 unsaved: SavedDefaults::default(),
                 revision: 0,
                 persisted: 0,
-                newest: 0,
+                newest_model: 0,
+                newest_thinking: 0,
                 stamp,
             }),
             writer: Mutex::new(()),
@@ -299,6 +302,37 @@ impl DefaultsStore {
         self.record_at(None, current, model, thinking)
     }
 
+    /// Records `values` for each field that has none saved yet, without
+    /// ordering them: a later choice of any root, whatever its sequence,
+    /// replaces them. For a root that changed only one field, so a first
+    /// save still leaves the other as it ran with it.
+    pub fn seed(&self, current: impl FnOnce() -> bool, values: &SavedDefaults) -> bool {
+        let mut recorded = self.recorded.lock_unpoisoned();
+        if !current() {
+            return false;
+        }
+        let model = values
+            .model
+            .as_ref()
+            .filter(|_| recorded.values.model.is_none());
+        let thinking = values
+            .thinking
+            .filter(|_| recorded.values.thinking.is_none());
+        if model.is_none() && thinking.is_none() {
+            return false;
+        }
+        if let Some(spec) = model {
+            recorded.unsaved.model = Some(spec.clone());
+            recorded.values.model = Some(spec.clone());
+        }
+        if thinking.is_some() {
+            recorded.unsaved.thinking = thinking;
+            recorded.values.thinking = thinking;
+        }
+        recorded.revision += 1;
+        true
+    }
+
     /// The order of the next choice. Taken where the choice is committed, so
     /// a save that runs later still carries the position it was made at.
     pub fn next_sequence(&self) -> u64 {
@@ -328,15 +362,22 @@ impl DefaultsStore {
             return false;
         }
         let mut recorded = self.recorded.lock_unpoisoned();
-        if !current() || sequence.is_some_and(|sequence| sequence < recorded.newest) {
+        if !current() {
             return false;
         }
-        recorded.newest = recorded.newest.max(sequence.unwrap_or_default());
+        let model = model.filter(|_| sequence.is_none_or(|order| order >= recorded.newest_model));
+        let thinking =
+            thinking.filter(|_| sequence.is_none_or(|order| order >= recorded.newest_thinking));
+        if model.is_none() && thinking.is_none() {
+            return false;
+        }
         if let Some(spec) = model {
+            recorded.newest_model = recorded.newest_model.max(sequence.unwrap_or_default());
             recorded.unsaved.model = Some(spec.to_owned());
             recorded.values.model = Some(spec.to_owned());
         }
         if thinking.is_some() {
+            recorded.newest_thinking = recorded.newest_thinking.max(sequence.unwrap_or_default());
             recorded.unsaved.thinking = thinking;
             recorded.values.thinking = thinking;
         }
@@ -1168,5 +1209,39 @@ mod tests {
     #[test_case(RETRY_CAP, RETRY_CAP ; "stays_at_the_cap")]
     fn the_retry_delay_grows_to_a_cap(delay: Duration, expected: Duration) {
         assert_eq!(next_delay(delay), expected);
+    }
+
+    #[test]
+    fn a_record_of_one_field_does_not_order_the_other() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(other_process(&directory));
+        let model_change = store.next_sequence();
+        let thinking_change = store.next_sequence();
+        assert!(store.record_ordered(thinking_change, || true, None, Some(HIGH)));
+        assert!(store.record_ordered(model_change, || true, Some(FIRST), None));
+        store.persist().unwrap();
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(other_process(&directory).current(), pair(FIRST, HIGH));
+    }
+
+    #[test]
+    fn an_older_model_record_loses_to_a_newer_model_record() {
+        let (_directory, store) = store();
+        let older = store.next_sequence();
+        let newer = store.next_sequence();
+        assert!(store.record_ordered(newer, || true, Some(SECOND), None));
+        assert!(!store.record_ordered(older, || true, Some(FIRST), None));
+        assert_eq!(store.current().model.as_deref(), Some(SECOND));
+    }
+
+    #[test]
+    fn a_seeded_field_is_replaced_by_any_later_choice_of_it() {
+        let (_directory, store) = store();
+        let choice = store.next_sequence();
+        let running = pair(SECOND, LOW);
+        assert!(store.seed(|| true, &running));
+        assert!(store.record_ordered(choice, || true, Some(FIRST), None));
+        assert!(!store.seed(|| true, &running));
+        assert_eq!(store.current(), pair(FIRST, LOW));
     }
 }

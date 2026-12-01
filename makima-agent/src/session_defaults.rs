@@ -93,15 +93,39 @@ pub(crate) fn follow_root(
     root.follow_config(move |opening| {
         let mut last = opening.map(saved_values);
         if save_opening && let Some(values) = &last {
-            save(&store, &published, values);
+            save(
+                &store,
+                &published,
+                values.model.as_deref(),
+                values.thinking,
+                None,
+            );
         }
         Box::new(move |config: &EffectiveAgentConfig| {
             if !published() {
                 return false;
             }
             let observed = saved_values(config);
-            if last.as_ref().map_or(save_opening, |last| *last != observed) {
-                save(&store, &published, &observed);
+            match &last {
+                Some(last) => {
+                    let model = (last.model != observed.model)
+                        .then_some(observed.model.as_deref())
+                        .flatten();
+                    let thinking = (last.thinking != observed.thinking)
+                        .then_some(observed.thinking)
+                        .flatten();
+                    save(&store, &published, model, thinking, Some(&observed));
+                }
+                None if save_opening => {
+                    save(
+                        &store,
+                        &published,
+                        observed.model.as_deref(),
+                        observed.thinking,
+                        None,
+                    );
+                }
+                None => {}
             }
             last = Some(observed);
             true
@@ -139,15 +163,20 @@ pub fn reselect_thinking(
 }
 
 /// Records only while `published` holds, checked under the store's own lock,
-/// so a replaced root cannot record after its replacement did.
-fn save(store: &Arc<DefaultsStore>, published: &impl Fn() -> bool, values: &SavedDefaults) {
+/// so a replaced root cannot record after its replacement did, and only the
+/// fields given, so a change of one never orders the other. The fields it did
+/// not change are left as `running` has them where nothing is saved yet.
+fn save(
+    store: &Arc<DefaultsStore>,
+    published: &impl Fn() -> bool,
+    model: Option<&str>,
+    thinking: Option<StoredThinking>,
+    running: Option<&SavedDefaults>,
+) {
     let sequence = store.next_sequence();
-    if store.record_ordered(
-        sequence,
-        published,
-        values.model.as_deref(),
-        values.thinking,
-    ) {
+    let changed = model.is_some() || thinking.is_some();
+    let seeded = changed && running.is_some_and(|running| store.seed(published, running));
+    if store.record_ordered(sequence, published, model, thinking) || seeded {
         let store = Arc::clone(store);
         smol::unblock(move || store.persist()).detach();
     }
