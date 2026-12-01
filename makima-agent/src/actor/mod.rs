@@ -1653,7 +1653,7 @@ fn retire_and_publish(
                 ticket.peek_result()
             })
             .map(|result| record_terminal(inner, result));
-        let staged = terminal.as_ref().is_some_and(Result::is_ok);
+        let staged = matches!(terminal, Some(Ok(Some(_))));
         let registered_sender = ticket
             .as_ref()
             .and_then(|ticket| ticket.output().take_terminal_sender());
@@ -1688,7 +1688,7 @@ fn retire_and_publish(
                 } else {
                     if let Some(journal) = &inner.journal {
                         journal.set_checkpoint_error(None);
-                        if staged {
+                        if staged && journal.terminal_published(inner.agent_id, turn_id) {
                             journal.clear_admission_error(inner.agent_id, turn_id);
                         }
                     }
@@ -1705,7 +1705,7 @@ fn retire_and_publish(
                     replace_terminal_outcome(&inner, ticket.as_ref(), &outcome);
                     outcome
                 } else {
-                    if staged {
+                    if staged && journal.terminal_published(inner.agent_id, turn_id) {
                         journal.clear_admission_error(inner.agent_id, turn_id);
                     }
                     outcome

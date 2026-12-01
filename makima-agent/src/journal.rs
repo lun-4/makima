@@ -1346,6 +1346,14 @@ impl SessionJournal {
         self.lock().admission_errors.insert((agent, turn), error);
     }
 
+    /// Whether this turn's terminal record reached the published prefix.
+    pub(crate) fn terminal_published(&self, agent: AgentId, turn: TurnId) -> bool {
+        self.lock().ready.state.iter().rev().any(|record| {
+            record.agent == Some(agent)
+                && matches!(&record.change, StateChange::Turn { turn: saved, .. } if *saved == turn)
+        })
+    }
+
     pub(crate) fn clear_admission_error(&self, agent: AgentId, turn: TurnId) {
         self.lock().admission_errors.remove(&(agent, turn));
     }

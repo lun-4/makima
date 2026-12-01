@@ -340,6 +340,12 @@ impl StoredScopeState {
         self.input_held && *origin == StoredTurnOrigin::User
     }
 
+    /// Whether a restored agent has any queued work, including input held
+    /// for the user, which a live actor must own so it can be cancelled.
+    pub fn has_restorable_work(&self) -> bool {
+        !self.compacts.is_empty() || !self.admitted.is_empty()
+    }
+
     /// Whether restoring this scope has work to run without waiting for the user.
     pub fn has_pending_continuation(&self) -> bool {
         !self.compacts.is_empty()

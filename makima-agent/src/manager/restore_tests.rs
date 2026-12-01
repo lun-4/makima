@@ -26,8 +26,7 @@ use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::id::MakimaId;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
-    StoredCancellationReason, StoredDelivery, StoredDeliveryOp, StoredModeCeiling,
-    StoredOffloadRef, StoredTurnOrigin, StoredTurnStatus,
+    StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredTurnOrigin,
 };
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
@@ -2664,61 +2663,6 @@ fn suppressed_root_continuations_settle_queued_compacts() {
     assert_eq!(manager.suppress_root_continuations().unwrap(), 0);
     assert_eq!(queued_compacts(&journal, id), 0);
     assert!(manager.pending_continuation_agents().unwrap().is_empty());
-}
-
-#[test]
-fn dormant_held_turn_cancels_without_waking() {
-    smol::block_on(async {
-        let records = records();
-        let id = records[0].id;
-        let journal = journal(&records);
-        let turn = TurnId::generate();
-        journal
-            .commit(JournalCommit {
-                changes: [
-                    StateChange::Admitted {
-                        turn,
-                        origin: StoredTurnOrigin::User,
-                    },
-                    StateChange::InputHold { held: true },
-                ]
-                .into_iter()
-                .map(|change| JournalChange {
-                    agent: Some(id),
-                    generation: 0,
-                    change,
-                })
-                .collect(),
-                ..Default::default()
-            })
-            .unwrap();
-        let manager = restore(&journal, AgentLimits::default()).unwrap();
-        manager
-            .cancel_turn(id, turn, crate::TurnCancellationReason::User)
-            .unwrap();
-        assert!(manager.actor(id).is_err());
-        journal.wait_terminal_conversion(id, turn).await.unwrap();
-        let view = journal.snapshot().fold().unwrap();
-        let scope = &view.scopes[&Some(id)];
-        assert!(scope.admitted.is_empty());
-        assert!(matches!(
-            scope
-                .results
-                .iter()
-                .find(|(saved, _)| *saved == turn)
-                .unwrap()
-                .1
-                .outcome
-                .status,
-            StoredTurnStatus::Cancelled {
-                reason: StoredCancellationReason::User
-            }
-        ));
-        assert!(matches!(
-            manager.cancel_turn(id, turn, crate::TurnCancellationReason::User),
-            Err(ManagerError::InactiveTurn { .. })
-        ));
-    });
 }
 
 #[test]

@@ -2502,7 +2502,7 @@ pub(crate) async fn wake_restored_children(lua: &Lua, root: AgentRef) {
                     && view
                         .scopes
                         .get(&Some(record.id))
-                        .is_some_and(|scope| scope.has_pending_continuation())
+                        .is_some_and(|scope| scope.has_restorable_work())
             })
             .collect();
         children.sort_by_key(|record| record.depth);

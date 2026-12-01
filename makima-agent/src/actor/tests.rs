@@ -130,6 +130,7 @@ pub(super) struct ScriptedBackend {
     preparation: Option<super::AdmissionPreparation>,
     readiness: Option<super::PreparedReadiness>,
     terminal_checkpoint: Option<super::TerminalCheckpoint>,
+    persist_turn_results: bool,
     hold_input: bool,
 }
 
@@ -176,6 +177,7 @@ impl ScriptedBackend {
             preparation: None,
             readiness: None,
             terminal_checkpoint: None,
+            persist_turn_results: true,
             hold_input: false,
         }
     }
@@ -838,6 +840,10 @@ impl ActorBackend for ScriptedBackend {
 
     fn terminal_checkpoint(&self) -> Option<super::TerminalCheckpoint> {
         self.terminal_checkpoint.clone()
+    }
+
+    fn persist_turn_results(&self) -> bool {
+        self.persist_turn_results
     }
 
     fn prepared_readiness(&self) -> Option<super::PreparedReadiness> {
@@ -6632,15 +6638,38 @@ fn compact_removed_while_suspension_drains_stays_removed() {
     });
 }
 
-#[test_case(true; "terminal_staged")]
-#[test_case(false; "terminal_refused")]
-fn admission_warning_clears_only_with_a_staged_terminal(staged: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum TerminalStaging {
+    Staged,
+    Refused,
+    Skipped,
+}
+
+#[test_case(TerminalStaging::Staged; "terminal_staged")]
+#[test_case(TerminalStaging::Refused; "terminal_refused")]
+#[test_case(TerminalStaging::Skipped; "terminal_not_persisted")]
+fn admission_warning_clears_only_with_a_staged_terminal(staging: TerminalStaging) {
     const RUNNING: &str = "running without a journaled admission";
     const ADMISSION_ERROR: &str = "admission was not journaled";
     smol::block_on(async {
         let gate = Gate::new();
         let mut backend = ScriptedBackend::gated(Arc::clone(&gate));
-        backend.terminal_checkpoint = Some(Arc::new(|_| Box::pin(async { Ok(()) })));
+        backend.persist_turn_results = staging != TerminalStaging::Skipped;
+        backend.terminal_checkpoint = Some(Arc::new(move |snapshot| {
+            Box::pin(async move {
+                match snapshot.journal {
+                    Some(journal) if staging == TerminalStaging::Staged => {
+                        journal
+                            .wait_terminal_conversion(
+                                snapshot.result.outcome.agent_id(),
+                                snapshot.result.outcome.turn_id(),
+                            )
+                            .await
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }));
         let (_manager, actor, journal) = journaled_root(backend).await;
         let agent = actor.agent_id();
         let running = actor
@@ -6649,14 +6678,14 @@ fn admission_warning_clears_only_with_a_staged_terminal(staged: bool) {
         until(|| turn_popped(&actor)).await;
         journal.set_admission_error(agent, running.turn_id(), ADMISSION_ERROR.into());
         let incarnation = journal.incarnation(agent);
-        if !staged {
+        if staging == TerminalStaging::Refused {
             journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
         }
         gate.open();
         running.wait().await;
         assert_eq!(
             journal.persistence_error(),
-            (!staged).then(|| ADMISSION_ERROR.to_owned())
+            (staging != TerminalStaging::Staged).then(|| ADMISSION_ERROR.to_owned())
         );
         journal.set_incarnation(agent, incarnation.reservation);
         actor.shutdown();

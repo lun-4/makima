@@ -2,6 +2,7 @@ use makima_agent::test_util::poll_until;
 mod common;
 
 use common::{RestartHost, TestSession};
+use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
     ActorLifecycle, AgentEvent, AgentId, AgentInput, TurnAdmissionOptions, TurnCancellationReason,
     TurnId, TurnOutcome, actor::ActorStatus,
@@ -15,7 +16,9 @@ use makima_providers::{
 use makima_storage::{
     StateDir,
     id::SessionRef,
-    session_state::{StateChange, StoredCancellationReason, StoredDoneReason, StoredTurnStatus},
+    session_state::{
+        StateChange, StoredCancellationReason, StoredDoneReason, StoredTurnOrigin, StoredTurnStatus,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -628,6 +631,84 @@ fn child_with_only_a_queued_compact_wakes_after_crash() {
         "settle reopened graph",
         host.manager.wait_settled(),
     ));
+    assert!(requests.is_empty());
+}
+
+#[test]
+fn child_with_only_held_input_wakes_and_cancels_after_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(tmp.path().into());
+    let mut session = TestSession::new(
+        &common::default_model().spec(),
+        tmp.path().to_str().unwrap(),
+    );
+    session.save(&state).unwrap();
+    let fs = Arc::new(InMemoryFs::new());
+    fs.seed(
+        &tmp.path().join("plugins").join(format!("{PLUGIN}.lua")),
+        SOURCE
+            .replace("__IDS_PATH__", &json!(tmp.path().join(IDS)).to_string())
+            .into_bytes(),
+    );
+    let (send, requests) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        requests: send,
+        calls: AtomicUsize::new(0),
+        first_stream_drop: None,
+    });
+    let host = RestartHost::open_with_provider(
+        tmp.path(),
+        session.id,
+        fs,
+        vec![PLUGIN.into()],
+        provider.clone(),
+    );
+    command(&host, "joined_parent");
+    let child: AgentId = ids(&host)["parent"].as_str().unwrap().parse().unwrap();
+    let turn = TurnId::generate();
+    host.manager
+        .journal()
+        .commit(JournalCommit {
+            changes: [
+                StateChange::Admitted {
+                    turn,
+                    origin: StoredTurnOrigin::User,
+                },
+                StateChange::InputHold { held: true },
+            ]
+            .into_iter()
+            .map(|change| JournalChange {
+                agent: Some(child),
+                generation: 0,
+                change,
+            })
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let host = host.crash_restart_host(tmp.path());
+    let actor = smol::block_on(common::bounded_at(
+        "held-only child wake after crash",
+        poll_until(RESTORED_REQUEST_TIMEOUT, || host.manager.actor(child).ok()),
+    ))
+    .unwrap();
+    assert!(actor.input_held());
+    let ticket = actor.turn_ticket(turn).unwrap();
+    host.manager
+        .cancel_turn(child, turn, TurnCancellationReason::User)
+        .unwrap();
+    assert!(matches!(
+        smol::block_on(common::bounded_at("held turn cancellation", ticket.wait())),
+        TurnOutcome::Cancelled {
+            reason: TurnCancellationReason::User,
+            ..
+        }
+    ));
+    smol::block_on(common::bounded_at(
+        "settle reopened graph",
+        host.manager.wait_settled(),
+    ));
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert!(requests.is_empty());
 }
 
