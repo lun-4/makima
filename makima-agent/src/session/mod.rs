@@ -51,7 +51,7 @@ impl ResetSeed {
 
     /// Starts on `model` (`None` keeps the carried one) and `thinking`, for
     /// a reset that takes the saved defaults. A model known not to think
-    /// starts with it off.
+    /// starts with thinking off, and one without fast support with fast off.
     pub fn with_defaults(
         mut self,
         model: Option<PreparedModel>,
@@ -63,6 +63,7 @@ impl ResetSeed {
                 settings.model = prepared.model;
                 settings.provider = prepared.provider;
             }
+            settings.fast &= settings.model.supports_fast();
             settings.thinking = thinking
                 .filter(|_| settings.model.supports_thinking() != Some(false))
                 .into();
@@ -98,4 +99,52 @@ pub async fn set_title(
         }])
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AgentMode, RunSettings};
+    use makima_providers::Model;
+    use makima_providers::model::FastSupport;
+    use makima_providers::provider::unconfigured;
+    use test_case::test_case;
+
+    const SPEC: &str = "anthropic/claude-opus-5";
+
+    fn model(fast: FastSupport) -> Model {
+        let mut model = Model::from_spec(SPEC).unwrap();
+        model.fast_support = Some(fast);
+        model
+    }
+
+    fn fast_seed() -> ResetSeed {
+        let settings = RunSettings {
+            provider: unconfigured(),
+            model: model(FastSupport::Supported),
+            fast: true,
+            workflow: false,
+            thinking: Default::default(),
+        };
+        let mut seed = ResetSeed::new(SPEC, Path::new("."));
+        seed.config = Some((
+            Arc::new(EffectiveAgentConfig::new(settings, AgentMode::Build)),
+            PermissionSnapshot::default(),
+        ));
+        seed
+    }
+
+    #[test_case(FastSupport::Supported, true ; "supported_keeps_fast")]
+    #[test_case(FastSupport::Unsupported, false ; "unsupported_clears_fast")]
+    fn with_defaults_keeps_fast_only_on_a_model_that_supports_it(
+        target: FastSupport,
+        expected: bool,
+    ) {
+        let prepared = PreparedModel {
+            model: model(target),
+            provider: unconfigured(),
+        };
+        let seed = fast_seed().with_defaults(Some(prepared), None);
+        assert_eq!(seed.config.unwrap().0.fast, expected);
+    }
 }

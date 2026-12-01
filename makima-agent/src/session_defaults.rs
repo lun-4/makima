@@ -82,7 +82,7 @@ fn saved_values(config: &EffectiveAgentConfig) -> SavedDefaults {
 ///
 /// Values are recorded in commit order under the actor lock and written off
 /// the executor by the store's single writer.
-pub(crate) fn follow_root(
+pub fn follow_root(
     storage: &StateDir,
     root: &AgentActorHandle,
     published: impl Fn() -> bool + Send + 'static,

@@ -2,8 +2,11 @@
 //! one store per state dir: reads come from memory, so a session opened right
 //! after a change sees it, and writes go through one writer that always
 //! persists the latest values, so an older change never lands after a newer
-//! one. A store with nothing of its own pending re-reads the files when
-//! another process changed them.
+//! one. A write decides from the files themselves, not from memory, and
+//! writes the model and thinking together, so a stale cache never makes a
+//! save look done and two processes never leave a pair neither chose. A store
+//! with nothing of its own pending re-reads the files when another process
+//! changed them.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,11 +15,14 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use makima_domain::LockExt;
+use thiserror::Error;
 use tracing::warn;
 
 use crate::model::{MODEL_FILE, persist_model, read_model};
 use crate::sessions::{PREFS_FILE, Prefs, StoredThinking, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
+
+pub const SUPERSEDED: &str = "another session changed the default thinking";
 
 pub const NOT_SAVED_PREFIX: &str = "default for new sessions not saved: ";
 
@@ -25,6 +31,14 @@ type FailureSink = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 static STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<DefaultsStore>>>> =
     LazyLock::new(Mutex::default);
+
+#[derive(Debug, Error)]
+pub enum ConfirmError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("{SUPERSEDED}")]
+    Superseded,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedDefaults {
@@ -35,13 +49,17 @@ pub struct SavedDefaults {
 pub struct DefaultsStore {
     dir: StateDir,
     recorded: Mutex<Recorded>,
-    /// What is on disk; held across a write, so writers run one at a time.
-    written: Mutex<SavedDefaults>,
+    /// Held across a write, so writers run one at a time.
+    writer: Mutex<()>,
     failure_sinks: Mutex<Vec<FailureSink>>,
 }
 
 struct Recorded {
+    /// What new sessions start from: the files as last read or written, with
+    /// `unsaved` on top.
     values: SavedDefaults,
+    /// What this process recorded and has not yet written.
+    unsaved: SavedDefaults,
     revision: u64,
     persisted: u64,
     /// Modification times of the model and prefs files as last read or written.
@@ -67,12 +85,13 @@ impl DefaultsStore {
         Self {
             dir,
             recorded: Mutex::new(Recorded {
-                values: values.clone(),
+                values,
+                unsaved: SavedDefaults::default(),
                 revision: 0,
                 persisted: 0,
                 stamp,
             }),
-            written: Mutex::new(values),
+            writer: Mutex::new(()),
             failure_sinks: Mutex::default(),
         }
     }
@@ -101,30 +120,31 @@ impl DefaultsStore {
                 return recorded.values.clone();
             }
         }
-        let mut written = self.written.lock_unpoisoned();
+        let _writer = self.writer.lock_unpoisoned();
         let mut recorded = self.recorded.lock_unpoisoned();
         let stamp = Self::stamp(&self.dir);
         if recorded.persisted == recorded.revision && recorded.stamp != stamp {
             recorded.values = Self::read(&self.dir);
             recorded.stamp = stamp;
-            written.clone_from(&recorded.values);
         }
         recorded.values.clone()
     }
 
-    /// Records new values in memory (`None` keeps the saved one) and returns
-    /// whether that changed anything, so a write is due.
+    /// Records new values in memory (`None` leaves that one as it is on disk)
+    /// and returns whether a write is due. A value equal to the cached one
+    /// still counts: the files may have changed since, and the writer checks
+    /// them.
     pub fn record(&self, model: Option<&str>, thinking: Option<StoredThinking>) -> bool {
-        let mut recorded = self.recorded.lock_unpoisoned();
-        let model = model.filter(|spec| recorded.values.model.as_deref() != Some(*spec));
-        let thinking = thinking.filter(|level| recorded.values.thinking != Some(*level));
         if model.is_none() && thinking.is_none() {
             return false;
         }
+        let mut recorded = self.recorded.lock_unpoisoned();
         if let Some(spec) = model {
+            recorded.unsaved.model = Some(spec.to_owned());
             recorded.values.model = Some(spec.to_owned());
         }
         if thinking.is_some() {
+            recorded.unsaved.thinking = thinking;
             recorded.values.thinking = thinking;
         }
         recorded.revision += 1;
@@ -141,50 +161,71 @@ impl DefaultsStore {
         self.persist()
     }
 
-    /// Writes the latest recorded values unless they are on disk already.
-    /// Blocking: async callers run it on a blocking thread.
+    /// Waits for what is recorded to be written, then reports whether
+    /// `level` is the saved thinking: the root's own commit recorded it, and
+    /// a later commit by another root, or another process, may have replaced
+    /// it. Nothing is recorded here, so it cannot overwrite a newer choice.
+    pub fn confirm_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
+        self.persist()?;
+        if self.current().thinking == Some(level) {
+            Ok(())
+        } else {
+            Err(ConfirmError::Superseded)
+        }
+    }
+
+    /// Writes what is recorded, unless the files hold it already. The files
+    /// are read under the writer, and model and thinking are written
+    /// together when they differ from them. Blocking: async callers run it
+    /// on a blocking thread.
     pub fn persist(&self) -> Result<(), StorageError> {
-        let mut written = self.written.lock_unpoisoned();
-        let (target, revision) = {
+        let _writer = self.writer.lock_unpoisoned();
+        let (unsaved, revision) = {
             let recorded = self.recorded.lock_unpoisoned();
             if recorded.persisted == recorded.revision {
                 return Ok(());
             }
-            (recorded.values.clone(), recorded.revision)
+            (recorded.unsaved.clone(), recorded.revision)
         };
-        let result = self.write(&mut written, &target);
-        match &result {
-            Ok(()) => {
+        let stamp = Self::stamp(&self.dir);
+        let on_disk = Self::read(&self.dir);
+        let target = SavedDefaults {
+            model: unsaved.model.or_else(|| on_disk.model.clone()),
+            thinking: unsaved.thinking.or(on_disk.thinking),
+        };
+        let written = if target == on_disk {
+            Ok(stamp)
+        } else {
+            self.write(&target).map(|()| Self::stamp(&self.dir))
+        };
+        match written {
+            Ok(stamp) => {
                 let mut recorded = self.recorded.lock_unpoisoned();
-                recorded.persisted = revision;
-                recorded.stamp = Self::stamp(&self.dir);
+                recorded.stamp = stamp;
+                if recorded.revision == revision {
+                    recorded.values = target;
+                    recorded.unsaved = SavedDefaults::default();
+                    recorded.persisted = revision;
+                }
+                Ok(())
             }
-            Err(error) => self.report(error),
+            Err(error) => {
+                self.report(&error);
+                Err(error)
+            }
         }
-        result
     }
 
-    fn write(
-        &self,
-        written: &mut SavedDefaults,
-        target: &SavedDefaults,
-    ) -> Result<(), StorageError> {
-        if let Some(spec) = target.model.as_deref()
-            && written.model.as_deref() != Some(spec)
-        {
+    fn write(&self, target: &SavedDefaults) -> Result<(), StorageError> {
+        if let Some(spec) = target.model.as_deref() {
             persist_model(&self.dir, spec)?;
-            written.model = target.model.clone();
         }
-        if written.thinking != target.thinking {
-            write_prefs(
-                &self.dir,
-                &Prefs {
-                    default_thinking: target.thinking,
-                },
-            )?;
-            written.thinking = target.thinking;
-        }
-        Ok(())
+        write_prefs(
+            &self.dir,
+            &Prefs {
+                default_thinking: target.thinking,
+            },
+        )
     }
 
     /// Routes every later failed write to `sink` too, while it returns true.
@@ -237,21 +278,75 @@ mod tests {
         DefaultsStore::read(&StateDir::from_path(directory.path().to_path_buf()))
     }
 
+    const LOW: StoredThinking = StoredThinking::Effort { level: Effort::Low };
+
+    fn external_write(directory: &TempDir, model: &str, thinking: StoredThinking) {
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        persist_model(&dir, model).unwrap();
+        write_prefs(
+            &dir,
+            &Prefs {
+                default_thinking: Some(thinking),
+            },
+        )
+        .unwrap();
+    }
+
+    fn pair(model: &str, thinking: StoredThinking) -> SavedDefaults {
+        SavedDefaults {
+            model: Some(model.into()),
+            thinking: Some(thinking),
+        }
+    }
+
     #[test]
-    fn unchanged_values_do_no_io() {
+    fn a_save_equal_to_the_stale_cache_still_reaches_the_files() {
         let (directory, store) = store();
         store.save(Some(FIRST), Some(HIGH)).unwrap();
-        fs::remove_file(directory.path().join(MODEL_FILE)).unwrap();
-        assert!(!store.record(Some(FIRST), Some(HIGH)));
+        external_write(&directory, FIRST, LOW);
+        store.save(None, Some(HIGH)).unwrap();
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(store.current(), pair(FIRST, HIGH));
+    }
+
+    #[test]
+    fn a_partial_save_keeps_the_value_another_process_wrote() {
+        let (directory, store) = store();
+        store.save(Some(FIRST), Some(LOW)).unwrap();
+        external_write(&directory, SECOND, LOW);
+        store.save(None, Some(HIGH)).unwrap();
+        assert_eq!(on_disk(&directory), pair(SECOND, HIGH));
+        assert_eq!(store.current(), pair(SECOND, HIGH));
+    }
+
+    #[test]
+    fn a_saved_pair_replaces_the_pair_another_process_wrote() {
+        let (directory, store) = store();
+        store.save(Some(FIRST), Some(LOW)).unwrap();
+        store.record(Some(FIRST), Some(HIGH));
+        external_write(&directory, SECOND, LOW);
         store.persist().unwrap();
-        assert!(!directory.path().join(MODEL_FILE).exists());
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+    }
+
+    #[test]
+    fn confirming_reports_a_level_another_process_replaced() {
+        let (directory, store) = store();
+        store.record(None, Some(HIGH));
+        store.confirm_thinking(HIGH).unwrap();
+        external_write(&directory, FIRST, LOW);
+        assert!(matches!(
+            store.confirm_thinking(HIGH),
+            Err(ConfirmError::Superseded)
+        ));
+        assert_eq!(on_disk(&directory), pair(FIRST, LOW));
     }
 
     #[test]
     fn a_write_in_flight_never_lands_an_older_value_last() {
         let (directory, store) = store();
         store.record(Some(FIRST), Some(StoredThinking::Off));
-        let in_flight = store.written.lock_unpoisoned();
+        let in_flight = store.writer.lock_unpoisoned();
         let older = thread::spawn({
             let store = Arc::clone(&store);
             move || store.persist()

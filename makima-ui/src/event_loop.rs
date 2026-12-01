@@ -14,7 +14,7 @@ use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -169,6 +169,9 @@ const LOCK_UNAVAILABLE_REPLACEMENT_ERR: &str =
     "session lock ownership is unavailable; replacement is disabled";
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Sessions this process published as a tab, kept across plugin reloads, so
+/// bringing one back is a tab switch and not a resume.
+static OPENED_SESSIONS: LazyLock<Mutex<HashSet<MakimaId>>> = LazyLock::new(Mutex::default);
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
@@ -829,6 +832,9 @@ impl PreparedSessionRuntime {
             Ok(session) => session,
             Err(error) => return Err((error.to_string(), session_lock)),
         };
+        OPENED_SESSIONS
+            .lock_unpoisoned()
+            .insert(session.session_id.id());
         if let Some(provider) = self.provider {
             startup_model_slot.install(provider.model, provider.provider);
         }
@@ -1120,9 +1126,6 @@ struct SpawnCtx {
     command_runtime: Arc<CommandRuntime>,
     model_capabilities: Arc<ModelCapabilityCache>,
     trust_question: Option<TrustQuestion>,
-    /// Sessions this process opened as a tab, so bringing one back is a tab
-    /// switch and not a resume.
-    opened_sessions: Arc<Mutex<HashSet<MakimaId>>>,
 }
 
 struct UiSessionServices;
@@ -1288,7 +1291,7 @@ impl SpawnCtx {
         options.file_write_locks = Some(Arc::clone(&self.file_write_locks));
         let initial_wd = PathBuf::from(&session.cwd);
         let session_id = session.id;
-        options.reopened |= self.opened_sessions.lock_unpoisoned().contains(&session_id);
+        options.reopened = OPENED_SESSIONS.lock_unpoisoned().contains(&session_id);
         // A new tab can be seeded from its focused tab rather than the startup model.
         let model = if !session.checkpoint_required() {
             supplied_model.inspect(|model| session.model = model.spec())
@@ -1345,7 +1348,6 @@ impl SpawnCtx {
             },
             options,
         ))?;
-        self.opened_sessions.lock_unpoisoned().insert(session_id);
         let root = prepared.session().root();
         let actor = root.actor()?;
         let config_commits = actor.subscribe_config_commits();
@@ -1488,7 +1490,21 @@ enum InternalEvent {
         session: Box<AppSession>,
         result: Result<PreparedProvider, (Arc<str>, ConfigChangeError)>,
     },
+    /// A blank tab's provider finished preparing off the loop; see
+    /// [`EventLoop::prepare_new_tab`].
+    NewTabPrepared {
+        session: Box<AppSession>,
+        tab: NewTab,
+        result: Result<PreparedProvider, ConfigChangeError>,
+    },
     SessionHeartbeat(u64),
+}
+
+/// What a `makima.session.new` call asked for, answered once the tab is open.
+struct NewTab {
+    prompt: Option<String>,
+    focus: bool,
+    reply: flume::Sender<UiReply>,
 }
 
 enum WakeOperation {
@@ -1845,7 +1861,6 @@ impl<'t> EventLoop<'t> {
             command_runtime,
             model_capabilities,
             trust_question,
-            opened_sessions: Arc::default(),
         };
 
         let (sessions, reloading) = match sessions {
@@ -1868,7 +1883,6 @@ impl<'t> EventLoop<'t> {
                     None,
                     PrepareOptions {
                         expected_cwd: (!reloading).then(|| ctx.workspace_cwd.clone()),
-                        reopened: reloading,
                         ..Default::default()
                     },
                     Some(Arc::clone(&pending)),
@@ -2397,6 +2411,11 @@ impl<'t> EventLoop<'t> {
                 session,
                 result,
             } => self.complete_bring_up(target, *session, result),
+            InternalEvent::NewTabPrepared {
+                session,
+                tab,
+                result,
+            } => self.complete_new_tab(*session, tab, result),
             InternalEvent::RewindCommitted {
                 runtime,
                 agent,
@@ -3358,25 +3377,21 @@ impl<'t> EventLoop<'t> {
                 let _ = reply_tx.send(reply);
             }
             SessionRequest::New { prompt, focus } => {
-                let mut runtime = match self.spawn_blank_runtime() {
-                    Ok(runtime) => runtime,
-                    Err(error) => {
-                        let _ = reply_tx.send(Err(error.to_string()));
-                        return;
-                    }
+                let tab = NewTab {
+                    prompt,
+                    focus,
+                    reply: reply_tx,
                 };
-                if let Some(prompt) = prompt
-                    && let Err(error) = runtime.submit_text(prompt)
-                {
-                    self.discard_rejected_runtime(runtime, error, reply_tx);
-                    return;
+                let (session, provider) = self.blank_seed();
+                if provider.is_none() && session.model != self.ctx.model_slot.load().model.spec() {
+                    return self.prepare_new_tab(session, tab);
                 }
-                let idx = self.push_runtime(runtime);
-                let id = self.sessions[idx].id();
-                if focus {
-                    self.set_focused(idx);
+                match self.ctx.spawn_runtime_with_provider(session, provider) {
+                    Ok(runtime) => self.finish_new_tab(runtime, tab),
+                    Err(error) => {
+                        let _ = tab.reply.send(Err(error.to_string()));
+                    }
                 }
-                let _ = reply_tx.send(Ok(json!(id)));
             }
             SessionRequest::Focus { id } => match parse_session_id(&id) {
                 Ok(id) => self.focus_session(id, reply_tx),
@@ -3513,20 +3528,15 @@ impl<'t> EventLoop<'t> {
 
     /// A blank tab starts on the saved default model, reusing the provider of
     /// a tab already on it (the focused one first); without a usable saved
-    /// default it takes the focused tab's model.
-    fn spawn_blank_runtime(&self) -> Result<SessionRuntime> {
+    /// default it takes the focused tab's model. No provider means none is
+    /// prepared for that model yet.
+    fn blank_seed(&self) -> (AppSession, Option<PreparedProvider>) {
         let cwd = &self.ctx.workspace_cwd;
-        let saved = session_defaults::saved_model(
-            &self.ctx.storage,
-            &self.ctx.providers,
-            &self.ctx.model_policy,
-        )
-        .map(|model| model.spec());
         let from_slot = |slot: &ProviderSlot| {
             let (session, provider) = new_session_from_slot(slot, cwd);
             (session, Some(provider))
         };
-        let (session, provider) = match saved {
+        match self.ctx.saved_model().map(|model| model.spec()) {
             None => from_slot(self.focused_model_slot()),
             Some(spec) => iter::once(self.focused_model_slot())
                 .chain(self.sessions.iter().map(|rt| &rt.model_slot))
@@ -3536,8 +3546,70 @@ impl<'t> EventLoop<'t> {
                     || (AppSession::new(&spec, cwd), None),
                     |slot| from_slot(slot),
                 ),
-        };
+        }
+    }
+
+    fn spawn_blank_runtime(&self) -> Result<SessionRuntime> {
+        let (session, provider) = self.blank_seed();
         self.ctx.spawn_runtime_with_provider(session, provider)
+    }
+
+    /// Prepares the provider of a blank tab's model off the loop, which keeps
+    /// rendering and taking input meanwhile, then opens the tab.
+    fn prepare_new_tab(&self, session: AppSession, tab: NewTab) {
+        let spec = Arc::<str>::from(session.model.as_str());
+        let prepare = Arc::clone(&self.ctx.prepare_provider);
+        let internal_tx = self.internal_tx.clone();
+        smol::spawn(async move {
+            let result = prepare(spec).await;
+            let _ = internal_tx.send(InternalEvent::NewTabPrepared {
+                session: Box::new(session),
+                tab,
+                result,
+            });
+        })
+        .detach();
+    }
+
+    fn complete_new_tab(
+        &mut self,
+        session: AppSession,
+        tab: NewTab,
+        result: Result<PreparedProvider, ConfigChangeError>,
+    ) {
+        let runtime = result
+            .map_err(|error| error.to_string())
+            .and_then(|provider| {
+                self.ctx
+                    .spawn_runtime_with_provider(session, Some(provider))
+                    .map_err(|error| error.to_string())
+            });
+        match runtime {
+            Ok(runtime) => self.finish_new_tab(runtime, tab),
+            Err(error) => {
+                let _ = tab.reply.send(Err(error));
+            }
+        }
+    }
+
+    fn finish_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab) {
+        let NewTab {
+            prompt,
+            focus,
+            reply,
+        } = tab;
+        if let Some(prompt) = prompt
+            && let Err(error) = runtime.submit_text(prompt)
+        {
+            self.discard_rejected_runtime(runtime, error, reply);
+            return;
+        }
+        let idx = self.push_runtime(runtime);
+        let id = self.sessions[idx].id();
+        if focus {
+            self.set_focused(idx);
+        }
+        let _ = reply.send(Ok(json!(id)));
     }
 
     fn push_runtime(&mut self, rt: SessionRuntime) -> usize {
@@ -7479,7 +7551,6 @@ end })
                 command_runtime,
                 model_capabilities: ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {}),
                 trust_question: None,
-                opened_sessions: Arc::default(),
             };
             Self {
                 _temp_dir: temp_dir,
@@ -9718,6 +9789,70 @@ end })
             focus(event_loop);
             assert!(event_loop.position(stored.id).is_some());
             assert_eq!(store.current(), elsewhere);
+        });
+    }
+
+    #[test]
+    fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
+        with_event_loop(|event_loop| {
+            let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+            event_loop.ctx.prepare_provider = prepare;
+            DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            event_loop.handle_session_request(
+                SessionRequest::New {
+                    prompt: None,
+                    focus: true,
+                },
+                reply_tx,
+            );
+            started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+            let _ = event_loop.tick();
+            assert!(reply_rx.is_empty());
+            assert_eq!(event_loop.sessions.len(), 1);
+
+            release.send(()).unwrap();
+            pump_until(event_loop, |_| !reply_rx.is_empty());
+            reply_rx.try_recv().unwrap().unwrap();
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(event_loop.focused, 1);
+            assert_eq!(
+                event_loop.sessions[1].app.root_config().model.spec(),
+                PREPARED_MODEL
+            );
+        });
+    }
+
+    #[test]
+    fn a_failed_publication_does_not_make_the_retry_a_reopen() {
+        const FAILURE: &str = "publication failed";
+        with_event_loop(|event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+            stored.bind_root_id(AgentId::generate()).unwrap();
+            stored
+                .resolve_legacy_mode(
+                    ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
+                )
+                .unwrap();
+            stored.push_message(Message::user(STARTUP_PROMPT.into()));
+            stored.save(&storage).unwrap();
+            let ctx = event_loop.ctx.clone();
+            let mut failing = ctx
+                .prepare_runtime(AppSession::load(stored.id, &storage).unwrap())
+                .unwrap();
+            failing.before_publish = Some(Box::new(|| Err(FAILURE.into())));
+            assert!(failing.activate(&ctx.model_slot, None).is_err());
+            assert!(!OPENED_SESSIONS.lock_unpoisoned().contains(&stored.id));
+
+            let runtime = ctx
+                .prepare_runtime(AppSession::load(stored.id, &storage).unwrap())
+                .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
+                .unwrap();
+            assert!(OPENED_SESSIONS.lock_unpoisoned().contains(&stored.id));
+            let store = DefaultsStore::shared(&storage);
+            assert_eq!(store.current().model.as_deref(), Some(PREPARED_MODEL));
+            drop(runtime);
         });
     }
 

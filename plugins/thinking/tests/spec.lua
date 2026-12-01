@@ -21,8 +21,9 @@ local function selector(events, target)
     info = makima.model.info,
     levels = makima.model.thinking_levels,
     default = makima.session.set_default_thinking,
+    confirm = makima.session.confirm_default_thinking,
   }
-  local command, committed, saved, flashed, closed
+  local command, committed, saved, flashed, closed, explicit
   makima.api.register_command = function(spec)
     command = spec.handler
   end
@@ -33,13 +34,18 @@ local function selector(events, target)
   makima.model.thinking_levels = function()
     return { "off", "low", "high" }
   end
-  makima.session.set_default_thinking = function(level)
+  local function save(level)
     if target.save_err then
       return nil, target.save_err
     end
     saved = level
     return { mode = level }
   end
+  makima.session.set_default_thinking = function(level)
+    explicit = true
+    return save(level)
+  end
+  makima.session.confirm_default_thinking = save
   makima.agent.root = function()
     return {
       id = function()
@@ -73,7 +79,7 @@ local function selector(events, target)
       return target.child and CHILD_ID or ROOT_ID
     end,
     config = function()
-      return { model = { spec = "fixture", thinking = "low" } }
+      return { model = { spec = "fixture", thinking = target.previous or "low" } }
     end,
     set_model = function(_, _, patch)
       committed = patch.thinking
@@ -92,9 +98,10 @@ local function selector(events, target)
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
   makima.model.info, makima.model.thinking_levels = originals.info, originals.levels
   makima.session.set_default_thinking = originals.default
+  makima.session.confirm_default_thinking = originals.confirm
   makima.agent.root = originals.root
   assert(ok, tostring(err))
-  return committed, saved, closed, flashed
+  return committed, saved, closed, flashed, explicit
 end
 
 case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
@@ -142,3 +149,15 @@ case("keyboard_and_footer_submit_keep_current_selection", function()
 end)
 
 th.report()
+
+case("a_changed_level_is_saved_by_the_commit_not_replayed", function()
+  local _, _, _, _, explicit = selector(CLICK_HIGH)
+  eq(explicit, nil)
+end)
+
+case("reselecting_the_current_level_saves_it_explicitly", function()
+  local _, saved, _, flashed, explicit = selector(CLICK_HIGH, { previous = "high" })
+  eq(saved, "high")
+  eq(explicit, true)
+  eq(flashed, "Thinking: high (default for new sessions)")
+end)

@@ -2935,6 +2935,12 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             .load_source(PLUGIN, include_str!("../../plugins/thinking/init.lua"))
             .unwrap();
         let flashes = target._host.ui_action_rx();
+        makima_agent::session_defaults::follow_root(
+            &StateDir::from_path(target._state_dir.path().to_path_buf()),
+            &target.manager.root().unwrap().actor().unwrap(),
+            || true,
+            false,
+        );
         assert_eq!(
             run_command(&target._host.command_registry(), "/thinking low", 0, None)
                 .recv_timeout(TEST_TIMEOUT)

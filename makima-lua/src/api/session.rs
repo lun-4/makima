@@ -290,6 +290,35 @@ async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> 
     Ok((Some(reply), None))
 }
 
+/// Waits for the default thinking recorded so far to be on disk and answers
+/// whether `mode` is the saved default. Changing the main agent's thinking
+/// records it as the default in the same commit; this reports that save's
+/// outcome without recording again, so it cannot overwrite a newer choice
+/// another agent or process made since. It errors when that choice replaced
+/// `mode`. Print saves nothing, so there it returns an error.
+///
+/// @param mode string The thinking setting that was just applied.
+/// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
+/// @example
+/// local _, err = makima.session.confirm_default_thinking("medium")
+#[lua_fn]
+async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+    if crate::runtime::in_delegated_tool(&lua) {
+        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+    }
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
+    if lua.app_data_ref::<NoPreferences>().is_some() {
+        return Ok(err_pair(NO_PREFERENCES_ERR));
+    }
+    let thinking = try_pair!(parse_thinking(mode.trim()));
+    let state_dir = try_pair!(host_state_dir(&lua));
+    let store = DefaultsStore::shared(&state_dir);
+    try_pair!(smol::unblock(move || store.confirm_thinking(thinking.into())).await);
+    let reply = lua.create_table()?;
+    reply.set("mode", thinking.to_string())?;
+    Ok((Some(reply), None))
+}
+
 /// Delegated tools may change only the session their turn belongs to.
 fn delegated_tool_denial(lua: &Lua, session: MakimaId) -> Option<&'static str> {
     let tool = crate::runtime::delegated_tool(lua)?;
@@ -308,7 +337,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking]
 }
 
 #[cfg(test)]
@@ -325,7 +354,8 @@ mod tests {
     };
     use makima_storage::StateDir;
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
-    use makima_storage::sessions::read_prefs;
+    use makima_storage::defaults::SUPERSEDED;
+    use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
     use mlua::Value;
     use serde_json::json;
     use test_case::test_case;
@@ -380,6 +410,34 @@ mod tests {
         assert_eq!(error.is_some(), blocked);
         let on_disk = read_prefs(&StateDir::from_path(directory.path().to_path_buf()));
         assert_eq!(on_disk.default_thinking.is_some(), !blocked);
+    }
+
+    #[test]
+    fn confirm_default_thinking_reports_a_level_another_process_replaced() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let lua = lua_with_session(None);
+        lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
+        let confirm = |lua: &Lua| -> Option<String> {
+            let (_, error): (Option<Table>, Option<String>) = smol::block_on(
+                lua.load("return session.confirm_default_thinking('high')")
+                    .eval_async(),
+            )
+            .unwrap();
+            error
+        };
+        DefaultsStore::shared(&dir)
+            .save(None, Some(parse_thinking("high").unwrap().into()))
+            .unwrap();
+        assert_eq!(confirm(&lua), None);
+        write_prefs(
+            &dir,
+            &Prefs {
+                default_thinking: Some(parse_thinking("low").unwrap().into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(confirm(&lua).as_deref(), Some(SUPERSEDED));
     }
 
     #[test]

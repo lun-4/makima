@@ -4938,6 +4938,33 @@ leaves the saved default alone.
 makima.session.set_default_thinking("medium")
 ```
 
+---
+
+### `makima.session.confirm_default_thinking()` {#makima-session-confirm_default_thinking}
+
+```lua
+makima.session.confirm_default_thinking({mode})
+```
+
+Waits for the default thinking recorded so far to be on disk and answers
+whether `mode` is the saved default. Changing the main agent's thinking
+records it as the default in the same commit; this reports that save's
+outcome without recording again, so it cannot overwrite a newer choice
+another agent or process made since. It errors when that choice replaced
+`mode`. Print saves nothing, so there it returns an error.
+
+**Parameters:**
+
+- `{mode}` (`string`) The thinking setting that was just applied.
+
+**Returns:** (`table|nil`, `string|nil`) `{mode}` with the normalized setting, or nil and an error.
+
+**Example:**
+
+```lua
+local _, err = makima.session.confirm_default_thinking("medium")
+```
+
 
 ## makima.credentials {#makima-credentials}
 
