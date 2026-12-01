@@ -265,7 +265,7 @@ async fn set_title(
 /// any live session. Every frontend starts a blank session on it, ahead of
 /// `always_thinking`. `mode` is a thinking setting as `Agent:set_model`
 /// accepts it. It returns once the value is on disk, with the write error
-/// when it is not. Print saves nothing, so there it returns an error and
+/// when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 /// leaves the saved default alone.
 ///
 /// @param mode string The thinking setting.
@@ -284,18 +284,18 @@ async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> 
     let thinking = try_pair!(parse_thinking(mode.trim()));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
-    try_pair!(smol::unblock(move || store.save(None, Some(thinking.into()))).await);
+    try_pair!(smol::unblock(move || store.save_thinking(thinking.into())).await);
     let reply = lua.create_table()?;
     reply.set("mode", thinking.to_string())?;
     Ok((Some(reply), None))
 }
 
-/// Waits for the default thinking recorded so far to be on disk and answers
-/// whether `mode` is the saved default. Changing the main agent's thinking
-/// records it as the default in the same commit; this reports that save's
+/// Waits for the default thinking recorded so far to be written and answers
+/// whether the files hold `mode`. Setting the main agent's thinking with
+/// `Agent:set_model` records it as the default; this reports that save's
 /// outcome without recording again, so it cannot overwrite a newer choice
 /// another agent or process made since. It errors when that choice replaced
-/// `mode`. Print saves nothing, so there it returns an error.
+/// `mode`, or when the write failed. Print saves nothing, so there it returns an error.
 ///
 /// @param mode string The thinking setting that was just applied.
 /// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.

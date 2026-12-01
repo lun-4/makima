@@ -4923,7 +4923,7 @@ Persists the default thinking setting for new sessions without changing
 any live session. Every frontend starts a blank session on it, ahead of
 `always_thinking`. `mode` is a thinking setting as `Agent:set_model`
 accepts it. It returns once the value is on disk, with the write error
-when it is not. Print saves nothing, so there it returns an error and
+when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 leaves the saved default alone.
 
 **Parameters:**
@@ -4946,12 +4946,12 @@ makima.session.set_default_thinking("medium")
 makima.session.confirm_default_thinking({mode})
 ```
 
-Waits for the default thinking recorded so far to be on disk and answers
-whether `mode` is the saved default. Changing the main agent's thinking
-records it as the default in the same commit; this reports that save's
+Waits for the default thinking recorded so far to be written and answers
+whether the files hold `mode`. Setting the main agent's thinking with
+`Agent:set_model` records it as the default; this reports that save's
 outcome without recording again, so it cannot overwrite a newer choice
 another agent or process made since. It errors when that choice replaced
-`mode`. Print saves nothing, so there it returns an error.
+`mode`, or when the write failed. Print saves nothing, so there it returns an error.
 
 **Parameters:**
 

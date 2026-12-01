@@ -46,6 +46,7 @@ use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,
     CheckpointRequest, CheckpointWriter,
 };
+use makima_storage::defaults::DefaultsStore;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::session_state::StoredAgentLifecycle;
@@ -2935,12 +2936,10 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             .load_source(PLUGIN, include_str!("../../plugins/thinking/init.lua"))
             .unwrap();
         let flashes = target._host.ui_action_rx();
-        makima_agent::session_defaults::follow_root(
-            &StateDir::from_path(target._state_dir.path().to_path_buf()),
-            &target.manager.root().unwrap().actor().unwrap(),
-            || true,
-            false,
-        );
+        let state_dir = StateDir::from_path(target._state_dir.path().to_path_buf());
+        // The fixture publishes no session, so no follower records the commit.
+        DefaultsStore::shared(&state_dir)
+            .record(None, Some(ThinkingConfig::Effort(Effort::Low).into()));
         assert_eq!(
             run_command(&target._host.command_registry(), "/thinking low", 0, None)
                 .recv_timeout(TEST_TIMEOUT)
@@ -2950,6 +2949,25 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
         let prefs = read_prefs(&StateDir::from_path(target._state_dir.path().to_path_buf()));
         assert_eq!(
             prefs.default_thinking.map(ThinkingConfig::from),
+            Some(ThinkingConfig::Effort(Effort::Low))
+        );
+        assert!(matches!(
+            flashes.recv_timeout(TEST_TIMEOUT).unwrap(),
+            UiAction::Flash(message) if message == "Thinking: low (default for new sessions)"
+        ));
+        DefaultsStore::shared(&state_dir)
+            .save(None, Some(ThinkingConfig::Effort(Effort::High).into()))
+            .unwrap();
+        assert_eq!(
+            run_command(&target._host.command_registry(), "/thinking low", 0, None)
+                .recv_timeout(TEST_TIMEOUT)
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            read_prefs(&state_dir)
+                .default_thinking
+                .map(ThinkingConfig::from),
             Some(ThinkingConfig::Effort(Effort::Low))
         );
         assert!(matches!(

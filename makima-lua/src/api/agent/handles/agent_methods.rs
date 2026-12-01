@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use makima_agent::actor::{ActorError, ActorLifecycle, ActorStatus, ConfigChange, ConfigPatch};
 use makima_agent::config_change::prepare_selection;
@@ -12,9 +12,11 @@ use makima_agent::{
     AgentInput, AgentRef, CurrentManagedTurn, GraphLifecycle, SubmitError, SubmitOptions,
     SubmitWhen, TranscriptRequest, TurnAdmissionOptions, TurnId, TurnOrigin, TurnProvenance,
 };
+use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_providers::CompleteModelSelection;
 use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::defaults::DefaultsStore;
 use mlua::{IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue};
 
 use super::authority::{authorize, destination_template, lookup, observe, retire_closed};
@@ -35,6 +37,7 @@ use crate::api::agent::{
     validate_required_output_mode,
 };
 use crate::api::env::host_state_dir;
+use crate::api::session::NoPreferences;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::{AgentContext, LuaCtx};
@@ -547,10 +550,16 @@ async fn agent_set_model(
     let target = try_pair!(this.manager.lookup(this.id));
     let services = try_pair!(orchestration::services(&lua).ok_or(NO_ORCHESTRATION_SERVICES));
     try_pair!(services.validate_target(&target));
+    let saves_default = selection.thinking.is_some()
+        && this.manager.root_id().is_ok_and(|root| root == this.id)
+        && lua.app_data_ref::<NoPreferences>().is_none();
+    let state_dir = host_state_dir(&lua).ok().filter(|_| saves_default);
+    let predecessor_thinking = Arc::new(Mutex::new(None));
     let commit = orchestration::commit_config_change(
         &*services,
         &target,
         async |publication, predecessor| {
+            *predecessor_thinking.lock_unpoisoned() = Some(predecessor.thinking);
             let claim = ctx.agent_publication_claim(&lua, &target, &publication)?;
             let mut captured = template.to_tool_context();
             captured.apply_effective_config(&predecessor);
@@ -568,6 +577,14 @@ async fn agent_set_model(
     )
     .await;
     let commit = try_pair!(commit);
+    if let Some(state_dir) = state_dir
+        && *predecessor_thinking.lock_unpoisoned() == Some(commit.config.thinking)
+    {
+        // A level the root already had commits nothing for its follower to save.
+        let store = DefaultsStore::shared(&state_dir);
+        store.record(None, Some(commit.config.thinking.into()));
+        smol::unblock(move || store.persist()).detach();
+    }
     Ok((Some(selection_table(&lua, &commit.config)?), None))
 }
 

@@ -1500,11 +1500,27 @@ enum InternalEvent {
     SessionHeartbeat(u64),
 }
 
-/// What a `makima.session.new` call asked for, answered once the tab is open.
-struct NewTab {
-    prompt: Option<String>,
-    focus: bool,
-    reply: flume::Sender<UiReply>,
+/// Why a blank tab is being opened, settled once its provider is prepared.
+enum NewTab {
+    /// A `makima.session.new` call, answered once the tab is open.
+    Requested {
+        prompt: Option<String>,
+        focus: bool,
+        reply: flume::Sender<UiReply>,
+    },
+    /// The replacement for the last tab, whose deletion carries on after it.
+    ReplacingDeleted {
+        id: String,
+        reply: flume::Sender<UiReply>,
+    },
+}
+
+impl NewTab {
+    fn reply(&self) -> &flume::Sender<UiReply> {
+        match self {
+            Self::Requested { reply, .. } | Self::ReplacingDeleted { reply, .. } => reply,
+        }
+    }
 }
 
 enum WakeOperation {
@@ -3260,18 +3276,15 @@ impl<'t> EventLoop<'t> {
                         return;
                     }
                 };
-                let replacement = match self.position(id) {
-                    Some(i) if i == self.focused && self.sessions.len() == 1 => {
-                        match self.spawn_blank_runtime() {
-                            Ok(runtime) => Some(runtime),
-                            Err(error) => {
-                                let _ = reply_tx.send(Err(error.to_string()));
-                                return;
-                            }
-                        }
-                    }
-                    _ => None,
-                };
+                if self
+                    .position(id)
+                    .is_some_and(|i| i == self.focused && self.sessions.len() == 1)
+                {
+                    return self.open_new_tab(NewTab::ReplacingDeleted {
+                        id: id.to_string(),
+                        reply: reply_tx,
+                    });
+                }
                 let mut runtime = if let Some(i) = self.position(id) {
                     let session_lock = self.sessions[i].session_lock.take();
                     let mut runtime = self.remove_runtime(i);
@@ -3280,9 +3293,6 @@ impl<'t> EventLoop<'t> {
                 } else {
                     None
                 };
-                if let Some(replacement) = replacement {
-                    self.push_runtime(replacement);
-                }
                 let store = runtime
                     .as_ref()
                     .and_then(|rt| rt.handles.offload.as_ref())
@@ -3377,21 +3387,11 @@ impl<'t> EventLoop<'t> {
                 let _ = reply_tx.send(reply);
             }
             SessionRequest::New { prompt, focus } => {
-                let tab = NewTab {
+                self.open_new_tab(NewTab::Requested {
                     prompt,
                     focus,
                     reply: reply_tx,
-                };
-                let (session, provider) = self.blank_seed();
-                if provider.is_none() && session.model != self.ctx.model_slot.load().model.spec() {
-                    return self.prepare_new_tab(session, tab);
-                }
-                match self.ctx.spawn_runtime_with_provider(session, provider) {
-                    Ok(runtime) => self.finish_new_tab(runtime, tab),
-                    Err(error) => {
-                        let _ = tab.reply.send(Err(error.to_string()));
-                    }
-                }
+                });
             }
             SessionRequest::Focus { id } => match parse_session_id(&id) {
                 Ok(id) => self.focus_session(id, reply_tx),
@@ -3549,11 +3549,6 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn spawn_blank_runtime(&self) -> Result<SessionRuntime> {
-        let (session, provider) = self.blank_seed();
-        self.ctx.spawn_runtime_with_provider(session, provider)
-    }
-
     /// Prepares the provider of a blank tab's model off the loop, which keeps
     /// rendering and taking input meanwhile, then opens the tab.
     fn prepare_new_tab(&self, session: AppSession, tab: NewTab) {
@@ -3571,33 +3566,69 @@ impl<'t> EventLoop<'t> {
         .detach();
     }
 
+    /// Opens a blank tab now when its provider is at hand, else once it is
+    /// prepared off the loop.
+    fn open_new_tab(&mut self, tab: NewTab) {
+        let (session, provider) = self.blank_seed();
+        if provider.is_none() && session.model != self.ctx.model_slot.load().model.spec() {
+            return self.prepare_new_tab(session, tab);
+        }
+        match self.ctx.spawn_runtime_with_provider(session, provider) {
+            Ok(runtime) => self.finish_new_tab(runtime, tab),
+            Err(error) => {
+                let _ = tab.reply().send(Err(error.to_string()));
+            }
+        }
+    }
+
+    /// A saved model whose provider cannot be prepared opens the tab on the
+    /// startup model with a warning, without preparing again on the loop.
     fn complete_new_tab(
         &mut self,
         session: AppSession,
         tab: NewTab,
         result: Result<PreparedProvider, ConfigChangeError>,
     ) {
-        let runtime = result
-            .map_err(|error| error.to_string())
-            .and_then(|provider| {
-                self.ctx
-                    .spawn_runtime_with_provider(session, Some(provider))
-                    .map_err(|error| error.to_string())
-            });
-        match runtime {
-            Ok(runtime) => self.finish_new_tab(runtime, tab),
+        let (session, provider, warning) = match result {
+            Ok(provider) => (session, Some(provider), None),
             Err(error) => {
-                let _ = tab.reply.send(Err(error));
+                let startup = self.ctx.model_slot.load().model.spec();
+                let warning = format!(
+                    "failed to prepare {}: {error}; using {startup}",
+                    session.model
+                );
+                (
+                    AppSession::new(&startup, &self.ctx.workspace_cwd),
+                    None,
+                    Some(warning),
+                )
+            }
+        };
+        match self.ctx.spawn_runtime_with_provider(session, provider) {
+            Ok(mut runtime) => {
+                if let Some(warning) = warning {
+                    runtime.app.flash(warning);
+                }
+                self.finish_new_tab(runtime, tab);
+            }
+            Err(error) => {
+                let _ = tab.reply().send(Err(error.to_string()));
             }
         }
     }
 
     fn finish_new_tab(&mut self, mut runtime: SessionRuntime, tab: NewTab) {
-        let NewTab {
-            prompt,
-            focus,
-            reply,
-        } = tab;
+        let (prompt, focus, reply) = match tab {
+            NewTab::Requested {
+                prompt,
+                focus,
+                reply,
+            } => (prompt, focus, reply),
+            NewTab::ReplacingDeleted { id, reply } => {
+                self.push_runtime(runtime);
+                return self.handle_session_request(SessionRequest::Delete { id }, reply);
+            }
+        };
         if let Some(prompt) = prompt
             && let Err(error) = runtime.submit_text(prompt)
         {
@@ -9779,7 +9810,11 @@ end })
             store
                 .save(elsewhere.model.as_deref(), elsewhere.thinking)
                 .unwrap();
-            let spare = event_loop.spawn_blank_runtime().unwrap();
+            let (session, provider) = event_loop.blank_seed();
+            let spare = event_loop
+                .ctx
+                .spawn_runtime_with_provider(session, provider)
+                .unwrap();
             event_loop.push_runtime(spare);
             let closed = event_loop.remove_runtime(event_loop.position(stored.id).unwrap());
             smol::block_on(async {
@@ -9818,6 +9853,62 @@ end })
             assert_eq!(event_loop.focused, 1);
             assert_eq!(
                 event_loop.sessions[1].app.root_config().model.spec(),
+                PREPARED_MODEL
+            );
+        });
+    }
+
+    #[test]
+    fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
+        const REVOKED: &str = "credentials revoked";
+        with_event_loop(|event_loop| {
+            event_loop.ctx.prepare_provider = sync_preparer(|_| Err(REVOKED.into()));
+            DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+            let startup = event_loop.ctx.model_slot.load().model.spec();
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            event_loop.handle_session_request(
+                SessionRequest::New {
+                    prompt: None,
+                    focus: true,
+                },
+                reply_tx,
+            );
+            pump_until(event_loop, |_| !reply_rx.is_empty());
+            reply_rx.try_recv().unwrap().unwrap();
+            assert_eq!(event_loop.sessions.len(), 2);
+            assert_eq!(
+                event_loop.sessions[1].app.root_config().model.spec(),
+                startup
+            );
+        });
+    }
+
+    #[test]
+    fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
+        with_event_loop(|event_loop| {
+            let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+            event_loop.ctx.prepare_provider = prepare;
+            DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+            let deleted = event_loop.sessions[0].id();
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            event_loop.handle_session_request(
+                SessionRequest::Delete {
+                    id: deleted.to_string(),
+                },
+                reply_tx,
+            );
+            started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+            let _ = event_loop.tick();
+            assert!(reply_rx.is_empty());
+            assert_eq!(event_loop.sessions[0].id(), deleted);
+
+            release.send(()).unwrap();
+            pump_until(event_loop, |_| !reply_rx.is_empty());
+            reply_rx.try_recv().unwrap().unwrap();
+            assert_eq!(event_loop.sessions.len(), 1);
+            assert_ne!(event_loop.sessions[0].id(), deleted);
+            assert_eq!(
+                event_loop.sessions[0].app.root_config().model.spec(),
                 PREPARED_MODEL
             );
         });

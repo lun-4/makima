@@ -66,19 +66,7 @@ local function is_root(ctx, agent)
   return root ~= nil and root:id() == agent:id()
 end
 
--- A level that changed is saved by the root's own commit, so only its outcome
--- is awaited. Reselecting the level it already had commits nothing, so that
--- one is saved here.
-local function save_default(previous, level)
-  if previous == level then
-    return makima.session.set_default_thinking(level)
-  end
-  return makima.session.confirm_default_thinking(level)
-end
-
 local function set_thinking(ctx, agent, mode)
-  local config = agent:config(ctx)
-  local previous = config and config.model.thinking
   local committed, err = agent:set_model(ctx, { thinking = mode })
   if not committed then
     fail(err)
@@ -88,7 +76,7 @@ local function set_thinking(ctx, agent, mode)
     makima.ui.flash(applied)
     return
   end
-  local _, default_err = save_default(previous, committed.thinking)
+  local _, default_err = makima.session.confirm_default_thinking(committed.thinking)
   if not default_err then
     makima.ui.flash(applied .. " (default for new sessions)")
   elseif default_err == PRINT_SAVES_NOTHING then

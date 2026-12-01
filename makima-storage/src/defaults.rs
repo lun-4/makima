@@ -2,14 +2,14 @@
 //! one store per state dir: reads come from memory, so a session opened right
 //! after a change sees it, and writes go through one writer that always
 //! persists the latest values, so an older change never lands after a newer
-//! one. A write decides from the files themselves, not from memory, and
-//! writes the model and thinking together, so a stale cache never makes a
-//! save look done and two processes never leave a pair neither chose. A store
-//! with nothing of its own pending re-reads the files when another process
-//! changed them.
+//! one. A write decides from the files themselves, not from memory, and an
+//! advisory lock file serializes every read-modify-write of the pair across
+//! processes, so a stale cache never makes a save look done and two
+//! processes never leave a pair neither chose. A store with nothing of its
+//! own pending re-reads the files when another process changed them.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
@@ -18,9 +18,12 @@ use makima_domain::LockExt;
 use thiserror::Error;
 use tracing::warn;
 
+use crate::auth::lock_exclusive;
 use crate::model::{MODEL_FILE, persist_model, read_model};
 use crate::sessions::{PREFS_FILE, Prefs, StoredThinking, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
+
+const LOCK_FILE: &str = "defaults.lock";
 
 pub const SUPERSEDED: &str = "another session changed the default thinking";
 
@@ -80,6 +83,7 @@ impl DefaultsStore {
     }
 
     fn load(dir: StateDir) -> Self {
+        let _lock = Self::lock(&dir);
         let stamp = Self::stamp(&dir);
         let values = Self::read(&dir);
         Self {
@@ -94,6 +98,13 @@ impl DefaultsStore {
             writer: Mutex::new(()),
             failure_sinks: Mutex::default(),
         }
+    }
+
+    /// Held across a read of the pair, or a read-modify-write of it, so no
+    /// process sees or leaves half of another's save. `None` when the lock
+    /// could not be taken in time; the caller carries on without it.
+    fn lock(dir: &StateDir) -> Option<File> {
+        lock_exclusive(&dir.path().join(LOCK_FILE))
     }
 
     fn read(dir: &StateDir) -> SavedDefaults {
@@ -121,6 +132,7 @@ impl DefaultsStore {
             }
         }
         let _writer = self.writer.lock_unpoisoned();
+        let _lock = Self::lock(&self.dir);
         let mut recorded = self.recorded.lock_unpoisoned();
         let stamp = Self::stamp(&self.dir);
         if recorded.persisted == recorded.revision && recorded.stamp != stamp {
@@ -135,10 +147,26 @@ impl DefaultsStore {
     /// still counts: the files may have changed since, and the writer checks
     /// them.
     pub fn record(&self, model: Option<&str>, thinking: Option<StoredThinking>) -> bool {
+        self.record_while(|| true, model, thinking)
+    }
+
+    /// Like [`Self::record`], but only while `current` holds, checked under
+    /// the same lock as the record. A follower that was replaced cannot pass
+    /// the check, pause, and record after the replacement did. `current` must
+    /// be quick and must not call this store.
+    pub fn record_while(
+        &self,
+        current: impl FnOnce() -> bool,
+        model: Option<&str>,
+        thinking: Option<StoredThinking>,
+    ) -> bool {
         if model.is_none() && thinking.is_none() {
             return false;
         }
         let mut recorded = self.recorded.lock_unpoisoned();
+        if !current() {
+            return false;
+        }
         if let Some(spec) = model {
             recorded.unsaved.model = Some(spec.to_owned());
             recorded.values.model = Some(spec.to_owned());
@@ -161,13 +189,26 @@ impl DefaultsStore {
         self.persist()
     }
 
-    /// Waits for what is recorded to be written, then reports whether
-    /// `level` is the saved thinking: the root's own commit recorded it, and
-    /// a later commit by another root, or another process, may have replaced
-    /// it. Nothing is recorded here, so it cannot overwrite a newer choice.
+    /// Saves `level` and answers whether it is what the files hold once the
+    /// write is done, so a newer choice that landed first is reported, not
+    /// hidden behind a success.
+    pub fn save_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
+        self.record(None, Some(level));
+        self.confirm_thinking(level)
+    }
+
+    /// Waits for what is recorded to be written, then reports whether the
+    /// files hold `level` as the thinking default. The root's own commit
+    /// recorded it; a later commit by another root, or another process, may
+    /// have replaced it. Nothing is recorded here, so it cannot overwrite a
+    /// newer choice, and the answer comes from the files, not from memory.
     pub fn confirm_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
         self.persist()?;
-        if self.current().thinking == Some(level) {
+        let saved = {
+            let _lock = Self::lock(&self.dir);
+            Self::read(&self.dir).thinking
+        };
+        if saved == Some(level) {
             Ok(())
         } else {
             Err(ConfirmError::Superseded)
@@ -187,6 +228,7 @@ impl DefaultsStore {
             }
             (recorded.unsaved.clone(), recorded.revision)
         };
+        let _lock = Self::lock(&self.dir);
         let stamp = Self::stamp(&self.dir);
         let on_disk = Self::read(&self.dir);
         let target = SavedDefaults {
@@ -196,7 +238,8 @@ impl DefaultsStore {
         let written = if target == on_disk {
             Ok(stamp)
         } else {
-            self.write(&target).map(|()| Self::stamp(&self.dir))
+            self.write(&on_disk, &target)
+                .map(|()| Self::stamp(&self.dir))
         };
         match written {
             Ok(stamp) => {
@@ -216,16 +259,21 @@ impl DefaultsStore {
         }
     }
 
-    fn write(&self, target: &SavedDefaults) -> Result<(), StorageError> {
-        if let Some(spec) = target.model.as_deref() {
+    fn write(&self, on_disk: &SavedDefaults, target: &SavedDefaults) -> Result<(), StorageError> {
+        if let Some(spec) = target.model.as_deref()
+            && on_disk.model != target.model
+        {
             persist_model(&self.dir, spec)?;
         }
-        write_prefs(
-            &self.dir,
-            &Prefs {
-                default_thinking: target.thinking,
-            },
-        )
+        if on_disk.thinking != target.thinking {
+            write_prefs(
+                &self.dir,
+                &Prefs {
+                    default_thinking: target.thinking,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Routes every later failed write to `sink` too, while it returns true.
@@ -419,5 +467,107 @@ mod tests {
         store.persist().unwrap();
         assert_eq!(on_disk(&directory).model.as_deref(), Some(FIRST));
         assert_eq!(store.current().model.as_deref(), Some(FIRST));
+    }
+
+    fn other_process(directory: &TempDir) -> DefaultsStore {
+        DefaultsStore::load(StateDir::from_path(directory.path().to_path_buf()))
+    }
+
+    #[test]
+    fn concurrent_saves_from_two_processes_leave_a_pair_one_of_them_saved() {
+        const ROUNDS: usize = 40;
+        for _ in 0..ROUNDS {
+            let directory = TempDir::new().unwrap();
+            let first = other_process(&directory);
+            let second = other_process(&directory);
+            let barrier = std::sync::Barrier::new(2);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    first.save(Some(FIRST), Some(HIGH)).unwrap();
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    second.save(Some(SECOND), Some(LOW)).unwrap();
+                });
+            });
+            let saved = on_disk(&directory);
+            assert!(
+                saved == pair(FIRST, HIGH) || saved == pair(SECOND, LOW),
+                "mixed pair {saved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_sees_the_save_another_made_after_its_own_write() {
+        let directory = TempDir::new().unwrap();
+        let first = other_process(&directory);
+        let second = other_process(&directory);
+        first.save(Some(FIRST), Some(HIGH)).unwrap();
+        second.save(Some(SECOND), Some(LOW)).unwrap();
+        assert_eq!(first.current(), pair(SECOND, LOW));
+    }
+
+    #[test]
+    fn confirming_waits_for_the_files_not_for_memory() {
+        let (directory, store) = store();
+        store.persist().unwrap();
+        store.record(None, Some(HIGH));
+        let blocked = directory.path().join(PREFS_FILE);
+        fs::create_dir(&blocked).unwrap();
+        assert!(matches!(
+            store.confirm_thinking(HIGH),
+            Err(ConfirmError::Storage(_))
+        ));
+        fs::remove_dir(&blocked).unwrap();
+        store.confirm_thinking(HIGH).unwrap();
+        assert_eq!(on_disk(&directory).thinking, Some(HIGH));
+    }
+
+    #[test]
+    fn saving_a_level_another_save_replaced_is_reported() {
+        let directory = TempDir::new().unwrap();
+        let first = other_process(&directory);
+        first.save(None, Some(HIGH)).unwrap();
+        let second = other_process(&directory);
+        second.save(None, Some(LOW)).unwrap();
+        assert!(matches!(
+            first.confirm_thinking(HIGH),
+            Err(ConfirmError::Superseded)
+        ));
+    }
+
+    #[test]
+    fn a_replaced_follower_cannot_record_after_its_replacement() {
+        let (_directory, store) = store();
+        let published = std::sync::atomic::AtomicBool::new(true);
+        let (entered_tx, entered) = flume::bounded(1);
+        let (release_tx, release) = flume::bounded::<()>(1);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                store.record_while(
+                    || {
+                        let was_published = published.load(std::sync::atomic::Ordering::SeqCst);
+                        entered_tx.send(()).unwrap();
+                        release.recv().unwrap();
+                        was_published
+                    },
+                    Some(FIRST),
+                    Some(HIGH),
+                );
+            });
+            entered.recv().unwrap();
+            published.store(false, std::sync::atomic::Ordering::SeqCst);
+            scope.spawn(|| {
+                store.record_while(
+                    || !published.load(std::sync::atomic::Ordering::SeqCst),
+                    Some(SECOND),
+                    Some(LOW),
+                );
+            });
+            release_tx.send(()).unwrap();
+        });
+        assert_eq!(store.current(), pair(SECOND, LOW));
     }
 }

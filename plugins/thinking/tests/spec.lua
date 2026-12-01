@@ -23,7 +23,7 @@ local function selector(events, target)
     default = makima.session.set_default_thinking,
     confirm = makima.session.confirm_default_thinking,
   }
-  local command, committed, saved, flashed, closed, explicit
+  local command, committed, saved, flashed, closed, replayed
   makima.api.register_command = function(spec)
     command = spec.handler
   end
@@ -34,18 +34,17 @@ local function selector(events, target)
   makima.model.thinking_levels = function()
     return { "off", "low", "high" }
   end
-  local function save(level)
+  makima.session.set_default_thinking = function()
+    replayed = true
+    return { mode = "replayed" }
+  end
+  makima.session.confirm_default_thinking = function(level)
     if target.save_err then
       return nil, target.save_err
     end
     saved = level
     return { mode = level }
   end
-  makima.session.set_default_thinking = function(level)
-    explicit = true
-    return save(level)
-  end
-  makima.session.confirm_default_thinking = save
   makima.agent.root = function()
     return {
       id = function()
@@ -79,7 +78,7 @@ local function selector(events, target)
       return target.child and CHILD_ID or ROOT_ID
     end,
     config = function()
-      return { model = { spec = "fixture", thinking = target.previous or "low" } }
+      return { model = { spec = "fixture", thinking = "low" } }
     end,
     set_model = function(_, _, patch)
       committed = patch.thinking
@@ -101,7 +100,7 @@ local function selector(events, target)
   makima.session.confirm_default_thinking = originals.confirm
   makima.agent.root = originals.root
   assert(ok, tostring(err))
-  return committed, saved, closed, flashed, explicit
+  return committed, saved, closed, flashed, replayed
 end
 
 case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
@@ -148,16 +147,9 @@ case("keyboard_and_footer_submit_keep_current_selection", function()
   eq(committed, "high")
 end)
 
+case("the_save_is_awaited_from_the_commit_never_replayed", function()
+  local _, _, _, _, replayed = selector(CLICK_HIGH)
+  eq(replayed, nil)
+end)
+
 th.report()
-
-case("a_changed_level_is_saved_by_the_commit_not_replayed", function()
-  local _, _, _, _, explicit = selector(CLICK_HIGH)
-  eq(explicit, nil)
-end)
-
-case("reselecting_the_current_level_saves_it_explicitly", function()
-  local _, saved, _, flashed, explicit = selector(CLICK_HIGH, { previous = "high" })
-  eq(saved, "high")
-  eq(explicit, true)
-  eq(flashed, "Thinking: high (default for new sessions)")
-end)

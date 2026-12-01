@@ -82,7 +82,7 @@ fn saved_values(config: &EffectiveAgentConfig) -> SavedDefaults {
 ///
 /// Values are recorded in commit order under the actor lock and written off
 /// the executor by the store's single writer.
-pub fn follow_root(
+pub(crate) fn follow_root(
     storage: &StateDir,
     root: &AgentActorHandle,
     published: impl Fn() -> bool + Send + 'static,
@@ -92,7 +92,7 @@ pub fn follow_root(
     root.follow_config(move |opening| {
         let mut last = opening.map(saved_values);
         if save_opening && let Some(values) = &last {
-            save(&store, values);
+            save(&store, &published, values);
         }
         Box::new(move |config: &EffectiveAgentConfig| {
             if !published() {
@@ -100,7 +100,7 @@ pub fn follow_root(
             }
             let observed = saved_values(config);
             if last.as_ref().map_or(save_opening, |last| *last != observed) {
-                save(&store, &observed);
+                save(&store, &published, &observed);
             }
             last = Some(observed);
             true
@@ -108,8 +108,10 @@ pub fn follow_root(
     });
 }
 
-fn save(store: &Arc<DefaultsStore>, values: &SavedDefaults) {
-    if store.record(values.model.as_deref(), values.thinking) {
+/// Records only while `published` holds, checked under the store's own lock,
+/// so a replaced root cannot record after its replacement did.
+fn save(store: &Arc<DefaultsStore>, published: &impl Fn() -> bool, values: &SavedDefaults) {
+    if store.record_while(published, values.model.as_deref(), values.thinking) {
         let store = Arc::clone(store);
         smol::unblock(move || store.persist()).detach();
     }
