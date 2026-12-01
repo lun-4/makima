@@ -50,10 +50,18 @@ fn main() {
     makima_storage::paths::init().expect("storage paths must be initialized exactly once");
     color_eyre::install().ok();
     let result = cmd::dispatch(Cli::parse());
-    flush_all();
+    flush_defaults();
     if let Err(e) = result {
         print_error(&e);
         std::process::exit(1);
+    }
+}
+
+/// Writes the defaults still pending, and says on stderr, after the terminal
+/// is restored, what could not be saved.
+pub(crate) fn flush_defaults() {
+    for unsaved in flush_all() {
+        eprintln!("Warning: {unsaved}");
     }
 }
 

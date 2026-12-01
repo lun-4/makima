@@ -4965,6 +4965,25 @@ another agent or process made since. It errors when that choice replaced
 local _, err = makima.session.confirm_default_thinking("medium")
 ```
 
+---
+
+### `makima.session.saves_defaults()` {#makima-session-saves_defaults}
+
+```lua
+makima.session.saves_defaults()
+```
+
+Whether this frontend saves preferences. Print does not, so a caller can
+skip announcing a save that will never happen.
+
+**Returns:** boolean True when defaults for new sessions are saved.
+
+**Example:**
+
+```lua
+if makima.session.saves_defaults() then makima.ui.flash("saving...") end
+```
+
 
 ## makima.credentials {#makima-credentials}
 

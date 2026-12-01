@@ -2865,6 +2865,16 @@ impl AgentActorHandle {
         }
     }
 
+    /// Runs `read` on the committed config (`None` before the first, or once
+    /// the actor closed) under the actor lock, ordered with every commit.
+    pub(crate) fn with_committed_config<R>(
+        &self,
+        read: impl FnOnce(Option<&EffectiveAgentConfig>) -> R,
+    ) -> R {
+        let state = self.inner.state.lock_unpoisoned();
+        read(state.policy.as_deref().filter(|_| !state.close_emitted()))
+    }
+
     pub fn subscribe_config_commits(&self) -> flume::Receiver<ConfigCommit> {
         let (sender, receiver) = flume::unbounded();
         let mut state = self.inner.state.lock_unpoisoned();

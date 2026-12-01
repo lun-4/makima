@@ -3,10 +3,13 @@ use std::sync::Arc;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
-    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
-    RegisteredProvider,
+    AgentError, Effort, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider, ThinkingConfig,
 };
-use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::StateDir;
+use makima_storage::checkpoint::{CheckpointPublication, CheckpointWriter, accept_all};
+use makima_storage::defaults::DefaultsStore;
+use makima_storage::id::MakimaId;
 use serde_json::Value;
 use test_case::test_case;
 
@@ -15,8 +18,13 @@ use crate::actor::{
     ActorError, ActorEvent, ConfigChange, ConfigPatch, EffectiveAgentConfig, PendingQueueEntry,
     QueueProjection,
 };
+use crate::session_coordinator::{
+    SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
+    builtin_option_definitions,
+};
+use crate::session_defaults::reselect_thinking;
 use crate::types::TurnCancellationReason;
-use crate::{AgentMode, CancelToken, EventSender, Instructions, TurnOutcome};
+use crate::{AgentMode, CancelToken, EventSender, Instructions, SessionMailbox, TurnOutcome};
 
 const DISCOVERY_PROVIDER: &str = "rediscovery-test";
 const DISCOVERED_MODEL_ID: &str = "rediscovered-config-known";
@@ -1694,4 +1702,61 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
         replacement.model.context_window
     });
     assert_eq!(window, expected);
+}
+
+#[test_case(ThinkingConfig::Effort(Effort::High), false, true ; "published_root_holding_the_level")]
+#[test_case(ThinkingConfig::Effort(Effort::Low), false, false ; "root_a_newer_commit_moved_on")]
+#[test_case(ThinkingConfig::Effort(Effort::High), true, false ; "root_whose_session_was_replaced")]
+fn a_reselection_saves_only_what_the_published_root_still_holds(
+    committed: ThinkingConfig,
+    replaced: bool,
+    saved: bool,
+) {
+    smol::block_on(async {
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let mut settings = policy(false);
+        settings.thinking = committed;
+        actor
+            .initialize_config(EffectiveAgentConfig::new(settings, AgentMode::Build))
+            .unwrap();
+        let session_id = MakimaId::generate();
+        let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
+        let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
+            session_id,
+            catalog: Default::default(),
+            definitions: builtin_option_definitions(
+                "test/model",
+                [Arc::from("test/model")],
+                false,
+                false,
+                false,
+                ThinkingConfig::Off,
+            ),
+            persisted_options: Default::default(),
+            model_policy: Arc::default(),
+            checkpoint,
+            mailbox: SessionMailbox::new(session_id),
+        })
+        .unwrap();
+        if replaced {
+            coordinator.close().await.unwrap();
+        }
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        reselect_thinking(
+            &dir,
+            &actor,
+            &coordinator,
+            ThinkingConfig::Effort(Effort::High),
+        );
+        assert_eq!(
+            DefaultsStore::shared(&dir).current().thinking.is_some(),
+            saved
+        );
+        if !replaced {
+            coordinator.close().await.unwrap();
+        }
+        actor.close();
+        task.await;
+    });
 }

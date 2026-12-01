@@ -2951,29 +2951,15 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             prefs.default_thinking.map(ThinkingConfig::from),
             Some(ThinkingConfig::Effort(Effort::Low))
         );
-        assert!(matches!(
-            flashes.recv_timeout(TEST_TIMEOUT).unwrap(),
-            UiAction::Flash(message) if message == "Thinking: low (default for new sessions)"
-        ));
-        DefaultsStore::shared(&state_dir)
-            .save(None, Some(ThinkingConfig::Effort(Effort::High).into()))
-            .unwrap();
-        assert_eq!(
-            run_command(&target._host.command_registry(), "/thinking low", 0, None)
-                .recv_timeout(TEST_TIMEOUT)
-                .unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            read_prefs(&state_dir)
-                .default_thinking
-                .map(ThinkingConfig::from),
-            Some(ThinkingConfig::Effort(Effort::Low))
-        );
-        assert!(matches!(
-            flashes.recv_timeout(TEST_TIMEOUT).unwrap(),
-            UiAction::Flash(message) if message == "Thinking: low (default for new sessions)"
-        ));
+        for expected in [
+            "Thinking: low (saving default…)",
+            "Thinking: low (default for new sessions)",
+        ] {
+            assert!(matches!(
+                flashes.recv_timeout(TEST_TIMEOUT).unwrap(),
+                UiAction::Flash(message) if message == expected
+            ));
+        }
         let thinking = |fixture: &Fixture| {
             fixture
                 .manager

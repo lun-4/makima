@@ -247,7 +247,7 @@ pub fn generate() -> color_eyre::Result<String> {
     .unwrap();
     writeln!(
         out,
-        "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. Config: `always_thinking`."
+        "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and the status bar says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. Config: `always_thinking`."
     )
     .unwrap();
     writeln!(

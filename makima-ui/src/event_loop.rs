@@ -3589,6 +3589,12 @@ impl<'t> EventLoop<'t> {
         tab: NewTab,
         result: Result<PreparedProvider, ConfigChangeError>,
     ) {
+        let tab = match tab {
+            NewTab::ReplacingDeleted { id, reply } if self.sessions.len() > 1 => {
+                return self.handle_session_request(SessionRequest::Delete { id }, reply);
+            }
+            tab => tab,
+        };
         let (session, provider, warning) = match result {
             Ok(provider) => (session, Some(provider), None),
             Err(error) => {
@@ -9911,6 +9917,40 @@ end })
                 event_loop.sessions[0].app.root_config().model.spec(),
                 PREPARED_MODEL
             );
+        });
+    }
+
+    #[test]
+    fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
+        with_event_loop(|event_loop| {
+            let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+            event_loop.ctx.prepare_provider = prepare;
+            DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+            let deleted = event_loop.sessions[0].id();
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            event_loop.handle_session_request(
+                SessionRequest::Delete {
+                    id: deleted.to_string(),
+                },
+                reply_tx,
+            );
+            started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+            let startup = event_loop.ctx.model_slot.load().model.spec();
+            let other = event_loop
+                .ctx
+                .spawn_runtime_with_provider(
+                    AppSession::new(&startup, &event_loop.ctx.workspace_cwd),
+                    None,
+                )
+                .unwrap();
+            let other_id = other.id();
+            event_loop.push_runtime(other);
+
+            release.send(()).unwrap();
+            pump_until(event_loop, |_| !reply_rx.is_empty());
+            reply_rx.try_recv().unwrap().unwrap();
+            assert_eq!(event_loop.sessions.len(), 1);
+            assert_eq!(event_loop.sessions[0].id(), other_id);
         });
     }
 

@@ -4,6 +4,7 @@ use makima_agent::actor::{ActorError, ActorLifecycle, ActorStatus, ConfigChange,
 use makima_agent::config_change::prepare_selection;
 use makima_agent::manager::RetainedTurn;
 use makima_agent::session_coordinator::SessionCoordinatorHandle;
+use makima_agent::session_defaults;
 use makima_agent::session_options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, MODEL_OPTION_ID, SessionOptionError,
     THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
@@ -16,7 +17,6 @@ use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_providers::CompleteModelSelection;
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::defaults::DefaultsStore;
 use mlua::{IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue};
 
 use super::authority::{authorize, destination_template, lookup, observe, retire_closed};
@@ -553,7 +553,13 @@ async fn agent_set_model(
     let saves_default = selection.thinking.is_some()
         && this.manager.root_id().is_ok_and(|root| root == this.id)
         && lua.app_data_ref::<NoPreferences>().is_none();
-    let state_dir = host_state_dir(&lua).ok().filter(|_| saves_default);
+    let reselection = saves_default
+        .then(|| {
+            let state_dir = host_state_dir(&lua).ok()?;
+            let coordinator = session_coordinator(&lua, &this).ok()?;
+            Some((state_dir, coordinator, target.actor().ok()?))
+        })
+        .flatten();
     let predecessor_thinking = Arc::new(Mutex::new(None));
     let commit = orchestration::commit_config_change(
         &*services,
@@ -577,13 +583,15 @@ async fn agent_set_model(
     )
     .await;
     let commit = try_pair!(commit);
-    if let Some(state_dir) = state_dir
+    if let Some((state_dir, coordinator, root)) = reselection
         && *predecessor_thinking.lock_unpoisoned() == Some(commit.config.thinking)
     {
-        // A level the root already had commits nothing for its follower to save.
-        let store = DefaultsStore::shared(&state_dir);
-        store.record(None, Some(commit.config.thinking.into()));
-        smol::unblock(move || store.persist()).detach();
+        session_defaults::reselect_thinking(
+            &state_dir,
+            &root,
+            &coordinator,
+            commit.config.thinking,
+        );
     }
     Ok((Some(selection_table(&lua, &commit.config)?), None))
 }

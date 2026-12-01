@@ -86,6 +86,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("slug collision after max attempts")]
     SlugCollision,
+    #[error("{} is held by another process", .0.display())]
+    LockBusy(PathBuf),
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {

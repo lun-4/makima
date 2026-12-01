@@ -9,23 +9,31 @@
 //! own pending re-reads the files when another process changed them.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, TryLockError as MutexTryLockError, Weak};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant, SystemTime};
 
 use makima_domain::LockExt;
 use thiserror::Error;
 use tracing::warn;
 
-use crate::auth::lock_exclusive;
 use crate::model::{MODEL_FILE, persist_model, read_model};
 use crate::sessions::{PREFS_FILE, Prefs, StoredThinking, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
 
 const LOCK_FILE: &str = "defaults.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(20);
+const RETRY_CAP: Duration = Duration::from_secs(30);
+const RETRY_THREAD: &str = "defaults-retry";
 
 pub const SUPERSEDED: &str = "another session changed the default thinking";
+pub const SAVE_PENDING: &str =
+    "another process is saving; the default stays pending and is retried";
 
 pub const NOT_SAVED_PREFIX: &str = "default for new sessions not saved: ";
 
@@ -41,6 +49,19 @@ pub enum ConfirmError {
     Storage(#[from] StorageError),
     #[error("{SUPERSEDED}")]
     Superseded,
+    #[error("{SAVE_PENDING}")]
+    Pending,
+}
+
+/// What asking for the cross-process lock came to.
+enum LockOutcome {
+    Acquired(File),
+    /// Another process held it for the whole wait.
+    Busy,
+    /// The filesystem does not do advisory locks, so the pair is written
+    /// without one rather than never saved.
+    Unsupported,
+    Error(io::Error),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,11 +70,32 @@ pub struct SavedDefaults {
     pub thinking: Option<StoredThinking>,
 }
 
+enum Settled {
+    Acquired,
+    Unsupported,
+}
+
+impl Settled {
+    fn with(self, file: File) -> LockOutcome {
+        match self {
+            Self::Acquired => LockOutcome::Acquired(file),
+            Self::Unsupported => LockOutcome::Unsupported,
+        }
+    }
+}
+
 pub struct DefaultsStore {
     dir: StateDir,
+    lock_wait: Duration,
     recorded: Mutex<Recorded>,
     /// Held across a write, so writers run one at a time.
     writer: Mutex<()>,
+    /// When the lock last stayed busy for a whole wait.
+    busy_since: Mutex<Option<Instant>>,
+    /// Set while a background retry of a busy save runs.
+    retrying: AtomicBool,
+    /// This store as shared, for the background retry to keep alive.
+    shared_as: OnceLock<Weak<DefaultsStore>>,
     failure_sinks: Mutex<Vec<FailureSink>>,
 }
 
@@ -75,19 +117,27 @@ impl DefaultsStore {
     /// The process-wide store for `dir`, loaded from disk on first use.
     pub fn shared(dir: &StateDir) -> Arc<Self> {
         let mut stores = STORES.lock_unpoisoned();
-        Arc::clone(
-            stores
-                .entry(dir.path().to_path_buf())
-                .or_insert_with(|| Arc::new(Self::load(dir.clone()))),
-        )
+        Arc::clone(stores.entry(dir.path().to_path_buf()).or_insert_with(|| {
+            let store = Arc::new(Self::load(dir.clone()));
+            let _ = store.shared_as.set(Arc::downgrade(&store));
+            store
+        }))
     }
 
     fn load(dir: StateDir) -> Self {
-        let _lock = Self::lock(&dir);
-        let stamp = Self::stamp(&dir);
+        let locked = matches!(
+            Self::acquire(&dir, Duration::ZERO),
+            LockOutcome::Acquired(_) | LockOutcome::Unsupported
+        );
+        let stamp = if locked {
+            Self::stamp(&dir)
+        } else {
+            FileStamp::default()
+        };
         let values = Self::read(&dir);
         Self {
             dir,
+            lock_wait: LOCK_WAIT,
             recorded: Mutex::new(Recorded {
                 values,
                 unsaved: SavedDefaults::default(),
@@ -96,15 +146,55 @@ impl DefaultsStore {
                 stamp,
             }),
             writer: Mutex::new(()),
+            busy_since: Mutex::new(None),
+            retrying: AtomicBool::new(false),
+            shared_as: OnceLock::new(),
             failure_sinks: Mutex::default(),
         }
     }
 
-    /// Held across a read of the pair, or a read-modify-write of it, so no
-    /// process sees or leaves half of another's save. `None` when the lock
-    /// could not be taken in time; the caller carries on without it.
-    fn lock(dir: &StateDir) -> Option<File> {
-        lock_exclusive(&dir.path().join(LOCK_FILE))
+    /// The cross-process lock held across a read of the pair, or a
+    /// read-modify-write of it, so no process sees or leaves half of
+    /// another's save. Waits up to `wait` for another holder.
+    fn acquire(dir: &StateDir, wait: Duration) -> LockOutcome {
+        let file = match OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.path().join(LOCK_FILE))
+        {
+            Ok(file) => file,
+            Err(error) => return LockOutcome::Error(error),
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            match Self::settle(file.try_lock()) {
+                Some(settled) => return settled.with(file),
+                None if Instant::now() < deadline => sleep(LOCK_POLL),
+                None => return LockOutcome::Busy,
+            }
+        }
+    }
+
+    /// Classifies one attempt: `None` means another holder, so wait. Any
+    /// other failure to lock means the filesystem cannot.
+    fn settle(attempt: Result<(), TryLockError>) -> Option<Settled> {
+        match attempt {
+            Ok(()) => Some(Settled::Acquired),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Error(_)) => Some(Settled::Unsupported),
+        }
+    }
+
+    /// The error a lock that was not acquired answers with; `None` when the
+    /// caller may go on, holding the lock or on a filesystem without any.
+    fn denied(&self, outcome: LockOutcome) -> Result<Option<File>, StorageError> {
+        match outcome {
+            LockOutcome::Acquired(file) => Ok(Some(file)),
+            LockOutcome::Unsupported => Ok(None),
+            LockOutcome::Busy => Err(StorageError::LockBusy(self.dir.path().join(LOCK_FILE))),
+            LockOutcome::Error(error) => Err(error.into()),
+        }
     }
 
     fn read(dir: &StateDir) -> SavedDefaults {
@@ -123,7 +213,9 @@ impl DefaultsStore {
     }
 
     /// The saved defaults. Values of this store not yet written win; with
-    /// none pending, a change another process made to the files is read.
+    /// none pending, a change another process made to the files is read. It
+    /// never waits, for the UI calls it: a writer or lock held elsewhere
+    /// answers with the cached values, and the next call refreshes.
     pub fn current(&self) -> SavedDefaults {
         {
             let recorded = self.recorded.lock_unpoisoned();
@@ -131,8 +223,16 @@ impl DefaultsStore {
                 return recorded.values.clone();
             }
         }
-        let _writer = self.writer.lock_unpoisoned();
-        let _lock = Self::lock(&self.dir);
+        let _writer = match self.writer.try_lock() {
+            Ok(guard) => guard,
+            Err(MutexTryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(MutexTryLockError::WouldBlock) => return self.cached(),
+        };
+        let _lock = match Self::acquire(&self.dir, Duration::ZERO) {
+            LockOutcome::Acquired(file) => Some(file),
+            LockOutcome::Unsupported => None,
+            LockOutcome::Busy | LockOutcome::Error(_) => return self.cached(),
+        };
         let mut recorded = self.recorded.lock_unpoisoned();
         let stamp = Self::stamp(&self.dir);
         if recorded.persisted == recorded.revision && recorded.stamp != stamp {
@@ -140,6 +240,10 @@ impl DefaultsStore {
             recorded.stamp = stamp;
         }
         recorded.values.clone()
+    }
+
+    fn cached(&self) -> SavedDefaults {
+        self.recorded.lock_unpoisoned().values.clone()
     }
 
     /// Records new values in memory (`None` leaves that one as it is on disk)
@@ -203,11 +307,11 @@ impl DefaultsStore {
     /// have replaced it. Nothing is recorded here, so it cannot overwrite a
     /// newer choice, and the answer comes from the files, not from memory.
     pub fn confirm_thinking(&self, level: StoredThinking) -> Result<(), ConfirmError> {
-        self.persist()?;
-        let saved = {
-            let _lock = Self::lock(&self.dir);
-            Self::read(&self.dir).thinking
-        };
+        self.persist().map_err(Self::pending)?;
+        let _lock = self
+            .denied(Self::acquire(&self.dir, self.lock_wait))
+            .map_err(Self::pending)?;
+        let saved = Self::read(&self.dir).thinking;
         if saved == Some(level) {
             Ok(())
         } else {
@@ -215,11 +319,30 @@ impl DefaultsStore {
         }
     }
 
+    fn pending(error: StorageError) -> ConfirmError {
+        match error {
+            StorageError::LockBusy(_) => ConfirmError::Pending,
+            other => other.into(),
+        }
+    }
+
     /// Writes what is recorded, unless the files hold it already. The files
     /// are read under the writer, and model and thinking are written
-    /// together when they differ from them. Blocking: async callers run it
-    /// on a blocking thread.
+    /// together when they differ from them. While another process holds the
+    /// lock nothing is written and the values stay pending for the next call
+    /// or the flush at exit, and a background writer retries it with a
+    /// growing delay. A lock that stayed busy for a whole wait is not waited
+    /// on again for another one. Blocking: async callers run it on a
+    /// blocking thread.
     pub fn persist(&self) -> Result<(), StorageError> {
+        let result = self.persist_waiting(false);
+        if matches!(result, Err(StorageError::LockBusy(_))) {
+            self.retry_in_background();
+        }
+        result
+    }
+
+    fn persist_waiting(&self, patient: bool) -> Result<(), StorageError> {
         let _writer = self.writer.lock_unpoisoned();
         let (unsaved, revision) = {
             let recorded = self.recorded.lock_unpoisoned();
@@ -228,7 +351,28 @@ impl DefaultsStore {
             }
             (recorded.unsaved.clone(), recorded.revision)
         };
-        let _lock = Self::lock(&self.dir);
+        let recently_busy = self
+            .busy_since
+            .lock_unpoisoned()
+            .is_some_and(|since| since.elapsed() < self.lock_wait);
+        let lock = if recently_busy && !patient {
+            Err(StorageError::LockBusy(self.dir.path().join(LOCK_FILE)))
+        } else {
+            self.denied(Self::acquire(&self.dir, self.lock_wait))
+        };
+        let _lock = match lock {
+            Ok(lock) => {
+                *self.busy_since.lock_unpoisoned() = None;
+                lock
+            }
+            Err(error) => {
+                if matches!(error, StorageError::LockBusy(_)) {
+                    *self.busy_since.lock_unpoisoned() = Some(Instant::now());
+                }
+                self.report(&error);
+                return Err(error);
+            }
+        };
         let stamp = Self::stamp(&self.dir);
         let on_disk = Self::read(&self.dir);
         let target = SavedDefaults {
@@ -276,12 +420,55 @@ impl DefaultsStore {
         Ok(())
     }
 
+    fn is_pending(&self) -> bool {
+        let recorded = self.recorded.lock_unpoisoned();
+        recorded.persisted != recorded.revision
+    }
+
+    /// Keeps trying a save the lock kept busy, on a thread of its own, with a
+    /// delay that doubles up to [`RETRY_CAP`], until nothing is pending.
+    fn retry_in_background(&self) {
+        let Some(store) = self.shared_as.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if self.retrying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spawned = thread::Builder::new()
+            .name(RETRY_THREAD.into())
+            .spawn(move || store.retry_until_written());
+        if spawned.is_err() {
+            self.retrying.store(false, Ordering::Release);
+        }
+    }
+
+    fn retry_until_written(&self) {
+        let mut delay = self.lock_wait;
+        while self.is_pending() {
+            sleep(delay);
+            match self.persist_waiting(true) {
+                Err(StorageError::LockBusy(_)) => delay = next_delay(delay),
+                Err(_) => break,
+                Ok(()) => {}
+            }
+        }
+        self.retrying.store(false, Ordering::Release);
+    }
+
     /// Routes every later failed write to `sink` too, while it returns true.
     pub fn report_failures_to(&self, sink: impl Fn(&str) -> bool + Send + Sync + 'static) {
         self.failure_sinks.lock_unpoisoned().push(Box::new(sink));
     }
 
     fn report(&self, error: &StorageError) {
+        if let StorageError::LockBusy(path) = error {
+            warn!(
+                state_dir = %self.dir.path().display(),
+                lock = %path.display(),
+                "default for new sessions is pending: another process holds the lock, retrying later"
+            );
+            return;
+        }
         warn!(
             state_dir = %self.dir.path().display(),
             %error,
@@ -294,12 +481,24 @@ impl DefaultsStore {
     }
 }
 
-/// Writes what every store still has pending, for a clean exit.
-pub fn flush_all() {
+fn next_delay(delay: Duration) -> Duration {
+    (delay * 2).min(RETRY_CAP)
+}
+
+/// Writes what every store still has pending, for a clean exit, waiting for
+/// the lock as long as a save does. Answers one line for each store that
+/// could not.
+pub fn flush_all() -> Vec<String> {
     let stores: Vec<_> = STORES.lock_unpoisoned().values().cloned().collect();
-    for store in stores {
-        let _ = store.persist();
-    }
+    flush(&stores)
+}
+
+fn flush(stores: &[Arc<DefaultsStore>]) -> Vec<String> {
+    stores
+        .iter()
+        .filter_map(|store| store.persist_waiting(true).err())
+        .map(|error| format!("{NOT_SAVED_PREFIX}{error}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -309,6 +508,7 @@ mod tests {
     use std::fs;
     use std::thread;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     const FIRST: &str = "anthropic/claude-sonnet-4";
     const SECOND: &str = "openai/gpt-5.4-nano";
@@ -569,5 +769,170 @@ mod tests {
             release_tx.send(()).unwrap();
         });
         assert_eq!(store.current(), pair(SECOND, LOW));
+    }
+
+    fn impatient(directory: &TempDir) -> DefaultsStore {
+        let mut store = other_process(directory);
+        store.lock_wait = Duration::ZERO;
+        store
+    }
+
+    fn hold_lock(directory: &TempDir) -> LockOutcome {
+        DefaultsStore::acquire(
+            &StateDir::from_path(directory.path().to_path_buf()),
+            Duration::ZERO,
+        )
+    }
+
+    #[test]
+    fn a_busy_lock_leaves_the_files_alone_and_the_values_pending() {
+        let directory = TempDir::new().unwrap();
+        let store = impatient(&directory);
+        store.record(Some(FIRST), Some(HIGH));
+        let held = hold_lock(&directory);
+        assert!(matches!(held, LockOutcome::Acquired(_)));
+        assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
+        assert!(matches!(
+            store.confirm_thinking(HIGH),
+            Err(ConfirmError::Pending)
+        ));
+        assert_eq!(on_disk(&directory), SavedDefaults::default());
+        assert_eq!(store.current(), pair(FIRST, HIGH));
+        drop(held);
+        store.persist().unwrap();
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_a_failed_write() {
+        let directory = TempDir::new().unwrap();
+        let store = impatient(&directory);
+        let (failures, received) = flume::unbounded();
+        store.report_failures_to(move |message| failures.send(message.to_owned()).is_ok());
+        let blocked = directory.path().join(LOCK_FILE);
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        store.record(Some(FIRST), Some(HIGH));
+        assert!(matches!(store.persist(), Err(StorageError::Io(_))));
+        assert!(received.try_recv().unwrap().starts_with(NOT_SAVED_PREFIX));
+        assert_eq!(on_disk(&directory), SavedDefaults::default());
+        fs::remove_dir(&blocked).unwrap();
+        store.persist().unwrap();
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+    }
+
+    #[test]
+    fn a_filesystem_without_locks_still_saves() {
+        let unsupported = io::Error::from(io::ErrorKind::Unsupported);
+        assert!(matches!(
+            DefaultsStore::settle(Err(TryLockError::Error(unsupported))),
+            Some(Settled::Unsupported)
+        ));
+        assert!(DefaultsStore::settle(Err(TryLockError::WouldBlock)).is_none());
+        let directory = TempDir::new().unwrap();
+        let store = impatient(&directory);
+        assert!(matches!(store.denied(LockOutcome::Unsupported), Ok(None)));
+    }
+
+    #[test]
+    fn current_does_not_wait_for_a_held_lock() {
+        let directory = TempDir::new().unwrap();
+        let store = other_process(&directory);
+        store.save(Some(FIRST), Some(HIGH)).unwrap();
+        external_write(&directory, SECOND, LOW);
+        let held = hold_lock(&directory);
+        assert_eq!(store.current(), pair(FIRST, HIGH));
+        drop(held);
+        assert_eq!(store.current(), pair(SECOND, LOW));
+    }
+
+    #[test]
+    fn a_busy_lock_is_pending_not_a_failed_save() {
+        let directory = TempDir::new().unwrap();
+        let store = impatient(&directory);
+        let (failures, received) = flume::unbounded();
+        store.report_failures_to(move |message| failures.send(message.to_owned()).is_ok());
+        store.record(Some(FIRST), Some(HIGH));
+        let held = hold_lock(&directory);
+        assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
+        assert!(received.try_recv().is_err());
+        drop(held);
+    }
+
+    #[test]
+    fn the_exit_flush_waits_for_a_lock_released_within_the_wait() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(other_process(&directory));
+        store.record(Some(FIRST), Some(HIGH));
+        let held = hold_lock(&directory);
+        let (started_tx, started) = flume::bounded(1);
+        let flushing = thread::spawn({
+            let store = Arc::clone(&store);
+            move || {
+                started_tx.send(()).unwrap();
+                flush(&[store])
+            }
+        });
+        started.recv().unwrap();
+        drop(held);
+        assert!(flushing.join().unwrap().is_empty());
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+    }
+
+    #[test]
+    fn the_exit_flush_names_a_save_the_lock_prevented() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(impatient(&directory));
+        store.record(Some(FIRST), Some(HIGH));
+        let held = hold_lock(&directory);
+        let unsaved = flush(&[store]);
+        assert_eq!(unsaved.len(), 1);
+        assert!(unsaved[0].starts_with(NOT_SAVED_PREFIX));
+        drop(held);
+    }
+
+    const RETRY_WAIT: Duration = Duration::from_millis(20);
+    const RETRY_DEADLINE: Duration = Duration::from_secs(10);
+
+    fn shared_with_wait(directory: &TempDir, wait: Duration) -> Arc<DefaultsStore> {
+        let mut store = other_process(directory);
+        store.lock_wait = wait;
+        let store = Arc::new(store);
+        store.shared_as.set(Arc::downgrade(&store)).unwrap();
+        store
+    }
+
+    #[test]
+    fn a_save_the_lock_kept_busy_is_retried_until_it_lands() {
+        let directory = TempDir::new().unwrap();
+        let store = shared_with_wait(&directory, RETRY_WAIT);
+        store.record(Some(FIRST), Some(HIGH));
+        let held = hold_lock(&directory);
+        assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
+        assert_eq!(on_disk(&directory), SavedDefaults::default());
+        drop(held);
+        let deadline = Instant::now() + RETRY_DEADLINE;
+        while on_disk(&directory) != pair(FIRST, HIGH) {
+            assert!(Instant::now() < deadline, "the retry never wrote");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_lock_that_just_stayed_busy_is_not_waited_on_again() {
+        let directory = TempDir::new().unwrap();
+        let store = shared_with_wait(&directory, Duration::from_secs(60));
+        store.record(Some(FIRST), Some(HIGH));
+        *store.busy_since.lock_unpoisoned() = Some(Instant::now());
+        let held = hold_lock(&directory);
+        assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
+        drop(held);
+    }
+
+    #[test_case(Duration::from_secs(5), Duration::from_secs(10) ; "doubles")]
+    #[test_case(Duration::from_secs(20), RETRY_CAP ; "stops_at_the_cap")]
+    #[test_case(RETRY_CAP, RETRY_CAP ; "stays_at_the_cap")]
+    fn the_retry_delay_grows_to_a_cap(delay: Duration, expected: Duration) {
+        assert_eq!(next_delay(delay), expected);
     }
 }

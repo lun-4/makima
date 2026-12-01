@@ -1,8 +1,9 @@
 -- /thinking selector: pick an effort level by navigating left/right and
 -- confirm with Enter. Any argument passes straight through to the target
 -- agent's set_model. On the main agent the level is also saved as the default
--- for new sessions, even when it was already set, and the flash claims that
--- only once the save succeeded; a subagent's level is never saved. Without an
+-- for new sessions, even when it was already set. The flash says the default
+-- is saving, then claims it only once the save succeeded, or says it is
+-- pending when another process holds the save; a subagent's level is never saved. Without an
 -- interactive UI the selector has nowhere to open, so only the argument form
 -- works there. A level that cannot be set fails the command; the M-t keymap
 -- flashes the reason instead.
@@ -10,6 +11,8 @@
 local NO_SELECTOR = "the selector needs the TUI; pass a level, e.g. /thinking high"
 -- makima.session.confirm_default_thinking's refusal in print, which saves nothing.
 local PRINT_SAVES_NOTHING = "print saves no preferences"
+-- makima.session.confirm_default_thinking's answer while another process holds the lock.
+local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
 
 local function index_of(list, value)
   for i, v in ipairs(list) do
@@ -76,11 +79,16 @@ local function set_thinking(ctx, agent, mode)
     makima.ui.flash(applied)
     return
   end
+  if makima.session.saves_defaults() then
+    makima.ui.flash(applied .. " (saving default…)")
+  end
   local _, default_err = makima.session.confirm_default_thinking(committed.thinking)
   if not default_err then
     makima.ui.flash(applied .. " (default for new sessions)")
   elseif default_err == PRINT_SAVES_NOTHING then
     makima.ui.flash(applied)
+  elseif default_err == SAVE_PENDING then
+    makima.ui.flash(applied .. " (default pending: another process is saving, will retry)")
   else
     makima.ui.flash(applied .. " (default not saved: " .. default_err .. ")")
   end

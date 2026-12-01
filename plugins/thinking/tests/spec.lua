@@ -5,6 +5,7 @@ local ROOT_ID = "root-agent"
 local CHILD_ID = "child-agent"
 local SAVE_FAILED = "disk full"
 local PRINT_SAVES_NOTHING = "print saves no preferences"
+local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
 local CLICK_HIGH = { { type = "click", row = 1, col = 12 } }
 
 -- Runs the selector against an agent: the root unless `target.child`, whose
@@ -22,8 +23,10 @@ local function selector(events, target)
     levels = makima.model.thinking_levels,
     default = makima.session.set_default_thinking,
     confirm = makima.session.confirm_default_thinking,
+    saves = makima.session.saves_defaults,
   }
   local command, committed, saved, flashed, closed, replayed
+  local log = {}
   makima.api.register_command = function(spec)
     command = spec.handler
   end
@@ -33,6 +36,9 @@ local function selector(events, target)
   end
   makima.model.thinking_levels = function()
     return { "off", "low", "high" }
+  end
+  makima.session.saves_defaults = function()
+    return target.save_err ~= PRINT_SAVES_NOTHING
   end
   makima.session.set_default_thinking = function()
     replayed = true
@@ -54,6 +60,7 @@ local function selector(events, target)
   end
   makima.ui.flash = function(text)
     flashed = text
+    log[#log + 1] = text
   end
   makima.ui.buf = function()
     return {
@@ -98,9 +105,10 @@ local function selector(events, target)
   makima.model.info, makima.model.thinking_levels = originals.info, originals.levels
   makima.session.set_default_thinking = originals.default
   makima.session.confirm_default_thinking = originals.confirm
+  makima.session.saves_defaults = originals.saves
   makima.agent.root = originals.root
   assert(ok, tostring(err))
-  return committed, saved, closed, flashed, replayed
+  return committed, saved, closed, flashed, replayed, log
 end
 
 case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
@@ -109,6 +117,17 @@ case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
   eq(saved, "high")
   eq(closed, true)
   eq(flashed, "Thinking: high (default for new sessions)")
+end)
+
+case("the_flash_says_saving_until_the_save_settles", function()
+  local _, _, _, _, _, log = selector(CLICK_HIGH)
+  eq(table.concat(log, "|"), "Thinking: high (saving default…)|Thinking: high (default for new sessions)")
+end)
+
+case("a_save_held_by_another_process_is_pending_not_failed", function()
+  local _, saved, _, flashed = selector(CLICK_HIGH, { save_err = SAVE_PENDING })
+  eq(saved, nil)
+  eq(flashed, "Thinking: high (default pending: another process is saving, will retry)")
 end)
 
 case("a_child_level_is_applied_but_never_saved", function()
@@ -125,9 +144,14 @@ case("a_failed_save_is_reported_not_claimed", function()
 end)
 
 case("print_reports_only_the_applied_level", function()
-  local _, saved, _, flashed = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
+  local _, saved, _, flashed, _, log = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
   eq(saved, nil)
-  eq(flashed, "Thinking: high")
+  eq(table.concat(log, "|"), "Thinking: high")
+end)
+
+case("a_child_never_announces_a_save", function()
+  local _, _, _, _, _, log = selector(CLICK_HIGH, { child = true })
+  eq(table.concat(log, "|"), "Thinking: high")
 end)
 
 case("chrome_spacing_and_empty_content_are_not_levels", function()

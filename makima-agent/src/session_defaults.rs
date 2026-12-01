@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use makima_config::{ModelPolicy, SessionDefaults};
-use makima_providers::{Model, ProviderRegistry};
+use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
 use makima_storage::StateDir;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::sessions::{Prefs, SessionMeta, StoredThinking};
 use tracing::warn;
 
 use crate::actor::{AgentActorHandle, EffectiveAgentConfig};
+use crate::session_coordinator::SessionCoordinatorHandle;
 
 /// The toggles a session starts on, for every frontend. A session that has
 /// spoken keeps its own; a {blank} one takes config on top of what it saved,
@@ -106,6 +107,31 @@ pub(crate) fn follow_root(
             true
         })
     });
+}
+
+/// Saves `level` as the default thinking for a root that was just given the
+/// level it already had, which commits nothing for [`follow_root`] to see. It
+/// records under the actor lock, ordered with the root's commits, and only
+/// while the root still has `level` and its session is published, so a newer
+/// commit, or the root's replacement, is never overwritten by a late call.
+pub fn reselect_thinking(
+    storage: &StateDir,
+    root: &AgentActorHandle,
+    coordinator: &SessionCoordinatorHandle,
+    level: ThinkingConfig,
+) {
+    let store = DefaultsStore::shared(storage);
+    let recorded = root.with_committed_config(|config| {
+        config.is_some_and(|config| config.thinking == level)
+            && store.record_while(
+                || coordinator.is_published(),
+                None,
+                Some(StoredThinking::from(level)),
+            )
+    });
+    if recorded {
+        smol::unblock(move || store.persist()).detach();
+    }
 }
 
 /// Records only while `published` holds, checked under the store's own lock,

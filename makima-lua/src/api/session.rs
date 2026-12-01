@@ -319,6 +319,17 @@ async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Tabl
     Ok((Some(reply), None))
 }
 
+/// Whether this frontend saves preferences. Print does not, so a caller can
+/// skip announcing a save that will never happen.
+///
+/// @return boolean True when defaults for new sessions are saved.
+/// @example
+/// if makima.session.saves_defaults() then makima.ui.flash("saving...") end
+#[lua_fn]
+fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
+    Ok(lua.app_data_ref::<NoPreferences>().is_none())
+}
+
 /// Delegated tools may change only the session their turn belongs to.
 fn delegated_tool_denial(lua: &Lua, session: MakimaId) -> Option<&'static str> {
     let tool = crate::runtime::delegated_tool(lua)?;
@@ -337,7 +348,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
