@@ -18,7 +18,7 @@ use super::{
     APPROVAL_CHANGED, ActorStatus, AppSession, ApprovalStep, EventLoop, HISTORY, InternalEvent,
     Mode, PLAN, RecordingProvider, SOURCE_MODEL, Status, TARGET_MODEL, WAIT, approve,
     assert_preserved, capable_model, checkpoint, final_ready, implementation_options,
-    implementation_selection, next_ready, pump_until, read_model, read_prefs, read_recents, setup,
+    implementation_selection, next_ready, pump_until, read_recents, saved_defaults, setup,
     sync_preparer, with_event_loop,
 };
 
@@ -241,7 +241,7 @@ fn approval_option_only_change_makes_request_stale() {
         let config = actor.effective_config().unwrap();
         let history = actor.committed_history();
         let recents = read_recents(&event_loop.ctx.storage);
-        let model = read_model(&event_loop.ctx.storage);
+        let defaults = saved_defaults(event_loop);
         approve(event_loop, index, false);
         let ready = final_ready(event_loop, &requests);
         let mut selection = implementation_selection();
@@ -269,7 +269,7 @@ fn approval_option_only_change_makes_request_stale() {
             Some(path.as_path())
         );
         assert_eq!(read_recents(&event_loop.ctx.storage), recents);
-        assert_eq!(read_model(&event_loop.ctx.storage), model);
+        assert_eq!(saved_defaults(event_loop), defaults);
         assert!(requests.is_empty());
     });
 }
@@ -286,8 +286,7 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
         let config = actor.effective_config().unwrap();
         let history = actor.committed_history();
         let recents = read_recents(&event_loop.ctx.storage);
-        let model = read_model(&event_loop.ctx.storage);
-        let prefs = serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap();
+        let defaults = saved_defaults(event_loop);
         let mut selection = implementation_selection();
         if fast {
             selection.fast = Some(true);
@@ -342,11 +341,7 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
             Some(path.as_path())
         );
         assert_eq!(read_recents(&event_loop.ctx.storage), recents);
-        assert_eq!(read_model(&event_loop.ctx.storage), model);
-        assert_eq!(
-            serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap(),
-            prefs
-        );
+        assert_eq!(saved_defaults(event_loop), defaults);
         assert!(requests.is_empty());
     });
 }

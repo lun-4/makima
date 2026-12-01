@@ -1,9 +1,10 @@
-use makima_config::SessionDefaults;
-use makima_providers::Model;
+use std::sync::Arc;
+
+use makima_config::{ModelPolicy, SessionDefaults};
+use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
-use makima_storage::model::{persist_model, read_model};
-use makima_storage::sessions::{Prefs, SessionMeta, StoredThinking, read_prefs, write_prefs};
-use smol::Task;
+use makima_storage::defaults::{DefaultsStore, SavedDefaults};
+use makima_storage::sessions::{Prefs, SessionMeta, StoredThinking};
 use tracing::warn;
 
 use crate::actor::{AgentActorHandle, EffectiveAgentConfig};
@@ -35,64 +36,93 @@ pub fn resolve(
     }
 }
 
-/// Saves the root agent's model and thinking (off included) as the
-/// defaults for new sessions. Only a value that differs from the stored one
-/// is written, so repeated commits touch no file.
-pub fn save_root_defaults(storage: &StateDir, config: &EffectiveAgentConfig) {
-    let spec = config.model.spec();
-    if read_model(storage).as_deref() != Some(spec.as_str()) {
-        persist_model(storage, &spec);
-    }
-    let thinking = Some(StoredThinking::from(config.thinking));
-    let mut prefs = read_prefs(storage);
-    if prefs.default_thinking == thinking {
-        return;
-    }
-    prefs.default_thinking = thinking;
-    if let Err(error) = write_prefs(storage, &prefs) {
-        warn!(%error, "default thinking could not be saved");
+/// The saved default thinking as prefs, from the process-wide store, so a
+/// session opened right after a change starts on it.
+pub fn saved_prefs(storage: &StateDir) -> Prefs {
+    Prefs {
+        default_thinking: DefaultsStore::shared(storage).current().thinking,
     }
 }
 
-/// Keeps the new-session defaults following the root agent: every config it
-/// commits until the actor closes, when the task ends, and with
-/// `save_current` (a resumed session, or one that carries its root config
-/// in) the config it opened with. A brand-new session opens with the
-/// defaults themselves, so saving them back would only pin what config
-/// derived, like `always_thinking`. Every frontend publishes its session
-/// through here; print, which saves no preferences, has no state dir to pass.
-pub(crate) fn follow_root(
-    storage: StateDir,
-    root: &AgentActorHandle,
-    save_current: bool,
-) -> Task<()> {
-    let commits = root.subscribe_config_commits();
-    if save_current && let Some(commit) = root.config_snapshot() {
-        save_root_defaults(&storage, &commit.config);
+/// The model a new session starts on when its invocation named none: the
+/// saved default, when the policy allows it and a provider knows it. `None`
+/// leaves the caller's fallback, as startup falls back to `default_model`.
+pub fn saved_model(
+    storage: &StateDir,
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+) -> Option<Model> {
+    let spec = DefaultsStore::shared(storage).current().model?;
+    let model = policy
+        .allows(&spec)
+        .then(|| providers.model(&spec).ok())
+        .flatten();
+    if model.is_none() {
+        warn!(spec, "saved model unavailable or disallowed, falling back");
     }
-    smol::spawn(async move {
-        while let Ok(commit) = commits.recv_async().await {
-            save_root_defaults(&storage, &commit.config);
+    model
+}
+
+fn saved_values(config: &EffectiveAgentConfig) -> SavedDefaults {
+    SavedDefaults {
+        model: Some(config.model.spec()),
+        thinking: Some(StoredThinking::from(config.thinking)),
+    }
+}
+
+/// Saves the root agent's model and thinking (off included) as the defaults
+/// for new sessions whenever a commit changes either, until the actor closes
+/// or `published` turns false (its session was replaced or retired). Another
+/// commit, like swapping the startup provider for the prepared one, saves
+/// nothing. With `save_opening` (a resumed session, or one that carries its
+/// root config in) the config it opened with is saved too. A brand-new
+/// session opens with the defaults themselves, so saving them back would only
+/// pin what config derived, like `always_thinking`. Every frontend publishes
+/// its session through here; print, which saves nothing, has no state dir.
+///
+/// Values are recorded in commit order under the actor lock and written off
+/// the executor by the store's single writer.
+pub(crate) fn follow_root(
+    storage: &StateDir,
+    root: &AgentActorHandle,
+    published: impl Fn() -> bool + Send + 'static,
+    save_opening: bool,
+) {
+    let store = DefaultsStore::shared(storage);
+    root.follow_config(move |opening| {
+        let mut last = opening.map(saved_values);
+        if save_opening && let Some(values) = &last {
+            save(&store, values);
         }
-    })
+        Box::new(move |config: &EffectiveAgentConfig| {
+            if !published() {
+                return false;
+            }
+            let observed = saved_values(config);
+            if last.as_ref().map_or(save_opening, |last| *last != observed) {
+                save(&store, &observed);
+            }
+            last = Some(observed);
+            true
+        })
+    });
+}
+
+fn save(store: &Arc<DefaultsStore>, values: &SavedDefaults) {
+    if store.record(values.model.as_deref(), values.thinking) {
+        let store = Arc::clone(store);
+        smol::unblock(move || store.persist()).detach();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AgentMode, RunSettings};
-    use makima_providers::ThinkingConfig;
     use makima_providers::model::{FastSupport, ThinkingSupport};
-    use makima_providers::provider::unconfigured;
-    use makima_storage::sessions::{Effort, StoredThinking};
-    use std::fs;
-    use tempfile::TempDir;
+    use makima_storage::sessions::Effort;
     use test_case::test_case;
 
     const SPEC: &str = "anthropic/claude-opus-5";
-    const OTHER_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
-    const MODEL_FILE: &str = "model";
-    const PREFS_FILE: &str = "prefs.json";
     const HIGH: Option<StoredThinking> = Some(StoredThinking::Effort {
         level: Effort::High,
     });
@@ -184,42 +214,5 @@ mod tests {
             &model(false),
         );
         assert_eq!(resolved, knobs(false, true, None));
-    }
-
-    fn root_config(spec: &str, thinking: ThinkingConfig) -> EffectiveAgentConfig {
-        EffectiveAgentConfig::new(
-            RunSettings {
-                provider: unconfigured(),
-                model: Model::from_spec(spec).unwrap(),
-                fast: false,
-                workflow: false,
-                thinking,
-            },
-            AgentMode::Build,
-        )
-    }
-
-    #[test]
-    fn save_root_defaults_writes_only_what_changed() {
-        let directory = TempDir::new().unwrap();
-        let storage = StateDir::from_path(directory.path().to_path_buf());
-        let model_path = directory.path().join(MODEL_FILE);
-        let prefs_path = directory.path().join(PREFS_FILE);
-        let saved_model = format!("{SPEC}\n");
-        let saved_prefs = serde_json::to_string(&Prefs {
-            default_thinking: HIGH,
-        })
-        .unwrap();
-        fs::write(&model_path, &saved_model).unwrap();
-        fs::write(&prefs_path, &saved_prefs).unwrap();
-        save_root_defaults(
-            &storage,
-            &root_config(SPEC, ThinkingConfig::Effort(Effort::High)),
-        );
-        assert_eq!(fs::read_to_string(&model_path).unwrap(), saved_model);
-        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), saved_prefs);
-        save_root_defaults(&storage, &root_config(OTHER_SPEC, ThinkingConfig::Off));
-        assert_eq!(read_model(&storage).as_deref(), Some(OTHER_SPEC));
-        assert_eq!(read_prefs(&storage).default_thinking, OFF);
     }
 }

@@ -37,6 +37,7 @@ The `model` value is a `provider/model-id` spec, same format as `makima --model`
 
 - Sessions persist. Loading a session sends its saved conversation to the editor. A session that is open in another terminal cannot be loaded.
 - Session options include Model, YOLO, Fast, Workflow, and available plugin options such as Bash auto mode. New and loaded sessions return the complete ordered option list. Option updates also contain the complete list.
+- `session/new` starts on the saved default model (unless `makima acp -m` named one) and the saved thinking level; see [Default model](/docs/quick-start/#default-model-optional). Changing the main agent's model or thinking saves them for the next session.
 - Model switching uses the editor's model selector. All configured providers appear. Providers such as OpenRouter add discovered models in the background. A model change and any required Fast disablement appear as one update.
 - Modes switch between build mode and plan mode. Build mode has full tool access. Plan mode limits writes to the plan file.
 - Tool permission prompts appear in the editor. The user can allow or reject the operation once or always.

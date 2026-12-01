@@ -23,8 +23,6 @@ use makima_storage::StateDir;
 #[cfg(test)]
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::sessions::StoredMode;
-#[cfg(test)]
-use makima_storage::sessions::read_prefs;
 
 use crate::AppSession;
 
@@ -172,7 +170,7 @@ impl SessionState {
         }
         let settings = session_defaults::resolve(
             defaults,
-            &read_prefs(storage),
+            &session_defaults::saved_prefs(storage),
             self.projection.seed_meta(),
             self.projection
                 .root_history()

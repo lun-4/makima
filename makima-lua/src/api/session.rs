@@ -5,8 +5,8 @@
 use makima_agent::SessionMailbox;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::parse_thinking;
+use makima_storage::defaults::DefaultsStore;
 use makima_storage::id::MakimaId;
-use makima_storage::sessions::{Prefs, write_prefs};
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 use crate::agent_errors::{
@@ -282,12 +282,7 @@ fn set_default_thinking(lua: &Lua, mode: String) -> LuaResult<Pair<Table>> {
     }
     let thinking = try_pair!(parse_thinking(mode.trim()));
     let state_dir = try_pair!(host_state_dir(lua));
-    try_pair!(write_prefs(
-        &state_dir,
-        &Prefs {
-            default_thinking: Some(thinking.into()),
-        },
-    ));
+    try_pair!(DefaultsStore::shared(&state_dir).save(None, Some(thinking.into())));
     let reply = lua.create_table()?;
     reply.set("mode", thinking.to_string())?;
     Ok((Some(reply), None))

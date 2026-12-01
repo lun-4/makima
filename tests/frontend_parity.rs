@@ -246,7 +246,8 @@ impl Scenario {
     }
 
     /// Every interface but print saves the root agent's model and thinking
-    /// as the defaults for new sessions once its config changes.
+    /// as the defaults for new sessions once a change touches either; a mode
+    /// change saves nothing.
     fn check_saved_defaults(self, state: &StateDir) {
         let saved = match self {
             Self::ModelSwitch => Some((OTHER_MODEL, StoredThinking::Off)),
@@ -256,8 +257,7 @@ impl Scenario {
                     level: Effort::High,
                 },
             )),
-            Self::LuaMode => Some((MODEL, StoredThinking::Off)),
-            Self::LuaUiRoundTrip => None,
+            Self::LuaMode | Self::LuaUiRoundTrip => None,
         };
         assert_eq!(
             read_model(state),

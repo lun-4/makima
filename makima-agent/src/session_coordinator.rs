@@ -1432,6 +1432,11 @@ impl SessionCoordinatorHandle {
             .map_err(|_| SessionCoordinatorError::StaleSession(self.session_id))
     }
 
+    /// False once the session closed, retired or was replaced.
+    pub(crate) fn is_published(&self) -> bool {
+        !self.publication_lifetime.token.is_cancelled()
+    }
+
     pub fn retire(&self) {
         if self.ensure_live().is_err() {
             return;
@@ -2766,9 +2771,8 @@ pub(crate) mod tests {
     use crate::context::root_context;
     use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
     use crate::modes::{ModeDef, ModeId};
-    use crate::session_defaults::follow_root;
+    use crate::session_defaults::{follow_root, saved_prefs};
     use crate::test_util::MockBackend;
-    use crate::test_util::poll_until;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
     use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
     use makima_providers::Effort;
@@ -2776,6 +2780,7 @@ pub(crate) mod tests {
     use makima_providers::{Model, ThinkingSupport};
     use makima_storage::StateDir;
     use makima_storage::checkpoint::CheckpointAck;
+    use makima_storage::defaults::{DefaultsStore, SavedDefaults};
     use makima_storage::model::read_model;
     use makima_storage::sessions::{StoredThinking, read_prefs};
     use std::sync::atomic::AtomicBool;
@@ -2810,8 +2815,6 @@ pub(crate) mod tests {
     const CURRENT_MODEL: &str = "current/model";
     const DISCOVERED_MODEL: &str = "other/model";
     const THINKING_OFF: &str = "off";
-    const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
-    const DEFAULT_NOT_SAVED: &str = "the default for new sessions was not saved";
 
     impl SessionCoordinatorHandle {
         async fn barrier(&self) {
@@ -6054,33 +6057,79 @@ pub(crate) mod tests {
         });
     }
 
+    /// A published root on `storage` whose defaults follower is live while
+    /// its coordinator is.
+    fn followed_root(
+        storage: &StateDir,
+        save_opening: bool,
+    ) -> (SessionCoordinatorHandle, AgentRef) {
+        let mut params = params(MakimaId::generate(), writer(false));
+        params.definitions = builtin_option_definitions(
+            CAPABLE_MODEL,
+            [Arc::from(CAPABLE_MODEL)],
+            false,
+            false,
+            false,
+            ThinkingConfig::Off,
+        );
+        let coordinator = SessionCoordinatorHandle::register(params).unwrap();
+        let mut config = (*projection_config(false)).clone();
+        config.settings.model = test_model(CAPABLE_MODEL);
+        let agent = bind_config(&coordinator, config, Arc::default());
+        let published = coordinator.clone();
+        follow_root(
+            storage,
+            &agent.actor().unwrap(),
+            move || published.is_published(),
+            save_opening,
+        );
+        (coordinator, agent)
+    }
+
+    async fn commit_root(agent: &AgentRef, spec: &str, thinking: Option<ThinkingConfig>) {
+        agent
+            .actor()
+            .unwrap()
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                model: Some(PreparedModel {
+                    provider: Arc::new(NullProvider),
+                    model: test_model(spec),
+                }),
+                thinking,
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+    }
+
+    fn on_disk(storage: &StateDir) -> SavedDefaults {
+        SavedDefaults {
+            model: read_model(storage),
+            thinking: read_prefs(storage).default_thinking,
+        }
+    }
+
     #[test_case(true; "resumed_session")]
     #[test_case(false; "new_session")]
     fn root_config_changes_save_the_new_session_defaults(resumed: bool) {
         smol::block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let storage = StateDir::from_path(directory.path().to_path_buf());
-            let mut params = params(MakimaId::generate(), writer(false));
-            params.definitions = builtin_option_definitions(
-                CAPABLE_MODEL,
-                [Arc::from(CAPABLE_MODEL)],
-                false,
-                false,
-                false,
-                ThinkingConfig::Off,
-            );
-            let coordinator = SessionCoordinatorHandle::register(params).unwrap();
-            let mut config = (*projection_config(false)).clone();
-            config.settings.model = test_model(CAPABLE_MODEL);
-            let agent = bind_config(&coordinator, config, Arc::default());
-            follow_root(storage.clone(), &agent.actor().unwrap(), resumed).detach();
+            let store = DefaultsStore::shared(&storage);
+            let (coordinator, _root) = followed_root(&storage, resumed);
+            let opening = SavedDefaults {
+                model: Some(CAPABLE_MODEL.into()),
+                thinking: Some(StoredThinking::Off),
+            };
             assert_eq!(
-                read_model(&storage).as_deref(),
-                resumed.then_some(CAPABLE_MODEL)
-            );
-            assert_eq!(
-                read_prefs(&storage).default_thinking,
-                resumed.then_some(StoredThinking::Off)
+                store.current(),
+                if resumed {
+                    opening
+                } else {
+                    SavedDefaults::default()
+                }
             );
             coordinator
                 .set_option(THINKING_OPTION_ID, "high")
@@ -6089,11 +6138,7 @@ pub(crate) mod tests {
             let high = Some(StoredThinking::Effort {
                 level: Effort::High,
             });
-            poll_until(SAVE_TIMEOUT, || {
-                (read_prefs(&storage).default_thinking == high).then_some(())
-            })
-            .await
-            .expect(DEFAULT_NOT_SAVED);
+            assert_eq!(saved_prefs(&storage).default_thinking, high);
             coordinator
                 .set_model(ModelSelection {
                     spec: Some(Arc::from(FAST_TIER_TARGET)),
@@ -6101,12 +6146,66 @@ pub(crate) mod tests {
                 })
                 .await
                 .unwrap();
-            poll_until(SAVE_TIMEOUT, || {
-                (read_model(&storage).as_deref() == Some(FAST_TIER_TARGET)).then_some(())
+            assert_eq!(store.current().model.as_deref(), Some(FAST_TIER_TARGET));
+            smol::unblock({
+                let store = Arc::clone(&store);
+                move || store.persist()
             })
             .await
-            .expect(DEFAULT_NOT_SAVED);
+            .unwrap();
+            assert_eq!(on_disk(&storage), store.current());
             coordinator.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn provider_swap_with_the_same_values_saves_nothing() {
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let store = DefaultsStore::shared(&storage);
+            let (coordinator, root) = followed_root(&storage, false);
+            let before = root.actor().unwrap().config_snapshot().unwrap().generation;
+            commit_root(&root, CAPABLE_MODEL, None).await;
+            let after = root.actor().unwrap().config_snapshot().unwrap().generation;
+            assert_ne!(after, before);
+            assert_eq!(store.current(), SavedDefaults::default());
+            store.persist().unwrap();
+            assert_eq!(on_disk(&storage), SavedDefaults::default());
+            let high = ThinkingConfig::Effort(Effort::High);
+            commit_root(&root, CAPABLE_MODEL, Some(high)).await;
+            assert_eq!(
+                store.current(),
+                SavedDefaults {
+                    model: Some(CAPABLE_MODEL.into()),
+                    thinking: Some(high.into()),
+                }
+            );
+            coordinator.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_retired_root_cannot_overwrite_the_next_roots_defaults() {
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let store = DefaultsStore::shared(&storage);
+            let (older, older_root) = followed_root(&storage, false);
+            let high = ThinkingConfig::Effort(Effort::High);
+            commit_root(&older_root, CAPABLE_MODEL, Some(high)).await;
+            assert_eq!(saved_prefs(&storage).default_thinking, Some(high.into()));
+            let (newer, _newer_root) = followed_root(&storage, true);
+            older.retire();
+            commit_root(&older_root, FAST_TIER_TARGET, None).await;
+            let opening = SavedDefaults {
+                model: Some(CAPABLE_MODEL.into()),
+                thinking: Some(StoredThinking::Off),
+            };
+            assert_eq!(store.current(), opening);
+            store.persist().unwrap();
+            assert_eq!(on_disk(&storage), opening);
+            newer.close().await.unwrap();
         });
     }
 }

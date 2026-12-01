@@ -115,7 +115,9 @@ makima.setup({
 })
 ```
 
-Without it, new sessions start with the model and thinking level the main agent last used. A change to them from the TUI, an ACP client or the SDK becomes the default, and so does the setup of a session you resume. Subagents and `--print` never change it.
+New sessions start with the model and thinking level the main agent last changed to. That saved model wins over `default_model` as long as the model policy allows it and a provider knows it; `default_model` applies when nothing is saved yet or the saved model is unavailable.
+
+Changing the main agent's model or thinking from the TUI, an ACP client or the SDK saves both, and so does resuming a session or approving a plan into a fresh one. A brand-new session's starting setup is not saved, so `always_thinking` keeps applying until you pick a level. `-m` picks the model for the sessions that run starts (in ACP, every `session/new`); a later `/new` in the TUI takes the saved model. Subagents and `--print` never change the defaults.
 
 ## Teach it your project
 

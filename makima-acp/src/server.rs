@@ -34,6 +34,7 @@ use makima_agent::session::{
 use makima_agent::session_coordinator::{
     ModelPreparer, SessionCoordinatorError, SessionCoordinatorHandle,
 };
+use makima_agent::session_defaults;
 use makima_agent::session_options::{SessionOptionError, SessionOptionsSnapshot};
 use makima_agent::session_recovery::continue_all_agents;
 use makima_agent::tools::QuestionMode;
@@ -566,7 +567,13 @@ async fn new_session(
     );
     let permissions = load_permissions(&project_config)?;
     close_session(srv).await;
-    let seed = StoredSession::new(&params.model.spec(), &req.cwd.to_string_lossy());
+    let model = if params.model_explicit {
+        None
+    } else {
+        session_defaults::saved_model(&params.storage, &params.providers, &params.model_policy)
+    };
+    let model = model.as_ref().unwrap_or(&params.model);
+    let seed = StoredSession::new(&model.spec(), &req.cwd.to_string_lossy());
     let id = seed.id;
     let (snapshot, mode) = open_acp_session(
         srv,
@@ -2418,7 +2425,7 @@ mod tests {
     };
     use makima_providers::{
         ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
-        RequestDelivery, Role,
+        ModelSelection, RequestDelivery, Role, ThinkingConfig,
     };
     use makima_storage::checkpoint::{ClaimingWriter, accept_all};
     use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
@@ -8730,6 +8737,61 @@ mod tests {
             let config = view.scopes[&Some(root_id)].config.as_ref().unwrap();
             assert_eq!(config.model, OFFLINE_SPEC);
             assert_eq!(config.options[MODEL_OPTION_ID], OFFLINE_SPEC);
+            close_session(&mut srv).await;
+        });
+    }
+
+    #[test_case(false, FAST_SPEC; "saved_default")]
+    #[test_case(true, OFFLINE_SPEC; "explicit_model")]
+    fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str) {
+        configure_test_paths();
+        smol::block_on(async {
+            let tmp = TempDir::new().unwrap();
+            let providers = spec_providers();
+            let mut params = test_params(
+                providers.model(OFFLINE_SPEC).unwrap(),
+                tmp.path().to_path_buf(),
+            );
+            params.providers = providers;
+            params.model_explicit = explicit;
+            let (out_tx, _out_rx) = flume::unbounded();
+            let mut srv = Server {
+                out_tx,
+                catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+                session: None,
+                elicitation: false,
+                supports_boolean: false,
+                lua_event_handle: params.lua_event_handle.clone(),
+                dispatch: None,
+            };
+            let request = serde_json::json!({
+                "params": { "cwd": tmp.path(), "mcpServers": [] }
+            });
+            new_session(&mut srv, &request, &params).await.unwrap();
+            let high = ThinkingConfig::Effort(Effort::High);
+            srv.session
+                .as_ref()
+                .unwrap()
+                .coordinator()
+                .set_model(ModelSelection {
+                    spec: Some(Arc::from(FAST_SPEC)),
+                    thinking: Some(high),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            new_session(&mut srv, &request, &params).await.unwrap();
+            let config = srv
+                .session
+                .as_ref()
+                .unwrap()
+                .handle
+                .root()
+                .effective_config()
+                .unwrap()
+                .unwrap();
+            assert_eq!(config.model.spec(), expected);
+            assert_eq!(config.thinking, high);
             close_session(&mut srv).await;
         });
     }

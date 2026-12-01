@@ -26,12 +26,13 @@ use makima_providers::{
     ModelCapabilities, ProviderEvent, RequestDelivery, RequestOptions, Role, StopReason,
     StreamResponse, ThinkingSupport, TokenUsage,
 };
+use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::id::{AgentId, SessionRef};
 use makima_storage::model::{read_model, read_recents};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_lock;
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
-use makima_storage::sessions::{StoredMode, read_prefs};
+use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
 use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
@@ -87,6 +88,10 @@ fn implementation_selection() -> ModelSelection {
         thinking: Some(DomainThinkingConfig::Effort(Effort::High)),
         fast: Some(false),
     }
+}
+
+fn saved_defaults(event_loop: &EventLoop<'_>) -> SavedDefaults {
+    DefaultsStore::shared(&event_loop.ctx.storage).current()
 }
 
 fn implementation_options() -> RequestOptions {
@@ -444,7 +449,7 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         assert!(matches!(child_before.status, ActorStatus::Running(_)));
         let history = actor.committed_history();
         let recent = read_recents(&event_loop.ctx.storage);
-        let saved_model = read_model(&event_loop.ctx.storage);
+        let saved = saved_defaults(event_loop);
         let run = event_loop.sessions[index].app.run_id;
         let config = actor.effective_config().unwrap();
         approve(event_loop, index, true);
@@ -460,7 +465,7 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
         assert_eq!(child.snapshot().lifecycle, child_before.lifecycle);
         assert!(Arc::ptr_eq(&history, &actor.committed_history()));
         assert_eq!(read_recents(&event_loop.ctx.storage), recent);
-        assert_eq!(read_model(&event_loop.ctx.storage), saved_model);
+        assert_eq!(saved_defaults(event_loop), saved);
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Plan);
         assert_eq!(
             event_loop.sessions[index].app.state.plan.path(),
@@ -839,9 +844,8 @@ fn managed_child_approval(
         event_loop.sync_orchestration();
         stage_with_picker(event_loop, index);
         let history = child.committed_history();
-        let prefs = serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap();
+        let defaults = saved_defaults(event_loop);
         let recents = read_recents(&event_loop.ctx.storage);
-        let saved_model = read_model(&event_loop.ctx.storage);
         if matches!(&failure, Some((_, ChildApprovalFailure::Unsupported))) {
             let prepare = event_loop.ctx.prepare_provider.clone();
             event_loop.ctx.prepare_provider = Arc::new(move |spec| {
@@ -931,12 +935,8 @@ fn managed_child_approval(
                 &root_actor.effective_config().unwrap()
             ));
             assert!(Arc::ptr_eq(&root_history, &root_actor.committed_history()));
-            assert_eq!(
-                serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap(),
-                prefs
-            );
+            assert_eq!(saved_defaults(event_loop), defaults);
             assert_eq!(read_recents(&event_loop.ctx.storage), recents);
-            assert_eq!(read_model(&event_loop.ctx.storage), saved_model);
             assert!(requests.is_empty());
             shutdown_manager(&manager);
             return;
@@ -1530,8 +1530,7 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         }
         stage_with_picker(event_loop, index);
         let original_id = event_loop.sessions[index].id();
-        let prefs = serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap();
-        let stored_model = read_model(&event_loop.ctx.storage);
+        let saved = saved_defaults(event_loop);
         let recents = read_recents(&event_loop.ctx.storage);
         approve(event_loop, index, fresh);
         approve(event_loop, index, fresh);
@@ -1539,11 +1538,7 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         assert!(requests.is_empty());
         assert_eq!(event_loop.sessions[index].id(), original_id);
         assert_eq!(read_recents(&event_loop.ctx.storage), recents);
-        assert_eq!(read_model(&event_loop.ctx.storage), stored_model);
-        assert_eq!(
-            serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap(),
-            prefs
-        );
+        assert_eq!(saved_defaults(event_loop), saved);
         assert_eq!(
             event_loop.sessions[index].app.root_config().model.spec(),
             SOURCE_MODEL
@@ -1583,13 +1578,19 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
                 .map(String::as_str),
             Some(TARGET_MODEL)
         );
-        pump_until(event_loop, |event_loop| {
-            read_model(&event_loop.ctx.storage).as_deref() == Some(TARGET_MODEL)
-                && read_prefs(&event_loop.ctx.storage)
-                    .default_thinking
-                    .map(DomainThinkingConfig::from)
-                    == Some(implementation_options().thinking)
-        });
+        let saved = saved_defaults(event_loop);
+        assert_eq!(saved.model.as_deref(), Some(TARGET_MODEL));
+        assert_eq!(
+            saved.thinking.map(DomainThinkingConfig::from),
+            Some(implementation_options().thinking)
+        );
+        DefaultsStore::shared(&event_loop.ctx.storage)
+            .persist()
+            .unwrap();
+        assert_eq!(
+            read_model(&event_loop.ctx.storage).as_deref(),
+            Some(TARGET_MODEL)
+        );
         let (model, options, messages, _) = requests.recv_timeout(WAIT).unwrap();
         assert_eq!(model, TARGET_MODEL);
         assert_eq!(options, implementation_options());

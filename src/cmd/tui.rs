@@ -18,6 +18,7 @@ use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_providers::model::{Model, ModelTier};
 use makima_providers::{ProviderRegistry, Timeouts};
 use makima_storage::StateDir;
+use makima_storage::defaults::flush_all;
 use makima_storage::id::MakimaId;
 use makima_ui::{AppSession, RunOutcome, StartupSessions};
 
@@ -473,6 +474,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                     "plugin host and teardown joined"
                 );
                 if code != 0 {
+                    flush_all();
                     std::process::exit(code);
                 }
                 return Ok(());

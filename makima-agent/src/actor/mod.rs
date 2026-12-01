@@ -104,6 +104,10 @@ pub async fn graph_quiescence_barrier(
     Err(ActorError::Busy)
 }
 
+/// Sees each committed config in commit order, under the actor lock, so it
+/// must not take that lock. Returning false stops it.
+pub(crate) type ConfigFollower = Box<dyn FnMut(&EffectiveAgentConfig) -> bool + Send>;
+
 pub type AdmissionPolicyConstraint =
     Arc<dyn Fn(&EffectiveAgentConfig) -> Result<(), String> + Send + Sync>;
 
@@ -680,6 +684,7 @@ pub(crate) struct ActorState {
     prepared_publication: Option<prepared::PreparedPublicationState>,
     config_publication: Option<Arc<()>>,
     config_observers: Vec<flume::Sender<ConfigCommit>>,
+    config_followers: Vec<ConfigFollower>,
     event_observers: Vec<flume::Sender<ActorEvent>>,
     graph_observers: Vec<(AgentId, flume::Sender<(AgentId, ActorEvent)>)>,
     next_operation_id: u64,
@@ -1283,6 +1288,7 @@ impl ActorState {
             self.event_observers.clear();
             self.graph_observers.clear();
             self.config_observers.clear();
+            self.config_followers.clear();
         }
     }
 
@@ -1389,6 +1395,7 @@ impl ActorState {
             prepared_publication: None,
             config_publication: None,
             config_observers: Vec::new(),
+            config_followers: Vec::new(),
             event_observers: Vec::new(),
             graph_observers: Vec::new(),
             next_operation_id: 0,
@@ -2844,6 +2851,20 @@ impl AgentActorHandle {
             })
     }
 
+    /// Builds a follower from the current config (`None` before the first)
+    /// and runs it on every later commit until the actor closes. Both happen
+    /// under the actor lock, so no commit falls between them.
+    pub(crate) fn follow_config(
+        &self,
+        start: impl FnOnce(Option<&EffectiveAgentConfig>) -> ConfigFollower,
+    ) {
+        let mut state = self.inner.state.lock_unpoisoned();
+        let follower = start(state.policy.as_deref());
+        if !state.close_emitted() {
+            state.config_followers.push(follower);
+        }
+    }
+
     pub fn subscribe_config_commits(&self) -> flume::Receiver<ConfigCommit> {
         let (sender, receiver) = flume::unbounded();
         let mut state = self.inner.state.lock_unpoisoned();
@@ -3332,6 +3353,7 @@ impl AgentActorHandle {
         }
         let config = Arc::new(config.normalize_initial_mode());
         state.policy = Some(Arc::clone(&config));
+        state.config_followers.retain_mut(|follow| follow(&config));
         let generation = state.policy_generation;
         state.emit(ActorEvent::Config(ConfigCommit {
             identity: Arc::clone(&self.inner.identity),

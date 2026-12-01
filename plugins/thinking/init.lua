@@ -1,11 +1,15 @@
 -- /thinking selector: pick an effort level by navigating left/right and
 -- confirm with Enter. Any argument passes straight through to the target
--- agent's set_model; the agent layer saves the main agent's level as the
--- default for new sessions. Without an interactive UI the selector has
--- nowhere to open, so only the argument form works there. A level that cannot
--- be set fails the command; the M-t keymap flashes the reason instead.
+-- agent's set_model. On the main agent the level is also saved as the default
+-- for new sessions, even when it was already set, and the flash claims that
+-- only once the save succeeded; a subagent's level is never saved. Without an
+-- interactive UI the selector has nowhere to open, so only the argument form
+-- works there. A level that cannot be set fails the command; the M-t keymap
+-- flashes the reason instead.
 
 local NO_SELECTOR = "the selector needs the TUI; pass a level, e.g. /thinking high"
+-- makima.session.set_default_thinking's refusal in print, which saves nothing.
+local PRINT_SAVES_NOTHING = "print saves no preferences"
 
 local function index_of(list, value)
   for i, v in ipairs(list) do
@@ -57,12 +61,29 @@ local function target(ctx)
   return agent, config.model
 end
 
+local function is_root(ctx, agent)
+  local root = makima.agent.root(ctx)
+  return root ~= nil and root:id() == agent:id()
+end
+
 local function set_thinking(ctx, agent, mode)
   local committed, err = agent:set_model(ctx, { thinking = mode })
   if not committed then
     fail(err)
   end
-  makima.ui.flash("Thinking: " .. committed.thinking .. " (default for new sessions)")
+  local applied = "Thinking: " .. committed.thinking
+  if not is_root(ctx, agent) then
+    makima.ui.flash(applied)
+    return
+  end
+  local _, default_err = makima.session.set_default_thinking(committed.thinking)
+  if not default_err then
+    makima.ui.flash(applied .. " (default for new sessions)")
+  elseif default_err == PRINT_SAVES_NOTHING then
+    makima.ui.flash(applied)
+  else
+    makima.ui.flash(applied .. " (default not saved: " .. default_err .. ")")
+  end
 end
 
 local function open_selector(ctx)

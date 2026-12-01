@@ -11,6 +11,7 @@ use makima_domain::LockExt;
 use std::collections::HashMap;
 use std::future::{Future, pending, poll_fn};
 use std::io;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,6 +50,7 @@ use makima_agent::session::{
 use makima_agent::session_coordinator::{
     ModelPreparer, SessionCoordinatorHandle, canonical_directory, publication_claim,
 };
+use makima_agent::session_defaults;
 use makima_agent::session_options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
@@ -85,6 +87,7 @@ use makima_storage::StateDir;
 #[cfg(test)]
 use makima_storage::StorageError;
 use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::defaults::DefaultsStore;
 #[cfg(test)]
 use makima_storage::id::SessionRef;
 use makima_storage::id::{MakimaId, MakimaIdParseError};
@@ -1743,6 +1746,10 @@ impl<'t> EventLoop<'t> {
         let initial_provider = model_slot.load().provider.identity();
         let (internal_tx, internal_rx) = flume::unbounded();
         let (warn_tx, warn_rx) = flume::unbounded::<String>();
+        DefaultsStore::shared(&storage).report_failures_to({
+            let warn_tx = warn_tx.clone();
+            move |message| warn_tx.try_send(message.to_owned()).is_ok()
+        });
         let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
         let sessions_dir = storage.ensure_subdir(SESSIONS_DIR)?;
 
@@ -3464,11 +3471,33 @@ impl<'t> EventLoop<'t> {
         .detach();
     }
 
+    /// A blank tab starts on the saved default model, reusing the provider of
+    /// a tab already on it (the focused one first); without a usable saved
+    /// default it takes the focused tab's model.
     fn spawn_blank_runtime(&self) -> Result<SessionRuntime> {
-        let (session, provider) =
-            new_session_from_slot(self.focused_model_slot(), &self.ctx.workspace_cwd);
-        self.ctx
-            .spawn_runtime_with_provider(session, Some(provider))
+        let cwd = &self.ctx.workspace_cwd;
+        let saved = session_defaults::saved_model(
+            &self.ctx.storage,
+            &self.ctx.providers,
+            &self.ctx.model_policy,
+        )
+        .map(|model| model.spec());
+        let from_slot = |slot: &ProviderSlot| {
+            let (session, provider) = new_session_from_slot(slot, cwd);
+            (session, Some(provider))
+        };
+        let (session, provider) = match saved {
+            None => from_slot(self.focused_model_slot()),
+            Some(spec) => iter::once(self.focused_model_slot())
+                .chain(self.sessions.iter().map(|rt| &rt.model_slot))
+                .chain(iter::once(&self.ctx.model_slot))
+                .find(|slot| slot.load().model.spec() == spec)
+                .map_or_else(
+                    || (AppSession::new(&spec, cwd), None),
+                    |slot| from_slot(slot),
+                ),
+        };
+        self.ctx.spawn_runtime_with_provider(session, provider)
     }
 
     fn push_runtime(&mut self, rt: SessionRuntime) -> usize {
@@ -5467,11 +5496,12 @@ mod tests {
         ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentInput, BackendResult, BufferSnapshot,
         ControlWork, WorkKind,
     };
-    use makima_domain::ThinkingConfig as DomainThinkingConfig;
+    use makima_domain::{ModelSelection, ThinkingConfig as DomainThinkingConfig};
     use makima_providers::provider::BoxFuture;
     use makima_providers::{
         AgentError, ContentBlock, Invocation, RequestDelivery, RequestOptions, Role, StreamResponse,
     };
+    use makima_storage::defaults::SavedDefaults;
     use makima_storage::model::read_model;
     use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
     use makima_storage::sessions::{HistorySnapshot, StoredThinking, read_prefs};
@@ -8997,9 +9027,12 @@ end })
             let saved = Some(StoredThinking::Effort {
                 level: Effort::High,
             });
-            pump_until(event_loop, |event_loop| {
-                read_prefs(&event_loop.ctx.storage).default_thinking == saved
-            });
+            assert_eq!(
+                DefaultsStore::shared(&event_loop.ctx.storage)
+                    .current()
+                    .thinking,
+                saved
+            );
             let mut stored = AppSession::new(THIRD, &event_loop.ctx.workspace_cwd);
             stored.push_message(Message::user(PROMPT.into()));
             stored.save(&event_loop.ctx.storage).unwrap();
@@ -9561,8 +9594,122 @@ end })
             );
             pump_until(event_loop, |_| !reply_rx.is_empty());
             assert_eq!(reply_rx.try_recv().unwrap().unwrap(), json!(true));
+            let store = DefaultsStore::shared(&storage);
+            assert_eq!(
+                store.current(),
+                SavedDefaults {
+                    model: Some(PREPARED_MODEL.into()),
+                    thinking: Some(high),
+                }
+            );
+            store.persist().unwrap();
             assert_eq!(read_model(&storage).as_deref(), Some(PREPARED_MODEL));
             assert_eq!(read_prefs(&storage).default_thinking, Some(high));
+        });
+    }
+
+    #[test]
+    fn startup_provider_preparation_saves_no_defaults() {
+        with_event_loop(|event_loop| {
+            let pending = Arc::new(PendingProvider::default());
+            let runtime = event_loop
+                .ctx
+                .spawn_runtime_with_provider(
+                    AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd),
+                    Some(PreparedProvider {
+                        model: Model::from_spec(PREPARED_MODEL).unwrap(),
+                        provider: Arc::clone(&pending) as Arc<dyn Provider>,
+                    }),
+                )
+                .unwrap();
+            let index = event_loop.push_runtime(runtime);
+            let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
+            let actor = manager.actor(root).unwrap();
+            let seeded = actor.effective_config().unwrap();
+            let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+            StartupPrepare {
+                spec: Arc::from(PREPARED_MODEL),
+                pending,
+                root: false,
+                targets: vec![(
+                    event_loop.sessions[index].id(),
+                    PreparedModel {
+                        model: seeded.model.clone(),
+                        provider: Arc::clone(&seeded.provider),
+                    },
+                )],
+            }
+            .spawn(prepare, event_loop.internal_tx.clone())
+            .detach();
+            started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+            release.send(()).unwrap();
+            pump_until(event_loop, |_| {
+                !Arc::ptr_eq(
+                    &actor.effective_config().unwrap().provider,
+                    &seeded.provider,
+                )
+            });
+            let store = DefaultsStore::shared(&event_loop.ctx.storage);
+            assert_eq!(store.current(), SavedDefaults::default());
+            store.persist().unwrap();
+            assert_eq!(read_model(&event_loop.ctx.storage), None);
+            assert_eq!(read_prefs(&event_loop.ctx.storage).default_thinking, None);
+            shutdown_manager(&manager);
+        });
+    }
+
+    /// A tab whose root switched model saves it; `/new` from an older tab
+    /// still on the startup model starts on the saved one.
+    #[test]
+    fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
+        with_event_loop(|event_loop| {
+            event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
+                model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
+                Ok(PreparedModel {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            });
+            fn new_tab(event_loop: &mut EventLoop<'_>) -> usize {
+                let (reply_tx, reply_rx) = flume::bounded(1);
+                event_loop.handle_session_request(
+                    SessionRequest::New {
+                        prompt: None,
+                        focus: false,
+                    },
+                    reply_tx,
+                );
+                reply_rx.try_recv().unwrap().unwrap();
+                event_loop.sessions.len() - 1
+            }
+            let startup = event_loop.sessions[0].model_slot.load().model.spec();
+            let switched = new_tab(event_loop);
+            let high = DomainThinkingConfig::Effort(Effort::High);
+            smol::block_on(
+                event_loop.sessions[switched]
+                    .coordinator
+                    .set_model(ModelSelection {
+                        spec: Some(Arc::from(PREPARED_MODEL)),
+                        thinking: Some(high),
+                        ..Default::default()
+                    }),
+            )
+            .unwrap();
+            assert_eq!(event_loop.focused, 0);
+            let opened = new_tab(event_loop);
+            let config = event_loop.sessions[opened]
+                .handles
+                .session
+                .root()
+                .effective_config()
+                .unwrap()
+                .unwrap();
+            assert_eq!(config.model.spec(), PREPARED_MODEL);
+            assert_eq!(config.thinking, high);
+            assert_eq!(
+                event_loop.sessions[0].model_slot.load().model.spec(),
+                startup
+            );
         });
     }
 

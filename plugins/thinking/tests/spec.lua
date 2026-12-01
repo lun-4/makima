@@ -1,8 +1,18 @@
 local th = require("makima.test_helpers")
 local case, eq = th.case, th.eq
 
-local function selector(events)
+local ROOT_ID = "root-agent"
+local CHILD_ID = "child-agent"
+local SAVE_FAILED = "disk full"
+local PRINT_SAVES_NOTHING = "print saves no preferences"
+local CLICK_HIGH = { { type = "click", row = 1, col = 12 } }
+
+-- Runs the selector against an agent: the root unless `target.child`, whose
+-- default save answers `target.save_err`.
+local function selector(events, target)
+  target = target or {}
   local originals = {
+    root = makima.agent.root,
     buf = makima.ui.buf,
     open_win = makima.ui.open_win,
     flash = makima.ui.flash,
@@ -24,8 +34,18 @@ local function selector(events)
     return { "off", "low", "high" }
   end
   makima.session.set_default_thinking = function(level)
+    if target.save_err then
+      return nil, target.save_err
+    end
     saved = level
-    return true
+    return { mode = level }
+  end
+  makima.agent.root = function()
+    return {
+      id = function()
+        return ROOT_ID
+      end,
+    }
   end
   makima.ui.flash = function(text)
     flashed = text
@@ -49,6 +69,9 @@ local function selector(events)
     }
   end
   local agent = {
+    id = function()
+      return target.child and CHILD_ID or ROOT_ID
+    end,
     config = function()
       return { model = { spec = "fixture", thinking = "low" } }
     end,
@@ -69,16 +92,36 @@ local function selector(events)
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
   makima.model.info, makima.model.thinking_levels = originals.info, originals.levels
   makima.session.set_default_thinking = originals.default
+  makima.agent.root = originals.root
   assert(ok, tostring(err))
   return committed, saved, closed, flashed
 end
 
-case("click_selects_the_rendered_level", function()
-  local committed, saved, closed, flashed = selector({ { type = "click", row = 1, col = 12 } })
+case("click_on_the_root_saves_the_rendered_level_as_the_default", function()
+  local committed, saved, closed, flashed = selector(CLICK_HIGH)
   eq(committed, "high")
-  eq(saved, nil)
+  eq(saved, "high")
   eq(closed, true)
   eq(flashed, "Thinking: high (default for new sessions)")
+end)
+
+case("a_child_level_is_applied_but_never_saved", function()
+  local committed, saved, _, flashed = selector(CLICK_HIGH, { child = true })
+  eq(committed, "high")
+  eq(saved, nil)
+  eq(flashed, "Thinking: high")
+end)
+
+case("a_failed_save_is_reported_not_claimed", function()
+  local _, saved, _, flashed = selector(CLICK_HIGH, { save_err = SAVE_FAILED })
+  eq(saved, nil)
+  eq(flashed, "Thinking: high (default not saved: " .. SAVE_FAILED .. ")")
+end)
+
+case("print_reports_only_the_applied_level", function()
+  local _, saved, _, flashed = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
+  eq(saved, nil)
+  eq(flashed, "Thinking: high")
 end)
 
 case("chrome_spacing_and_empty_content_are_not_levels", function()

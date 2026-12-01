@@ -14,7 +14,7 @@ use makima_storage::checkpoint::{
 use makima_storage::id::SessionRef;
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
-use makima_storage::sessions::{SESSIONS_DIR, read_prefs};
+use makima_storage::sessions::SESSIONS_DIR;
 use smol::Task;
 use tracing::warn;
 
@@ -405,12 +405,13 @@ impl PreparedSession {
             coordinator.activate()?;
         }
         if let Some((storage, save_opening)) = preferences {
+            let coordinator = session.coordinator.clone();
             session_defaults::follow_root(
-                storage,
+                &storage,
                 &session.root.actor().map_err(compose)?,
+                move || coordinator.is_published(),
                 save_opening,
-            )
-            .detach();
+            );
         }
         Ok(session)
     }
@@ -524,7 +525,7 @@ pub async fn prepare(
         if permission_base.is_some() && !carries_config {
             let defaults = session_defaults::resolve(
                 params.defaults,
-                &read_prefs(storage),
+                &session_defaults::saved_prefs(storage),
                 &stored.meta,
                 stored.messages().is_empty(),
                 &params.model,
@@ -565,7 +566,7 @@ pub async fn prepare(
         } else {
             session_defaults::resolve(
                 params.defaults,
-                &read_prefs(storage),
+                &session_defaults::saved_prefs(storage),
                 &stored.meta,
                 snapshot.messages.is_empty(),
                 &params.model,

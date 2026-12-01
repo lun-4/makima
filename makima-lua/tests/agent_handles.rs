@@ -41,6 +41,7 @@ use makima_providers::{
     RequestDelivery, RequestOptions, Role, StreamResponse, ThinkingConfig,
     provider::{BoxFuture, Provider},
 };
+use makima_storage::StateDir;
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,
     CheckpointRequest, CheckpointWriter,
@@ -48,7 +49,7 @@ use makima_storage::checkpoint::{
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::sessions::HistorySnapshot;
+use makima_storage::sessions::{HistorySnapshot, read_prefs};
 use serde_json::{Value, json};
 use std::{
     future::Future,
@@ -2939,6 +2940,11 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
                 .recv_timeout(TEST_TIMEOUT)
                 .unwrap(),
             Ok(())
+        );
+        let prefs = read_prefs(&StateDir::from_path(target._state_dir.path().to_path_buf()));
+        assert_eq!(
+            prefs.default_thinking.map(ThinkingConfig::from),
+            Some(ThinkingConfig::Effort(Effort::Low))
         );
         assert!(matches!(
             flashes.recv_timeout(TEST_TIMEOUT).unwrap(),

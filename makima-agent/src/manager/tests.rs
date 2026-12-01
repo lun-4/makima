@@ -26,6 +26,7 @@ use makima_providers::{
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::defaults::DefaultsStore;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::model::read_model;
 use makima_storage::session_state::{
@@ -3305,9 +3306,9 @@ fn child_config_changes_leave_the_new_session_defaults() {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let (manager, root, current, gate) = active_root_async(AgentLimits::default()).await;
-        let following =
-            crate::session_defaults::follow_root(storage.clone(), &root.actor().unwrap(), true);
-        assert_eq!(read_model(&storage).as_deref(), Some(ROOT_MODEL));
+        let store = DefaultsStore::shared(&storage);
+        crate::session_defaults::follow_root(&storage, &root.actor().unwrap(), || true, true);
+        assert_eq!(store.current().model.as_deref(), Some(ROOT_MODEL));
         let child = current
             .spawn_child_with_config(
                 config(ROOT_MODEL, false),
@@ -3339,7 +3340,8 @@ fn child_config_changes_leave_the_new_session_defaults() {
         );
         gate.release(1);
         manager.shutdown(COMPLETION_TIMEOUT).await;
-        following.await;
+        assert_eq!(store.current().model.as_deref(), Some(ROOT_MODEL));
+        store.persist().unwrap();
         assert_eq!(read_model(&storage).as_deref(), Some(ROOT_MODEL));
     });
 }
