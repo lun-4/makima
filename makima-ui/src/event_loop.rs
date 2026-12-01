@@ -997,7 +997,6 @@ impl SessionRuntime {
             |projected| projected.config.mode.clone(),
         );
         self.app.refresh_session_projection();
-        self.app.update_model(&commit.config.model);
         self.app.project_root_mode(&previous, &commit.config.mode);
         self.settle_plan_approval();
         true
@@ -3633,9 +3632,8 @@ impl<'t> EventLoop<'t> {
                 SubmitOutcome::Queued => {}
                 SubmitOutcome::Rejected(error) => return Err(error),
             }
-            let model = self.sessions[idx].app.root_config().model.clone();
-            self.sessions[idx].app.update_model(&model);
-            self.sessions[idx].app.record_recent_model(&model.spec());
+            let spec = self.sessions[idx].app.root_config().model.spec();
+            self.sessions[idx].app.record_recent_model(&spec);
         }
         if let Some(journal) = reset_journal {
             journal.invalidate_state_access();
@@ -4323,10 +4321,7 @@ impl<'t> EventLoop<'t> {
     /// The app-side half of a model change, run once the coordinator has
     /// adopted the model into the session's slot.
     fn apply_model_change(&mut self, idx: usize, spec: &str) {
-        let model = self.sessions[idx].model_slot.load().model.clone();
-        let app = &mut self.sessions[idx].app;
-        app.update_model(&model);
-        app.record_recent_model(spec);
+        self.sessions[idx].app.record_recent_model(spec);
     }
 
     /// The slot the status line, usage panel, and new-session default are
@@ -5477,8 +5472,9 @@ mod tests {
     use makima_providers::{
         AgentError, ContentBlock, Invocation, RequestDelivery, RequestOptions, Role, StreamResponse,
     };
+    use makima_storage::model::read_model;
     use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-    use makima_storage::sessions::HistorySnapshot;
+    use makima_storage::sessions::{HistorySnapshot, StoredThinking, read_prefs};
 
     /// A preparer for tests, from a blocking one over the resolved model,
     /// run off the executor as a real prepare may block.
@@ -5538,7 +5534,8 @@ mod tests {
     use makima_agent::tools::ToolRegistry;
     use makima_agent::tools::offload::{MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError};
     use makima_agent::{
-        AgentId, DoneReason, Envelope, SessionMailbox, SubagentInfo, TurnId, TurnOutcome,
+        AgentId, AgentMode, DoneReason, Envelope, ModeDef, ModeId, SessionMailbox, SubagentInfo,
+        TurnId, TurnOutcome,
     };
     use makima_config::PermissionsConfig;
     use makima_lua::BuiltinAction;
@@ -8997,8 +8994,13 @@ end })
                 ("changed", FIRST.into(), changed(true))
             );
 
+            let saved = Some(StoredThinking::Effort {
+                level: Effort::High,
+            });
+            pump_until(event_loop, |event_loop| {
+                read_prefs(&event_loop.ctx.storage).default_thinking == saved
+            });
             let mut stored = AppSession::new(THIRD, &event_loop.ctx.workspace_cwd);
-            stored.meta.thinking = Some(DomainThinkingConfig::Off.into());
             stored.push_message(Message::user(PROMPT.into()));
             stored.save(&event_loop.ctx.storage).unwrap();
             let (reply_tx, reply_rx) = flume::bounded(1);
@@ -9018,7 +9020,7 @@ end })
             send(event_loop, restored_index);
             assert_eq!(
                 requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-                ("restored", THIRD.into(), expected(THIRD, false))
+                ("restored", THIRD.into(), changed(false))
             );
             assert!(Arc::ptr_eq(&original, &first.effective_config().unwrap()));
             assert_eq!(
@@ -9522,6 +9524,45 @@ end })
                 event_loop.sessions[index].model_slot.load().model.spec(),
                 PREPARED_MODEL
             );
+        });
+    }
+
+    #[test]
+    fn only_a_resumed_session_saves_its_opening_config_as_the_defaults() {
+        with_event_loop(|event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            assert_eq!(read_model(&storage), None);
+            assert_eq!(read_prefs(&storage).default_thinking, None);
+            event_loop.ctx.prepare_provider = sync_preparer(|model| {
+                Ok(PreparedModel {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            });
+            let high = StoredThinking::Effort {
+                level: Effort::High,
+            };
+            let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+            stored.meta.thinking = Some(high);
+            stored.bind_root_id(AgentId::generate()).unwrap();
+            stored
+                .resolve_legacy_mode(
+                    ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
+                )
+                .unwrap();
+            stored.push_message(Message::user(STARTUP_PROMPT.into()));
+            stored.save(&storage).unwrap();
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            event_loop.handle_session_request(
+                SessionRequest::Focus {
+                    id: stored.id.to_string(),
+                },
+                reply_tx,
+            );
+            pump_until(event_loop, |_| !reply_rx.is_empty());
+            assert_eq!(reply_rx.try_recv().unwrap().unwrap(), json!(true));
+            assert_eq!(read_model(&storage).as_deref(), Some(PREPARED_MODEL));
+            assert_eq!(read_prefs(&storage).default_thinking, Some(high));
         });
     }
 
@@ -11314,7 +11355,6 @@ end })
     fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
         use makima_agent::manager::{AgentResidency, GraphLifecycle};
         use makima_agent::tools::ToolAudience;
-        use makima_agent::{AgentMode, ModeDef, ModeId};
         use makima_storage::session_state::{
             SessionStateView, StateChange, StoredAgentSpec, StoredModeCeiling, StoredStateRecord,
         };

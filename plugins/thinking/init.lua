@@ -1,7 +1,7 @@
 -- /thinking selector: pick an effort level by navigating left/right and
 -- confirm with Enter. Any argument passes straight through to the target
--- agent's set_model, and choosing a level (or passing an argument) saves it as
--- the default for new sessions. Without an interactive UI the selector has
+-- agent's set_model; the agent layer saves the main agent's level as the
+-- default for new sessions. Without an interactive UI the selector has
 -- nowhere to open, so only the argument form works there. A level that cannot
 -- be set fails the command; the M-t keymap flashes the reason instead.
 
@@ -62,12 +62,7 @@ local function set_thinking(ctx, agent, mode)
   if not committed then
     fail(err)
   end
-  local _, default_err = makima.session.set_default_thinking(committed.thinking)
-  if default_err then
-    makima.ui.flash("Thinking: " .. committed.thinking .. " (default not saved: " .. default_err .. ")")
-  else
-    makima.ui.flash("Thinking: " .. committed.thinking .. " (default for new sessions)")
-  end
+  makima.ui.flash("Thinking: " .. committed.thinking .. " (default for new sessions)")
 end
 
 local function open_selector(ctx)

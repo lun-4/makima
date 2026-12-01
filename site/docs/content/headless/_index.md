@@ -92,7 +92,7 @@ A `user` message sent while a turn runs can [join that turn](/docs/agent-work/#m
 
 SDK-only flags (`--session-id`, `--fork-session`, `--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path). `--system-prompt` / `--append-system-prompt` apply in every run path.
 
-One-shot `--print` always starts a new session in build mode and does not save it. Model, mode and directory changes made during the run apply to it, but session resume needs the SDK path (or the TUI). It saves no preferences either: `/thinking high` sets the level for the run, not the saved default for new sessions. Before the first turn it waits a few seconds at most for its own provider's model list, so the run uses the discovered context window; other providers are listed in the background.
+One-shot `--print` always starts a new session in build mode and does not save it. Model, mode and directory changes made during the run apply to it, but session resume needs the SDK path (or the TUI). It saves no preferences either: a model or thinking change applies to the run, not to the defaults for new sessions. Before the first turn it waits a few seconds at most for its own provider's model list, so the run uses the discovered context window; other providers are listed in the background.
 
 SDK sessions follow the shared [persistence and resume rules](/docs/agent-work/#persistence-and-resume).
 

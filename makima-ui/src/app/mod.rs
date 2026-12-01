@@ -92,13 +92,14 @@ use makima_lua::{
     BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader, HintSnapshot, ItemSpec,
     KeymapReader, Split, StatusContentReader, StatusContentSnapshot, WinCommand, WinEvent, WinView,
 };
+#[cfg(test)]
+use makima_providers::Model;
 use makima_providers::{
-    ContentBlock, Message, Model, ModelCapabilities, ModelSelection, ProviderRegistry,
-    ThinkingConfig, add_cost, format_tokens,
+    ContentBlock, Message, ModelCapabilities, ModelSelection, ProviderRegistry, ThinkingConfig,
+    add_cost, format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
-use makima_storage::model::persist_model;
 use makima_storage::session_state::StoredAgentLifecycle;
 
 use crate::theme::ThemesProvider;
@@ -1019,10 +1020,6 @@ impl App {
 
     fn plan_form_active(&self) -> bool {
         self.focused_plan_path().is_some() && self.plan_form.is_visible()
-    }
-
-    pub(crate) fn update_model(&mut self, model: &Model) {
-        persist_model(&self.storage, &model.spec());
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {

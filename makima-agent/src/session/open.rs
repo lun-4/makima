@@ -55,12 +55,15 @@ const ROOT_CONFIG_UNAVAILABLE: &str = "session root configuration is unavailable
 
 pub enum Durability<'a> {
     Persistent {
+        /// Also where the root agent's model and thinking are saved as the
+        /// defaults for new sessions.
         storage: &'a StateDir,
         source: Box<SessionSource>,
         explicit_model: bool,
         require_matching_cwd: bool,
         skip_startup_if_children_continue: bool,
     },
+    /// Print: nothing is saved, preferences included.
     Ephemeral,
 }
 
@@ -324,6 +327,11 @@ struct Publication {
     guard: SessionPublicationGuard,
     lease: Option<ClaimedSessionLock>,
     replacing: Option<SessionCoordinatorHandle>,
+    preferences: StateDir,
+    /// The opening root config was resumed or carried in, like a plan
+    /// approved into a new session, not derived from the defaults, so it is
+    /// saved as them too.
+    save_opening: bool,
 }
 
 pub struct PreparedSession {
@@ -364,11 +372,14 @@ impl PreparedSession {
             ..
         } = self;
         let mut replacing = None;
+        let mut preferences = None;
         if let Some(Publication {
             recovery,
             guard,
             lease,
             replacing: current,
+            preferences: storage,
+            save_opening,
         }) = publication
         {
             let writer = session
@@ -386,11 +397,20 @@ impl PreparedSession {
                     Some(LockHeartbeat::spawn(lease, move || coordinator.retire()));
             }
             replacing = current;
+            preferences = Some((storage, save_opening));
         }
         if let Some(current) = replacing {
             coordinator.activate_replacing(&current)?;
         } else {
             coordinator.activate()?;
+        }
+        if let Some((storage, save_opening)) = preferences {
+            session_defaults::follow_root(
+                storage,
+                &session.root.actor().map_err(compose)?,
+                save_opening,
+            )
+            .detach();
         }
         Ok(session)
     }
@@ -496,13 +516,12 @@ pub async fn prepare(
         };
         let root = stored.root_agent_id().unwrap_or_else(AgentId::generate);
         stored.bind_root_id(root)?;
-        if permission_base.is_some()
-            && stored
-                .latest_state()?
-                .scopes
-                .get(&Some(root))
-                .is_none_or(|scope| scope.config.is_none())
-        {
+        let carries_config = stored
+            .latest_state()?
+            .scopes
+            .get(&Some(root))
+            .is_some_and(|scope| scope.config.is_some());
+        if permission_base.is_some() && !carries_config {
             let defaults = session_defaults::resolve(
                 params.defaults,
                 &read_prefs(storage),
@@ -632,6 +651,8 @@ pub async fn prepare(
             guard,
             lease,
             replacing,
+            preferences: storage.clone(),
+            save_opening: was_existing || carries_config,
         });
     }
     services

@@ -24,8 +24,10 @@ use makima_providers::{
     Invocation, Message, Model, ProviderEvent, RequestDelivery, RequestOptions, StreamResponse,
     TokenUsage,
 };
+use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::id::{MakimaId, SessionRef};
+use makima_storage::model::read_model;
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredAgentSpec, StoredDelivery, StoredDeliveryOp,
     StoredModeCeiling, StoredTurnOrigin,
@@ -3292,6 +3294,53 @@ fn child_configuration_can_change_independently() {
         );
         gate.release(1);
         manager.shutdown(std::time::Duration::from_secs(1)).await;
+    });
+}
+
+#[test]
+fn child_config_changes_leave_the_new_session_defaults() {
+    const ROOT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const CHILD_MODEL: &str = "anthropic/claude-opus-5";
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (manager, root, current, gate) = active_root_async(AgentLimits::default()).await;
+        let following =
+            crate::session_defaults::follow_root(storage.clone(), &root.actor().unwrap(), true);
+        assert_eq!(read_model(&storage).as_deref(), Some(ROOT_MODEL));
+        let child = current
+            .spawn_child_with_config(
+                config(ROOT_MODEL, false),
+                AgentMetadata::default(),
+                Vec::new(),
+                None,
+                TestBackend::boxed(),
+            )
+            .await
+            .unwrap();
+        let switched = config(CHILD_MODEL, false);
+        child
+            .actor()
+            .unwrap()
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                model: Some(PreparedModel {
+                    provider: Arc::clone(&switched.provider),
+                    model: switched.model.clone(),
+                }),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            child.effective_config().unwrap().unwrap().model.spec(),
+            CHILD_MODEL
+        );
+        gate.release(1);
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+        following.await;
+        assert_eq!(read_model(&storage).as_deref(), Some(ROOT_MODEL));
     });
 }
 

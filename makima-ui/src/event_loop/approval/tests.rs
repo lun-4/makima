@@ -1583,14 +1583,13 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
                 .map(String::as_str),
             Some(TARGET_MODEL)
         );
-        assert_eq!(
-            read_model(&event_loop.ctx.storage).as_deref(),
-            Some(TARGET_MODEL)
-        );
-        assert_eq!(
-            serde_json::to_value(read_prefs(&event_loop.ctx.storage)).unwrap(),
-            prefs
-        );
+        pump_until(event_loop, |event_loop| {
+            read_model(&event_loop.ctx.storage).as_deref() == Some(TARGET_MODEL)
+                && read_prefs(&event_loop.ctx.storage)
+                    .default_thinking
+                    .map(DomainThinkingConfig::from)
+                    == Some(implementation_options().thinking)
+        });
         let (model, options, messages, _) = requests.recv_timeout(WAIT).unwrap();
         assert_eq!(model, TARGET_MODEL);
         assert_eq!(options, implementation_options());

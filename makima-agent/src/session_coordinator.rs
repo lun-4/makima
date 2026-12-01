@@ -2766,13 +2766,18 @@ pub(crate) mod tests {
     use crate::context::root_context;
     use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
     use crate::modes::{ModeDef, ModeId};
+    use crate::session_defaults::follow_root;
     use crate::test_util::MockBackend;
+    use crate::test_util::poll_until;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
     use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
     use makima_providers::Effort;
     use makima_providers::model::FastSupport;
     use makima_providers::{Model, ThinkingSupport};
+    use makima_storage::StateDir;
     use makima_storage::checkpoint::CheckpointAck;
+    use makima_storage::model::read_model;
+    use makima_storage::sessions::{StoredThinking, read_prefs};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use test_case::test_case;
@@ -2805,6 +2810,8 @@ pub(crate) mod tests {
     const CURRENT_MODEL: &str = "current/model";
     const DISCOVERED_MODEL: &str = "other/model";
     const THINKING_OFF: &str = "off";
+    const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+    const DEFAULT_NOT_SAVED: &str = "the default for new sessions was not saved";
 
     impl SessionCoordinatorHandle {
         async fn barrier(&self) {
@@ -6043,6 +6050,62 @@ pub(crate) mod tests {
                     .is_err()
             );
             assert_eq!(coordinator.read().options(), before);
+            coordinator.close().await.unwrap();
+        });
+    }
+
+    #[test_case(true; "resumed_session")]
+    #[test_case(false; "new_session")]
+    fn root_config_changes_save_the_new_session_defaults(resumed: bool) {
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let mut params = params(MakimaId::generate(), writer(false));
+            params.definitions = builtin_option_definitions(
+                CAPABLE_MODEL,
+                [Arc::from(CAPABLE_MODEL)],
+                false,
+                false,
+                false,
+                ThinkingConfig::Off,
+            );
+            let coordinator = SessionCoordinatorHandle::register(params).unwrap();
+            let mut config = (*projection_config(false)).clone();
+            config.settings.model = test_model(CAPABLE_MODEL);
+            let agent = bind_config(&coordinator, config, Arc::default());
+            follow_root(storage.clone(), &agent.actor().unwrap(), resumed).detach();
+            assert_eq!(
+                read_model(&storage).as_deref(),
+                resumed.then_some(CAPABLE_MODEL)
+            );
+            assert_eq!(
+                read_prefs(&storage).default_thinking,
+                resumed.then_some(StoredThinking::Off)
+            );
+            coordinator
+                .set_option(THINKING_OPTION_ID, "high")
+                .await
+                .unwrap();
+            let high = Some(StoredThinking::Effort {
+                level: Effort::High,
+            });
+            poll_until(SAVE_TIMEOUT, || {
+                (read_prefs(&storage).default_thinking == high).then_some(())
+            })
+            .await
+            .expect(DEFAULT_NOT_SAVED);
+            coordinator
+                .set_model(ModelSelection {
+                    spec: Some(Arc::from(FAST_TIER_TARGET)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            poll_until(SAVE_TIMEOUT, || {
+                (read_model(&storage).as_deref() == Some(FAST_TIER_TARGET)).then_some(())
+            })
+            .await
+            .expect(DEFAULT_NOT_SAVED);
             coordinator.close().await.unwrap();
         });
     }

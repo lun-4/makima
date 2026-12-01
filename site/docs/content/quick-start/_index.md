@@ -115,7 +115,7 @@ makima.setup({
 })
 ```
 
-Without it, Makima remembers the last model you used.
+Without it, new sessions start with the model and thinking level the main agent last used. A change to them from the TUI, an ACP client or the SDK becomes the default, and so does the setup of a session you resume. Subagents and `--print` never change it.
 
 ## Teach it your project
 

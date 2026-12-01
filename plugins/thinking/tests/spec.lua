@@ -12,7 +12,7 @@ local function selector(events)
     levels = makima.model.thinking_levels,
     default = makima.session.set_default_thinking,
   }
-  local command, lines, committed, saved, closed
+  local command, committed, saved, flashed, closed
   makima.api.register_command = function(spec)
     command = spec.handler
   end
@@ -27,12 +27,12 @@ local function selector(events)
     saved = level
     return true
   end
-  makima.ui.flash = function() end
+  makima.ui.flash = function(text)
+    flashed = text
+  end
   makima.ui.buf = function()
     return {
-      set_lines = function(_, value)
-        lines = value
-      end,
+      set_lines = function() end,
     }
   end
   local step = 0
@@ -70,14 +70,15 @@ local function selector(events)
   makima.model.info, makima.model.thinking_levels = originals.info, originals.levels
   makima.session.set_default_thinking = originals.default
   assert(ok, tostring(err))
-  return committed, saved, closed, lines
+  return committed, saved, closed, flashed
 end
 
 case("click_selects_the_rendered_level", function()
-  local committed, saved, closed = selector({ { type = "click", row = 1, col = 12 } })
+  local committed, saved, closed, flashed = selector({ { type = "click", row = 1, col = 12 } })
   eq(committed, "high")
-  eq(saved, "high")
+  eq(saved, nil)
   eq(closed, true)
+  eq(flashed, "Thinking: high (default for new sessions)")
 end)
 
 case("chrome_spacing_and_empty_content_are_not_levels", function()

@@ -247,7 +247,7 @@ pub fn generate() -> color_eyre::Result<String> {
     .unwrap();
     writeln!(
         out,
-        "- **`/thinking`**: bare opens the selector; an optional setting applies and persists the default. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. Config: `always_thinking`."
+        "- **`/thinking`**: bare opens the selector; an optional setting applies it. Like any model or thinking change to the main agent, it becomes the default for new sessions. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. Config: `always_thinking`."
     )
     .unwrap();
     writeln!(

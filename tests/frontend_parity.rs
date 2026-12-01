@@ -40,11 +40,12 @@ use makima_lua::ui_sink::NO_UI_ERR;
 use makima_providers::{ContentBlock, Message, Role, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::id::{AgentId, MakimaId, TurnId};
+use makima_storage::model::read_model;
 use makima_storage::plans::{
     ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot,
 };
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::{Effort, Prefs, Session, StoredThinking};
+use makima_storage::sessions::{Effort, Prefs, Session, StoredThinking, read_prefs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -244,6 +245,30 @@ impl Scenario {
         }
     }
 
+    /// Every interface but print saves the root agent's model and thinking
+    /// as the defaults for new sessions once its config changes.
+    fn check_saved_defaults(self, state: &StateDir) {
+        let saved = match self {
+            Self::ModelSwitch => Some((OTHER_MODEL, StoredThinking::Off)),
+            Self::ThinkingCommand => Some((
+                MODEL,
+                StoredThinking::Effort {
+                    level: Effort::High,
+                },
+            )),
+            Self::LuaMode => Some((MODEL, StoredThinking::Off)),
+            Self::LuaUiRoundTrip => None,
+        };
+        assert_eq!(
+            read_model(state),
+            saved.map(|(model, _)| format!("{PROVIDER}/{model}"))
+        );
+        assert_eq!(
+            read_prefs(state).default_thinking,
+            saved.map(|(_, thinking)| thinking)
+        );
+    }
+
     fn check(self, bodies: &[Value], home: &Path) {
         match self {
             Self::ModelSwitch => {
@@ -388,12 +413,16 @@ fn scenario_reaches_the_provider_alike(frontend: Frontend, scenario: Scenario) {
     if let Some(output) = sdk_output {
         assert_one_result_per_message(&output);
     }
+    let state = state_dir(home.path());
     if let Some(output) = print_output {
         assert_eq!(output.join().unwrap(), REPLY, "{log}");
         assert!(
             !prefs_path(home.path()).exists(),
             "print saves no preferences"
         );
+        assert_eq!(read_model(&state), None, "print saves no preferences");
+    } else {
+        scenario.check_saved_defaults(&state);
     }
     scenario.check(&bodies.try_iter().collect::<Vec<_>>(), home.path());
 }
@@ -445,8 +474,12 @@ fn bad_thinking_level_fails_the_command(frontend: Frontend) {
     assert!(!prefs_path(home.path()).exists());
 }
 
+fn state_dir(home: &Path) -> StateDir {
+    StateDir::from_path(home.join(".local/state").join(APP_DIR))
+}
+
 fn prefs_path(home: &Path) -> PathBuf {
-    home.join(".local/state").join(APP_DIR).join(PREFS_FILE)
+    state_dir(home).path().join(PREFS_FILE)
 }
 
 /// `echo prompt | makima`: input ends right after the prompt, yet the turn
