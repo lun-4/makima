@@ -8,7 +8,7 @@
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
 use makima_domain::LockExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, pending, poll_fn};
 use std::io;
 use std::iter;
@@ -1120,6 +1120,9 @@ struct SpawnCtx {
     command_runtime: Arc<CommandRuntime>,
     model_capabilities: Arc<ModelCapabilityCache>,
     trust_question: Option<TrustQuestion>,
+    /// Sessions this process opened as a tab, so bringing one back is a tab
+    /// switch and not a resume.
+    opened_sessions: Arc<Mutex<HashSet<MakimaId>>>,
 }
 
 struct UiSessionServices;
@@ -1163,6 +1166,38 @@ impl SpawnCtx {
         }
         self.prepare_runtime_with_options(session, provider, options, None)
             .map_err(|error| error.to_string())
+    }
+
+    fn saved_model(&self) -> Option<Model> {
+        session_defaults::saved_model(&self.storage, &self.providers, &self.model_policy)
+    }
+
+    /// A reset starts on the saved model and thinking like a blank tab, `-m`
+    /// included. Without a usable saved model, or a prepared provider for it,
+    /// it keeps the carried model.
+    fn on_saved_defaults(
+        &self,
+        seed: ResetSeed,
+        spec: &str,
+        provider: Option<&PreparedProvider>,
+    ) -> ResetSeed {
+        let startup = self.model_slot.load();
+        let candidates = [
+            provider.map(|prepared| (prepared.model.clone(), Arc::clone(&prepared.provider))),
+            Some((
+                startup.model.clone(),
+                Arc::clone(&startup.provider) as Arc<dyn Provider>,
+            )),
+        ];
+        let prepared = candidates
+            .into_iter()
+            .flatten()
+            .find(|(model, _)| model.spec() == spec)
+            .map(|(model, provider)| PreparedModel { model, provider });
+        let thinking = session_defaults::saved_prefs(&self.storage)
+            .default_thinking
+            .or(self.session_defaults.thinking);
+        seed.with_defaults(prepared, thinking)
     }
 
     fn open_model<'a>(&'a self, startup: &'a Model) -> OpenModel<'a> {
@@ -1252,6 +1287,8 @@ impl SpawnCtx {
         }));
         options.file_write_locks = Some(Arc::clone(&self.file_write_locks));
         let initial_wd = PathBuf::from(&session.cwd);
+        let session_id = session.id;
+        options.reopened |= self.opened_sessions.lock_unpoisoned().contains(&session_id);
         // A new tab can be seeded from its focused tab rather than the startup model.
         let model = if !session.checkpoint_required() {
             supplied_model.inspect(|model| session.model = model.spec())
@@ -1308,6 +1345,7 @@ impl SpawnCtx {
             },
             options,
         ))?;
+        self.opened_sessions.lock_unpoisoned().insert(session_id);
         let root = prepared.session().root();
         let actor = root.actor()?;
         let config_commits = actor.subscribe_config_commits();
@@ -1807,6 +1845,7 @@ impl<'t> EventLoop<'t> {
             command_runtime,
             model_capabilities,
             trust_question,
+            opened_sessions: Arc::default(),
         };
 
         let (sessions, reloading) = match sessions {
@@ -1829,6 +1868,7 @@ impl<'t> EventLoop<'t> {
                     None,
                     PrepareOptions {
                         expected_cwd: (!reloading).then(|| ctx.workspace_cwd.clone()),
+                        reopened: reloading,
                         ..Default::default()
                     },
                     Some(Arc::clone(&pending)),
@@ -3518,7 +3558,18 @@ impl<'t> EventLoop<'t> {
     /// into a plugin, and the loop must keep rendering meanwhile.
     fn bring_up(&mut self, target: RuntimeTarget, session: AppSession) {
         let startup = self.ctx.model_slot.load().model.clone();
-        let (selected, _) = match self.ctx.open_model(&startup).select(&session) {
+        let resets = matches!(
+            target,
+            RuntimeTarget::Replace {
+                kind: Some(SessionReplacementKind::Reset { .. }),
+                ..
+            }
+        );
+        let open_model = OpenModel {
+            explicit: self.ctx.initial_model_override && !resets,
+            ..self.ctx.open_model(&startup)
+        };
+        let (selected, _) = match open_model.select(&session) {
             Ok(selection) => selection,
             Err(error) => return self.report_placement(target, Err(error.to_string())),
         };
@@ -3608,6 +3659,7 @@ impl<'t> EventLoop<'t> {
                 ResetSeed::from_root(runtime.handles.session.root(), &runtime.app.permissions)
                     .map_err(|error| error.to_string())?
                     .with_session(session.clone());
+            let reset = ctx.on_saved_defaults(reset, &session.model, provider.as_ref());
             ctx.prepare_runtime_with_options(
                 session,
                 provider,
@@ -3855,10 +3907,15 @@ impl<'t> EventLoop<'t> {
 
     fn request_replacement(&mut self, idx: usize, request: SessionReplacementRequest) {
         let SessionReplacementRequest {
-            session,
+            mut session,
             kind,
             provider,
         } = request;
+        if matches!(kind, SessionReplacementKind::Reset { .. })
+            && let Some(saved) = self.ctx.saved_model()
+        {
+            session.model = saved.spec();
+        }
         if let Err(error) = ensure_replacement_lock_available(&self.sessions[idx], session.id) {
             self.sessions[idx].app.flash(error.into());
             return;
@@ -7422,6 +7479,7 @@ end })
                 command_runtime,
                 model_capabilities: ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {}),
                 trust_question: None,
+                opened_sessions: Arc::default(),
             };
             Self {
                 _temp_dir: temp_dir,
@@ -9403,6 +9461,7 @@ end })
     }
 
     const PREPARED_MODEL: &str = "openai/gpt-5";
+    const OTHER_SAVED_MODEL: &str = "openai/gpt-5-mini";
     const PREPARED_ANSWER: &str = "answered by the prepared provider";
     const STARTUP_PROMPT: &str = "sent before the provider was ready";
 
@@ -9605,6 +9664,94 @@ end })
             store.persist().unwrap();
             assert_eq!(read_model(&storage).as_deref(), Some(PREPARED_MODEL));
             assert_eq!(read_prefs(&storage).default_thinking, Some(high));
+        });
+    }
+
+    #[test]
+    fn bringing_back_a_session_this_process_opened_saves_nothing() {
+        with_event_loop(|event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            event_loop.ctx.prepare_provider = sync_preparer(|model| {
+                Ok(PreparedModel {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            });
+            let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+            stored.bind_root_id(AgentId::generate()).unwrap();
+            stored
+                .resolve_legacy_mode(
+                    ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
+                )
+                .unwrap();
+            stored.push_message(Message::user(STARTUP_PROMPT.into()));
+            stored.save(&storage).unwrap();
+            let focus = |event_loop: &mut EventLoop<'_>| {
+                let (reply_tx, reply_rx) = flume::bounded(1);
+                event_loop.handle_session_request(
+                    SessionRequest::Focus {
+                        id: stored.id.to_string(),
+                    },
+                    reply_tx,
+                );
+                pump_until(event_loop, |_| !reply_rx.is_empty());
+                reply_rx.try_recv().unwrap().unwrap();
+            };
+            focus(event_loop);
+            let store = DefaultsStore::shared(&storage);
+            assert_eq!(store.current().model.as_deref(), Some(PREPARED_MODEL));
+
+            let elsewhere = SavedDefaults {
+                model: Some(OTHER_SAVED_MODEL.into()),
+                thinking: Some(StoredThinking::Off),
+            };
+            store
+                .save(elsewhere.model.as_deref(), elsewhere.thinking)
+                .unwrap();
+            let spare = event_loop.spawn_blank_runtime().unwrap();
+            event_loop.push_runtime(spare);
+            let closed = event_loop.remove_runtime(event_loop.position(stored.id).unwrap());
+            smol::block_on(async {
+                closed.handles.suspend().await;
+                let _ = closed.coordinator.close().await;
+            });
+            focus(event_loop);
+            assert!(event_loop.position(stored.id).is_some());
+            assert_eq!(store.current(), elsewhere);
+        });
+    }
+
+    #[test_case(false; "default_launch")]
+    #[test_case(true; "explicit_launch_model")]
+    fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
+        with_event_loop(|event_loop| {
+            event_loop.ctx.initial_model_override = explicit_model;
+            event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
+                model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
+                Ok(PreparedModel {
+                    model,
+                    provider: Arc::new(StubProvider),
+                })
+            });
+            let high = StoredThinking::Effort {
+                level: Effort::High,
+            };
+            DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), Some(high));
+            let ended_id = event_loop.sessions[0].id();
+            let carried = event_loop.sessions[0].app.root_config().model.spec();
+            assert_ne!(carried, PREPARED_MODEL);
+            let request = SessionReplacementRequest {
+                session: AppSession::new(&carried, &event_loop.ctx.workspace_cwd),
+                kind: SessionReplacementKind::Reset { ended_id },
+                provider: None,
+            };
+            event_loop.request_replacement(0, request);
+            pump_until(event_loop, |event_loop| {
+                event_loop.sessions[0].id() != ended_id
+            });
+            let config = event_loop.sessions[0].app.root_config();
+            assert_eq!(config.model.spec(), PREPARED_MODEL);
+            assert_eq!(StoredThinking::from(config.thinking), high);
         });
     }
 

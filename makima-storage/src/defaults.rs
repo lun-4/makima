@@ -2,17 +2,20 @@
 //! one store per state dir: reads come from memory, so a session opened right
 //! after a change sees it, and writes go through one writer that always
 //! persists the latest values, so an older change never lands after a newer
-//! one.
+//! one. A store with nothing of its own pending re-reads the files when
+//! another process changed them.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::SystemTime;
 
 use makima_domain::LockExt;
 use tracing::warn;
 
-use crate::model::{persist_model, read_model};
-use crate::sessions::{Prefs, StoredThinking, read_prefs, write_prefs};
+use crate::model::{MODEL_FILE, persist_model, read_model};
+use crate::sessions::{PREFS_FILE, Prefs, StoredThinking, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
 
 pub const NOT_SAVED_PREFIX: &str = "default for new sessions not saved: ";
@@ -41,7 +44,11 @@ struct Recorded {
     values: SavedDefaults,
     revision: u64,
     persisted: u64,
+    /// Modification times of the model and prefs files as last read or written.
+    stamp: FileStamp,
 }
+
+type FileStamp = [Option<SystemTime>; 2];
 
 impl DefaultsStore {
     /// The process-wide store for `dir`, loaded from disk on first use.
@@ -55,24 +62,54 @@ impl DefaultsStore {
     }
 
     fn load(dir: StateDir) -> Self {
-        let values = SavedDefaults {
-            model: read_model(&dir),
-            thinking: read_prefs(&dir).default_thinking,
-        };
+        let stamp = Self::stamp(&dir);
+        let values = Self::read(&dir);
         Self {
             dir,
             recorded: Mutex::new(Recorded {
                 values: values.clone(),
                 revision: 0,
                 persisted: 0,
+                stamp,
             }),
             written: Mutex::new(values),
             failure_sinks: Mutex::default(),
         }
     }
 
+    fn read(dir: &StateDir) -> SavedDefaults {
+        SavedDefaults {
+            model: read_model(dir),
+            thinking: read_prefs(dir).default_thinking,
+        }
+    }
+
+    fn stamp(dir: &StateDir) -> FileStamp {
+        [MODEL_FILE, PREFS_FILE].map(|name| {
+            fs::metadata(dir.path().join(name))
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        })
+    }
+
+    /// The saved defaults. Values of this store not yet written win; with
+    /// none pending, a change another process made to the files is read.
     pub fn current(&self) -> SavedDefaults {
-        self.recorded.lock_unpoisoned().values.clone()
+        {
+            let recorded = self.recorded.lock_unpoisoned();
+            if recorded.persisted != recorded.revision || recorded.stamp == Self::stamp(&self.dir) {
+                return recorded.values.clone();
+            }
+        }
+        let mut written = self.written.lock_unpoisoned();
+        let mut recorded = self.recorded.lock_unpoisoned();
+        let stamp = Self::stamp(&self.dir);
+        if recorded.persisted == recorded.revision && recorded.stamp != stamp {
+            recorded.values = Self::read(&self.dir);
+            recorded.stamp = stamp;
+            written.clone_from(&recorded.values);
+        }
+        recorded.values.clone()
     }
 
     /// Records new values in memory (`None` keeps the saved one) and returns
@@ -117,7 +154,11 @@ impl DefaultsStore {
         };
         let result = self.write(&mut written, &target);
         match &result {
-            Ok(()) => self.recorded.lock_unpoisoned().persisted = revision,
+            Ok(()) => {
+                let mut recorded = self.recorded.lock_unpoisoned();
+                recorded.persisted = revision;
+                recorded.stamp = Self::stamp(&self.dir);
+            }
             Err(error) => self.report(error),
         }
         result
@@ -182,7 +223,6 @@ mod tests {
 
     const FIRST: &str = "anthropic/claude-sonnet-4";
     const SECOND: &str = "openai/gpt-5.4-nano";
-    const MODEL_FILE: &str = "model";
     const HIGH: StoredThinking = StoredThinking::Effort {
         level: Effort::High,
     };
@@ -194,11 +234,7 @@ mod tests {
     }
 
     fn on_disk(directory: &TempDir) -> SavedDefaults {
-        let dir = StateDir::from_path(directory.path().to_path_buf());
-        SavedDefaults {
-            model: read_model(&dir),
-            thinking: read_prefs(&dir).default_thinking,
-        }
+        DefaultsStore::read(&StateDir::from_path(directory.path().to_path_buf()))
     }
 
     #[test]
@@ -252,5 +288,41 @@ mod tests {
         fs::remove_dir(&blocked).unwrap();
         store.persist().unwrap();
         assert_eq!(on_disk(&directory).model.as_deref(), Some(FIRST));
+    }
+
+    #[test]
+    fn another_process_writing_the_files_is_observed() {
+        let (directory, store) = store();
+        assert_eq!(store.current(), SavedDefaults::default());
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        persist_model(&dir, SECOND).unwrap();
+        write_prefs(
+            &dir,
+            &Prefs {
+                default_thinking: Some(HIGH),
+            },
+        )
+        .unwrap();
+        let external = SavedDefaults {
+            model: Some(SECOND.into()),
+            thinking: Some(HIGH),
+        };
+        assert_eq!(store.current(), external);
+        fs::remove_file(directory.path().join(MODEL_FILE)).unwrap();
+        assert_eq!(store.current().model, None);
+    }
+
+    #[test]
+    fn a_pending_value_is_not_replaced_by_the_files() {
+        let (directory, store) = store();
+        let blocked = directory.path().join(MODEL_FILE);
+        fs::create_dir(&blocked).unwrap();
+        assert!(store.save(Some(FIRST), None).is_err());
+        fs::remove_dir(&blocked).unwrap();
+        persist_model(&StateDir::from_path(directory.path().to_path_buf()), SECOND).unwrap();
+        assert_eq!(store.current().model.as_deref(), Some(FIRST));
+        store.persist().unwrap();
+        assert_eq!(on_disk(&directory).model.as_deref(), Some(FIRST));
+        assert_eq!(store.current().model.as_deref(), Some(FIRST));
     }
 }

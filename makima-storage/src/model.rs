@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{StateDir, StorageError, atomic_write};
 
-const MODEL_FILE: &str = "model";
+pub const MODEL_FILE: &str = "model";
 const RECENT_FILE: &str = "recent-models";
 const MAX_RECENTS: usize = 4;
 

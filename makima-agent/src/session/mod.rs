@@ -3,9 +3,10 @@ use std::{path::Path, sync::Arc};
 use makima_storage::{
     id::MakimaId,
     session_lock,
-    sessions::{SessionRecord, normalize_title},
+    sessions::{SessionRecord, StoredThinking, normalize_title},
 };
 
+use crate::actor::PreparedModel;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session_writer::{SessionWriter, StoredSession};
 use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
@@ -46,6 +47,27 @@ impl ResetSeed {
         let mut seed = Self::new(&config.model.spec(), config.context.cwd());
         seed.config = Some((config, permissions.snapshot()));
         Ok(seed)
+    }
+
+    /// Starts on `model` (`None` keeps the carried one) and `thinking`, for
+    /// a reset that takes the saved defaults. A model known not to think
+    /// starts with it off.
+    pub fn with_defaults(
+        mut self,
+        model: Option<PreparedModel>,
+        thinking: Option<StoredThinking>,
+    ) -> Self {
+        if let Some((config, _)) = &mut self.config {
+            let settings = &mut Arc::make_mut(config).settings;
+            if let Some(prepared) = model {
+                settings.model = prepared.model;
+                settings.provider = prepared.provider;
+            }
+            settings.thinking = thinking
+                .filter(|_| settings.model.supports_thinking() != Some(false))
+                .into();
+        }
+        self
     }
 
     pub fn with_session(mut self, session: StoredSession) -> Self {

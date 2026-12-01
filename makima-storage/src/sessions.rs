@@ -362,7 +362,7 @@ pub struct Prefs {
     pub default_thinking: Option<StoredThinking>,
 }
 
-const PREFS_FILE: &str = "prefs.json";
+pub const PREFS_FILE: &str = "prefs.json";
 
 pub fn read_prefs(state_dir: &StateDir) -> Prefs {
     let path = state_dir.path().join(PREFS_FILE);

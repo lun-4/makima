@@ -277,6 +277,10 @@ pub struct PrepareOptions {
     pub project_config: Option<ConfigProjector>,
     pub offload: Option<Arc<OffloadStore>>,
     pub startup: Option<PreparedModel>,
+    /// The frontend already opened this session in this process, so opening
+    /// it again switches back to it rather than resuming it, and saves
+    /// nothing as the defaults for new sessions.
+    pub reopened: bool,
 }
 
 pub struct SessionReuse {
@@ -449,6 +453,7 @@ pub async fn prepare(
         project_config,
         mut offload,
         startup,
+        reopened,
     } = settings;
     let mut warnings = Vec::new();
     let mut was_existing = false;
@@ -653,7 +658,7 @@ pub async fn prepare(
             lease,
             replacing,
             preferences: storage.clone(),
-            save_opening: was_existing || carries_config,
+            save_opening: !reopened && (was_existing || carries_config),
         });
     }
     services

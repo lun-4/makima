@@ -264,25 +264,27 @@ async fn set_title(
 /// Persists the default thinking setting for new sessions without changing
 /// any live session. Every frontend starts a blank session on it, ahead of
 /// `always_thinking`. `mode` is a thinking setting as `Agent:set_model`
-/// accepts it. Print saves nothing, so there it returns an error and leaves
-/// the saved default alone.
+/// accepts it. It returns once the value is on disk, with the write error
+/// when it is not. Print saves nothing, so there it returns an error and
+/// leaves the saved default alone.
 ///
 /// @param mode string The thinking setting.
 /// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
 /// @example
 /// makima.session.set_default_thinking("medium")
 #[lua_fn]
-fn set_default_thinking(lua: &Lua, mode: String) -> LuaResult<Pair<Table>> {
-    if crate::runtime::in_delegated_tool(lua) {
+async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+    if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(DELEGATED_HOST_MUTATION));
     }
-    try_pair!(crate::runtime::validate_plugin_effect(lua));
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
     if lua.app_data_ref::<NoPreferences>().is_some() {
         return Ok(err_pair(NO_PREFERENCES_ERR));
     }
     let thinking = try_pair!(parse_thinking(mode.trim()));
-    let state_dir = try_pair!(host_state_dir(lua));
-    try_pair!(DefaultsStore::shared(&state_dir).save(None, Some(thinking.into())));
+    let state_dir = try_pair!(host_state_dir(&lua));
+    let store = DefaultsStore::shared(&state_dir);
+    try_pair!(smol::unblock(move || store.save(None, Some(thinking.into()))).await);
     let reply = lua.create_table()?;
     reply.set("mode", thinking.to_string())?;
     Ok((Some(reply), None))
@@ -312,17 +314,23 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
+    use std::fs;
     use std::sync::Arc;
 
     use makima_agent::session_coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_storage::StateDir;
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
+    use makima_storage::sessions::read_prefs;
     use mlua::Value;
     use serde_json::json;
     use test_case::test_case;
+
+    const PREFS_FILE: &str = "prefs.json";
 
     fn lua_with_session(tx: Option<flume::Sender<UiAction>>) -> Lua {
         let lua = Lua::new();
@@ -352,6 +360,26 @@ mod tests {
         })
         .unwrap();
         (mailbox, coordinator)
+    }
+
+    #[test_case(false ; "saved")]
+    #[test_case(true ; "write_failure")]
+    fn set_default_thinking_returns_once_the_write_settled(blocked: bool) {
+        let directory = tempfile::TempDir::new().unwrap();
+        if blocked {
+            fs::create_dir(directory.path().join(PREFS_FILE)).unwrap();
+        }
+        let lua = lua_with_session(None);
+        lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
+        let (reply, error): (Option<Table>, Option<String>) = smol::block_on(
+            lua.load("return session.set_default_thinking('high')")
+                .eval_async(),
+        )
+        .unwrap();
+        assert_eq!(reply.is_none(), blocked);
+        assert_eq!(error.is_some(), blocked);
+        let on_disk = read_prefs(&StateDir::from_path(directory.path().to_path_buf()));
+        assert_eq!(on_disk.default_thinking.is_some(), !blocked);
     }
 
     #[test]
