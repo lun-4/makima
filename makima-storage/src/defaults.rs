@@ -120,6 +120,9 @@ struct Recorded {
     values: SavedDefaults,
     /// What this process recorded and has not yet written.
     unsaved: SavedDefaults,
+    /// What this process ran with where nothing was saved: written only for
+    /// a field still empty on disk, never as a choice.
+    seeded: SavedDefaults,
     revision: u64,
     persisted: u64,
     /// The newest sequence recorded for the model and for the thinking; an
@@ -160,6 +163,7 @@ impl DefaultsStore {
             recorded: Mutex::new(Recorded {
                 values,
                 unsaved: SavedDefaults::default(),
+                seeded: SavedDefaults::default(),
                 revision: 0,
                 persisted: 0,
                 newest_model: 0,
@@ -302,10 +306,11 @@ impl DefaultsStore {
         self.record_at(None, current, model, thinking)
     }
 
-    /// Records `values` for each field that has none saved yet, without
-    /// ordering them: a later choice of any root, whatever its sequence,
-    /// replaces them. For a root that changed only one field, so a first
-    /// save still leaves the other as it ran with it.
+    /// Offers `values` for each field that has none saved yet, for a root that
+    /// changed only one field, so a first save still leaves the other as it
+    /// ran with it. They are not choices: they are written only for a field
+    /// still empty on disk when the files are read under the lock, and any
+    /// choice of that field, whatever its sequence, replaces them.
     pub fn seed(&self, current: impl FnOnce() -> bool, values: &SavedDefaults) -> bool {
         let mut recorded = self.recorded.lock_unpoisoned();
         if !current() {
@@ -322,11 +327,11 @@ impl DefaultsStore {
             return false;
         }
         if let Some(spec) = model {
-            recorded.unsaved.model = Some(spec.clone());
+            recorded.seeded.model = Some(spec.clone());
             recorded.values.model = Some(spec.clone());
         }
         if thinking.is_some() {
-            recorded.unsaved.thinking = thinking;
+            recorded.seeded.thinking = thinking;
             recorded.values.thinking = thinking;
         }
         recorded.revision += 1;
@@ -374,11 +379,13 @@ impl DefaultsStore {
         if let Some(spec) = model {
             recorded.newest_model = recorded.newest_model.max(sequence.unwrap_or_default());
             recorded.unsaved.model = Some(spec.to_owned());
+            recorded.seeded.model = None;
             recorded.values.model = Some(spec.to_owned());
         }
         if thinking.is_some() {
             recorded.newest_thinking = recorded.newest_thinking.max(sequence.unwrap_or_default());
             recorded.unsaved.thinking = thinking;
+            recorded.seeded.thinking = None;
             recorded.values.thinking = thinking;
         }
         recorded.revision += 1;
@@ -495,8 +502,13 @@ impl DefaultsStore {
         };
         let pending = {
             let recorded = self.recorded.lock_unpoisoned();
-            (recorded.persisted != recorded.revision)
-                .then(|| (recorded.unsaved.clone(), recorded.revision))
+            (recorded.persisted != recorded.revision).then(|| {
+                (
+                    recorded.unsaved.clone(),
+                    recorded.seeded.clone(),
+                    recorded.revision,
+                )
+            })
         };
         if pending.is_none() && !verify {
             return Ok(after());
@@ -526,18 +538,26 @@ impl DefaultsStore {
                 return Err(error);
             }
         };
-        if let Some((unsaved, revision)) = pending {
-            self.write_unsaved(unsaved, revision)?;
+        if let Some((unsaved, seeded, revision)) = pending {
+            self.write_unsaved(unsaved, seeded, revision)?;
         }
         Ok(after())
     }
 
-    fn write_unsaved(&self, unsaved: SavedDefaults, revision: u64) -> Result<(), StorageError> {
+    fn write_unsaved(
+        &self,
+        unsaved: SavedDefaults,
+        seeded: SavedDefaults,
+        revision: u64,
+    ) -> Result<(), StorageError> {
         let stamp = Self::stamp(&self.dir);
         let on_disk = Self::read(&self.dir);
         let target = SavedDefaults {
-            model: unsaved.model.or_else(|| on_disk.model.clone()),
-            thinking: unsaved.thinking.or(on_disk.thinking),
+            model: unsaved
+                .model
+                .or_else(|| on_disk.model.clone())
+                .or(seeded.model),
+            thinking: unsaved.thinking.or(on_disk.thinking).or(seeded.thinking),
         };
         let written = if target == on_disk {
             Ok(stamp)
@@ -552,6 +572,7 @@ impl DefaultsStore {
                 if recorded.revision == revision {
                     recorded.values = target;
                     recorded.unsaved = SavedDefaults::default();
+                    recorded.seeded = SavedDefaults::default();
                     recorded.persisted = revision;
                 }
                 Ok(())
@@ -1243,5 +1264,30 @@ mod tests {
         assert!(store.record_ordered(choice, || true, Some(FIRST), None));
         assert!(!store.seed(|| true, &running));
         assert_eq!(store.current(), pair(FIRST, LOW));
+    }
+
+    #[test]
+    fn a_seed_never_overwrites_a_model_another_process_saved() {
+        let directory = TempDir::new().unwrap();
+        let first = other_process(&directory);
+        let second = other_process(&directory);
+        second.save(Some(SECOND), None).unwrap();
+        assert!(first.seed(|| true, &pair(FIRST, LOW)));
+        let sequence = first.next_sequence();
+        assert!(first.record_ordered(sequence, || true, None, Some(HIGH)));
+        first.persist().unwrap();
+        assert_eq!(on_disk(&directory), pair(SECOND, HIGH));
+        assert_eq!(other_process(&directory).current(), pair(SECOND, HIGH));
+        assert_eq!(first.current(), pair(SECOND, HIGH));
+    }
+
+    #[test]
+    fn a_seed_fills_the_field_a_first_save_leaves_empty() {
+        let (directory, store) = store();
+        assert!(store.seed(|| true, &pair(FIRST, LOW)));
+        let sequence = store.next_sequence();
+        assert!(store.record_ordered(sequence, || true, None, Some(HIGH)));
+        store.persist().unwrap();
+        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
     }
 }

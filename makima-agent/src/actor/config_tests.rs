@@ -22,7 +22,7 @@ use crate::session_coordinator::{
     SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
-use crate::session_defaults::reselect_thinking;
+use crate::session_defaults::{follow_root, reselect_thinking};
 use crate::types::TurnCancellationReason;
 use crate::{AgentMode, CancelToken, EventSender, Instructions, SessionMailbox, TurnOutcome};
 
@@ -1807,5 +1807,59 @@ fn a_late_reselection_never_overwrites_another_roots_newer_choice() {
         coordinator.close().await.unwrap();
         actor.close();
         task.await;
+    });
+}
+
+#[test]
+fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
+    smol::block_on(async {
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let high = ThinkingConfig::Effort(Effort::High);
+        let (model_root, model_task) = spawn(ScriptedBackend::new());
+        let (thinking_root, thinking_task) = spawn(ScriptedBackend::new());
+        let mut opening = Vec::new();
+        for root in [&model_root, &thinking_root] {
+            let config = EffectiveAgentConfig::new(policy(false), AgentMode::Build);
+            opening.push(Arc::clone(&config.provider));
+            root.initialize_config(config).unwrap();
+            follow_root(&dir, root, || true, false);
+        }
+        let changed_model = Model::from_spec("openai/gpt-5").unwrap();
+        model_root
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                model: Some(crate::PreparedModel {
+                    provider: Arc::clone(&opening[0]),
+                    model: changed_model.clone(),
+                }),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        thinking_root
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                thinking: Some(high),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        let store = DefaultsStore::shared(&dir);
+        store.persist().unwrap();
+        assert_eq!(
+            makima_storage::model::read_model(&dir).as_deref(),
+            Some(changed_model.spec().as_str())
+        );
+        assert_eq!(
+            makima_storage::sessions::read_prefs(&dir).default_thinking,
+            Some(high.into())
+        );
+        model_root.close();
+        thinking_root.close();
+        model_task.await;
+        thinking_task.await;
     });
 }
