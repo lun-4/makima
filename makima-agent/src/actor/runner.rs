@@ -255,12 +255,19 @@ impl Runner {
                 journal_id,
                 ..
             } => {
-                self.history
-                    .compact_settlements()
-                    .lock_unpoisoned()
-                    .push((journal_id, generation));
+                let settlements = self.history.compact_settlements();
+                settlements.lock_unpoisoned().push((journal_id, generation));
+                let epoch = self.history.snapshot().epoch;
                 self.run_compact(run_id, instructions.as_deref(), generation, policy, work)
                     .await;
+                let settled = !settlements
+                    .lock_unpoisoned()
+                    .iter()
+                    .any(|(id, _)| *id == journal_id);
+                if settled && self.history.snapshot().epoch == epoch {
+                    self.inner
+                        .requeue_rolled_back_compact(journal_id, instructions);
+                }
                 self.settle_unfinished_compacts();
             }
         }

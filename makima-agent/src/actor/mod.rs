@@ -218,6 +218,13 @@ pub enum ActorWork {
 }
 
 impl ActorWork {
+    fn compact_journal_id(&self) -> Option<MakimaId> {
+        match self {
+            Self::Compact { journal_id, .. } => Some(*journal_id),
+            _ => None,
+        }
+    }
+
     /// The settlement identity for work that retires no turn. Turns record
     /// theirs when the outcome is finalized.
     pub(crate) fn identity(&self) -> Option<ActorWorkIdentity> {
@@ -531,12 +538,33 @@ impl ActorInner {
         Ok(())
     }
 
-    /// Records that queued compacts left the queue without running. A
-    /// suspended actor keeps them, so they run again after restart; the
-    /// decision and the write share the state lock so suspension cannot
-    /// slip between them. Must not hold the state lock.
-    pub(crate) fn settle_compacts(&self, ids: impl IntoIterator<Item = MakimaId>) {
+    /// A compaction that settled its request and was then rolled back leaves
+    /// no pending request. While suspending the request is queued again so it
+    /// runs after restart; otherwise it stays discarded like a failed one.
+    pub(crate) fn requeue_rolled_back_compact(&self, id: MakimaId, instructions: Option<String>) {
         let state = self.state.lock_unpoisoned();
+        if !state.suspended {
+            return;
+        }
+        if let Err(error) = self.record_input_change(
+            state.policy_generation,
+            StateChange::CompactQueued { id, instructions },
+        ) {
+            tracing::warn!(%error, agent_id = %self.agent_id, "rolled back compact could not be queued again");
+        }
+    }
+
+    /// Must not hold the state lock.
+    pub(crate) fn settle_compacts(&self, ids: impl IntoIterator<Item = MakimaId>) {
+        self.settle_drained_compacts(&self.state.lock_unpoisoned(), ids);
+    }
+
+    /// Records that queued compacts left the queue without running. A
+    /// suspended actor keeps them, so they run again after restart. Callers
+    /// hold the state lock under which the work was removed, so a removal
+    /// made before suspension is always settled. The work is already gone,
+    /// so a failed write only warns and the request may return after restart.
+    fn settle_drained_compacts(&self, state: &ActorState, ids: impl IntoIterator<Item = MakimaId>) {
         if state.suspended {
             return;
         }
@@ -687,6 +715,13 @@ enum ActorOperation {
 }
 
 impl ActorOperation {
+    fn compact_journal_id(&self) -> Option<MakimaId> {
+        match self {
+            Self::Compact { journal_id, .. } => Some(*journal_id),
+            _ => None,
+        }
+    }
+
     fn id(&self) -> u64 {
         match self {
             Self::Prepared(pending) => pending.id,
@@ -724,10 +759,6 @@ fn settle_deferred(
     admissions: Vec<ActorOperation>,
     reason: TurnCancellationReason,
 ) {
-    inner.settle_compacts(admissions.iter().filter_map(|admission| match admission {
-        ActorOperation::Compact { journal_id, .. } => Some(*journal_id),
-        _ => None,
-    }));
     for admission in admissions {
         if let ActorOperation::Prepared(pending) = admission {
             pending.fail(ActorError::PolicyCancelled);
@@ -1564,22 +1595,27 @@ pub(crate) fn settle_and_finalize_turn(
     );
 }
 
-fn record_terminal(inner: &ActorInner, result: TurnResult) -> Option<TerminalGuard> {
-    let journal = inner
+/// Stages the turn's terminal record; `Err` when the journal refused it.
+fn record_terminal(
+    inner: &ActorInner,
+    result: TurnResult,
+) -> Result<Option<TerminalGuard>, JournalError> {
+    let Some(journal) = inner
         .journal
         .as_ref()
-        .filter(|_| inner.persist_turn_results)?;
-    match journal.record_terminal_for(
-        inner.journal_incarnation.clone(),
-        result,
-        inner.offload.clone(),
-    ) {
-        Ok(guard) => guard,
-        Err(error) => {
+        .filter(|_| inner.persist_turn_results)
+    else {
+        return Ok(None);
+    };
+    journal
+        .record_terminal_for(
+            inner.journal_incarnation.clone(),
+            result,
+            inner.offload.clone(),
+        )
+        .inspect_err(|error| {
             tracing::warn!(%error, agent_id = %inner.agent_id, "terminal result could not be staged");
-            None
-        }
-    }
+        })
 }
 
 fn retire_and_publish(
@@ -1610,12 +1646,14 @@ fn retire_and_publish(
             let _ = retired.send(());
             let _ = release.recv();
         }
-        let terminal = ticket.as_ref().and_then(|ticket| {
-            ticket.seal(&outcome);
-            ticket
-                .peek_result()
-                .and_then(|result| record_terminal(inner, result))
-        });
+        let terminal = ticket
+            .as_ref()
+            .and_then(|ticket| {
+                ticket.seal(&outcome);
+                ticket.peek_result()
+            })
+            .map(|result| record_terminal(inner, result));
+        let staged = terminal.as_ref().is_some_and(Result::is_ok);
         let registered_sender = ticket
             .as_ref()
             .and_then(|ticket| ticket.output().take_terminal_sender());
@@ -1650,7 +1688,9 @@ fn retire_and_publish(
                 } else {
                     if let Some(journal) = &inner.journal {
                         journal.set_checkpoint_error(None);
-                        journal.clear_admission_error(inner.agent_id, turn_id);
+                        if staged {
+                            journal.clear_admission_error(inner.agent_id, turn_id);
+                        }
                     }
                     outcome
                 };
@@ -1665,7 +1705,9 @@ fn retire_and_publish(
                     replace_terminal_outcome(&inner, ticket.as_ref(), &outcome);
                     outcome
                 } else {
-                    journal.clear_admission_error(inner.agent_id, turn_id);
+                    if staged {
+                        journal.clear_admission_error(inner.agent_id, turn_id);
+                    }
                     outcome
                 };
                 publish_terminal(&inner, turn_id, outcome, ticket, sender);
@@ -1741,10 +1783,6 @@ fn terminalize_work(
     drained: Vec<ActorWork>,
     reason: TurnCancellationReason,
 ) {
-    inner.settle_compacts(drained.iter().filter_map(|work| match work {
-        ActorWork::Compact { journal_id, .. } => Some(*journal_id),
-        _ => None,
-    }));
     for work in drained {
         if let ActorWork::Turn(admission) = work {
             let outcome = cancelled_outcome(inner.agent_id, admission.turn_id, reason);
@@ -3435,6 +3473,13 @@ impl AgentActorHandle {
                 state.instructions.remove(&ticket.turn_id());
             }
         }
+        self.inner.settle_drained_compacts(
+            &state,
+            deferred
+                .iter()
+                .filter_map(ActorOperation::compact_journal_id)
+                .chain(drained.iter().filter_map(ActorWork::compact_journal_id)),
+        );
         drive_operations(&self.inner, &mut state);
         let len = drained.len()
             + deferred
@@ -3470,6 +3515,13 @@ impl AgentActorHandle {
         let deferred = state.drain_work();
         let active = state.active.take();
         let drained = self.inner.queue.drain_all();
+        self.inner.settle_drained_compacts(
+            &state,
+            deferred
+                .iter()
+                .filter_map(ActorOperation::compact_journal_id)
+                .chain(drained.iter().filter_map(ActorWork::compact_journal_id)),
+        );
         drive_operations(&self.inner, &mut state);
         drop(state);
         settle_deferred(&self.inner, deferred, TurnCancellationReason::User);
@@ -3661,6 +3713,13 @@ impl AgentActorHandle {
             }
         }
         state.operations = remaining;
+        self.inner.settle_drained_compacts(
+            state,
+            deferred
+                .iter()
+                .filter_map(ActorOperation::compact_journal_id)
+                .chain(matched.iter().filter_map(ActorWork::compact_journal_id)),
+        );
         drive_operations(&self.inner, state);
         if !matched_active && !matched_processing && matched.is_empty() && deferred.is_empty() {
             // Nothing matched now; precancel any later push with this
@@ -3842,11 +3901,14 @@ impl AgentActorHandle {
                     active.fire(active_reason);
                 }
             }
-            (
-                state.operations.drain(..).collect::<Vec<_>>(),
-                deliveries,
-                edit,
-            )
+            let deferred = state.operations.drain(..).collect::<Vec<_>>();
+            self.inner.settle_drained_compacts(
+                &state,
+                deferred
+                    .iter()
+                    .filter_map(ActorOperation::compact_journal_id),
+            );
+            (deferred, deliveries, edit)
         };
         Some(ActorCloseCut {
             deferred,
@@ -3884,7 +3946,15 @@ impl AgentActorHandle {
             edit.fail(lifecycle_error(lifecycle));
         }
         settle_deferred(&self.inner, deferred, reason);
-        let drained = self.inner.queue.drain_all();
+        let drained = {
+            let state = self.inner.state.lock_unpoisoned();
+            let drained = self.inner.queue.drain_all();
+            self.inner.settle_drained_compacts(
+                &state,
+                drained.iter().filter_map(ActorWork::compact_journal_id),
+            );
+            drained
+        };
         terminalize_work(&self.inner, drained, reason);
         {
             let mut state = self.inner.state.lock_unpoisoned();

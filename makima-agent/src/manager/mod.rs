@@ -644,7 +644,7 @@ impl AgentManagerHandle {
         agent_id: AgentId,
         reason: TurnCancellationReason,
     ) -> Result<usize, ManagerError> {
-        self.settle_pending_continuations(agent_id, |turn| {
+        self.settle_pending_continuations(agent_id, None, |turn| {
             TurnOutcome::cancelled(agent_id, turn, TokenUsage::default(), 0, reason)
         })
     }
@@ -654,7 +654,7 @@ impl AgentManagerHandle {
         agent_id: AgentId,
         diagnostic: String,
     ) -> Result<usize, ManagerError> {
-        self.settle_pending_continuations(agent_id, |turn| {
+        self.settle_pending_continuations(agent_id, None, |turn| {
             TurnOutcome::failed(
                 agent_id,
                 turn,
@@ -670,9 +670,13 @@ impl AgentManagerHandle {
         })
     }
 
+    /// Terminalizes a dormant agent's admitted turns in the journal without
+    /// waking it: every unheld turn and queued compact, or only `only`,
+    /// held or not.
     fn settle_pending_continuations(
         &self,
         agent_id: AgentId,
+        only: Option<TurnId>,
         outcome: impl Fn(TurnId) -> TurnOutcome,
     ) -> Result<usize, ManagerError> {
         let graph = self.lock_graph();
@@ -701,7 +705,7 @@ impl AgentManagerHandle {
         });
         let mut count = 0;
         for (&turn, origin) in &scope.admitted {
-            if scope.holds_input(origin) {
+            if only.map_or(scope.holds_input(origin), |only| only != turn) {
                 continue;
             }
             let result = TurnResult {
@@ -752,7 +756,7 @@ impl AgentManagerHandle {
             drop(terminal);
             count += 1;
         }
-        if !scope.compacts.is_empty() {
+        if only.is_none() && !scope.compacts.is_empty() {
             self.0
                 .journal
                 .commit(JournalCommit {
@@ -4118,6 +4122,22 @@ impl AgentManagerHandle {
     }
 
     /// Cancels one nominal turn and closes only its delegated child subtrees.
+    /// A dormant agent's admitted turn, such as one held for user input, is
+    /// cancelled in the journal so cancelling never wakes the agent.
+    fn cancel_dormant_turn(
+        &self,
+        agent_id: AgentId,
+        turn_id: TurnId,
+        reason: TurnCancellationReason,
+    ) -> Result<(), ManagerError> {
+        match self.settle_pending_continuations(agent_id, Some(turn_id), |turn| {
+            TurnOutcome::cancelled(agent_id, turn, TokenUsage::default(), 0, reason)
+        })? {
+            0 => Err(ManagerError::InactiveTurn { agent_id, turn_id }),
+            _ => Ok(()),
+        }
+    }
+
     pub fn cancel_turn(
         &self,
         agent_id: AgentId,
@@ -4138,6 +4158,12 @@ impl AgentManagerHandle {
                 .nodes
                 .get(&agent_id)
                 .ok_or(ManagerError::UnknownAgent(agent_id))?;
+            if node.lifecycle == GraphLifecycle::Dormant
+                && node.residency == AgentResidency::Dormant
+            {
+                drop(graph);
+                return self.cancel_dormant_turn(agent_id, turn_id, reason);
+            }
             if !node.lifecycle.consumes_capacity() {
                 return Err(ManagerError::NonLiveAgent(agent_id));
             }

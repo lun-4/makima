@@ -105,6 +105,7 @@ struct ScriptedState {
     compacts: AtomicU32,
     compact_fails: std::sync::atomic::AtomicBool,
     compact_replaces: std::sync::atomic::AtomicBool,
+    compact_rolls_back: std::sync::atomic::AtomicBool,
     /// `Some(replaces)` makes a turn extract a queued compact after its gate
     /// and, when `replaces`, compact the history for it.
     interrupt_compaction: Mutex<Option<bool>>,
@@ -123,6 +124,7 @@ struct ScriptedState {
 pub(super) struct ScriptedBackend {
     state: Arc<ScriptedState>,
     gate: Option<Arc<Gate>>,
+    compact_entry_gate: Option<Arc<Gate>>,
     compact_gate: Option<Arc<Gate>>,
     outcomes: Mutex<Vec<BackendResult>>,
     preparation: Option<super::AdmissionPreparation>,
@@ -168,6 +170,7 @@ impl ScriptedBackend {
         Self {
             state: Arc::new(ScriptedState::default()),
             gate: None,
+            compact_entry_gate: None,
             compact_gate: None,
             outcomes: Mutex::new(Vec::new()),
             preparation: None,
@@ -952,6 +955,7 @@ impl ActorBackend for ScriptedBackend {
         _instructions: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
+            let previous = history.snapshot().clone();
             self.state.compacts.fetch_add(1, Ordering::SeqCst);
             self.state.compact_policies.lock().unwrap().push((
                 context.policy.as_ref().map(|policy| policy.fast),
@@ -962,6 +966,9 @@ impl ActorBackend for ScriptedBackend {
                 .lock()
                 .unwrap()
                 .push(context.policy.as_ref().map(|policy| policy.mode.clone()));
+            if let Some(gate) = &self.compact_entry_gate {
+                gate.wait().await;
+            }
             if self.state.compact_replaces.load(Ordering::SeqCst) {
                 history
                     .replace_compacted(vec![Message::user(COMPACTED.into())])
@@ -975,6 +982,10 @@ impl ActorBackend for ScriptedBackend {
             }
             if let Some(gate) = &self.compact_gate {
                 gate.wait().await;
+            }
+            if self.state.compact_rolls_back.load(Ordering::SeqCst) {
+                history.replace_snapshot(previous).await;
+                return BackendResult::ControlFailed;
             }
             if self.state.compact_fails.load(Ordering::SeqCst) {
                 BackendResult::ControlFailed
@@ -6515,5 +6526,194 @@ fn unjournaled_compact_removal_keeps_the_request_queued() {
         gate.open();
         running.wait().await;
         actor.shutdown();
+    });
+}
+
+#[test]
+fn compaction_finishing_after_a_config_change_keeps_the_new_generation() {
+    smol::block_on(async {
+        let entry = Gate::new();
+        let backend = ScriptedBackend {
+            compact_entry_gate: Some(Arc::clone(&entry)),
+            ..ScriptedBackend::new()
+        };
+        backend.state.compact_replaces.store(true, Ordering::SeqCst);
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        actor.push_compact(1, None).unwrap();
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        actor
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(fast_change(true)))
+            .await
+            .unwrap();
+        let generation = actor.config_snapshot().unwrap().generation;
+        assert_ne!(state.compact_policies.lock().unwrap()[0].1, generation);
+        entry.open();
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert!(settled_with_compaction(&journal));
+        assert_eq!(compact_scope(&journal, agent).generation, generation);
+        actor.shutdown();
+    });
+}
+
+#[test_case(true; "journaled")]
+#[test_case(false; "journal_refused")]
+fn bulk_cancel_settles_drained_compacts(journaled: bool) {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        actor.push_compact(2, None).unwrap();
+        let incarnation = journal.incarnation(agent);
+        if !journaled {
+            journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+        }
+        actor.cancel_existing();
+        assert!(pending_compacts(&actor).is_empty());
+        assert_eq!(
+            compact_scope(&journal, agent).compacts.len(),
+            if journaled { 0 } else { 2 }
+        );
+        journal.set_incarnation(agent, incarnation.reservation);
+        let cut = actor.capture_suspend().unwrap();
+        actor.settle_close(cut);
+        assert_eq!(
+            compact_scope(&journal, agent).compacts.len(),
+            if journaled { 0 } else { 2 }
+        );
+        gate.open();
+        running.wait().await;
+    });
+}
+
+#[test]
+fn compact_removed_while_suspension_drains_stays_removed() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        actor.push_compact(2, None).unwrap();
+        let [removed, _] = pending_compacts(&actor)[..] else {
+            panic!("two compacts must be queued");
+        };
+        let (captured, cut) = flume::bounded(1);
+        let (release, released) = flume::bounded(1);
+        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        let suspending = actor.clone();
+        let thread = std::thread::spawn(move || {
+            if let Some(cut) = suspending.capture_suspend() {
+                suspending.settle_close(cut);
+            }
+        });
+        cut.recv_async().await.unwrap();
+        assert!(actor.remove_pending_compact(removed).is_some());
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(pending_compacts(&actor).is_empty());
+        assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        gate.open();
+    });
+}
+
+#[test_case(true; "terminal_staged")]
+#[test_case(false; "terminal_refused")]
+fn admission_warning_clears_only_with_a_staged_terminal(staged: bool) {
+    const RUNNING: &str = "running without a journaled admission";
+    const ADMISSION_ERROR: &str = "admission was not journaled";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let mut backend = ScriptedBackend::gated(Arc::clone(&gate));
+        backend.terminal_checkpoint = Some(Arc::new(|_| Box::pin(async { Ok(()) })));
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        journal.set_admission_error(agent, running.turn_id(), ADMISSION_ERROR.into());
+        let incarnation = journal.incarnation(agent);
+        if !staged {
+            journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+        }
+        gate.open();
+        running.wait().await;
+        assert_eq!(
+            journal.persistence_error(),
+            (!staged).then(|| ADMISSION_ERROR.to_owned())
+        );
+        journal.set_incarnation(agent, incarnation.reservation);
+        actor.shutdown();
+    });
+}
+
+#[test_case(true; "suspending")]
+#[test_case(false; "open")]
+fn rolled_back_compaction_requeues_only_while_suspending(suspending: bool) {
+    const INSTRUCTIONS: &str = "keep the rollback notes";
+    const NEXT: &str = "after the rollback";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            compact_gate: Some(Arc::clone(&gate)),
+            ..ScriptedBackend::new()
+        };
+        backend.state.compact_replaces.store(true, Ordering::SeqCst);
+        backend
+            .state
+            .compact_rolls_back
+            .store(true, Ordering::SeqCst);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        actor.push_compact(1, Some(INSTRUCTIONS.into())).unwrap();
+        let id = journal
+            .snapshot()
+            .state
+            .iter()
+            .find_map(|record| match record.change {
+                StateChange::CompactQueued { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert!(settled_with_compaction(&journal));
+        if suspending {
+            let cut = actor.capture_suspend().unwrap();
+            actor.settle_close(cut);
+            gate.open();
+            until(|| !compact_scope(&journal, agent).compacts.is_empty()).await;
+            assert_eq!(
+                compact_scope(&journal, agent)
+                    .compacts
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                vec![(id, Some(INSTRUCTIONS.to_owned()))]
+            );
+        } else {
+            gate.open();
+            actor
+                .admit_turn(input(NEXT), None, NEXT.into())
+                .unwrap()
+                .wait()
+                .await;
+            assert!(compact_scope(&journal, agent).compacts.is_empty());
+            actor.shutdown();
+        }
     });
 }

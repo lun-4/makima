@@ -785,7 +785,7 @@ pub(crate) mod tests {
         checkpoint::{CheckpointClaim, CheckpointPublication},
         id::{AgentId, TurnId},
         plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot},
-        session_state::StoredTurnOrigin,
+        session_state::{StoredAgentConfig, StoredTurnOrigin},
         sessions::SESSIONS_DIR,
     };
     use serde_json::json;
@@ -804,6 +804,25 @@ pub(crate) mod tests {
     const STARTUP_MODEL: &str = "startup/default";
     const UNAVAILABLE_MODEL: &str = "unavailable/model";
     const POLICY_REJECTION: &str = "rejected by model policy";
+
+    fn stored_config(model: &str) -> StoredAgentConfig {
+        crate::session_checkpoint::stored_agent_config(
+            &crate::EffectiveAgentConfig::new(
+                crate::RunSettings {
+                    provider: makima_providers::provider::unconfigured(),
+                    model: Model::from_spec(model).unwrap(),
+                    thinking: Default::default(),
+                    fast: false,
+                    workflow: false,
+                },
+                AgentMode::Build,
+            )
+            .with_mode_def(Some(ModeRegistry::builtin().current(&AgentMode::Build)))
+            .with_context(crate::AgentContextSnapshot::new(CWD.into())),
+            Default::default(),
+        )
+        .unwrap()
+    }
 
     pub(crate) fn for_each_durable_prefix(
         path: &Path,
@@ -846,24 +865,7 @@ pub(crate) mod tests {
         let root = AgentId::generate();
         session.bind_root_id(root).unwrap();
         session
-            .resolve_legacy_config(
-                crate::session_checkpoint::stored_agent_config(
-                    &crate::EffectiveAgentConfig::new(
-                        crate::RunSettings {
-                            provider: makima_providers::provider::unconfigured(),
-                            model: Model::from_spec(recorded).unwrap(),
-                            thinking: Default::default(),
-                            fast: false,
-                            workflow: false,
-                        },
-                        AgentMode::Build,
-                    )
-                    .with_mode_def(Some(ModeRegistry::builtin().current(&AgentMode::Build)))
-                    .with_context(crate::AgentContextSnapshot::new(CWD.into())),
-                    Default::default(),
-                )
-                .unwrap(),
-            )
+            .resolve_legacy_config(stored_config(recorded))
             .unwrap();
         session.save(&storage).unwrap();
         let id = session.id;
@@ -1056,6 +1058,12 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let epoch = session.history_snapshot().epoch;
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(root),
+            generation: GENERATION,
+            change: StateChange::Config(stored_config(MODEL)),
+        });
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),
             agent: Some(root),
@@ -1456,7 +1464,6 @@ pub(crate) mod tests {
     #[test_case(false; "continuation_disabled")]
     #[test_case(true; "continuation_enabled")]
     fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) {
-        const GENERATION: u64 = 5;
         smol::block_on(async {
             let directory = TempDir::new().unwrap();
             let storage = StateDir::from_path(directory.path().to_path_buf());
@@ -1465,7 +1472,7 @@ pub(crate) mod tests {
                 session.push_state(StoredStateRecord {
                     seq: session.next_state_seq(),
                     agent: Some(agent),
-                    generation: GENERATION,
+                    generation: 0,
                     change: StateChange::CompactQueued {
                         id: MakimaId::generate(),
                         instructions: None,
@@ -1486,9 +1493,10 @@ pub(crate) mod tests {
                         .unwrap();
                 let view = recovered.session().latest_state().unwrap();
                 for agent in [root, child] {
-                    let scope = &view.scopes[&Some(agent)];
-                    assert_eq!(scope.compacts.len(), usize::from(continue_turns));
-                    assert_eq!(scope.generation, GENERATION);
+                    assert_eq!(
+                        view.scopes[&Some(agent)].compacts.len(),
+                        usize::from(continue_turns)
+                    );
                 }
             }
         });

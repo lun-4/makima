@@ -319,6 +319,8 @@ pub struct StoredJoinedInput {
 pub struct StoredScopeState {
     pub input_held: bool,
     pub preambles: Vec<(MakimaId, String)>,
+    /// The policy generation of `config`. Other records carry the generation
+    /// they ran under, which can be older, so only configs set it.
     pub generation: u64,
     pub config: Option<StoredAgentConfig>,
     pub rules: Vec<StoredRule>,
@@ -574,7 +576,6 @@ impl SessionStateReducer {
     fn apply_change(&mut self, record: &StoredStateRecord) -> Result<(), StateFoldError> {
         let seq = record.seq;
         let mut scope = self.scopes.get(&record.agent).cloned().unwrap_or_default();
-        scope.generation = record.generation;
         match &record.change {
             StateChange::InputHold { held } => scope.input_held = *held,
             StateChange::Preamble { id, message } => {
@@ -621,7 +622,10 @@ impl SessionStateReducer {
                     scope.remove_joined_input(turn, id);
                 }
             }
-            StateChange::Config(config) => scope.config = Some(Arc::new(config.clone())),
+            StateChange::Config(config) => {
+                scope.config = Some(Arc::new(config.clone()));
+                scope.generation = record.generation;
+            }
             StateChange::Rules { rules, yolo } => {
                 scope.rules = Arc::new(rules.clone());
                 scope.yolo = *yolo;
