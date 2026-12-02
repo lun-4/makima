@@ -6,6 +6,8 @@ use makima_commands::{
 };
 use makima_lua::{EventHandle, PluginHost, UiAction};
 
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const HANG_GUARD: Duration = Duration::from_secs(30);
 const COMMAND_PLUGIN: &str = r#"
     makima.api.register_command({
         name = "/typed",
@@ -83,7 +85,7 @@ fn setup() -> (
 
 fn next_flash(actions: &flume::Receiver<UiAction>) -> String {
     match actions
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("typed command handler did not run")
     {
         UiAction::Flash(message) => message,

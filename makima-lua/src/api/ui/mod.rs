@@ -1,3 +1,4 @@
+use makima_domain::LockExt;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -12,9 +13,7 @@ use strum::VariantNames;
 
 use makima_agent::{AgentId, POST_LEVELS, Post, PostLevel};
 
-use crate::agent_errors::{
-    BLANK_POST, UNKNOWN_POST_LEVEL, UNKNOWN_POST_OPTION, UNLINKABLE_POST_AGENT,
-};
+use crate::agent_errors::{BLANK_POST, UNKNOWN_POST_LEVEL, UNKNOWN_POST_OPTION};
 use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
 use crate::api::util::command::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, HintEntries, HintWriter, Split,
@@ -494,7 +493,9 @@ fn set_window_title(
 ///
 /// Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 /// `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
-/// `"pop_queue"`, `"prev_chat"`, `"next_chat"`.
+/// `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
+/// `"show_all_thinking"`, `"collapse_all_thinking"`. The thinking actions
+/// affect the focused chat's transcript.
 ///
 /// For slash commands rather than keybound actions, see
 /// `makima.api.run_command`.
@@ -937,8 +938,7 @@ fn post(
             )));
         }
         if let Some(agent) = opts.get::<Option<UserDataRef<LuaAgent>>>("agent")? {
-            post.agent =
-                Some(try_pair!(agent.transcript_id().ok_or(UNLINKABLE_POST_AGENT)).to_owned());
+            post.agent = Some(agent.identity());
         }
     }
     try_pair!(send_post(lua, target, post));
@@ -1096,7 +1096,7 @@ pub(crate) fn create_ui_table(
                         ));
                     }
                 };
-                *pending.lock().unwrap_or_else(|e| e.into_inner()) = spans;
+                *pending.lock_unpoisoned() = spans;
                 return Ok(());
             }
             match value {
@@ -1286,9 +1286,19 @@ mod tests {
     use mlua::Lua;
     use test_case::test_case;
 
-    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
     const MISSING_KEY: &str = "missing";
     const ORANGE_HEX: &str = "#ff8000";
+
+    #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show")]
+    #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse")]
+    fn thinking_action_sends_builtin(name: &str, expected: BuiltinAction) {
+        let lua = Lua::new();
+        let (tx, rx) = flume::unbounded();
+        assert_eq!(action(&lua, tx, name.into()).unwrap(), (Some(true), None));
+        assert!(matches!(rx.try_recv(), Ok(UiAction::Builtin(actual)) if actual == expected));
+    }
 
     #[test_case(false ; "no_target")]
     #[test_case(true ; "delegated")]
@@ -1336,7 +1346,7 @@ mod tests {
         }
         use makima_agent::{
             ActorBackend, AgentInput, AgentLimits, AgentManagerHandle, AgentRef, BackendResult,
-            ControlWork, CurrentManagedTurn, History, TurnContext, WorkKind,
+            ControlWork, CurrentManagedTurn, TurnContext, WorkKind, actor::ActorHistory,
         };
         use std::{future::Future, pin::Pin};
 
@@ -1344,7 +1354,7 @@ mod tests {
         impl ActorBackend for Backend {
             fn run_turn<'a>(
                 &'a mut self,
-                _: &'a mut History,
+                _: ActorHistory<'a>,
                 context: TurnContext,
                 _: AgentInput,
                 _: WorkKind,
@@ -1357,7 +1367,7 @@ mod tests {
             }
             fn run_control<'a>(
                 &'a mut self,
-                _: &'a mut History,
+                _: ActorHistory<'a>,
                 _: TurnContext,
                 _: &'a ControlWork,
             ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
@@ -1365,7 +1375,7 @@ mod tests {
             }
             fn run_compact<'a>(
                 &'a mut self,
-                _: &'a mut History,
+                _: ActorHistory<'a>,
                 _: TurnContext,
                 _: Option<&'a str>,
             ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
@@ -1378,6 +1388,7 @@ mod tests {
             let (release_tx, release_rx) = flume::bounded(1);
             let root = manager
                 .create_root(Vec::new(), None, Box::new(Backend(entered_tx, release_rx)))
+                .await
                 .unwrap();
             let ticket = manager
                 .actor(root.id())

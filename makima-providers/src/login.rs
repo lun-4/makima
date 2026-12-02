@@ -8,7 +8,7 @@ use makima_config::ModelPolicy;
 use makima_config::providers::ProvidersConfig;
 use makima_storage::StateDir;
 use makima_storage::auth::{delete_credentials, load_credentials, save_credentials};
-use makima_storage::model::persist_model;
+use makima_storage::defaults::DefaultsStore;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -240,7 +240,8 @@ pub async fn drive_login(
     }
     .filter(|spec| policy.allows(spec));
     if let Some(spec) = &model {
-        persist_model(storage, spec);
+        // The store logs and reports a failed write; the login itself stands.
+        let _ = DefaultsStore::shared(storage).save(Some(spec), None);
     }
     rollback.disarm();
     Ok(LoginOutcome {

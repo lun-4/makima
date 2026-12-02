@@ -159,6 +159,16 @@ pub mod key {
         modifiers: KeyModifiers::ALT,
         label: "Alt+O",
     };
+    pub const SHOW_ALL_THINKING: Bind = Bind {
+        code: KeyCode::Char('s'),
+        modifiers: KeyModifiers::ALT,
+        label: "Alt+S",
+    };
+    pub const COLLAPSE_ALL_THINKING: Bind = Bind {
+        code: KeyCode::Char('h'),
+        modifiers: KeyModifiers::ALT,
+        label: "Alt+H",
+    };
     pub const DEFER_INPUT: Bind = Bind {
         code: KeyCode::Char('m'),
         modifiers: KeyModifiers::ALT,
@@ -174,7 +184,6 @@ pub enum KeybindContext {
     Picker,
     FormInput,
     TaskPicker,
-    RewindPicker,
     ThemePicker,
     ModelPicker,
     QueueFocus,
@@ -192,7 +201,6 @@ impl KeybindContext {
             Self::Picker => "Pickers",
             Self::FormInput => "Form",
             Self::TaskPicker => "Task Picker",
-            Self::RewindPicker => "Rewind Picker",
             Self::ThemePicker => "Theme Picker",
             Self::ModelPicker => "Model Picker",
             Self::QueueFocus => "Queue",
@@ -205,7 +213,6 @@ impl KeybindContext {
     pub const fn parent(self) -> Option<KeybindContext> {
         match self {
             Self::TaskPicker
-            | Self::RewindPicker
             | Self::ThemePicker
             | Self::ModelPicker
             | Self::QueueFocus
@@ -361,6 +368,18 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
+        label: KeyLabel::Single(key::SHOW_ALL_THINKING.label),
+        description: "Show all thinking",
+        context: KeybindContext::General,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::COLLAPSE_ALL_THINKING.label),
+        description: "Collapse all thinking",
+        context: KeybindContext::General,
+        platform: Platform::All,
+    },
+    Keybind {
         label: KeyLabel::Single(key::SUSPEND.label),
         description: "Suspend process",
         context: KeybindContext::General,
@@ -466,12 +485,6 @@ pub const KEYBINDS: &[Keybind] = &[
         platform: Platform::All,
     },
     Keybind {
-        label: KeyLabel::Single("Esc Esc"),
-        description: "Rewind",
-        context: KeybindContext::Editing,
-        platform: Platform::All,
-    },
-    Keybind {
         label: KeyLabel::Single(key::EDIT_INPUT.label),
         description: "Edit input in external editor",
         context: KeybindContext::Editing,
@@ -491,7 +504,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single("Esc Esc"),
-        description: "Cancel agent",
+        description: "Cancel active work on the viewed agent or open its rewind picker if it is idle",
         context: KeybindContext::Streaming,
         platform: Platform::All,
     },

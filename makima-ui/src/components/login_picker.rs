@@ -515,7 +515,8 @@ mod tests {
     const KEY_PROMPT: &str = "API key";
     const KEY: &str = "sk-from-tui";
     const MODEL_SPEC: &str = "deepseek/fake-2";
-    const BOUND: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const BOUND: Duration = Duration::from_secs(30);
     const BROWSER_PROVIDER: &str = "browser-login";
     const BROWSER_URL: &str = "https://keys.example.test/new";
     const BROWSER_KEY: &str = "sk-from-browser";

@@ -28,7 +28,8 @@ const MODEL: &str = "fake-1";
 const SPEC: &str = "fake/fake-1";
 const DISPLAY_NAME: &str = "Fake Provider";
 const CONTEXT_WINDOW: u32 = 4242;
-const BOUND: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const BOUND: Duration = Duration::from_secs(30);
 const CONVERSATION: &str = "conv-1";
 const OPERATION: &str = "op-1";
 const AGENT: &str = "agent-1";
@@ -154,7 +155,8 @@ const ECHO_INSTANCE: &str = r#"
                 request.system, request.messages[1].content[1].text,
                 inv.conversation_id, inv.operation_id, tostring(inv.attempt),
                 inv.purpose, inv.agent_id, inv.previous.id, inv.previous.relation,
-                tostring(inv.previous.shared), tostring(request.fast),
+                tostring(inv.previous.shared), tostring(inv.previous.cancelled),
+                tostring(request.fast),
                 tostring(request.session_id), tostring(type(ctx.send)),
             }, "|")
             return {
@@ -203,6 +205,7 @@ fn invocation() -> Invocation {
             id: PREVIOUS.into(),
             relation: ConversationRelation::Continues,
             shared: SHARED,
+            cancelled: true,
         }),
     }
 }
@@ -469,6 +472,7 @@ fn stream_delivers_events_response_and_request_fields() {
         PREVIOUS,
         "continues",
         &SHARED.to_string(),
+        "true",
         "false",
         "nil",
         "function",

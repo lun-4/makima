@@ -39,6 +39,8 @@ pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
 pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = 3;
 pub const DEFAULT_MAX_INPUT_LINES: u32 = 20;
 pub const DEFAULT_AUTOCOMPLETE_HEIGHT: f64 = 0.7;
+pub const DEFAULT_THINKING_LINES: i64 = 3;
+pub const MIN_THINKING_LINES: i64 = -1;
 
 pub const MIN_MAX_INPUT_LINES: u32 = 1;
 
@@ -48,7 +50,8 @@ pub const DEFAULT_MAX_CONTINUATION_TURNS: u32 = 3;
 pub const DEFAULT_MAX_CONCURRENT_AGENT_TURNS: usize = 8;
 pub const DEFAULT_MAX_AGENT_DEPTH: usize = 4;
 pub const DEFAULT_MAX_CHILDREN_PER_AGENT: usize = 16;
-pub const DEFAULT_MAX_LIVE_AGENTS: usize = 64;
+pub const DEFAULT_MAX_ACTIVE_AGENTS: usize = 64;
+pub const DEFAULT_MAX_RETAINED_AGENTS: usize = 1024;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 /// What one turn asks to generate. A number of makima's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
@@ -275,7 +278,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         ty: "bool | string",
         default: ConfigValue::Bool(false),
         min: None,
-        description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget). A default saved with `/thinking` wins over it",
+        description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget). The thinking setting the main agent last used, saved as the default for new sessions, wins over it",
     },
 ];
 
@@ -343,6 +346,12 @@ pub enum ConfigError {
         "invalid config: ui.autocomplete_height = {value} must be finite and in the range (0, 1]"
     )]
     InvalidAutocompleteHeight { value: f64 },
+    #[error("invalid config: ui.thinking_lines = {value} is below minimum ({MIN_THINKING_LINES})")]
+    InvalidThinkingLines { value: i64 },
+    #[error(
+        "invalid config: ui.thinking_lines and ui.show_thinking cannot both be set; use ui.thinking_lines"
+    )]
+    ConflictingThinkingSettings,
     #[error("invalid config: provider.{field} contains invalid glob pattern `{pattern}`: {source}")]
     InvalidModelPattern {
         field: &'static str,
@@ -490,7 +499,7 @@ impl RawConfig {
                     .map(AlwaysThinking::resolve)
                     .transpose()?,
             },
-            ui: UiConfig::from_file(self.ui),
+            ui: UiConfig::from_file(self.ui)?,
             agent: AgentConfig::from_file(self.agent),
             provider: ProviderConfig::from_file(self.provider)?,
             storage: StorageConfig::from_file(self.storage),
@@ -554,6 +563,7 @@ pub struct UiFileConfig {
     pub flash_duration_ms: Option<u64>,
     pub typewriter_ms_per_char: Option<u64>,
     pub mouse_scroll_lines: Option<u32>,
+    pub thinking_lines: Option<i64>,
     pub show_thinking: Option<bool>,
     pub theme: Option<String>,
     pub clock_format: Option<ClockFormat>,
@@ -565,6 +575,10 @@ pub struct UiFileConfig {
 
 impl UiFileConfig {
     fn merge(&mut self, overlay: UiFileConfig) {
+        if overlay.thinking_lines.is_some() || overlay.show_thinking.is_some() {
+            self.thinking_lines = None;
+            self.show_thinking = None;
+        }
         merge_option!(
             self,
             overlay,
@@ -575,6 +589,7 @@ impl UiFileConfig {
             flash_duration_ms,
             typewriter_ms_per_char,
             mouse_scroll_lines,
+            thinking_lines,
             show_thinking,
             theme,
             clock_format,
@@ -741,7 +756,9 @@ pub struct AgentFileConfig {
     pub max_concurrent_agent_turns: Option<usize>,
     pub max_agent_depth: Option<usize>,
     pub max_children_per_agent: Option<usize>,
-    pub max_live_agents: Option<usize>,
+    #[serde(alias = "max_live_agents")]
+    pub max_active_agents: Option<usize>,
+    pub max_retained_agents: Option<usize>,
     pub compaction_buffer: Option<CompactionBuffer>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
@@ -763,7 +780,8 @@ impl AgentFileConfig {
             max_concurrent_agent_turns,
             max_agent_depth,
             max_children_per_agent,
-            max_live_agents,
+            max_active_agents,
+            max_retained_agents,
             compaction_buffer,
             compaction_instructions,
             post_compaction_instructions,
@@ -1354,10 +1372,12 @@ pub struct UiConfig {
     pub autocomplete_height: f64,
 
     #[config(
-        default = true,
-        desc = "When true (default), show full model reasoning live and persisted. When false, hide reasoning behind an indicator (thinking> ...) with a click-to-expand hint, both while thinking and after it completes"
+        default = DEFAULT_THINKING_LINES,
+        ty = "integer",
+        default_doc = "3",
+        desc = "Thinking display: -1 shows all lines, 0 shows only the header, and positive values show that many trailing rows. Legacy show_thinking values true and false map to -1 and 0; do not set both keys"
     )]
-    pub show_thinking: bool,
+    pub thinking_lines: i64,
 
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
@@ -1377,8 +1397,15 @@ impl UiConfig {
         Duration::from_millis(self.flash_duration_ms)
     }
 
-    fn from_file(f: UiFileConfig) -> Self {
-        Self {
+    fn from_file(f: UiFileConfig) -> Result<Self, ConfigError> {
+        let thinking_lines = match (f.thinking_lines, f.show_thinking) {
+            (Some(_), Some(_)) => return Err(ConfigError::ConflictingThinkingSettings),
+            (Some(lines), None) => lines,
+            (None, Some(true)) => -1,
+            (None, Some(false)) => 0,
+            (None, None) => DEFAULT_THINKING_LINES,
+        };
+        Ok(Self {
             splash_animation: f.splash_animation.unwrap_or(true),
             scrollbar: f.scrollbar.unwrap_or(true),
             inline_images: f.inline_images.unwrap_or(true),
@@ -1390,16 +1417,21 @@ impl UiConfig {
             mouse_scroll_lines: f.mouse_scroll_lines.unwrap_or(DEFAULT_MOUSE_SCROLL_LINES),
             max_input_lines: f.max_input_lines.unwrap_or(DEFAULT_MAX_INPUT_LINES),
             autocomplete_height: f.autocomplete_height.unwrap_or(DEFAULT_AUTOCOMPLETE_HEIGHT),
-            show_thinking: f.show_thinking.unwrap_or(true),
+            thinking_lines,
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
             bell: BellConfig::from_file(f.bell),
-        }
+        })
     }
 
     pub fn validate_all(&self) -> Result<(), ConfigError> {
         self.validate()?;
+        if self.thinking_lines < MIN_THINKING_LINES {
+            return Err(ConfigError::InvalidThinkingLines {
+                value: self.thinking_lines,
+            });
+        }
         if !self.autocomplete_height.is_finite()
             || !(0.0..=1.0).contains(&self.autocomplete_height)
             || self.autocomplete_height == 0.0
@@ -1578,11 +1610,14 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_AGENT_DEPTH, min = MIN_AGENT_LIMIT, desc = "Max nesting depth for child agents")]
     pub max_agent_depth: usize,
 
-    #[config(default = DEFAULT_MAX_CHILDREN_PER_AGENT, min = MIN_AGENT_LIMIT, desc = "Max child agents created by one agent")]
+    #[config(default = DEFAULT_MAX_CHILDREN_PER_AGENT, min = MIN_AGENT_LIMIT, desc = "Max direct children with outstanding work")]
     pub max_children_per_agent: usize,
 
-    #[config(default = DEFAULT_MAX_LIVE_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max live agents in one outer session")]
-    pub max_live_agents: usize,
+    #[config(default = DEFAULT_MAX_ACTIVE_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max agents with outstanding work in one outer session")]
+    pub max_active_agents: usize,
+
+    #[config(default = DEFAULT_MAX_RETAINED_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max non-retired agent identities in one outer session; imported legacy agents are exempt")]
+    pub max_retained_agents: usize,
 
     #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
     pub compaction_buffer: CompactionBuffer,
@@ -1650,7 +1685,10 @@ impl AgentConfig {
             max_children_per_agent: file
                 .max_children_per_agent
                 .unwrap_or(DEFAULT_MAX_CHILDREN_PER_AGENT),
-            max_live_agents: file.max_live_agents.unwrap_or(DEFAULT_MAX_LIVE_AGENTS),
+            max_active_agents: file.max_active_agents.unwrap_or(DEFAULT_MAX_ACTIVE_AGENTS),
+            max_retained_agents: file
+                .max_retained_agents
+                .unwrap_or(DEFAULT_MAX_RETAINED_AGENTS),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
@@ -2450,7 +2488,11 @@ mod tests {
             config.agent.max_children_per_agent,
             DEFAULT_MAX_CHILDREN_PER_AGENT
         );
-        assert_eq!(config.agent.max_live_agents, DEFAULT_MAX_LIVE_AGENTS);
+        assert_eq!(config.agent.max_active_agents, DEFAULT_MAX_ACTIVE_AGENTS);
+        assert_eq!(
+            config.agent.max_retained_agents,
+            DEFAULT_MAX_RETAINED_AGENTS
+        );
         assert_eq!(
             config.provider.connect_timeout,
             Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)
@@ -2500,22 +2542,64 @@ mod tests {
         assert_eq!(config.agent.max_line_bytes, DEFAULT_MAX_LINE_BYTES);
     }
 
-    #[test]
-    fn agent_limits_construct_from_file() {
-        let raw: RawConfig = toml::from_str(
+    #[test_case("max_active_agents"; "canonical")]
+    #[test_case("max_live_agents"; "legacy_alias")]
+    fn agent_limits_construct_from_file(active_key: &str) {
+        let raw: RawConfig = toml::from_str(&format!(
             "[agent]\n\
              max_concurrent_agent_turns = 2\n\
              max_agent_depth = 3\n\
              max_children_per_agent = 5\n\
-             max_live_agents = 7\n",
-        )
+             {active_key} = 7\n\
+             max_retained_agents = 11\n",
+        ))
         .unwrap();
         let config = raw.into_config().unwrap();
 
         assert_eq!(config.agent.max_concurrent_agent_turns, 2);
         assert_eq!(config.agent.max_agent_depth, 3);
         assert_eq!(config.agent.max_children_per_agent, 5);
-        assert_eq!(config.agent.max_live_agents, 7);
+        assert_eq!(config.agent.max_active_agents, 7);
+        assert_eq!(config.agent.max_retained_agents, 11);
+    }
+
+    #[test]
+    fn canonical_and_legacy_active_limits_reject_duplicate_assignment() {
+        let error =
+            toml::from_str::<RawConfig>("[agent]\nmax_active_agents = 3\nmax_live_agents = 4\n")
+                .unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("duplicate field `max_active_agents`")
+        );
+    }
+
+    #[test]
+    fn agent_limit_overlay_merges_canonical_and_legacy_keys() {
+        let mut base: RawConfig =
+            toml::from_str("[agent]\nmax_active_agents = 3\nmax_retained_agents = 5\n").unwrap();
+        let overlay: RawConfig =
+            toml::from_str("[agent]\nmax_live_agents = 7\nmax_retained_agents = 9\n").unwrap();
+        base.merge(overlay);
+        let config = base.into_config().unwrap();
+        assert_eq!(config.agent.max_active_agents, 7);
+        assert_eq!(config.agent.max_retained_agents, 9);
+    }
+
+    #[test_case("max_active_agents"; "active")]
+    #[test_case("max_live_agents"; "legacy_active")]
+    #[test_case("max_retained_agents"; "retained")]
+    fn zero_agent_identity_and_work_limits_from_file_are_rejected(key: &str) {
+        let raw: RawConfig = toml::from_str(&format!("[agent]\n{key} = 0\n")).unwrap();
+        let field = if key == "max_live_agents" {
+            "max_active_agents"
+        } else {
+            key
+        };
+        assert!(
+            matches!(raw.into_config().unwrap().validate(), Err(ConfigError::BelowMinimum { field: actual, .. }) if actual == field)
+        );
     }
 
     #[test]
@@ -2747,7 +2831,8 @@ mod tests {
     #[test_case("max_concurrent_agent_turns", 0 ; "zero_concurrent_agent_turns")]
     #[test_case("max_agent_depth", 0 ; "zero_agent_depth")]
     #[test_case("max_children_per_agent", 0 ; "zero_children_per_agent")]
-    #[test_case("max_live_agents", 0 ; "zero_live_agents")]
+    #[test_case("max_active_agents", 0 ; "zero_active_agents")]
+    #[test_case("max_retained_agents", 0 ; "zero_retained_agents")]
     fn validate_rejects_invalid_agent(field: &str, value: usize) {
         let mut config = AgentConfig::default();
         match field {
@@ -2757,7 +2842,8 @@ mod tests {
             "max_concurrent_agent_turns" => config.max_concurrent_agent_turns = value,
             "max_agent_depth" => config.max_agent_depth = value,
             "max_children_per_agent" => config.max_children_per_agent = value,
-            "max_live_agents" => config.max_live_agents = value,
+            "max_active_agents" => config.max_active_agents = value,
+            "max_retained_agents" => config.max_retained_agents = value,
             _ => unreachable!(),
         }
         let err = config.validate().unwrap_err();
@@ -3215,23 +3301,87 @@ mod tests {
         );
     }
 
-    #[test]
-    fn show_thinking_deserializes_true() {
-        let raw: RawConfig = toml::from_str("[ui]\nshow_thinking = true\n").unwrap();
-        assert!(raw.ui.show_thinking.unwrap());
-    }
-
-    #[test]
-    fn show_thinking_deserializes_false() {
-        let raw: RawConfig = toml::from_str("[ui]\nshow_thinking = false\n").unwrap();
-        assert!(!raw.ui.show_thinking.unwrap());
-    }
-
-    #[test]
-    fn show_thinking_missing_defaults_true() {
-        let raw: RawConfig = toml::from_str("").unwrap();
+    #[test_case("", DEFAULT_THINKING_LINES ; "default")]
+    #[test_case("thinking_lines = -1", -1 ; "full")]
+    #[test_case("thinking_lines = 0", 0 ; "header_only")]
+    #[test_case("thinking_lines = 5", 5 ; "tail")]
+    #[test_case("show_thinking = true", -1 ; "legacy_true")]
+    #[test_case("show_thinking = false", 0 ; "legacy_false")]
+    fn thinking_lines_parses_and_validates(setting: &str, expected: i64) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\n{setting}\n")).unwrap();
         let config = raw.into_config().unwrap();
-        assert!(config.ui.show_thinking);
+        config.validate().unwrap();
+        assert_eq!(config.ui.thinking_lines, expected);
+    }
+
+    #[test_case(-2 ; "below_minimum")]
+    #[test_case(i64::MIN ; "minimum_integer")]
+    fn thinking_lines_rejects_invalid_values(value: i64) {
+        let raw: RawConfig = toml::from_str(&format!("[ui]\nthinking_lines = {value}\n")).unwrap();
+        let config = raw.into_config().unwrap();
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::InvalidThinkingLines { value: actual }) if actual == value
+        ));
+    }
+
+    #[test_case("true" ; "boolean")]
+    #[test_case("1.5" ; "float")]
+    #[test_case("\"3\"" ; "string")]
+    fn thinking_lines_rejects_non_integer_values(value: &str) {
+        assert!(toml::from_str::<RawConfig>(&format!("[ui]\nthinking_lines = {value}\n")).is_err());
+    }
+
+    #[test]
+    fn thinking_lines_rejects_both_keys() {
+        let raw: RawConfig =
+            toml::from_str("[ui]\nthinking_lines = 3\nshow_thinking = true\n").unwrap();
+        let error = raw.into_config().err().unwrap();
+        assert!(matches!(error, ConfigError::ConflictingThinkingSettings));
+        assert!(
+            error
+                .to_string()
+                .contains("ui.thinking_lines and ui.show_thinking")
+        );
+    }
+
+    #[test_case("thinking_lines = 1", "show_thinking = false", 0 ; "legacy_overrides_new")]
+    #[test_case("show_thinking = false", "thinking_lines = 2", 2 ; "new_overrides_legacy")]
+    #[test_case("thinking_lines = 1", "thinking_lines = 2", 2 ; "new_overrides_new")]
+    #[test_case("show_thinking = true", "show_thinking = false", 0 ; "legacy_overrides_legacy")]
+    #[test_case("thinking_lines = 1", "scrollbar = false", 1 ; "unrelated_overlay")]
+    fn thinking_lines_merge_respects_overlay(base: &str, overlay: &str, expected: i64) {
+        let mut base: RawConfig = toml::from_str(&format!("[ui]\n{base}\n")).unwrap();
+        base.merge(toml::from_str(&format!("[ui]\n{overlay}\n")).unwrap());
+        assert_eq!(base.into_config().unwrap().ui.thinking_lines, expected);
+    }
+
+    #[test]
+    fn thinking_lines_merge_preserves_overlay_conflict() {
+        let mut base: RawConfig = toml::from_str("[ui]\nthinking_lines = 1\n").unwrap();
+        base.merge(toml::from_str("[ui]\nthinking_lines = 2\nshow_thinking = false\n").unwrap());
+        assert!(matches!(
+            base.into_config(),
+            Err(ConfigError::ConflictingThinkingSettings)
+        ));
+    }
+
+    #[test]
+    fn thinking_lines_metadata() {
+        let field = UiConfig::FIELDS
+            .iter()
+            .find(|field| field.name == "thinking_lines")
+            .unwrap();
+        assert_eq!(field.ty, "integer");
+        assert_eq!(
+            field.default.format_default(),
+            DEFAULT_THINKING_LINES.to_string()
+        );
+        assert!(
+            !UiConfig::FIELDS
+                .iter()
+                .any(|field| field.name == "show_thinking")
+        );
     }
 
     #[test]

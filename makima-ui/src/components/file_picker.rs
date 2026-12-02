@@ -756,7 +756,7 @@ mod tests {
     /// Waits on the matcher are bounded by wall clock, not by a tick budget:
     /// nucleo matches on a worker thread, and a tight loop can burn through N
     /// ticks before that thread is ever scheduled.
-    const CONVERGE_TIMEOUT: Duration = Duration::from_secs(5);
+    const CONVERGE_TIMEOUT: Duration = Duration::from_secs(30);
     /// Far enough from `PENDING_DEBOUNCE_MS` that no scheduling delay can
     /// cross it in either direction.
     const DEBOUNCE_HELD_OFF: Duration = Duration::from_secs(60);

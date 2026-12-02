@@ -1,11 +1,20 @@
 -- /thinking selector: pick an effort level by navigating left/right and
 -- confirm with Enter. Any argument passes straight through to the target
--- agent's set_model, and choosing a level (or passing an argument) saves it as
--- the default for new sessions. Without an interactive UI the selector has
--- nowhere to open, so only the argument form works there. A level that cannot
--- be set fails the command; the M-t keymap flashes the reason instead.
+-- agent's set_model. On the main agent the level is also saved as the default
+-- for new sessions, even when it was already set. The flash says the default
+-- is saving, then claims it only once the save succeeded, or says it is
+-- pending when another process holds the save; a subagent's level is never saved. Without an
+-- interactive UI the selector has nowhere to open, so only the argument form
+-- works there. A level that cannot be set fails the command; the M-t keymap
+-- flashes the reason instead.
 
 local NO_SELECTOR = "the selector needs the TUI; pass a level, e.g. /thinking high"
+-- makima.session.confirm_default_thinking's refusal in print, which saves nothing.
+local PRINT_SAVES_NOTHING = "print saves no preferences"
+-- makima.session.confirm_default_thinking's answer while another process holds the lock.
+local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
+-- The save landed, but another process kept it from being read back.
+local UNVERIFIED = "default saved, could not verify: another process is using it"
 
 local function index_of(list, value)
   for i, v in ipairs(list) do
@@ -57,16 +66,35 @@ local function target(ctx)
   return agent, config.model
 end
 
+local function is_root(ctx, agent)
+  local root = makima.agent.root(ctx)
+  return root ~= nil and root:id() == agent:id()
+end
+
 local function set_thinking(ctx, agent, mode)
   local committed, err = agent:set_model(ctx, { thinking = mode })
   if not committed then
     fail(err)
   end
-  local _, default_err = makima.session.set_default_thinking(committed.thinking)
-  if default_err then
-    makima.ui.flash("Thinking: " .. committed.thinking .. " (default not saved: " .. default_err .. ")")
+  local applied = "Thinking: " .. committed.thinking
+  if not is_root(ctx, agent) then
+    makima.ui.flash(applied)
+    return
+  end
+  if makima.session.saves_defaults() then
+    makima.ui.flash(applied .. " (saving default…)")
+  end
+  local _, default_err = makima.session.confirm_default_thinking(committed.thinking)
+  if not default_err then
+    makima.ui.flash(applied .. " (default for new sessions)")
+  elseif default_err == PRINT_SAVES_NOTHING then
+    makima.ui.flash(applied)
+  elseif default_err == UNVERIFIED then
+    makima.ui.flash(applied .. " (" .. UNVERIFIED .. ")")
+  elseif default_err == SAVE_PENDING then
+    makima.ui.flash(applied .. " (default pending: another process is saving, will retry)")
   else
-    makima.ui.flash("Thinking: " .. committed.thinking .. " (default for new sessions)")
+    makima.ui.flash(applied .. " (default not saved: " .. default_err .. ")")
   end
 end
 

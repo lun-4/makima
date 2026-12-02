@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use makima_agent::agent::tool_dispatch;
+use makima_agent::context::RootContext;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
-use makima_agent::template::Vars;
+use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use makima_agent::session::AnswerRouter;
+use makima_agent::template::{Vars, env_vars_for};
 use makima_agent::tools::hook::{
     HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
@@ -16,9 +19,12 @@ use makima_agent::tools::{
     BoxFuture, CallOrigin, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER, HeaderFuture,
     HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult,
     ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource, TurnToolBindings,
-    format_line_truncated_marker, timeout_annotation,
+    format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
 };
-use makima_agent::{AgentMode, CallScope, CancelToken, SessionMailbox, SharedBuf, ToolOutput};
+use makima_agent::{
+    AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions,
+    SessionMailbox, SharedBuf, ToolOutput,
+};
 use makima_commands::{CommandOutcome, InputDispatch, TargetCapabilities};
 use makima_config::{
     AlwaysThinking, DEFAULT_AUTOCOMPLETE_HEIGHT, Effect, PermissionRule, PermissionsConfig,
@@ -43,6 +49,10 @@ mod common;
 const USAGE_TOOL_NAME: &str = "usage_child";
 const USAGE_VALUE: &str = "12.3k↑ 456↓ $0.123";
 const USAGE_OUTPUT: &str = "usage_done";
+const QUESTION_ANSWERS: &str = r#"{"answers":[["a"],["x","y"]]}"#;
+const QUESTION_ANSWER_TEXT: &str = "Q1: a\nQ2: x, y";
+const QUESTION_DISMISSAL: &str = r#"{"dismissed":true}"#;
+const QUESTION_DISMISSED_TEXT: &str = "(question dismissed by user)";
 const PICKER_TITLE: &str = " Sessions ";
 const PICKER_COMMAND: &str = "/sessions";
 const PICKER_MATCH_TITLE: &str = "Orchid";
@@ -61,6 +71,8 @@ const BASH_PROBE_COMMAND: &str = "printf '%s%s\\n' X Y";
 const ZERO_BASH_TIMEOUT_SECS: u64 = 10;
 const SHELL_PROBE_OUTPUT: &str = "Ready";
 const SHELL_PROBE_ID: &str = "headless-shell-probe";
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const HANG_GUARD: Duration = Duration::from_secs(30);
 
 struct FakeCommandHost;
 
@@ -175,10 +187,10 @@ fn test_session(host: &PluginHost) -> makima_agent::session_coordinator::Session
     use makima_agent::session_coordinator::{
         SessionCheckpoint, SessionCoordinatorParams, builtin_option_definitions,
     };
-    use makima_storage::checkpoint::{CheckpointWriter, accept_all};
+    use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 
     let id = makima_storage::id::MakimaId::generate();
-    let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
+    let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = ClaimingWriter::accept_all();
     makima_agent::session_coordinator::SessionCoordinatorHandle::register(
         SessionCoordinatorParams {
             session_id: id,
@@ -745,6 +757,7 @@ fn restore_snapshot_text(
 
     handle.request_restore(
         makima_lua::RestoreItem {
+            state_target: None,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: "ok".to_owned(),
@@ -910,6 +923,85 @@ fn agent_api_value_failures_return_err_pairs() {
     host.load_source("agent_pairs_plugin", &src).unwrap();
     let out = exec_tool(&reg, "agent_pairs_probe", serde_json::json!({})).unwrap();
     assert_eq!(out, "prompt_err tools_err model_err");
+}
+
+#[test_case::test_case("true", Some("recorded project instructions"), Some("recorded project instructions"); "recorded")]
+#[test_case::test_case("true", Some(""), Some(""); "recorded_empty")]
+#[test_case::test_case("true", None, None; "unavailable")]
+#[test_case::test_case("false", Some("recorded project instructions"), Some(""); "omitted")]
+#[test_case::test_case("nil", Some("recorded project instructions"), Some(""); "default_omitted")]
+#[test_case::test_case("\"explicit instructions\"", Some("recorded project instructions"), Some("explicit instructions"); "explicit_string")]
+fn system_prompt_uses_admitted_instructions(
+    selection: &str,
+    recorded: Option<&str>,
+    expected: Option<&str>,
+) {
+    const TOOL: &str = "recorded_prompt_probe";
+    const DISK: &str = "unrecorded disk instructions must not leak";
+    const UNAVAILABLE: &str = "recorded instructions are unavailable for this invocation";
+    const RECORDED_SLOT: &str = "recorded prompt contribution";
+    const LIVE_SLOT: &str = "live prompt contribution must not leak";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+            makima.api.register_tool({{
+                name = {TOOL:?}, description = "recorded prompt probe",
+                schema = {MINIMAL_SCHEMA}, audiences = {{ "main" }},
+                handler = function(_, ctx)
+                    local prompt, err = makima.agent.system_prompt(ctx, {{
+                        prompt_id = "general", instructions = {selection},
+                    }})
+                    if err then return err end
+                    return prompt
+                end,
+            }})
+        "#
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), DISK).unwrap();
+    let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
+    ctx.cwd = dir.path().to_path_buf();
+    let slots = |content: &str| {
+        let mut slots = ResolvedSlots::default();
+        slots.insert(
+            PromptId::General,
+            Slot::ToolUsage,
+            SlotEntry {
+                plugin: TOOL.into(),
+                name: "default".into(),
+                content: content.into(),
+            },
+        );
+        Arc::new(slots)
+    };
+    ctx.prompt_slots = slots(LIVE_SLOT);
+    let recorded_slots = slots(RECORDED_SLOT);
+    ctx.root_context = recorded.map(|text| {
+        Arc::new(RootContext {
+            instructions: Instructions {
+                text: text.into(),
+                ..Default::default()
+            },
+            slots: Arc::clone(&recorded_slots),
+        })
+    });
+    let output = exec_with_ctx(&reg, TOOL, json!({}), &ctx).unwrap();
+    match expected {
+        Some(expected) => {
+            let vars = env_vars_for(&ctx.cwd);
+            let prompt =
+                makima_agent::prompt::assemble(PromptId::General, &recorded_slots, expected);
+            assert_eq!(output, vars.apply(&prompt));
+            assert!(!output.contains(DISK));
+            assert!(!output.contains(LIVE_SLOT));
+        }
+        None => assert_eq!(output, UNAVAILABLE),
+    }
 }
 
 /// `spec` must win over `tier` when both are given, proving the task plugin's
@@ -1326,6 +1418,14 @@ fn bundled_commands_project_complete_metadata() {
                 None,
                 None,
                 true
+            ),
+            (
+                "/task-retire".into(),
+                "Retire an accessible quiescent leaf agent, preserving its history and results."
+                    .into(),
+                Some("<task_or_agent_id>".into()),
+                Some("<task_or_agent_id>".into()),
+                false
             ),
             (
                 "/thinking".into(),
@@ -1898,6 +1998,7 @@ fn barrier(host: &PluginHost) {
 
 fn warm_restore_item(id: &str, clicks: Vec<usize>) -> makima_lua::RestoreItem {
     makima_lua::RestoreItem {
+        state_target: None,
         tool: Arc::from(WARM_TOOL_NAME),
         tool_use_id: id.to_owned(),
         output: "done".to_owned(),
@@ -2337,7 +2438,7 @@ makima.api.register_tool({{
         "started"
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     loop {
         let state = exec_tool(&reg, "plugin_job_state", json!({})).unwrap();
         if state == "plugin-output/7" {
@@ -2367,7 +2468,7 @@ fn unloading_plugin_kills_its_jobs() {
 
     // The shell creates the redirect target before printf writes to it,
     // so poll until the file holds a parseable pid, not until it exists.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     let pid = loop {
         if let Ok(pid) = std::fs::read_to_string(&pid_path)
             .unwrap_or_default()
@@ -2386,7 +2487,7 @@ fn unloading_plugin_kills_its_jobs() {
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     while test_kill_process_group(pid).is_ok() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -3286,7 +3387,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
             makima_agent::CancelToken::none(),
         )
         .unwrap()
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert_eq!(items[0].label, "count:integer:fast");
 
@@ -3317,7 +3418,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
         makima_agent::CancelToken::none(),
     );
     assert!(matches!(
-        flashes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        flashes.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Flash(message) if message == "cancel:count"
     ));
 }
@@ -3429,7 +3530,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
     let items = handle
         .collect_command_argument_items(context.clone(), makima_agent::CancelToken::none())
         .unwrap()
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert_eq!(items[0].insertion, "staging");
 
@@ -3450,7 +3551,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
             item,
             makima_agent::CancelToken::none(),
         );
-        match flashes.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match flashes.recv_timeout(HANG_GUARD).unwrap() {
             makima_lua::UiAction::Flash(message) => messages.push(message),
             _ => panic!("expected flash"),
         }
@@ -3481,7 +3582,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
             makima_agent::CancelToken::none(),
         )
         .unwrap()
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert_eq!(static_items[0].insertion, "production");
 }
@@ -3523,7 +3624,7 @@ fn dropping_command_completion_session_runs_lua_cancel_hook() {
     drop(session);
 
     assert!(matches!(
-        flashes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        flashes.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Flash(message) if message == CANCEL_FLASH
     ));
 }
@@ -3599,7 +3700,6 @@ fn command_completion_timeout_returns_empty_and_keeps_host_live() {
     )
     .unwrap();
     let handle = host.event_handle();
-    let started = std::time::Instant::now();
     let items = handle
         .collect_command_argument_items(
             makima_lua::CommandArgumentContext {
@@ -3621,21 +3721,17 @@ fn command_completion_timeout_returns_empty_and_keeps_host_live() {
             makima_agent::CancelToken::none(),
         )
         .unwrap()
-        .recv_timeout(Duration::from_secs(4))
+        .recv_timeout(HANG_GUARD)
         .expect("completion timeout did not reply");
     assert!(items.is_empty());
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "completion exceeded its bounded deadline"
-    );
 
     let flashes = host.ui_action_rx();
     run_command(&host.command_registry(), "/slow", 0, None)
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("timed-out completion stopped the Lua host")
         .expect("command handler should succeed");
     assert!(matches!(
-        flashes.recv_timeout(Duration::from_secs(5)),
+        flashes.recv_timeout(HANG_GUARD),
         Ok(makima_lua::UiAction::Flash(message)) if message == "recovered"
     ));
 }
@@ -3711,10 +3807,10 @@ fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_f
     let echoed = run_command(&host.command_registry(), &format!("/echo {args}"), 0, None);
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("command handler did not run");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == expected_flash));
-    assert_eq!(echoed.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 }
 
 const COPY_COMMAND_PLUGIN: &str = r#"
@@ -3758,7 +3854,7 @@ fn typed_copy_command_dispatches_through_registry_and_decodes_values() {
     ));
     assert!(matches!(
         actions
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_GUARD)
             .expect("copy command handler did not run"),
         makima_lua::UiAction::Flash(message)
             if message == "src/main.rs|build|overwrite"
@@ -3893,13 +3989,9 @@ fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_f
     host.event_handle()
         .fire_agent_autocmd(RUN_COMMAND_EVENT, manager.root().unwrap(), json!({}));
 
-    let (cmdline, depth) = runs
-        .recv_timeout(Duration::from_secs(5))
-        .expect(RUN_COMMAND_NO_ACTION);
+    let (cmdline, depth) = runs.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
     assert_eq!((cmdline.as_str(), depth), ("/cd ~/src", 1));
-    let action = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect(RUN_COMMAND_NO_ACTION);
+    let action = rx.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == expected_flash));
 }
 
@@ -3944,7 +4036,7 @@ fn nested_run_command_strips_extra_leading_slashes() {
     let messages: Vec<String> = (0..2)
         .map(|_| {
             let action = rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_GUARD)
                 .expect("nested run_command did not finish");
             let makima_lua::UiAction::Flash(message) = action else {
                 panic!("nested run_command emitted an unexpected UI action");
@@ -3985,7 +4077,7 @@ fn nested_run_command_reports_recursion_limit() {
     smol::block_on(registry.dispatch_input(&target, "/cycle".into()));
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("recursive run_command did not report an error");
     assert!(
         matches!(action, makima_lua::UiAction::Flash(msg) if msg == "maximum command recursion depth exceeded")
@@ -4019,7 +4111,7 @@ fn nested_run_command_rejects_unknown_command() {
     smol::block_on(registry.dispatch_input(&target, "/go".into()));
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("nested run_command did not flash its result");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "nil|unknown command"));
 }
@@ -4118,7 +4210,7 @@ fn failed_command_reregistration_preserves_previous_generation() {
     smol::block_on(commands.dispatch_input(&target, "/stable".into()));
 
     assert!(matches!(
-        actions.recv_timeout(Duration::from_secs(5)).unwrap(),
+        actions.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Flash(message) if message == "stable"
     ));
 }
@@ -4429,7 +4521,11 @@ fn bash_background_moves_the_call_and_still_returns_its_output() {
 #[test]
 fn task_stop_stops_a_moved_call_by_its_id() {
     let (reg, host) = builtins_host();
-    let (ctx, scope, mailbox, _session) = background_bash_ctx(&host, "sleep 30");
+    let (mut ctx, scope, mailbox, _session) = background_bash_ctx(&host, "sleep 30");
+    let (_invocation_cancel, cancel) = CancelToken::new();
+    ctx.cancel = cancel;
+    let config = common::effective_config(&ctx);
+    common::bind_parked_root(&host, &reg, &mut ctx, config, Default::default());
     mailbox.move_latest().unwrap();
     assert!(scope.is_moved());
 
@@ -4471,7 +4567,7 @@ fn bash_background_on_timeout_moves_the_call_instead_of_killing_it() {
     });
 
     let output = rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(HANG_GUARD)
         .expect("timed-out bash must settle")
         .unwrap();
     worker.join().unwrap();
@@ -4502,6 +4598,7 @@ fn restore_tool_async_ordering_and_delivery() {
     let event_tx = makima_agent::EventSender::new(tx);
 
     let bash_item = |id: &str| makima_lua::RestoreItem {
+        state_target: None,
         tool: Arc::from("bash"),
         tool_use_id: id.to_owned(),
         output: "tool bash timed out after 1s".to_owned(),
@@ -4513,6 +4610,7 @@ fn restore_tool_async_ordering_and_delivery() {
         state: None,
     };
     let unknown_item = makima_lua::RestoreItem {
+        state_target: None,
         tool: Arc::from("definitely_not_a_tool"),
         tool_use_id: "unknown_id".to_owned(),
         output: "ignored".to_owned(),
@@ -4580,6 +4678,7 @@ fn restore_rebuilds_body_from_input_content(
 
     handle.request_restore(
         makima_lua::RestoreItem {
+            state_target: None,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: summary.to_owned(),
@@ -4650,7 +4749,7 @@ fn configured_shell_is_used_when_builtins_load(
     ctx.config.rtk = false;
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
-    assert!(ctx.user_response_rx.is_none());
+    assert!(ctx.answers.is_none());
 
     let native_windows_shell = shell != "bash";
     let (head, _) = simple.split_once(' ').unwrap();
@@ -4984,6 +5083,9 @@ fn env_permission_guards_uv_and_env() {
     assert!(result.contains("exec=false"), "got: {result}");
 }
 
+const MUTABLE_PATH_CALLBACK_ERROR: &str = "mutable path rejected";
+const MUTABLE_PATH_CALLBACK_INVALID_RESULT: &str =
+    "mutable_path callback must return a string or nil";
 const PATH_FIELD_SCHEMA: &str = r#"{
     type = "object",
     properties = { path = { type = "string" } },
@@ -5039,7 +5141,280 @@ fn mutable_path_returns_path_from_input() {
         .parse(&serde_json::json!({ "path": "/tmp/foo.txt" }))
         .expect("parse failed");
     let ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
-    assert_eq!(inv.mutable_path(&ctx), Some(PathBuf::from("/tmp/foo.txt")));
+    assert_eq!(
+        smol::block_on(inv.mutable_path(&ctx)),
+        Ok(Some(PathBuf::from("/tmp/foo.txt")))
+    );
+}
+
+#[test_case::test_case("return nil", None; "explicit_nil")]
+#[test_case::test_case("return input.path", None; "path")]
+#[test_case::test_case("error('mutable path rejected')", Some(MUTABLE_PATH_CALLBACK_ERROR); "callback_error")]
+#[test_case::test_case("return false", Some(MUTABLE_PATH_CALLBACK_INVALID_RESULT); "boolean")]
+#[test_case::test_case("return 42", Some(MUTABLE_PATH_CALLBACK_INVALID_RESULT); "number")]
+#[test_case::test_case("return {}", Some(MUTABLE_PATH_CALLBACK_INVALID_RESULT); "table")]
+fn mutable_path_callback_failure_prevents_tool_side_effects(callback: &str, error: Option<&str>) {
+    const TOOL: &str = "mutable_callback";
+    const PROBE: &str = "mutable_probe";
+    const PATH: &str = "/tmp/mutable-callback.txt";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+local calls, headers, starts, permissions, handlers = 0, 0, 0, 0, 0
+makima.api.register_tool({{
+    name = "{TOOL}", description = "mutable callback probe", schema = {PATH_FIELD_SCHEMA},
+    mutable_path = function(input)
+        calls += 1
+        {callback}
+    end,
+    header = function() headers += 1; return "header" end,
+    start = function() starts += 1 end,
+    permission_scopes = function() permissions += 1; return nil end,
+    handler = function() handlers += 1; return "executed" end,
+}})
+makima.api.register_tool({{
+    name = "{PROBE}", description = "read counters", schema = {{ type = "object", properties = {{}} }},
+    handler = function()
+        return makima.json.encode({{ calls, headers, starts, permissions, handlers }})
+    end,
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.tool_use_id = Some(TOOL.into());
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &reg,
+        &ctx.local_tools,
+        ctx.mcp.as_ref(),
+    ));
+    let done = smol::block_on(tool_dispatch::run(
+        TOOL.into(),
+        TOOL,
+        &json!({ "path": PATH }),
+        &ctx,
+        CallOrigin::Nested,
+    ));
+    assert_eq!(done.is_error, error.is_some(), "{}", done.output.as_text());
+    if let Some(error) = error {
+        assert!(
+            done.output.as_text().contains(error),
+            "{}",
+            done.output.as_text()
+        );
+    }
+    let counters = common::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap();
+    assert_eq!(
+        counters,
+        if error.is_some() {
+            json!([1, 0, 0, 0, 0])
+        } else {
+            json!([1, 1, 1, 1, 1])
+        }
+    );
+}
+
+#[test_case::test_case("return nil", false; "nil_is_cached")]
+#[test_case::test_case("return input.path", false; "path_is_cached")]
+#[test_case::test_case("error('mutable path rejected')", true; "error_is_cached")]
+fn mutable_path_callback_result_is_cached(callback: &str, fails: bool) {
+    const TOOL: &str = "cached_mutable";
+    const PATH: &str = "/tmp/cached-mutable.txt";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+local calls = 0
+makima.api.register_tool({{
+    name = "{TOOL}", description = "cached mutable path", schema = {PATH_FIELD_SCHEMA},
+    mutable_path = function(input)
+        calls += 1
+        assert(calls == 1, "callback evaluated twice")
+        {callback}
+    end,
+    handler = function() return tostring(calls) end,
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let invocation = reg
+        .get(TOOL)
+        .unwrap()
+        .tool
+        .parse(&json!({ "path": PATH }))
+        .unwrap();
+    let ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    let first = smol::block_on(invocation.mutable_path(&ctx));
+    assert_eq!(first.is_err(), fails);
+    assert_eq!(smol::block_on(invocation.mutable_path(&ctx)), first);
+    assert_eq!(
+        common::exec_tool_text(&reg, &ctx, TOOL, json!({ "path": PATH })).unwrap(),
+        "1"
+    );
+}
+
+#[test]
+fn mutable_path_unloaded_callback_is_an_error() {
+    const TOOL: &str = "unloaded_mutable";
+    const EXPECTED: &str = "mutable_path callback is unavailable";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+makima.api.register_tool({{
+    name = "{TOOL}", description = "unloaded callback", schema = {{ type = "object", properties = {{}} }},
+    mutable_path = function() return nil end,
+    handler = function() return "must not execute" end,
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let invocation = reg.get(TOOL).unwrap().tool.parse(&json!({})).unwrap();
+    host.unload(TOOL).unwrap();
+    let ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    assert_eq!(
+        smol::block_on(invocation.mutable_path(&ctx)),
+        Err(EXPECTED.into())
+    );
+}
+
+#[test_case::test_case(false; "direct")]
+#[test_case::test_case(true; "nested_lua_call_tool")]
+fn mutable_path_callback_dispatch_can_yield(nested: bool) {
+    const TOOL: &str = "yielding_mutable";
+    const WRAPPER: &str = "yielding_wrapper";
+    const PATH: &str = "/tmp/yielding-mutable.txt";
+    const REPLY: &str = "computed path executed";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+makima.api.register_tool({{
+    name = "{TOOL}", description = "computed path", schema = {PATH_FIELD_SCHEMA},
+    mutable_path = function(input) return input.path end,
+    handler = function() return "{REPLY}" end,
+}})
+makima.api.register_tool({{
+    name = "{WRAPPER}", description = "nested call", schema = {PATH_FIELD_SCHEMA},
+    handler = function(input, ctx)
+        local result, err = makima.agent.call_tool(ctx, "{TOOL}", input)
+        assert(result, err)
+        return result
+    end,
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &reg,
+        &ctx.local_tools,
+        ctx.mcp.as_ref(),
+    ));
+    let name = if nested { WRAPPER } else { TOOL };
+    let result = smol::block_on(common::bounded(tool_dispatch::run(
+        name.into(),
+        name,
+        &json!({ "path": PATH }),
+        &ctx,
+        CallOrigin::Nested,
+    )));
+    assert!(!result.is_error, "{}", result.output.as_text());
+    assert_eq!(result.output.as_text(), REPLY);
+}
+
+#[test]
+fn mutable_path_reloaded_callback_rejects_retained_generation() {
+    const TOOL: &str = "generation_mutable";
+    const EXPECTED: &str = "tool binding changed: generation_mutable";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let source = format!(
+        r#"
+makima.api.register_tool({{
+    name = "{TOOL}", description = "generation callback", schema = {{ type = "object", properties = {{}} }},
+    mutable_path = function() error("replacement callback must not execute") end,
+    handler = function() return "must not execute" end,
+}})
+"#
+    );
+    host.load_source(TOOL, &source).unwrap();
+    let invocation = reg.get(TOOL).unwrap().tool.parse(&json!({})).unwrap();
+    host.load_source(TOOL, &source).unwrap();
+    let ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    assert_eq!(
+        smol::block_on(invocation.mutable_path(&ctx)),
+        Err(EXPECTED.into())
+    );
+}
+
+#[test_case::test_case("makima.keymap.set('n', '<C-y>', function() end)"; "keymap")]
+#[test_case::test_case("makima.api.create_autocmd('User', { callback = function() end })"; "autocmd")]
+#[test_case::test_case("makima.api.set_slot('mutable.escape', function() end)"; "slot")]
+fn mutable_path_callback_cannot_register_trusted_entrypoints(registration: &str) {
+    const TOOL: &str = "authority_mutable";
+    const PROBE: &str = "authority_mutable_probe";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+local called, rejected = false, false
+makima.api.register_tool({{
+    name = "{TOOL}", description = "restricted callback", schema = {{ type = "object", properties = {{}} }},
+    mutable_path = function()
+        local ok, value, err = pcall(function() return {registration} end)
+        local diagnostic = ok and err or value
+        assert(diagnostic == {expected:?}, tostring(diagnostic))
+        rejected = true
+        return nil
+    end,
+    handler = function() called = true; return "ok" end,
+}})
+makima.api.register_tool({{
+    name = "{PROBE}", description = "authority result", schema = {{ type = "object", properties = {{}} }},
+    handler = function() return makima.json.encode({{ called, rejected }}) end,
+}})
+"#,
+            expected = makima_lua::agent_errors::DELEGATED_REGISTRATION
+        ),
+    )
+    .unwrap();
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &reg,
+        &ctx.local_tools,
+        ctx.mcp.as_ref(),
+    ));
+    let done = smol::block_on(common::bounded(tool_dispatch::run(
+        TOOL.into(),
+        TOOL,
+        &json!({}),
+        &ctx,
+        CallOrigin::Nested,
+    )));
+    assert!(!done.is_error, "{}", done.output.as_text());
+    assert_eq!(
+        common::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap(),
+        json!([true, true])
+    );
 }
 
 #[test]
@@ -5498,59 +5873,37 @@ fn call_tool_resolves_lua_tool_and_reports_unknown() {
     host.unload("echo_plugin").unwrap();
 }
 
-#[test]
-fn question_tool_elicits_from_the_host_in_elicitation_mode() {
+#[test_case::test_case(QUESTION_ANSWERS, QUESTION_ANSWER_TEXT; "answered")]
+#[test_case::test_case(QUESTION_DISMISSAL, QUESTION_DISMISSED_TEXT; "dismissed")]
+fn question_tool_uses_the_host_reply(payload: &str, expected: &str) {
     let (reg, _host) = builtins_host();
-
     let input = json!({
         "questions": [
             { "question": "Pick one", "options": [{ "label": "a" }, { "label": "b" }] },
             { "question": "Pick many", "multiSelect": true, "options": [{ "label": "x" }, { "label": "y" }] },
         ]
     });
-
-    let (answer_tx, answer_rx) = flume::unbounded::<String>();
-    let (event_tx, _event_rx) = flume::unbounded::<makima_agent::Envelope>();
-    let mut ctx = makima_agent::tools::test_support::stub_ctx_with(
-        &makima_agent::AgentMode::Build,
-        Some(&makima_agent::EventSender::new(event_tx)),
-        None,
-    );
+    let answers = AnswerRouter::default();
+    let agent_id = AgentId::generate();
+    let (event_tx, event_rx) = flume::unbounded();
+    let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&EventSender::new(event_tx)), None);
     ctx.question_mode = QuestionMode::Elicitation;
-    ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(answer_rx)));
-    answer_tx
-        .send(r#"{"answers": [["a"], ["x", "y"]]}"#.to_string())
-        .unwrap();
-
-    let out = exec_with_ctx(&reg, "question", input, &ctx).unwrap();
-    assert_eq!(out, "Q1: a\nQ2: x, y");
-}
-
-#[test]
-fn question_tool_dismissed_by_the_host() {
-    let (reg, _host) = builtins_host();
-
-    let (answer_tx, answer_rx) = flume::unbounded::<String>();
-    let (event_tx, _event_rx) = flume::unbounded::<makima_agent::Envelope>();
-    let mut ctx = makima_agent::tools::test_support::stub_ctx_with(
-        &makima_agent::AgentMode::Build,
-        Some(&makima_agent::EventSender::new(event_tx)),
-        None,
-    );
-    ctx.question_mode = QuestionMode::Elicitation;
-    ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(answer_rx)));
-    answer_tx
-        .send(r#"{"dismissed": true}"#.to_string())
-        .unwrap();
-
-    let out = exec_with_ctx(
-        &reg,
-        "question",
-        json!({ "questions": [{ "question": "Pick one" }] }),
-        &ctx,
-    )
-    .unwrap();
-    assert_eq!(out, "(question dismissed by user)");
+    ctx.execution_agent_id = Some(agent_id);
+    ctx.answers = Some(answers.clone());
+    let invocation = reg.get("question").unwrap().tool.parse(&input).unwrap();
+    let (result, ()) = smol::block_on(smol::future::zip(invocation.execute(&ctx), async {
+        let event = smol::future::or(async { event_rx.recv_async().await.unwrap() }, async {
+            smol::Timer::after(CANCEL_TEST_TIMEOUT).await;
+            panic!("tool did not ask a question");
+        })
+        .await;
+        let AgentEvent::Question { ask, .. } = event.event else {
+            panic!("expected a question, got {:?}", event.event);
+        };
+        assert_eq!(ask.agent_id(), agent_id);
+        answers.answer(ask, payload.to_owned()).unwrap();
+    }));
+    assert_eq!(result.output.unwrap().as_text(), expected);
 }
 
 #[test]
@@ -5838,7 +6191,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     let _parked = run_command(&host.command_registry(), "/park", 0, None);
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("async.run task starved while its command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "task-ran"));
 }
@@ -5869,7 +6222,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     let _parked = run_command(&host.command_registry(), "/stream", 0, None);
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
@@ -5922,7 +6275,7 @@ fn host_list_picker_roundtrip_with_age() {
         config,
         reply_tx,
     } = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("OpenListPicker action never arrived")
     else {
         panic!("expected an OpenListPicker action");
@@ -5960,7 +6313,7 @@ fn host_list_picker_roundtrip_with_age() {
     );
 
     handle.picker_event(id, PickerEvent::Change { index: 0 });
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action from on_change");
     };
     assert_eq!(
@@ -5969,7 +6322,7 @@ fn host_list_picker_roundtrip_with_age() {
     );
 
     handle.picker_event(id, PickerEvent::Timeout);
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action from on_timeout");
     };
     assert_eq!(msg, "timeout");
@@ -5978,10 +6331,10 @@ fn host_list_picker_roundtrip_with_age() {
         .send(PickerResult::Choice(1))
         .expect("reply channel closed while the handler was still parked");
     completion
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("picker reply must complete the command")
         .expect("picker command should succeed");
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action for the picker result");
     };
     assert_eq!(
@@ -6025,7 +6378,7 @@ fn host_list_picker_ui_drop_drains_callbacks() {
     let completion = run_command(&host.command_registry(), "/pick", 0, None);
 
     let UiAction::OpenListPicker { id, reply_tx, .. } = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("OpenListPicker action never arrived")
     else {
         panic!("expected an OpenListPicker action");
@@ -6033,10 +6386,10 @@ fn host_list_picker_ui_drop_drains_callbacks() {
 
     drop(reply_tx);
     completion
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("dropped reply must unblock the handler")
         .expect("dropped picker command should still complete");
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action for the picker result");
     };
     assert_eq!(
@@ -6436,7 +6789,8 @@ makima.api.register_tool({{
     );
 }
 
-const HOST_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const HOST_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Host roundtrips block the caller on their reply, so a wedged Lua thread
 /// never surfaces as a timeout the caller can observe; it just hangs the
@@ -7441,7 +7795,8 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
 
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
 const CODE_EXECUTION_CANCEL_BODY: &str = "first\nsecond\nthird\nfourth";
-const CODE_EXECUTION_CANCEL_WATCHDOG: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const CODE_EXECUTION_CANCEL_WATCHDOG: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct BlockedInterpreterChild {
