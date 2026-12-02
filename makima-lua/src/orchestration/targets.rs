@@ -163,6 +163,10 @@ impl AgentOrchestration {
 }
 
 impl OrchestrationServices for AgentOrchestration {
+    fn roots_for_lifecycle(&self) -> Vec<AgentRef> {
+        self.roots().into_iter().map(|root| root.target).collect()
+    }
+
     fn set_reactivator(&self, reactivator: Arc<dyn AgentReactivator>) {
         let mut targets = self.targets.lock_unpoisoned();
         for root in &targets.roots {
