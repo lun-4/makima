@@ -2,13 +2,15 @@ use makima_domain::LockExt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use makima_agent::agent::LoadedInstructions;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::state::StateAccess;
-use makima_agent::tools::{FileReadTracker, QuestionMode, ToolAudience, ToolContext, ToolLive};
+use makima_agent::tools::{
+    Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolContext, ToolLive,
+};
 use makima_agent::{AgentEvent, AgentRef, MovedBy, SessionMailbox};
 use makima_config::{AgentConfig, ToolOutputLines};
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
@@ -659,12 +661,11 @@ impl UserData for LuaCtx {
                     cell.expire_background = expire;
                 }
                 cell.deadline_secs.set(Some(secs));
-                let deadline = Instant::now() + Duration::from_secs(secs);
-                cell.deadline.set(Some(
-                    cell.deadline
-                        .get()
-                        .map_or(deadline, |current| current.min(deadline)),
-                ));
+                let narrowed = cell
+                    .deadline
+                    .borrow()
+                    .min(&Deadline::after(Duration::from_secs(secs)));
+                cell.deadline.replace(narrowed);
                 if !cell.is_live() {
                     cell.invalidate_publications();
                 }
@@ -893,6 +894,7 @@ mod tests {
     use std::collections::HashMap;
 
     use std::thread;
+    use std::time::Instant;
 
     use makima_agent::AgentMode;
     use makima_agent::tools::Deadline;
@@ -964,9 +966,11 @@ mod tests {
                     crate::orchestration::revoke_plugin(&lua, "owner")
                 }
                 PublicationInvalidation::Invocation => trigger.cancel(),
-                PublicationInvalidation::Deadline => lock_cell(scope.as_ref().unwrap().handle())
-                    .deadline
-                    .set(Some(Instant::now() - Duration::from_secs(1))),
+                PublicationInvalidation::Deadline => {
+                    lock_cell(scope.as_ref().unwrap().handle())
+                        .deadline
+                        .replace(Deadline::at(Instant::now() - Duration::from_secs(1)));
+                }
                 PublicationInvalidation::Scope => drop(scope.take()),
                 PublicationInvalidation::Origin => {
                     lock_cell(scope.as_ref().unwrap().handle()).set_plugin_origin(None)
@@ -1093,7 +1097,7 @@ mod tests {
         trigger.cancel();
         lock_cell(scope.handle())
             .deadline
-            .set(Some(Instant::now() - Duration::from_secs(1)));
+            .replace(Deadline::at(Instant::now() - Duration::from_secs(1)));
         let (value, err): Pair<bool> = lua.load("return ctx:finish('done')").eval().unwrap();
         assert_eq!((value, err), (Some(true), None));
         assert!(rx.try_recv().is_ok());

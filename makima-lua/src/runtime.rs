@@ -621,8 +621,9 @@ pub(crate) struct TaskCell {
     /// sees a doomed task and cleared at every yield.
     kill_at: Cell<Option<Instant>>,
     kill_grace: Duration,
-    pub(crate) deadline: Cell<Option<Instant>>,
-    tool_deadline: Deadline,
+    /// Shared with the call's context, so a permission prompt pauses the
+    /// budget the watchdog and [`until_abandoned`] enforce here too.
+    pub(crate) deadline: RefCell<Deadline>,
     pub(crate) deadline_secs: Cell<Option<u64>>,
     /// The model call this task serves, when it is a tool handler.
     pub(crate) call: Option<Arc<makima_agent::CallScope>>,
@@ -720,10 +721,7 @@ impl TaskCell {
     }
 
     fn effective_deadline(&self) -> Option<Instant> {
-        match (self.deadline.get(), self.tool_deadline.instant()) {
-            (Some(local), Some(tool)) => Some(local.min(tool)),
-            (local, tool) => local.or(tool),
-        }
+        self.deadline.borrow().instant()
     }
 
     /// Hands the call to the mailbox instead of timing it out. The mailbox
@@ -742,7 +740,7 @@ impl TaskCell {
             .ok()
             .is_some_and(|mailbox| mailbox.move_call(call.id(), MovedBy::Deadline).is_ok());
         if moved {
-            self.deadline.set(None);
+            self.deadline.take();
         }
         moved
     }
@@ -773,8 +771,7 @@ impl TaskCell {
             defer_close: Vec::new(),
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
-            deadline: Cell::new(deadline),
-            tool_deadline: Deadline::default(),
+            deadline: RefCell::new(Deadline::from(deadline)),
             deadline_secs: Cell::new(None),
             call: None,
             expire_background: false,
@@ -1890,15 +1887,7 @@ impl InflightGate {
         deadline: &Deadline,
     ) -> Result<GateGuard, &'static str> {
         let lapsed = async {
-            loop {
-                match deadline.instant() {
-                    Some(at) => _ = smol::Timer::at(at).await,
-                    None => std::future::pending::<()>().await,
-                }
-                if deadline.check().is_err() {
-                    break;
-                }
-            }
+            deadline.lapsed().await;
             HANDLER_TIMEOUT_MSG
         };
         let cancelled = async {
@@ -2277,33 +2266,25 @@ async fn until_abandoned<T>(
             // Listen before reading: a `ctx:set_deadline` landing between the
             // two wakes us instead of leaving us armed on the stale deadline.
             let changed = lock_cell(handle).deadline_changed.listen();
-            // Bound before the match: the guard would outlive the await.
-            let deadline = lock_cell(handle).effective_deadline();
-            match deadline {
-                Some(dl) if dl <= Instant::now() => {
-                    let mut cell = lock_cell(handle);
-                    if cell.call.as_ref().is_some_and(|call| call.is_moved()) {
-                        cell.deadline.set(None);
-                        cell.tool_deadline = Deadline::default();
-                        continue;
-                    }
-                    if cell
-                        .effective_deadline()
-                        .is_none_or(|deadline| deadline > Instant::now())
-                    {
-                        continue;
-                    }
-                    if cell.expire_to_background() {
-                        continue;
-                    }
-                    cell.invalidate_publications();
-                    break;
-                }
-                Some(dl) => {
-                    futures_lite::future::or(async { _ = smol::Timer::at(dl).await }, changed).await
-                }
-                None => changed.await,
+            // Cloned out: the guard would outlive the await.
+            let deadline = lock_cell(handle).deadline.borrow().clone();
+            futures_lite::future::or(deadline.lapsed(), changed).await;
+            let mut cell = lock_cell(handle);
+            if cell.call.as_ref().is_some_and(|call| call.is_moved()) {
+                cell.deadline.take();
+                continue;
             }
+            if cell
+                .effective_deadline()
+                .is_none_or(|deadline| deadline > Instant::now())
+            {
+                continue;
+            }
+            if cell.expire_to_background() {
+                continue;
+            }
+            cell.invalidate_publications();
+            break;
         }
         HANDLER_TIMEOUT_MSG
     };
@@ -4944,7 +4925,7 @@ async fn run_tool_call(
     let managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
     let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
     let mut cell = TaskCell::new(cancel.clone(), None, live);
-    cell.tool_deadline = agent.deadline.clone();
+    *cell.deadline.get_mut() = agent.deadline.clone();
     cell.worker_cancel = Some(worker_cancel);
     cell.call = ctx.agent().and_then(|agent| agent.call.clone());
     cell.delegated_tool = Some(ctx.delegated_tool());
@@ -6154,7 +6135,7 @@ mod tests {
     use super::*;
     use crate::api::autocmd::{AutocmdEntry, next_autocmd_id};
     use crate::api::tool::ToolCallReply;
-    use futures_lite::future::poll_once;
+    use futures_lite::future::{pending, poll_once};
     use makima_agent::cancel::CancelTrigger;
     use makima_commands::CommandArguments;
     use std::future::poll_fn;
@@ -6567,7 +6548,7 @@ mod tests {
             let handle = active.lock().unwrap().clone().unwrap();
             if deadline {
                 let cell = lock_cell(&handle);
-                cell.deadline.set(Some(Instant::now()));
+                cell.deadline.replace(Deadline::at(Instant::now()));
                 cell.deadline_changed.notify(usize::MAX);
             } else {
                 trigger.cancel();
@@ -7639,7 +7620,7 @@ mod tests {
             "first doomed poke only arms"
         );
 
-        cell.deadline.set(Some(start + KILL_GRACE * 4));
+        cell.deadline.replace(Deadline::at(start + KILL_GRACE * 4));
 
         assert_eq!(cell.kill_due(start + KILL_GRACE * 2), None);
         assert!(cell.kill_at.get().is_none(), "healthy poke must disarm");
@@ -7687,25 +7668,29 @@ mod tests {
 
     #[test]
     fn paused_tool_deadline_keeps_watchdog_and_parked_handler_alive() {
-        const BUDGET: Duration = Duration::from_millis(100);
-        let deadline = Deadline::after(BUDGET);
+        const SPAN: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let deadline = Deadline::at(start - SPAN);
+        deadline.pause_at(start - SPAN * 2);
         let mut cell = TaskCell::new(CancelToken::none(), None, None);
-        cell.tool_deadline = deadline.clone();
+        *cell.deadline.get_mut() = deadline.clone();
         let handle = cell.into_handle();
         let (release, wait) = flume::bounded::<()>(1);
         smol::block_on(async {
-            let paused = deadline.paused_while(async {
-                smol::Timer::after(BUDGET * 2).await;
-                assert!(lock_cell(&handle).doomed(Instant::now()).is_none());
-                release.send(()).unwrap();
-            });
-            let handler = until_abandoned(async { wait.recv_async().await.unwrap() }, &handle);
-            let (_, result) = futures_lite::future::zip(paused, handler).await;
-            assert!(result.is_ok());
-            assert_eq!(
-                until_abandoned(std::future::pending::<()>(), &handle).await,
-                Err(HANDLER_TIMEOUT_MSG)
-            );
+            let mut handler = Box::pin(until_abandoned(
+                async { wait.recv_async().await.unwrap() },
+                &handle,
+            ));
+            assert!(poll_once(handler.as_mut()).await.is_none());
+            assert!(lock_cell(&handle).doomed(Instant::now()).is_none());
+            release.send(()).unwrap();
+            assert!(handler.await.is_ok());
+
+            let mut parked = Box::pin(until_abandoned(pending::<()>(), &handle));
+            assert!(poll_once(parked.as_mut()).await.is_none());
+            deadline.resume_at(start - SPAN * 2 + SPAN / 2);
+            assert_eq!(parked.await, Err(HANDLER_TIMEOUT_MSG));
+            assert!(lock_cell(&handle).doomed(Instant::now()).is_some());
         });
     }
 
@@ -7719,7 +7704,7 @@ mod tests {
             let set = async {
                 smol::Timer::after(Duration::from_millis(1)).await;
                 let cell = lock_cell(&cell);
-                cell.deadline.set(Some(Instant::now()));
+                cell.deadline.replace(Deadline::at(Instant::now()));
                 cell.deadline_changed.notify(usize::MAX);
             };
             let wait = until_abandoned(std::future::pending::<()>(), &handle);
