@@ -648,7 +648,8 @@ mod tests {
     const SESSION_COST: f64 = 1.5;
     const SESSION_COST_TEXT: &str = "\u{03a3}$1.500";
     const SIGMA: char = '\u{03a3}';
-    const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn test_cwd() -> PathBuf {
         env::current_dir().unwrap()

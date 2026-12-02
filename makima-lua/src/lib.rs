@@ -76,8 +76,6 @@ pub mod test_support {
 
     pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
 
-    pub const COMMAND_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-
     type SharedModels = Arc<Mutex<Vec<ModelInfo>>>;
 
     struct OfflineBackend(SharedModels);
@@ -248,10 +246,10 @@ pub mod test_support {
         /// Next Lua command the registry executed, as `(command, args, depth)`,
         /// skipping other requests. The handler is reported as finished, so
         /// the frontend sees the command complete. Frontends dispatch in the
-        /// background, so this waits up to [`COMMAND_PROBE_TIMEOUT`].
-        pub fn recv_command(&self) -> Option<(String, String, usize)> {
+        /// background, so this waits up to `timeout`.
+        pub fn recv_command(&self, timeout: Duration) -> Option<(String, String, usize)> {
             use crate::runtime::Request;
-            let deadline = std::time::Instant::now() + COMMAND_PROBE_TIMEOUT;
+            let deadline = std::time::Instant::now() + timeout;
             loop {
                 let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
                 if let Request::ExecuteCommand {
@@ -315,9 +313,10 @@ pub mod test_support {
 
         pub fn try_finish_command_argument_lifecycle(
             &self,
+            timeout: Duration,
         ) -> Option<(&'static str, Option<String>, bool)> {
             use crate::runtime::{CommandArgumentLifecycle, Request};
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let deadline = std::time::Instant::now() + timeout;
             loop {
                 let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
                 let req = self.0.recv_timeout(remaining).ok()?;

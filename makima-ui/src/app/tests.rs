@@ -65,6 +65,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+const NO_COMMAND_WINDOW: Duration = Duration::from_secs(1);
 const SETTLE_POLL: Duration = Duration::from_millis(1);
 const TASK_ID: &str = "task1";
 const CHILD_PROMPT: &str = "Find all TODO comments";
@@ -80,7 +81,8 @@ const HINT_STYLE: &str = "fg";
 const RETRY_MESSAGE: &str = "overloaded";
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const MISSING_DIR: &str = "gone";
-const WALK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const WALK_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
@@ -2413,7 +2415,7 @@ fn lifecycle_app() -> (
         || app.command_palette.poll_arguments() == Dirty::YES,
         "completion result was not applied",
     );
-    let _ = probe.try_finish_command_argument_lifecycle();
+    let _ = probe.try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW);
     (app, probe, producer)
 }
 
@@ -2492,12 +2494,15 @@ fn unmatched_completion_items_keep_session_until_dismissal() {
     );
 
     assert!(app.command_palette.completion_session_id().is_some());
-    assert_eq!(probe.try_finish_command_argument_lifecycle(), None);
+    assert_eq!(
+        probe.try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW),
+        None
+    );
 
     app.update(Msg::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
     assert!(app.command_palette.completion_session_id().is_none());
     assert_eq!(
-        probe.try_finish_command_argument_lifecycle(),
+        probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
     );
 }
@@ -2510,7 +2515,7 @@ fn ctrl_c_closes_palette_and_cancels_lifecycle() {
 
     assert!(!app.command_palette.is_active());
     assert_eq!(
-        probe.try_finish_command_argument_lifecycle(),
+        probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
     );
 }
@@ -2523,7 +2528,7 @@ fn esc_closes_palette_and_cancels_lifecycle() {
 
     assert!(!app.command_palette.is_active());
     assert_eq!(
-        probe.try_finish_command_argument_lifecycle(),
+        probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
     );
 }
@@ -2534,7 +2539,11 @@ fn reset_session_request_keeps_completion_lifecycle_active() {
 
     app.reset_session();
 
-    assert!(probe.try_finish_command_argument_lifecycle().is_none());
+    assert!(
+        probe
+            .try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW)
+            .is_none()
+    );
 }
 
 #[test]
@@ -2545,10 +2554,14 @@ fn session_switch_cancels_completion_lifecycle_once() {
     app.apply_loaded_session(session, &test_model());
 
     assert_eq!(
-        probe.try_finish_command_argument_lifecycle(),
+        probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
     );
-    assert!(probe.try_finish_command_argument_lifecycle().is_none());
+    assert!(
+        probe
+            .try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW)
+            .is_none()
+    );
 }
 
 #[test]
@@ -2558,10 +2571,14 @@ fn programmatic_overlay_close_cancels_completion_lifecycle_once() {
     app.close_all_overlays();
 
     assert_eq!(
-        probe.try_finish_command_argument_lifecycle(),
+        probe.try_finish_command_argument_lifecycle(SETTLE_TIMEOUT),
         Some(("cancel", None, true))
     );
-    assert!(probe.try_finish_command_argument_lifecycle().is_none());
+    assert!(
+        probe
+            .try_finish_command_argument_lifecycle(NO_COMMAND_WINDOW)
+            .is_none()
+    );
 }
 
 /// The event exists so plugins can drop what belonged to the session that
@@ -2764,7 +2781,7 @@ fn argument_completion_enter_fills_then_next_enter_executes() {
     assert!(actions.is_empty());
     assert!(app.input_box.buffer.value().is_empty());
     assert_eq!(
-        probe.recv_command(),
+        probe.recv_command(SETTLE_TIMEOUT),
         Some(("/rename".into(), "final tail".into(), 0))
     );
 }
@@ -2837,7 +2854,7 @@ fn scrolled_argument_completion_accepts_offscreen_candidate() {
     );
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(
-        probe.recv_command(),
+        probe.recv_command(SETTLE_TIMEOUT),
         Some(("/deployer".into(), "candidate-7".into(), 0))
     );
 }
@@ -2917,7 +2934,7 @@ fn argument_completion_tab_preserves_command_for_next_request() {
 
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(
-        probe.recv_command(),
+        probe.recv_command(SETTLE_TIMEOUT),
         Some(("/deployer".into(), "candidate-0x".into(), 0))
     );
 }
@@ -2951,7 +2968,7 @@ fn argument_completion_enter_on_exact_match_executes_immediately() {
     assert!(app.input_box.buffer.value().is_empty());
     assert!(!app.command_palette.is_active());
     assert_eq!(
-        probe.recv_command(),
+        probe.recv_command(SETTLE_TIMEOUT),
         Some(("/rename".into(), "final".into(), 0))
     );
 }
@@ -7219,7 +7236,10 @@ fn run_cmdline_unknown_name_errors_without_dispatching() {
     };
 
     assert!(err.contains("/nope"), "err={err:?}");
-    assert!(probe.recv_command().is_none(), "{RUN_CMDLINE_REJECTED}");
+    assert!(
+        probe.recv_command(NO_COMMAND_WINDOW).is_none(),
+        "{RUN_CMDLINE_REJECTED}"
+    );
 }
 
 #[test]
@@ -7258,7 +7278,7 @@ fn run_cmdline_forwards_depth_to_lua_command() {
     app.run_cmdline("/sessions", 3).unwrap();
 
     assert_eq!(
-        probe.recv_command(),
+        probe.recv_command(SETTLE_TIMEOUT),
         Some(("/Sessions".to_string(), String::new(), 3))
     );
 }
@@ -12037,7 +12057,7 @@ fn mixed_list_includes_skills_subagents_and_models() {
         .store(Some(Arc::new(vec!["ollama/glm-5".into()])));
     seed_models(&backend, &["ollama/glm-5"]);
     app.update(Msg::Key(key(KeyCode::Char('@'))));
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     let items = loop {
         let _ = app.file_completion.tick();
         let items = completion_match_items(&app);

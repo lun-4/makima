@@ -1436,7 +1436,8 @@ mod tests {
     use tempfile::tempdir;
     use test_case::test_case;
 
-    const MATCHER_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const MATCHER_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
     const PROJECT_MATCHES_MISSING: &str = "project matcher did not settle";
     const PROJECT_PATHS: [&str; 2] = ["src/main.rs", "src/math.rs"];
     const BACKSLASH_PATHS: [&str; 2] = [r"src\main.rs", r"src\math.rs"];

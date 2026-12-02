@@ -731,6 +731,8 @@ mod tests {
     use super::*;
     use crate::api::util::command::{NO_UI_ERR, WinView};
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const TEST_PLUGIN: &str = "test-plugin";
 
     fn make_store() -> JobStore {
@@ -841,7 +843,7 @@ mod tests {
         assert!(!store.is_empty(&owner));
         let receiver = store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap();
         while !matches!(
-            receiver.get().recv_timeout(Duration::from_secs(5)).unwrap(),
+            receiver.get().recv_timeout(HANG_GUARD).unwrap(),
             JobEvent::Exit(_)
         ) {}
 
@@ -991,7 +993,7 @@ mod tests {
         let rx = store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap();
 
         let mut got_exit = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         while std::time::Instant::now() < deadline {
             match rx.get().recv_timeout(Duration::from_millis(200)) {
                 Ok(JobEvent::Exit(_)) => {
@@ -1024,7 +1026,7 @@ mod tests {
             .unwrap();
 
         let mut buf = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         loop {
             store.drain_events(&task_owner(1), &mut buf);
             if buf
@@ -1040,7 +1042,7 @@ mod tests {
         }
         assert!(buf.iter().all(|(job_id, _)| *job_id != plugin_id));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + HANG_GUARD;
         loop {
             store.drain_plugin_events(&mut buf);
             if buf

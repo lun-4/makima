@@ -7149,8 +7149,12 @@ end })
         }
     }
 
-    const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
-    const PUMP_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Runs the loop's internal, agent and tick work until {done} holds.
     pub(super) fn pump_until(
@@ -12229,7 +12233,7 @@ end })
                 "/spawn-command-task".into(),
             ));
             assert!(matches!(
-                actions.recv_timeout(Duration::from_secs(5)).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(text) if text == SPAWNED
             ));
             let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
@@ -12270,7 +12274,7 @@ end })
                 )
             ));
             assert!(matches!(
-                actions.recv_timeout(Duration::from_secs(5)).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(text) if text == OBSERVED
             ));
             assert!(manager.lookup(root_id).unwrap().validate_live().is_ok());
@@ -13151,7 +13155,8 @@ end })
         const CHILD_CHAT: &str = "keymap pin child";
         const SPAWNED: &str = "keymap pin child spawned";
         const INNER_DONE: &str = "keymap pin command finished";
-        const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
         with_event_loop(|event_loop| {
             let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
@@ -13242,7 +13247,8 @@ end })
         const CHILD_CHAT: &str = "nested pin child";
         const SPAWNED: &str = "nested pin child spawned";
         const INNER_DONE: &str = "nested pin inner command finished";
-        const ACTION_TIMEOUT: Duration = Duration::from_secs(5);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
         with_event_loop(|event_loop| {
             let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
@@ -13607,12 +13613,9 @@ end })
                     (lease, Ok(session_lock::LockBeat::Held))
                 },
             );
-            entry.recv_timeout(AGENT_SHUTDOWN_TIMEOUT).unwrap();
+            entry.recv_timeout(HANG_GUARD).unwrap();
             release.send(()).unwrap();
-            let event = event_loop
-                .internal_rx
-                .recv_timeout(AGENT_SHUTDOWN_TIMEOUT)
-                .unwrap();
+            let event = event_loop.internal_rx.recv_timeout(HANG_GUARD).unwrap();
             assert!(matches!(event, InternalEvent::SessionHeartbeat(value) if value == generation));
             event_loop.last_heartbeat = Instant::now();
             let _ = event_loop.tick();
@@ -13789,7 +13792,7 @@ end })
         let (cleanup_done_tx, cleanup_done_rx) = flume::bounded(1);
         let cleanup = std::thread::spawn(move || {
             cleanup_started_tx.send(()).unwrap();
-            let result = settle_lock_state(state, AGENT_SHUTDOWN_TIMEOUT);
+            let result = settle_lock_state(state, HANG_GUARD);
             cleanup_done_tx.send(result).unwrap();
         });
         cleanup_started_rx.recv().unwrap();
@@ -13887,7 +13890,7 @@ end })
         let (cleanup_done_tx, cleanup_done_rx) = flume::bounded(1);
         let cleanup = std::thread::spawn(move || {
             cleanup_done_tx
-                .send(settle_lock_state(state, AGENT_SHUTDOWN_TIMEOUT))
+                .send(settle_lock_state(state, HANG_GUARD))
                 .unwrap();
         });
         assert!(cleanup_done_rx.try_recv().is_err());

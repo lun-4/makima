@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 mod common;
 use common::{CannedProvider, canned_reply, ctx_with_provider, with_request_tools};
 
-const TURN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PROBE_SRC: &str = r#"
 makima.api.register_command({

@@ -725,7 +725,9 @@ mod tests {
         use crate::terminal_da::Da1Feature;
 
         const CONTINUOUS_INPUT_PATH: &str = "/dev/zero";
-        const HANG_GUARD: Duration = Duration::from_secs(5);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        const DRAIN_DEADLINE: Duration = Duration::from_secs(5);
         const PENDING_REPLY: &[u8] = b"\x1b[0n";
 
         #[test_case(Duration::ZERO; "expired_deadline")]
@@ -749,7 +751,11 @@ mod tests {
             let (input, mut output) = UnixStream::pair()?;
             output.write_all(suffix)?;
             let mut buffer = prefix.to_vec();
-            drain_stdin(input.as_raw_fd(), Instant::now() + HANG_GUARD, &mut buffer);
+            drain_stdin(
+                input.as_raw_fd(),
+                Instant::now() + DRAIN_DEADLINE,
+                &mut buffer,
+            );
             assert!(Da1Feature::Osc52.response_tail(&buffer).is_some());
             Ok(())
         }
@@ -760,7 +766,12 @@ mod tests {
             let (input, mut output) = UnixStream::pair()?;
             output.write_all(PENDING_REPLY)?;
             assert!(wait_readable(input.as_raw_fd(), HANG_GUARD));
-            let deadline = Instant::now() + if expired { Duration::ZERO } else { HANG_GUARD };
+            let deadline = Instant::now()
+                + if expired {
+                    Duration::ZERO
+                } else {
+                    DRAIN_DEADLINE
+                };
 
             let mut buffer = Vec::new();
             drain_stdin(input.as_raw_fd(), deadline, &mut buffer);

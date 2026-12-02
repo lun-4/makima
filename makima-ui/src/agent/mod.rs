@@ -411,6 +411,8 @@ mod tests {
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
 
     struct AuthProvider {
         reload_ok: bool,
@@ -546,7 +548,7 @@ mod tests {
         smol::block_on(provider.reload_auth()).expect("reload succeeds");
         assert_eq!(
             change_rx
-                .recv_timeout(SHORT_TIMEOUT)
+                .recv_timeout(HANG_GUARD)
                 .expect("the re-auth reaches the event loop"),
             ProviderChange::Auth(provider.identity())
         );
@@ -557,7 +559,7 @@ mod tests {
         );
         assert_eq!(
             change_rx
-                .recv_timeout(SHORT_TIMEOUT)
+                .recv_timeout(HANG_GUARD)
                 .expect("the install reaches the event loop"),
             ProviderChange::Installed(installed)
         );

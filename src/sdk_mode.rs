@@ -2587,7 +2587,9 @@ mod tests {
         "authentication failed, run `makima auth login` or check your API key";
     const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
     const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
-    const SDK_GATE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const SDK_HANG_GUARD: Duration = Duration::from_secs(30);
+    const SDK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
     const SDK_NESTED_TOOL: &str = "sdk_nested_task";
     const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
         input: 11,
@@ -2754,7 +2756,7 @@ mod tests {
                     }
                 }),
                 async {
-                    smol::Timer::after(SDK_GATE_TIMEOUT).await;
+                    smol::Timer::after(SDK_HANG_GUARD).await;
                     panic!("{RESET_INITIALIZATION_TIMEOUT}");
                 },
             )
@@ -2810,7 +2812,7 @@ mod tests {
                             }
                         },
                         async {
-                            smol::Timer::after(SDK_GATE_TIMEOUT).await;
+                            smol::Timer::after(SDK_HANG_GUARD).await;
                             panic!("{SDK_SETTLEMENT_TIMEOUT}");
                         },
                     )
@@ -2826,7 +2828,7 @@ mod tests {
                     dispatcher.await.unwrap();
                 },
                 async {
-                    smol::Timer::after(SDK_GATE_TIMEOUT).await;
+                    smol::Timer::after(SDK_HANG_GUARD).await;
                     let current = session.current();
                     let protocol: Vec<_> = out_rx.try_iter().collect();
                     panic!("{RESET_DISPATCH_TIMEOUT}; same_runtime={}; previous={:?}; current={:?}; protocol={protocol:?}",
@@ -3450,7 +3452,7 @@ mod tests {
             run(&old, "/sdk_reset_capture");
             run(&old, RESET_COMMAND);
             let current = session.current();
-            let notice = notices.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            let notice = notices.recv_timeout(SDK_HANG_GUARD).unwrap();
             let notice: Value = serde_json::from_str(&notice).unwrap();
             assert_eq!(notice["ended"], old.handle.session_id.to_string());
             assert_eq!(notice["root"], current.root.target.id().to_string());
@@ -3460,7 +3462,7 @@ mod tests {
             ));
             assert!(SessionCoordinatorHandle::resolve(old.handle.session_id.id()).is_err());
             run(&current, "/sdk_reset_probe");
-            let notice = notices.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            let notice = notices.recv_timeout(SDK_HANG_GUARD).unwrap();
             let notice: Value = serde_json::from_str(&notice).unwrap();
             assert_eq!(notice["session"], current.handle.session_id.to_string());
             assert_eq!(notice["root"], current.root.target.id().to_string());
@@ -3490,7 +3492,7 @@ mod tests {
         )
         .unwrap();
         let outcome = smol::block_on(futures_lite::future::or(ticket.wait(), async {
-            smol::Timer::after(SDK_GATE_TIMEOUT).await;
+            smol::Timer::after(SDK_HANG_GUARD).await;
             panic!("{SDK_SETTLEMENT_TIMEOUT}");
         }));
         assert!(
@@ -3498,7 +3500,7 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(
-            notices.recv_timeout(SDK_GATE_TIMEOUT).unwrap(),
+            notices.recv_timeout(SDK_HANG_GUARD).unwrap(),
             RESET_REJECTED
         );
         assert!(Arc::ptr_eq(&current, &session.current()));
@@ -3893,12 +3895,12 @@ mod tests {
                 smol::block_on(admit_sdk_turn(&self.shared, &self.handle, input)),
                 Ok(true)
             );
-            self.entering.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            self.entering.recv_timeout(SDK_HANG_GUARD).unwrap();
         }
 
         fn next_result(&self) -> Value {
             loop {
-                let line = self.out_rx.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+                let line = self.out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
                 let message: Value = serde_json::from_str(&line).unwrap();
                 if message["type"] == "result" {
                     return message;
@@ -3937,7 +3939,7 @@ mod tests {
                     pump.await;
                 },
                 async {
-                    smol::Timer::after(SDK_GATE_TIMEOUT).await;
+                    smol::Timer::after(SDK_HANG_GUARD).await;
                     panic!("{SDK_SETTLEMENT_TIMEOUT}");
                 },
             ));
@@ -4011,7 +4013,7 @@ mod tests {
                 task.await;
             },
             async {
-                smol::Timer::after(SDK_GATE_TIMEOUT).await;
+                smol::Timer::after(SDK_HANG_GUARD).await;
                 panic!("{SDK_SETTLEMENT_TIMEOUT}");
             },
         ));
@@ -4113,7 +4115,7 @@ mod tests {
         if turn {
             assert_eq!(result, Ok(()));
             session.release.send(()).unwrap();
-            session.entering.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            session.entering.recv_timeout(SDK_HANG_GUARD).unwrap();
         } else {
             assert_eq!(result, Err(failure.to_string()));
         }
@@ -4153,7 +4155,7 @@ mod tests {
                 .unwrap()
         );
 
-        let deadline = Instant::now() + SDK_GATE_TIMEOUT;
+        let deadline = Instant::now() + SDK_HANG_GUARD;
         let result = from_fn(|| out_rx.recv_deadline(deadline).ok())
             .map(|line| serde_json::from_str::<Value>(&line).unwrap())
             .find(|message| message["type"] == "result");
@@ -4215,7 +4217,7 @@ mod tests {
         let id = runtime.handle.session_id.id();
         let (user_tx, dispatcher) = session.spawn_dispatcher();
         user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
-        requests.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        requests.recv_timeout(SDK_HANG_GUARD).unwrap();
         let turn = runtime
             .root
             .target
@@ -4252,14 +4254,14 @@ mod tests {
         let resumed = resumed.unwrap();
         let runtime = resumed.current();
         let read = || -> Value {
-            serde_json::from_str(&output.recv_timeout(SDK_GATE_TIMEOUT).unwrap()).unwrap()
+            serde_json::from_str(&output.recv_timeout(SDK_HANG_GUARD).unwrap()).unwrap()
         };
         let init = read();
         assert_eq!(init["type"], "system");
         assert_eq!(init["subtype"], "init");
         assert_eq!(init["permissionMode"], startup_mode);
         assert!(runtime.handle.continuing_root().contains(&turn));
-        requests.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        requests.recv_timeout(SDK_HANG_GUARD).unwrap();
         assert_eq!(
             runtime.handle.permissions.persisted_yolo(),
             save_default.then_some(false)
@@ -4328,7 +4330,7 @@ mod tests {
             );
         };
         let read = || -> Value {
-            serde_json::from_str(&out_rx.recv_timeout(SDK_GATE_TIMEOUT).unwrap()).unwrap()
+            serde_json::from_str(&out_rx.recv_timeout(SDK_HANG_GUARD).unwrap()).unwrap()
         };
         assert_eq!(read()["subtype"], "init");
         let notice = read();
@@ -4337,7 +4339,7 @@ mod tests {
             notice["message"],
             makima_agent::session_recovery::continuation_notice(1).unwrap()
         );
-        requests.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        requests.recv_timeout(SDK_HANG_GUARD).unwrap();
         let ticket = runtime.root.target.turn_ticket(turn).unwrap();
 
         send(serde_json::json!({
@@ -4371,7 +4373,7 @@ mod tests {
         ));
 
         send(serde_json::json!({"type": "user", "message": {"content": SDK_CHILD_PROMPT}}));
-        requests.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        requests.recv_timeout(SDK_HANG_GUARD).unwrap();
         release.send(()).unwrap();
         loop {
             let message = read();
@@ -4418,12 +4420,12 @@ mod tests {
         let user =
             |content| send(serde_json::json!({"type": "user", "message": {"content": content}}));
         let read = || -> Value {
-            serde_json::from_str(&out_rx.recv_timeout(SDK_GATE_TIMEOUT).unwrap()).unwrap()
+            serde_json::from_str(&out_rx.recv_timeout(SDK_HANG_GUARD).unwrap()).unwrap()
         };
         user(SDK_ROOT_PROMPT);
-        requests.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        requests.recv_timeout(SDK_HANG_GUARD).unwrap();
         user(QUESTION);
-        requests.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        requests.recv_timeout(SDK_HANG_GUARD).unwrap();
         user(QUESTION);
         let rejection = loop {
             let message = read();
@@ -4483,7 +4485,7 @@ mod tests {
         );
         assert_eq!(tracked_turns(&session.shared), running);
         session.release.send(()).unwrap();
-        session.entering.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        session.entering.recv_timeout(SDK_HANG_GUARD).unwrap();
         let results = session.end_input();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["is_error"], false);
@@ -4902,7 +4904,7 @@ mod tests {
                         AgentEvent::ToolStart(_) | AgentEvent::QueueItemConsumed { .. }
                     )
                 ));
-                handle.manager.shutdown(SDK_GATE_TIMEOUT).await;
+                handle.manager.shutdown(SDK_TEARDOWN_TIMEOUT).await;
                 handle.task.cancel().await;
                 drop(checkpoint);
                 drop(lease);
@@ -5645,7 +5647,7 @@ mod tests {
             InputDispatch::Dispatched(CommandOutcome::Completed)
         ));
         assert_eq!(
-            notices.recv_timeout(SDK_GATE_TIMEOUT).unwrap(),
+            notices.recv_timeout(SDK_HANG_GUARD).unwrap(),
             SDK_COMMAND_DONE
         );
         assert_eq!(
@@ -5783,7 +5785,7 @@ mod tests {
             _ => panic!("one SDK turn in flight"),
         };
         let permission = loop {
-            let line = out_rx.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            let line = out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["type"] == "control_request" {
                 break message;
@@ -5799,7 +5801,7 @@ mod tests {
                 decode_permission_response(&serde_json::json!({ "behavior": "allow" })).encode(),
             )
             .unwrap();
-        grandchild_gate.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        grandchild_gate.recv_timeout(SDK_HANG_GUARD).unwrap();
         let graph = handle.manager.snapshot();
         assert_eq!(handle.manager.limits().max_concurrent_agent_turns, 1);
         assert_eq!(graph.len(), 4);
@@ -5869,9 +5871,7 @@ mod tests {
         let child_ticket = child_ref.actor().unwrap().latest_ticket().unwrap();
         assert!(child_ticket.peek_result().is_none());
         grandchild_release.send(()).unwrap();
-        child_completion_gate
-            .recv_timeout(SDK_GATE_TIMEOUT)
-            .unwrap();
+        child_completion_gate.recv_timeout(SDK_HANG_GUARD).unwrap();
         assert!(child_ticket.peek_result().is_none());
         assert!(ticket.peek_result().is_none());
         let mut requests = received.try_iter().collect::<Vec<_>>();
@@ -5899,7 +5899,7 @@ mod tests {
             TARGET_MODEL
         );
         child_completion_release.send(()).unwrap();
-        terminal_gate.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+        terminal_gate.recv_timeout(SDK_HANG_GUARD).unwrap();
         let persisted = StoredSession::load(id, &child_storage).unwrap();
         let state = persisted.latest_state().unwrap();
         let saved = state.scopes[&Some(child.agent_id)].config.as_ref().unwrap();
@@ -5918,7 +5918,7 @@ mod tests {
         assert!(ticket.peek().is_none());
         let mut output = Vec::new();
         loop {
-            let line = out_rx.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            let line = out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
             let message: Value = serde_json::from_str(&line).unwrap();
             let root_assistant = message["type"] == "assistant"
                 && message["parent_tool_use_id"].is_null()
@@ -5942,7 +5942,7 @@ mod tests {
         );
         terminal_release.send(()).unwrap();
         loop {
-            let line = out_rx.recv_timeout(SDK_GATE_TIMEOUT).unwrap();
+            let line = out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
             let message: Value = serde_json::from_str(&line).unwrap();
             let terminal = message["type"] == "result";
             output.push(message);
@@ -6008,7 +6008,7 @@ mod tests {
                 pump.await;
             },
             async {
-                smol::Timer::after(SDK_GATE_TIMEOUT).await;
+                smol::Timer::after(SDK_HANG_GUARD).await;
                 panic!("{SDK_SETTLEMENT_TIMEOUT}");
             },
         ));

@@ -1,5 +1,7 @@
 use makima_domain::LockExt;
 use makima_lua::orchestration::{self, CommandRunner, PinnedCommandTarget, TrustedTarget};
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     any::Any,
     collections::HashMap,
@@ -12,6 +14,9 @@ use makima_commands::{
     CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome, CommandRegistry,
     HostRequest, HostResponse, PreparedTarget, ResolvedCommand, TargetCapabilities, TargetHandle,
 };
+
+#[cfg(test)]
+const QUEUE_IDLE_WINDOW: Duration = Duration::from_secs(1);
 
 pub(crate) const CLOSED_TARGET_ERR: &str = "the selected agent has closed; switch to a live chat";
 
@@ -321,9 +326,7 @@ impl CommandRuntime {
 
     #[cfg(test)]
     pub(crate) fn recv_for_test(&self) -> Option<CommandEvent> {
-        self.event_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .ok()
+        self.event_rx.recv_timeout(QUEUE_IDLE_WINDOW).ok()
     }
 
     pub(crate) fn finish_theme_preview(
@@ -352,6 +355,8 @@ mod tests {
     use std::{future::Future, pin::Pin, time::Duration};
     use test_case::test_case;
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const COMMAND: &str = "/user:pinned";
     const CONTENT: &str = "captured command";
 
@@ -524,7 +529,7 @@ mod tests {
             outcome,
             admission: Some(admission),
             ..
-        } = runtime.recv_for_test().unwrap()
+        } = runtime.recv_timeout_for_test(HANG_GUARD).unwrap()
         else {
             panic!("expected pinned outcome");
         };

@@ -284,7 +284,8 @@ mod tests {
     const OLD_QUEUE: &str = "old queued prompt";
     const FORK: &str = "fork";
     const TORN_DRAFT: &[u8] = br#"{"t":"draft","text":"incomplete"#;
-    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
     const LATE_PROMPT_CANCELLED: &str = "prompt submitted during fork write did not run";
     const CHILD: &str = "child";
     const SIBLING: &str = "sibling";

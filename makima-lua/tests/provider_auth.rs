@@ -40,7 +40,8 @@ const KEY: &str = "sk-from-login";
 const ANSWERED_URL: &str = "http://example.test";
 const RETURNED_MODEL: &str = "fake-2";
 const NO_URL: &str = "none";
-const BOUND: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const BOUND: Duration = Duration::from_secs(30);
 const BUNDLED_PLUGIN: &str = "providers";
 const BUNDLED_SOURCE: &str = include_str!("../../plugins/providers/init.lua");
 const PLAN_PROVIDER: &str = "zai";

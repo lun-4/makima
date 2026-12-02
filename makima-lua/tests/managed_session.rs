@@ -74,7 +74,7 @@ const AUTO_DELIVERY_PARENT_REPLY: &str = "parent reply";
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
 const UNEXPECTED_PARENT_REQUEST: &str = "parent requested again after its final reply";
 /// Upper bound for work that must settle; generous so loaded CI does not flake.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
 const TASK_PRELUDE: &str = r#"

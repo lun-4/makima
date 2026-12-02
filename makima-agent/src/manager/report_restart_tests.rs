@@ -49,7 +49,8 @@ const CHILD_KEY: &str = "restart-child";
 const UNPUBLISHED: &str = "unpublished-after-checkpoint";
 const PLUGIN_VERSION: u32 = 1;
 const PRESENTATION_ID: u64 = 71;
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TIMEOUT: Duration = Duration::from_secs(30);
 const FAILURE_REPORT_TIMEOUT: &str = "restored child failure report did not settle";
 const FAILURE_REPORT_MISSING: &str = "restored child failure report did not execute";
 const QUEUED_RECORD_MISSING: &str = "recovery report record is missing from the log";

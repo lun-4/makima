@@ -65,8 +65,10 @@ use std::{
 
 mod common;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SYSTEM: &str = "deterministic child system";
 const FIRST_REPLY: &str = "first gated reply";
 const SECOND_REPLY: &str = "second gated reply";

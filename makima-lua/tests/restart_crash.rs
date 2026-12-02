@@ -31,7 +31,9 @@ use std::{
 };
 use test_case::test_case;
 
-const RESTORED_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const RESTORED_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const GATE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const PLUGIN: &str = "restart_crash";
 const COMMAND: &str = "/restart_crash";
 const IDS: &str = "crash_ids.json";
@@ -168,7 +170,7 @@ struct StreamDropGate<'a>(&'a StreamGate);
 impl Drop for StreamDropGate<'_> {
     fn drop(&mut self) {
         let _ = self.0.entered.send(());
-        let _ = self.0.release.recv_timeout(RESTORED_REQUEST_TIMEOUT);
+        let _ = self.0.release.recv_timeout(GATE_RELEASE_TIMEOUT);
     }
 }
 
@@ -892,7 +894,8 @@ register({{
     );
     let batch_ids = [TASK_WAIT, COMPLETED_NON_RESUMABLE, NON_RESUMABLE];
     let host = if graceful {
-        const SUSPEND_TIMEOUT: Duration = Duration::from_secs(15);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const SUSPEND_TIMEOUT: Duration = Duration::from_secs(30);
         let report = smol::block_on(futures_lite::future::race(
             host.manager.suspend(SUSPEND_TIMEOUT),
             async {

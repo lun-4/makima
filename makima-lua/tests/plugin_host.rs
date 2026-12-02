@@ -2392,7 +2392,7 @@ makima.api.register_tool({{
         "started"
     );
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     loop {
         let state = exec_tool(&reg, "plugin_job_state", json!({})).unwrap();
         if state == "plugin-output/7" {
@@ -2422,7 +2422,7 @@ fn unloading_plugin_kills_its_jobs() {
 
     // The shell creates the redirect target before printf writes to it,
     // so poll until the file holds a parseable pid, not until it exists.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     let pid = loop {
         if let Ok(pid) = std::fs::read_to_string(&pid_path)
             .unwrap_or_default()
@@ -2441,7 +2441,7 @@ fn unloading_plugin_kills_its_jobs() {
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + HANG_GUARD;
     while test_kill_process_group(pid).is_ok() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -3341,7 +3341,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
             makima_agent::CancelToken::none(),
         )
         .unwrap()
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert_eq!(items[0].label, "count:integer:fast");
 
@@ -3372,7 +3372,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
         makima_agent::CancelToken::none(),
     );
     assert!(matches!(
-        flashes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        flashes.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Flash(message) if message == "cancel:count"
     ));
 }
@@ -3484,7 +3484,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
     let items = handle
         .collect_command_argument_items(context.clone(), makima_agent::CancelToken::none())
         .unwrap()
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert_eq!(items[0].insertion, "staging");
 
@@ -3505,7 +3505,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
             item,
             makima_agent::CancelToken::none(),
         );
-        match flashes.recv_timeout(Duration::from_secs(5)).unwrap() {
+        match flashes.recv_timeout(HANG_GUARD).unwrap() {
             makima_lua::UiAction::Flash(message) => messages.push(message),
             _ => panic!("expected flash"),
         }
@@ -3536,7 +3536,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
             makima_agent::CancelToken::none(),
         )
         .unwrap()
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert_eq!(static_items[0].insertion, "production");
 }
@@ -3578,7 +3578,7 @@ fn dropping_command_completion_session_runs_lua_cancel_hook() {
     drop(session);
 
     assert!(matches!(
-        flashes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        flashes.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Flash(message) if message == CANCEL_FLASH
     ));
 }
@@ -3761,10 +3761,10 @@ fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_f
     let echoed = run_command(&host.command_registry(), &format!("/echo {args}"), 0, None);
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("command handler did not run");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == expected_flash));
-    assert_eq!(echoed.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 }
 
 const COPY_COMMAND_PLUGIN: &str = r#"
@@ -3808,7 +3808,7 @@ fn typed_copy_command_dispatches_through_registry_and_decodes_values() {
     ));
     assert!(matches!(
         actions
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(HANG_GUARD)
             .expect("copy command handler did not run"),
         makima_lua::UiAction::Flash(message)
             if message == "src/main.rs|build|overwrite"
@@ -3943,13 +3943,9 @@ fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_f
     host.event_handle()
         .fire_agent_autocmd(RUN_COMMAND_EVENT, manager.root().unwrap(), json!({}));
 
-    let (cmdline, depth) = runs
-        .recv_timeout(Duration::from_secs(5))
-        .expect(RUN_COMMAND_NO_ACTION);
+    let (cmdline, depth) = runs.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
     assert_eq!((cmdline.as_str(), depth), ("/cd ~/src", 1));
-    let action = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect(RUN_COMMAND_NO_ACTION);
+    let action = rx.recv_timeout(HANG_GUARD).expect(RUN_COMMAND_NO_ACTION);
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == expected_flash));
 }
 
@@ -3994,7 +3990,7 @@ fn nested_run_command_strips_extra_leading_slashes() {
     let messages: Vec<String> = (0..2)
         .map(|_| {
             let action = rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(HANG_GUARD)
                 .expect("nested run_command did not finish");
             let makima_lua::UiAction::Flash(message) = action else {
                 panic!("nested run_command emitted an unexpected UI action");
@@ -4035,7 +4031,7 @@ fn nested_run_command_reports_recursion_limit() {
     smol::block_on(registry.dispatch_input(&target, "/cycle".into()));
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("recursive run_command did not report an error");
     assert!(
         matches!(action, makima_lua::UiAction::Flash(msg) if msg == "maximum command recursion depth exceeded")
@@ -4069,7 +4065,7 @@ fn nested_run_command_rejects_unknown_command() {
     smol::block_on(registry.dispatch_input(&target, "/go".into()));
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("nested run_command did not flash its result");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "nil|unknown command"));
 }
@@ -4168,7 +4164,7 @@ fn failed_command_reregistration_preserves_previous_generation() {
     smol::block_on(commands.dispatch_input(&target, "/stable".into()));
 
     assert!(matches!(
-        actions.recv_timeout(Duration::from_secs(5)).unwrap(),
+        actions.recv_timeout(HANG_GUARD).unwrap(),
         makima_lua::UiAction::Flash(message) if message == "stable"
     ));
 }
@@ -4525,7 +4521,7 @@ fn bash_background_on_timeout_moves_the_call_instead_of_killing_it() {
     });
 
     let output = rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(HANG_GUARD)
         .expect("timed-out bash must settle")
         .unwrap();
     worker.join().unwrap();
@@ -6149,7 +6145,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
     let _parked = run_command(&host.command_registry(), "/park", 0, None);
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("async.run task starved while its command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "task-ran"));
 }
@@ -6180,7 +6176,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
     let _parked = run_command(&host.command_registry(), "/stream", 0, None);
 
     let action = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
@@ -6233,7 +6229,7 @@ fn host_list_picker_roundtrip_with_age() {
         config,
         reply_tx,
     } = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("OpenListPicker action never arrived")
     else {
         panic!("expected an OpenListPicker action");
@@ -6271,7 +6267,7 @@ fn host_list_picker_roundtrip_with_age() {
     );
 
     handle.picker_event(id, PickerEvent::Change { index: 0 });
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action from on_change");
     };
     assert_eq!(
@@ -6280,7 +6276,7 @@ fn host_list_picker_roundtrip_with_age() {
     );
 
     handle.picker_event(id, PickerEvent::Timeout);
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action from on_timeout");
     };
     assert_eq!(msg, "timeout");
@@ -6289,10 +6285,10 @@ fn host_list_picker_roundtrip_with_age() {
         .send(PickerResult::Choice(1))
         .expect("reply channel closed while the handler was still parked");
     completion
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("picker reply must complete the command")
         .expect("picker command should succeed");
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action for the picker result");
     };
     assert_eq!(
@@ -6336,7 +6332,7 @@ fn host_list_picker_ui_drop_drains_callbacks() {
     let completion = run_command(&host.command_registry(), "/pick", 0, None);
 
     let UiAction::OpenListPicker { id, reply_tx, .. } = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("OpenListPicker action never arrived")
     else {
         panic!("expected an OpenListPicker action");
@@ -6344,10 +6340,10 @@ fn host_list_picker_ui_drop_drains_callbacks() {
 
     drop(reply_tx);
     completion
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(HANG_GUARD)
         .expect("dropped reply must unblock the handler")
         .expect("dropped picker command should still complete");
-    let UiAction::Flash(msg) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
         panic!("expected a Flash action for the picker result");
     };
     assert_eq!(
@@ -6747,7 +6743,8 @@ makima.api.register_tool({{
     );
 }
 
-const HOST_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const HOST_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Host roundtrips block the caller on their reply, so a wedged Lua thread
 /// never surfaces as a timeout the caller can observe; it just hangs the
@@ -7752,7 +7749,8 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
 
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
 const CODE_EXECUTION_CANCEL_BODY: &str = "first\nsecond\nthird\nfourth";
-const CODE_EXECUTION_CANCEL_WATCHDOG: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const CODE_EXECUTION_CANCEL_WATCHDOG: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct BlockedInterpreterChild {

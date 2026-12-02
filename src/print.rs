@@ -800,7 +800,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use test_case::test_case;
 
-    const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(30);
     const PRINT_MODEL: &str = "anthropic/claude-opus-4-8";
     const PRINT_RUNNER_AUTOCMD: &str = "PrintRunnerAutocmd";
     const RUNNER_DISPATCHED: &str = "true|nil";

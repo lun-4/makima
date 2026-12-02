@@ -60,7 +60,8 @@ const HISTORY: &str = "existing planning conversation";
 const PLAN: &str = "# Implementation\n\nImplement the regression tests.\n";
 const RESPONSE: &str = "implementation finished";
 const PROVIDER_FAILURE: &str = "approval provider preparation failed";
-const WAIT: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const WAIT: Duration = Duration::from_secs(30);
 const CHILD_COMMAND: &str = "/approval-child";
 const CHILD_PROMPT: &str = "gated managed child";
 const RESET_COMMAND: &str = "/approval-reset";

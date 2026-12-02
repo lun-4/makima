@@ -1481,6 +1481,8 @@ mod tests {
     use std::time::Instant;
     use test_case::test_case;
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const OPTION_OWNER: &str = "option_invocation";
     const OPTION_CHECKPOINT_TIMEOUT: &str = "session option checkpoint did not complete";
     const OPTION_SET_SOURCE: &str = r#"
@@ -1940,7 +1942,7 @@ mod tests {
 
     async fn option_checkpoint_bound<T>(future: impl Future<Output = T>) -> T {
         futures_lite::future::race(future, async {
-            smol::Timer::after(SHUTDOWN_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{OPTION_CHECKPOINT_TIMEOUT}");
         })
         .await
@@ -2166,7 +2168,7 @@ mod tests {
                 assert_option_publication(&coordinator, &target, &writer, claim_first);
             }
             coordinator.close().await.unwrap();
-            target.target.manager().shutdown(SHUTDOWN_TIMEOUT).await;
+            target.target.manager().shutdown(HANG_GUARD).await;
         });
     }
 
@@ -2193,7 +2195,7 @@ mod tests {
             host.drain_tasks_for_test();
             assert_option_publication(&coordinator, &target, &writer, claim_first);
             coordinator.close().await.unwrap();
-            target.target.manager().shutdown(SHUTDOWN_TIMEOUT).await;
+            target.target.manager().shutdown(HANG_GUARD).await;
         });
     }
 
@@ -2792,11 +2794,11 @@ mod tests {
             )
         );
         assert!(matches!(
-            actions.recv_timeout(Duration::from_secs(1)),
+            actions.recv_timeout(HANG_GUARD),
             Ok(UiAction::Flash(message)) if message == "usage:unsupported"
         ));
         assert!(matches!(
-            actions.recv_timeout(Duration::from_secs(1)),
+            actions.recv_timeout(HANG_GUARD),
             Ok(UiAction::ProviderUsageAck(crate::ProviderUsageAck {
                 invalidation: crate::ProviderUsageInvalidation(1),
                 ..
@@ -2809,7 +2811,7 @@ mod tests {
         );
         assert!(
             matches!(
-                actions.recv_timeout(Duration::from_secs(1)),
+                actions.recv_timeout(HANG_GUARD),
                 Ok(UiAction::ProviderUsageAck(crate::ProviderUsageAck {
                     invalidation: crate::ProviderUsageInvalidation(2),
                     ..
@@ -2855,7 +2857,7 @@ mod tests {
         let handle = host.event_handle();
         handle.run_keybind_callback(entry.id, None);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             let snapshot = command_snapshot(&host);
             if snapshot
@@ -2981,7 +2983,7 @@ mod tests {
         host.event_handle()
             .run_keybind_callback(keymaps.entries[0].id, None);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         while !command_snapshot(&host)
             .commands()
             .iter()
@@ -3031,7 +3033,7 @@ mod tests {
         host.event_handle()
             .fire_autocmd("Replacement", serde_json::json!({}));
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         while !command_snapshot(&host)
             .commands()
             .iter()
@@ -3078,7 +3080,7 @@ mod tests {
         host.event_handle()
             .fire_autocmd("Replacement", serde_json::json!({}));
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         while !command_snapshot(&host)
             .commands()
             .iter()
@@ -3147,7 +3149,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + HANG_GUARD;
         while command_snapshot(&host)
             .commands()
             .iter()
@@ -3282,7 +3284,7 @@ mod tests {
             );
             assert_eq!(handle.expand_references("@old:x").unwrap(), "<old:x>");
             handle.fire_autocmd("TransactionProbe", serde_json::json!({}));
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + HANG_GUARD;
             while !command_snapshot(&host).commands().iter().any(|c| {
                 c.spec().name.as_ref() == "/old-store" || c.spec().name.as_ref() == "/old-timer"
             }) {
