@@ -34,7 +34,6 @@ pub(crate) struct NoPreferences;
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
 const NOT_LIVE_ERR: &str = "session not live";
-const NO_FOCUSED_SESSION_ERR: &str = "no focused session";
 
 async fn roundtrip(
     lua: Lua,
@@ -188,26 +187,6 @@ async fn read(
     .await
 }
 
-/// The focused tab's id. A headless driver has no focused session, so a
-/// plugin running there has to name one.
-async fn focused_session(
-    lua: Lua,
-    tx: Option<flume::Sender<UiAction>>,
-) -> Result<MakimaId, String> {
-    let (raw, error) = roundtrip(lua, tx, SessionRequest::Current)
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(error) = error {
-        return Err(error);
-    }
-    let raw = raw
-        .as_ref()
-        .and_then(|value| value.as_string())
-        .and_then(|text| text.to_str().ok())
-        .ok_or_else(|| NO_FOCUSED_SESSION_ERR.to_owned())?;
-    raw.parse::<MakimaId>().map_err(|error| error.to_string())
-}
-
 fn block_json(block: &ContentBlock) -> Option<serde_json::Value> {
     Some(match block {
         ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
@@ -270,43 +249,30 @@ fn message_json(message: &Message) -> serde_json::Value {
 /// ```
 ///
 /// Works in the TUI and in the drivers that keep a live session, `makima -p`
-/// and SDK included. A headless driver has no focused session, so pass
-/// `session` there; hook and event payloads carry the `session_id` to pass.
+/// and SDK included. `ctx:session_id()` and hook and event payloads carry
+/// the `session_id` to pass.
 ///
-/// @param opts table? Options:
-///   `session` (string?) id of a live session, defaults to the focused one.
+/// @param opts table Options:
+///   `session` (string) required id of a live session.
 ///   `last` (integer?) only the newest `last` messages.
 /// @return (table|nil, string|nil) Array of messages, or nil and an error.
 /// @example
-/// local msgs = makima.session.messages({ last = 1 })
+/// local msgs = makima.session.messages({ session = ctx:session_id(), last = 1 })
 /// local last = msgs and msgs[1]
 /// if last and last.role == "assistant" then
 ///   makima.ui.notify(last.content[1].text)
 /// end
 #[lua_fn]
-async fn messages(
-    lua: Lua,
-    #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Option<Table>,
-) -> LuaResult<Pair<Table>> {
-    let (id, last) = match &opts {
-        Some(opts) => (
-            opts.get::<Option<String>>("session")?,
-            opts.get::<Option<usize>>("last")?,
-        ),
-        None => (None, None),
-    };
-    let session: MakimaId = match id {
-        Some(id) => try_pair!(id.parse::<MakimaId>()),
-        None => try_pair!(focused_session(lua.clone(), tx).await),
-    };
+fn messages(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
+    let session = try_pair!(required_session(Some(&opts))?);
+    let last = opts.get::<Option<usize>>("last")?;
     let Some(history) = live_history(session) else {
         return Ok(err_pair(format!("{NOT_LIVE_ERR}: {session}")));
     };
     let skip = last.map_or(0, |count| history.len().saturating_sub(count));
     let out = lua.create_table()?;
     for message in &history[skip..] {
-        out.push(json_to_lua(&lua, &message_json(message))?)?;
+        out.push(json_to_lua(lua, &message_json(message))?)?;
     }
     Ok((Some(out), None))
 }
@@ -475,7 +441,7 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
@@ -488,6 +454,7 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use makima_agent::{HistorySnapshot, SharedMessages, publish_live_history};
+    use makima_providers::{ImageMediaType, ImageSource};
 
     use makima_agent::session_coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
@@ -696,7 +663,6 @@ mod tests {
         assert!(invalid.is_some_and(|error| error.contains("invalid base58")));
     }
 
-    const FOCUSED_TEXT: &str = "focused";
     const OTHER_TEXT: &str = "other";
     const FIRST: &str = "first";
 
@@ -719,39 +685,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Answers `Current` with {id}, the way the UI does.
-    fn ui_focused_on(id: MakimaId) -> Lua {
-        let (tx, rx) = flume::unbounded::<UiAction>();
-        std::thread::spawn(move || {
-            let Ok(UiAction::Session {
-                req: SessionRequest::Current,
-                reply_tx,
-            }) = rx.recv()
-            else {
-                panic!("expected current request");
-            };
-            reply_tx.send(Ok(json!(id.to_string()))).unwrap();
-        });
-        lua_with_session(Some(tx))
-    }
-
-    /// Two live sessions, one focused: the transcript read is the focused
-    /// one's alone.
-    #[test]
-    fn messages_reads_only_the_focused_session() {
-        let focused = MakimaId::generate();
-        let other = MakimaId::generate();
-        let _focused = published(focused, vec![Message::user(FOCUSED_TEXT.into())]);
-        let _other = published(other, vec![Message::user(OTHER_TEXT.into())]);
-        let lua = ui_focused_on(focused);
-
-        let (messages, error): (Table, Option<String>) =
-            smol::block_on(lua.load("return session.messages()").eval_async()).unwrap();
-        assert_eq!(error, None);
-        assert_eq!(messages.raw_len(), 1);
-        assert_eq!(first_text(&messages), FOCUSED_TEXT);
-    }
-
     #[test]
     fn messages_takes_an_explicit_session_and_keeps_the_newest() {
         let id = MakimaId::generate();
@@ -772,6 +705,81 @@ mod tests {
         assert_eq!(first_text(&messages), OTHER_TEXT);
     }
 
+    /// Every block type a plugin can meet, so the documented shape is pinned:
+    /// an image keeps only its media type and redacted thinking is left out.
+    #[test]
+    fn messages_describe_each_block_type() {
+        const TOOL_USE_ID: &str = "t1";
+        const TOOL_NAME: &str = "bash";
+        const EXPECTED: &str = "user/turn/false=text,image:image/png\n\
+            assistant/turn/false=thinking,tool_use:bash\n\
+            user/turn/false=tool_result:t1:error\n\
+            user/turn/true=text\n\
+            user/observation/false=text";
+        const DESCRIBE: &str = r#"
+            local out = {}
+            for _, m in ipairs(session.messages({ session = id })) do
+                local blocks = {}
+                for _, b in ipairs(m.content) do
+                    local parts = { b.type }
+                    for _, field in ipairs({ "media_type", "name", "tool_use_id", "data" }) do
+                        if b[field] ~= nil then parts[#parts + 1] = field == "data" and "data" or b[field] end
+                    end
+                    if b.is_error then parts[#parts + 1] = "error" end
+                    blocks[#blocks + 1] = table.concat(parts, ":")
+                end
+                out[#out + 1] = m.role .. "/" .. m.kind .. "/" .. tostring(m.hidden)
+                    .. "=" .. table.concat(blocks, ",")
+            end
+            return table.concat(out, "\n")
+        "#;
+        let id = MakimaId::generate();
+        let mut prompt = Message::user(FIRST.into());
+        prompt.content.push(ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")),
+        });
+        let _mirror = published(
+            id,
+            vec![
+                prompt,
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::Thinking {
+                            thinking: OTHER_TEXT.into(),
+                            signature: None,
+                        },
+                        ContentBlock::RedactedThinking {
+                            data: OTHER_TEXT.into(),
+                        },
+                        ContentBlock::ToolUse {
+                            id: TOOL_USE_ID.into(),
+                            name: TOOL_NAME.into(),
+                            input: json!({}),
+                            thought_signature: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: TOOL_USE_ID.into(),
+                        content: OTHER_TEXT.into(),
+                        is_error: true,
+                    }],
+                    ..Default::default()
+                },
+                Message::synthetic(OTHER_TEXT.into()),
+                Message::observation(OTHER_TEXT.into()),
+            ],
+        );
+        let lua = lua_with_session(None);
+        lua.globals().set("id", id.to_string()).unwrap();
+        let described: String = lua.load(DESCRIBE).eval().unwrap();
+        assert_eq!(described, EXPECTED);
+    }
+
     #[test]
     fn messages_of_a_session_that_is_not_live_is_an_error_pair() {
         let id = MakimaId::generate();
@@ -784,18 +792,14 @@ mod tests {
     }
 
     #[test]
-    fn messages_without_a_focused_session_is_an_error_pair() {
-        let (tx, rx) = flume::unbounded::<UiAction>();
-        let lua = lua_with_session(Some(tx));
-        std::thread::spawn(move || {
-            let Ok(UiAction::Session { reply_tx, .. }) = rx.recv() else {
-                panic!("expected session request");
-            };
-            reply_tx.send(Ok(serde_json::Value::Null)).unwrap();
-        });
-        let (_, error): (Value, Option<String>) =
-            smol::block_on(lua.load("return session.messages()").eval_async()).unwrap();
-        assert_eq!(error.as_deref(), Some(NO_FOCUSED_SESSION_ERR));
+    fn messages_without_a_session_is_an_error_pair() {
+        let lua = lua_with_session(None);
+        let (value, error): (Value, Option<String>) = lua
+            .load("return session.messages({ last = 1 })")
+            .eval()
+            .unwrap();
+        assert!(value.is_nil());
+        assert_eq!(error.as_deref(), Some(SESSION_REQUIRED_ERR));
     }
 
     #[test]

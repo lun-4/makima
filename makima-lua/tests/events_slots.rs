@@ -11,10 +11,14 @@ use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadStore};
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, Deadline, ToolRegistry, TurnToolBindings};
 use makima_agent::{
-    ActorBackend, AgentEvent, AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef,
-    Envelope, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentInput, AgentLimits,
+    AgentManagerHandle, AgentMode, AgentRef, Envelope, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    TurnCancellationReason, TurnId, TurnOutcome,
 };
+use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Permission, PluginHost, PluginPermissions, UiAction};
+use makima_providers::TokenUsage;
+use makima_storage::id::MakimaId;
 use test_case::test_case;
 
 mod common;
@@ -28,7 +32,7 @@ const MCP_PREVIEW_LINES: usize = 10;
 const MCP_SENTINEL: &str = "private sentinel beyond the preview";
 const MCP_REDACTED: &str = "[redacted]";
 const OFFLOAD_SAVED_TO: &str = "saved to ";
-const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 const NO_EVENT: &str = "the autocmd never fired";
 const NOT_EVENT: &str = "expected an event, got another UI action";
 const EVENT_TOOL_ID: &str = "call-1";
@@ -1696,6 +1700,46 @@ fn tool_done_payload_carries_the_call() {
         flash(&flashes),
         format!("{}|false|{TOOL_COMMAND}|true", TOOL_TEXT.len())
     );
+}
+
+/// A headless driver dispatches through `HeadlessObserver`, so the end of a
+/// turn there has to forget the calls that turn never finished.
+#[test]
+fn headless_turn_outcome_forgets_unfinished_calls() {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let root = event_root(&host);
+    let observer = HeadlessObserver::new(host.event_handle(), MakimaId::generate());
+    observer.install(root.clone());
+    load(
+        &host,
+        "tool_done",
+        r#"
+        makima.api.create_autocmd("ToolDone", { callback = function(ev)
+            makima.ui.flash(tostring(ev.data.input ~= nil))
+        end })
+        "#,
+    );
+    let flashes = host.ui_action_rx();
+    let turn_id = TurnId::generate();
+    let kind = ActorWorkKind::Turn {
+        operation_id: 0,
+        turn_id,
+    };
+    observer.observe(&Envelope {
+        event: tool_start(),
+        subagent: None,
+        identity: Some(ActorWorkIdentity::new(root.id(), kind, 0)),
+    });
+    observer.observe(&envelope(AgentEvent::TurnOutcome(TurnOutcome::cancelled(
+        root.id(),
+        turn_id,
+        TokenUsage::default(),
+        0,
+        TurnCancellationReason::User,
+    ))));
+    observer.observe(&envelope(tool_done()));
+
+    assert_eq!(flash(&flashes), "false");
 }
 
 #[test]

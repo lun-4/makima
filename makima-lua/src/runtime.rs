@@ -38,6 +38,7 @@ use mlua::{
     ffi,
 };
 
+use crate::agent_autocmd::ToolCalls;
 use crate::agent_errors::INVOCATION_EXPIRED;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
 use crate::splash::{SplashFrame, SplashPull};
@@ -5048,7 +5049,7 @@ pub(crate) struct LuaThread {
     pub session_options: makima_agent::session_coordinator::SessionOptionCatalog,
     /// Calls the frontend has seen start and not yet seen end. The host owns
     /// them, so every handle from it reads the same map.
-    pub tool_calls: crate::agent_autocmd::ToolCalls,
+    pub tool_calls: ToolCalls,
 }
 
 /// Pulls one `splash.render` frame. The shared Lua keeps the last task's
@@ -6130,7 +6131,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         ui_action_rx,
         modes,
         session_options,
-        tool_calls: crate::agent_autocmd::ToolCalls::default(),
+        tool_calls: ToolCalls::default(),
     })
 }
 

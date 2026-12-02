@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use event_listener::Event;
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -53,12 +54,12 @@ use crate::tools::{
     ToolAudience, ToolContext, ToolRegistry, TurnToolBindings,
 };
 use crate::{
-    ActorBackend, Agent, AgentConfig, AgentEvent, AgentId, AgentInput, AgentLimits,
+    ActorBackend, Agent, AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentLimits,
     AgentManagerHandle, AgentMode, AgentParams, AgentRef, AgentRunParams, BackendResult,
     ControlWork, EffectiveAgentConfig, Envelope, EventSender, HistorySnapshot, McpHandle,
     McpSession, PermissionsConfig, RunLedger, RunSettings, SessionMailbox, SharedMessages,
     ToolOutputLines, TurnCancellationReason, TurnContext, TurnFailure, TurnFailureKind, TurnId,
-    TurnOutcome, TurnTicket, WorkKind,
+    TurnOutcome, TurnTicket, WorkKind, publish_live_history,
 };
 
 const GRAPH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -446,7 +447,7 @@ impl InteractiveHandle {
 }
 
 pub type ProviderPreparation =
-    Box<dyn FnOnce(Model) -> BoxFuture<'static, Result<PreparedModel, crate::AgentError>> + Send>;
+    Box<dyn FnOnce(Model) -> BoxFuture<'static, Result<PreparedModel, AgentError>> + Send>;
 
 pub async fn checkpoint_startup_config(
     root: &AgentRef,
@@ -1227,7 +1228,7 @@ pub(crate) fn spawn_session_runner(
         .cloned()
         .or(history)
         .unwrap_or_else(|| HistorySnapshot::new(std::mem::take(&mut params.initial_history)));
-    let history = Arc::new(arc_swap::ArcSwap::from_pointee(history));
+    let history = Arc::new(ArcSwap::from_pointee(history));
     let mut restored_config = None;
     let mut restored_permissions = PermissionSnapshot::default();
     let manager = if restored_graph {
@@ -1632,7 +1633,7 @@ pub(crate) fn spawn_session_runner(
                 };
                 // A deferred session is not live until `PreparedSession::publish`.
                 if !deferred {
-                    crate::publish_live_history(session_ref.id(), &history);
+                    publish_live_history(session_ref.id(), &history);
                 }
                 // Startup cannot wait for a frontend to receive the template.
                 let _ = template_tx.try_send(template);
@@ -1725,7 +1726,7 @@ pub(crate) mod tests {
     use crate::tools::offload::{OffloadBackend, OffloadError};
     use crate::{
         ActorWorkIdentity, ActorWorkKind, DoneReason, McpPromptRef, ModeRegistry, ToolOutput,
-        TurnResult,
+        TurnResult, live_history,
     };
     use makima_providers::login::{AuthStatus, InteractionService};
     use makima_providers::model_registry;
@@ -1822,7 +1823,7 @@ pub(crate) mod tests {
             _: Option<&'a SessionRef>,
             invocation: &'a Invocation,
             _delivery: RequestDelivery,
-        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 if invocation.purpose == InvocationPurpose::Isolated {
                     events
@@ -1857,7 +1858,7 @@ pub(crate) mod tests {
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             _: RequestDelivery,
-        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async {
                 Ok(response(&SAVED_OUTPUT.repeat(
                     MAX_INLINE_TURN_RESULT_BYTES / SAVED_OUTPUT.len() + 1,
@@ -1883,7 +1884,7 @@ pub(crate) mod tests {
             _: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
-        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 let _ = self.requests.send((
                     self.name,
@@ -1904,7 +1905,7 @@ pub(crate) mod tests {
             &self,
             model: Model,
             _: ModelInfo,
-        ) -> BoxFuture<'static, Result<PreparedProvider, crate::AgentError>> {
+        ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
             let provider = Arc::clone(&self.0);
             Box::pin(async move { Ok(PreparedProvider { model, provider }) })
         }
@@ -1912,7 +1913,7 @@ pub(crate) mod tests {
         fn discover(
             &self,
             _: bool,
-        ) -> Option<BoxFuture<'static, Result<Vec<ModelInfo>, crate::AgentError>>> {
+        ) -> Option<BoxFuture<'static, Result<Vec<ModelInfo>, AgentError>>> {
             None
         }
 
@@ -1921,18 +1922,18 @@ pub(crate) mod tests {
             _: String,
             _: Value,
             _: Arc<dyn InteractionService>,
-        ) -> BoxFuture<'static, Result<Option<String>, crate::AgentError>> {
+        ) -> BoxFuture<'static, Result<Option<String>, AgentError>> {
             Box::pin(async { Ok(None) })
         }
 
         fn auth_status(
             &self,
             _: Value,
-        ) -> Option<BoxFuture<'static, Result<AuthStatus, crate::AgentError>>> {
+        ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
             None
         }
 
-        fn logout(&self) -> Option<BoxFuture<'static, Result<(), crate::AgentError>>> {
+        fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
             None
         }
     }
@@ -2148,7 +2149,7 @@ pub(crate) mod tests {
     /// Spawns a headless session on {provider} and admits its first turn.
     fn spawn_started(
         params: InteractiveParams,
-        provider: Result<Arc<dyn Provider>, crate::AgentError>,
+        provider: Result<Arc<dyn Provider>, AgentError>,
     ) -> InteractiveHandle {
         let handle = spawn_interactive_with_binding(
             params,
@@ -4437,11 +4438,11 @@ pub(crate) mod tests {
         const NEW: &str = "replacement session";
         smol::block_on(async {
             let session_id = MakimaId::generate();
-            let old = Arc::new(arc_swap::ArcSwap::from_pointee(
-                crate::HistorySnapshot::new(vec![Message::user(OLD.into())]),
-            ));
+            let old = Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(vec![
+                Message::user(OLD.into()),
+            ])));
             if previous {
-                crate::publish_live_history(session_id, &old);
+                publish_live_history(session_id, &old);
             }
             let (entered, seen) = flume::bounded(1);
             let (release, released) = flume::bounded(1);
@@ -4451,7 +4452,7 @@ pub(crate) mod tests {
                     if !binding_failure {
                         entered.send_async(()).await.unwrap();
                         released.recv_async().await.unwrap();
-                        return Err(crate::AgentError::Config {
+                        return Err(AgentError::Config {
                             message: FAILURE.into(),
                         });
                     }
@@ -4479,7 +4480,7 @@ pub(crate) mod tests {
                 bounded(seen.recv_async()).await.unwrap();
             }
             let assert_previous = || {
-                let live = crate::live_history(session_id);
+                let live = live_history(session_id);
                 if previous {
                     assert_eq!(live.unwrap().as_ref(), old.load().messages.as_ref());
                 } else {
@@ -4498,18 +4499,31 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn successful_binding_replaces_live_history() {
+    #[test_case(false; "fresh_root")]
+    #[test_case(true; "restored_root")]
+    fn successful_binding_replaces_live_history(restored: bool) {
+        const OLD: &str = "old";
+        const NEW: &str = "new";
         smol::block_on(async {
             let session_id = MakimaId::generate();
-            let old = Arc::new(arc_swap::ArcSwap::from_pointee(
-                crate::HistorySnapshot::new(vec![Message::user("old".into())]),
-            ));
-            crate::publish_live_history(session_id, &old);
-            let messages = vec![Message::user("new".into())];
+            let old = Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(vec![
+                Message::user(OLD.into()),
+            ])));
+            publish_live_history(session_id, &old);
+            let messages = vec![Message::user(NEW.into())];
+            let mut params = interactive_params(session_id, messages.clone());
+            if restored {
+                let root_id = AgentId::generate();
+                params.root_id = Some(root_id);
+                let mut session =
+                    Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+                session.id = session_id;
+                session.bind_root_id(root_id).unwrap();
+                params.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
+            }
             let (provider, _) = recording();
             let handle = spawn_interactive_with_binding(
-                interactive_params(session_id, messages.clone()),
+                params,
                 Box::new(move |model| {
                     Box::pin(async move { Ok(PreparedModel { model, provider }) })
                 }),
@@ -4517,7 +4531,9 @@ pub(crate) mod tests {
                 None,
             );
             bounded(handle.initialized_root()).await.unwrap();
-            assert_eq!(crate::live_history(session_id).unwrap().as_ref(), &messages);
+            let live = live_history(session_id).unwrap();
+            assert!(Arc::ptr_eq(&live, &handle.history.load().messages));
+            assert_ne!(live.as_ref(), old.load().messages.as_ref());
             drop(handle.input_tx);
             bounded(handle.task).await;
         });
@@ -4802,7 +4818,7 @@ pub(crate) mod tests {
         }
         let handle = spawn_started(
             params,
-            Err(crate::AgentError::Config {
+            Err(AgentError::Config {
                 message: HEADLESS_PROVIDER_ERROR.into(),
             }),
         );

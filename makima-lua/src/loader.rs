@@ -16,6 +16,7 @@ use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_providers::{ProviderRegistry, Timeouts};
 use makima_storage::checkpoint::CheckpointPublication;
 
+use crate::agent_autocmd::ToolCalls;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
@@ -874,7 +875,7 @@ pub struct EventHandle {
     splash_frames: CoalescedLatest<SplashFrameRequest>,
     /// Calls whose `ToolStart` was dispatched and whose `ToolDone` has not
     /// arrived yet, so the done payload can name the input and the duration.
-    tool_calls: crate::agent_autocmd::ToolCalls,
+    tool_calls: ToolCalls,
 }
 
 /// In-memory completion/expander store for tests with no running Lua thread.
@@ -970,7 +971,7 @@ impl EventHandle {
             splash_frames: CoalescedLatest::new(move |work| {
                 tx.send(Request::SplashFrame(work)).is_ok()
             }),
-            tool_calls: crate::agent_autocmd::ToolCalls::default(),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1083,7 +1084,7 @@ impl EventHandle {
             command_arguments: CoalescedLatest::new(|_| false),
             command_argument_lifecycle: CoalescedLatest::new(|_| false),
             splash_frames: CoalescedLatest::new(|_| false),
-            tool_calls: crate::agent_autocmd::ToolCalls::default(),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1103,7 +1104,7 @@ impl EventHandle {
             command_arguments: CoalescedLatest::new(|_| false),
             command_argument_lifecycle: CoalescedLatest::new(|_| false),
             splash_frames: CoalescedLatest::new(|_| false),
-            tool_calls: crate::agent_autocmd::ToolCalls::default(),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1149,7 +1150,7 @@ impl EventHandle {
             splash_frames: CoalescedLatest::new(move |work| {
                 shared.send(Request::SplashFrame(work)).is_ok()
             }),
-            tool_calls: crate::agent_autocmd::ToolCalls::default(),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1346,11 +1347,11 @@ impl EventHandle {
         });
     }
 
-    /// Fires {event} as {agent}'s, so callbacks get its handle and a ctx.
-    pub(crate) fn tool_calls(&self) -> &crate::agent_autocmd::ToolCalls {
+    pub(crate) fn tool_calls(&self) -> &ToolCalls {
         &self.tool_calls
     }
 
+    /// Fires {event} as {agent}'s, so callbacks get its handle and a ctx.
     pub fn fire_agent_autocmd(&self, event: &str, agent: AgentRef, data: serde_json::Value) {
         let _ = self.tx.try_send(Request::FireAutocmd {
             event: event.to_owned(),

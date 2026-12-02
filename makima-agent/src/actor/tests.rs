@@ -1366,6 +1366,31 @@ fn text_attempt_retry_and_reconcile_returns_last_response(streamed: bool) {
     assert_eq!(ticket.peek_result().unwrap().text, FINAL);
 }
 
+#[test]
+fn turn_start_carries_the_admitted_message() {
+    const PROMPT: &str = "fix the build";
+    smol::block_on(async {
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let events = actor.subscribe_events();
+        actor
+            .submit(
+                input(PROMPT),
+                None,
+                PROMPT.into(),
+                super::TurnAdmissionOptions::default(),
+            )
+            .unwrap();
+        let text = loop {
+            if let ActorEvent::Start { text, .. } = events.recv_async().await.unwrap() {
+                break text;
+            }
+        };
+        assert_eq!(text, PROMPT);
+        actor.close();
+        task.await;
+    });
+}
+
 #[test_case::test_case(false; "complete")]
 #[test_case::test_case(true; "close")]
 fn idle_admission_frozen_result_and_future_events(close: bool) {

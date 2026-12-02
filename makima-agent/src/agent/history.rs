@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::iter;
 use std::mem;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use arc_swap::ArcSwap;
 use async_lock::RwLockReadGuardArc;
@@ -44,9 +44,7 @@ static LIVE_HISTORIES: LazyLock<Mutex<HashMap<MakimaId, Vec<WeakMessages>>>> =
 /// Publishes a session's transcript where `makima.session.messages` reads it.
 /// The most recently published live mirror wins.
 pub fn publish_live_history(session: MakimaId, mirror: &SharedMessages) {
-    let mut live = LIVE_HISTORIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut live = LIVE_HISTORIES.lock_unpoisoned();
     live.retain(|_, mirrors| {
         mirrors.retain(|mirror| mirror.strong_count() > 0);
         !mirrors.is_empty()
@@ -60,9 +58,7 @@ pub fn publish_live_history(session: MakimaId, mirror: &SharedMessages) {
 /// The messages of the most recently published mirror still held by an owner,
 /// oldest first, or `None` when no published mirror remains alive.
 pub fn live_history(session: MakimaId) -> Option<Arc<Vec<Message>>> {
-    let mut live = LIVE_HISTORIES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut live = LIVE_HISTORIES.lock_unpoisoned();
     let mirrors = live.get_mut(&session)?;
     while let Some(mirror) = mirrors.last() {
         if let Some(mirror) = mirror.upgrade() {

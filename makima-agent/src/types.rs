@@ -22,6 +22,8 @@ use crate::session::AnswerKey;
 
 pub const NO_FILES_FOUND: &str = "No files found";
 const CHECKPOINT_FAILED_PREFIX: &str = "failed to checkpoint completed turn";
+const TODO_LIST_TEXT: &str = "ok";
+const INSTRUCTIONS_HEADER: &str = "\n\n---\nInstructions from: ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepFileEntry {
@@ -128,11 +130,18 @@ pub struct InstructionBlock {
 
 fn append_instructions(out: &mut String, blocks: &[InstructionBlock]) {
     for block in blocks {
-        out.push_str("\n\n---\nInstructions from: ");
+        out.push_str(INSTRUCTIONS_HEADER);
         out.push_str(&block.path);
         out.push('\n');
         out.push_str(&block.content);
     }
+}
+
+fn instructions_len(blocks: &[InstructionBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| INSTRUCTIONS_HEADER.len() + block.path.len() + 1 + block.content.len())
+        .sum()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,7 +329,7 @@ impl ToolOutput {
     pub fn as_text(&self) -> String {
         match self {
             Self::Diff { summary, .. } => summary.clone(),
-            Self::TodoList(_) => "ok".into(),
+            Self::TodoList(_) => TODO_LIST_TEXT.into(),
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
                 let mut out = t.text.clone();
                 if let Some(blocks) = &t.instructions {
@@ -336,6 +345,21 @@ impl ToolOutput {
                 out
             }
             _ => self.as_display_text(),
+        }
+    }
+
+    /// `as_text().len()`, without building the text for the variants that
+    /// already hold it.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Diff { summary, .. } => summary.len(),
+            Self::TodoList(_) => TODO_LIST_TEXT.len(),
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
+                t.text.len() + t.instructions.as_deref().map_or(0, instructions_len)
+            }
+            Self::Image { text, .. } => text.len(),
+            Self::Instructions { blocks } => instructions_len(blocks),
+            Self::ReadCode { .. } | Self::GrepResult { .. } => self.as_text().len(),
         }
     }
 
@@ -1948,6 +1972,41 @@ mod tests {
             instructions,
         };
         assert_eq!(output.as_display_text(), expected);
+    }
+
+    fn instructed(text: &str) -> TextOutput {
+        TextOutput {
+            text: text.into(),
+            instructions: Some(vec![InstructionBlock {
+                path: "AGENTS.md".into(),
+                content: "do stuff".into(),
+            }]),
+            state: None,
+        }
+    }
+
+    #[test_case(ToolOutput::Plain(instructed("plain")) ; "plain_with_instructions")]
+    #[test_case(ToolOutput::Markdown("markdown".to_owned().into()) ; "markdown")]
+    #[test_case(ToolOutput::ReadDir(instructed("dir")) ; "read_dir")]
+    #[test_case(ToolOutput::Diff {
+        path: "a.rs".into(),
+        before: "old".into(),
+        after: "new".into(),
+        summary: "Updated".into(),
+    } ; "diff")]
+    #[test_case(ToolOutput::TodoList(Vec::new()) ; "todo_list")]
+    #[test_case(ToolOutput::Instructions {
+        blocks: instructed("").instructions.unwrap(),
+    } ; "instructions")]
+    #[test_case(ToolOutput::ReadCode {
+        path: "a.rs".into(),
+        start_line: 1,
+        lines: vec!["fn main()".into()],
+        total_lines: 10,
+        instructions: instructed("").instructions,
+    } ; "read_code")]
+    fn text_len_matches_as_text(output: ToolOutput) {
+        assert_eq!(output.text_len(), output.as_text().len());
     }
 
     #[test]

@@ -3379,14 +3379,6 @@ impl<'t> EventLoop<'t> {
                     .collect();
                 let _ = reply_tx.send(Ok(json!(list)));
             }
-            SessionRequest::Current => {
-                let reply = self
-                    .sessions
-                    .get(self.focused)
-                    .map(|runtime| json!(runtime.id().to_string()))
-                    .ok_or_else(|| makima_lua::ui_sink::NO_FOCUSED_SESSION_ERR.to_owned());
-                let _ = reply_tx.send(reply);
-            }
             SessionRequest::Read { id } => {
                 let reply = match self.resolve_session_index(id) {
                     Ok(idx) => Ok(self.session_snapshot_json(idx)),
@@ -5664,6 +5656,7 @@ mod tests {
         ActorError, ActorHistory, ConfigPatch, TurnAdmissionOptions, TurnContext, TurnOrigin,
         TurnProvenance,
     };
+    use makima_agent::live_history;
     use makima_agent::manager::{AgentMetadata, ResidentAgent};
     use makima_agent::plan_state::content_sha256;
     use makima_agent::{
@@ -10601,6 +10594,21 @@ end })
     }
 
     #[test]
+    fn prepared_session_is_not_live_until_published() {
+        let harness = RuntimeHarness::new();
+        let prepared = harness.prepare();
+        let (session_id, _, _) = prepared.snapshot();
+        assert!(live_history(session_id).is_none());
+
+        let runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
+        assert!(Arc::ptr_eq(
+            &live_history(session_id).unwrap(),
+            &runtime.handles.history.load().messages
+        ));
+        release_runtime(runtime);
+    }
+
+    #[test]
     fn prepared_runtime_is_inert_until_activate() {
         let harness = RuntimeHarness::new();
         let target_count = harness.target_count();
@@ -10631,12 +10639,12 @@ end })
             .prepare_replacement_runtime(session, None, &runtime)
             .unwrap();
         assert!(Arc::ptr_eq(
-            &makima_agent::live_history(session_id).unwrap(),
+            &live_history(session_id).unwrap(),
             &active_history
         ));
         drop(prepared);
         assert!(Arc::ptr_eq(
-            &makima_agent::live_history(session_id).unwrap(),
+            &live_history(session_id).unwrap(),
             &active_history
         ));
         release_runtime(runtime);
@@ -13788,7 +13796,7 @@ end })
         assert_eq!(runtime.id(), id);
         assert_ne!(runtime.generation, generation);
         assert!(Arc::ptr_eq(
-            &makima_agent::live_history(id).unwrap(),
+            &live_history(id).unwrap(),
             &runtime.handles.history.load().messages
         ));
         assert_eq!(runtime.app.input_box.buffer.value(), RESTORED_DRAFT);

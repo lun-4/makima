@@ -4800,7 +4800,7 @@ makima.ui.notify("spent " .. tostring(s.usage.total.cost))
 ### `makima.session.messages()` {#makima-session-messages}
 
 ```lua
-makima.session.messages({opts?})
+makima.session.messages({opts})
 ```
 
 Reads a live session's transcript, oldest first: everything the model has
@@ -4821,13 +4821,13 @@ as a nudge or a compaction note. `content` lists blocks:
 ```
 
 Works in the TUI and in the drivers that keep a live session, `makima -p`
-and SDK included. A headless driver has no focused session, so pass
-`session` there; hook and event payloads carry the `session_id` to pass.
+and SDK included. `ctx:session_id()` and hook and event payloads carry
+the `session_id` to pass.
 
 **Parameters:**
 
-- `{opts?}` (`table?`) Options:
-  - `session` (`string?`) id of a live session, defaults to the focused one.
+- `{opts}` (`table`) Options:
+  - `session` (`string`) required id of a live session.
   - `last` (`integer?`) only the newest `last` messages.
 
 **Returns:** (`table|nil`, `string|nil`) Array of messages, or nil and an error.
@@ -4835,7 +4835,7 @@ and SDK included. A headless driver has no focused session, so pass
 **Example:**
 
 ```lua
-local msgs = makima.session.messages({ last = 1 })
+local msgs = makima.session.messages({ session = ctx:session_id(), last = 1 })
 local last = msgs and msgs[1]
 if last and last.role == "assistant" then
   makima.ui.notify(last.content[1].text)
