@@ -7627,31 +7627,34 @@ fn offload_ctx(
     (ctx, session)
 }
 
-const NESTED_BASH_TOOL: &str = "nested_bash";
-const NESTED_BASH_ID: &str = "nested-bash-1";
-const NESTED_BASH_LINES: usize = 20;
-const NESTED_BASH_CAP_LINES: usize = 3;
-const RTK_REWRITTEN_START: usize = 101;
-const FAKE_RTK_NAME: &str = "rtk";
-
-fn seq_command(start: usize) -> String {
-    format!("seq {start} {}", start + NESTED_BASH_LINES - 1)
-}
-
-fn seq_output(start: usize) -> String {
-    (start..start + NESTED_BASH_LINES)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Stands in for rtk: answers the version probe and rewrites every command
-/// to one whose output tells the two apart.
 #[cfg(unix)]
-fn fake_rtk(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join(FAKE_RTK_NAME);
-    std::fs::write(
+mod nested_bash {
+    use super::*;
+
+    const NESTED_BASH_TOOL: &str = "nested_bash";
+    const NESTED_BASH_ID: &str = "nested-bash-1";
+    const NESTED_BASH_LINES: usize = 20;
+    const NESTED_BASH_CAP_LINES: usize = 3;
+    const RTK_REWRITTEN_START: usize = 101;
+    const FAKE_RTK_NAME: &str = "rtk";
+
+    fn seq_command(start: usize) -> String {
+        format!("seq {start} {}", start + NESTED_BASH_LINES - 1)
+    }
+
+    fn seq_output(start: usize) -> String {
+        (start..start + NESTED_BASH_LINES)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Stands in for rtk: answers the version probe and rewrites every command
+    /// to one whose output tells the two apart.
+    fn fake_rtk(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(FAKE_RTK_NAME);
+        std::fs::write(
         &path,
         format!(
             "#!/bin/sh\ncase \"$1\" in\n  --version) exit 0 ;;\n  rewrite) echo '{}' ;;\nesac\n",
@@ -7659,38 +7662,37 @@ fn fake_rtk(dir: &Path) -> PathBuf {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
 
-fn dispatch_bash_probe(ctx: &ToolContext, tool: &str) -> String {
-    let done = smol::block_on(tool_dispatch::run(
-        NESTED_BASH_ID.to_owned(),
-        tool,
-        &json!({ "command": seq_command(1) }),
-        ctx,
-        CallOrigin::Model,
-    ));
-    let output = done.output.as_text().to_owned();
-    assert!(!done.is_error, "{output}");
-    output
-}
+    fn dispatch_bash_probe(ctx: &ToolContext, tool: &str) -> String {
+        let done = smol::block_on(tool_dispatch::run(
+            NESTED_BASH_ID.to_owned(),
+            tool,
+            &json!({ "command": seq_command(1) }),
+            ctx,
+            CallOrigin::Model,
+        ));
+        let output = done.output.as_text().to_owned();
+        assert!(!done.is_error, "{output}");
+        output
+    }
 
-/// The model's bash command goes through rtk and its output past the cap is
-/// offloaded; a nested caller runs the command as written, gets every line
-/// back, and nothing is saved.
-#[cfg(unix)]
-#[test]
-fn nested_bash_skips_rtk_and_offload() {
-    let rtk_dir = tempfile::tempdir().unwrap();
-    let rtk = fake_rtk(rtk_dir.path());
-    let mut config = PluginsConfig::from_plugins(HashMap::new());
-    config.opts.insert(
-        "bash".to_owned(),
-        json_obj(json!({ "rtk_path": rtk.to_str().unwrap() })),
-    );
-    let (reg, host) = builtins_host_with(&config);
-    host.load_source(
+    /// The model's bash command goes through rtk and its output past the cap is
+    /// offloaded; a nested caller runs the command as written, gets every line
+    /// back, and nothing is saved.
+    #[test]
+    fn nested_bash_skips_rtk_and_offload() {
+        let rtk_dir = tempfile::tempdir().unwrap();
+        let rtk = fake_rtk(rtk_dir.path());
+        let mut config = PluginsConfig::from_plugins(HashMap::new());
+        config.opts.insert(
+            "bash".to_owned(),
+            json_obj(json!({ "rtk_path": rtk.to_str().unwrap() })),
+        );
+        let (reg, host) = builtins_host_with(&config);
+        host.load_source(
         NESTED_BASH_TOOL,
         &format!(
             r#"
@@ -7706,23 +7708,24 @@ fn nested_bash_skips_rtk_and_offload() {
         ),
     )
     .unwrap();
-    let model_dir = tempfile::tempdir().unwrap();
-    let (mut ctx, _session) = offload_ctx(&host, &disk_store(model_dir.path()));
-    ctx.config.rtk = true;
-    ctx.registry = Arc::clone(&reg);
-    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
-    ctx.config.max_output_lines = NESTED_BASH_CAP_LINES;
+        let model_dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _session) = offload_ctx(&host, &disk_store(model_dir.path()));
+        ctx.config.rtk = true;
+        ctx.registry = Arc::clone(&reg);
+        ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+        ctx.config.max_output_lines = NESTED_BASH_CAP_LINES;
 
-    let model = dispatch_bash_probe(&ctx, "bash");
-    assert!(model.contains(&RTK_REWRITTEN_START.to_string()), "{model}");
-    let saved = std::fs::read_to_string(only_offloaded_file(model_dir.path())).unwrap();
-    assert!(saved.contains(&seq_output(RTK_REWRITTEN_START)), "{saved}");
+        let model = dispatch_bash_probe(&ctx, "bash");
+        assert!(model.contains(&RTK_REWRITTEN_START.to_string()), "{model}");
+        let saved = std::fs::read_to_string(only_offloaded_file(model_dir.path())).unwrap();
+        assert!(saved.contains(&seq_output(RTK_REWRITTEN_START)), "{saved}");
 
-    let nested_dir = tempfile::tempdir().unwrap();
-    ctx.offload = Some(disk_store(nested_dir.path()));
-    let nested = dispatch_bash_probe(&ctx, NESTED_BASH_TOOL);
-    assert_eq!(nested.trim_end(), seq_output(1));
-    assert_eq!(std::fs::read_dir(nested_dir.path()).unwrap().count(), 0);
+        let nested_dir = tempfile::tempdir().unwrap();
+        ctx.offload = Some(disk_store(nested_dir.path()));
+        let nested = dispatch_bash_probe(&ctx, NESTED_BASH_TOOL);
+        assert_eq!(nested.trim_end(), seq_output(1));
+        assert_eq!(std::fs::read_dir(nested_dir.path()).unwrap().count(), 0);
+    }
 }
 
 #[cfg(unix)]
