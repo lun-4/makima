@@ -1588,6 +1588,8 @@ mod tests {
     };
     use makima_storage::plans::PlanSlot;
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const TEST_ID: &str = "t1";
     const PROBE_WIRE: &str = "srv__probe";
     const PROBE_QUALIFIED: &str = "srv.probe";
@@ -4360,13 +4362,7 @@ mod tests {
             }
             current.1.send(()).unwrap();
             ticket.wait_result().await;
-            assert!(
-                manager
-                    .shutdown(Duration::from_secs(1))
-                    .await
-                    .timed_out
-                    .is_empty()
-            );
+            assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         });
     }
 
@@ -5117,7 +5113,8 @@ mod tests {
         .await
     }
 
-    const BACKGROUND_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const BACKGROUND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
     const SLOW_TOOL: &str = "slow";
     const SLOW_OUTPUT: &str = "slow done";
     const SLOW_ID: &str = "call_slow";
@@ -5208,7 +5205,7 @@ mod tests {
                 None
             };
             let ask = futures_lite::future::or(prompt, async {
-                smol::Timer::after(Duration::from_secs(2)).await;
+                smol::Timer::after(HANG_GUARD).await;
                 None
             })
             .await

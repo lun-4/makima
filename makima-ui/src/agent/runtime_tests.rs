@@ -30,8 +30,10 @@ use test_case::test_case;
 use super::shared_queue::{QueueItem, actor_queue};
 
 const TEST_CWD: &str = "/tmp";
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_BATCH_CALL_ID: &str = "tool-batch-call";
 const TOOL_BATCH_TOOL: &str = "absent_tool";
 const EXPLICIT_RESPONSE: &str = "visible explicit response";

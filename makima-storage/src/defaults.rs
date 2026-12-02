@@ -1188,7 +1188,8 @@ mod tests {
     }
 
     const RETRY_WAIT: Duration = Duration::from_millis(20);
-    const RETRY_DEADLINE: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
     fn shared_with_wait(directory: &TempDir, wait: Duration) -> Arc<DefaultsStore> {
         let mut store = other_process(directory);

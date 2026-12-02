@@ -56,9 +56,11 @@ type StoredSession = Session<Message, TokenUsage, crate::ToolOutput>;
 const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const HISTORY_TEXT: &str = "restored history";
 const INITIALIZATION_ERROR: &str = "initialization rejected";
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const RETAINED_AGENTS: usize = 4;
-const DETACH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const DETACH_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPACT_INSTRUCTIONS: &str = "keep the API notes";
 const PUBLICATION_PLUGIN: &str = "detach-publication";
 const PUBLICATION_VERSION: u32 = 2;

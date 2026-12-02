@@ -1755,7 +1755,8 @@ pub(crate) mod tests {
     const OUTPUT_LINES: usize = 12;
     const CHANGED_CWD: &str = "/tmp/changed";
     const PRESENTATION: u64 = 1;
-    const GATE_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(30);
     const HEADLESS_PROVIDER_ERROR: &str = "headless provider failed";
     const SAVED_OUTPUT: &str = "saved output";
     const SAVE_ERROR: &str = "save failed";
@@ -3889,7 +3890,7 @@ pub(crate) mod tests {
             let mut settled = Box::pin(handle.manager.wait_settled());
             assert!(future::poll_once(&mut settled).await.is_none());
             let mut shutdown =
-                setup_failure.then(|| Box::pin(handle.manager.shutdown(GRAPH_SHUTDOWN_TIMEOUT)));
+                setup_failure.then(|| Box::pin(handle.manager.shutdown(GATE_TIMEOUT)));
             if let Some(shutdown) = &mut shutdown {
                 assert!(future::poll_once(shutdown).await.is_none());
             }
@@ -4605,7 +4606,7 @@ pub(crate) mod tests {
                 smol::block_on(task);
             }
         }
-        smol::block_on(manager.shutdown(GRAPH_SHUTDOWN_TIMEOUT));
+        smol::block_on(manager.shutdown(GATE_TIMEOUT));
         if persistent {
             let loaded = Session::<Message, TokenUsage, ToolOutput>::load_from(
                 session_id,

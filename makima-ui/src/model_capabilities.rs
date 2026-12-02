@@ -169,7 +169,8 @@ mod tests {
     use super::test_support::THINKING_ONLY;
 
     const SPEC: &str = "test/model";
-    const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct Gate {
         cache: Arc<ModelCapabilityCache>,

@@ -273,6 +273,8 @@ mod tests {
 
     pub(super) const REPLY: &str = "retained reply";
     pub(super) const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const PLUGIN: &str = "agent-test";
     const EDITOR_PATH: &str = "plan.md";
 
@@ -1393,7 +1395,7 @@ mod tests {
                 ActorLifecycle::Open
             );
             drop(scope);
-            manager.shutdown(Duration::from_secs(1)).await;
+            manager.shutdown(HANG_GUARD).await;
             drop(legacy);
         });
     }

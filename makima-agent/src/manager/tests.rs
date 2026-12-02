@@ -52,7 +52,8 @@ use crate::{
 };
 
 const GRAPH_SUBSCRIBER: u64 = 1;
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const SMALL_RETAINED_QUOTA: usize = 4;
 const SUSPEND_PUBLICATION_SLOT: &str = "fixture/suspend-publication";
@@ -749,7 +750,8 @@ fn weak_manager_observer_does_not_retain_manager_or_journal() {
 fn held_ticket_observation_checks_manager_and_survives_graph_removal() {
     smol::block_on(async {
         const CORRELATION: &str = "retained";
-        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let other = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let root = manager
@@ -801,7 +803,8 @@ fn held_ticket_observation_checks_manager_and_survives_graph_removal() {
 fn trusted_spawn_checks_runtime_identity_and_parent_liveness(close_parent: bool) {
     smol::block_on(async {
         const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
-        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let other = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let root = manager
@@ -907,7 +910,7 @@ fn deferred_runtime_does_not_execute_before_activation() {
             ticket.turn_id()
         );
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -1017,7 +1020,7 @@ fn idle_guard_rejects_popped_work() {
         ));
         release.send(()).unwrap();
         ticket.wait().await;
-        manager.shutdown(std::time::Duration::from_secs(1)).await;
+        manager.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -1375,7 +1378,7 @@ fn idle_guard_permission_for_retired_turn_does_not_hold_actor(permitted_first: b
             approved.wait().await,
             TurnOutcome::Cancelled { .. }
         ));
-        manager.shutdown(Duration::from_secs(1)).await;
+        manager.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -1457,7 +1460,7 @@ fn idle_guard_reports_closed_actor_as_non_live(managed: bool) {
             manager.prepare_idle_subtree(root.id()),
             Err(ManagerError::NonLiveAgent(id)) if id == root.id()
         ));
-        manager.shutdown(Duration::from_secs(1)).await;
+        manager.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -2199,7 +2202,7 @@ fn idle_guard_rejects_child_factory_reservation() {
     release_tx.send(()).unwrap();
     child.join().unwrap().unwrap();
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 fn idle_root_with_child(
@@ -3101,7 +3104,7 @@ fn actor_owned_config_inherits_and_isolates_nodes() {
         assert!(!root.effective_config().unwrap().unwrap().fast);
         assert!(!child.effective_config().unwrap().unwrap().fast);
         gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -3183,8 +3186,8 @@ fn agent_config_isolation_and_failed_switch() {
             .wait_outcome(second_ticket.turn_id())
             .await
             .unwrap();
-        first.shutdown(std::time::Duration::from_secs(1)).await;
-        second.shutdown(std::time::Duration::from_secs(1)).await;
+        first.shutdown(COMPLETION_TIMEOUT).await;
+        second.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -3219,7 +3222,7 @@ fn child_spawn_without_parent_policy_fails_closed() {
     ));
     assert!(root.snapshot().unwrap().children.is_empty());
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -3294,7 +3297,7 @@ fn child_configuration_can_change_independently() {
             initial.model.id
         );
         gate.release(1);
-        manager.shutdown(std::time::Duration::from_secs(1)).await;
+        manager.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -3381,7 +3384,7 @@ fn restrictive_parent_delegates_without_broadening_child_mode() {
                 .is_ok()
         );
         gate.release(1);
-        manager.shutdown(std::time::Duration::from_secs(1)).await;
+        manager.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -3424,7 +3427,7 @@ fn custom_parent_mode_is_admitted_by_managed_child() {
                 .is_ok()
         );
         gate.release(1);
-        manager.shutdown(std::time::Duration::from_secs(1)).await;
+        manager.shutdown(COMPLETION_TIMEOUT).await;
     });
 }
 
@@ -3519,7 +3522,7 @@ fn backend_poll_holds_physical_permit_while_suspension_races() {
         ));
         let permit = manager.0.limiter.acquire_arc().await;
         drop(permit);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -3740,7 +3743,7 @@ fn completed_waiter_observes_ownership_during_backend_poll() {
         owned.await;
 
         root.actor().unwrap().shutdown();
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -3834,7 +3837,7 @@ fn cancellation_wakes_pending_managed_execution_and_runs_cleanup() {
         let permit = manager.0.limiter.acquire_arc().await;
         drop(permit);
         root.actor().unwrap().shutdown();
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -3884,7 +3887,7 @@ fn dropping_pending_managed_execution_closes_lease_and_releases_permit() {
         );
         let permit = manager.0.limiter.acquire_arc().await;
         drop(permit);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -3937,7 +3940,7 @@ fn child_spawn_inherits_running_turn_cwd_not_later_config() {
         gate.release(1);
         assert!(
             manager
-                .shutdown(std::time::Duration::from_secs(1))
+                .shutdown(COMPLETION_TIMEOUT)
                 .await
                 .timed_out
                 .is_empty()
@@ -3987,7 +3990,7 @@ fn root_and_nested_children_use_one_factory() {
     assert_eq!(grandchild_node.depth, 2);
     gate.release(1);
     child_gate.release(1);
-    let shutdown = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let shutdown = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(shutdown.timed_out.is_empty());
 }
 
@@ -4055,7 +4058,7 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
         projection.history_snapshot().epoch,
         snapshot.histories[&id].epoch
     );
-    smol::block_on(manager.shutdown(Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert_eq!(
         manager.journal().agent(id).unwrap().lifecycle,
         StoredAgentLifecycle::Open
@@ -4078,7 +4081,7 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
     assert_eq!(journal.agent(id).unwrap().created_seq, created);
     assert!(reopened.seq > snapshot.seq);
     reopened.apply_to(&mut session).unwrap();
-    smol::block_on(restored.shutdown(Duration::from_secs(1)));
+    smol::block_on(restored.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4543,7 +4546,7 @@ fn child_graph_metadata_is_persisted_and_explicit_close_is_durable() {
         Err(JournalError::StaleCheckpoint)
     ));
     gate.release(1);
-    smol::block_on(manager.shutdown(Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4626,7 +4629,7 @@ fn failed_root_factory_leaves_no_durable_agent_or_history() {
         }),
     )
     .unwrap();
-    smol::block_on(manager.shutdown(Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4664,7 +4667,7 @@ fn unresolved_root_config_fails_without_publishing_agent_or_history() {
         }),
     )
     .unwrap();
-    smol::block_on(manager.shutdown(Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4678,7 +4681,7 @@ fn duplicate_root_is_rejected_without_mutating_graph() {
     assert_eq!(error, ManagerError::DuplicateRoot);
     assert_eq!(manager.snapshot().len(), 1);
     assert_eq!(manager.root_id().unwrap(), root.id());
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4695,7 +4698,7 @@ fn wrong_manager_capability_is_rejected() {
     .unwrap_err();
     assert_eq!(error, ManagerError::WrongManager);
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4723,7 +4726,7 @@ fn retained_context_clone_cannot_spawn_after_guard_drop() {
     ))
     .unwrap_err();
     assert!(matches!(error, ManagerError::InactiveTurn { .. }));
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -4792,7 +4795,7 @@ fn panicking_child_factory_restores_capacity() {
     child.close_subtree().unwrap();
     drop(current);
     drop(gate);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test_case(false, false; "suspend")]
@@ -5008,7 +5011,7 @@ fn close_owns_runner_when_reserved_root_factory_succeeds() {
     ));
     assert!(manager.lookup(root_id).is_err());
     smol::block_on(yield_until(|| manager.runner_finished(root_id).unwrap()));
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.joined.is_empty());
     assert!(report.timed_out.is_empty());
     assert!(manager.runner_finished(root_id).unwrap());
@@ -5037,7 +5040,7 @@ fn shutdown_excludes_finished_child_runner_and_preserves_retained_node() {
     assert!(manager.lock_graph().nodes[&child.id()].task.is_none());
     gate.release(1);
 
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 
     assert_eq!(report.joined, vec![root.id()]);
     assert!(report.timed_out.is_empty());
@@ -5124,7 +5127,7 @@ fn idle_spawn_ignores_active_and_child_limits_but_enforces_depth() {
     assert_eq!(manager.snapshot().len(), 3);
     child_gate.release(1);
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test_case(33, None; "thirty_three_completed_children")]
@@ -5236,7 +5239,7 @@ fn retained_agent_limit_is_atomic() {
     assert_eq!(error, ManagerError::RetentionLimit { max: 2 });
     assert_eq!(manager.snapshot().len(), 2);
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -5295,7 +5298,7 @@ fn closing_idle_child_retains_identity_quota_until_retired() {
         GraphLifecycle::Live
     );
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -5325,7 +5328,7 @@ fn closing_descendants_does_not_resurrect_closed_tombstones() {
     );
     assert_eq!(manager.lock_graph().revision, revision);
     gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -5364,7 +5367,7 @@ fn direct_actor_close_retains_identity_quota_when_runner_finishes() {
     assert_eq!(manager.lookup(child.id()).unwrap().id(), child.id());
 
     gate.release(1);
-    smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
 }
 
 #[test]
@@ -5454,7 +5457,7 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         );
 
         root_gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -5522,7 +5525,7 @@ fn managed_child_cancelled_while_waiting_for_permit_never_enters_backend() {
         );
         assert!(backend_entered_rx.try_recv().is_err());
         root_gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -5601,7 +5604,7 @@ fn cancel_agent_is_reusable_and_isolates_siblings() {
         manager.cancel_agent(second.id()).unwrap();
         assert!(matches!(second_wait.await, TurnOutcome::Cancelled { .. }));
         root_gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -5648,7 +5651,7 @@ fn cancel_subtree_marks_reserved_descendant_and_preserves_reuse() {
     ));
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -5789,7 +5792,7 @@ fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
     assert!(snapshot.actor.is_some());
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -5832,7 +5835,7 @@ fn close_descendants_rejects_reserved_child_and_preserves_root() {
     assert!(root.actor().is_ok());
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -5900,7 +5903,7 @@ fn reserved_cancellation_precedes_live_publication() {
     ));
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -5925,9 +5928,9 @@ fn descendant_preflight_rejects_before_suspension() {
     drop(state);
 
     gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
-    let report = smol::block_on(other.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(other.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -5972,11 +5975,9 @@ fn unauthorized_descendant_wait_does_not_cancel_child_turn() {
         assert!(matches!(pending.await, TurnOutcome::Completed { .. }));
         root_gate.release(1);
         wrong_gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
-        let report = wrong_manager
-            .shutdown(std::time::Duration::from_secs(1))
-            .await;
+        let report = wrong_manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -6035,7 +6036,7 @@ fn descendant_wait_rejects_ticket_from_another_actor_without_suspending() {
         root_gate.release(1);
         assert!(
             manager
-                .shutdown(std::time::Duration::from_secs(1))
+                .shutdown(COMPLETION_TIMEOUT)
                 .await
                 .timed_out
                 .is_empty()
@@ -6410,7 +6411,8 @@ fn managed_observation_waits_for_a_closing_child(exact: bool) {
 fn managed_observation_preserves_child_on_timeout_or_drop(drop_wait: bool) {
     smol::block_on(async {
         const CHILD_CORRELATION: &str = "observed-child";
-        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+        /// Only guards against hangs; generous so a loaded runner cannot trip it.
+        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
         let (manager, root, current, root_gate) = active_root(AgentLimits::default());
         assert!(current.manager().same_manager(&manager));
         assert_eq!(current.agent_ref().unwrap().id(), root.id());
@@ -6619,7 +6621,7 @@ fn parent_waiting_for_child_yields_permit() {
         assert_eq!(outcome.agent_id(), child.id());
 
         root_gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -6689,7 +6691,7 @@ fn parent_cancellation_seals_descendant_wait_registration() {
         TurnOutcome::Completed { .. }
     ));
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(std::time::Duration::from_secs(1)));
+    let report = smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
     assert!(report.timed_out.is_empty());
 }
 
@@ -6798,7 +6800,7 @@ fn parent_cancellation_while_suspended_retires_wait_and_releases_permit() {
         let permit = manager.0.limiter.acquire_arc().await;
         drop(permit);
         child.close_subtree().unwrap();
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -6914,7 +6916,7 @@ fn two_child_waits_share_one_parent_suspension() {
         }
 
         root_gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }
@@ -6998,7 +7000,7 @@ fn active_turns_never_exceed_manager_limit() {
         gate.release(1);
         child_rx.recv_async().await.unwrap();
         gate.release(1);
-        let report = manager.shutdown(std::time::Duration::from_secs(1)).await;
+        let report = manager.shutdown(COMPLETION_TIMEOUT).await;
         assert!(report.timed_out.is_empty());
     });
 }

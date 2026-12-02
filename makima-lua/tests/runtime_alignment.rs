@@ -33,7 +33,8 @@ use serde_json::{Value, json};
 
 mod common;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const INITIAL: &str = "alignment initial";
 const STEERING: &str = "alignment steering";
 const USER_INTERRUPT_PREFIX: &str = "<user-interrupt>\n";

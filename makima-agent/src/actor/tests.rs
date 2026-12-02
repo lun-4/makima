@@ -50,7 +50,8 @@ use crate::types::{
 use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, SharedMessages};
 use std::borrow::Cow;
 
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
 const COMPACTED: &str = "compacted summary";

@@ -813,7 +813,8 @@ mod tests {
     const TRAILER: &str = "Exit code: 3";
     const REDACTED_TRAILER: &str = "[redacted]";
     const CREATE_ERROR: &str = "disk full";
-    const GATE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const GATE_TIMEOUT: Duration = Duration::from_secs(30);
     const QUOTA_THREADS: usize = 8;
     const QUOTA_BODY_BYTES: usize = 1024;
     const QUOTA_WRITES: usize = 3;

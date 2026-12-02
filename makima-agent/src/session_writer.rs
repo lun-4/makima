@@ -928,7 +928,8 @@ mod tests {
     use test_case::test_case;
 
     const DISK_FULL: i32 = libc::ENOSPC;
-    const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
     const TEST_STALL_AFTER: Duration = Duration::from_millis(50);
 
     fn output(id: &str) -> Record {

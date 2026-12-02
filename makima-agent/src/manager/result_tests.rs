@@ -29,7 +29,8 @@ use test_case::test_case;
 
 const MODEL: &str = "test/model";
 const HISTORY_TEXT: &str = "retained conversation";
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const POP_GATE_TIMEOUT: &str = "turn did not reach the pop gate";
 #[cfg(unix)]
 const REPLACEMENT: &str = "replacement";

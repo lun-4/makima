@@ -554,7 +554,8 @@ mod tests {
     const CALLBACK_GATE: &str = "/callback-gate";
     const STALE_REJECTED: &str = "stale callback rejected";
     const FRESH_CLOSED: &str = "fresh callback closed replacement";
-    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct CallbackTarget(TrustedTarget);
 

@@ -2787,7 +2787,8 @@ pub(crate) mod tests {
     use std::time::Duration;
     use test_case::test_case;
 
-    const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
     const YOLO_PUBLICATION_TIMEOUT: &str =
         "YOLO publication or following policy commit did not complete";
     const FAST_TOGGLE_TIMEOUT: &str = "pending fast toggle did not complete publication";

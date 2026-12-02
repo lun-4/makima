@@ -2632,6 +2632,9 @@ mod tests {
 
     use super::*;
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
     #[test_case::test_case("{}", Some(json!([])); "empty_table")]
     #[test_case::test_case("{{ name = 'read' }}", Some(json!([{ "name": "read" }])); "sequence")]
     #[test_case::test_case("{ name = 'read' }", None; "map_rejected")]
@@ -3187,7 +3190,7 @@ mod tests {
                 matches!(&result.outcome, TurnOutcome::Failed { failure, .. }
                 if failure.diagnostic == MANAGED_POLICY_MISSING_ERR)
             );
-            manager.shutdown(Duration::from_secs(1)).await;
+            manager.shutdown(HANG_GUARD).await;
         });
     }
 

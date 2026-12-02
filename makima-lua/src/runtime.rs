@@ -1660,7 +1660,8 @@ pub(crate) fn with_task_bufs<R>(lua: &Lua, f: impl FnOnce(&mut BufferStore) -> R
 /// A working wake lands in microseconds, so this is only about failing in
 /// seconds instead of parking until nextest gives up on the suite.
 #[cfg(test)]
-const TEST_WAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TEST_WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const TEST_WAKE_TIMEOUT_MSG: &str = "timed out waiting for a cancelled task to wake";
 
@@ -7506,7 +7507,7 @@ mod tests {
 
     /// Generous vs the expected kill (one poll plus [`KILL_GRACE`]); only a
     /// broken watchdog gets here.
-    const WATCHDOG_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    const WATCHDOG_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     const JIT_DEADLINE: Duration = Duration::from_millis(20);
 
@@ -8300,7 +8301,7 @@ mod tests {
 
     #[test]
     fn runaway_splash_render_is_killed_and_lua_recovers() {
-        const COMPLETION_BOUND: Duration = Duration::from_secs(2);
+        const ELAPSED_CEILING: Duration = Duration::from_secs(2);
         const GLYPHS: &str = "recovered";
 
         let (tx, rx) = flume::bounded(1);
@@ -8341,13 +8342,13 @@ mod tests {
         });
 
         let (runaway_frame, elapsed, operation, recovered_frame) = rx
-            .recv_timeout(COMPLETION_BOUND)
+            .recv_timeout(WATCHDOG_TEST_TIMEOUT)
             .expect("runaway splash render monopolized the Lua thread");
         assert!(
             matches!(runaway_frame, SplashPull::Unknown),
             "an overrun must ask for a retry, not report a dead renderer"
         );
-        assert!(elapsed < COMPLETION_BOUND);
+        assert!(elapsed < ELAPSED_CEILING);
         assert_eq!(operation, 42);
         assert_eq!(recovered_frame.frame().unwrap().rows[0].glyphs, GLYPHS);
     }

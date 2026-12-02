@@ -3004,7 +3004,10 @@ mod tests {
 
     use async_lock::RwLockReadGuardArc;
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const CHILD_POST: &str = "child update";
 
     #[test_case(false; "retained_draft")]
@@ -4012,7 +4015,7 @@ mod tests {
                     }
                 },
                 async {
-                    smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                    smol::Timer::after(HANG_GUARD).await;
                     panic!("failed conversion still blocks the journal");
                 },
             )

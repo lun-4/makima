@@ -11,7 +11,8 @@ use crate::spec::{MALFORMED_MODEL_OPTIONS, MIXED_QUOTED_MODEL_SYNTAX, MODEL_OPTI
 use makima_domain::{MODEL_FAST_KEY, MODEL_THINKING_KEY, ModelSelectionError, parse_thinking};
 use test_case::test_case;
 
-const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const UNKNOWN_OPTION_KEY: &str = "unknown";
 
 struct OutcomeBehavior(CommandOutcome);

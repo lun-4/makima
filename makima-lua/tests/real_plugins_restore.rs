@@ -204,8 +204,10 @@ makima.api.register_command({
     end,
 })
 "#;
-const MANAGED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-const MANAGED_BASH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const MANAGED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const MANAGED_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 const CLASSIFIER_TOOL_USE_ID: &str = "classifier_tool_use_id";
 const CLASSIFIER_TOOL_NAME: &str = "classifier_verdict";
 const AUTO_MODE_DENIED: &str = "command denied by auto-mode: ";

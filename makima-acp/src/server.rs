@@ -2468,7 +2468,8 @@ mod tests {
     const SAVED_PLAN_CONTENT: &str = "saved legacy plan content";
 
     const THINKING_MODEL_ID: &str = "acp-load-thinker";
-    const PRIMARY_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const PRIMARY_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const LIFECYCLE_STRESS_ITERATIONS: usize = 64;
     const SPAWN_TEST_SPEC: &str = "acp-test/acp-end-turn-test";
     const DISCOVERY_PROVIDER: &str = "acp-test";
@@ -6756,9 +6757,7 @@ mod tests {
             })
             .unwrap();
 
-        let update = out_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap();
+        let update = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
         assert_eq!(update["params"]["update"]["sessionUpdate"], "usage_update");
         assert_eq!(
             update["params"]["update"]["cost"]["amount"],

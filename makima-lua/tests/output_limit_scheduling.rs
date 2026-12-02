@@ -19,7 +19,8 @@ use makima_lua::{PluginHost, UiAction};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-const WATCHDOG: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const WATCHDOG: Duration = Duration::from_secs(30);
 const FINALIZATION_TIMEOUT: Duration = Duration::from_secs(1);
 const BODY: &str = "first\nsecond\nthird\nfourth";
 const OTHER_BODY: &str = "other\nsecond\nthird\nfourth";

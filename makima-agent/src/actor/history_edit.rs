@@ -243,6 +243,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use arc_swap::ArcSwap;
     use futures_lite::future;
@@ -269,6 +270,8 @@ mod tests {
         AgentId, AgentInput, AgentMode, DoneReason, TurnCancellationReason, TurnId, TurnOutcome,
     };
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
     const CHECKPOINT_ERROR: &str = "checkpoint unavailable";
 
     fn idle_actor(messages: Vec<Message>) -> (AgentActorHandle, smol::Task<()>) {
@@ -426,8 +429,6 @@ mod tests {
     #[test_case(true, true; "approval_state_cancelled")]
     fn prepared_state_edit_matches_atomic_publication(with_edit: bool, cancel: bool) {
         smol::block_on(async {
-            use std::time::Duration;
-
             use crate::{
                 AgentManagerHandle, ModeDef, StateScope, StateSlotSpec, journal::SessionJournal,
             };
@@ -585,7 +586,7 @@ mod tests {
                 &before_history.messages
             ));
             assert!(observer.try_recv().is_err());
-            manager.shutdown(Duration::from_secs(5)).await;
+            manager.shutdown(HANG_GUARD).await;
         });
     }
 
@@ -659,7 +660,7 @@ mod tests {
                 record.change,
                 StateChange::Turn { .. } | StateChange::Delivery { .. }
             )));
-            manager.shutdown(std::time::Duration::from_secs(5)).await;
+            manager.shutdown(HANG_GUARD).await;
         });
     }
 
@@ -738,7 +739,7 @@ mod tests {
             }
             slot.set(&root.state_access(), Value::Bool(false), None)
                 .unwrap();
-            manager.shutdown(std::time::Duration::from_secs(5)).await;
+            manager.shutdown(HANG_GUARD).await;
         });
     }
 

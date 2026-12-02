@@ -364,7 +364,8 @@ mod tests {
     use crate::plugin_permissions::PluginPermissions;
     use crate::runtime::TaskScope;
 
-    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(30);
     const SHORT_IDLE_SECS: f64 = 0.2;
     const CHUNKED_HEAD: &[u8] =
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: a\r\nX-Test: b\r\n\r\n";
