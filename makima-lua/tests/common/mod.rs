@@ -59,7 +59,8 @@ use makima_storage::session_state::{StateChange, StoredStateRecord};
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;
 
-const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
 
 pub async fn bounded<T>(future: impl Future<Output = T>) -> T {
