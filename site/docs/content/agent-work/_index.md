@@ -37,7 +37,7 @@ If a write fails, the terminal UI shows an unsaved warning. Makima keeps the rec
 
 ## Rewind
 
-In the terminal UI, `Esc Esc` opens the rewind picker in any idle agent's chat, including a subagent chat. If the viewed agent is running, `Esc Esc` [cancels its active work](#cancellation) instead.
+In the terminal UI, `Esc Esc` opens the rewind picker in any idle agent's chat, including a subagent chat. If the viewed agent is running, `Esc Esc` [cancels its active work](#cancellation) instead. Prompts are listed newest first, with Back to planning session at the end.
 
 - Current context lists user turns in the viewed agent's current conversation. Selecting a prompt rewinds the conversation to just before that prompt and returns the prompt to the input box.
 - Rewound lists the viewed agent's prompts outside its current context, including prompts from cut-off branches and from before compaction. Selecting one returns to that branch of the conversation.

@@ -1,4 +1,6 @@
-use super::rewind::{PLANNING_WARNING, REWIND_WARNING, RewindEntry};
+use super::rewind::{
+    PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
+};
 use super::*;
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
@@ -20,6 +22,7 @@ use makima_agent::headless::{
 };
 use makima_agent::journal::{JournalCommit, SessionJournal};
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
+use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
 use makima_agent::session_recovery::{OpenModel, SessionSource, open_session};
 use makima_agent::session_writer::SessionWriter;
@@ -45,7 +48,7 @@ use makima_providers::{
     RequestDelivery, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     ThinkingSupport, TokenUsage,
 };
-use makima_storage::id::SessionRef;
+use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
@@ -5176,6 +5179,41 @@ fn double_esc_idle_without_runtime_reports_unavailable() {
     assert!(actions.is_empty());
     assert!(!app.rewind_picker.is_open());
     assert!(!app.rewind_pending);
+}
+
+#[test]
+fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
+    const OLDEST: &str = "oldest prompt";
+    const CUT: &str = "cut prompt";
+    const NEWEST: &str = "newest prompt";
+    let prompt = |text: &str, cut_off: bool| RewindTarget {
+        id: RewindTargetId::Message(MakimaId::generate()),
+        prompt: Some(Message::user(text.into())),
+        cut_off,
+    };
+    let targets = [
+        prompt(OLDEST, false),
+        prompt(CUT, true),
+        prompt(NEWEST, false),
+        RewindTarget {
+            id: RewindTargetId::PlanningSession,
+            prompt: None,
+            cut_off: false,
+        },
+    ];
+    let order: Vec<_> = rewind_entries(&targets)
+        .into_iter()
+        .map(|entry| (entry.index, entry.label, entry.planning))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (2, NEWEST.to_owned(), false),
+            (1, CUT.to_owned(), false),
+            (0, OLDEST.to_owned(), false),
+            (3, PLANNING_LABEL.to_owned(), true),
+        ]
+    );
 }
 
 #[test]
