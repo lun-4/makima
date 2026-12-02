@@ -6,113 +6,74 @@ disable-model-invocation: true
 
 # Releasing makima
 
-All commands run from the repo root. Releases are tagged on the fork's
-`origin` (`lun-4/makima`). Pushing a `v*` tag triggers
+Run everything from the repo root. The work is done by
+`.agents/skills/makima-release/scripts/release.sh`, called `release.sh` below.
+It never pushes. Pushing a `v*` tag to `origin` (`lun-4/makima`) triggers
 `.github/workflows/release.yml`, which builds the binaries and publishes the
-GitHub release with generated notes, so nothing else is needed after the push.
+GitHub release with generated notes.
 
 ## 1. Pick the version
 
 If the user did not name the version, ask with the question tool before
-touching anything. Offer the next patch and the next minor based on the
-latest fork tag (`git ls-remote --tags origin 'v*' | sort -V -t/ -k3 | tail -3`),
-recommending the minor.
+running anything. Offer the next patch and the next minor based on the latest
+fork tag (`git ls-remote --tags origin 'v*' | sort -V -t/ -k3 | tail -3`),
+recommending the minor. `X.Y.Z` below is the chosen version.
 
-Below, `X.Y.Z` is the chosen version.
+## 2. Branch
 
-## 2. Check the starting point
+The release commit goes on top of the latest `origin/mistress`. The user
+usually creates a `luna.release-XYZ` branch first; if they are still on
+`mistress`, create one from `origin/mistress`.
 
-```sh
-git fetch origin --tags
-git status -sb
-git log --oneline -1 origin/mistress
-git log --oneline -1 HEAD
-```
-
-- The release commit goes on top of the latest `origin/mistress`. If HEAD is
-  behind it, stop and tell the user instead of rebasing their branch.
-- The user usually creates a `luna.release-XYZ` branch first. If they are
-  still on `mistress`, create one.
-- `git ls-remote --tags origin vX.Y.Z` must be empty. If the tag is already on
-  origin, stop: never move a published tag.
-- Local tags may collide with upstream tontinton/maki tags (v0.6.x etc. come
-  from `git fetch upstream --tags`). Check with
-  `git tag -l vX.Y.Z` and `git log -1 --format='%h %s' vX.Y.Z`. If the tag
-  exists locally but not on origin, it belongs to upstream: delete it locally
-  with `git tag -d vX.Y.Z` and mention it in the summary.
-
-## 3. Bump the version
-
-The binary reports `[workspace.package] version`, not the tag, so forgetting
-this step ships a binary with the old version.
-
-1. `Cargo.toml`: set `version = "X.Y.Z"` under `[workspace.package]`.
-2. `makima-ui/src/splash_golden.txt`: row 0 holds `v<version>`, one cell per
-   line in `x,0 <glyph>` form, right-aligned so the last char sits at `x=78`
-   (`v0.6.0` uses x=73..78). Replace those lines with the new string. If the
-   length changes, add or drop cells so it still ends at x=78, keeping the
-   lines sorted by x. Otherwise `test_splash_lua_matches_rust_golden` fails.
-3. `site/docs/content/quick-start/_index.md`: update the `--tag vX.Y.Z` example.
-4. Refresh the lockfile: `cargo update --workspace --offline`.
-5. Look for leftovers: `git grep -n '<old version>' -- ':!Cargo.lock' ':!patches'`.
-   Hits in third-party dependency versions are fine.
-
-`git diff Cargo.lock` must show only the workspace crates' versions changing.
-If dependencies moved, revert the lockfile and run the update again with
-`--offline`.
-
-## 4. Validate
-
-Run the full CI on the build box (see `AGENTS.local.md`):
+## 3. Run it
 
 ```sh
-.ssh/remote-ci.sh
+.agents/skills/makima-release/scripts/release.sh X.Y.Z
 ```
 
-Then confirm the binary version. Copy the script to a temp file, swap the
-final `just ci` for the release build, and run the copy:
+This runs the three phases below in order and stops at the first failure.
+Each phase can be run on its own as `release.sh <phase> X.Y.Z`:
 
-```sh
-sed 's#-- just ci$#-- sh -c "cargo build --release -p makima \&\& \\$CARGO_TARGET_DIR/release/makima --version"#' \
-  .ssh/remote-ci.sh > /tmp/remote-release.sh
-bash /tmp/remote-release.sh
-```
+- `bump`: checks that tracked files are clean, HEAD contains
+  `origin/mistress`, you are not on `mistress`, and the tag is not on origin
+  or local. Then it updates the `[workspace.package]` version, the version
+  cells in `makima-ui/src/splash_golden.txt`, the `--tag` example in the
+  quick-start docs, and `Cargo.lock`. It fails if the lockfile moves any
+  dependency, and lists other mentions of the old version to review.
+- `verify [recipe...]`: runs the recipes (default `ci`) plus a release build
+  on the build box through `.ssh/remote-ci.sh`, and checks that
+  `makima --version` prints `makima X.Y.Z`. It prints the log path.
+- `tag`: commits only the release files as "Bump version to X.Y.Z" and
+  creates the annotated tag `vX.Y.Z`. Untracked local state stays out.
 
-It must print `makima X.Y.Z`.
+## When it stops
 
-- If one `just ci` step fails for a reason unrelated to the bump (for example,
-  a broken Python on the build box failing `pylint`), run the remaining steps
-  the same way, chaining separate recipes:
-  `just test && just gen-docs-check && just machete`. Never write
-  `just test gen-docs-check`, because `just` passes the extra recipe names to
-  `test` as test filters, and then nothing runs.
-- Report every skipped or environment-failed step in the summary.
+- **Local tag exists but not on origin**: often an upstream tontinton/maki
+  tag pulled in by `git fetch upstream --tags`. Check the commit it prints.
+  If it is upstream's, `git tag -d vX.Y.Z` and rerun. If it is our own
+  unpushed release, ask the user.
+- **HEAD does not contain origin/mistress**: tell the user. Do not rebase
+  their branch for them.
+- **Verify fails on a step unrelated to the bump** (for example, a broken
+  Python on the build box failing `pylint`): read the log, then rerun the
+  other steps and continue:
 
-## 5. Commit and tag
+  ```sh
+  .agents/skills/makima-release/scripts/release.sh verify X.Y.Z fmt-check lint test gen-docs-check machete
+  .agents/skills/makima-release/scripts/release.sh tag X.Y.Z
+  ```
 
-```sh
-git add Cargo.toml Cargo.lock makima-ui/src/splash_golden.txt site/docs/content/quick-start/_index.md
-git commit -m "Bump version to X.Y.Z"
-git tag -a vX.Y.Z -m "vX.Y.Z"
-```
+  Report the skipped step to the user.
+- **Failure after bump**: the edits stay in the worktree. Fix and continue
+  with `verify`/`tag`, or reset with `git checkout -- .` and start again.
 
-Stage only the release files. The worktree often has untracked local state
-(`.agents/`, `.makima/`, drafts) that must not be committed.
+## 4. Publish (only when the user says so)
 
-## 6. Publish (only when the user says so)
-
-Do not push without explicit permission. Give the user these commands:
-
-```sh
-git push origin luna.release-XYZ   # then merge into mistress (PR or direct)
-git push origin vX.Y.Z             # triggers release.yml
-```
-
-Push the tag only after the commit has reached `mistress`, so the released
-commit is on the main branch.
+Give the user the push commands the script prints. Push the tag only after the
+commit is on `mistress`, so the release is on the main branch.
 
 ## Summary to the user
 
-Include the commit hash and its parent, the files changed, the validation
-results including the `--version` output, any local tag you deleted, and the
-push commands that are still pending.
+Include the commit hash and its parent, the validation results including the
+`--version` output, any local tag you deleted, skipped CI steps, and the push
+commands that are still pending.
