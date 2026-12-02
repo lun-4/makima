@@ -9,6 +9,7 @@
 //! `Request` RPCs on `EventHandle` (see `collect_completion_items` /
 //! `expand_references`), never touching `Lua` directly.
 
+use makima_domain::LockExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -119,11 +120,7 @@ fn register_completion_source(
             .app_data_mut::<CompletionStore>()
             .ok_or_else(|| mlua::Error::runtime("completion store not available"))?;
         if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-                .insert(prefix, get_items);
+            pending.lock_unpoisoned().0.insert(prefix, get_items);
         } else {
             store.0.entry(plugin).or_default().insert(prefix, get_items);
         }
@@ -167,11 +164,7 @@ fn register_expander(
             .app_data_mut::<ExpanderStore>()
             .ok_or_else(|| mlua::Error::runtime("expander store not available"))?;
         if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-                .insert(prefix, f);
+            pending.lock_unpoisoned().0.insert(prefix, f);
         } else {
             store.0.entry(plugin).or_default().insert(prefix, f);
         }
@@ -291,6 +284,13 @@ fn raw_token_end(text: &str, start: usize, limit: usize) -> usize {
     end
 }
 
+/// Matches the drive prefix of an absolute Windows path.
+fn is_drive_letter(text: &str, start: usize, colon: usize) -> bool {
+    colon == start + 2
+        && text.as_bytes()[start + 1].is_ascii_alphabetic()
+        && text[colon + 1..].starts_with(&['/', '\\'][..])
+}
+
 /// Scan one token with `limit` as the exclusive visible end. Passing the full
 /// text makes this the submit scanner; passing a cursor byte makes it the
 /// completion scanner for the same state machine.
@@ -317,6 +317,7 @@ fn scan_at_token(text: &str, start: usize, limit: usize) -> Option<ScannedAtToke
             cursor += c.len_utf8();
         }
         match colon {
+            Some(colon) if is_drive_letter(text, start, colon) => (None, start + 1, None),
             Some(colon) => {
                 let value_start = colon + 1;
                 let quote = text[value_start..limit]
@@ -1062,6 +1063,25 @@ mod tests {
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].prefix, "skill");
         assert_eq!(tokens[0].value, " ");
+    }
+
+    #[test]
+    fn a_drive_path_survives_active_at_token() {
+        let path = r"C:\Users\me\Temp\note";
+        let text = format!("read @{path}");
+        let token = active_at_token(&text, text.len()).unwrap();
+        assert_eq!(token.prefix, "");
+        assert_eq!(token.value, path);
+    }
+
+    #[test]
+    fn a_drive_letter_is_a_file_reference_not_a_tag_prefix() {
+        for text in [r"open @C:\Users\me\notes.md", "open @C:/Users/me/notes.md"] {
+            let tokens = parse_at_tokens(text);
+            assert_eq!(tokens.len(), 1, "{text}");
+            assert_eq!(tokens[0].prefix, "", "{text}");
+            assert!(tokens[0].value.starts_with("C:"), "{text}");
+        }
     }
 
     #[test]

@@ -3,9 +3,10 @@
 //! Resolution reads descriptors held here and never calls into a backend, so
 //! it stays cheap enough for the UI thread.
 
+use makima_domain::RwLockExt;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use makima_config::ModelPolicy;
@@ -111,7 +112,7 @@ impl Entry {
     }
 
     fn models(&self) -> Arc<[ModelInfo]> {
-        Arc::clone(&self.models.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.models.read_unpoisoned())
     }
 
     /// The descriptor whose id is the longest prefix of {model_id}, as the
@@ -319,7 +320,7 @@ impl ProviderRegistry {
         let entry = &self.entries[self.positions[&provider]].1;
         let warnings = match result {
             Ok(models) => {
-                *entry.models.write().unwrap_or_else(PoisonError::into_inner) = models.into();
+                *entry.models.write_unpoisoned() = models.into();
                 Vec::new()
             }
             Err(error) => {
@@ -351,6 +352,7 @@ mod tests {
     const STRONG: &str = "strong";
     const STRONG_FIRST: &str = "strong-first";
     const STRONG_SECOND: &str = "strong-second";
+    const OVERRIDE_HOLDER: &str = "override-holder";
     const WEAK: &str = "weak-only";
     const DISCOVERED: &str = "discovered";
     const CONTEXT_WINDOW: u32 = 42_000;
@@ -495,15 +497,18 @@ mod tests {
     fn first_descriptor_is_tier_default_and_override_wins() {
         let (registry, _) = registry_with(FAKE, None);
         let first = format!("{FAKE}/{STRONG_FIRST}");
-        let second = format!("{FAKE}/{STRONG_SECOND}");
+        // Tier overrides are process-global, so the assigned model must be one
+        // no other test resolves, or a test running beside this one would see
+        // its declared tier replaced.
+        let claimed = format!("{FAKE}/{OVERRIDE_HOLDER}");
         assert_eq!(registry.spec_for_tier(FAKE, ModelTier::Strong), Some(first));
 
         let state = tempfile::tempdir().unwrap();
         let dir = makima_storage::StateDir::from_path(state.path().to_path_buf());
-        model_registry::set_and_persist(second.clone(), ModelTier::Compaction, &dir);
+        model_registry::set_and_persist(claimed.clone(), ModelTier::Compaction, &dir);
         let compaction = registry.spec_for_tier(FAKE, ModelTier::Compaction);
-        model_registry::unset_and_persist(&second, ModelTier::Compaction, &dir);
-        assert_eq!(compaction, Some(second));
+        model_registry::unset_and_persist(&claimed, ModelTier::Compaction, &dir);
+        assert_eq!(compaction, Some(claimed));
     }
 
     #[test_case(&[], STRONG_FIRST ; "default when allowed")]

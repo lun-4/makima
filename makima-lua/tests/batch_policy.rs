@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::test_support::{stub_ctx, stub_ctx_with};
-use makima_agent::tools::{ToolContext, ToolRegistry};
+use makima_agent::tools::{ToolContext, ToolRegistry, TurnToolBindings};
 use makima_agent::{
     AgentEvent, AgentMode, BufferSnapshot, Envelope, EventSender, SpanStyle, ToolOutput,
 };
 use makima_config::ToolOutputLines;
-use makima_lua::{KILL_GRACE, PluginHost};
+use makima_lua::PluginHost;
 use serde_json::{Value, json};
 
 const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
@@ -38,9 +38,6 @@ const BOOM_ERR: &str = "stub tool exploded";
 const PARTIAL_TOOL: &str = "partial";
 const PARTIAL_ERR: &str = "half the output [cancelled by user after 3s, output above is partial]";
 const CHILD_USAGE: &str = "12.3k↑ 456↓ $0.123";
-/// Wildly generous vs the expected kill (one poll plus one
-/// [`KILL_GRACE`]); only a watchdog that never fires gets here.
-const RUNAWAY_BUDGET_GRACES: u32 = 20;
 /// How long a `parkjob` child sits in an await that ignores the token, like a
 /// child tool mid-request. It only has to outlast the cancel that follows the
 /// first paint, and stay well inside the host's 5s abandon window.
@@ -48,9 +45,9 @@ const PARK_SECS: f32 = 2.0;
 const PAINT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Deliberately generous: no assertion here is a race against the clock,
 /// so a slow machine costs time only when a test is already failing.
-const PAINT_TIMEOUT: Duration = Duration::from_secs(5);
+const PAINT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Only a batch that never settles waits this long.
-const BATCH_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
+const BATCH_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 const SPINNER_STYLE: &str = "spinner";
 const ERROR_STYLE: &str = "tool_error";
 const SUCCESS_STYLE: &str = "tool_success";
@@ -292,7 +289,7 @@ fn runaway_child_under_cancel_still_terminates() {
 
     let outcome = batch
         .result
-        .recv_timeout(KILL_GRACE * RUNAWAY_BUDGET_GRACES)
+        .recv_timeout(BATCH_RESULT_TIMEOUT)
         .expect("a never-yielding child must be killed, not run forever");
     let expected = format!(
         "{}{}",
@@ -637,6 +634,7 @@ fn restore_snapshot_lines_opts(
     let (tx, rx) = flume::unbounded();
     handle.request_restore(
         makima_lua::RestoreItem {
+            state_target: None,
             tool: Arc::from(BATCH_TOOL),
             tool_use_id: BATCH_ID.to_owned(),
             output: output.to_owned(),
@@ -1190,6 +1188,11 @@ fn exec_batch_live(
     let event_tx = EventSender::new(tx);
     let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
     ctx.registry = Arc::clone(reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+        reg,
+        &ctx.local_tools,
+        ctx.mcp.as_ref(),
+    ));
 
     let input = json!({ "tool_calls": tool_calls });
     let inv = reg

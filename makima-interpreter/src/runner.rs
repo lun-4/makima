@@ -291,7 +291,8 @@ mod tests {
     const SMALL_MAX_MEMORY: usize = 2 * 1024 * 1024;
     const OVER_LIMIT_ALLOC: &str = "x = [0] * 10_000_000";
     const MEMORY_ERR_FRAGMENT: &str = "memory";
-    const NESTED_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const NESTED_TIMEOUT: Duration = Duration::from_secs(30);
     const NESTED_DEADLOCK: &str = "nested run deadlocked";
     const USER_ERROR_LINE: usize = 2;
 

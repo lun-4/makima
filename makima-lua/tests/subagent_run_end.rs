@@ -36,7 +36,9 @@ const PROVIDER_FAILURE: &str = "deterministic provider failure";
 const RECOVERED_REPLY: &str = "recovered on the same session";
 const FIRST_REPLY: &str = "READY";
 const SECOND_REPLY: &str = "VIOLET";
-const TURN_TIMEOUT: Duration = Duration::from_secs(2);
+const HISTORY_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PROBE_SRC: &str = r#"
 local session_holder = { sess = nil }
@@ -147,8 +149,7 @@ fn load_probe_host(ctx: &ToolContext) -> (Arc<ToolRegistry>, PluginHost) {
     )
     .unwrap();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = manager
-        .create_root(Vec::new(), None, Box::new(common::IdleRoot))
+    let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(common::idle_root())))
         .unwrap();
     let mut template = with_request_tools(&reg, ctx);
     template.registry = Arc::clone(&reg);
@@ -621,7 +622,8 @@ fn subagent_completion_surfaces_reply_to_parent() {
     // Pump the executor and drain the parent event channel until the subagent's
     // completed run surfaces its history.
     let mut found = false;
-    for _ in 0..100 {
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    while Instant::now() < deadline {
         for envelope in parent_rx.try_iter() {
             if let AgentEvent::SubagentHistory { messages, .. } = &envelope.event {
                 let has_reply = messages
@@ -636,7 +638,7 @@ fn subagent_completion_surfaces_reply_to_parent() {
         if found {
             break;
         }
-        smol::block_on(async { smol::Timer::after(std::time::Duration::from_millis(5)).await });
+        smol::block_on(async { smol::Timer::after(HISTORY_POLL_INTERVAL).await });
     }
     assert!(
         found,

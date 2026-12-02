@@ -179,21 +179,27 @@ impl Future for HeaderFuture {
 #[derive(Clone)]
 pub struct PermissionScopes {
     pub scopes: Vec<String>,
+    pub deny_scopes: Vec<String>,
     pub force_prompt: bool,
+    pub ignore_command_head_case: bool,
 }
 
 impl PermissionScopes {
     pub fn single(scope: String) -> Self {
         Self {
             scopes: vec![scope],
+            deny_scopes: Vec::new(),
             force_prompt: false,
+            ignore_command_head_case: false,
         }
     }
 
     pub fn force_prompt(scope: String) -> Self {
         Self {
             scopes: vec![scope],
+            deny_scopes: Vec::new(),
             force_prompt: true,
+            ignore_command_head_case: false,
         }
     }
 }
@@ -216,8 +222,11 @@ pub trait ToolInvocation: Send + Sync {
     /// normalized path for invocations that expose one: an advisory
     /// in-process lock, never protection for shell commands, other
     /// processes, or paths the tool mutates without declaring them.
-    fn mutable_path(&self, _ctx: &ToolContext) -> Option<PathBuf> {
-        None
+    fn mutable_path<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Option<PathBuf>, String>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
     fn permission_scopes(
         &self,
@@ -250,6 +259,10 @@ pub trait Tool: Send + Sync + 'static {
     }
     fn required_permission(&self) -> Option<Permission> {
         None
+    }
+    /// Stateless calls may be executed again after a process restart.
+    fn resumable(&self) -> bool {
+        false
     }
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError>;
 }
