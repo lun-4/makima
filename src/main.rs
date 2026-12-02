@@ -41,6 +41,7 @@ mod command_attachments {
 use clap::Parser;
 
 use cli::Cli;
+use makima_storage::defaults::flush_all;
 
 fn main() {
     // First, before anything can ask for a path: until this runs the state,
@@ -48,9 +49,19 @@ fn main() {
     // keeps a test binary out of the directories a real run reads and writes.
     makima_storage::paths::init().expect("storage paths must be initialized exactly once");
     color_eyre::install().ok();
-    if let Err(e) = cmd::dispatch(Cli::parse()) {
+    let result = cmd::dispatch(Cli::parse());
+    flush_defaults();
+    if let Err(e) = result {
         print_error(&e);
         std::process::exit(1);
+    }
+}
+
+/// Writes the defaults still pending, and says on stderr, after the terminal
+/// is restored, what could not be saved.
+pub(crate) fn flush_defaults() {
+    for unsaved in flush_all() {
+        eprintln!("Warning: {unsaved}");
     }
 }
 

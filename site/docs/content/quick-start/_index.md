@@ -95,7 +95,7 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Models.** `/model` switches mid-session. Type `@` in the input to reference a file, skill, subagent, or model inline; see [References](/docs/references/).
 - **Sessions.** `/new` starts a second session while the first keeps working in the background; `/sessions` jumps between them. Tomorrow, `makima -l` resumes where you left off, `makima sessions --json` lists stored sessions, and `makima -c` opens the session picker for this directory (or `makima -c <ID>` jumps straight in).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
-- **Cancellation.** `Esc Esc` stops the viewed agent's current work and clears its pending messages. Its subagents continue. When idle, it opens rewind instead. See [Agent work](/docs/agent-work/#cancellation).
+- `Esc Esc` [cancels active work](/docs/agent-work/#cancellation) on the viewed agent or opens its [rewind picker](/docs/agent-work/#rewind) if it is idle.
 - **Help.** `Ctrl+H` lists every keybinding, or see [Keybindings](/docs/keybindings/).
 
 Middle-click the conversation transcript to start continuous scrolling, then release the button. A marker shows the starting position. Move above it to scroll up or below it to scroll down; greater vertical distance increases speed, while the starting row and one row on either side pause scrolling. Scrolling continues when the pointer stops. Middle-click again or press Escape to stop; other key presses, paste, mouse clicks and wheel scrolling also stop it and retain their usual action. This works only in the transcript, not input fields, pickers or overlays. The terminal must report middle-clicks and pointer movement without a held button; some terminals or multiplexers paste on middle-click or do not report these events.
@@ -115,7 +115,9 @@ makima.setup({
 })
 ```
 
-Without it, Makima remembers the last model you used.
+New sessions start with the model and thinking level the main agent last changed to. That saved model wins over `default_model` as long as the model policy allows it and a provider knows it; `default_model` applies when nothing is saved yet or the saved model is unavailable.
+
+Changing the main agent's model or thinking from the TUI, an ACP client or the SDK saves both, and so does resuming a session (`-c`, the session picker, ACP `session/load`) or approving a plan into a fresh one. Switching back to a tab this run already opened saves nothing. A brand-new session's starting setup is not saved, so `always_thinking` keeps applying until you pick a level. `-m` picks the model for the sessions that run starts (in ACP, every `session/new`); a later `/new` or new tab in the TUI takes the saved model and thinking level. Changes another process saves, such as an ACP client or another terminal, reach the next new session too. Subagents and `--print` never change the defaults.
 
 ## Teach it your project
 

@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 mod common;
 use common::{CannedProvider, canned_reply, ctx_with_provider, with_request_tools};
 
-const TURN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 
 const PROBE_SRC: &str = r#"
 makima.api.register_command({
@@ -45,14 +46,13 @@ fn load_thinking_host(ctx: &mut ToolContext) -> (PluginHost, TrustedTarget) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source("thinking_policy", PROBE_SRC).unwrap();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = manager
-        .create_root_with_config(
-            Some(common::effective_config(ctx)),
-            Vec::new(),
-            None,
-            |_| Ok::<_, String>(Box::new(common::IdleRoot) as Box<dyn ActorBackend>),
-        )
-        .unwrap();
+    let root = smol::block_on(manager.create_root_with_config(
+        Some(common::effective_config(ctx)),
+        Vec::new(),
+        None,
+        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+    ))
+    .unwrap();
     ctx.execution_agent_id = Some(root.id());
     let mut template = with_request_tools(&reg, ctx);
     template.registry = Arc::clone(&reg);

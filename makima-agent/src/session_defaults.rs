@@ -1,10 +1,18 @@
-use makima_config::SessionDefaults;
-use makima_providers::Model;
-use makima_storage::sessions::{Prefs, SessionMeta};
+use std::sync::Arc;
+
+use makima_config::{ModelPolicy, SessionDefaults};
+use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
+use makima_storage::StateDir;
+use makima_storage::defaults::{DefaultsStore, SavedDefaults};
+use makima_storage::sessions::{Prefs, SessionMeta, StoredThinking};
+use tracing::warn;
+
+use crate::actor::{AgentActorHandle, EffectiveAgentConfig};
+use crate::session_coordinator::SessionCoordinatorHandle;
 
 /// The toggles a session starts on, for every frontend. A session that has
 /// spoken keeps its own; a {blank} one takes config on top of what it saved,
-/// with the saved `/thinking` preference ahead of `always_thinking`. A stored
+/// with the saved default thinking ahead of `always_thinking`. A stored
 /// thinking (off included) wins on a spoken session; one that never recorded
 /// a level falls back to the preference, then config. What {model} is known
 /// not to do starts off; a capability still undiscovered keeps the choice.
@@ -29,11 +37,156 @@ pub fn resolve(
     }
 }
 
+/// The saved default thinking as prefs, from the process-wide store, so a
+/// session opened right after a change starts on it.
+pub fn saved_prefs(storage: &StateDir) -> Prefs {
+    Prefs {
+        default_thinking: DefaultsStore::shared(storage).current().thinking,
+    }
+}
+
+/// The model a new session starts on when its invocation named none: the
+/// saved default, when the policy allows it and a provider knows it. `None`
+/// leaves the caller's fallback, as startup falls back to `default_model`.
+pub fn saved_model(
+    storage: &StateDir,
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+) -> Option<Model> {
+    let spec = DefaultsStore::shared(storage).current().model?;
+    let model = policy
+        .allows(&spec)
+        .then(|| providers.model(&spec).ok())
+        .flatten();
+    if model.is_none() {
+        warn!(spec, "saved model unavailable or disallowed, falling back");
+    }
+    model
+}
+
+fn saved_values(config: &EffectiveAgentConfig) -> SavedDefaults {
+    SavedDefaults {
+        model: Some(config.model.spec()),
+        thinking: Some(StoredThinking::from(config.thinking)),
+    }
+}
+
+/// Saves the root agent's model and thinking (off included) as the defaults
+/// for new sessions whenever a commit changes either, until the actor closes
+/// or `published` turns false (its session was replaced or retired). Another
+/// commit, like swapping the startup provider for the prepared one, saves
+/// nothing. With `save_opening` (a resumed session, or one that carries its
+/// root config in) the config it opened with is saved too. A brand-new
+/// session opens with the defaults themselves, so saving them back would only
+/// pin what config derived, like `always_thinking`. Every frontend publishes
+/// its session through here; print, which saves nothing, has no state dir.
+///
+/// Values are recorded in commit order under the actor lock and written off
+/// the executor by the store's single writer.
+pub(crate) fn follow_root(
+    storage: &StateDir,
+    root: &AgentActorHandle,
+    published: impl Fn() -> bool + Send + 'static,
+    save_opening: bool,
+) {
+    let store = DefaultsStore::shared(storage);
+    root.follow_config(move |opening| {
+        let mut last = opening.map(saved_values);
+        if save_opening && let Some(values) = &last {
+            save(
+                &store,
+                &published,
+                values.model.as_deref(),
+                values.thinking,
+                None,
+            );
+        }
+        Box::new(move |config: &EffectiveAgentConfig| {
+            if !published() {
+                return false;
+            }
+            let observed = saved_values(config);
+            match &last {
+                Some(last) => {
+                    let model = (last.model != observed.model)
+                        .then_some(observed.model.as_deref())
+                        .flatten();
+                    let thinking = (last.thinking != observed.thinking)
+                        .then_some(observed.thinking)
+                        .flatten();
+                    save(&store, &published, model, thinking, Some(&observed));
+                }
+                None if save_opening => {
+                    save(
+                        &store,
+                        &published,
+                        observed.model.as_deref(),
+                        observed.thinking,
+                        None,
+                    );
+                }
+                None => {}
+            }
+            last = Some(observed);
+            true
+        })
+    });
+}
+
+/// Saves `level` as the default thinking for a root that was just given the
+/// level it already had, which commits nothing for [`follow_root`] to see.
+/// `sequence` is [`DefaultsStore::next_sequence`] taken when the reselection
+/// happened. It records under the actor lock, ordered with the root's
+/// commits, and only while the root still has `level` and its session is
+/// published, and the store drops it when another root recorded a newer
+/// choice meanwhile, so a late call never overwrites one.
+pub fn reselect_thinking(
+    storage: &StateDir,
+    root: &AgentActorHandle,
+    coordinator: &SessionCoordinatorHandle,
+    level: ThinkingConfig,
+    sequence: u64,
+) {
+    let store = DefaultsStore::shared(storage);
+    let recorded = root.with_committed_config(|config| {
+        config.is_some_and(|config| config.thinking == level)
+            && store.record_ordered(
+                sequence,
+                || coordinator.is_published(),
+                None,
+                Some(StoredThinking::from(level)),
+            )
+    });
+    if recorded {
+        smol::unblock(move || store.persist()).detach();
+    }
+}
+
+/// Records only while `published` holds, checked under the store's own lock,
+/// so a replaced root cannot record after its replacement did, and only the
+/// fields given, so a change of one never orders the other. The fields it did
+/// not change are left as `running` has them where nothing is saved yet.
+fn save(
+    store: &Arc<DefaultsStore>,
+    published: &impl Fn() -> bool,
+    model: Option<&str>,
+    thinking: Option<StoredThinking>,
+    running: Option<&SavedDefaults>,
+) {
+    let sequence = store.next_sequence();
+    let changed = model.is_some() || thinking.is_some();
+    let seeded = changed && running.is_some_and(|running| store.seed(published, running));
+    if store.record_ordered(sequence, published, model, thinking) || seeded {
+        let store = Arc::clone(store);
+        smol::unblock(move || store.persist()).detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use makima_providers::model::{FastSupport, ThinkingSupport};
-    use makima_storage::sessions::{Effort, StoredThinking};
+    use makima_storage::sessions::Effort;
     use test_case::test_case;
 
     const SPEC: &str = "anthropic/claude-opus-5";

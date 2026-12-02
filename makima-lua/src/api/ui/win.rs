@@ -353,6 +353,10 @@ mod tests {
     use super::*;
     use crate::api::util::command::FloatConfig;
 
+    /// Only guards against hangs; generous so a loaded runner cannot trip it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    const HANG_GUARD_MS: u128 = HANG_GUARD.as_millis();
+
     fn make_channels() -> (
         flume::Sender<WinEvent>,
         flume::Receiver<WinCommand>,
@@ -431,8 +435,10 @@ mod tests {
             .unwrap();
         lua.globals().set("win", handle).unwrap();
         let got: String = smol::block_on(
-            lua.load("local ev = win:recv(1000) return ev.type .. ':' .. ev.key")
-                .eval_async(),
+            lua.load(format!(
+                "local ev = win:recv({HANG_GUARD_MS}) return ev.type .. ':' .. ev.key"
+            ))
+            .eval_async(),
         )
         .unwrap();
         assert_eq!(got, "key:enter");
@@ -445,7 +451,7 @@ mod tests {
         lua.globals().set("win", handle).unwrap();
         let ex = smol::LocalExecutor::new();
         let recv_task = ex.spawn(
-            lua.load("return win:recv(5000).type")
+            lua.load(format!("return win:recv({HANG_GUARD_MS}).type"))
                 .eval_async::<String>(),
         );
         smol::block_on(ex.run(async {

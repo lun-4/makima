@@ -40,7 +40,8 @@ const PROMPT: &str = "fix the build";
 /// for the wrong reason, and this one is only reached when something is stuck.
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_HOOK_DEADLINE: Duration = Duration::from_secs(1);
-const OUTPUT_HOOK_WATCHDOG: Duration = Duration::from_secs(20);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const OUTPUT_HOOK_WATCHDOG: Duration = Duration::from_secs(30);
 const OUTPUT_HOOK_TIMEOUT: &str = "timeout exceeded";
 const OUTPUT_HOOK_BODY: &str = "first\nsecond\nthird\nfourth";
 
@@ -1614,14 +1615,13 @@ fn slot_reload_semantics() {
 fn event_root(host: &PluginHost) -> AgentRef {
     let (template, _events, _cancel) = common::ctx_with_canned_provider();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = manager
-        .create_root_with_config(
-            Some(common::effective_config(&template)),
-            Vec::new(),
-            None,
-            |_| Ok::<_, String>(Box::new(common::IdleRoot) as Box<dyn ActorBackend>),
-        )
-        .unwrap();
+    let root = smol::block_on(manager.create_root_with_config(
+        Some(common::effective_config(&template)),
+        Vec::new(),
+        None,
+        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+    ))
+    .unwrap();
     host.event_handle().observe_agents(&manager);
     host.wait_for_worker_barrier_for_test();
     root

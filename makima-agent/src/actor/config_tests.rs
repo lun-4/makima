@@ -3,10 +3,13 @@ use std::sync::Arc;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
-    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
-    RegisteredProvider,
+    AgentError, Effort, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider, ThinkingConfig,
 };
-use makima_storage::checkpoint::CheckpointPublication;
+use makima_storage::StateDir;
+use makima_storage::checkpoint::{CheckpointPublication, CheckpointWriter, accept_all};
+use makima_storage::defaults::DefaultsStore;
+use makima_storage::id::MakimaId;
 use serde_json::Value;
 use test_case::test_case;
 
@@ -15,8 +18,13 @@ use crate::actor::{
     ActorError, ActorEvent, ConfigChange, ConfigPatch, EffectiveAgentConfig, PendingQueueEntry,
     QueueProjection,
 };
+use crate::session_coordinator::{
+    SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
+    builtin_option_definitions,
+};
+use crate::session_defaults::{follow_root, reselect_thinking};
 use crate::types::TurnCancellationReason;
-use crate::{AgentMode, CancelToken, EventSender, Instructions, TurnOutcome};
+use crate::{AgentMode, CancelToken, EventSender, Instructions, SessionMailbox, TurnOutcome};
 
 const DISCOVERY_PROVIDER: &str = "rediscovery-test";
 const DISCOVERED_MODEL_ID: &str = "rediscovered-config-known";
@@ -44,6 +52,7 @@ fn admitted_prompt_dependencies_remain_pinned() {
                     mcp_prompt: None,
                     resolved: Some(resolved_rx.clone()),
                     ready: None,
+                    context: None,
                 }));
                 snapshot
             }
@@ -1693,4 +1702,164 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
         replacement.model.context_window
     });
     assert_eq!(window, expected);
+}
+
+#[test_case(ThinkingConfig::Effort(Effort::High), false, true ; "published_root_holding_the_level")]
+#[test_case(ThinkingConfig::Effort(Effort::Low), false, false ; "root_a_newer_commit_moved_on")]
+#[test_case(ThinkingConfig::Effort(Effort::High), true, false ; "root_whose_session_was_replaced")]
+fn a_reselection_saves_only_what_the_published_root_still_holds(
+    committed: ThinkingConfig,
+    replaced: bool,
+    saved: bool,
+) {
+    smol::block_on(async {
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let mut settings = policy(false);
+        settings.thinking = committed;
+        actor
+            .initialize_config(EffectiveAgentConfig::new(settings, AgentMode::Build))
+            .unwrap();
+        let session_id = MakimaId::generate();
+        let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
+        let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
+            session_id,
+            catalog: Default::default(),
+            definitions: builtin_option_definitions(
+                "test/model",
+                [Arc::from("test/model")],
+                false,
+                false,
+                false,
+                ThinkingConfig::Off,
+            ),
+            persisted_options: Default::default(),
+            model_policy: Arc::default(),
+            checkpoint,
+            mailbox: SessionMailbox::new(session_id),
+        })
+        .unwrap();
+        if replaced {
+            coordinator.close().await.unwrap();
+        }
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        reselect_thinking(
+            &dir,
+            &actor,
+            &coordinator,
+            ThinkingConfig::Effort(Effort::High),
+            DefaultsStore::shared(&dir).next_sequence(),
+        );
+        assert_eq!(
+            DefaultsStore::shared(&dir).current().thinking.is_some(),
+            saved
+        );
+        if !replaced {
+            coordinator.close().await.unwrap();
+        }
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn a_late_reselection_never_overwrites_another_roots_newer_choice() {
+    smol::block_on(async {
+        let high = ThinkingConfig::Effort(Effort::High);
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let mut settings = policy(false);
+        settings.thinking = ThinkingConfig::Effort(Effort::Low);
+        actor
+            .initialize_config(EffectiveAgentConfig::new(settings, AgentMode::Build))
+            .unwrap();
+        let session_id = MakimaId::generate();
+        let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = accept_all();
+        let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
+            session_id,
+            catalog: Default::default(),
+            definitions: builtin_option_definitions(
+                "test/model",
+                [Arc::from("test/model")],
+                false,
+                false,
+                false,
+                ThinkingConfig::Off,
+            ),
+            persisted_options: Default::default(),
+            model_policy: Arc::default(),
+            checkpoint,
+            mailbox: SessionMailbox::new(session_id),
+        })
+        .unwrap();
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let store = DefaultsStore::shared(&dir);
+        let reselected = store.next_sequence();
+        assert!(store.record_ordered(store.next_sequence(), || true, None, Some(high.into())));
+        reselect_thinking(
+            &dir,
+            &actor,
+            &coordinator,
+            ThinkingConfig::Effort(Effort::Low),
+            reselected,
+        );
+        assert_eq!(store.current().thinking, Some(high.into()));
+        coordinator.close().await.unwrap();
+        actor.close();
+        task.await;
+    });
+}
+
+#[test]
+fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
+    smol::block_on(async {
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let high = ThinkingConfig::Effort(Effort::High);
+        let (model_root, model_task) = spawn(ScriptedBackend::new());
+        let (thinking_root, thinking_task) = spawn(ScriptedBackend::new());
+        let mut opening = Vec::new();
+        for root in [&model_root, &thinking_root] {
+            let config = EffectiveAgentConfig::new(policy(false), AgentMode::Build);
+            opening.push(Arc::clone(&config.provider));
+            root.initialize_config(config).unwrap();
+            follow_root(&dir, root, || true, false);
+        }
+        let changed_model = Model::from_spec("openai/gpt-5").unwrap();
+        model_root
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                model: Some(crate::PreparedModel {
+                    provider: Arc::clone(&opening[0]),
+                    model: changed_model.clone(),
+                }),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        thinking_root
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                thinking: Some(high),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        let store = DefaultsStore::shared(&dir);
+        store.persist().unwrap();
+        assert_eq!(
+            makima_storage::model::read_model(&dir).as_deref(),
+            Some(changed_model.spec().as_str())
+        );
+        assert_eq!(
+            makima_storage::sessions::read_prefs(&dir).default_thinking,
+            Some(high.into())
+        );
+        model_root.close();
+        thinking_root.close();
+        model_task.await;
+        thinking_task.await;
+    });
 }
