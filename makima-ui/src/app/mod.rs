@@ -26,7 +26,7 @@ use crate::AppSession;
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
-use crate::clipboard::ClipboardState;
+use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
 use crate::model_capabilities::ModelCapabilityCache;
 
@@ -126,6 +126,7 @@ pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
+const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
 /// the staleness filter skips them outright.
 pub(crate) const RESTORE_PRESENTATION: u64 = u64::MAX;
@@ -1034,6 +1035,14 @@ impl App {
         self.status_bar.flash(msg);
     }
 
+    pub(super) fn copy(&mut self, text: &str) {
+        match self.clipboard.copy_text(text) {
+            Ok(CopyResult::Noop) => {}
+            Ok(CopyResult::Copied) => self.flash(FLASH_COPIED.into()),
+            Err(error) => self.flash(format!("Copy failed: {error}")),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn flash_text(&self) -> Option<&str> {
         self.status_bar.flash_text()
@@ -1934,6 +1943,12 @@ impl App {
         if key::QUIT.matches(key) {
             self.close_command_palette();
             self.sync_file_completion();
+            // Copying lets go of the selection, so the next press clears the
+            // input and the one after quits, like it does without a selection.
+            if let Some(text) = self.input_box.take_selected_text() {
+                self.copy(&text);
+                return Some(vec![]);
+            }
             return Some(if self.input_box.is_empty() {
                 if self.focused_can_cancel() {
                     return Some(self.handle_cancel());
