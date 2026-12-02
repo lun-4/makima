@@ -25,7 +25,8 @@ use makima_agent::shell::ResolvedShell;
 use makima_agent::tools::hook::{Authority, Verdict};
 use makima_agent::tools::offload::OutputLimits;
 use makima_agent::tools::{
-    HeaderResult, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry, ToolSource,
+    Deadline, HeaderResult, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
+    ToolSource,
 };
 use makima_agent::{
     AgentId, AgentManagerHandle, AgentReactivator, AgentRef, BufferSnapshot, CurrentManagedTurn,
@@ -259,7 +260,6 @@ pub enum Request {
         generation: u64,
         input: Value,
         ctx: Box<LuaCtx>,
-        deadline: Option<Instant>,
         reply: flume::Sender<ToolCallReply>,
         live: Option<LiveCtx>,
         /// Runs on the caller's slot instead of taking one of its own.
@@ -630,7 +630,9 @@ pub(crate) struct TaskCell {
     /// sees a doomed task and cleared at every yield.
     kill_at: Cell<Option<Instant>>,
     kill_grace: Duration,
-    pub(crate) deadline: Cell<Option<Instant>>,
+    /// Shared with the call's context, so a permission prompt pauses the
+    /// budget the watchdog and [`until_abandoned`] enforce here too.
+    pub(crate) deadline: RefCell<Deadline>,
     pub(crate) deadline_secs: Cell<Option<u64>>,
     /// The model call this task serves, when it is a tool handler.
     pub(crate) call: Option<Arc<makima_agent::CallScope>>,
@@ -723,15 +725,18 @@ impl TaskCell {
             return true;
         }
         let now = Instant::now();
-        self.deadline
-            .get()
+        self.effective_deadline()
             .is_none_or(|deadline| now <= deadline || self.expire_to_background())
+    }
+
+    fn effective_deadline(&self) -> Option<Instant> {
+        self.deadline.borrow().instant()
     }
 
     /// Hands the call to the mailbox instead of timing it out. The mailbox
     /// owns the trigger from here, so `task_stop` can still end it.
     fn expire_to_background(&self) -> bool {
-        if !self.expire_background || self.deadline.get().is_none() {
+        if !self.expire_background || self.effective_deadline().is_none() {
             return false;
         }
         let Some(call) = &self.call else {
@@ -744,7 +749,7 @@ impl TaskCell {
             .ok()
             .is_some_and(|mailbox| mailbox.move_call(call.id(), MovedBy::Deadline).is_ok());
         if moved {
-            self.deadline.set(None);
+            self.deadline.take();
         }
         moved
     }
@@ -775,7 +780,7 @@ impl TaskCell {
             defer_close: Vec::new(),
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
-            deadline: Cell::new(deadline),
+            deadline: RefCell::new(Deadline::from(deadline)),
             deadline_secs: Cell::new(None),
             call: None,
             expire_background: false,
@@ -810,7 +815,7 @@ impl TaskCell {
             Some(KillReason::Cancelled)
         } else if self.call.as_ref().is_some_and(|call| call.is_moved()) {
             None
-        } else if self.deadline.get().is_some_and(|d| now > d) {
+        } else if self.effective_deadline().is_some_and(|d| now > d) {
             (!self.expire_to_background()).then_some(KillReason::Deadline)
         } else {
             None
@@ -1888,13 +1893,10 @@ impl InflightGate {
     async fn acquire_before_abandoned(
         self: &Rc<Self>,
         cancel: &CancelToken,
-        deadline: Option<Instant>,
+        deadline: &Deadline,
     ) -> Result<GateGuard, &'static str> {
         let lapsed = async {
-            match deadline {
-                Some(at) => _ = smol::Timer::at(at).await,
-                None => std::future::pending::<()>().await,
-            }
+            deadline.lapsed().await;
             HANDLER_TIMEOUT_MSG
         };
         let cancelled = async {
@@ -2273,26 +2275,25 @@ async fn until_abandoned<T>(
             // Listen before reading: a `ctx:set_deadline` landing between the
             // two wakes us instead of leaving us armed on the stale deadline.
             let changed = lock_cell(handle).deadline_changed.listen();
-            // Bound before the match: the guard would outlive the await.
-            let deadline = lock_cell(handle).deadline.get();
-            match deadline {
-                Some(dl) if dl <= Instant::now() => {
-                    let mut cell = lock_cell(handle);
-                    if cell.call.as_ref().is_some_and(|call| call.is_moved()) {
-                        cell.deadline.set(None);
-                        continue;
-                    }
-                    if cell.expire_to_background() {
-                        continue;
-                    }
-                    cell.invalidate_publications();
-                    break;
-                }
-                Some(dl) => {
-                    futures_lite::future::or(async { _ = smol::Timer::at(dl).await }, changed).await
-                }
-                None => changed.await,
+            // Cloned out: the guard would outlive the await.
+            let deadline = lock_cell(handle).deadline.borrow().clone();
+            futures_lite::future::or(deadline.lapsed(), changed).await;
+            let mut cell = lock_cell(handle);
+            if cell.call.as_ref().is_some_and(|call| call.is_moved()) {
+                cell.deadline.take();
+                continue;
             }
+            if cell
+                .effective_deadline()
+                .is_none_or(|deadline| deadline > Instant::now())
+            {
+                continue;
+            }
+            if cell.expire_to_background() {
+                continue;
+            }
+            cell.invalidate_publications();
+            break;
         }
         HANDLER_TIMEOUT_MSG
     };
@@ -4981,7 +4982,6 @@ async fn run_tool_call(
     generation: u64,
     input: Value,
     mut ctx: Box<LuaCtx>,
-    deadline: Option<Instant>,
     worker_cancel: CancelToken,
     live: Option<LiveCtx>,
     live_tasks: LiveTasks,
@@ -5024,7 +5024,8 @@ async fn run_tool_call(
     let live_sink = ctx.agent().and_then(|agent| agent.live_sink.clone());
     let managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
     let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
-    let mut cell = TaskCell::new(cancel.clone(), deadline, live);
+    let mut cell = TaskCell::new(cancel.clone(), None, live);
+    *cell.deadline.get_mut() = agent.deadline.clone();
     cell.worker_cancel = Some(worker_cancel);
     cell.call = ctx.agent().and_then(|agent| agent.call.clone());
     cell.delegated_tool = Some(ctx.delegated_tool());
@@ -5103,7 +5104,7 @@ async fn run_tool_call(
 
     let mut reply = call_future.await;
     drain_mutations(&handle).await;
-    reply.deadline = lock_cell(&handle).deadline.get();
+    reply.deadline = lock_cell(&handle).effective_deadline();
     if let Some(id) = &live_id {
         live_tasks.borrow_mut().remove(id);
         // Best-effort cache: any tool with a root buf can serve clicks.
@@ -5532,7 +5533,6 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             generation,
                             input,
                             mut ctx,
-                            deadline,
                             reply,
                             live,
                             nested,
@@ -5543,6 +5543,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let warm_tools = Rc::clone(&rt.warm_tools);
                             let shutdown_ref = Arc::clone(&rt.shutdown);
                             let g = Rc::clone(&gate);
+                            let deadline = ctx.agent().map(|agent| agent.deadline.clone()).unwrap_or_default();
                             let worker_cancel = ctx.cancel.clone();
                             let (trigger, cancel) = ctx.cancel.child();
                             ctx.cancel = cancel.clone();
@@ -5556,7 +5557,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let slot = if nested {
                                     nested_slot
                                 } else {
-                                    match g.acquire_before_abandoned(&cancel, deadline).await {
+                                    match g.acquire_before_abandoned(&cancel, &deadline).await {
                                         Ok(guard) => Some(guard),
                                         Err(msg) => {
                                             let _ = reply.send(ToolCallReply::err(msg));
@@ -5574,7 +5575,6 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                         generation,
                                         input,
                                         ctx,
-                                        deadline,
                                         worker_cancel,
                                         live,
                                         live_tasks,
@@ -6250,7 +6250,7 @@ mod tests {
     use super::*;
     use crate::api::autocmd::{AutocmdEntry, next_autocmd_id};
     use crate::api::tool::ToolCallReply;
-    use futures_lite::future::poll_once;
+    use futures_lite::future::{pending, poll_once};
     use makima_agent::cancel::CancelTrigger;
     use makima_commands::CommandArguments;
     use std::future::poll_fn;
@@ -6644,7 +6644,6 @@ mod tests {
                     GENERATION,
                     Value::Null,
                     Box::new(LuaCtx::handler(&ctx)),
-                    None,
                     ctx.cancel.clone(),
                     None,
                     Rc::default(),
@@ -6665,7 +6664,7 @@ mod tests {
             let handle = active.lock().unwrap().clone().unwrap();
             if deadline {
                 let cell = lock_cell(&handle);
-                cell.deadline.set(Some(Instant::now()));
+                cell.deadline.replace(Deadline::at(Instant::now()));
                 cell.deadline_changed.notify(usize::MAX);
             } else {
                 trigger.cancel();
@@ -7738,7 +7737,7 @@ mod tests {
             "first doomed poke only arms"
         );
 
-        cell.deadline.set(Some(start + KILL_GRACE * 4));
+        cell.deadline.replace(Deadline::at(start + KILL_GRACE * 4));
 
         assert_eq!(cell.kill_due(start + KILL_GRACE * 2), None);
         assert!(cell.kill_at.get().is_none(), "healthy poke must disarm");
@@ -7784,6 +7783,34 @@ mod tests {
         });
     }
 
+    #[test]
+    fn paused_tool_deadline_keeps_watchdog_and_parked_handler_alive() {
+        const SPAN: Duration = Duration::from_secs(10);
+        let start = Instant::now();
+        let deadline = Deadline::at(start - SPAN);
+        deadline.pause_at(start - SPAN * 2);
+        let mut cell = TaskCell::new(CancelToken::none(), None, None);
+        *cell.deadline.get_mut() = deadline.clone();
+        let handle = cell.into_handle();
+        let (release, wait) = flume::bounded::<()>(1);
+        smol::block_on(async {
+            let mut handler = Box::pin(until_abandoned(
+                async { wait.recv_async().await.unwrap() },
+                &handle,
+            ));
+            assert!(poll_once(handler.as_mut()).await.is_none());
+            assert!(lock_cell(&handle).doomed(Instant::now()).is_none());
+            release.send(()).unwrap();
+            assert!(handler.await.is_ok());
+
+            let mut parked = Box::pin(until_abandoned(pending::<()>(), &handle));
+            assert!(poll_once(parked.as_mut()).await.is_none());
+            deadline.resume_at(start - SPAN * 2 + SPAN / 2);
+            assert_eq!(parked.await, Err(HANDLER_TIMEOUT_MSG));
+            assert!(lock_cell(&handle).doomed(Instant::now()).is_some());
+        });
+    }
+
     /// `ctx:set_deadline` lands after the race is already armed, so the
     /// arming must be revisited or a parked handler outlives its deadline.
     #[test]
@@ -7794,7 +7821,7 @@ mod tests {
             let set = async {
                 smol::Timer::after(Duration::from_millis(1)).await;
                 let cell = lock_cell(&cell);
-                cell.deadline.set(Some(Instant::now()));
+                cell.deadline.replace(Deadline::at(Instant::now()));
                 cell.deadline_changed.notify(usize::MAX);
             };
             let wait = until_abandoned(std::future::pending::<()>(), &handle);

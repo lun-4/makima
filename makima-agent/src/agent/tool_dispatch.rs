@@ -151,14 +151,16 @@ pub async fn run(
         .pending_output_limits
         .as_ref()
         .and_then(|slot| slot.lock_unpoisoned().take());
-    let output_deadline = finalization.as_ref().map_or(ctx.deadline, |metadata| {
-        let deadline = metadata.deadline.map_or(Deadline::None, Deadline::At);
-        if metadata.terminal_cleanup {
-            deadline
-        } else {
-            deadline.min(ctx.deadline)
-        }
-    });
+    let output_deadline = finalization
+        .as_ref()
+        .map_or(ctx.deadline.clone(), |metadata| {
+            let deadline = Deadline::from(metadata.deadline);
+            if metadata.terminal_cleanup {
+                deadline
+            } else {
+                deadline.min(&ctx.deadline)
+            }
+        });
     let mut output_ctx = ctx.clone();
     output_ctx.deadline = output_deadline;
     let output_hook = hook.as_ref().map(|hook| Hook {
@@ -181,10 +183,10 @@ pub async fn run(
     {
         opts.prepare_for_output_hook(text);
     }
-    let deadline = match output_deadline {
-        Deadline::At(deadline) => Some(deadline),
-        Deadline::None => pending.as_ref().and_then(|opts| opts.deadline),
-    };
+    let deadline = output_ctx
+        .deadline
+        .instant()
+        .or_else(|| pending.as_ref().and_then(|opts| opts.deadline));
     let denied = if let Some(hook) = &output_hook {
         hook.filter_output(&mut done, deadline, pending.as_mut())
             .await
@@ -227,10 +229,7 @@ pub async fn run(
             limits: OutputLimits::from_config(&ctx.config),
         };
         let apply = opts.apply(text, Some(store));
-        let deadline = match ctx.deadline {
-            Deadline::At(deadline) => Some(deadline),
-            Deadline::None => None,
-        };
+        let deadline = ctx.deadline.instant();
         match finalize_output(apply, deadline, ctx).await {
             Ok(limited) => done.output = ToolOutput::Plain(limited.into()),
             Err(reason) => {
@@ -440,10 +439,7 @@ impl<'a> Hook<'a> {
     /// answer would inherit a window the call already used up.
     fn window(&self) -> Instant {
         let cap = Instant::now() + HOOK_CHAIN_MAX;
-        match self.ctx.deadline {
-            Deadline::At(at) => at.min(cap),
-            Deadline::None => cap,
-        }
+        self.ctx.deadline.instant().map_or(cap, |at| at.min(cap))
     }
 }
 
@@ -858,7 +854,7 @@ async fn run_native_tool(
                     key.clone(),
                     &ctx.write_lock_chain,
                     &ctx.cancel,
-                    ctx.deadline,
+                    ctx.deadline.clone(),
                 )
                 .await
             {
@@ -1104,7 +1100,7 @@ async fn enforce_permission(
         };
         let tool_key = ToolKey::native(name);
         let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-        let decision = async {
+        let decision = ctx.deadline.paused_while(async {
             ctx.permissions
                 .enforce(
                     &tool_key,
@@ -1117,7 +1113,7 @@ async fn enforce_permission(
                 )
                 .await
                 .map_err(|e| e.to_string())
-        };
+        });
         let withdrawn = async {
             match &ctx.call {
                 Some(call) => call.moved().await,
@@ -1162,7 +1158,7 @@ async fn execute_mcp_tool(
         return done(MOVED_PERMISSION_ERR.into(), true);
     }
     let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-    let decision = async {
+    let decision = ctx.deadline.paused_while(async {
         ctx.permissions
             .enforce(
                 &perm_tool,
@@ -1175,7 +1171,7 @@ async fn execute_mcp_tool(
             )
             .await
             .map_err(|e| e.to_string())
-    };
+    });
     let withdrawn = async {
         match &ctx.call {
             Some(call) => call.moved().await,
@@ -1564,14 +1560,18 @@ fn panic_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs::read_to_string;
+    use std::future::ready;
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use futures_lite::future::poll_once;
     use makima_config::{
-        DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ToolKey,
+        DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ProjectConfig,
+        ToolKey,
     };
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
     use makima_storage::id::{AgentId, MakimaId};
@@ -1586,7 +1586,7 @@ mod tests {
     use crate::mcp::test_support::{stub_session, stub_session_with_result};
     use crate::mcp::tool_names;
     use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
-    use crate::session::AnswerRouter;
+    use crate::session::{AnswerKey, AnswerRouter};
     use crate::session_coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
@@ -1606,7 +1606,7 @@ mod tests {
     };
     use crate::{
         ActorBackend, AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, BackendResult,
-        ControlWork, CurrentManagedTurn, DoneReason, EffectiveAgentConfig, RunSettings,
+        ControlWork, CurrentManagedTurn, DoneReason, EffectiveAgentConfig, Envelope, RunSettings,
         TurnContext, TurnOutcome, WorkKind,
     };
     use makima_storage::plans::PlanSlot;
@@ -1645,6 +1645,11 @@ mod tests {
     /// Real elapsed time inside the call, so the gap between the two stages'
     /// windows is a measurement rather than a race.
     const HOOK_SLOW_RUN: Duration = Duration::from_millis(20);
+    const DEADLINE_PROBE_NAME: &str = "deadline_probe";
+    const DEADLINE_PROBE_SCOPE: &str = "probe";
+    const DEADLINE_PROBE_HELD: &str = "deadline held";
+    /// Never reached in a test, so only a pause can move it.
+    const HELD_BUDGET: Duration = Duration::from_secs(600);
 
     fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
         let mut rc = RecentCalls::new();
@@ -2402,7 +2407,7 @@ mod tests {
             let (trigger, token) = CancelToken::new();
             let mut ctx = build_ctx();
             ctx.cancel = token;
-            ctx.deadline = caller.map_or(Deadline::None, Deadline::At);
+            ctx.deadline = Deadline::from(caller);
             let (ctx, recording) = hooked_with(
                 ctx,
                 None,
@@ -2441,7 +2446,7 @@ mod tests {
         smol::block_on(async {
             let at = Instant::now() + HOOK_CALL_DEADLINE;
             let mut ctx = build_ctx();
-            ctx.deadline = Deadline::At(at);
+            ctx.deadline = Deadline::at(at);
             let (trigger, token) = CancelToken::new();
             ctx.cancel = token;
             let (ctx, hook) = hooked_ctx(ctx);
@@ -4041,6 +4046,166 @@ mod tests {
                 "error should be the permission-denied message, got: {}",
                 done.output.as_text()
             );
+        });
+    }
+
+    /// Reports whether its call still has budget, the way `code_execution`
+    /// reads it.
+    struct DeadlineProbe;
+
+    impl ToolInvocation for DeadlineProbe {
+        fn start_header(&self) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain(DEADLINE_PROBE_NAME.into()))
+        }
+        fn permission_scopes(
+            &self,
+            _session_id: Option<&SessionRef>,
+        ) -> BoxFuture<'_, Option<PermissionScopes>> {
+            Box::pin(ready(Some(PermissionScopes::single(
+                DEADLINE_PROBE_SCOPE.into(),
+            ))))
+        }
+        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async move {
+                match ctx.deadline.check() {
+                    Ok(()) => Ok(ToolOutput::Plain(DEADLINE_PROBE_HELD.into())).into(),
+                    Err(reason) => Err(reason).into(),
+                }
+            })
+        }
+    }
+
+    impl Tool for DeadlineProbe {
+        fn name(&self) -> &str {
+            DEADLINE_PROBE_NAME
+        }
+        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+            "deadline probe".into()
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(DeadlineProbe))
+        }
+    }
+
+    /// Every rule absent, so the manager asks.
+    fn prompting_ctx() -> ToolContext {
+        let permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            PathBuf::from(TEST_ROOT),
+            ProjectConfig::discover(Path::new(TEST_ROOT)),
+            Arc::default(),
+        ));
+        stub_ctx_with_permissions(&AgentMode::Build, permissions)
+    }
+
+    fn probe_ctx(mut ctx: ToolContext) -> ToolContext {
+        ctx.registry = registered(Arc::new(DeadlineProbe));
+        ctx
+    }
+
+    /// Polls the call until its permission prompt is open and returns the ask.
+    async fn open_prompt<F: Future<Output = ToolDoneEvent>>(
+        call: &mut Pin<Box<F>>,
+        events: &flume::Receiver<Envelope>,
+    ) -> AnswerKey {
+        assert!(poll_once(call.as_mut()).await.is_none());
+        events
+            .try_iter()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::PermissionRequest { ask, .. } => Some(ask),
+                _ => None,
+            })
+            .expect("expected permission request")
+    }
+
+    fn prompt_answering_ctx(
+        mut ctx: ToolContext,
+    ) -> (ToolContext, AnswerRouter, flume::Receiver<Envelope>) {
+        let (event_tx, events) = flume::unbounded::<Envelope>();
+        let answers = AnswerRouter::default();
+        ctx.event_tx = EventSender::new(event_tx);
+        ctx.answers = Some(answers.clone());
+        ctx.execution_agent_id = Some(AgentId::generate());
+        ctx.deadline = Deadline::after(HELD_BUDGET);
+        (ctx, answers, events)
+    }
+
+    #[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME ; "native")]
+    #[test_case(
+        with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
+        PROBE_WIRE
+        ; "mcp"
+    )]
+    fn time_on_a_permission_prompt_does_not_spend_the_deadline(ctx: ToolContext, tool: &str) {
+        smol::block_on(async {
+            let (ctx, answers, events) = prompt_answering_ctx(ctx);
+            let input = json!({});
+            let mut call = Box::pin(dispatch(&ctx, tool, &input));
+
+            let ask = open_prompt(&mut call, &events).await;
+            assert!(ctx.deadline.is_paused());
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .unwrap();
+            let done = call.await;
+
+            assert!(!done.is_error, "got: {}", done.output.as_text());
+            assert!(!ctx.deadline.is_paused());
+        });
+    }
+
+    #[test]
+    fn withdrawn_prompt_resumes_the_deadline() {
+        smol::block_on(async {
+            let (mut ctx, _answers, events) = prompt_answering_ctx(probe_ctx(prompting_ctx()));
+            let (_run_trigger, run) = CancelToken::new();
+            let scope = Arc::new(CallScope::new(
+                TEST_ID.into(),
+                Arc::from(DEADLINE_PROBE_NAME),
+                "prompt".into(),
+                None,
+                None,
+                &run,
+                None,
+            ));
+            ctx.call = Some(Arc::clone(&scope));
+            let input = json!({});
+            let mut call = Box::pin(dispatch(&ctx, DEADLINE_PROBE_NAME, &input));
+
+            open_prompt(&mut call, &events).await;
+            assert!(ctx.deadline.is_paused());
+            let _trigger = scope
+                .move_to(CallHome {
+                    id: TEST_ID.into(),
+                    tool: Arc::from(DEADLINE_PROBE_NAME),
+                    summary: "prompt".into(),
+                    moved_by: MovedBy::User,
+                })
+                .unwrap();
+            let done = call.await;
+
+            assert!(done.output.as_text().contains(MOVED_PERMISSION_ERR));
+            assert!(!ctx.deadline.is_paused());
+        });
+    }
+
+    #[test]
+    fn a_call_without_a_prompt_still_times_out() {
+        smol::block_on(async {
+            let mut ctx = probe_ctx(ruled_ctx(
+                &AgentMode::Build,
+                ToolKey::native(DEADLINE_PROBE_NAME),
+                Effect::Allow,
+            ));
+            ctx.deadline = Deadline::at(Instant::now());
+
+            let done = dispatch(&ctx, DEADLINE_PROBE_NAME, &json!({})).await;
+
+            assert!(done.is_error, "got: {}", done.output.as_text());
+            assert_eq!(done.output.as_text(), DEADLINE_EXCEEDED);
         });
     }
 
