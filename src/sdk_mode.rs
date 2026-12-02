@@ -51,7 +51,7 @@ use makima_agent::session_recovery::{OpenModel, SessionOpening, open_session};
 use makima_agent::session_recovery::{OpenSessionError, SessionSource, continue_all_agents};
 #[cfg(test)]
 use makima_agent::session_writer::SessionWriter;
-use makima_agent::tools::QUESTION_TOOL_NAME;
+use makima_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId,
     PermissionsConfig, ToolOutput, TurnId, TurnOutcome,
@@ -889,6 +889,7 @@ impl SdkRuntime {
                         .filter(|s| !s.is_empty()),
                     defaults: params.defaults,
                     modes: params.lua_handle.mode_registry(),
+                    registry: Arc::clone(ToolRegistry::global_arc()),
                     model_policy: Arc::clone(&params.model_policy),
                     providers: Arc::clone(providers),
                     plugin_rules: Arc::clone(&params.plugin_rules),
@@ -3742,6 +3743,7 @@ mod tests {
                 "openai",
             ])),
             modes: Arc::new(makima_agent::ModeRegistry::builtin()),
+            registry: Arc::clone(ToolRegistry::global_arc()),
             plugin_rules: Arc::default(),
             project_config: ProjectConfig::for_project(&cwd),
             local_tools: Default::default(),
@@ -5476,6 +5478,7 @@ mod tests {
                     "openai",
                 ])),
                 modes: lua_handle.mode_registry(),
+                registry: Arc::clone(ToolRegistry::global_arc()),
                 plugin_rules: Arc::default(),
                 project_config: ProjectConfig::for_project(&cwd),
                 local_tools: Default::default(),

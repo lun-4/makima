@@ -162,6 +162,7 @@ impl HistoryEditWork {
             Ok((finalize, publication_error)) => {
                 let mut state = actor.inner.state.lock_unpoisoned();
                 let change = replacement.map(|snapshot| {
+                    state.stop_tools("history rewound");
                     history.adopt_prepared_snapshot(snapshot.clone());
                     // Nothing kept is a fresh start, not a rewind to build on.
                     let (ended, reason) = if history.is_empty() {

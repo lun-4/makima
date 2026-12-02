@@ -178,35 +178,34 @@ impl Runner {
                 let _ = sender.send(result);
             }
         }
-        #[cfg(any(test, feature = "test-util"))]
-        {
-            let state = self.inner.state.lock_unpoisoned();
-            let probe = super::ActorRuntimeProbe {
-                operations: state.operations.len(),
-                queued: if state.input_held {
-                    self.queue.unheld_len()
-                } else {
-                    self.queue.len()
-                },
-                deliveries: if state.input_held {
-                    0
-                } else {
-                    state.deliveries.len()
-                },
-                pending_publications: state.pending_publications,
-                retained_results: state.retained_order.len(),
-                processing: state.processing.is_some()
-                    || state.active.is_some()
-                    || state.preparing.is_some(),
-            };
-            for observer in self.inner.runtime_probes.lock_unpoisoned().drain(..) {
-                let _ = observer.send(probe.clone());
-            }
-        }
         debug!(agent_id = %self.inner.agent_id, "actor queue drained");
         let can_exit = {
             let mut state = self.inner.state.lock_unpoisoned();
             state.runner_busy = false;
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                let probe = super::ActorRuntimeProbe {
+                    operations: state.operations.len(),
+                    queued: if state.input_held {
+                        self.queue.unheld_len()
+                    } else {
+                        self.queue.len()
+                    },
+                    deliveries: if state.input_held {
+                        0
+                    } else {
+                        state.deliveries.len()
+                    },
+                    pending_publications: state.pending_publications,
+                    retained_results: state.retained_order.len(),
+                    processing: state.processing.is_some()
+                        || state.active.is_some()
+                        || state.preparing.is_some(),
+                };
+                for observer in self.inner.runtime_probes.lock_unpoisoned().drain(..) {
+                    let _ = observer.send(probe.clone());
+                }
+            }
             state.lifecycle != ActorLifecycle::Open && state.pending_publications == 0
         };
         self.inner.drained.notify(usize::MAX);
