@@ -1899,6 +1899,114 @@ abcdef"
         input.click_position(area(10), row, col, focused)
     }
 
+    /// At width 10 the middle line wraps as `abcdefgh`, `ijklmnop`, `qrst`, so
+    /// the rows are `top`, those three, then the last line.
+    const WRAPPED_MIDDLE: &str = "top\nabcdefghijklmnopqrst\n界nd";
+    const WRAPPED_WIDTH: u16 = 10;
+    /// The row of `ijklmnop`, the middle of the wrapped line.
+    const WRAPPED_SCROLL: u16 = 2;
+
+    /// Renders {WRAPPED_MIDDLE} once so the scroll range is known, then scrolls
+    /// into the middle of the wrapped line.
+    fn scrolled_into_wrap(
+        input: &mut InputBox,
+        height: u16,
+    ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        render_input(input, WRAPPED_WIDTH, height);
+        input.scroll_to_line(WRAPPED_SCROLL);
+        render_input(input, WRAPPED_WIDTH, height)
+    }
+
+    fn wrapped_middle() -> InputBox {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.set_input(WRAPPED_MIDDLE.into());
+        input
+    }
+
+    #[test]
+    fn scrolled_view_starts_mid_wrapped_line() {
+        let mut input = wrapped_middle();
+        let terminal = scrolled_into_wrap(&mut input, 5);
+
+        assert_eq!(input.scroll_y(), WRAPPED_SCROLL);
+        assert!(rendered_row(&terminal, 1).starts_with("ijklmnop"));
+        assert!(rendered_row(&terminal, 2).starts_with("qrst"));
+        let wide = terminal.backend().buffer().cell((PREFIX_WIDTH, 3)).unwrap();
+        assert_eq!(wide.symbol(), "界");
+        assert!(rendered_row(&terminal, 3).contains(" nd"));
+    }
+
+    #[test]
+    fn selection_paints_across_wrapped_rows_and_lines() {
+        let mut input = wrapped_middle();
+        input.buffer.set_cursor(1, 10);
+        input.buffer.set_cursor_extending(2, 1);
+        let terminal = scrolled_into_wrap(&mut input, 5);
+
+        let selected = theme::current()
+            .item_selected
+            .bg
+            .expect("themes give the selection a background");
+        let painted = |row: u16| -> Vec<u16> {
+            let buf = terminal.backend().buffer();
+            (0..WRAPPED_WIDTH - 1)
+                .filter(|&col| buf.cell((col, row)).unwrap().bg == selected)
+                .collect()
+        };
+        assert_eq!(painted(1), (2..8).collect::<Vec<_>>(), "k to p");
+        assert_eq!(painted(2), (0..4).collect::<Vec<_>>(), "all of qrst");
+        // A wide char lives in its first cell; the terminal paints it across
+        // both.
+        assert_eq!(painted(3), vec![PREFIX_WIDTH], "界 and not the n after it");
+        assert_eq!(
+            input.buffer.selected_text().as_deref(),
+            Some("klmnopqrst\n界")
+        );
+    }
+
+    #[test_case((0, 0) => Some((1, 8)); "continuation row starts at col 0")]
+    #[test_case((0, 3) => Some((1, 11)); "continuation row has no prefix")]
+    #[test_case((0, 9) => Some((1, 15)); "past a wrapped row stays on it")]
+    #[test_case((1, 1) => Some((1, 17)); "last row of the line")]
+    #[test_case((1, 9) => Some((1, 20)); "past the last row reaches line end")]
+    #[test_case((2, 4) => Some((2, 1)); "line below after a wide char")]
+    fn click_position_in_scrolled_wrapped_rows((row, col): (u16, u16)) -> Option<(usize, usize)> {
+        let mut input = wrapped_middle();
+        scrolled_into_wrap(&mut input, 5);
+        input.click_position(area(WRAPPED_WIDTH), row, col, true)
+    }
+
+    #[test]
+    fn paste_replaces_selection() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, "hello world");
+        input.buffer.set_cursor(0, 6);
+        input.handle_key(shift(KeyCode::End));
+
+        input.handle_paste("there\nfriend");
+
+        assert_eq!(input.buffer.value(), "hello there\nfriend");
+        assert_eq!((input.buffer.y(), input.buffer.x()), (1, 6));
+        assert!(!input.buffer.has_selection());
+        let terminal = render_input(&mut input, 30, 5);
+        assert!(rendered_row(&terminal, 1).contains("hello there"));
+        assert!(rendered_row(&terminal, 2).contains("friend"));
+    }
+
+    /// The caret's extra row past a full line only exists while the input is
+    /// focused, and the height follows it.
+    #[test]
+    fn height_drops_the_cursor_row_when_unfocused() {
+        let width: u16 = 12;
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, &"x".repeat(effective_width(width as usize)));
+        let focused = input.height(width);
+
+        input.last_focused = false;
+
+        assert_eq!(input.height(width), focused - 1);
+    }
+
     const AT_KNOWN_STYLE: Style = Style::new().fg(Color::Cyan);
     const AT_UNKNOWN_STYLE: Style = Style::new().fg(Color::Red);
 

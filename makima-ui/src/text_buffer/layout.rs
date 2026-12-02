@@ -115,7 +115,9 @@ impl Layout {
 
     fn rows_of(&self, buffer: &TextBuffer, y: usize) -> Vec<Range<usize>> {
         debug_assert!(
-            self.version == buffer.version() && self.cursor_line == buffer.y(),
+            self.version == buffer.version()
+                && self.generation == buffer.generation()
+                && self.cursor_line == buffer.y(),
             "layout read before sync"
         );
         let line = buffer.line(y);
@@ -382,6 +384,80 @@ mod tests {
             observe(&layout, &fresh),
             observe(&synced(&fresh, WIDTH), &fresh)
         );
+    }
+
+    const RANDOM_SEED: u64 = 0x5eed_1a70;
+    const RANDOM_SYNCS: usize = 3000;
+    const MAX_EDITS_PER_SYNC: u64 = 5;
+    const PIECES: [&str; 6] = ["a", "wrapping words", "一二三", "\n", "x\ny\n", ""];
+
+    /// A fixed xorshift stream, so a failure replays the same edits.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+
+        fn index(&mut self, len: usize) -> usize {
+            self.below(len as u64) as usize
+        }
+    }
+
+    fn random_edit(buffer: &mut TextBuffer, rng: &mut Rng) {
+        let y = rng.index(buffer.line_count());
+        let x = rng.index(buffer.line(y).chars().count() + 1);
+        match rng.below(12) {
+            0 => buffer.set_cursor(y, x),
+            1 => buffer.set_cursor_extending(y, x),
+            2 => buffer.insert_text(PIECES[rng.index(PIECES.len())]),
+            3 => buffer.push_char('z'),
+            4 => buffer.add_line(),
+            5 => buffer.remove_char(),
+            6 => buffer.delete_char(),
+            7 => buffer.remove_word_before_cursor(),
+            8 => buffer.delete_word_after_cursor(),
+            9 => buffer.kill_to_end_of_line(),
+            10 => buffer.kill_to_start_of_line(),
+            _ if rng.below(10) == 0 => buffer.clear(),
+            _ => buffer.move_to_end(),
+        }
+    }
+
+    /// Batches of mixed edits between syncs, so the layout merges several
+    /// changes at once, with the occasional width or focus change.
+    #[test]
+    fn random_edits_match_a_fresh_build() {
+        let mut rng = Rng(RANDOM_SEED);
+        let mut buffer = TextBuffer::new(START.into());
+        let mut width = WIDTH;
+        let mut focused = true;
+        let mut layout = Layout::default();
+        layout.sync(&buffer, width, focused);
+
+        for step in 0..RANDOM_SYNCS {
+            for _ in 0..=rng.below(MAX_EDITS_PER_SYNC) {
+                random_edit(&mut buffer, &mut rng);
+            }
+            match rng.below(20) {
+                0 => width = WIDTH + rng.index(WIDTH),
+                1 => focused = !focused,
+                _ => {}
+            }
+            layout.sync(&buffer, width, focused);
+
+            let mut fresh = Layout::default();
+            fresh.sync(&buffer, width, focused);
+            assert_eq!(
+                observe(&layout, &buffer),
+                observe(&fresh, &buffer),
+                "step {step}, value {:?}",
+                buffer.value()
+            );
+        }
     }
 
     #[test]

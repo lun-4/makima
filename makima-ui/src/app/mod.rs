@@ -17,7 +17,6 @@ pub(crate) mod tests;
 pub(crate) mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -435,9 +434,6 @@ pub struct App {
     middle_scroll: Option<MiddleScroll>,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
-    /// The last key was a `Ctrl+C` that copied the input's selection, see
-    /// [`Self::handle_ctrl`].
-    quit_copied: bool,
     /// Last user keystroke/paste; `None` until the first. Drives input deferral.
     pub(super) last_input: Option<Instant>,
     /// The input surface currently shown/focused (`None` when nothing is live).
@@ -648,7 +644,6 @@ impl App {
             middle_scroll: None,
             clipboard: ClipboardState::new(),
             last_esc: None,
-            quit_copied: false,
             last_input: None,
             active_input: None,
             input_queue: VecDeque::new(),
@@ -1950,11 +1945,8 @@ impl App {
             self.sync_file_completion();
             // Copying lets go of the selection, so the next press clears the
             // input and the one after quits, like it does without a selection.
-            if !mem::take(&mut self.quit_copied)
-                && let Some(text) = self.input_box.take_selected_text()
-            {
+            if let Some(text) = self.input_box.take_selected_text() {
                 self.copy(&text);
-                self.quit_copied = true;
                 return Some(vec![]);
             }
             return Some(if self.input_box.is_empty() {
@@ -2344,9 +2336,6 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
         self.clear_selection_unless_pending_copy();
-        if !key::QUIT.matches(key) {
-            self.quit_copied = false;
-        }
 
         if key::SUSPEND.matches(key) && cfg!(unix) {
             return vec![Action::Suspend];

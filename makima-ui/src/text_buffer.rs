@@ -92,7 +92,10 @@ impl TextBuffer {
         })
     }
 
-    fn touch(&mut self, first: usize, below: usize) {
+    /// Lines `first..=last` of the new text changed, whether or not lines came
+    /// or went among them.
+    fn touch_span(&mut self, first: usize, last: usize) {
+        let below = self.lines.len() - 1 - last;
         self.version += 1;
         if self.changes.len() == CHANGE_LOG {
             self.changes.pop_front();
@@ -104,15 +107,8 @@ impl TextBuffer {
         });
     }
 
-    /// One line's text changed and every line keeps its index.
     fn touch_line(&mut self, line: usize) {
-        let below = self.lines.len() - 1 - line;
-        self.touch(line, below);
-    }
-
-    /// Lines were added or removed at `line`, so the ones after it moved.
-    fn touch_shift(&mut self, line: usize) {
-        self.touch(line, 0);
+        self.touch_span(line, line);
     }
 
     pub fn value(&self) -> String {
@@ -221,11 +217,7 @@ impl TextBuffer {
         self.lines.drain(start.0 + 1..=end.0);
         self.cursor_y = start.0;
         self.raw_x = start.1;
-        if start.0 == end.0 {
-            self.touch_line(start.0);
-        } else {
-            self.touch_shift(start.0);
-        }
+        self.touch_line(start.0);
         true
     }
 
@@ -287,11 +279,7 @@ impl TextBuffer {
                 self.raw_x = self.x() + chunk.chars().count();
             }
         }
-        if self.cursor_y == first {
-            self.touch_line(first);
-        } else {
-            self.touch_shift(first);
-        }
+        self.touch_span(first, self.cursor_y);
     }
 
     pub fn byte_to_char(s: &str, byte_idx: usize) -> usize {
@@ -313,7 +301,7 @@ impl TextBuffer {
         self.delete_selection();
         let first = self.cursor_y;
         self.split_line();
-        self.touch_shift(first);
+        self.touch_span(first, self.cursor_y);
     }
 
     fn split_line(&mut self) {
@@ -504,7 +492,7 @@ impl TextBuffer {
         self.raw_x = 0;
         self.cursor_y = 0;
         self.anchor = None;
-        self.touch_shift(0);
+        self.touch_line(0);
     }
 
     pub fn set_cursor(&mut self, y: usize, x: usize) {
@@ -532,7 +520,7 @@ impl TextBuffer {
         if self.cursor_y + 1 < self.lines.len() {
             let next = self.lines.remove(self.cursor_y + 1);
             self.lines[self.cursor_y].push_str(&next);
-            self.touch_shift(self.cursor_y);
+            self.touch_line(self.cursor_y);
         }
     }
 
@@ -1017,6 +1005,21 @@ mod tests {
         buf.set_cursor(0, 1);
         buf.handle_key(shift(KeyCode::Right));
         assert_eq!(buf.selected_text().as_deref(), Some("界"));
+    }
+
+    #[test_case(KeyModifiers::CONTROL ; "ctrl")]
+    #[test_case(KeyModifiers::ALT ; "alt")]
+    fn ctrl_shift_word_motion_selects_a_word(word: KeyModifiers) {
+        let mut buf = TextBuffer::new("hello big world".into());
+        buf.move_end();
+        let select_word = key(KeyCode::Left, word | KeyModifiers::SHIFT);
+
+        assert_eq!(buf.handle_key(select_word), EditResult::Moved);
+        assert_eq!(buf.selected_text().as_deref(), Some("world"));
+        buf.handle_key(select_word);
+        assert_eq!(buf.selected_text().as_deref(), Some("big world"));
+        buf.handle_key(key(KeyCode::Right, word | KeyModifiers::SHIFT));
+        assert_eq!(buf.selected_text().as_deref(), Some(" world"));
     }
 
     /// Selects chars 3..5 of `hello world`, the `lo`.
