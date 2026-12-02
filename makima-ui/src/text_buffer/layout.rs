@@ -217,9 +217,9 @@ fn wrap(line: &str, width: usize, mut emit: impl FnMut(Range<usize>)) -> bool {
     row_col >= width
 }
 
-/// The one bit at `i`'s lowest set position, for walking a Fenwick tree.
+/// The one bit at nonzero `i`'s lowest set position, for walking a Fenwick tree.
 fn lowest_bit(i: usize) -> usize {
-    i & i.wrapping_neg()
+    1 << i.trailing_zeros()
 }
 
 fn count_rows(line: &str, width: usize) -> u32 {
