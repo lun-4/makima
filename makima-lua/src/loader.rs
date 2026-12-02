@@ -16,10 +16,12 @@ use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_providers::{ProviderRegistry, Timeouts};
 use makima_storage::checkpoint::CheckpointPublication;
 
+use crate::agent_autocmd::ToolCalls;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::session::HeadlessSession;
 use crate::api::util::command::{CommandGenerationMap, HintReader, StatusContentReader, UiAction};
 use crate::api::util::picker::PickerEvent;
 use crate::coalesced_latest::CoalescedLatest;
@@ -824,6 +826,7 @@ impl PluginHost {
             command_arguments: self.inner.command_arguments.clone(),
             command_argument_lifecycle: self.inner.command_argument_lifecycle.clone(),
             splash_frames: self.inner.splash_frames.clone(),
+            tool_calls: self.inner.tool_calls.clone(),
         }
     }
 
@@ -875,6 +878,9 @@ pub struct EventHandle {
     command_arguments: CoalescedLatest<CommandArgumentRequest>,
     command_argument_lifecycle: CoalescedLatest<CommandArgumentLifecycleRequest>,
     splash_frames: CoalescedLatest<SplashFrameRequest>,
+    /// Calls whose `ToolStart` was dispatched and whose `ToolDone` has not
+    /// arrived yet, so the done payload can name the input and the duration.
+    tool_calls: ToolCalls,
 }
 
 /// In-memory completion/expander store for tests with no running Lua thread.
@@ -970,6 +976,7 @@ impl EventHandle {
             splash_frames: CoalescedLatest::new(move |work| {
                 tx.send(Request::SplashFrame(work)).is_ok()
             }),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1086,6 +1093,7 @@ impl EventHandle {
             command_arguments: CoalescedLatest::new(|_| false),
             command_argument_lifecycle: CoalescedLatest::new(|_| false),
             splash_frames: CoalescedLatest::new(|_| false),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1105,6 +1113,7 @@ impl EventHandle {
             command_arguments: CoalescedLatest::new(|_| false),
             command_argument_lifecycle: CoalescedLatest::new(|_| false),
             splash_frames: CoalescedLatest::new(|_| false),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1150,6 +1159,7 @@ impl EventHandle {
             splash_frames: CoalescedLatest::new(move |work| {
                 shared.send(Request::SplashFrame(work)).is_ok()
             }),
+            tool_calls: ToolCalls::default(),
         }
     }
 
@@ -1181,11 +1191,9 @@ impl EventHandle {
         ));
     }
 
-    /// Supply session snapshots for hosts without an interactive event loop.
-    pub fn install_session_snapshot(&self, provider: crate::api::session::SessionSnapshotFn) {
-        let _ = self
-            .tx
-            .try_send(Request::InstallSessionSnapshot { provider });
+    /// Supply session reads for hosts without an interactive event loop.
+    pub fn install_headless_session(&self, session: HeadlessSession) {
+        let _ = self.tx.try_send(Request::InstallHeadlessSession(session));
     }
 
     pub fn collect_prompt_slots(&self) -> ResolvedSlots {
@@ -1344,6 +1352,10 @@ impl EventHandle {
             data,
             agent: None,
         });
+    }
+
+    pub(crate) fn tool_calls(&self) -> &ToolCalls {
+        &self.tool_calls
     }
 
     /// Fires {event} as {agent}'s, so callbacks get its handle and a ctx.

@@ -18,8 +18,8 @@ use makima_agent::session_coordinator::{
 };
 use makima_agent::session_writer::SessionWriter;
 use makima_agent::{
-    AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, TurnAdmissionOptions,
-    TurnOrigin, TurnProvenance, tools::ToolContext,
+    AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, SharedMessages,
+    TurnAdmissionOptions, TurnOrigin, TurnProvenance, tools::ToolContext,
 };
 use makima_commands::{
     CommandContent, CommandError, CommandInvocation, CommandOutcome, CommandRegistry,
@@ -30,6 +30,7 @@ use makima_providers::Message;
 use makima_providers::provider::BoxFuture;
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
+use makima_storage::id::SessionRef;
 use makima_storage::sessions::HistorySnapshot;
 use mlua::Lua;
 use std::{
@@ -499,13 +500,15 @@ pub struct BoundHeadless {
     pub orchestration: Arc<AgentOrchestration>,
     events: EventHandle,
     observer: HeadlessObserver,
+    history: SharedMessages,
 }
 
 impl BoundHeadless {
     pub fn activate(&self) {
         self.events
             .install_orchestration_services(self.orchestration.clone());
-        self.observer.install(self.root.target.clone());
+        self.observer
+            .install(self.root.target.clone(), Arc::clone(&self.history));
     }
 }
 
@@ -580,6 +583,7 @@ impl FrontendServices for HeadlessServices<'_> {
                 orchestration,
                 events: self.events.clone(),
                 observer,
+                history: session.shared_history(),
             });
             Ok(())
         })
@@ -753,6 +757,13 @@ pub trait OrchestrationServices: Send + Sync + 'static {
 
     fn template(&self, _target: &AgentRef) -> Result<ToolContext, String> {
         Err("host target template is unavailable".into())
+    }
+
+    /// The session {target}'s graph belongs to. Unlike [`Self::template`] it
+    /// outlives the graph: `makima -p` shuts the graph down as the turn ends,
+    /// before `TurnEnd` reaches Lua.
+    fn session_id(&self, _target: &AgentRef) -> Option<SessionRef> {
+        None
     }
 
     fn available_models(&self, _target: &AgentRef) -> Result<Vec<String>, String> {

@@ -1,18 +1,20 @@
-//! The one shape `makima.session.read()` returns. The UI and the headless
-//! drivers all serialize this struct, so a plugin sees the same keys wherever
-//! it runs and a new field is one edit instead of three `json!` blobs.
+//! The shapes `makima.session.read()` and `makima.session.messages()` return.
+//! The UI and the headless drivers all build them here, so a plugin sees the
+//! same keys wherever it runs and a new field is one edit instead of three
+//! `json!` blobs.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use makima_agent::{AgentEvent, AgentRef, Envelope};
-use makima_providers::TokenUsage;
+use makima_agent::{AgentEvent, AgentRef, Envelope, SharedMessages};
+use makima_providers::{ContentBlock, Message, MessageKind, Role, TokenUsage};
 use makima_storage::id::MakimaId;
 use makima_storage::sessions::StoredTokenUsage;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::api::session::HeadlessSession;
 use crate::{EventHandle, agent_autocmd};
 
 pub const STATUS_IDLE: &str = "idle";
@@ -77,6 +79,58 @@ pub fn session_usage(
     })
 }
 
+fn block_json(block: &ContentBlock) -> Option<Value> {
+    Some(match block {
+        ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+        ContentBlock::Thinking { thinking, .. } => json!({ "type": "thinking", "text": thinking }),
+        ContentBlock::RedactedThinking { .. } => return None,
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => {
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": content,
+            "is_error": is_error,
+        }),
+        ContentBlock::Image { source } => {
+            json!({ "type": "image", "media_type": source.media_type.mime() })
+        }
+    })
+}
+
+/// An image keeps only its media type. A plugin reading history wants to know
+/// one was there, and the base64 payload would cost megabytes per call.
+fn message_json(message: &Message) -> Value {
+    let content: Vec<_> = message.content.iter().filter_map(block_json).collect();
+    json!({
+        "role": match message.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        },
+        "kind": match message.kind {
+            MessageKind::Turn => "turn",
+            MessageKind::Observation => "observation",
+        },
+        "hidden": message.display_text.as_deref() == Some(""),
+        "content": content,
+    })
+}
+
+/// The newest `last` of {messages} (all of them without `last`), oldest first,
+/// as the array `makima.session.messages()` returns. Only the kept tail is
+/// serialized.
+pub fn messages_json(messages: &[Message], last: Option<usize>) -> Value {
+    let skip = last.map_or(0, |count| messages.len().saturating_sub(count));
+    Value::Array(messages[skip..].iter().map(message_json).collect())
+}
+
 /// Tracks headless session status and dispatches Lua autocmds.
 #[derive(Clone)]
 pub struct HeadlessObserver {
@@ -111,18 +165,20 @@ impl HeadlessObserver {
         }
     }
 
-    /// Installs the provider for `makima.session.read`.
-    pub fn install(&self, root: AgentRef) {
+    /// Installs the providers for `makima.session.read` and
+    /// `makima.session.messages`. {history} is the root's own mirror, which
+    /// the session runner keeps current.
+    pub fn install(&self, root: AgentRef, history: SharedMessages) {
         let manager = root.manager();
         self.handle.observe_agents(&manager);
         let journal = manager.journal();
         let _ = self.root.set(root);
         let working = Arc::clone(&self.working);
         let id = self.session_id;
-        self.handle.install_session_snapshot(Box::new(move |want| {
+        let snapshot = Box::new(move |want| {
             // One session here, so any other id names a tab that is not ours.
             if want != id {
-                return Err(format!("session {want} not live"));
+                return Err(not_live(want));
             }
             let projection = journal.projection();
             let usage = projection.usage();
@@ -138,8 +194,20 @@ impl HeadlessObserver {
                 usage: session_usage(&usage.tokens, usage.cost, &usage.by_model),
             })
             .map_err(|e| e.to_string())
-        }));
+        });
+        let messages = Box::new(move |want| {
+            if want != id {
+                return Err(not_live(want));
+            }
+            Ok(Arc::clone(&history.load().messages))
+        });
+        self.handle
+            .install_headless_session(HeadlessSession { snapshot, messages });
     }
+}
+
+pub(crate) fn not_live(id: MakimaId) -> String {
+    format!("session {id} not live")
 }
 
 #[cfg(test)]

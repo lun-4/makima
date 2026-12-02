@@ -448,6 +448,11 @@ impl InteractiveHandle {
     pub async fn initialized_root(&self) -> Result<AgentRef, String> {
         self.root.get().await
     }
+
+    /// The root's history mirror, current as the session runs.
+    pub fn shared_history(&self) -> SharedMessages {
+        Arc::clone(&self.history)
+    }
 }
 
 pub type ProviderPreparation =

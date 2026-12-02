@@ -466,11 +466,28 @@ pub enum SessionRequest {
     List,
     ListAll,
     Live,
-    Read { id: MakimaId },
-    New { prompt: Option<String>, focus: bool },
-    Focus { id: String },
-    Delete { id: String },
-    SetTitle { id: String, title: String },
+    Read {
+        id: MakimaId,
+    },
+    /// The newest `last` messages of a live session, all without `last`.
+    Messages {
+        id: MakimaId,
+        last: Option<usize>,
+    },
+    New {
+        prompt: Option<String>,
+        focus: bool,
+    },
+    Focus {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    SetTitle {
+        id: String,
+        title: String,
+    },
 }
 
 pub type UiReply = Result<serde_json::Value, String>;
