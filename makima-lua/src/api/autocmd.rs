@@ -311,13 +311,11 @@ fn dispatch_snapshot(
                 .and_then(|node| node.parent_id)
                 .map(|id| id.to_string()),
         )?;
-        data.set(
-            "session_id",
-            target
-                .as_ref()
-                .and_then(|target| target.template.session_id.as_ref())
-                .map(ToString::to_string),
-        )?;
+        let session_id = match &target {
+            Some(target) => target.template.session_id.clone(),
+            None => orchestration::services(lua).and_then(|services| services.session_id(agent)),
+        };
+        data.set("session_id", session_id.map(|id| id.to_string()))?;
     }
     for entry in snapshot {
         let ev = lua.create_table()?;

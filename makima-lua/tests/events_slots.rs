@@ -18,7 +18,7 @@ use makima_agent::{
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Permission, PluginHost, PluginPermissions, UiAction};
 use makima_providers::{Message, TokenUsage};
-use makima_storage::id::MakimaId;
+use makima_storage::id::{MakimaId, SessionRef};
 use test_case::test_case;
 
 mod common;
@@ -1841,4 +1841,43 @@ fn turn_start_payload_carries_the_message_that_started_it() {
         .unwrap();
 
     assert_eq!(flash(&flashes), PROMPT);
+}
+
+/// `makima -p` shuts its graph down as soon as the turn ends, so `TurnEnd`
+/// reaches Lua after the root left the graph. It still names its session, or
+/// a plugin could not read the transcript of the turn that just ended.
+#[test]
+fn turn_end_after_shutdown_keeps_its_session_id() {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let (mut template, _events, _cancel) = common::ctx_with_canned_provider();
+    let session = SessionRef::generate();
+    template.session_id = Some(session.clone());
+    let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+    let root = smol::block_on(manager.create_root_with_config(
+        Some(common::effective_config(&template)),
+        Vec::new(),
+        None,
+        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+    ))
+    .unwrap();
+    common::install_root(&host, root.clone(), template);
+    load(
+        &host,
+        "turn_end_session",
+        r#"
+        makima.api.create_autocmd("TurnEnd", { callback = function(ev)
+            makima.ui.flash(tostring(ev.data.session_id))
+        end })
+        "#,
+    );
+    let flashes = host.ui_action_rx();
+    assert!(
+        smol::block_on(manager.shutdown(EVENT_TIMEOUT))
+            .timed_out
+            .is_empty()
+    );
+    host.event_handle()
+        .fire_agent_autocmd("TurnEnd", root, serde_json::json!({}));
+
+    assert_eq!(flash(&flashes), session.to_string());
 }
