@@ -7428,6 +7428,18 @@ end })
                             break;
                         }
                     }
+                    // Journal publications finish after the turn is visible and
+                    // hold back the idle wake until they land.
+                    while smol::block_on(actor.runtime_barrier())
+                        .unwrap()
+                        .pending_publications
+                        != 0
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "root publications did not settle"
+                        );
+                    }
                 };
                 let reconcile = |trigger| {
                     let notifications = manager.tool_lifecycle_notifications(root_id, true);
