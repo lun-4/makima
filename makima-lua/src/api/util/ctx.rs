@@ -2,14 +2,15 @@ use makima_domain::LockExt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use makima_agent::agent::LoadedInstructions;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::state::StateAccess;
 use makima_agent::tools::{
-    FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolLive,
+    Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolLive,
+    ToolOutputMode,
 };
 use makima_agent::{AgentEvent, AgentRef, MovedBy, SessionMailbox};
 use makima_config::{AgentConfig, ToolOutputLines};
@@ -122,6 +123,7 @@ enum Caps {
         config: Box<AgentConfig>,
         workflow: bool,
         audience: ToolAudience,
+        output_mode: ToolOutputMode,
         session_id: Option<SessionRef>,
     },
     Restore {
@@ -184,6 +186,7 @@ impl LuaCtx {
                 config: Box::new(ctx.config.clone()),
                 workflow: ctx.workflow,
                 audience: ctx.audience,
+                output_mode: ctx.output_mode,
                 session_id: ctx.session_id.clone(),
             },
         )
@@ -463,6 +466,15 @@ impl LuaCtx {
         }
     }
 
+    /// Trusted orchestration runs a model, so its tools are model-facing.
+    fn output_mode(&self) -> ToolOutputMode {
+        match &self.caps {
+            Caps::Handler { agent, .. } => agent.output_mode,
+            Caps::Start { output_mode, .. } => *output_mode,
+            Caps::Trusted { .. } | Caps::Restore { .. } => ToolOutputMode::Compact,
+        }
+    }
+
     fn audience(&self) -> Option<ToolAudience> {
         match &self.caps {
             Caps::Handler { agent, .. } | Caps::Trusted { agent, .. } => Some(agent.audience),
@@ -567,6 +579,8 @@ impl UserData for LuaCtx {
             Ok((Some(table), None))
         });
         methods.add_method("cancelled", |_, this, ()| Ok(this.cancel.is_cancelled()));
+
+        methods.add_method("output_mode", |_, this, ()| Ok(this.output_mode().as_str()));
 
         methods.add_method("workflow", |lua, this, ()| {
             let Some(workflow) = this.workflow() else {
@@ -688,12 +702,11 @@ impl UserData for LuaCtx {
                     cell.expire_background = expire;
                 }
                 cell.deadline_secs.set(Some(secs));
-                let deadline = Instant::now() + Duration::from_secs(secs);
-                cell.deadline.set(Some(
-                    cell.deadline
-                        .get()
-                        .map_or(deadline, |current| current.min(deadline)),
-                ));
+                let narrowed = cell
+                    .deadline
+                    .borrow()
+                    .min(&Deadline::after(Duration::from_secs(secs)));
+                cell.deadline.replace(narrowed);
                 if !cell.is_live() {
                     cell.invalidate_publications();
                 }
@@ -922,6 +935,7 @@ mod tests {
     use std::collections::HashMap;
 
     use std::thread;
+    use std::time::Instant;
 
     use makima_agent::AgentMode;
     use makima_agent::tools::Deadline;
@@ -993,9 +1007,11 @@ mod tests {
                     crate::orchestration::revoke_plugin(&lua, "owner")
                 }
                 PublicationInvalidation::Invocation => trigger.cancel(),
-                PublicationInvalidation::Deadline => lock_cell(scope.as_ref().unwrap().handle())
-                    .deadline
-                    .set(Some(Instant::now() - Duration::from_secs(1))),
+                PublicationInvalidation::Deadline => {
+                    lock_cell(scope.as_ref().unwrap().handle())
+                        .deadline
+                        .replace(Deadline::at(Instant::now() - Duration::from_secs(1)));
+                }
                 PublicationInvalidation::Scope => drop(scope.take()),
                 PublicationInvalidation::Origin => {
                     lock_cell(scope.as_ref().unwrap().handle()).set_plugin_origin(None)
@@ -1122,7 +1138,7 @@ mod tests {
         trigger.cancel();
         lock_cell(scope.handle())
             .deadline
-            .set(Some(Instant::now() - Duration::from_secs(1)));
+            .replace(Deadline::at(Instant::now() - Duration::from_secs(1)));
         let (value, err): Pair<bool> = lua.load("return ctx:finish('done')").eval().unwrap();
         assert_eq!((value, err), (Some(true), None));
         assert!(rx.try_recv().is_ok());
@@ -1195,7 +1211,7 @@ mod tests {
             "the session owns the whole run, so it is not per-call state"
         );
         assert!(
-            matches!(agent.deadline, Deadline::At(_)),
+            agent.deadline.instant().is_some(),
             "the parent deadline must be inherited, not discarded"
         );
         assert_eq!(agent.tool_output_lines, ToolOutputLines::default());

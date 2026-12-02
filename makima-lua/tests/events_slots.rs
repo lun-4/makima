@@ -9,7 +9,7 @@ use makima_agent::mcp::test_support::stub_session_with_result;
 use makima_agent::tools::hook::{self, Authority, HookCall, HookStage, Verdict};
 use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadStore};
 use makima_agent::tools::test_support::stub_ctx;
-use makima_agent::tools::{CallOrigin, Deadline, ToolRegistry, TurnToolBindings};
+use makima_agent::tools::{CallOrigin, Deadline, ToolOutputMode, ToolRegistry, TurnToolBindings};
 use makima_agent::{
     ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentInput, AgentLimits,
     AgentManagerHandle, AgentMode, AgentRef, Envelope, HistorySnapshot, SharedMessages,
@@ -392,6 +392,7 @@ fn call_of<'a>(
         tool_id: TOOL_ID,
         session_id: None,
         origin,
+        output_mode: ToolOutputMode::Compact,
         authority,
         cancel,
         deadline: Instant::now() + DISPATCH_TIMEOUT,
@@ -1037,7 +1038,7 @@ end)
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.registry = Arc::clone(&reg);
-    ctx.deadline = Deadline::None;
+    ctx.deadline = Deadline::default();
     ctx.offload = Some(Arc::new(OffloadStore::on_disk(
         dir.path().canonicalize().unwrap(),
     )));

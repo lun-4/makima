@@ -20,8 +20,8 @@ use makima_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, va
 use makima_agent::tools::{
     BoxFuture, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
     OutputFinalization, ParseError, PermissionScopes, TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT,
-    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, is_tool_enabled,
-    timeout_annotation,
+    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolOutputMode,
+    is_tool_enabled, timeout_annotation,
 };
 use makima_agent::{
     AgentEvent, BufferSnapshot, ImageMediaType, ImageSource, InstructionBlock, SharedBuf,
@@ -558,7 +558,7 @@ impl ToolInvocation for LuaToolInvocation {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         let nested = self.nested;
-        let deadline = ctx.deadline;
+        let deadline = ctx.deadline.clone();
         let plugin = self.plugin;
         let tool = self.tool;
         let generation = self.generation;
@@ -568,12 +568,12 @@ impl ToolInvocation for LuaToolInvocation {
 
         Box::pin(async move {
             let now = Instant::now();
-            let invocation_deadline = invocation_deadline(deadline, tool_timeout, now);
+            let invocation = invocation_deadline(&deadline, tool_timeout, now);
             if let Err(error) = deadline.check() {
                 return Err(error).into();
             }
             let mut invocation_ctx = ctx.clone();
-            invocation_ctx.deadline = invocation_deadline.map_or(Deadline::None, Deadline::At);
+            invocation_ctx.deadline = invocation;
             let ctx = &invocation_ctx;
             let (reply_tx, reply_rx) = flume::bounded::<ToolCallReply>(1);
             let live = ctx.tool_use_id.clone().map(|id| LiveCtx {
@@ -589,7 +589,6 @@ impl ToolInvocation for LuaToolInvocation {
                     generation,
                     input,
                     ctx: Box::new(lua_ctx),
-                    deadline: invocation_deadline,
                     reply: reply_tx,
                     live,
                     nested,
@@ -606,12 +605,13 @@ impl ToolInvocation for LuaToolInvocation {
                     reply.deadline = if reply.timeout_cleanup {
                         Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
                     } else {
-                        match (reply.deadline, invocation_deadline) {
+                        match (reply.deadline, ctx.deadline.instant()) {
                             (Some(runtime), Some(invocation)) => Some(runtime.min(invocation)),
                             (runtime, invocation) => runtime.or(invocation),
                         }
                     };
-                    let limiting = reply.has_output_limits();
+                    let limiting =
+                        reply.has_output_limits() && ctx.output_mode == ToolOutputMode::Compact;
                     let already_cancelled = ctx.cancel.is_cancelled();
                     let finalization_deadline = if limiting && already_cancelled {
                         Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
@@ -704,16 +704,10 @@ impl ToolInvocation for LuaToolInvocation {
     }
 }
 
-fn invocation_deadline(
-    inherited: Deadline,
-    timeout: Option<Duration>,
-    now: Instant,
-) -> Option<Instant> {
-    let deadline =
-        inherited.min(timeout.map_or(Deadline::None, |timeout| Deadline::At(now + timeout)));
-    match deadline {
-        Deadline::At(deadline) => Some(deadline),
-        Deadline::None => None,
+fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Instant) -> Deadline {
+    match timeout {
+        Some(timeout) => inherited.min(&Deadline::at(now + timeout)),
+        None => inherited.clone(),
     }
 }
 
@@ -808,6 +802,8 @@ fn parse_hint_content(lua: &Lua, spec: &Table) -> LuaResult<HintContent> {
 /// to decide when to use the tool), a JSON Schema for the input, and a handler
 /// function. The handler receives `(input, ctx)` and returns either a plain
 /// string or a table with richer output fields.
+/// `ctx:output_mode()` is "full" or "compact". Apply presentation limits
+/// only in compact mode so Python and other code callers get complete text.
 ///
 /// @param spec table Tool specification:
 ///   name            (string)   Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
@@ -815,7 +811,7 @@ fn parse_hint_content(lua: &Lua, spec: &Table) -> LuaResult<HintContent> {
 ///   schema          (table)    Required. JSON Schema object describing the tool's input parameters.
 ///   handler         (function) Required. Called with `(input, ctx)` when the tool is invoked.
 ///                              Must return a string or a table with any of these fields:
-///                                llm_output  (string)  Text sent to the model.
+///                                llm_output  (string)  Text returned to the caller, including the model.
 ///                                is_error    (boolean) When true, the result is treated as an error.
 ///                                output_limits (table) Bounds raw plain-text `llm_output` after the handler or `ctx:finish` returns.
 ///                                body        (BufHandle) Rich rendered body shown in the UI.
@@ -2395,7 +2391,7 @@ impl ToolCallReply {
 
     async fn finalize(mut self, ctx: &ToolContext) -> Self {
         let mut ctx = ctx.clone();
-        ctx.deadline = self.deadline.map_or(Deadline::None, Deadline::At);
+        ctx.deadline = Deadline::from(self.deadline);
         if let Some(pending) = &ctx.pending_output_limits {
             let mut pending = pending.lock_unpoisoned();
             let metadata = pending.get_or_insert_with(|| OutputFinalization {
@@ -2415,12 +2411,19 @@ impl ToolCallReply {
                 ctx.defer_output_limits(opts);
                 return self;
             }
+            // Full results skip presentation limits and offload: the nested
+            // caller asked for the complete text.
+            let full = ctx.output_mode == ToolOutputMode::Full;
             let result = std::mem::replace(&mut self.result, Ok(String::new()));
             let is_error = result.is_err();
             let body = match result {
                 Ok(body) | Err(body) => body,
             };
-            let body = opts.apply(body, ctx.offload.clone()).await;
+            let body = if full {
+                opts.apply_trailer(body)
+            } else {
+                opts.apply(body, ctx.offload.clone()).await
+            };
             self.result = if is_error { Err(body) } else { Ok(body) };
         }
         self
@@ -2629,10 +2632,11 @@ impl LuaToolInvocation {
         &self,
         ctx: &ToolContext,
     ) -> Result<Option<PathBuf>, String> {
-        let deadline = match ctx.deadline {
-            Deadline::None => Instant::now() + MUTABLE_PATH_TIMEOUT,
-            Deadline::At(deadline) => deadline.min(Instant::now() + MUTABLE_PATH_TIMEOUT),
-        };
+        let cap = Instant::now() + MUTABLE_PATH_TIMEOUT;
+        let deadline = ctx
+            .deadline
+            .instant()
+            .map_or(cap, |deadline| deadline.min(cap));
         let (_abandon, cancel) = ctx.cancel.child();
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
@@ -2710,7 +2714,7 @@ mod tests {
             ..invocation(json!({}))
         };
         let mut ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
-        ctx.deadline = Deadline::At(Instant::now());
+        ctx.deadline = Deadline::at(Instant::now());
         assert_eq!(
             smol::block_on(invocation.mutable_path(&ctx)),
             Err(MUTABLE_PATH_TIMED_OUT.into())
@@ -2729,9 +2733,9 @@ mod tests {
         expected: Option<Duration>,
     ) {
         let now = Instant::now();
-        let inherited = inherited.map_or(Deadline::None, |duration| Deadline::At(now + duration));
+        let inherited = Deadline::from(inherited.map(|duration| now + duration));
         assert_eq!(
-            invocation_deadline(inherited, timeout, now),
+            invocation_deadline(&inherited, timeout, now).instant(),
             expected.map(|duration| now + duration)
         );
     }

@@ -103,14 +103,17 @@ local function rtk_find_unsupported(cmd)
   return false
 end
 
-local function rtk_rewrite(command, ctx)
+local function rtk_rewrite(command, ctx, rtk)
+  if ctx:output_mode() == "full" then
+    return nil
+  end
   local config = ctx:config()
   if not IS_BASH or (config and not config.rtk) then
     return nil
   end
 
   if rtk_available == nil then
-    local ok, id = pcall(makima.fn.jobstart, { "rtk", "--version" })
+    local ok, id = pcall(makima.fn.jobstart, { rtk, "--version" })
     if not ok then
       rtk_available = false
       return nil
@@ -133,7 +136,7 @@ local function rtk_rewrite(command, ctx)
     return nil
   end
 
-  local id = makima.fn.jobstart({ "rtk", "rewrite", command })
+  local id = makima.fn.jobstart({ rtk, "rewrite", command })
   local result = makima.fn.jobwait(id, RTK_REWRITE_TIMEOUT_MS)
   if not result then
     makima.fn.jobstop(id)
@@ -268,7 +271,7 @@ Commands run in ]]
 - Do NOT use to communicate text to the user.
 - Chain dependent commands with `&&`. Use batch for independent ones.
 - Provide a short `description` (3-5 words).
-- Output beyond 2000 lines or 50KB is saved to a file; the result shows its start and end and gives the path.
+- Output sent to the model beyond 2000 lines or 50KB is saved to a file; the result shows its start and end and gives the path.
 - Use `background = true` for long builds, tests, or servers; the call returns at once and the result arrives as a message.
 - Interactive commands (sudo, ssh prompts) fail immediately.]]
 
@@ -296,6 +299,11 @@ local opts = makima.api.register_options(output_limits.extend({
     default = false,
     type = "boolean",
     desc = "Move a command that hits its timeout to the background instead of killing it.",
+  },
+  rtk_path = {
+    default = "rtk",
+    type = "string",
+    desc = "Executable used for `agent.rtk` command rewrites.",
   },
 }))
 
@@ -532,7 +540,7 @@ makima.api.register_tool({
       end
     end
 
-    local rewritten = rtk_rewrite(command, ctx)
+    local rewritten = rtk_rewrite(command, ctx, opts.rtk_path)
     if rewritten then
       command = rewritten
     end

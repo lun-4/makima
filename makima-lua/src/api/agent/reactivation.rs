@@ -168,7 +168,7 @@ pub(super) async fn prepare(
     template.audience = audience;
     template.managed_turn = None;
     template.cancel = CancelToken::none();
-    template.deadline = Deadline::None;
+    template.deadline = Deadline::default();
     template.pending_output_limits = None;
     template.local_tool_capture = Some(Arc::clone(&commit));
     template.mcp = context

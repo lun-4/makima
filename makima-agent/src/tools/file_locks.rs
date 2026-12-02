@@ -18,12 +18,9 @@
 //! `SAME_PATH_MUTATION_IN_PROGRESS` instead of waiting on its own lock.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use makima_storage::paths::canonical_key;
 
@@ -137,22 +134,13 @@ async fn wait_for_gate(
     }
     let mut lock = Box::pin(entry.gate.lock_arc());
     let mut cancel_fut = Box::pin(cancel.cancelled());
-    let mut timer: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = match deadline {
-        Deadline::None => None,
-        Deadline::At(instant) => Some(Box::pin(async move {
-            smol::Timer::after(instant.saturating_duration_since(Instant::now())).await;
-        })),
-    };
     let race = futures_lite::future::or(
         futures_lite::future::or(async { WaitOutcome::Gate(lock.as_mut().await) }, async {
             cancel_fut.as_mut().await;
             WaitOutcome::Cancelled
         }),
         async {
-            match timer.as_mut() {
-                Some(t) => t.await,
-                None => futures_lite::future::pending::<()>().await,
-            }
+            deadline.lapsed().await;
             WaitOutcome::TimedOut
         },
     );
@@ -202,8 +190,15 @@ impl Drop for WriteLockGuard {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use futures_lite::future::poll_once;
 
     use super::*;
+
+    /// So small that a timer armed from a snapshot of the paused deadline
+    /// fires on its first poll.
+    const SPENT_BUDGET: Duration = Duration::from_nanos(1);
 
     fn key(path: &str) -> PathBuf {
         FileWriteLocks::lock_key(path, &std::env::current_dir().unwrap()).expect("key resolves")
@@ -241,13 +236,13 @@ mod tests {
             let (_trigger, cancel) = CancelToken::new();
             let held = PathBuf::from("/reclaim/held");
             let guard = locks
-                .acquire(held.clone(), &[], &cancel, Deadline::None)
+                .acquire(held.clone(), &[], &cancel, Deadline::default())
                 .await
                 .unwrap();
             for i in 0..RETAIN_INTERVAL + 8 {
                 let k = PathBuf::from(format!("/reclaim/idle/{i}"));
                 let _ = locks
-                    .acquire(k, &[], &cancel, Deadline::None)
+                    .acquire(k, &[], &cancel, Deadline::default())
                     .await
                     .unwrap();
             }
@@ -256,7 +251,7 @@ mod tests {
             // quiescent entries; the held entry must survive.
             let k = PathBuf::from("/reclaim/new");
             let _ = locks
-                .acquire(k, &[], &cancel, Deadline::None)
+                .acquire(k, &[], &cancel, Deadline::default())
                 .await
                 .unwrap();
             let entries = locks.inner.entries.lock().expect("lock registry poisoned");
@@ -279,7 +274,7 @@ mod tests {
             let (_trigger, cancel) = CancelToken::new();
             let k = PathBuf::from("/roundtrip");
             let guard = locks
-                .acquire(k.clone(), &[], &cancel, Deadline::None)
+                .acquire(k.clone(), &[], &cancel, Deadline::default())
                 .await
                 .unwrap();
             // A second independent owner queues: it cannot acquire while held.
@@ -287,7 +282,7 @@ mod tests {
             let cancel2 = cancel.clone();
             let second = smol::spawn(async move {
                 locks2
-                    .acquire(k.clone(), &[], &cancel2, Deadline::None)
+                    .acquire(k.clone(), &[], &cancel2, Deadline::default())
                     .await
                     .unwrap()
             });
@@ -296,6 +291,28 @@ mod tests {
             }
             drop(guard);
             let _ = second.await;
+        });
+    }
+
+    #[test]
+    fn lock_wait_honours_a_shared_pause() {
+        smol::block_on(async {
+            let locks = FileWriteLocks::new();
+            let (_trigger, cancel) = CancelToken::new();
+            let k = PathBuf::from("/paused");
+            let holder = locks
+                .acquire(k.clone(), &[], &cancel, Deadline::default())
+                .await
+                .unwrap();
+            let start = Instant::now();
+            let deadline = Deadline::at(start + SPENT_BUDGET);
+            deadline.pause_at(start);
+            let mut waiter = Box::pin(locks.acquire(k, &[], &cancel, deadline.clone()));
+
+            assert!(poll_once(waiter.as_mut()).await.is_none());
+            drop(holder);
+            assert!(waiter.await.is_ok());
+            deadline.resume_at(Instant::now());
         });
     }
 }
