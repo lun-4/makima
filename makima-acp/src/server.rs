@@ -37,7 +37,7 @@ use makima_agent::session_coordinator::{
 use makima_agent::session_defaults;
 use makima_agent::session_options::{SessionOptionError, SessionOptionsSnapshot};
 use makima_agent::session_recovery::continue_all_agents;
-use makima_agent::tools::QuestionMode;
+use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::types::AgentEvent;
 use makima_agent::{
     AgentInput, AgentManagerHandle, AgentRef, CancelScope, Envelope, ImageMediaType, ImageSource,
@@ -726,6 +726,7 @@ fn interactive_params(params: &AcpParams, cwd: PathBuf, elicitation: bool) -> In
         project_config: ProjectConfig::discover(&cwd),
         initial_wd: cwd,
         modes: params.lua_event_handle.mode_registry(),
+        registry: Arc::clone(ToolRegistry::global_arc()),
         yolo: params.yolo,
         system_prompt_override: params.system_prompt_override.clone(),
         append_system_prompt: params.append_system_prompt.clone(),
@@ -2842,6 +2843,7 @@ mod tests {
                 model_policy: Arc::default(),
                 providers: spec_providers(),
                 modes: Arc::new(makima_agent::ModeRegistry::builtin()),
+                registry: Arc::clone(ToolRegistry::global_arc()),
                 plugin_rules: Arc::default(),
                 project_config: ProjectConfig::for_project(Path::new("/tmp")),
                 local_tools: Default::default(),

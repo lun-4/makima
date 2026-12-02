@@ -25,8 +25,8 @@ use makima_agent::permissions::PluginRuleStore;
 use makima_agent::session::{Durability, OpenRequest, SessionEvent, SessionHandle, open};
 use makima_agent::session_coordinator::SessionOptionCatalog;
 use makima_agent::session_defaults;
-use makima_agent::tools::QUESTION_TOOL_NAME;
 use makima_agent::tools::offload::OffloadCleanup;
+use makima_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
 use makima_agent::{
     AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, ImageSource, PermissionsConfig,
     TurnOutcome,
@@ -501,6 +501,7 @@ pub fn run(
                 model_policy: Arc::clone(&model_policy),
                 providers: Arc::clone(&providers),
                 modes: lua_handle.mode_registry(),
+                registry: Arc::clone(ToolRegistry::global_arc()),
                 plugin_rules: Arc::clone(&plugin_rules),
                 project_config,
                 local_tools: Default::default(),
@@ -1065,6 +1066,7 @@ mod tests {
             model_policy: Arc::default(),
             providers: print_providers(),
             modes: EventHandle::disconnected_for_test().mode_registry(),
+            registry: Arc::clone(ToolRegistry::global_arc()),
             plugin_rules: Arc::default(),
             project_config: ProjectConfig::for_project(cwd),
             local_tools: Default::default(),

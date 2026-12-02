@@ -1005,6 +1005,7 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
                     model_policy: policy,
                     providers,
                     modes,
+                    registry: Arc::clone(ToolRegistry::global_arc()),
                     plugin_rules: Arc::default(),
                     project_config: ProjectConfig::for_project(dir.path()),
                     local_tools: Arc::new(HashMap::from([(
