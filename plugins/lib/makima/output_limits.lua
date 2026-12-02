@@ -9,12 +9,15 @@ local M = {}
 
 M.DEFAULT_MAX_LINE_BYTES = DEFAULT_MAX_LINE_BYTES
 M.specs = {
-  max_output_lines = { type = "integer", desc = "Override `agent.max_output_lines` for this tool." },
-  max_output_bytes = { type = "integer", desc = "Override `agent.max_output_bytes` for this tool." },
+  max_output_lines = { type = "integer", desc = "Override `agent.max_output_lines` for this tool's model output." },
+  max_output_bytes = { type = "integer", desc = "Override `agent.max_output_bytes` for this tool's model output." },
 }
 
+--- Per-line cap, or nil for full output.
 function M.line_bytes(ctx)
-  return ctx:config("max_line_bytes", DEFAULT_MAX_LINE_BYTES)
+  if ctx:output_mode() ~= "full" then
+    return ctx:config("max_line_bytes", DEFAULT_MAX_LINE_BYTES)
+  end
 end
 
 function M.extend(spec)
@@ -25,7 +28,11 @@ function M.extend(spec)
 end
 
 --- Returns max_lines, max_bytes: tool override when set, agent-wide otherwise.
+--- Full output returns nil, nil.
 function M.resolve(opts, ctx)
+  if ctx:output_mode() == "full" then
+    return nil, nil
+  end
   return opts.max_output_lines or ctx:config("max_output_lines", DEFAULT_MAX_OUTPUT_LINES),
     opts.max_output_bytes or ctx:config("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
 end

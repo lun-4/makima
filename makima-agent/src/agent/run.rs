@@ -31,7 +31,7 @@ use crate::session::AnswerRouter;
 use crate::tools::offload::OffloadStore;
 use crate::tools::{
     Deadline, FileReadTracker, LocalTools, RequestTools, ToolActivation, ToolAudience, ToolContext,
-    TurnToolBindings,
+    ToolOutputMode, TurnToolBindings,
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentMode, DoneReason, EventSender,
@@ -1120,6 +1120,7 @@ impl<'h> Agent<'h> {
             tool_filter: Arc::clone(self.tools.filter()),
             request_tools: Some(self.tools.clone()),
             tool_output_lines: self.tool_output_lines,
+            output_mode: ToolOutputMode::Compact,
             permissions: Arc::clone(&self.permissions),
             timeouts: self.timeouts,
             file_tracker: Arc::clone(&self.file_tracker),

@@ -42,8 +42,12 @@ local function occurrences(lines)
 end
 
 -- First long line in old_lines[from..to] without an occurrence left in
--- `available`, consuming one occurrence for each line that has one.
+-- `available`, consuming one occurrence for each line that has one. A nil
+-- `max_line_bytes` means lines were shown whole, so none is long.
 local function first_unmatched_long(old_lines, from, to, available, max_line_bytes)
+  if not max_line_bytes then
+    return nil
+  end
   for i = from, to do
     local line = old_lines[i]
     if #line > max_line_bytes then
