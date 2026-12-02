@@ -15,6 +15,7 @@ pub mod model;
 mod offload_cleanup;
 pub mod paths;
 pub mod plans;
+pub mod plugin_session;
 mod resources;
 pub mod session_lock;
 pub mod session_state;
