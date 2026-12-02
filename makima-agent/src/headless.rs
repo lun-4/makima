@@ -132,6 +132,8 @@ pub struct FrontendProfile {
     pub mcp_lifecycle: McpLifecycle,
     /// Emit `ControlError` for frontends that do not display root setup outcomes.
     pub report_setup_errors: bool,
+    /// Let plugins attach opt-in tools to the root for its next requests.
+    pub tool_attachments: bool,
 }
 
 impl Default for FrontendProfile {
@@ -144,6 +146,7 @@ impl Default for FrontendProfile {
             excluded_tools: Vec::new(),
             mcp_lifecycle: McpLifecycle::Owned,
             report_setup_errors: false,
+            tool_attachments: false,
         }
     }
 }
@@ -157,6 +160,7 @@ impl FrontendProfile {
             hold_input_after_failure: true,
             mcp_lifecycle: McpLifecycle::Shared { init_cancel },
             report_setup_errors: true,
+            tool_attachments: true,
             ..Self::default()
         }
     }
@@ -182,6 +186,7 @@ pub struct InteractiveParams {
     pub model_policy: Arc<ModelPolicy>,
     pub providers: Arc<ProviderRegistry>,
     pub modes: Arc<crate::ModeRegistry>,
+    pub registry: Arc<ToolRegistry>,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub project_config: ProjectConfig,
     pub local_tools: LocalTools,
@@ -523,6 +528,7 @@ pub struct HeadlessBackend {
     params: AgentParams,
     persist_turn_results: bool,
     excluded_tools: Vec<&'static str>,
+    tool_attachments: bool,
     hold_input_after_failure: bool,
     report_setup_errors: bool,
     mcp_lifecycle: McpLifecycle,
@@ -554,6 +560,7 @@ impl HeadlessBackend {
         Self {
             persist_turn_results: options.persist_turn_results,
             excluded_tools: profile.excluded_tools,
+            tool_attachments: profile.tool_attachments && !options.child,
             hold_input_after_failure: profile.hold_input_after_failure,
             report_setup_errors: profile.report_setup_errors,
             mcp_lifecycle: profile.mcp_lifecycle,
@@ -659,7 +666,12 @@ impl HeadlessBackend {
     }
 
     fn tools(&self, config: &EffectiveAgentConfig) -> RequestTools {
-        RequestTools::build(
+        let build = if self.tool_attachments {
+            RequestTools::build_for_tui
+        } else {
+            RequestTools::build
+        };
+        build(
             &self.params.registry,
             &template::env_vars_for(config.context.cwd()),
             &config.model,
@@ -724,6 +736,8 @@ impl HeadlessBackend {
             pending_output_limits: None,
             write_lock_chain: Arc::new(Vec::new()),
             managed_turn: None,
+            advertised_attachments: None,
+            tool_claim: None,
         }
     }
 
@@ -1280,6 +1294,9 @@ pub(crate) fn spawn_session_runner(
     let manager = manager.unwrap_or_else(|_| {
         AgentManagerHandle::new(AgentLimits::default()).expect("default agent limits are valid")
     });
+    if params.profile.tool_attachments {
+        manager.enable_tool_attachments();
+    }
     let root = RootReadiness::default();
     let (guard, events) = crate::types::event_stream();
     let agent_tx = guard.tx().clone();
@@ -1346,7 +1363,7 @@ pub(crate) fn spawn_session_runner(
         |config| (config.context.cwd(), &config.model, config.workflow),
     );
     let tools = RequestTools::build(
-        ToolRegistry::global(),
+        &params.registry,
         &template::env_vars_for(cwd),
         model,
         &params.config,
@@ -1455,7 +1472,7 @@ pub(crate) fn spawn_session_runner(
                         root_context: None,
                         modes: Arc::clone(&params.modes),
                         subagent_cancels: children,
-                        registry: Arc::clone(ToolRegistry::global_arc()),
+                        registry: params.registry,
                         audience: ToolAudience::MAIN,
                         question_mode: QuestionMode::Headless,
                         interactive_reauth: false,
@@ -2178,6 +2195,7 @@ pub(crate) mod tests {
             defaults: Default::default(),
             model_policy: Arc::default(),
             modes: Arc::new(ModeRegistry::builtin()),
+            registry: Arc::clone(ToolRegistry::global_arc()),
             plugin_rules: Arc::default(),
             project_config: ProjectConfig::for_project(Path::new(TEST_CWD.as_str())),
             local_tools: Arc::default(),
