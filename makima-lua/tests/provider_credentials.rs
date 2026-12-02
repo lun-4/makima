@@ -33,7 +33,8 @@ const NOT_A_CTX: &str = "userdata";
 const NET_TIMEOUT_ENV: &str = "MAKIMA_NET_TIMEOUT_SECS";
 const NET_TIMEOUT_SECS: &str = "1";
 const SPEC: &str = "fake/fake-1";
-const BOUND: Duration = Duration::from_secs(10);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const BOUND: Duration = Duration::from_secs(30);
 const API_KEY: &str = "sk-written-by-lua";
 const OTHER_API_KEY: &str = "sk-written-by-rust";
 const HOST: &str = "http://localhost:8080";

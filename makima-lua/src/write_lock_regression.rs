@@ -79,10 +79,18 @@ fn dispatch(ctx: &ToolContext, id: &str, name: &str, input: Value) -> ToolDoneEv
     ))
 }
 
+/// The fs API makes a rooted path absolute against the cwd, and on Windows a
+/// rooted path without a drive is not absolute, so seeds must use the same
+/// spelling the tools resolve to.
+fn resolve(path: &str) -> PathBuf {
+    std::env::current_dir().unwrap().join(path)
+}
+
 fn file_content(fs: &InMemoryFs, path: &str) -> String {
+    let path = resolve(path);
     fs.files()
         .into_iter()
-        .find(|(p, _)| p.to_string_lossy() == path)
+        .find(|(p, _)| *p == path)
         .map(|(_, bytes)| String::from_utf8(bytes).expect("utf8 content"))
         .expect("file exists on the backend")
 }
@@ -100,7 +108,7 @@ fn edit_opts() -> HashMap<String, Map<String, Value>> {
 #[test]
 fn batch_edits_same_file_preserve_all_replacements() {
     let fs = Arc::new(InMemoryFs::new());
-    fs.seed(std::path::Path::new(FILE), b"alpha\nbeta\ngamma\n".to_vec());
+    fs.seed(&resolve(FILE), b"alpha\nbeta\ngamma\n".to_vec());
     let (registry, _host) = boot(Arc::clone(&fs), &["batch", "edit", "write"]);
     let ctx = shared_ctx(&registry);
 
@@ -140,7 +148,7 @@ fn edit_handlers_bypassing_lock_lose_updates() {
     let barrier = ReadBarrierFs::new();
     barrier
         .fs
-        .seed(std::path::Path::new(FILE), b"alpha\nbeta\ngamma\n".to_vec());
+        .seed(&resolve(FILE), b"alpha\nbeta\ngamma\n".to_vec());
     let (registry, _host) = boot_with_backend(&["edit"], Arc::clone(&barrier) as _, HashMap::new());
     let ctx = shared_ctx(&registry);
 
@@ -181,7 +189,7 @@ fn edit_handlers_bypassing_lock_lose_updates() {
 fn mutable_tools_share_path_lock() {
     // edit + multiedit over disjoint regions of one file.
     let fs = Arc::new(InMemoryFs::new());
-    fs.seed(std::path::Path::new(FILE), b"aaa\nbbb\nccc\nddd\n".to_vec());
+    fs.seed(&resolve(FILE), b"aaa\nbbb\nccc\nddd\n".to_vec());
     let (registry, _host) =
         boot_with_backend(&["edit", "write"], Arc::clone(&fs) as _, edit_opts());
     let ctx = shared_ctx(&registry);
@@ -206,7 +214,7 @@ fn mutable_tools_share_path_lock() {
 
     // edit + edit_lines: the line tool shares the same key.
     let fs = Arc::new(InMemoryFs::new());
-    fs.seed(std::path::Path::new(FILE), b"one\ntwo\nthree\n".to_vec());
+    fs.seed(&resolve(FILE), b"one\ntwo\nthree\n".to_vec());
     let (registry, _host) =
         boot_with_backend(&["edit", "write"], Arc::clone(&fs) as _, edit_opts());
     let ctx = shared_ctx(&registry);
@@ -229,7 +237,7 @@ fn mutable_tools_share_path_lock() {
     // edit + write overlap: a serialized outcome is entirely one handler's
     // result; a raced one would be a torn mix.
     let fs = Arc::new(InMemoryFs::new());
-    fs.seed(std::path::Path::new(FILE), b"old\n".to_vec());
+    fs.seed(&resolve(FILE), b"old\n".to_vec());
     let (registry, _host) =
         boot_with_backend(&["edit", "write"], Arc::clone(&fs) as _, edit_opts());
     let ctx = shared_ctx(&registry);
@@ -255,7 +263,7 @@ fn mutable_tools_share_path_lock() {
 
     // insert_lines joins the same namespace.
     let fs = Arc::new(InMemoryFs::new());
-    fs.seed(std::path::Path::new(FILE), b"a\nc\n".to_vec());
+    fs.seed(&resolve(FILE), b"a\nc\n".to_vec());
     let (registry, _host) =
         boot_with_backend(&["edit", "write"], Arc::clone(&fs) as _, edit_opts());
     let ctx = shared_ctx(&registry);
@@ -281,9 +289,7 @@ fn mutable_tools_share_path_lock() {
 #[test]
 fn edit_and_write_handlers_use_atomic_write() {
     let watch = Watch::new();
-    watch
-        .fs
-        .seed(std::path::Path::new(FILE), b"before\n".to_vec());
+    watch.fs.seed(&resolve(FILE), b"before\n".to_vec());
     let (registry, _host) = boot_with_watch(&watch, &["edit", "write"]);
     let ctx = shared_ctx(&registry);
 
@@ -820,7 +826,7 @@ fn dispatched_handlers_serialize_on_the_lock() {
         let probe = ProbeFs::new();
         probe
             .fs
-            .seed(std::path::Path::new(FILE), b"alpha\nbeta\ngamma\n".to_vec());
+            .seed(&resolve(FILE), b"alpha\nbeta\ngamma\n".to_vec());
         let (registry, _host) = boot_with_backend(&["edit"], Arc::clone(&probe) as _, edit_opts());
         let ctx = shared_ctx(&registry);
         probe.arm_read_gate();
@@ -884,6 +890,116 @@ fn dispatched_handlers_serialize_on_the_lock() {
     });
 }
 
+#[test_case::test_case(false; "cancelled_caller")]
+#[test_case::test_case(true; "dropped_caller")]
+fn parked_mutable_path_callback_does_not_block_runtime(abandon: bool) {
+    const TOOL: &str = "parked_mutable";
+    const PROBE: &str = "parked_mutable_probe";
+    const CANCELLED: &str = "cancelled";
+    let fs = ProbeFs::new();
+    fs.fs.seed(&resolve(FILE), b"target".to_vec());
+    let (registry, host) = boot_with_backend(&[], fs.clone(), HashMap::new());
+    host.load_source(
+        TOOL,
+        &format!(
+            r#"
+local resumed, handlers = 0, 0
+makima.api.register_tool({{
+    name = "{TOOL}", description = "parked mutable callback", schema = {{ type = "object", properties = {{}} }},
+    mutable_path = function()
+        assert(makima.fs.read({FILE:?}))
+        resumed += 1
+        return {FILE:?}
+    end,
+    handler = function() handlers += 1; return "executed" end,
+}})
+makima.api.register_tool({{
+    name = "{PROBE}", description = "callback status", schema = {{ type = "object", properties = {{}} }},
+    handler = function() return makima.json.encode({{ resumed, handlers }}) end,
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut ctx = shared_ctx(&registry);
+    let (trigger, cancel) = makima_agent::cancel::CancelToken::new();
+    ctx.cancel = cancel;
+    fs.arm_read_gate();
+    smol::block_on(async {
+        let running = smol::spawn({
+            let ctx = ctx.clone();
+            async move {
+                tool_dispatch::run(TOOL.into(), TOOL, &json!({}), &ctx, CallOrigin::Nested).await
+            }
+        });
+        fs.wait_read().await;
+        let probe =
+            tool_dispatch::run(PROBE.into(), PROBE, &json!({}), &ctx, CallOrigin::Nested).await;
+        assert!(!probe.is_error, "{}", probe.output.as_text());
+        assert_eq!(probe.output.as_text(), "[0,0]");
+        if abandon {
+            let _ = running.cancel().await;
+        } else {
+            trigger.cancel();
+            let result = running.await;
+            assert!(result.is_error);
+            assert!(result.output.as_text().contains(CANCELLED));
+        }
+        host.drain_tasks_for_test();
+        fs.release_read_gate();
+        let fresh = shared_ctx(&registry);
+        let probe =
+            tool_dispatch::run(PROBE.into(), PROBE, &json!({}), &fresh, CallOrigin::Nested).await;
+        assert!(!probe.is_error, "{}", probe.output.as_text());
+        assert_eq!(probe.output.as_text(), "[0,0]");
+    });
+}
+
+#[test_case::test_case(false; "unload")]
+#[test_case::test_case(true; "reload")]
+fn plugin_replacement_cancels_parked_mutable_path_before_side_effects(reload: bool) {
+    const TOOL: &str = "replaced_mutable";
+    const REPLACED: &str = "callback escaped replacement";
+    let fs = ProbeFs::new();
+    fs.fs.seed(&resolve(FILE), b"original".to_vec());
+    let (registry, host) = boot_with_backend(&[], fs.clone(), HashMap::new());
+    let source = format!(
+        r#"
+makima.api.register_tool({{
+    name = "{TOOL}", description = "replaced callback", schema = {{ type = "object", properties = {{}} }},
+    mutable_path = function()
+        assert(makima.fs.read({FILE:?}))
+        assert(makima.fs.write({FILE:?}, {REPLACED:?}))
+        return {FILE:?}
+    end,
+    handler = function() error("handler must not execute") end,
+}})
+"#
+    );
+    host.load_source(TOOL, &source).unwrap();
+    let ctx = shared_ctx(&registry);
+    fs.arm_read_gate();
+    smol::block_on(async {
+        let running = smol::spawn(async move {
+            tool_dispatch::run(TOOL.into(), TOOL, &json!({}), &ctx, CallOrigin::Nested).await
+        });
+        fs.wait_read().await;
+        if reload {
+            host.load_source(TOOL, &source).unwrap();
+        } else {
+            host.unload(TOOL).unwrap();
+        }
+        host.drain_tasks_for_test();
+        let result = running.await;
+        assert!(result.is_error, "{}", result.output.as_text());
+        assert!(!fs.events().iter().any(|event| event == "write"));
+        fs.release_read_gate();
+        host.drain_tasks_for_test();
+        assert_eq!(file_content(&fs.fs, FILE), "original");
+        assert!(!fs.events().iter().any(|event| event == "write"));
+    });
+}
+
 /// memory write and delete share the lock namespace through the computed
 /// `mutable_path` callback. With the delete's existence check parked, a
 /// concurrent same-note write must stay blocked; release the delete and its
@@ -909,7 +1025,7 @@ fn memory_write_and_delete_serialize_on_shared_lock() {
             .files()
             .into_iter()
             .map(|(p, _)| p)
-            .find(|p| p.to_string_lossy().ends_with("memories/notes.md"))
+            .find(|p| p.ends_with("memories/notes.md"))
             .expect("seeded note exists")
             .to_path_buf();
         probe.clear_events();
@@ -1003,22 +1119,20 @@ fn memory_computed_mutable_path_locks_the_real_note() {
     };
     let mut first_ctx = shared_ctx(&registry);
     first_ctx.cwd = PathBuf::from("/projects/first");
-    let first_target = parse_write()
-        .mutable_path(&first_ctx)
+    let first_target = smol::block_on(parse_write().mutable_path(&first_ctx))
+        .expect("memory path callback succeeds")
         .expect("memory write declares a mutable path");
     let mut second_ctx = first_ctx.clone();
     second_ctx.cwd = PathBuf::from("/projects/second");
-    let second_target = parse_write()
-        .mutable_path(&second_ctx)
+    let second_target = smol::block_on(parse_write().mutable_path(&second_ctx))
+        .expect("memory path callback succeeds")
         .expect("memory write declares a mutable path");
     assert!(
         first_target.is_absolute(),
         "lock key must be absolute: {first_target:?}"
     );
     assert!(
-        first_target
-            .to_string_lossy()
-            .ends_with("memories/notes.md"),
+        first_target.ends_with("memories/notes.md"),
         "lock key must be the note's real location: {first_target:?}"
     );
     assert_ne!(
@@ -1031,7 +1145,9 @@ fn memory_computed_mutable_path_locks_the_real_note() {
         .parse(&json!({"command": "read", "path": "notes.md"}))
         .expect("parse");
     assert!(
-        read.mutable_path(&first_ctx).is_none(),
+        smol::block_on(read.mutable_path(&first_ctx))
+            .unwrap()
+            .is_none(),
         "memory read must not participate in write serialization"
     );
 }
@@ -1280,7 +1396,7 @@ fn guarded_content() -> Vec<u8> {
 #[test]
 fn guard_holds_through_dispatcher_with_stale_check_off() {
     let fs = Arc::new(InMemoryFs::new());
-    fs.seed(std::path::Path::new(GUARDED_FILE), guarded_content());
+    fs.seed(&resolve(GUARDED_FILE), guarded_content());
     let (registry, _host) = boot(Arc::clone(&fs), &["write"]);
     let mut ctx = shared_ctx(&registry);
     ctx.config.stale_read_check = false;
@@ -1400,9 +1516,7 @@ fn write_target_errors_fail_closed(fail_stat: bool, fail_read_bytes: bool) {
         fail_stat,
         fail_read_bytes,
     });
-    failing
-        .fs
-        .seed(std::path::Path::new(GUARDED_FILE), guarded_content());
+    failing.fs.seed(&resolve(GUARDED_FILE), guarded_content());
     let (registry, _host) =
         boot_with_backend(&["write"], Arc::clone(&failing) as _, HashMap::new());
     let ctx = shared_ctx(&registry);
@@ -1447,7 +1561,7 @@ fn mcp_offload_readable_by_lua_read() {
     ctx.offload = Some(Arc::new(OffloadStore::new(Box::new(
         InMemoryOffloadBackend::new(
             Arc::clone(&fs),
-            PathBuf::from(STATE_DIR).join("sessions/offload/s"),
+            resolve(STATE_DIR).join("sessions/offload/s"),
         ),
     ))));
     ctx.mcp = Some(stub_session_with_result(&[(MCP_TOOL_QUALIFIED, "")], &text));

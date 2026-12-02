@@ -5,8 +5,8 @@
 use makima_agent::SessionMailbox;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::parse_thinking;
+use makima_storage::defaults::DefaultsStore;
 use makima_storage::id::MakimaId;
-use makima_storage::sessions::{Prefs, write_prefs};
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 use crate::agent_errors::{
@@ -143,7 +143,7 @@ async fn delete(
 /// ```lua
 /// {
 ///   id,
-///   title,             -- nil under headless drivers
+///   title,
 ///   status = "idle" | "working" | "needs_input",
 ///   updated_at,        -- unix seconds
 ///   usage = {
@@ -155,8 +155,7 @@ async fn delete(
 ///
 /// `usage` includes subagent spend. Costs are the values recorded when each
 /// turn was billed and stay nil when unpriced. `models` is sorted by total
-/// tokens, descending, then spec; headless drivers do not split usage by
-/// model and leave it empty. Model, mode and options are on the agent:
+/// tokens, descending, then spec. Model, mode and options are on the agent:
 /// `Agent:config(ctx)`; per-turn context size and list price are on the
 /// `TurnEnd` autocmd.
 ///
@@ -265,33 +264,70 @@ async fn set_title(
 /// Persists the default thinking setting for new sessions without changing
 /// any live session. Every frontend starts a blank session on it, ahead of
 /// `always_thinking`. `mode` is a thinking setting as `Agent:set_model`
-/// accepts it. Print saves nothing, so there it returns an error and leaves
-/// the saved default alone.
+/// accepts it. It returns once the value is on disk, with the write error
+/// when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
+/// leaves the saved default alone.
 ///
 /// @param mode string The thinking setting.
 /// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
 /// @example
 /// makima.session.set_default_thinking("medium")
 #[lua_fn]
-fn set_default_thinking(lua: &Lua, mode: String) -> LuaResult<Pair<Table>> {
-    if crate::runtime::in_delegated_tool(lua) {
+async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+    if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(DELEGATED_HOST_MUTATION));
     }
-    try_pair!(crate::runtime::validate_plugin_effect(lua));
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
     if lua.app_data_ref::<NoPreferences>().is_some() {
         return Ok(err_pair(NO_PREFERENCES_ERR));
     }
     let thinking = try_pair!(parse_thinking(mode.trim()));
-    let state_dir = try_pair!(host_state_dir(lua));
-    try_pair!(write_prefs(
-        &state_dir,
-        &Prefs {
-            default_thinking: Some(thinking.into()),
-        },
-    ));
+    let state_dir = try_pair!(host_state_dir(&lua));
+    let store = DefaultsStore::shared(&state_dir);
+    try_pair!(smol::unblock(move || store.save_thinking(thinking.into())).await);
     let reply = lua.create_table()?;
     reply.set("mode", thinking.to_string())?;
     Ok((Some(reply), None))
+}
+
+/// Waits for the default thinking recorded so far to be written and answers
+/// whether the files hold `mode`. Setting the main agent's thinking with
+/// `Agent:set_model` records it as the default; this reports that save's
+/// outcome without recording again, so it cannot overwrite a newer choice
+/// another agent or process made since. It errors when that choice replaced
+/// `mode`, or when the write failed. Print saves nothing, so there it returns an error.
+///
+/// @param mode string The thinking setting that was just applied.
+/// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
+/// @example
+/// local _, err = makima.session.confirm_default_thinking("medium")
+#[lua_fn]
+async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+    if crate::runtime::in_delegated_tool(&lua) {
+        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+    }
+    try_pair!(crate::runtime::validate_plugin_effect(&lua));
+    if lua.app_data_ref::<NoPreferences>().is_some() {
+        return Ok(err_pair(NO_PREFERENCES_ERR));
+    }
+    let thinking = try_pair!(parse_thinking(mode.trim()));
+    let state_dir = try_pair!(host_state_dir(&lua));
+    let store = DefaultsStore::shared(&state_dir);
+    try_pair!(smol::unblock(move || store.confirm_thinking(thinking.into())).await);
+    let reply = lua.create_table()?;
+    reply.set("mode", thinking.to_string())?;
+    Ok((Some(reply), None))
+}
+
+/// Whether this frontend saves preferences. Print does not, so a caller can
+/// skip announcing a save that will never happen.
+///
+/// @return boolean True when defaults for new sessions are saved.
+/// @example
+/// if makima.session.saves_defaults() then makima.ui.flash("saving...") end
+#[lua_fn]
+fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
+    Ok(lua.app_data_ref::<NoPreferences>().is_none())
 }
 
 /// Delegated tools may change only the session their turn belongs to.
@@ -312,23 +348,30 @@ lua_table! {
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
+    use std::fs;
     use std::sync::Arc;
 
     use makima_agent::session_coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_storage::StateDir;
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
+    use makima_storage::defaults::SUPERSEDED;
+    use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
     use mlua::Value;
     use serde_json::json;
     use test_case::test_case;
+
+    const PREFS_FILE: &str = "prefs.json";
 
     fn lua_with_session(tx: Option<flume::Sender<UiAction>>) -> Lua {
         let lua = Lua::new();
@@ -358,6 +401,54 @@ mod tests {
         })
         .unwrap();
         (mailbox, coordinator)
+    }
+
+    #[test_case(false ; "saved")]
+    #[test_case(true ; "write_failure")]
+    fn set_default_thinking_returns_once_the_write_settled(blocked: bool) {
+        let directory = tempfile::TempDir::new().unwrap();
+        if blocked {
+            fs::create_dir(directory.path().join(PREFS_FILE)).unwrap();
+        }
+        let lua = lua_with_session(None);
+        lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
+        let (reply, error): (Option<Table>, Option<String>) = smol::block_on(
+            lua.load("return session.set_default_thinking('high')")
+                .eval_async(),
+        )
+        .unwrap();
+        assert_eq!(reply.is_none(), blocked);
+        assert_eq!(error.is_some(), blocked);
+        let on_disk = read_prefs(&StateDir::from_path(directory.path().to_path_buf()));
+        assert_eq!(on_disk.default_thinking.is_some(), !blocked);
+    }
+
+    #[test]
+    fn confirm_default_thinking_reports_a_level_another_process_replaced() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let dir = StateDir::from_path(directory.path().to_path_buf());
+        let lua = lua_with_session(None);
+        lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
+        let confirm = |lua: &Lua| -> Option<String> {
+            let (_, error): (Option<Table>, Option<String>) = smol::block_on(
+                lua.load("return session.confirm_default_thinking('high')")
+                    .eval_async(),
+            )
+            .unwrap();
+            error
+        };
+        DefaultsStore::shared(&dir)
+            .save(None, Some(parse_thinking("high").unwrap().into()))
+            .unwrap();
+        assert_eq!(confirm(&lua), None);
+        write_prefs(
+            &dir,
+            &Prefs {
+                default_thinking: Some(parse_thinking("low").unwrap().into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(confirm(&lua).as_deref(), Some(SUPERSEDED));
     }
 
     #[test]
