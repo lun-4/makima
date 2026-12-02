@@ -558,7 +558,7 @@ impl ToolInvocation for LuaToolInvocation {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         let nested = self.nested;
-        let deadline = ctx.deadline;
+        let deadline = ctx.deadline.clone();
         let plugin = self.plugin;
         let tool = self.tool;
         let generation = self.generation;
@@ -568,12 +568,12 @@ impl ToolInvocation for LuaToolInvocation {
 
         Box::pin(async move {
             let now = Instant::now();
-            let invocation_deadline = invocation_deadline(deadline, tool_timeout, now);
+            let invocation = invocation_deadline(&deadline, tool_timeout, now);
             if let Err(error) = deadline.check() {
                 return Err(error).into();
             }
             let mut invocation_ctx = ctx.clone();
-            invocation_ctx.deadline = invocation_deadline.map_or(Deadline::None, Deadline::At);
+            invocation_ctx.deadline = invocation;
             let ctx = &invocation_ctx;
             let (reply_tx, reply_rx) = flume::bounded::<ToolCallReply>(1);
             let live = ctx.tool_use_id.clone().map(|id| LiveCtx {
@@ -589,7 +589,6 @@ impl ToolInvocation for LuaToolInvocation {
                     generation,
                     input,
                     ctx: Box::new(lua_ctx),
-                    deadline: invocation_deadline,
                     reply: reply_tx,
                     live,
                     nested,
@@ -606,7 +605,7 @@ impl ToolInvocation for LuaToolInvocation {
                     reply.deadline = if reply.timeout_cleanup {
                         Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
                     } else {
-                        match (reply.deadline, invocation_deadline) {
+                        match (reply.deadline, ctx.deadline.instant()) {
                             (Some(runtime), Some(invocation)) => Some(runtime.min(invocation)),
                             (runtime, invocation) => runtime.or(invocation),
                         }
@@ -704,16 +703,10 @@ impl ToolInvocation for LuaToolInvocation {
     }
 }
 
-fn invocation_deadline(
-    inherited: Deadline,
-    timeout: Option<Duration>,
-    now: Instant,
-) -> Option<Instant> {
-    let deadline =
-        inherited.min(timeout.map_or(Deadline::None, |timeout| Deadline::At(now + timeout)));
-    match deadline {
-        Deadline::At(deadline) => Some(deadline),
-        Deadline::None => None,
+fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Instant) -> Deadline {
+    match timeout {
+        Some(timeout) => inherited.min(&Deadline::at(now + timeout)),
+        None => inherited.clone(),
     }
 }
 
@@ -2395,7 +2388,7 @@ impl ToolCallReply {
 
     async fn finalize(mut self, ctx: &ToolContext) -> Self {
         let mut ctx = ctx.clone();
-        ctx.deadline = self.deadline.map_or(Deadline::None, Deadline::At);
+        ctx.deadline = Deadline::from(self.deadline);
         if let Some(pending) = &ctx.pending_output_limits {
             let mut pending = pending.lock_unpoisoned();
             let metadata = pending.get_or_insert_with(|| OutputFinalization {
@@ -2629,10 +2622,11 @@ impl LuaToolInvocation {
         &self,
         ctx: &ToolContext,
     ) -> Result<Option<PathBuf>, String> {
-        let deadline = match ctx.deadline {
-            Deadline::None => Instant::now() + MUTABLE_PATH_TIMEOUT,
-            Deadline::At(deadline) => deadline.min(Instant::now() + MUTABLE_PATH_TIMEOUT),
-        };
+        let cap = Instant::now() + MUTABLE_PATH_TIMEOUT;
+        let deadline = ctx
+            .deadline
+            .instant()
+            .map_or(cap, |deadline| deadline.min(cap));
         let (_abandon, cancel) = ctx.cancel.child();
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
@@ -2710,7 +2704,7 @@ mod tests {
             ..invocation(json!({}))
         };
         let mut ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
-        ctx.deadline = Deadline::At(Instant::now());
+        ctx.deadline = Deadline::at(Instant::now());
         assert_eq!(
             smol::block_on(invocation.mutable_path(&ctx)),
             Err(MUTABLE_PATH_TIMED_OUT.into())
@@ -2729,9 +2723,9 @@ mod tests {
         expected: Option<Duration>,
     ) {
         let now = Instant::now();
-        let inherited = inherited.map_or(Deadline::None, |duration| Deadline::At(now + duration));
+        let inherited = Deadline::from(inherited.map(|duration| now + duration));
         assert_eq!(
-            invocation_deadline(inherited, timeout, now),
+            invocation_deadline(&inherited, timeout, now).instant(),
             expected.map(|duration| now + duration)
         );
     }

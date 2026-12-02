@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyModifiers};
 use makima_agent::agent::tool_dispatch;
 use makima_agent::context::RootContext;
-use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
+use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
 use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use makima_agent::session::AnswerRouter;
 use makima_agent::template::{Vars, env_vars_for};
@@ -16,10 +16,11 @@ use makima_agent::tools::hook::{
 };
 use makima_agent::tools::offload::{LINE_CUT_PREFIX, OffloadStore};
 use makima_agent::tools::{
-    BoxFuture, CallOrigin, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER, HeaderFuture,
-    HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult,
-    ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource, TurnToolBindings,
-    format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
+    BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER,
+    HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext,
+    ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource,
+    TurnToolBindings, format_line_truncated_marker, test_support::stub_ctx_with,
+    timeout_annotation,
 };
 use makima_agent::{
     AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions,
@@ -43,6 +44,8 @@ use makima_storage::id::{MakimaId, SessionRef};
 #[cfg(unix)]
 use rustix::process::{Pid, test_kill_process_group};
 use serde_json::{Value, json};
+use smol::Timer;
+use smol::future::{block_on, or, zip};
 
 mod common;
 
@@ -5904,6 +5907,79 @@ fn question_tool_uses_the_host_reply(payload: &str, expected: &str) {
         answers.answer(ask, payload.to_owned()).unwrap();
     }));
     assert_eq!(result.output.unwrap().as_text(), expected);
+}
+
+const PROMPT_PROBE_ALLOWED: &str = "allowed";
+/// Never reached in a test, so only a pause can move it.
+const PROMPT_PROBE_BUDGET: Duration = Duration::from_secs(600);
+
+#[test]
+fn permission_prompt_pauses_lua_tool_deadline() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "prompt_probe",
+            description = "test",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                local ok, err = makima.agent.permission_prompt(ctx, {{ tool = "prompt_probe", scopes = {{ "probe" }} }})
+                if not ok then return "denied: " .. tostring(err) end
+                return "{PROMPT_PROBE_ALLOWED}"
+            end
+        }})"#
+    );
+    host.load_source("prompt_probe_plugin", &src).unwrap();
+    let answers = AnswerRouter::default();
+    let (event_tx, event_rx) = flume::unbounded();
+    let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&EventSender::new(event_tx)), None);
+    ctx.permissions = Arc::new(PermissionManager::new(
+        PermissionsConfig::default(),
+        ctx.cwd.clone(),
+        ProjectConfig::for_project(&ctx.cwd),
+        Arc::default(),
+    ));
+    ctx.execution_agent_id = Some(AgentId::generate());
+    ctx.answers = Some(answers.clone());
+    ctx.deadline = Deadline::after(PROMPT_PROBE_BUDGET);
+    let invocation = reg
+        .get("prompt_probe")
+        .unwrap()
+        .tool
+        .parse(&json!({}))
+        .unwrap();
+    let (result, paused) = block_on(zip(invocation.execute(&ctx), async {
+        let ask = or(
+            async {
+                loop {
+                    if let AgentEvent::PermissionRequest { ask, .. } =
+                        event_rx.recv_async().await.unwrap().event
+                    {
+                        break ask;
+                    }
+                }
+            },
+            async {
+                Timer::after(CANCEL_TEST_TIMEOUT).await;
+                panic!("tool did not request permission");
+            },
+        )
+        .await;
+        let paused = ctx.deadline.is_paused();
+        answers
+            .answer(ask, PermissionAnswer::AllowOnce.encode())
+            .unwrap();
+        paused
+    }));
+    host.unload("prompt_probe_plugin").unwrap();
+
+    assert_eq!(
+        result.output.map(|out| out.as_text()).as_deref(),
+        Ok(PROMPT_PROBE_ALLOWED)
+    );
+    assert!(paused, "the open prompt must pause the caller's deadline");
+    assert!(!ctx.deadline.is_paused(), "the answer must resume it");
 }
 
 #[test]

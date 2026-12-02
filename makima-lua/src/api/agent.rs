@@ -78,7 +78,7 @@ use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{OrchestrationServices, TrustedContext};
-use crate::runtime::Request;
+use crate::runtime::{Request, TaskHandle, lock_cell};
 
 const RECORDED_INSTRUCTIONS_UNAVAILABLE: &str =
     "recorded instructions are unavailable for this invocation";
@@ -963,7 +963,7 @@ async fn call_tool(
         if let Some(secs) = o.get::<Option<u64>>("timeout")? {
             tctx.deadline = tctx
                 .deadline
-                .min(Deadline::after(Duration::from_secs(secs)));
+                .min(&Deadline::after(Duration::from_secs(secs)));
         }
         on_buf = o.get::<Option<Function>>("on_live_buf")?;
         on_ann = o.get::<Option<Function>>("on_annotation")?;
@@ -1060,9 +1060,15 @@ async fn permission_prompt(
         force_prompt,
         ignore_command_head_case: crate::api::env::uses_native_windows_shell(&lua, &tool),
     };
-    let result = tctx
-        .permissions
-        .enforce(
+    // The task's own deadline holds `ctx:set_deadline` on top of the call's.
+    let deadline = lua
+        .app_data_ref::<TaskHandle>()
+        .map_or_else(Deadline::default, |task| {
+            lock_cell(&task).deadline.borrow().clone()
+        })
+        .min(&tctx.deadline);
+    let result = deadline
+        .paused_while(tctx.permissions.enforce(
             &tool_key,
             &perm_scopes,
             &tctx.event_tx,
@@ -1070,7 +1076,7 @@ async fn permission_prompt(
             tctx.tool_use_id.as_deref().unwrap_or(""),
             &tctx.cancel,
             tctx.restrict_write_to().as_deref(),
-        )
+        ))
         .await;
     try_pair!(invocation.validate(&lua));
     match result {
@@ -2616,26 +2622,91 @@ fn call_local_tool(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures_lite::future::poll_once;
     use makima_agent::actor::ActorLifecycle;
     use makima_agent::cancel::CancelToken;
+    use makima_agent::permissions::{PermissionAnswer, PermissionManager};
     use makima_agent::session::AnswerRouter;
     use makima_agent::tools::test_support::stub_ctx;
     use makima_agent::{
         AgentId, AgentParams, DoneReason, TurnCompleteEvent, TurnId, TurnOutcome, TurnResult,
         TurnTicket,
     };
+    use makima_config::{PermissionsConfig, ProjectConfig};
     use makima_providers::provider::{BoxFuture, Provider};
     use makima_providers::{
         AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
         RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
     use makima_storage::id::SessionRef;
+    use mlua::UserDataRef;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::runtime::{TaskCell, TaskScope};
 
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const HANG_GUARD: Duration = Duration::from_secs(30);
+    /// Never reached in a test, so only `ctx:set_deadline` narrows it.
+    const PROMPT_CALL_BUDGET: Duration = Duration::from_secs(600);
+    const PROMPT_PROBE: &str = r#"
+        return function()
+            assert(ctx:set_deadline(1))
+            return permission_prompt(ctx, { tool = "probe", scopes = { "probe" } })
+        end
+    "#;
+
+    #[test]
+    fn set_deadline_is_paused_by_permission_prompt() {
+        let lua = Lua::new();
+        let (event_tx, events) = flume::unbounded();
+        let answers = AnswerRouter::default();
+        let mut tctx = stub_ctx(&AgentMode::Build);
+        tctx.permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            tctx.cwd.clone(),
+            ProjectConfig::for_project(&tctx.cwd),
+            Arc::default(),
+        ));
+        tctx.event_tx = EventSender::new(event_tx);
+        tctx.answers = Some(answers.clone());
+        tctx.execution_agent_id = Some(AgentId::generate());
+        tctx.deadline = Deadline::after(PROMPT_CALL_BUDGET);
+        let mut cell = TaskCell::new(CancelToken::none(), None, None);
+        *cell.deadline.get_mut() = tctx.deadline.clone();
+        let scope = TaskScope::new(&lua, cell);
+        let mut ctx = LuaCtx::handler(&tctx);
+        ctx.bind_origin(scope.handle());
+        lua.globals().set("ctx", ctx).unwrap();
+        let prompt = lua
+            .create_async_function(|lua, (ctx, opts): (UserDataRef<LuaCtx>, Table)| {
+                permission_prompt(lua, ctx, opts)
+            })
+            .unwrap();
+        lua.globals().set("permission_prompt", prompt).unwrap();
+        let probe: Function = lua.load(PROMPT_PROBE).eval().unwrap();
+
+        smol::block_on(async {
+            let mut call = Box::pin(probe.call_async::<Pair<bool>>(()));
+            assert!(poll_once(call.as_mut()).await.is_none());
+            let ask = events
+                .try_iter()
+                .find_map(|envelope: Envelope| match envelope.event {
+                    AgentEvent::PermissionRequest { ask, .. } => Some(ask),
+                    _ => None,
+                })
+                .expect("expected permission request");
+            let task_deadline = lock_cell(scope.handle()).deadline.borrow().clone();
+            assert!(task_deadline.instant() < tctx.deadline.instant());
+            assert!(task_deadline.is_paused());
+
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .unwrap();
+            assert_eq!(call.await.unwrap(), (Some(true), None));
+            assert!(!task_deadline.is_paused());
+        });
+    }
 
     #[test_case::test_case("{}", Some(json!([])); "empty_table")]
     #[test_case::test_case("{{ name = 'read' }}", Some(json!([{ "name": "read" }])); "sequence")]
