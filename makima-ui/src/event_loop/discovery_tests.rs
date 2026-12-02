@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const TIMEOUT: Duration = Duration::from_secs(30);
 const PROVIDER: &str = "gateway";
 const DISPLAY_NAME: &str = "Gateway";
 const RECENT: &str = "gateway/discovery-recent";

@@ -147,6 +147,15 @@ pub fn canonical_key(path: &Path) -> PathBuf {
     incremental_canonicalize(&abs).unwrap_or_else(|| normalize_path(&abs))
 }
 
+/// {path} with its parent resolved by `canonical_key` and its final name kept,
+/// so a symlink at the destination stays visible to no-follow checks.
+pub fn canonical_parent(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonical_key(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Strip the `\\?\` prefix that Windows `canonicalize` adds, using the
 /// Rust `Prefix` enum for correct WTF-8 handling (no `.to_str()` lossy
 /// conversion).
@@ -228,6 +237,17 @@ pub fn init_at(root: PathBuf) -> Result<(), PathsInitError> {
             cache: root,
         }),
     )
+}
+
+/// A state root that lives as long as the test binary, for tests that need
+/// the process's paths initialized. One test binary runs many such tests in
+/// one process, so the first picks the root and the rest share it.
+#[cfg(feature = "test-util")]
+pub fn init_shared_for_test() -> &'static Path {
+    static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let root = ROOT.get_or_init(|| tempfile::tempdir().expect("test state dir"));
+    let _ = init_at(root.path().to_path_buf());
+    root.path()
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -65,7 +65,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `always_automode` | bool | `false` | Start every session with bash auto mode (classify every bash command) |
 | `always_fast` | bool | `false` | Start every session with fast mode on models that offer it, ignored elsewhere |
 | `always_workflow` | bool | `false` | Start every session with workflow mode (task tools callable inside code_execution) |
-| `always_thinking` | bool \| string | `false` | Start every session with extended thinking (true/"adaptive", "off", an effort level ("minimal" to "max"), or a token budget). A default saved with `/thinking` wins over it |
+| `always_thinking` | bool \| string | `false` | Start every session with extended thinking (true/"adaptive", "off", an effort level ("minimal" to "max"), or a token budget). The thinking setting the main agent last used, saved as the default for new sessions, wins over it |
 
 ### `ui`
 
@@ -80,7 +80,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `mouse_scroll_lines` | u32 | `3` | 1 | Lines per mouse wheel scroll |
 | `max_input_lines` | u32 | `20` | 1 | Maximum visible input lines |
 | `autocomplete_height` | number | `0.7` | - | Fraction of terminal height used for slash command-argument suggestions; must be finite and in (0, 1] |
-| `show_thinking` | bool | `true` | - | When true (default), show full model reasoning live and persisted. When false, hide reasoning behind an indicator (thinking> ...) with a click-to-expand hint, both while thinking and after it completes |
+| `thinking_lines` | integer | `3` | - | Thinking display: -1 shows all lines, 0 shows only the header, and positive values show that many trailing rows. Legacy show_thinking values true and false map to -1 and 0; do not set both keys |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
 
 ### `ui.theme`
@@ -151,13 +151,15 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `max_concurrent_agent_turns` | usize | `8` | 1 | Max agent turns running concurrently |
 | `max_agent_depth` | usize | `4` | 1 | Max nesting depth for child agents |
-| `max_children_per_agent` | usize | `16` | 1 | Max child agents created by one agent |
-| `max_live_agents` | usize | `64` | 1 | Max live agents in one outer session |
+| `max_children_per_agent` | usize | `16` | 1 | Max direct children with outstanding work |
+| `max_active_agents` | usize | `64` | 1 | Max agents with outstanding work in one outer session |
+| `max_retained_agents` | usize | `1024` | 1 | Max non-retired agent identities in one outer session; imported legacy agents are exempt |
 | `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
+| `shell` | string | `auto` | - | Windows shell for the bash tool: auto (Git Bash from GIT_INSTALL_ROOT, else cmd), cmd, or powershell; Unix ignores it |
 
 ### `provider`
 
@@ -299,6 +301,7 @@ makima.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `plugin_dev` | boolean | `true` | - | Offer the builtin makima-plugin-dev skill for writing makima plugins. |
+| `skill_creator` | boolean | `true` | - | Offer the builtin skill-creator skill for writing and testing skills. |
 
 ### `plugins.splashes`
 

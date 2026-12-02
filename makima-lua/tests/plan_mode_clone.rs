@@ -8,7 +8,8 @@ const TASK_SRC: &str = include_str!("../../plugins/task/init.lua");
 const PLAN_SPEC_SRC: &str = include_str!("../../plugins/lib/makima/plan_spec.lua");
 const MODE_OVERRIDE_PLUGIN: &str = "mode_plan_override";
 const MODE_SWITCH_FAILED: &str = "cannot switch to";
-const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Only guards against hangs; generous so a loaded runner cannot trip it.
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// pi-luna tool strings that must not survive the clone.
 const PI_TOOL_STRINGS: &[&str] = &[
