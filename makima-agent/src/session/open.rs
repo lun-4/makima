@@ -45,7 +45,7 @@ use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{FileWriteLocks, ToolContext};
 use crate::{
     AgentId, AgentManagerHandle, AgentRef, CancelToken, Envelope, SessionMailbox, SharedMessages,
-    TurnId, publish_live_history,
+    TurnId,
 };
 
 use super::{AnswerRouter, ResetSeed, SessionEventPump};
@@ -417,7 +417,6 @@ impl PreparedSession {
                 save_opening,
             );
         }
-        publish_live_history(session.session_id.id(), &session.history);
         Ok(session)
     }
 }

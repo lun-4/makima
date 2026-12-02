@@ -18,8 +18,8 @@ use makima_agent::session_coordinator::{
 };
 use makima_agent::session_writer::SessionWriter;
 use makima_agent::{
-    AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, TurnAdmissionOptions,
-    TurnOrigin, TurnProvenance, tools::ToolContext,
+    AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, SharedMessages,
+    TurnAdmissionOptions, TurnOrigin, TurnProvenance, tools::ToolContext,
 };
 use makima_commands::{
     CommandContent, CommandError, CommandInvocation, CommandOutcome, CommandRegistry,
@@ -499,13 +499,15 @@ pub struct BoundHeadless {
     pub orchestration: Arc<AgentOrchestration>,
     events: EventHandle,
     observer: HeadlessObserver,
+    history: SharedMessages,
 }
 
 impl BoundHeadless {
     pub fn activate(&self) {
         self.events
             .install_orchestration_services(self.orchestration.clone());
-        self.observer.install(self.root.target.clone());
+        self.observer
+            .install(self.root.target.clone(), Arc::clone(&self.history));
     }
 }
 
@@ -580,6 +582,7 @@ impl FrontendServices for HeadlessServices<'_> {
                 orchestration,
                 events: self.events.clone(),
                 observer,
+                history: session.shared_history(),
             });
             Ok(())
         })

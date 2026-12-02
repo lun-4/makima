@@ -2920,7 +2920,7 @@ mod tests {
             .with_completion(completion)
         });
         let observer = HeadlessObserver::new(host.event_handle(), id.id());
-        observer.install(root.target.clone());
+        observer.install(root.target.clone(), handle.shared_history());
         handle
             .events
             .set_observer(move |event| observer.observe(event));

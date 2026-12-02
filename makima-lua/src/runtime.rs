@@ -40,6 +40,7 @@ use mlua::{
 
 use crate::agent_autocmd::ToolCalls;
 use crate::agent_errors::INVOCATION_EXPIRED;
+use crate::api::session::HeadlessSession;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
 use crate::splash::{SplashFrame, SplashPull};
 use serde_json::Value;
@@ -215,11 +216,9 @@ pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
-    /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
-    /// one so `makima.session.read` works without a UI to ask.
-    InstallSessionSnapshot {
-        provider: crate::api::session::SessionSnapshotFn,
-    },
+    /// Install a `HeadlessSession` on the Lua thread. Headless drivers send one
+    /// so `makima.session.read` and `messages` work without a UI to ask.
+    InstallHeadlessSession(HeadlessSession),
     InstallOrchestrationServices(crate::orchestration::OrchestrationServicesSlot),
     NotifyStateRestored(makima_agent::AgentRef),
     ReactivateAgent {
@@ -5403,9 +5402,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::SaveNoPreferences => {
                             rt.lua.set_app_data(crate::api::session::NoPreferences);
                         }
-                        Request::InstallSessionSnapshot { provider } => {
-                            rt.lua
-                                .set_app_data(crate::api::session::SessionSnapshotSlot(provider));
+                        Request::InstallHeadlessSession(session) => {
+                            rt.lua.set_app_data(session);
                         }
                         Request::LoadSource {
                             name,

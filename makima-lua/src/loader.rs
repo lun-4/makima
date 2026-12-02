@@ -21,6 +21,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::session::HeadlessSession;
 use crate::api::util::command::{CommandGenerationMap, HintReader, StatusContentReader, UiAction};
 use crate::api::util::picker::PickerEvent;
 use crate::coalesced_latest::CoalescedLatest;
@@ -1182,11 +1183,9 @@ impl EventHandle {
         ));
     }
 
-    /// Supply session snapshots for hosts without an interactive event loop.
-    pub fn install_session_snapshot(&self, provider: crate::api::session::SessionSnapshotFn) {
-        let _ = self
-            .tx
-            .try_send(Request::InstallSessionSnapshot { provider });
+    /// Supply session reads for hosts without an interactive event loop.
+    pub fn install_headless_session(&self, session: HeadlessSession) {
+        let _ = self.tx.try_send(Request::InstallHeadlessSession(session));
     }
 
     pub fn collect_prompt_slots(&self) -> ResolvedSlots {

@@ -12,12 +12,12 @@ use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, Deadline, ToolRegistry, TurnToolBindings};
 use makima_agent::{
     ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentInput, AgentLimits,
-    AgentManagerHandle, AgentMode, AgentRef, Envelope, ToolDoneEvent, ToolOutput, ToolStartEvent,
-    TurnCancellationReason, TurnId, TurnOutcome,
+    AgentManagerHandle, AgentMode, AgentRef, Envelope, HistorySnapshot, SharedMessages,
+    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCancellationReason, TurnId, TurnOutcome,
 };
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Permission, PluginHost, PluginPermissions, UiAction};
-use makima_providers::TokenUsage;
+use makima_providers::{Message, TokenUsage};
 use makima_storage::id::MakimaId;
 use test_case::test_case;
 
@@ -1709,7 +1709,7 @@ fn headless_turn_outcome_forgets_unfinished_calls() {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
     let root = event_root(&host);
     let observer = HeadlessObserver::new(host.event_handle(), MakimaId::generate());
-    observer.install(root.clone());
+    observer.install(root.clone(), Arc::default());
     load(
         &host,
         "tool_done",
@@ -1740,6 +1740,48 @@ fn headless_turn_outcome_forgets_unfinished_calls() {
     observer.observe(&envelope(tool_done()));
 
     assert_eq!(flash(&flashes), "false");
+}
+
+/// A headless driver answers `session.messages` from the history mirror it
+/// handed the observer, read when asked rather than copied at install, and
+/// knows no session but its own.
+#[test]
+fn headless_messages_come_from_the_session_mirror() {
+    const PROBE: &str = "MessagesProbe";
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let root = event_root(&host);
+    let session_id = MakimaId::generate();
+    let other = MakimaId::generate();
+    let history: SharedMessages = Arc::default();
+    HeadlessObserver::new(host.event_handle(), session_id)
+        .install(root.clone(), Arc::clone(&history));
+    load(
+        &host,
+        "messages_probe",
+        &format!(
+            r#"
+            makima.api.create_autocmd("{PROBE}", {{ callback = function(ev)
+                local msgs = assert(makima.session.messages({{ session = ev.data.own }}))
+                local _, err = makima.session.messages({{ session = ev.data.other }})
+                makima.ui.flash(msgs[1].content[1].text .. "|" .. err)
+            end }})
+            "#
+        ),
+    );
+    let flashes = host.ui_action_rx();
+    history.store(Arc::new(HistorySnapshot::new(vec![Message::user(
+        PROMPT.into(),
+    )])));
+    host.event_handle().fire_agent_autocmd(
+        PROBE,
+        root,
+        serde_json::json!({ "own": session_id.to_string(), "other": other.to_string() }),
+    );
+
+    assert_eq!(
+        flash(&flashes),
+        format!("{PROMPT}|session {other} not live")
+    );
 }
 
 #[test]

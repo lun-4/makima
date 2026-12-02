@@ -15,7 +15,7 @@ pub use compaction::compact;
 pub(crate) use history::CompactSettlements;
 pub use history::{
     History, HistorySnapshot, RESTART_TOOL_INTERRUPTION, SharedMessages, UNAVAILABLE_RESULT,
-    USER_TOOL_INTERRUPTION, close_dangling_tool_calls, live_history, publish_live_history,
+    USER_TOOL_INTERRUPTION, close_dangling_tool_calls,
 };
 pub use instructions::{
     InstructionSource, Instructions, LoadedInstructions, build_mode_system_prompt,

@@ -70,7 +70,7 @@ use makima_lua::orchestration::{
     ModelCatalog, OrchestrationServices, PinnedCommandTarget, TrustedTarget,
 };
 use makima_lua::session_snapshot::{
-    STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionSnapshot, session_usage,
+    STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionSnapshot, messages_json, session_usage,
 };
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
@@ -3386,6 +3386,12 @@ impl<'t> EventLoop<'t> {
                 };
                 let _ = reply_tx.send(reply);
             }
+            SessionRequest::Messages { id, last } => {
+                let reply = self.resolve_session_index(id).map(|idx| {
+                    messages_json(&self.sessions[idx].handles.history.load().messages, last)
+                });
+                let _ = reply_tx.send(reply);
+            }
             SessionRequest::New { prompt, focus } => {
                 self.open_new_tab(NewTab::Requested {
                     prompt,
@@ -5656,7 +5662,6 @@ mod tests {
         ActorError, ActorHistory, ConfigPatch, TurnAdmissionOptions, TurnContext, TurnOrigin,
         TurnProvenance,
     };
-    use makima_agent::live_history;
     use makima_agent::manager::{AgentMetadata, ResidentAgent};
     use makima_agent::plan_state::content_sha256;
     use makima_agent::{
@@ -10593,19 +10598,42 @@ end })
         release_runtime(runtime);
     }
 
+    /// The event loop owns its sessions' histories, so it answers a plugin's
+    /// transcript read itself: the newest `last` of an open session, and the
+    /// not-live error for an id it does not have.
     #[test]
-    fn prepared_session_is_not_live_until_published() {
-        let harness = RuntimeHarness::new();
-        let prepared = harness.prepare();
-        let (session_id, _, _) = prepared.snapshot();
-        assert!(live_history(session_id).is_none());
+    fn messages_request_reads_an_open_session() {
+        const FIRST: &str = "first";
+        const SECOND: &str = "second";
+        with_event_loop(|event_loop| {
+            let runtime = &event_loop.sessions[event_loop.focused];
+            let id = runtime.id();
+            runtime
+                .handles
+                .history
+                .store(Arc::new(HistorySnapshot::new(vec![
+                    Message::user(FIRST.into()),
+                    Message::user(SECOND.into()),
+                ])));
+            let (reply_tx, reply_rx) = flume::bounded(2);
+            event_loop.handle_session_request(
+                SessionRequest::Messages { id, last: Some(1) },
+                reply_tx.clone(),
+            );
+            event_loop.handle_session_request(
+                SessionRequest::Messages {
+                    id: MakimaId::generate(),
+                    last: None,
+                },
+                reply_tx,
+            );
 
-        let runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
-        assert!(Arc::ptr_eq(
-            &live_history(session_id).unwrap(),
-            &runtime.handles.history.load().messages
-        ));
-        release_runtime(runtime);
+            let messages = reply_rx.try_recv().unwrap().unwrap();
+            let messages = messages.as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["content"][0]["text"], SECOND);
+            assert_eq!(reply_rx.try_recv().unwrap(), Err(NOT_LIVE_ERR.into()));
+        });
     }
 
     #[test]
@@ -10624,30 +10652,6 @@ end })
         assert!(prepared.prepared.session().runner_start_is_pending());
 
         drop(prepared);
-    }
-
-    #[test]
-    fn preparing_replacement_preserves_active_live_history() {
-        let harness = RuntimeHarness::new();
-        let runtime = harness.runtime(harness.session());
-        let session_id = runtime.id();
-        let active_history = Arc::clone(&runtime.handles.history.load().messages);
-
-        let session = AppSession::load(session_id, &harness.ctx().storage).unwrap();
-        let prepared = harness
-            .ctx()
-            .prepare_replacement_runtime(session, None, &runtime)
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            &live_history(session_id).unwrap(),
-            &active_history
-        ));
-        drop(prepared);
-        assert!(Arc::ptr_eq(
-            &live_history(session_id).unwrap(),
-            &active_history
-        ));
-        release_runtime(runtime);
     }
 
     #[test]
@@ -13795,10 +13799,6 @@ end })
             replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
         assert_eq!(runtime.id(), id);
         assert_ne!(runtime.generation, generation);
-        assert!(Arc::ptr_eq(
-            &live_history(id).unwrap(),
-            &runtime.handles.history.load().messages
-        ));
         assert_eq!(runtime.app.input_box.buffer.value(), RESTORED_DRAFT);
         release_runtime(old);
         release_runtime(runtime);

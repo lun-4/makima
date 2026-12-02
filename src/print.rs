@@ -1501,6 +1501,64 @@ mod tests {
         .unwrap();
     }
 
+    /// The `--print` path end to end: a `TurnEnd` autocmd reads its own
+    /// session through `ev.data.session_id`, answered from the runner's own
+    /// history.
+    #[test]
+    fn turn_end_autocmd_reads_its_own_print_session() {
+        const AUTOCMD: &str = r#"
+            makima.api.create_autocmd("TurnEnd", { callback = function(ev)
+                local msgs, err = makima.session.messages({ session = ev.data.session_id })
+                if err then
+                    makima.ui.flash(err)
+                else
+                    makima.ui.flash(msgs[1].role .. "|" .. msgs[1].content[1].text)
+                end
+            end })
+        "#;
+        let state_dir = tempfile::tempdir().unwrap();
+        let (requests, _received) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(RecordingPrintProvider {
+            requests,
+            nested: None,
+        });
+        let registry = CommandRegistry::new();
+        let (ui, notices) = makima_lua::test_support::RecordingUi::new();
+        let host = makima_lua::PluginHost::with_session_provider_preparer(
+            Arc::clone(ToolRegistry::global_arc()),
+            registry.clone(),
+            true,
+            Arc::new(makima_lua::test_support::InMemoryFs::new()),
+            Some(state_dir.path().to_path_buf()),
+            None,
+            makima_lua::ui_sink::HostUi::Sink(Box::new(ui)),
+        )
+        .unwrap();
+        host.load_source("print_messages", AUTOCMD).unwrap();
+        let lua_handle = host.event_handle();
+        let session = start_print_session(
+            print_params(&std::env::temp_dir(), Some(state_dir.path().to_path_buf())),
+            provided(provider),
+            lua_handle.session_option_catalog(),
+            &lua_handle,
+            &registry,
+            |_, _| Discovery::idle(),
+        )
+        .unwrap();
+        with_print_session(session, |session| {
+            host.wait_for_worker_barrier_for_test();
+            let ticket = smol::block_on(session.handle.input_tx.admit(input(PRINT_PROMPT)))
+                .map_err(|error| eyre!(error))?;
+            smol::block_on(ticket.wait());
+            assert_eq!(
+                notices.recv_timeout(GATE_TIMEOUT).unwrap(),
+                format!("user|{PRINT_PROMPT}")
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// The provider's report is a rendezvous, so the run can't reach its
     /// cleanup before the saved output below exists.
     #[test]
