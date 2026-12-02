@@ -1,5 +1,6 @@
+use makima_domain::LockExt;
 use std::io::{self, Write};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
@@ -8,8 +9,8 @@ use makima_providers::ProviderRegistry;
 use makima_providers::login::{AuthState, auth_status};
 use makima_providers::model::{Model, ModelTier};
 use makima_storage::StateDir;
+use makima_storage::defaults::DefaultsStore;
 use makima_storage::log::RotatingFileWriter;
-use makima_storage::model::read_model;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::MakeWriter;
@@ -33,7 +34,7 @@ pub fn resolve_model(
         }
         return providers.model(spec).context("invalid --model spec");
     }
-    if let Some(spec) = read_model(storage) {
+    if let Some(spec) = DefaultsStore::shared(storage).current().model {
         if policy.allows(&spec)
             && let Ok(m) = providers.model(&spec)
         {
@@ -133,7 +134,7 @@ impl<'a> MakeWriter<'a> for SharedWriter {
     type Writer = SharedGuard<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        SharedGuard(self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        SharedGuard(self.0.lock_unpoisoned())
     }
 }
 

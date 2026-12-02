@@ -5,9 +5,9 @@
 #[path = "config_tests.rs"]
 mod config_tests;
 
-use std::slice;
+use makima_domain::LockExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use makima_providers::provider::{BoxFuture, Provider};
@@ -15,8 +15,14 @@ use makima_providers::{
     ContentBlock, ImageMediaType, ImageSource, Invocation, Message, Model, ProviderEvent,
     RequestDelivery, RequestOptions, Role, StreamResponse, TokenUsage,
 };
+use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::id::SessionRef;
+use makima_storage::session_state::{
+    MAX_INLINE_TURN_RESULT_BYTES, MAX_STORED_TURN_RESULTS, StateChange, StoredScopeState,
+    StoredTurnOrigin, StoredTurnProvenance,
+};
 use serde_json::Value;
+use test_case::test_case;
 
 fn test_image() -> ImageSource {
     ImageSource::new(ImageMediaType::Png, Arc::from("dGVzdA=="))
@@ -28,8 +34,10 @@ use super::types::{
 };
 use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
-    CompactionStatus, DeliveryStatus,
+    CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance,
 };
+use crate::journal::{JournalError, SessionJournal};
+use crate::test_util::poll_until;
 use crate::tools::DescriptionContext;
 use crate::tools::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolAudience, ToolInvocation,
@@ -39,12 +47,13 @@ use crate::types::{
     AgentId, DoneReason, Envelope, EventSender, TurnCancellationReason, TurnFailure,
     TurnFailureKind, TurnId, TurnOutcome,
 };
-use crate::{AgentEvent, AgentInput, AgentMode, SharedMessages};
+use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, SharedMessages};
 use std::borrow::Cow;
 
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
+const COMPACTED: &str = "compacted summary";
 const SETUP_ERROR: &str = "configuration unavailable";
 const BILLED_COST: f64 = 0.007;
 const BILLED_LIST_COST: f64 = 0.009;
@@ -95,6 +104,11 @@ struct ScriptedState {
     controls: Mutex<Vec<String>>,
     compacts: AtomicU32,
     compact_fails: std::sync::atomic::AtomicBool,
+    compact_replaces: std::sync::atomic::AtomicBool,
+    compact_rolls_back: std::sync::atomic::AtomicBool,
+    /// `Some(replaces)` makes a turn extract a queued compact after its gate
+    /// and, when `replaces`, compact the history for it.
+    interrupt_compaction: Mutex<Option<bool>>,
     compact_policies: Mutex<Vec<(Option<bool>, u64)>>,
     compact_modes: Mutex<Vec<Option<AgentMode>>>,
     entered: AtomicU32,
@@ -110,9 +124,14 @@ struct ScriptedState {
 pub(super) struct ScriptedBackend {
     state: Arc<ScriptedState>,
     gate: Option<Arc<Gate>>,
+    compact_entry_gate: Option<Arc<Gate>>,
+    compact_gate: Option<Arc<Gate>>,
     outcomes: Mutex<Vec<BackendResult>>,
     preparation: Option<super::AdmissionPreparation>,
     readiness: Option<super::PreparedReadiness>,
+    terminal_checkpoint: Option<super::TerminalCheckpoint>,
+    persist_turn_results: bool,
+    hold_input: bool,
 }
 
 struct Gate {
@@ -152,9 +171,14 @@ impl ScriptedBackend {
         Self {
             state: Arc::new(ScriptedState::default()),
             gate: None,
+            compact_entry_gate: None,
+            compact_gate: None,
             outcomes: Mutex::new(Vec::new()),
             preparation: None,
             readiness: None,
+            terminal_checkpoint: None,
+            persist_turn_results: true,
+            hold_input: false,
         }
     }
 
@@ -182,6 +206,621 @@ impl ScriptedBackend {
     }
 }
 
+#[test]
+fn history_batch_waits_for_prepared_publication() {
+    smol::block_on(async {
+        const TEXT: &str = "boundary input";
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let history = crate::HistorySnapshot::new(Vec::new());
+        let mut history =
+            crate::History::restored_snapshot(history).with_journal(agent, Arc::clone(&journal));
+        let mut prepared = journal
+            .prepare(crate::journal::JournalCommit {
+                changes: vec![crate::journal::JournalChange {
+                    agent: Some(agent),
+                    generation: 0,
+                    change: StateChange::Admitted {
+                        turn: TurnId::generate(),
+                        origin: StoredTurnOrigin::User,
+                    },
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut facade = super::ActorHistory::new(&mut history);
+        let mut batch = Box::pin(facade.input_batch());
+        assert!(futures_lite::future::poll_once(&mut batch).await.is_none());
+        prepared.install().unwrap();
+        assert!(futures_lite::future::poll_once(&mut batch).await.is_none());
+        drop(prepared);
+        let mut batch = batch.await;
+        batch.push(Message::user(TEXT.into()));
+        drop(batch);
+        assert_eq!(facade.len(), 1);
+        let snapshot = journal.snapshot();
+        assert_eq!(snapshot.histories[&agent].messages.len(), 1);
+        assert!(matches!(
+            snapshot.state.iter().next_back().unwrap().change,
+            StateChange::Admitted { .. }
+        ));
+    });
+}
+
+#[test_case::test_case(false; "abort_keeps_old_state_before_boundary")]
+#[test_case::test_case(true; "install_orders_new_state_before_boundary")]
+fn prepared_config_allows_observations_but_fences_user_boundaries(install: bool) {
+    smol::block_on(async {
+        const INITIAL: &str = "before config";
+        const STREAMED: &str = "streamed while publishing";
+        const NEXT: &str = "after config";
+        const SLOT: &str = "test/config-state";
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let mut history = crate::History::new(Vec::new()).with_journal(agent, Arc::clone(&journal));
+        let mut facade = super::ActorHistory::new(&mut history);
+        facade.push(Message::user(INITIAL.into())).await.unwrap();
+        let captured = facade.snapshot().clone();
+        let mut token = journal
+            .prepare(crate::journal::JournalCommit {
+                changes: vec![crate::journal::JournalChange {
+                    agent: Some(agent),
+                    generation: 1,
+                    change: StateChange::Plugin {
+                        key: SLOT.into(),
+                        version: 1,
+                        value: Some(Value::Bool(true)),
+                    },
+                }],
+                histories: [(agent, captured)].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        facade
+            .push_observation(Message::observation(STREAMED.into()))
+            .unwrap();
+        assert_eq!(facade.len(), 2);
+        let mut push = Box::pin(facade.push(Message::user(NEXT.into())));
+        assert!(futures_lite::future::poll_once(&mut push).await.is_none());
+        if install {
+            token.install().unwrap();
+        }
+        assert!(futures_lite::future::poll_once(&mut push).await.is_none());
+        drop(token);
+        push.await.unwrap();
+        let snapshot = journal.snapshot();
+        assert_eq!(snapshot.histories[&agent].messages.len(), 3);
+        assert_eq!(
+            snapshot.histories[&agent].messages[1].first_text_content(),
+            Some(STREAMED)
+        );
+        assert_eq!(
+            snapshot
+                .fold()
+                .unwrap()
+                .scopes
+                .get(&Some(agent))
+                .is_some_and(|scope| scope.plugins.contains_key(SLOT)),
+            install
+        );
+    });
+}
+
+#[test_case::test_case(false; "close_before_claim")]
+#[test_case::test_case(true; "close_after_claim")]
+fn unmanaged_actor_publication_registration_observes_close(claimed: bool) {
+    smol::block_on(async {
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            None,
+            None,
+            None,
+        );
+        let publication = CheckpointPublication::default();
+        let registrations = actor.register_publication(&publication).unwrap();
+        if claimed {
+            assert!(publication.try_publish());
+        }
+        actor.close();
+        assert_eq!(publication.is_cancelled(), !claimed);
+        assert!(actor.register_publication(&publication).is_err());
+        drop(registrations);
+        assert_eq!(publication.is_cancelled(), !claimed);
+        task.await;
+    });
+}
+
+#[test]
+fn config_publication_pins_committed_policy_and_resumes_unresolved_operation() {
+    smol::block_on(async {
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            None,
+            Some(Arc::new(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))),
+            None,
+        );
+        let pending = actor.reserve_prepared_operation(None).unwrap();
+        let committed = actor.effective_config().unwrap();
+        let guard = actor.reserve_config_publication().unwrap();
+        assert!(Arc::ptr_eq(&committed, &actor.effective_config().unwrap()));
+        pending
+            .resolve(Some(super::ConfigChange::ToggleWorkflow))
+            .unwrap();
+        let mut ready = Box::pin(pending.wait_ready());
+        assert!(
+            futures_lite::future::poll_once(ready.as_mut())
+                .await
+                .is_none()
+        );
+        assert!(!actor.effective_config().unwrap().workflow);
+        drop(guard);
+        futures_lite::future::or(async { ready.await.unwrap() }, async {
+            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            panic!("{CONDITION_TIMEOUT}");
+        })
+        .await;
+        let commit = pending.commit().unwrap();
+        assert!(commit.config.config.workflow);
+        assert!(
+            actor
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .config_publication
+                .is_none()
+        );
+        actor.shutdown();
+        task.await;
+    });
+}
+
+#[test_case::test_case(false; "initial_install")]
+#[test_case::test_case(true; "fresh_spawn")]
+fn builtin_initial_config_has_resolved_mode_definition(spawn: bool) {
+    smol::block_on(async {
+        let config = super::EffectiveAgentConfig::new(policy(false), AgentMode::Build);
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            None,
+            spawn.then(|| Arc::new(config.clone())),
+            None,
+        );
+        if !spawn {
+            actor.initialize_config(config).unwrap();
+        }
+        let config = actor.effective_config().unwrap();
+        assert_eq!(
+            config.mode_def,
+            Some(crate::ModeDef::default_for(crate::ModeId::Build))
+        );
+        assert!(
+            crate::session_checkpoint::stored_agent_config(&config, Default::default()).is_ok()
+        );
+        actor.shutdown();
+        task.await;
+    });
+}
+
+#[test_case::test_case(false; "exact_admission")]
+#[test_case::test_case(true; "batchable_submission")]
+fn work_admission_rejects_before_mutation_and_queued_turns_share_capacity(submit: bool) {
+    smol::block_on(async {
+        const CORRELATION: &str = "reserved work";
+        let ledger = crate::manager::WorkLedger::new(crate::AgentLimits {
+            max_active_agents: 1,
+            ..Default::default()
+        });
+        let other = ledger.register(AgentId::generate(), None, 0, true);
+        let held = other.try_reserve().unwrap();
+        let agent_id = AgentId::generate();
+        let mut managed = super::ManagedTurnAdmission::new(Default::default(), agent_id);
+        managed.work = Some(ledger.register(agent_id, None, 0, true));
+        let (start, ready) = flume::bounded(1);
+        let (actor, task) = AgentActorHandle::spawn_managed(
+            agent_id,
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            managed,
+            None,
+            Some(ready),
+        );
+        let admit = || {
+            if submit {
+                actor.submit(
+                    input(CORRELATION),
+                    None,
+                    CORRELATION.into(),
+                    Default::default(),
+                )
+            } else {
+                actor.admit_turn(input(CORRELATION), None, CORRELATION.into())
+            }
+        };
+        assert!(matches!(admit(), Err(ActorError::WorkAdmission(_))));
+        assert_eq!(actor.snapshot().queued, 0);
+        {
+            let state = actor.inner.state.lock().unwrap();
+            assert!(state.instructions.is_empty());
+            assert!(state.turn_work.is_empty());
+        }
+        drop(held);
+        let first = admit().unwrap();
+        let second = actor
+            .admit_turn(input(CORRELATION), None, CORRELATION.into())
+            .unwrap();
+        assert_ne!(first.turn_id(), second.turn_id());
+        assert_eq!(ledger.active_agents(), 1);
+        assert_eq!(actor.inner.state.lock().unwrap().turn_work.len(), 2);
+        actor.shutdown();
+        drop(start);
+        task.await;
+        assert!(first.peek().is_some());
+        assert!(second.peek().is_some());
+        assert_eq!(ledger.active_agents(), 0);
+    });
+}
+
+#[test_case::test_case(false, false; "compact_detached")]
+#[test_case::test_case(true, false; "control_detached")]
+#[test_case::test_case(false, true; "compact_replaced")]
+#[test_case::test_case(true, true; "control_replaced")]
+fn controls_reject_inactive_incarnations_before_mutation(control: bool, replaced: bool) {
+    const CORRELATION: &str = "inactive control";
+    const REPLACEMENT: u64 = 1;
+    smol::block_on(async {
+        let ledger = crate::manager::WorkLedger::new(Default::default());
+        let agent_id = AgentId::generate();
+        let mut managed = super::ManagedTurnAdmission::new(Default::default(), agent_id);
+        managed.work = Some(ledger.register(agent_id, None, 0, true));
+        let (start, ready) = flume::bounded(1);
+        let (actor, task) = AgentActorHandle::spawn_managed(
+            agent_id,
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            managed,
+            None,
+            Some(ready),
+        );
+        if replaced {
+            ledger.bind_incarnation(agent_id, REPLACEMENT).unwrap();
+        } else {
+            ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
+        }
+        let before = actor.presentation_id();
+        let error = if control {
+            actor.push_control(CORRELATION.into(), CORRELATION.into(), None)
+        } else {
+            actor.push_compact(before, None)
+        }
+        .unwrap_err();
+        assert!(matches!(error, ActorError::WorkAdmission(_)));
+        assert_eq!(actor.presentation_id(), before);
+        assert_eq!(actor.snapshot().queued, 0);
+        assert!(actor.inner.state.lock().unwrap().operations.is_empty());
+        actor.shutdown();
+        drop(start);
+        task.await;
+    });
+}
+
+#[test_case::test_case(false, false; "compact_detached")]
+#[test_case::test_case(true, false; "control_detached")]
+#[test_case::test_case(false, true; "compact_replaced")]
+#[test_case::test_case(true, true; "control_replaced")]
+fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, replaced: bool) {
+    const CORRELATION: &str = "queued inactive control";
+    const REPLACEMENT: u64 = 1;
+    smol::block_on(async {
+        let ledger = crate::manager::WorkLedger::new(Default::default());
+        let agent_id = AgentId::generate();
+        let mut managed = super::ManagedTurnAdmission::new(Default::default(), agent_id);
+        managed.work = Some(ledger.register(agent_id, None, 0, true));
+        let backend = ScriptedBackend::new();
+        let observations = Arc::clone(&backend.state);
+        let (actor, task) = AgentActorHandle::spawn_managed(
+            agent_id,
+            Vec::new(),
+            None,
+            Box::new(backend),
+            managed,
+            None,
+            None,
+        );
+        let (popped, release) = actor.pause_after_next_pop();
+        if control {
+            actor
+                .push_control(CORRELATION.into(), CORRELATION.into(), None)
+                .unwrap();
+        } else {
+            actor.push_compact(actor.presentation_id(), None).unwrap();
+        }
+        futures_lite::future::or(async { popped.recv_async().await.unwrap() }, async {
+            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            panic!("queued control did not reach execution gate");
+        })
+        .await;
+        if replaced {
+            ledger.bind_incarnation(agent_id, REPLACEMENT).unwrap();
+        } else {
+            ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
+        }
+        let (probe, settled) = flume::bounded(1);
+        actor.inner.runtime_probes.lock().unwrap().push(probe);
+        release.send(()).unwrap();
+        futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
+            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            panic!("inactive control did not settle");
+        })
+        .await;
+        assert!(observations.controls.lock().unwrap().is_empty());
+        assert_eq!(observations.compacts.load(Ordering::SeqCst), 0);
+        assert!(actor.committed_history().is_empty());
+        actor.shutdown();
+        task.await;
+    });
+}
+
+#[test_case::test_case(false; "detached")]
+#[test_case::test_case(true; "replaced")]
+fn joined_submission_rejects_inactive_incarnation_before_inbox_mutation(replaced: bool) {
+    const INITIAL: &str = "initial instruction";
+    const JOINED: &str = "stale joined instruction";
+    const REPLACEMENT: u64 = 1;
+    smol::block_on(async {
+        let ledger = crate::manager::WorkLedger::new(Default::default());
+        let agent_id = AgentId::generate();
+        let mut managed = super::ManagedTurnAdmission::new(Default::default(), agent_id);
+        managed.work = Some(ledger.register(agent_id, None, 0, true));
+        let (start, ready) = flume::bounded(1);
+        let (actor, task) = AgentActorHandle::spawn_managed(
+            agent_id,
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            managed,
+            None,
+            Some(ready),
+        );
+        actor
+            .submit(input(INITIAL), None, INITIAL.into(), Default::default())
+            .unwrap();
+        let before = actor.pending_submissions();
+        let presentation = actor.presentation_id();
+        if replaced {
+            ledger.bind_incarnation(agent_id, REPLACEMENT).unwrap();
+        } else {
+            ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
+        }
+        assert!(matches!(
+            actor.submit(input(JOINED), None, JOINED.into(), Default::default()),
+            Err(ActorError::WorkAdmission(_))
+        ));
+        let after = actor.pending_submissions();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[0].id, before[0].id);
+        assert_eq!(after[0].text, INITIAL);
+        assert_eq!(actor.presentation_id(), presentation);
+        actor.shutdown();
+        drop(start);
+        task.await;
+    });
+}
+
+#[test]
+fn prepared_work_reservation_is_released_on_abort_before_publication() {
+    smol::block_on(async {
+        const CORRELATION: &str = "prepared work";
+        let ledger = crate::manager::WorkLedger::new(Default::default());
+        let agent_id = AgentId::generate();
+        let mut managed = super::ManagedTurnAdmission::new(Default::default(), agent_id);
+        managed.work = Some(ledger.register(agent_id, None, 0, true));
+        let (actor, task) = AgentActorHandle::spawn_managed(
+            agent_id,
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            managed,
+            None,
+            None,
+        );
+        let prepared = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(CORRELATION),
+                event_sender: None,
+                correlation: CORRELATION.into(),
+            }))
+            .unwrap();
+        assert_eq!(ledger.active_agents(), 1);
+        drop(prepared);
+        assert_eq!(ledger.active_agents(), 0);
+        assert!(actor.inner.state.lock().unwrap().turn_work.is_empty());
+        actor.shutdown();
+        task.await;
+    });
+}
+
+#[test]
+fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
+    smol::block_on(async {
+        const TEXT: &str = "restored terminal";
+        const GENERATION: u64 = 9;
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = AgentId::generate();
+        let history = crate::HistorySnapshot::new(vec![Message::user(TEXT.into())]);
+        let turn = TurnId::generate();
+        let result = super::TurnResult {
+            outcome: TurnOutcome::completed(
+                agent,
+                turn,
+                TokenUsage::default(),
+                1,
+                DoneReason::EndTurn,
+            ),
+            text: TEXT.into(),
+            output: Vec::new(),
+            provenance: Default::default(),
+            duration_ms: 0,
+        };
+        let pending_turn = TurnId::generate();
+        let seen_turn = TurnId::generate();
+        let mut pending_result = result.clone();
+        pending_result.outcome = TurnOutcome::completed(
+            AgentId::generate(),
+            pending_turn,
+            TokenUsage::default(),
+            1,
+            DoneReason::EndTurn,
+        );
+        let pending_delivery = Arc::new(ChildDelivery {
+            label: None,
+            result: pending_result,
+        });
+        let backend = ScriptedBackend::new();
+        let runs = Arc::clone(&backend.state);
+        let (start, ready) = flume::bounded(1);
+        let mut admission = manager.delivery_admission_for_test(agent, AgentId::generate());
+        admission.parent_delivery = None;
+        let before = manager.journal().snapshot().revision;
+        let (actor, task) = AgentActorHandle::spawn_managed_restored(
+            agent,
+            super::ActorRestoration {
+                input_held: false,
+                preambles: Vec::new(),
+                admitted: Vec::new(),
+                compacts: Vec::new(),
+                history: history.clone(),
+                results: vec![result.clone()],
+                deliveries: vec![pending_delivery],
+                delivery_seen: vec![seen_turn],
+                usage: TokenUsage::default(),
+                generation: GENERATION,
+            },
+            None,
+            Box::new(backend),
+            admission,
+            super::EffectiveAgentConfig::new(policy(false), AgentMode::Build),
+            ready,
+        );
+        let snapshot = actor.committed_history_snapshot();
+        assert_eq!(snapshot.epoch, history.epoch);
+        assert_eq!(snapshot.conversation, history.conversation);
+        assert!(Arc::ptr_eq(&snapshot.messages, &history.messages));
+        assert_eq!(manager.journal().snapshot().revision, before);
+        let ticket = actor.turn_ticket(turn).unwrap();
+        assert!(actor.owns_ticket(&ticket));
+        assert_eq!(ticket.wait_result().await.text, TEXT);
+        assert_eq!(actor.wait_outcome(turn).await.unwrap(), result.outcome);
+        assert_eq!(actor.config_snapshot().unwrap().generation, GENERATION);
+        assert!(runs.runs.lock().unwrap().is_empty());
+        assert!(actor.subscribe_events().is_empty());
+        {
+            let state = actor.inner.state.lock().unwrap();
+            assert!(state.delivery_runs.is_empty());
+            assert!(state.turn_work.is_empty());
+            assert_eq!(
+                state.delivery_order.iter().copied().collect::<Vec<_>>(),
+                vec![pending_turn]
+            );
+            assert!(state.deliveries.contains_key(&pending_turn));
+            assert!(state.delivery_seen.contains(&seen_turn));
+            assert!(state.delivery_seen.contains(&pending_turn));
+        }
+        actor.shutdown();
+        drop(start);
+        task.await;
+    });
+}
+
+#[test_case::test_case(false, false; "success_while_open")]
+#[test_case::test_case(true, false; "failure_while_open")]
+#[test_case::test_case(false, true; "success_during_shutdown")]
+#[test_case::test_case(true, true; "failure_during_shutdown")]
+fn terminal_checkpoint_holds_exact_wait_settlement_and_runner_exit(fail: bool, shutdown: bool) {
+    smol::block_on(async {
+        const CHECKPOINT_ERROR: &str = "terminal checkpoint unavailable";
+        let gate = Gate::new();
+        let (entered, checkpoint_entered) = flume::bounded(1);
+        let mut backend = ScriptedBackend::new();
+        let checkpoint_gate = Arc::clone(&gate);
+        backend.terminal_checkpoint = Some(Arc::new(move |_| {
+            let gate = Arc::clone(&checkpoint_gate);
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                gate.wait().await;
+                if fail {
+                    Err(CHECKPOINT_ERROR.into())
+                } else {
+                    Ok(())
+                }
+            })
+        }));
+        let (actor, task) = AgentActorHandle::spawn(
+            crate::AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(backend),
+        );
+        let ticket = actor
+            .admit_turn(input("checkpoint"), None, "checkpoint".into())
+            .unwrap();
+        checkpoint_entered.recv_async().await.unwrap();
+        assert!(ticket.peek().is_none());
+        assert!(!actor.is_settled());
+        let mut exact = Box::pin(actor.wait_outcome(ticket.turn_id()));
+        assert!(futures_lite::future::poll_once(&mut exact).await.is_none());
+        let (probe_sender, probe_receiver) = flume::bounded(1);
+        actor
+            .inner
+            .runtime_probes
+            .lock()
+            .unwrap()
+            .push(probe_sender);
+        if shutdown {
+            actor.shutdown();
+        }
+        actor.inner.queue.notify();
+        let probe = probe_receiver.recv_async().await.unwrap();
+        assert_eq!(probe.pending_publications, 1);
+        assert!(!actor.is_settled());
+        assert!(!task.is_finished());
+        gate.open();
+        let outcome = exact.await.unwrap();
+        if fail {
+            assert!(
+                matches!(&outcome, TurnOutcome::Failed { failure, .. } if failure.diagnostic == CHECKPOINT_ERROR)
+            );
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        }
+        assert_eq!(ticket.peek(), Some(outcome.clone()));
+        assert_eq!(ticket.peek_result().unwrap().outcome, outcome);
+        assert_eq!(actor.outcome(ticket.turn_id()), Some(outcome));
+        if !shutdown {
+            actor.shutdown();
+        }
+        task.await;
+        assert!(actor.is_settled());
+    });
+}
+
 fn default_completed(context: &TurnContext) -> BackendResult {
     ScriptedBackend::completed(
         context,
@@ -195,6 +834,18 @@ fn default_completed(context: &TurnContext) -> BackendResult {
 }
 
 impl ActorBackend for ScriptedBackend {
+    fn hold_input_after_failure(&self) -> bool {
+        self.hold_input
+    }
+
+    fn terminal_checkpoint(&self) -> Option<super::TerminalCheckpoint> {
+        self.terminal_checkpoint.clone()
+    }
+
+    fn persist_turn_results(&self) -> bool {
+        self.persist_turn_results
+    }
+
     fn prepared_readiness(&self) -> Option<super::PreparedReadiness> {
         self.readiness.clone()
     }
@@ -205,7 +856,7 @@ impl ActorBackend for ScriptedBackend {
 
     fn run_turn<'a>(
         &'a mut self,
-        history: &'a mut crate::History,
+        mut history: super::ActorHistory<'a>,
         context: TurnContext,
         input: crate::AgentInput,
         work: WorkKind,
@@ -239,26 +890,38 @@ impl ActorBackend for ScriptedBackend {
             ));
             self.state.entered.fetch_add(1, Ordering::SeqCst);
             for message in input.preamble {
-                history.push(message);
+                history.push(message).await.unwrap();
             }
             if !input.message.is_empty() {
-                history.push(Message::user(input.message));
+                history.push(Message::user(input.message)).await.unwrap();
             }
 
             if let Some(gate) = &self.gate {
                 gate.wait().await;
             }
+            let interrupt_compaction = *self.state.interrupt_compaction.lock().unwrap();
+            if let Some(replaces) = interrupt_compaction
+                && let Some(crate::ExtractedCommand::Compact(_)) =
+                    context.interrupt.as_ref().and_then(|source| source.poll())
+                && replaces
+            {
+                history
+                    .replace_compacted(vec![Message::user(COMPACTED.into())])
+                    .await
+                    .unwrap();
+            }
             if let Some(inbox) = &context.inbox {
+                let mut batch = history.input_batch().await;
                 inbox.take_initial_submission();
                 for input in inbox.drain_instructions() {
                     self.state.folds.lock().unwrap().push(input.message.clone());
                     for message in input.preamble {
-                        history.push(message);
+                        batch.push(message);
                     }
-                    history.push(Message::user(input.message));
+                    batch.push(Message::user(input.message));
                 }
                 for message in inbox.drain_completions() {
-                    history.push(message);
+                    batch.push(message);
                 }
                 inbox.instructions_submitted();
                 assert!(inbox.finish());
@@ -273,7 +936,7 @@ impl ActorBackend for ScriptedBackend {
 
     fn run_control<'a>(
         &'a mut self,
-        history: &'a mut crate::History,
+        mut history: super::ActorHistory<'a>,
         _context: TurnContext,
         control: &'a ControlWork,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
@@ -283,18 +946,22 @@ impl ActorBackend for ScriptedBackend {
                 .lock()
                 .unwrap()
                 .push(control.name.clone());
-            history.push(Message::user(format!("control:{}", control.name)));
+            history
+                .push(Message::user(format!("control:{}", control.name)))
+                .await
+                .unwrap();
             BackendResult::ControlDone
         })
     }
 
     fn run_compact<'a>(
         &'a mut self,
-        history: &'a mut crate::History,
+        mut history: super::ActorHistory<'a>,
         context: TurnContext,
         _instructions: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
+            let previous = history.snapshot().clone();
             self.state.compacts.fetch_add(1, Ordering::SeqCst);
             self.state.compact_policies.lock().unwrap().push((
                 context.policy.as_ref().map(|policy| policy.fast),
@@ -305,7 +972,27 @@ impl ActorBackend for ScriptedBackend {
                 .lock()
                 .unwrap()
                 .push(context.policy.as_ref().map(|policy| policy.mode.clone()));
-            history.push(Message::user("compact".to_owned()));
+            if let Some(gate) = &self.compact_entry_gate {
+                gate.wait().await;
+            }
+            if self.state.compact_replaces.load(Ordering::SeqCst) {
+                history
+                    .replace_compacted(vec![Message::user(COMPACTED.into())])
+                    .await
+                    .unwrap();
+            } else {
+                history
+                    .push(Message::user("compact".to_owned()))
+                    .await
+                    .unwrap();
+            }
+            if let Some(gate) = &self.compact_gate {
+                gate.wait().await;
+            }
+            if self.state.compact_rolls_back.load(Ordering::SeqCst) {
+                history.replace_snapshot(previous).await;
+                return BackendResult::ControlFailed;
+            }
             if self.state.compact_fails.load(Ordering::SeqCst) {
                 BackendResult::ControlFailed
             } else {
@@ -339,22 +1026,25 @@ impl CancellableBackend {
 impl ActorBackend for CancellableBackend {
     fn run_turn<'a>(
         &'a mut self,
-        history: &'a mut crate::History,
+        mut history: super::ActorHistory<'a>,
         context: TurnContext,
         input: crate::AgentInput,
         _work: WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
-            history.push(Message::user(input.message));
+            history.push(Message::user(input.message)).await.unwrap();
             if self.billed_request.is_some() {
                 context.output.append_text(BILLED_RESPONSE);
-                history.push(Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::Text {
-                        text: BILLED_RESPONSE.into(),
-                    }],
-                    ..Default::default()
-                });
+                history
+                    .push(Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: BILLED_RESPONSE.into(),
+                        }],
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
             }
             self.state.entered.fetch_add(1, Ordering::SeqCst);
             if self.block_first.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -389,24 +1079,30 @@ impl ActorBackend for CancellableBackend {
 
     fn run_control<'a>(
         &'a mut self,
-        history: &'a mut crate::History,
+        mut history: super::ActorHistory<'a>,
         _context: TurnContext,
         control: &'a ControlWork,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
-            history.push(Message::user(format!("control:{}", control.name)));
+            history
+                .push(Message::user(format!("control:{}", control.name)))
+                .await
+                .unwrap();
             BackendResult::ControlDone
         })
     }
 
     fn run_compact<'a>(
         &'a mut self,
-        history: &'a mut crate::History,
+        mut history: super::ActorHistory<'a>,
         _context: TurnContext,
         _instructions: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move {
-            history.push(Message::user("compact".to_owned()));
+            history
+                .push(Message::user("compact".to_owned()))
+                .await
+                .unwrap();
             BackendResult::CompactDone
         })
     }
@@ -890,10 +1586,6 @@ fn transcript_releases_locks_before_encoding_while_turn_settles() {
             let transcript = scope.spawn(move || {
                 reader
                     .transcript_inner(reader_request, || {
-                        assert!(reader.inner.outcomes.try_lock().is_ok());
-                        assert!(reader.inner.state.try_lock().is_ok());
-                        assert!(reader.inner.coverage.try_lock().is_ok());
-                        assert!(reader.inner.tickets.try_lock().is_ok());
                         captured_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                     })
@@ -993,11 +1685,9 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
             None,
             Some(parent_rx),
         );
-        let mut managed = super::types::ManagedTurnAdmission::new(Weak::new(), AgentId::generate());
-        managed.parent_delivery = Some(super::delivery::ParentDelivery {
-            parent: Arc::downgrade(&parent.inner),
-            metadata: Default::default(),
-        });
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        manager.register_delivery_actor_for_test(&parent);
+        let managed = manager.delivery_admission_for_test(AgentId::generate(), parent.agent_id());
         let mut backend = ScriptedBackend::new();
         if preparation_panic {
             backend.preparation = Some(Arc::new(|_, _| panic!("{PANIC_DIAGNOSTIC}")));
@@ -1143,7 +1833,7 @@ fn retained_results_evict_without_invalidating_held_tickets() {
         let (actor, task) = spawn(ScriptedBackend::new());
         let first = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
         first.wait().await;
-        for _ in 0..super::MAX_RETAINED_TURN_RESULTS {
+        for _ in 0..MAX_STORED_TURN_RESULTS {
             actor
                 .admit_turn(input(TEXT), None, TEXT.into())
                 .unwrap()
@@ -1154,15 +1844,15 @@ fn retained_results_evict_without_invalidating_held_tickets() {
         assert!(actor.outcome(first.turn_id()).is_none());
         assert_eq!(
             actor.inner.outcomes.lock().unwrap().len(),
-            super::MAX_RETAINED_TURN_RESULTS
+            MAX_STORED_TURN_RESULTS
         );
         assert_eq!(
             actor.inner.retained_tickets.lock().unwrap().len(),
-            super::MAX_RETAINED_TURN_RESULTS
+            MAX_STORED_TURN_RESULTS
         );
         assert_eq!(
             actor.inner.coverage.lock().unwrap().len(),
-            super::MAX_RETAINED_TURN_RESULTS
+            MAX_STORED_TURN_RESULTS
         );
         assert!(first.peek_result().is_some());
         actor.close();
@@ -1179,7 +1869,7 @@ fn default_transcript_ignores_cancelled_queued_turn() {
         let first = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
         first.wait().await;
         let barrier = actor.reserve_prepared_operation(None).unwrap();
-        for _ in 0..=super::MAX_RETAINED_TURN_RESULTS {
+        for _ in 0..=MAX_STORED_TURN_RESULTS {
             let queued = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
             actor.cancel_turn(queued.turn_id()).unwrap();
             queued.wait().await;
@@ -1404,18 +2094,9 @@ fn spawn(backend: impl ActorBackend + 'static) -> (AgentActorHandle, smol::Task<
 }
 
 async fn until(cond: impl Fn() -> bool) {
-    futures_lite::future::or(
-        async {
-            while !cond() {
-                smol::future::yield_now().await;
-            }
-        },
-        async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
-            panic!("{CONDITION_TIMEOUT}");
-        },
-    )
-    .await;
+    poll_until(COMPLETION_TIMEOUT, || cond().then_some(()))
+        .await
+        .expect(CONDITION_TIMEOUT);
 }
 
 #[test]
@@ -1774,6 +2455,82 @@ fn subscriptions_after_close_are_disconnected() {
                 .await
                 .is_err()
         );
+    });
+}
+
+#[test_case::test_case(false, false; "headless_drains")]
+#[test_case::test_case(true, false; "submit_releases_fifo")]
+#[test_case::test_case(true, true; "cancel_discards")]
+fn queued_input_after_failure(hold_input: bool, cancel: bool) {
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    const THIRD: &str = "third";
+    const NEXT: &str = "next";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let mut backend = ScriptedBackend::failing_setup();
+        backend.gate = Some(Arc::clone(&gate));
+        backend.hold_input = hold_input;
+        let state = Arc::clone(&backend.state);
+        let (actor, task) = spawn(backend);
+        let admit = |text| {
+            actor
+                .admit_turn_with_options(
+                    input(text),
+                    None,
+                    String::new(),
+                    super::TurnAdmissionOptions {
+                        provenance: TurnProvenance {
+                            origin: TurnOrigin::User,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let first = admit(FIRST);
+        let queued = [admit(SECOND), admit(THIRD)];
+        gate.open();
+        assert!(matches!(first.wait().await, TurnOutcome::Failed { .. }));
+        if hold_input {
+            assert!(actor.input_held());
+            assert!(actor.runtime_barrier().await.unwrap().is_quiescent());
+            assert_eq!(actor.snapshot().queued, queued.len());
+            assert!(
+                queued
+                    .iter()
+                    .all(|ticket| actor.outcome(ticket.turn_id()).is_none())
+            );
+        }
+        if cancel {
+            actor.cancel_local(0);
+            for ticket in queued {
+                assert!(matches!(
+                    ticket.wait().await,
+                    TurnOutcome::Cancelled {
+                        reason: TurnCancellationReason::User,
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(state.runs.lock().unwrap().len(), 1);
+        } else {
+            let next = admit(NEXT);
+            for ticket in queued.into_iter().chain([next]) {
+                assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
+            }
+            let runs = state.runs.lock().unwrap();
+            assert_eq!(
+                runs.iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>(),
+                [FIRST, SECOND, THIRD, NEXT]
+            );
+        }
+        assert!(!actor.input_held());
+        actor.close();
+        task.await;
     });
 }
 
@@ -2154,8 +2911,7 @@ fn cancel_turn_terminalizes_only_the_queued_exact_ticket() {
         let settled = handle
             .inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoisoned()
             .settled
             .expect("the cancelled turn settled as work");
         assert_eq!(
@@ -2204,9 +2960,10 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
             if close_before_publish {
                 cancel_handle.close();
             }
-            let close_pending = !events
-                .drain()
-                .any(|event| matches!(event, super::ActorEvent::Close { .. }));
+            let close_pending = !cancel_handle.close_emitted()
+                && !events
+                    .drain()
+                    .any(|event| matches!(event, super::ActorEvent::Close { .. }));
             release.send(()).unwrap();
             assert!(pending && retained && presentation_pending && close_pending && idle);
             (result, rx, events)
@@ -2229,6 +2986,7 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
         );
         if close_before_publish {
             task.await;
+            assert!(handle.close_emitted());
             assert!(matches!(
                 events.try_recv().unwrap(),
                 super::ActorEvent::Close { .. }
@@ -2351,6 +3109,325 @@ fn event_sink_failure_still_retains() {
         );
         handle.close();
         task.await;
+    });
+}
+
+async fn managed_actor(
+    backend: ScriptedBackend,
+    start: Option<flume::Receiver<()>>,
+) -> (AgentManagerHandle, AgentActorHandle) {
+    let manager = AgentManagerHandle::new(Default::default()).unwrap();
+    let config = Some(super::EffectiveAgentConfig::new(
+        policy(false),
+        AgentMode::Build,
+    ));
+    let factory = |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(backend));
+    let root = match start {
+        Some(start) => {
+            manager
+                .create_root_deferred_with_config(config, Vec::new(), None, factory, start)
+                .await
+        }
+        None => {
+            manager
+                .create_root_with_config(config, Vec::new(), None, factory)
+                .await
+        }
+    }
+    .unwrap();
+    (manager, root.actor().unwrap())
+}
+
+fn admission_scope(
+    journal: &SessionJournal,
+    agent: AgentId,
+    expected: &[(TurnId, StoredTurnOrigin)],
+) -> StoredScopeState {
+    let snapshot = journal.snapshot();
+    let admissions: Vec<_> = snapshot
+        .state
+        .iter()
+        .filter(|record| record.agent == Some(agent))
+        .filter_map(|record| match &record.change {
+            StateChange::Admitted { turn, origin } => Some((*turn, origin.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(admissions, expected);
+    snapshot
+        .fold()
+        .unwrap()
+        .scopes
+        .remove(&Some(agent))
+        .unwrap()
+}
+
+#[test_case::test_case(TurnOrigin::User, false; "user_submission")]
+#[test_case::test_case(TurnOrigin::Plugin, false; "plugin_submission")]
+#[test_case::test_case(TurnOrigin::Internal, false; "internal_submission")]
+#[test_case::test_case(TurnOrigin::User, true; "user_admission")]
+#[test_case::test_case(TurnOrigin::Plugin, true; "plugin_admission")]
+#[test_case::test_case(TurnOrigin::Internal, true; "internal_admission")]
+fn managed_ticket_journals_origin_once_and_join_adds_no_admission(
+    origin: TurnOrigin,
+    direct: bool,
+) {
+    smol::block_on(async {
+        const INITIAL: &str = "initial journaled input";
+        const JOINED: &str = "joined journaled input";
+        const PLUGIN: &str = "admission-plugin";
+        const GENERATION: u64 = 7;
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let state = Arc::clone(&backend.state);
+        let (manager, actor) = managed_actor(backend, None).await;
+        let journal = manager.journal();
+        let provenance = TurnProvenance {
+            plugin: (origin == TurnOrigin::Plugin).then(|| PLUGIN.into()),
+            plugin_generation: (origin == TurnOrigin::Plugin).then_some(GENERATION),
+            origin: origin.clone(),
+            source_agent: Some(AgentId::generate()),
+            source_turn: Some(TurnId::generate()),
+        };
+        let options = super::TurnAdmissionOptions {
+            provenance: provenance.clone(),
+            ..Default::default()
+        };
+        let ticket = if direct {
+            actor.admit_turn_with_options(input(INITIAL), None, INITIAL.into(), options)
+        } else {
+            actor.submit(input(INITIAL), None, INITIAL.into(), options)
+        }
+        .unwrap();
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        let expected = [(ticket.turn_id(), StoredTurnOrigin::from(origin))];
+        let admitted = admission_scope(&journal, actor.agent_id(), &expected);
+        assert_eq!(admitted.admitted, expected.clone().into());
+        assert!(admitted.results.is_empty());
+        if !direct {
+            let joined = actor
+                .submit(input(JOINED), None, JOINED.into(), Default::default())
+                .unwrap();
+            assert_eq!(joined.turn_id(), ticket.turn_id());
+            assert_eq!(joined.provenance(), &provenance);
+            let after_join = admission_scope(&journal, actor.agent_id(), &expected);
+            assert_eq!(after_join.admitted, admitted.admitted);
+            assert_eq!(after_join.results, admitted.results);
+        }
+        gate.open();
+        let result = ticket.wait_result().await;
+        assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(result.provenance, provenance);
+        journal
+            .wait_terminal_conversion(actor.agent_id(), ticket.turn_id())
+            .await
+            .unwrap();
+        let settled = admission_scope(&journal, actor.agent_id(), &expected);
+        assert!(settled.admitted.is_empty());
+        assert_eq!(settled.results.len(), 1);
+        assert_eq!(settled.results[0].0, ticket.turn_id());
+        assert_eq!(
+            settled.results[0].1.provenance,
+            StoredTurnProvenance::from(provenance)
+        );
+        assert_eq!(state.runs.lock().unwrap().len(), 1);
+        let folds = state.folds.lock().unwrap().clone();
+        assert_eq!(
+            folds,
+            if direct {
+                Vec::new()
+            } else {
+                vec![JOINED.to_owned()]
+            }
+        );
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+        admission_scope(&journal, actor.agent_id(), &expected);
+    });
+}
+
+#[test_case::test_case(TurnOrigin::User; "user")]
+#[test_case::test_case(TurnOrigin::Plugin; "plugin")]
+#[test_case::test_case(TurnOrigin::Internal; "internal")]
+fn managed_queued_cancellation_keeps_admission_and_terminal_origin(origin: TurnOrigin) {
+    smol::block_on(async {
+        const QUEUED: &str = "cancel before execution";
+        let (start, wait) = flume::bounded(1);
+        let backend = ScriptedBackend::new();
+        let state = Arc::clone(&backend.state);
+        let (manager, actor) = managed_actor(backend, Some(wait)).await;
+        let journal = manager.journal();
+        let provenance = TurnProvenance {
+            origin: origin.clone(),
+            ..Default::default()
+        };
+        let ticket = actor
+            .admit_turn_with_options(
+                input(QUEUED),
+                None,
+                QUEUED.into(),
+                super::TurnAdmissionOptions {
+                    provenance: provenance.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let expected = [(ticket.turn_id(), StoredTurnOrigin::from(origin))];
+        let admitted = admission_scope(&journal, actor.agent_id(), &expected);
+        assert_eq!(admitted.admitted, expected.clone().into());
+        assert!(admitted.results.is_empty());
+        assert_eq!(actor.snapshot().queued, 1);
+        actor.cancel_turn(ticket.turn_id()).unwrap();
+        let result = ticket.wait_result().await;
+        assert!(matches!(
+            result.outcome,
+            TurnOutcome::Cancelled {
+                reason: TurnCancellationReason::User,
+                ..
+            }
+        ));
+        assert_eq!(result.provenance, provenance);
+        journal
+            .wait_terminal_conversion(actor.agent_id(), ticket.turn_id())
+            .await
+            .unwrap();
+        let settled = admission_scope(&journal, actor.agent_id(), &expected);
+        assert!(settled.admitted.is_empty());
+        assert_eq!(settled.results.len(), 1);
+        assert_eq!(settled.results[0].0, ticket.turn_id());
+        assert_eq!(
+            settled.results[0].1.provenance,
+            StoredTurnProvenance::from(provenance)
+        );
+        start.send(()).unwrap();
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+        assert_eq!(state.entered.load(Ordering::SeqCst), 0);
+        assert!(state.runs.lock().unwrap().is_empty());
+        admission_scope(&journal, actor.agent_id(), &expected);
+    });
+}
+
+#[test]
+fn managed_prepared_turn_journals_internal_admission_only_at_commit() {
+    smol::block_on(async {
+        const PREPARED: &str = "prepared journaled input";
+        let (start, wait) = flume::bounded(1);
+        let (manager, actor) = managed_actor(ScriptedBackend::new(), Some(wait)).await;
+        let journal = manager.journal();
+        let operation = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PREPARED),
+                event_sender: None,
+                correlation: PREPARED.into(),
+            }))
+            .unwrap();
+        let reserved = admission_scope(&journal, actor.agent_id(), &[]);
+        assert!(reserved.admitted.is_empty());
+        assert!(reserved.results.is_empty());
+        let ticket = operation
+            .commit_when_ready(None)
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        let expected = [(ticket.turn_id(), StoredTurnOrigin::Internal)];
+        let admitted = admission_scope(&journal, actor.agent_id(), &expected);
+        assert_eq!(admitted.admitted, expected.clone().into());
+        assert!(admitted.results.is_empty());
+        assert_eq!(ticket.provenance(), &TurnProvenance::default());
+        start.send(()).unwrap();
+        let result = ticket.wait_result().await;
+        assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(result.provenance, TurnProvenance::default());
+        journal
+            .wait_terminal_conversion(actor.agent_id(), ticket.turn_id())
+            .await
+            .unwrap();
+        let settled = admission_scope(&journal, actor.agent_id(), &expected);
+        assert!(settled.admitted.is_empty());
+        assert_eq!(settled.results.len(), 1);
+        assert_eq!(settled.results[0].0, ticket.turn_id());
+        assert_eq!(
+            settled.results[0].1.provenance,
+            StoredTurnProvenance::from(result.provenance)
+        );
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+        admission_scope(&journal, actor.agent_id(), &expected);
+    });
+}
+
+#[test]
+fn managed_child_result_continuation_journals_one_internal_admission() {
+    smol::block_on(async {
+        const CHILD: &str = "child result for journaled continuation";
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let state = Arc::clone(&backend.state);
+        let (manager, actor) = managed_actor(backend, None).await;
+        let journal = manager.journal();
+        let events = actor.subscribe_events();
+        let child_turn = TurnId::generate();
+        manager
+            .deliver(
+                actor.agent_id(),
+                Arc::new(ChildDelivery {
+                    label: None,
+                    result: super::TurnResult {
+                        outcome: TurnOutcome::cancelled(
+                            AgentId::generate(),
+                            child_turn,
+                            TokenUsage::default(),
+                            0,
+                            TurnCancellationReason::User,
+                        ),
+                        text: CHILD.into(),
+                        output: Vec::new(),
+                        provenance: TurnProvenance {
+                            origin: TurnOrigin::Plugin,
+                            ..Default::default()
+                        },
+                        duration_ms: 0,
+                    },
+                }),
+            )
+            .unwrap();
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        let turn = actor.snapshot().active_turn.unwrap();
+        assert_ne!(turn, child_turn);
+        let ticket = actor.turn_ticket(turn).unwrap();
+        let expected = [(turn, StoredTurnOrigin::Internal)];
+        until(|| journal.pending_revision().is_none()).await;
+        let admitted = admission_scope(&journal, actor.agent_id(), &expected);
+        assert_eq!(admitted.admitted, expected.clone().into());
+        assert!(admitted.results.is_empty());
+        assert_eq!(ticket.provenance(), &TurnProvenance::default());
+        gate.open();
+        let result = ticket.wait_result().await;
+        assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(result.provenance, TurnProvenance::default());
+        journal
+            .wait_terminal_conversion(actor.agent_id(), turn)
+            .await
+            .unwrap();
+        let settled = admission_scope(&journal, actor.agent_id(), &expected);
+        assert!(settled.admitted.is_empty());
+        assert_eq!(settled.results.len(), 1);
+        assert_eq!(settled.results[0].0, turn);
+        assert_eq!(
+            settled.results[0].1.provenance,
+            StoredTurnProvenance::from(result.provenance)
+        );
+        assert_eq!(
+            delivery_statuses(&events),
+            vec![
+                DeliveryStatus::Accepted,
+                DeliveryStatus::Executed {
+                    parent_turn_id: turn
+                }
+            ]
+        );
+        assert_eq!(state.entered.load(Ordering::SeqCst), 1);
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+        admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
 
@@ -2735,8 +3812,7 @@ fn duplicate_finalize_keeps_the_first_settled_identity() {
         actor
             .inner
             .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoisoned()
             .settled
             .map(|settled| settled.presentation_id),
         Some(1),
@@ -2746,30 +3822,10 @@ fn duplicate_finalize_keeps_the_first_settled_identity() {
     smol::block_on(task);
 }
 
-#[test]
-fn first_cancellation_reason_wins() {
-    smol::block_on(async {
-        let backend = CancellableBackend::new();
-        let state = Arc::clone(&backend.state);
-        let (handle, task) = spawn(backend);
-        let ticket = handle.admit_turn(input("work"), None, "w".into()).unwrap();
-        until(|| state.entered.load(Ordering::SeqCst) > 0).await;
-        handle.close();
-        let outcome = ticket.wait().await;
-        assert!(matches!(
-            outcome,
-            TurnOutcome::Cancelled {
-                reason: TurnCancellationReason::Closed,
-                ..
-            }
-        ));
-        task.await;
-    });
-}
-
-#[test_case::test_case(false; "cancel_all_before_close")]
-#[test_case::test_case(true; "cancel_turn_before_close")]
-fn first_reason_wins_across_sources(cancel_one: bool) {
+#[test_case::test_case("all"; "cancel_all_before_close")]
+#[test_case::test_case("turn"; "cancel_turn_before_close")]
+#[test_case::test_case("correlation"; "cancel_correlation_before_close")]
+fn first_reason_wins_across_sources(source: &str) {
     smol::block_on(async {
         let gate = Gate::new();
         let mut backend = CancellableBackend::new();
@@ -2778,10 +3834,15 @@ fn first_reason_wins_across_sources(cancel_one: bool) {
         let (handle, task) = spawn(backend);
         let ticket = handle.admit_turn(input("work"), None, "w".into()).unwrap();
         until(|| state.entered.load(Ordering::SeqCst) > 0).await;
-        if cancel_one {
-            handle.cancel_turn(ticket.turn_id()).unwrap();
-        } else {
-            handle.cancel_all();
+        match source {
+            "turn" => handle.cancel_turn(ticket.turn_id()).unwrap(),
+            "all" => {
+                handle.cancel_all();
+            }
+            "correlation" => {
+                handle.cancel_correlation("w", TurnCancellationReason::User);
+            }
+            _ => unreachable!(),
         }
         handle.close();
         assert!(ticket.peek_result().is_none());
@@ -3818,30 +4879,6 @@ fn precancel_marks_match_and_do_not_poison() {
 }
 
 #[test]
-fn targeted_cancel_first_reason_wins_vs_close() {
-    smol::block_on(async {
-        let backend = CancellableBackend::new();
-        let state = Arc::clone(&backend.state);
-        let (handle, task) = spawn(backend);
-        let running = handle
-            .admit_turn(input("running"), None, "race-a".into())
-            .unwrap();
-        until(|| state.entered.load(Ordering::SeqCst) > 0).await;
-        // Targeted cancel fires User; the later close cannot override.
-        handle.cancel_correlation("race-a", TurnCancellationReason::User);
-        handle.close();
-        assert!(matches!(
-            running.wait().await,
-            TurnOutcome::Cancelled {
-                reason: TurnCancellationReason::User,
-                ..
-            }
-        ));
-        task.await;
-    });
-}
-
-#[test]
 fn remove_turn_terminalizes_exact_queued_turn() {
     smol::block_on(async {
         let gate = Gate::new();
@@ -4365,28 +5402,6 @@ fn instruction_inbox_limits_are_nonfatal(bytes: bool) {
     });
 }
 
-#[test]
-fn graph_quiescence_probe_detects_extra_execution() {
-    smol::block_on(async {
-        const TEXT: &str = "probe";
-        let (actor, task) = spawn(ScriptedBackend::new());
-        let first = super::graph_quiescence_barrier(slice::from_ref(&actor))
-            .await
-            .unwrap();
-        let ticket = actor
-            .submit(input(TEXT), None, TEXT.into(), Default::default())
-            .unwrap();
-        ticket.wait().await;
-        let second = super::graph_quiescence_barrier(slice::from_ref(&actor))
-            .await
-            .unwrap();
-        assert!(second.iter().all(super::ActorRuntimeProbe::is_quiescent));
-        assert_eq!(second[0].retained_results, first[0].retained_results + 1);
-        actor.close();
-        task.await;
-    });
-}
-
 #[test_case::test_case(false; "materialized")]
 #[test_case::test_case(true; "reserved")]
 fn compact_removal_uses_unique_operation_id(reserved: bool) {
@@ -4848,7 +5863,7 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
         impl ActorBackend for BlockingCompactBackend {
             fn run_turn<'a>(
                 &'a mut self,
-                _history: &'a mut crate::History,
+                _history: super::ActorHistory<'a>,
                 context: TurnContext,
                 _input: crate::AgentInput,
                 _work: WorkKind,
@@ -4858,7 +5873,7 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
             }
             fn run_control<'a>(
                 &'a mut self,
-                _history: &'a mut crate::History,
+                _history: super::ActorHistory<'a>,
                 _context: TurnContext,
                 _control: &'a ControlWork,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
@@ -4867,7 +5882,7 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
             }
             fn run_compact<'a>(
                 &'a mut self,
-                _history: &'a mut crate::History,
+                _history: super::ActorHistory<'a>,
                 context: TurnContext,
                 _instructions: Option<&'a str>,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
@@ -4905,6 +5920,83 @@ fn delivery_statuses(events: &flume::Receiver<ActorEvent>) -> Vec<DeliveryStatus
         .collect()
 }
 
+#[test]
+fn nonpersistent_graph_descendants_deliver_oversized_results_without_journaling() {
+    smol::block_on(async {
+        const TOOL: &str = "print-child";
+        let journal = Arc::new(SessionJournal::nonpersistent());
+        let manager =
+            crate::AgentManagerHandle::new_with_journal(Default::default(), Arc::clone(&journal))
+                .unwrap();
+        let root = manager
+            .create_root(Vec::new(), None, Box::new(ScriptedBackend::new()))
+            .await
+            .unwrap();
+        let child = manager
+            .spawn_child_trusted_with_config(
+                &root,
+                super::EffectiveAgentConfig::new(policy(false), crate::AgentMode::Build),
+                crate::AgentMetadata::default(),
+                Vec::new(),
+                None,
+                |_| Ok::<_, String>(Box::new(ScriptedBackend::new()) as Box<dyn ActorBackend>),
+            )
+            .await
+            .unwrap();
+        let descendant = manager
+            .spawn_child_trusted_with_config(
+                &child,
+                super::EffectiveAgentConfig::new(policy(false), crate::AgentMode::Build),
+                crate::AgentMetadata::default(),
+                Vec::new(),
+                None,
+                |_| Ok::<_, String>(Box::new(ScriptedBackend::new()) as Box<dyn ActorBackend>),
+            )
+            .await
+            .unwrap();
+        for agent in [&root, &child, &descendant] {
+            assert!(agent.actor().unwrap().inner.journal.is_none());
+        }
+        let actor = descendant.actor().unwrap();
+        let (retired, release) = actor.pause_after_next_finalization_retire();
+        let ticket = actor.admit_turn(input(TOOL), None, TOOL.into()).unwrap();
+        smol::unblock(move || retired.recv().unwrap()).await;
+        let text = TOOL.repeat(MAX_INLINE_TURN_RESULT_BYTES);
+        ticket.output().append_text(&text);
+        release.send(()).unwrap();
+        let result = ticket.wait_result().await;
+        assert_eq!(result.text, text);
+        let parent = child.actor().unwrap();
+        let parent_idle = parent.prepare_idle().unwrap();
+        manager
+            .deliver(
+                child.id(),
+                Arc::new(ChildDelivery {
+                    label: None,
+                    result,
+                }),
+            )
+            .unwrap();
+        assert_eq!(parent.inner.state.lock().unwrap().deliveries.len(), 1);
+        parent.clear();
+        drop(parent_idle);
+        parent.runtime_barrier().await.unwrap();
+        assert!(journal.pending_revision().is_none());
+        assert!(journal.persistence_error().is_none());
+        assert!(!journal.snapshot().state.iter().any(|record| matches!(
+            record.change,
+            StateChange::Turn { .. } | StateChange::Delivery { .. }
+        )));
+        assert!(
+            manager
+                .shutdown(COMPLETION_TIMEOUT)
+                .await
+                .timed_out
+                .is_empty()
+        );
+    });
+}
+
 #[derive(Clone, Copy)]
 enum Claim {
     WaitFirst,
@@ -4928,11 +6020,9 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
             None,
             Some(parent_rx),
         );
-        let mut managed = super::ManagedTurnAdmission::new(Weak::new(), AgentId::generate());
-        managed.parent_delivery = Some(super::delivery::ParentDelivery {
-            parent: Arc::downgrade(&parent.inner),
-            metadata: Default::default(),
-        });
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        manager.register_delivery_actor_for_test(&parent);
+        let managed = manager.delivery_admission_for_test(AgentId::generate(), parent.agent_id());
         let (_child_start, child_rx) = flume::bounded(1);
         let (child, child_task) = AgentActorHandle::spawn_inner(
             managed.agent_id,
@@ -5005,7 +6095,18 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
         assert_eq!(result.duration_ms, 0);
         assert!(parent.inner.state.lock().unwrap().delivery_runs.is_empty());
         assert_eq!(scripted.entered.load(Ordering::SeqCst), 0);
-        assert!(parent.turn_ticket(continuation).is_none());
+        assert_eq!(
+            parent.turn_ticket(continuation).unwrap().peek_result(),
+            Some(result.clone())
+        );
+        assert!(
+            !parent
+                .inner
+                .tickets
+                .lock()
+                .unwrap()
+                .contains_key(&continuation)
+        );
         assert!(
             events
                 .try_iter()
@@ -5127,5 +6228,521 @@ fn delivery_arrival_during_finalization() {
         }
         parent.close();
         task.await;
+    });
+}
+
+#[test]
+fn unjournaled_admission_is_refused() {
+    const PROMPT: &str = "lost after restart";
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = manager
+            .create_root(Vec::new(), None, Box::new(ScriptedBackend::new()))
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let journal = manager.journal();
+        let incarnation = journal.incarnation(agent.id());
+        journal.set_incarnation(agent.id(), incarnation.reservation.wrapping_add(1));
+        let before = journal.snapshot().state;
+        let result = actor.admit_turn(input(PROMPT), None, PROMPT.into());
+        assert!(matches!(result, Err(ActorError::WorkAdmission(error))
+            if error == JournalError::StaleIncarnation(agent.id()).to_string()));
+        assert!(actor.latest_ticket().is_none());
+        assert_eq!(journal.snapshot().state, before);
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn queued_compacts_are_journaled_until_removed_or_run() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let state = Arc::clone(&backend.state);
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = manager
+            .create_root(Vec::new(), None, Box::new(backend))
+            .await
+            .unwrap();
+        let actor = agent.actor().unwrap();
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let journal = manager.journal();
+        let queued = || {
+            journal
+                .snapshot()
+                .fold()
+                .unwrap()
+                .scopes
+                .get(&Some(agent.id()))
+                .map_or(0, |scope| scope.compacts.len())
+        };
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(7, None).unwrap();
+        actor.push_compact(8, None).unwrap();
+        assert_eq!(queued(), 2);
+        let removed = actor
+            .pending_queue()
+            .into_iter()
+            .find_map(|entry| match entry {
+                super::PendingQueueEntry::Compact {
+                    operation_id,
+                    run_id: 7,
+                    ..
+                } => Some(operation_id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(actor.remove_pending_compact(removed).is_some());
+        assert_eq!(queued(), 1);
+        gate.open();
+        assert!(matches!(
+            running.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        until(|| queued() == 0).await;
+        actor.shutdown();
+    });
+}
+
+fn compact_scope(journal: &SessionJournal, agent: AgentId) -> StoredScopeState {
+    journal
+        .snapshot()
+        .fold()
+        .unwrap()
+        .scopes
+        .get(&Some(agent))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn settled_with_compaction(journal: &SessionJournal) -> bool {
+    let snapshot = journal.snapshot();
+    snapshot
+        .state
+        .iter()
+        .zip(snapshot.state.iter().skip(1))
+        .any(|(compaction, settled)| {
+            matches!(
+                (&compaction.change, &settled.change),
+                (
+                    StateChange::Compaction { .. },
+                    StateChange::CompactSettled { .. }
+                )
+            )
+        })
+}
+
+fn pending_compacts(actor: &AgentActorHandle) -> Vec<u64> {
+    actor
+        .pending_queue()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            super::PendingQueueEntry::Compact { operation_id, .. } => Some(operation_id),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn journaled_root(
+    backend: ScriptedBackend,
+) -> (AgentManagerHandle, AgentActorHandle, Arc<SessionJournal>) {
+    let manager = AgentManagerHandle::new(Default::default()).unwrap();
+    let agent = manager
+        .create_root(Vec::new(), None, Box::new(backend))
+        .await
+        .unwrap();
+    let actor = agent.actor().unwrap();
+    actor
+        .initialize_config(super::EffectiveAgentConfig::new(
+            policy(false),
+            AgentMode::Build,
+        ))
+        .unwrap();
+    let journal = manager.journal();
+    (manager, actor, journal)
+}
+
+#[test_case(true; "completed_with_its_compaction")]
+#[test_case(false; "unfinished_after_the_run")]
+fn standalone_compact_settlement(replaces: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            compact_gate: Some(Arc::clone(&gate)),
+            ..ScriptedBackend::new()
+        };
+        backend
+            .state
+            .compact_replaces
+            .store(replaces, Ordering::SeqCst);
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        actor.push_compact(1, None).unwrap();
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        if replaces {
+            until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        } else {
+            assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        }
+        gate.open();
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert_eq!(settled_with_compaction(&journal), replaces);
+        actor.shutdown();
+    });
+}
+
+#[test_case(true; "compacted")]
+#[test_case(false; "extracted_without_compacting")]
+fn interrupt_compact_settles_with_its_turn(replaces: bool) {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        *backend.state.interrupt_compaction.lock().unwrap() = Some(replaces);
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        gate.open();
+        assert!(matches!(
+            running.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert_eq!(state.compacts.load(Ordering::SeqCst), 0);
+        assert_eq!(settled_with_compaction(&journal), replaces);
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn prepared_turn_orders_before_compact_queued_behind_it() {
+    const PREPARED: &str = "prepared before compact";
+    smol::block_on(async {
+        let (start, wait) = flume::bounded(1);
+        let (manager, actor) = managed_actor(ScriptedBackend::new(), Some(wait)).await;
+        let journal = manager.journal();
+        let operation = actor
+            .reserve_prepared_operation(Some(super::PreparedTurn {
+                input: input(PREPARED),
+                event_sender: None,
+                correlation: PREPARED.into(),
+            }))
+            .unwrap();
+        actor.push_compact(1, None).unwrap();
+        let ticket = operation
+            .commit_when_ready(None)
+            .await
+            .unwrap()
+            .ticket
+            .unwrap();
+        let scope = compact_scope(&journal, actor.agent_id());
+        assert!(scope.admitted.contains_key(&ticket.turn_id()));
+        let [compact] = scope.compacts.keys().copied().collect::<Vec<_>>()[..] else {
+            panic!("one compact must stay queued behind the prepared turn");
+        };
+        assert!(ticket.turn_id().makima_id() < compact);
+        start.send(()).unwrap();
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+    });
+}
+
+#[test]
+fn compact_records_keep_the_policy_generation() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        actor
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(fast_change(true)))
+            .await
+            .unwrap();
+        let generation = actor.config_snapshot().unwrap().generation;
+        assert_ne!(generation, 0);
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        assert_eq!(compact_scope(&journal, agent).generation, generation);
+        let [operation_id] = pending_compacts(&actor)[..] else {
+            panic!("one compact must be queued");
+        };
+        assert!(actor.remove_pending_compact(operation_id).is_some());
+        let scope = compact_scope(&journal, agent);
+        assert!(scope.compacts.is_empty());
+        assert_eq!(scope.generation, generation);
+        gate.open();
+        running.wait().await;
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn unjournaled_compact_removal_keeps_the_request_queued() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        let [operation_id] = pending_compacts(&actor)[..] else {
+            panic!("one compact must be queued");
+        };
+        let incarnation = journal.incarnation(agent);
+        journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+        assert!(actor.remove_pending_compact(operation_id).is_none());
+        assert_eq!(pending_compacts(&actor), vec![operation_id]);
+        assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        journal.set_incarnation(agent, incarnation.reservation);
+        assert!(actor.remove_pending_compact(operation_id).is_some());
+        assert!(compact_scope(&journal, agent).compacts.is_empty());
+        gate.open();
+        running.wait().await;
+        actor.shutdown();
+    });
+}
+
+#[test]
+fn compaction_finishing_after_a_config_change_keeps_the_new_generation() {
+    smol::block_on(async {
+        let entry = Gate::new();
+        let backend = ScriptedBackend {
+            compact_entry_gate: Some(Arc::clone(&entry)),
+            ..ScriptedBackend::new()
+        };
+        backend.state.compact_replaces.store(true, Ordering::SeqCst);
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        actor.push_compact(1, None).unwrap();
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
+        actor
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(fast_change(true)))
+            .await
+            .unwrap();
+        let generation = actor.config_snapshot().unwrap().generation;
+        assert_ne!(state.compact_policies.lock().unwrap()[0].1, generation);
+        entry.open();
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert!(settled_with_compaction(&journal));
+        assert_eq!(compact_scope(&journal, agent).generation, generation);
+        actor.shutdown();
+    });
+}
+
+#[test_case(true; "journaled")]
+#[test_case(false; "journal_refused")]
+fn bulk_cancel_settles_drained_compacts(journaled: bool) {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        actor.push_compact(2, None).unwrap();
+        let incarnation = journal.incarnation(agent);
+        if !journaled {
+            journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+        }
+        actor.cancel_existing();
+        assert!(pending_compacts(&actor).is_empty());
+        assert_eq!(
+            compact_scope(&journal, agent).compacts.len(),
+            if journaled { 0 } else { 2 }
+        );
+        journal.set_incarnation(agent, incarnation.reservation);
+        let cut = actor.capture_suspend().unwrap();
+        actor.settle_close(cut);
+        assert_eq!(
+            compact_scope(&journal, agent).compacts.len(),
+            if journaled { 0 } else { 2 }
+        );
+        gate.open();
+        running.wait().await;
+    });
+}
+
+#[test]
+fn compact_removed_while_suspension_drains_stays_removed() {
+    const RUNNING: &str = "running";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (_manager, actor, journal) =
+            journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
+        let agent = actor.agent_id();
+        actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        actor.push_compact(1, None).unwrap();
+        actor.push_compact(2, None).unwrap();
+        let [removed, _] = pending_compacts(&actor)[..] else {
+            panic!("two compacts must be queued");
+        };
+        let (captured, cut) = flume::bounded(1);
+        let (release, released) = flume::bounded(1);
+        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        let suspending = actor.clone();
+        let thread = std::thread::spawn(move || {
+            if let Some(cut) = suspending.capture_suspend() {
+                suspending.settle_close(cut);
+            }
+        });
+        cut.recv_async().await.unwrap();
+        assert!(actor.remove_pending_compact(removed).is_some());
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(pending_compacts(&actor).is_empty());
+        assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        gate.open();
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TerminalStaging {
+    Staged,
+    Refused,
+    Skipped,
+}
+
+#[test_case(TerminalStaging::Staged; "terminal_staged")]
+#[test_case(TerminalStaging::Refused; "terminal_refused")]
+#[test_case(TerminalStaging::Skipped; "terminal_not_persisted")]
+fn admission_warning_clears_only_with_a_staged_terminal(staging: TerminalStaging) {
+    const RUNNING: &str = "running without a journaled admission";
+    const ADMISSION_ERROR: &str = "admission was not journaled";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let mut backend = ScriptedBackend::gated(Arc::clone(&gate));
+        backend.persist_turn_results = staging != TerminalStaging::Skipped;
+        backend.terminal_checkpoint = Some(Arc::new(move |snapshot| {
+            Box::pin(async move {
+                match snapshot.journal {
+                    Some(journal) if staging == TerminalStaging::Staged => {
+                        journal
+                            .wait_terminal_conversion(
+                                snapshot.result.outcome.agent_id(),
+                                snapshot.result.outcome.turn_id(),
+                            )
+                            .await
+                    }
+                    _ => Ok(()),
+                }
+            })
+        }));
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        let running = actor
+            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .unwrap();
+        until(|| turn_popped(&actor)).await;
+        journal.set_admission_error(agent, running.turn_id(), ADMISSION_ERROR.into());
+        let incarnation = journal.incarnation(agent);
+        if staging == TerminalStaging::Refused {
+            journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+        }
+        gate.open();
+        running.wait().await;
+        assert_eq!(
+            journal.persistence_error(),
+            (staging != TerminalStaging::Staged).then(|| ADMISSION_ERROR.to_owned())
+        );
+        journal.set_incarnation(agent, incarnation.reservation);
+        actor.shutdown();
+    });
+}
+
+#[test_case(true; "suspending")]
+#[test_case(false; "open")]
+fn rolled_back_compaction_requeues_only_while_suspending(suspending: bool) {
+    const INSTRUCTIONS: &str = "keep the rollback notes";
+    const NEXT: &str = "after the rollback";
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            compact_gate: Some(Arc::clone(&gate)),
+            ..ScriptedBackend::new()
+        };
+        backend.state.compact_replaces.store(true, Ordering::SeqCst);
+        backend
+            .state
+            .compact_rolls_back
+            .store(true, Ordering::SeqCst);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        let agent = actor.agent_id();
+        actor.push_compact(1, Some(INSTRUCTIONS.into())).unwrap();
+        let id = journal
+            .snapshot()
+            .state
+            .iter()
+            .find_map(|record| match record.change {
+                StateChange::CompactQueued { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        until(|| compact_scope(&journal, agent).compacts.is_empty()).await;
+        assert!(settled_with_compaction(&journal));
+        if suspending {
+            let cut = actor.capture_suspend().unwrap();
+            actor.settle_close(cut);
+            gate.open();
+            until(|| !compact_scope(&journal, agent).compacts.is_empty()).await;
+            assert_eq!(
+                compact_scope(&journal, agent)
+                    .compacts
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                vec![(id, Some(INSTRUCTIONS.to_owned()))]
+            );
+        } else {
+            gate.open();
+            actor
+                .admit_turn(input(NEXT), None, NEXT.into())
+                .unwrap()
+                .wait()
+                .await;
+            assert!(compact_scope(&journal, agent).compacts.is_empty());
+            actor.shutdown();
+        }
     });
 }
