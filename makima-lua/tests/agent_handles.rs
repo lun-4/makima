@@ -17,7 +17,7 @@ use makima_agent::{
         EffectiveAgentConfig, PreparedReadiness, TurnOrigin, TurnProvenance,
     },
     cancel::CancelToken,
-    tools::{PLAN_WRITE_RESTRICTED, ToolContext, ToolRegistry},
+    tools::{PLAN_WRITE_RESTRICTED, ToolContext, ToolOutputMode, ToolRegistry},
 };
 use makima_commands::CommandInvocation;
 use makima_lua::{
@@ -3611,6 +3611,62 @@ fn child_audience_cannot_expand_parent_capabilities(explicit: bool) {
             serde_json::to_string(&second.messages)
                 .unwrap()
                 .contains("fresh local tool ran")
+        );
+        second
+            .reply
+            .send(common::canned_reply(SECOND_REPLY))
+            .unwrap();
+        fixture.finish().await;
+    });
+}
+
+/// A child spawned from a nested `call_tool` (full mode) is model-facing:
+/// its turns dispatch through `Agent::tool_context_at`, which is compact
+/// whatever context spawned it. The probe tool spawns on its first call and
+/// reports its mode when the child's model calls it.
+#[test]
+fn subagent_spawned_from_full_mode_runs_tools_compact() {
+    const CHILD_MODE_PREFIX: &str = "child output mode: ";
+    smol::block_on(async {
+        let tool = "output_mode_parent";
+        let fixture = Fixture::start_with_options(
+            tool,
+            FixtureOptions {
+                authority_probes: true,
+                ..Default::default()
+            },
+            &format!(
+                r#"
+                local spawned = false
+                pr5_child_authority_handler = function(_, probe_ctx)
+                    if spawned then
+                        return "{CHILD_MODE_PREFIX}" .. probe_ctx:output_mode()
+                    end
+                    spawned = true
+                    assert(probe_ctx:output_mode() == "full", probe_ctx:output_mode())
+                    local child = assert(makima.agent.spawn(probe_ctx, {{ inherit_provider = true, silent = true }}))
+                    local result = assert(assert(child:send(probe_ctx, "report mode", {{ when = "idle" }})):wait(probe_ctx))
+                    assert(result.text == "{SECOND_REPLY}", result.text)
+                    assert(child:close(probe_ctx))
+                    return "spawned"
+                end
+                assert(makima.agent.call_tool(ctx, "{tool}_probe", {{}}))
+            "#
+            ),
+        );
+        let first = fixture.request().await;
+        first
+            .reply
+            .send(common::canned_tool_use(&format!("{tool}_probe"), json!({})))
+            .unwrap();
+        let second = fixture.request().await;
+        let messages = serde_json::to_string(&second.messages).unwrap();
+        assert!(
+            messages.contains(&format!(
+                "{CHILD_MODE_PREFIX}{}",
+                ToolOutputMode::Compact.as_str()
+            )),
+            "{messages}"
         );
         second
             .reply

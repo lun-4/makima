@@ -1602,7 +1602,6 @@ impl ChildSettings {
         template.managed_turn = None;
         template.local_tools = Arc::new(tools.local.clone());
         template.local_tool_capture = Some(Arc::clone(commit));
-        template.output_mode = ToolOutputMode::Compact;
         template.mcp = context
             .mcp
             .as_ref()

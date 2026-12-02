@@ -196,14 +196,7 @@ pub async fn run(
     {
         opts.recover_filtered_trailer(text);
         if ctx.output_mode == ToolOutputMode::Full {
-            if let Some(trailer) = opts.trailer.as_deref()
-                && !trailer.is_empty()
-            {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(trailer);
-            }
+            *text = opts.apply_trailer(std::mem::take(text));
         } else {
             let deadline = match (deadline, opts.deadline) {
                 (Some(left), Some(right)) => Some(left.min(right)),

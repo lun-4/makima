@@ -1469,6 +1469,11 @@ case("check_replace_lines_duplicate_collapse_rejected", function()
   eq(long_lines.check_replace_lines(LONG .. "\n" .. LONG, 1, 2, LONG, LL_MAX), long_line_err(2, 20))
 end)
 
+case("nil_line_limit_skips_long_line_checks", function()
+  eq(long_lines.check_write("a\n" .. LONG, "a", nil), nil)
+  eq(long_lines.check_replace_lines("a\n" .. LONG .. "\nb", 1, 3, "a\nb", nil), nil)
+end)
+
 local MARKED = "abc" .. "[line truncated, +42 bytes]"
 local LEGACY_MARKED = "abc[line truncated]"
 
