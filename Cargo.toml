@@ -81,7 +81,7 @@ resolver = "3"
 # splash::tests::test_splash_lua_matches_rust_golden fails.
 version = "0.6.0"
 edition = "2024"
-authors = ["Luna <luna@l4.pm", "Tony Solomonik <tony.solomonik@gmail.com>"]
+authors = ["Luna <luna@l4.pm>", "Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/lun-4/makima"
 rust-version = "1.88"
