@@ -209,7 +209,7 @@ case("classify_verdict_prompt_error_falls_back", function()
     local result = {
       status = row.status or "completed",
       captured = { approved = true, reason = "stale" },
-      error = row.result_error,
+      error = row.result_error and { kind = "provider", message = row.result_error },
       cancellation_reason = row.cancellation_reason,
     }
     local spawn = fake_spawn(log, result, row.error, row.throws)

@@ -15,6 +15,7 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use makima_agent::CompactionOutcome;
 use makima_agent::actor::{ActorHistory, HistoryChange, PreparedModel};
 use makima_agent::command::{CommandScope, CustomCommand};
 use makima_agent::headless::{
@@ -1511,6 +1512,57 @@ fn standalone_compaction_returns_to_idle_without_ending_the_session() {
     }));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(app.status, Status::Idle);
+}
+
+const STRATEGY_FAILURE: &str = "no compaction strategy is available";
+
+/// A standalone compaction ends its run on `CompactionDone`: completed and
+/// cancelled return to idle, a failure shows why; one inside a turn leaves
+/// the turn running.
+#[test_case(true, CompactionStatus::Completed, None ; "standalone_completed")]
+#[test_case(true, CompactionStatus::Cancelled, None ; "standalone_cancelled")]
+#[test_case(true, CompactionStatus::Failed, Some(STRATEGY_FAILURE) ; "compaction_failed_status_renders_error")]
+#[test_case(false, CompactionStatus::Failed, Some(STRATEGY_FAILURE) ; "in_turn_failure_waits_for_turn_outcome")]
+fn compaction_done_settles_standalone_runs(
+    standalone: bool,
+    status: CompactionStatus,
+    error: Option<&str>,
+) {
+    let mut app = test_app();
+    app.exit_on_done = true;
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let kind = if standalone {
+        makima_agent::ActorWorkKind::Compact { operation_id: 1 }
+    } else {
+        makima_agent::ActorWorkKind::Turn {
+            operation_id: 1,
+            turn_id: makima_agent::TurnId::generate(),
+        }
+    };
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::CompactionDone {
+            status,
+            context_size: None,
+            error: error.map(str::to_owned),
+        },
+        subagent: None,
+        identity: Some(makima_agent::ActorWorkIdentity::new(
+            AgentId::generate(),
+            kind,
+            1,
+        )),
+    })));
+    assert_eq!(app.exit_request, ExitRequest::None);
+    match (standalone, error) {
+        (false, _) => assert_eq!(app.status, Status::Streaming),
+        (true, None) => assert_eq!(app.status, Status::Idle),
+        (true, Some(error)) => assert!(
+            matches!(&app.status, Status::Error { message, .. } if message.contains(COMPACTION_FAILED) && message.contains(error)),
+            "{:?}",
+            app.status
+        ),
+    }
 }
 
 #[test]
@@ -4520,6 +4572,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             list_cost: None,
             context_size,
             context_window: 0,
+            measured_tip: None,
             status: StoredTurnStatus::Completed {
                 reason: StoredDoneReason::EndTurn,
             },
@@ -12261,8 +12314,75 @@ impl ActorBackend for FocusedInputBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
+}
+
+/// Runs a standalone compaction until it is cancelled.
+struct CompactingBackend(flume::Sender<()>);
+
+impl ActorBackend for CompactingBackend {
+    fn run_turn<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: AgentInput,
+        _: makima_agent::WorkKind,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+
+    fn run_control<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: &'a makima_agent::ControlWork,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async { BackendResult::ControlDone })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        context: TurnContext,
+        _: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.send_async(()).await.unwrap();
+            context.cancel.cancelled().await;
+            BackendResult::compacted(CompactionOutcome::Cancelled)
+        })
+    }
+}
+
+/// A double Escape stops a standalone `/compact` running in an idle chat.
+#[test]
+fn escape_cancels_standalone_compaction() {
+    let (started_tx, started) = flume::bounded(1);
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CompactingBackend(started_tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let actor = root.actor().unwrap();
+    let mut app = app_with_root(root);
+    let compaction = actor
+        .push_compact(actor.reserve_presentation(app.run_id), None)
+        .unwrap();
+    started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let (settled_tx, settled) = flume::bounded(1);
+    smol::spawn(async move { settled_tx.send(compaction.wait().await) }).detach();
+    assert_eq!(
+        settled.recv_timeout(SETTLE_TIMEOUT).unwrap(),
+        CompactionOutcome::Cancelled
+    );
 }
 
 fn bind_actor_target(app: &App, target: AgentRef) {

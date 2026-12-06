@@ -11,15 +11,20 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use makima_agent::actor::ActorLifecycle;
+use makima_agent::agent::compaction::{CompactionInvocation, REENTRANT_COMPACTION_ERROR};
 use makima_agent::manager::RetainedTurn;
-use makima_agent::{AgentActorHandle, AgentId, AgentManagerHandle, AgentRef, TurnTicket};
+use makima_agent::{
+    AgentActorHandle, AgentId, AgentManagerHandle, AgentRef, CompactionHandle, TurnTicket,
+};
 use makima_lua_macro::{lua_class, lua_fn};
 use mlua::Lua;
 
 use crate::api::agent::{LuaActorState, LuaSession};
+use crate::api::compaction::CompactionCancelled;
+use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::Pair;
 
-pub(crate) use agent_methods::AGENT_DOCS;
+pub(crate) use agent_methods::{AGENT_DOCS, close_at_scope_end};
 pub(super) use authority::authorize as authorize_agent;
 pub(crate) use authority::lookup as lookup_agent;
 pub(super) use module_fns::retain_session;
@@ -30,7 +35,54 @@ pub(super) use module_fns::{
 };
 pub(crate) use projection::{origin_json, result_json, selection_json};
 pub(crate) use subscriptions::SUBSCRIPTION_DOCS;
-pub(crate) use tickets::TURN_DOCS;
+pub(crate) use tickets::{COMPACTION_DOCS, TURN_DOCS};
+
+const COMPACTION_NEEDS_MANAGED_AGENT: &str = "compaction strategies need a managed agent";
+
+/// The agent handle and the delegated ctx a strategy of {invocation} runs
+/// with: the ctx holds the compaction's lease and charges its accumulator.
+pub(crate) fn compaction_arguments(
+    lua: &Lua,
+    invocation: &Arc<CompactionInvocation>,
+) -> Result<(LuaAgent, LuaCtx), String> {
+    let current = invocation
+        .managed_turn()
+        .ok_or(COMPACTION_NEEDS_MANAGED_AGENT)?;
+    let agent = authority::lookup(current.manager(), invocation.agent_id(), lua)?;
+    let mut template = authority::destination_template(lua, &agent)?.to_tool_context();
+    template.managed_turn = Some(current.clone());
+    template.execution_agent_id = Some(invocation.agent_id());
+    template.cancel = invocation.cancel().clone();
+    template.ledger = Arc::clone(invocation.usage());
+    Ok((agent, LuaCtx::compaction(&template, Arc::clone(invocation))))
+}
+
+/// Raises for every call made with the ctx of a cancelled compaction, and,
+/// for {target} the compaction is compacting, for calls that would re-enter it.
+pub(crate) fn compaction_guard(ctx: &LuaCtx, reentrant: Option<AgentId>) -> mlua::Result<()> {
+    let Some(invocation) = ctx.compaction_invocation() else {
+        return Ok(());
+    };
+    if invocation.is_invalidated() {
+        return Err(mlua::Error::external(CompactionCancelled));
+    }
+    if reentrant == Some(invocation.agent_id()) {
+        return Err(mlua::Error::runtime(REENTRANT_COMPACTION_ERROR));
+    }
+    Ok(())
+}
+
+/// The compaction {ctx} runs for {agent}, when it is one.
+pub(super) fn compacting(ctx: &LuaCtx, agent: AgentId) -> Option<&Arc<CompactionInvocation>> {
+    ctx.compaction_invocation()
+        .filter(|invocation| invocation.agent_id() == agent)
+}
+
+/// A queued compaction of one agent, resolved by its settlement.
+pub(crate) struct LuaAgentCompaction {
+    agent: LuaAgent,
+    handle: CompactionHandle,
+}
 
 #[derive(Clone)]
 pub(crate) struct LuaAgent {
@@ -1233,6 +1285,75 @@ mod tests {
             .await;
             assert_eq!(actor.snapshot().lifecycle, ActorLifecycle::Closed);
             assert!(actor.snapshot().active_turn.is_none());
+            manager.shutdown(RETIRE_TIMEOUT).await;
+            drop(root_fixture);
+        });
+    }
+
+    /// A callback that keeps creating and closing temporary helpers keeps
+    /// one scope cleanup per open helper, not one per helper it ever made.
+    #[test]
+    fn closed_temporaries_leave_no_scope_cleanup() {
+        const HELPERS: usize = 24;
+        smol::block_on(async {
+            let lua = Lua::new();
+            crate::orchestration::install_plugin_authority(&lua, Arc::from("agent-test"));
+            let scope = TaskScope::detached(&lua);
+            let context = stub_ctx(&AgentMode::Build);
+            let config = EffectiveAgentConfig::new(
+                RunSettings {
+                    model: (*context.model).clone(),
+                    provider: Arc::clone(&context.provider),
+                    thinking: context.opts.thinking,
+                    fast: context.opts.fast,
+                    workflow: false,
+                },
+                context.mode.clone(),
+            );
+            let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+            let mut root_fixture = None;
+            let target = manager
+                .create_root_with_config(Some(config), Vec::new(), None, |id| {
+                    let (_, state, session, _) =
+                        session_with_provider_for_agent(Arc::clone(&context.provider), id);
+                    root_fixture = Some(session);
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                })
+                .await
+                .unwrap();
+            let trusted_target = TrustedTarget {
+                target,
+                template: context,
+            };
+            lua.set_app_data(OrchestrationServicesSlot(Some(Arc::new(TestServices(
+                trusted_target.clone(),
+            )))));
+            let ctx = LuaCtx::trusted_context(&lua, trusted_target, Arc::from("agent-test"));
+            lua.globals().set("ctx", ctx).unwrap();
+            lua.globals()
+                .set("agent_api", create_agent_table(&lua).unwrap())
+                .unwrap();
+            scope
+                .scope_future(
+                    lua.load(format!(
+                        r#"
+                for _ = 1, {HELPERS} do
+                    local helper = assert(agent_api.spawn(ctx, {{
+                        inherit_provider = true, silent = true, tools = {{}}, temporary = true,
+                    }}))
+                    assert(helper:close(ctx))
+                end
+                assert(agent_api.spawn(ctx, {{
+                    inherit_provider = true, silent = true, tools = {{}}, temporary = true,
+                }}))
+            "#
+                    ))
+                    .exec_async(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(scope.scope_cleanups(), 1);
+            drop(scope);
             manager.shutdown(RETIRE_TIMEOUT).await;
             drop(root_fixture);
         });

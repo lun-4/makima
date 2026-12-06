@@ -12,7 +12,7 @@ use makima_providers::{
 };
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::MakimaId;
-use makima_storage::session_state::{StateChange, StoredDeliveryOp};
+use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
 use makima_storage::sessions::next_epoch;
 use serde_json::Value;
 use tracing::warn;
@@ -210,6 +210,11 @@ impl History {
 
     pub fn conversation(&self) -> &ConversationState {
         &self.conversation
+    }
+
+    /// Where the history ends now; `None` while it is empty.
+    pub fn tip(&self) -> Option<HistoryTip> {
+        HistoryTip::of(&self.snapshot.ids)
     }
 
     pub fn conversation_id(&self) -> &Arc<str> {
@@ -447,6 +452,21 @@ impl History {
         self.publish_replacement();
     }
 
+    /// Undoes a compaction whose checkpoint failed. The conversation it
+    /// replaced was never ended, so it carries on.
+    pub(crate) fn restore_compacted(
+        &mut self,
+        snapshot: HistorySnapshot,
+        conversation: ConversationState,
+    ) {
+        self.conversation = conversation;
+        self.snapshot = HistorySnapshot {
+            conversation: Some(self.conversation.clone()),
+            ..snapshot
+        };
+        self.publish_replacement();
+    }
+
     pub(crate) fn synchronize_prepared_mirror(&mut self) {
         let Some(mirror) = &self.mirror else {
             return;
@@ -477,6 +497,15 @@ impl History {
         &mut self,
         messages: Vec<Message>,
     ) -> Result<Option<Arc<str>>, HistoryMutationError> {
+        self.replace_compacted_with_reason(messages, None)
+    }
+
+    /// [`Self::replace_compacted`] that journals why the history was replaced.
+    pub fn replace_compacted_with_reason(
+        &mut self,
+        messages: Vec<Message>,
+        reason: Option<String>,
+    ) -> Result<Option<Arc<str>>, HistoryMutationError> {
         let previous_snapshot = self.snapshot.clone();
         let previous_conversation = self.conversation.clone();
         self.snapshot.epoch = next_epoch();
@@ -495,6 +524,7 @@ impl History {
                     generation: self.snapshot.epoch,
                     change: StateChange::Compaction {
                         epoch: self.snapshot.epoch,
+                        reason,
                     },
                 };
                 let settlements = settled.iter().map(|&(id, generation)| JournalChange {
@@ -632,7 +662,7 @@ impl History {
     }
 }
 
-pub(super) fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
+pub fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
     let mut changed = false;
     let mut valid_ids = Vec::new();
     let mut i = 0;
@@ -732,6 +762,14 @@ pub(crate) fn pending_tool_calls(messages: &[Message]) -> Vec<(String, String, V
         })
         .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
         .collect()
+}
+
+/// A mirror that seeds a spawned history with a conversation branching off
+/// {lineage}, so the copy is linked to the conversation it came from.
+pub fn branched_mirror(lineage: ConversationLink) -> SharedMessages {
+    let mut seed = HistorySnapshot::new(Vec::new());
+    seed.conversation = Some(ConversationState::fresh(Some(lineage)));
+    Arc::new(ArcSwap::from_pointee(seed))
 }
 
 pub fn close_dangling_tool_calls(messages: &mut Vec<Message>, note: &str) {

@@ -81,6 +81,8 @@ in context forever               1 turn, 1 line in context
 
 **Compaction** resets the multiplier when a session runs long: older turns are summarized and dropped. [Context](/docs/context/#when-the-window-fills) has the details.
 
+The `instruct` strategy also tries to keep the compaction itself cheap. A classic summary sends the whole history to a fresh conversation with a new system prompt and no tools, so the provider sees a prompt it never cached and bills it in full. `instruct` asks the agent on a fork that sends exactly what the agent sent last time (system prompt, tools, options and every earlier message) with the handoff request appended at the end. To the provider that looks like the next turn of the same conversation, so most of the prompt can come from its cache. Whether a provider reuses the cache is up to the provider, so treat it as likely, not promised.
+
 ## Watching it work
 
 `/usage` shows the token breakdown of the current session, and `--output-format json` in [Headless Mode](/docs/headless/) reports `total_cost_usd` per run. Cheap is a feature you can measure.

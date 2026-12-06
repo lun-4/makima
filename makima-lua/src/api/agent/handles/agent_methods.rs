@@ -1,27 +1,36 @@
 use std::sync::{Arc, Mutex};
 
 use makima_agent::actor::{ActorError, ActorLifecycle, ActorStatus, ConfigChange, ConfigPatch};
+use makima_agent::agent::compaction::{
+    CompactionError, CompactionReplacement, ContinueMessage, DEFAULT_REPLACE_REASON,
+};
 use makima_agent::config_change::prepare_selection;
-use makima_agent::manager::RetainedTurn;
+use makima_agent::manager::{AgentIncarnation, RetainedTurn};
 use makima_agent::session_coordinator::SessionCoordinatorHandle;
 use makima_agent::session_defaults;
 use makima_agent::session_options::{
-    DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, MODEL_OPTION_ID, SessionOptionError,
-    THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
+    COMPACTION_OPTION_ID, DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, MODEL_OPTION_ID,
+    SessionOptionError, THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
 };
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{
-    AgentInput, AgentRef, CurrentManagedTurn, GraphLifecycle, SubmitError, SubmitOptions,
-    SubmitWhen, TranscriptRequest, TurnAdmissionOptions, TurnId, TurnOrigin, TurnProvenance,
+    AgentInput, AgentManagerHandle, AgentRef, CurrentManagedTurn, GraphLifecycle, ManagerError,
+    SubmitError, SubmitOptions, SubmitWhen, TranscriptRequest, TurnAdmissionOptions, TurnId,
+    TurnOrigin, TurnProvenance, remove_orphaned_tool_results,
 };
 use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_providers::CompleteModelSelection;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::defaults::DefaultsStore;
-use mlua::{IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue};
+use mlua::{
+    AnyUserData, Function, IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue,
+};
 
-use super::authority::{authorize, destination_template, lookup, observe, retire_closed};
+use super::authority::{
+    authorize, context_graph, destination_template, lookup, observe, retire_closed, scope,
+};
+use super::module_fns::retain_session;
 use super::projection::selection_table;
 use super::subscriptions::{
     on_close__doc, on_close__register, on_config_change__doc, on_config_change__register,
@@ -32,25 +41,31 @@ use super::tickets::observe_turn;
 use super::tool_lifecycle::{
     new_revision_id__doc, register_methods, tool_transition__doc, wake_with_tool__doc,
 };
-use super::{AgentOwners, LuaAgent, LuaAgentRef, LuaAgentTurn, session_state};
+use super::{
+    AgentOwners, LuaAgent, LuaAgentCompaction, LuaAgentRef, LuaAgentTurn, compacting,
+    compaction_guard, session_state,
+};
 use crate::agent_errors::{
-    AGENT_BUSY, AGENT_CONFIG_UNAVAILABLE, NO_ORCHESTRATION_SERVICES, RESTRICTED_MODE_CHANGE,
-    SESSION_LEVEL_OPTION, STALE_TURN, TYPED_OPTION_SETTER,
+    AGENT_BUSY, AGENT_CONFIG_UNAVAILABLE, EMPTY_HISTORY, HOOK_NEEDS_PLUGIN,
+    NO_ORCHESTRATION_SERVICES, RESTRICTED_MODE_CHANGE, SESSION_LEVEL_OPTION, STALE_TURN,
+    TYPED_OPTION_SETTER, UNKNOWN_FORK_OPTION,
 };
 use crate::api::agent::{
-    SessionProviderPreparer, ensure_agent_resident, session_model_preparer,
+    SessionProviderPreparer, build_fork, ensure_agent_resident, session_model_preparer,
     validate_required_output_mode,
 };
+use crate::api::compaction::{CompactionCancelled, raise_cancelled_as_table};
 use crate::api::env::host_state_dir;
 use crate::api::session::NoPreferences;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
-use crate::api::util::convert::json_to_lua;
+use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
+use crate::hook::{AgentHookEntry, AgentHooks};
 use crate::orchestration;
 use crate::runtime::{
-    current_managed_turn, current_plugin, in_delegated_tool, register_defer_close,
+    current_managed_turn, current_plugin, in_delegated_tool, register_defer_close_while,
     validate_plugin_effect,
 };
 use crate::session_snapshot::{STATUS_CLOSED, STATUS_IDLE, STATUS_WORKING};
@@ -61,6 +76,8 @@ const EXISTING_ONLY_NEEDS_JOIN: &str = "send: existing_only needs when = \"join\
 const AFTER_TURN_NEEDS_IDLE: &str = "send: after_turn needs when = \"idle\"";
 const NO_SESSION_OPTIONS: &str = "agent belongs to no session with options";
 const TYPED_OPTIONS: [&str; 3] = [MODEL_OPTION_ID, THINKING_OPTION_ID, FAST_OPTION_ID];
+const CONTINUE_OPTION_TYPE: &str = "replace_history: opts.continue must be a boolean or a string";
+const FORK_OPTIONS: [&str; 1] = ["temporary"];
 
 /// Read the durable agent ID, retained across session restart.
 /// @return (string?, string?) Agent ID, distinct from the session ID and turn IDs.
@@ -146,6 +163,7 @@ fn agent_is_live(_lua: &Lua, this: &LuaAgent) -> mlua::Result<Pair<bool>> {
 /// @return (table?, string?) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
 #[lua_fn(name = "status")]
 fn agent_status(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     let table = lua.create_table()?;
     table.set("id", this.identity())?;
@@ -206,9 +224,10 @@ fn session_coordinator(lua: &Lua, agent: &LuaAgent) -> Result<SessionCoordinator
 
 /// Read the committed configuration without reactivating a dormant agent.
 /// @param ctx LuaCtx Invocation context.
-/// @return (table?, string?) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow is the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
+/// @return (table?, string?) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
 #[lua_fn(name = "config")]
 fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     if !this.manager.is_live(this.id) {
         let snapshot = try_pair!(this.manager.journal().checkpoint_snapshot());
@@ -256,6 +275,7 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
             }
         }
         options.set(WORKFLOW_OPTION_ID, toggle_value(stored.workflow))?;
+        options.set(COMPACTION_OPTION_ID, stored.compaction.as_deref())?;
         config.set("options", options)?;
         return Ok((Some(config), None));
     }
@@ -274,6 +294,7 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
         WORKFLOW_OPTION_ID,
         toggle_value(commit.config.settings.workflow),
     )?;
+    options.set(COMPACTION_OPTION_ID, commit.config.compaction.as_deref())?;
     let config = lua.create_table()?;
     config.set("version", commit.generation)?;
     config.set("model", selection_table(lua, &commit.config)?)?;
@@ -282,9 +303,11 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
     Ok((Some(config), None))
 }
 
-/// Set one option: workflow, yolo or a plugin option. Model, thinking, fast
-/// and mode have typed setters (`set_model`, `set_mode`) and are refused
-/// here. workflow applies to this agent. yolo and plugin options belong to
+/// Set one option: workflow, compaction, yolo or a plugin option. Model,
+/// thinking, fast and mode have typed setters (`set_model`, `set_mode`) and
+/// are refused here. workflow and compaction apply to this agent; compaction
+/// must name a registered `makima.compaction` strategy, and children spawned
+/// later inherit it. yolo and plugin options belong to
 /// the session, so they are set on its root and refused on a child. Plugin
 /// options run their owner's validator first.
 /// See [Configuration changes](/docs/modes/#configuration-changes).
@@ -300,6 +323,7 @@ async fn agent_set_option(
     id: String,
     value: String,
 ) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     if TYPED_OPTIONS.contains(&id.as_str()) || id == MODE_KEY {
         return Ok(err_pair(TYPED_OPTION_SETTER));
     }
@@ -307,6 +331,15 @@ async fn agent_set_option(
     try_pair!(validate_plugin_effect(&lua));
     try_pair!(ensure_validation_not_in_progress(&lua));
     let target = try_pair!(this.manager.lookup(this.id));
+    if id == COMPACTION_OPTION_ID {
+        try_pair!(crate::api::compaction::validate_strategy(&lua, &value));
+        let patch = ConfigPatch {
+            compaction: Some(Some(value)),
+            ..Default::default()
+        };
+        try_pair!(commit_agent_patch(&lua, this, ctx, &target, patch).await);
+        return Ok((Some(true), None));
+    }
     if try_pair!(target.snapshot()).parent_id.is_some() {
         if id != WORKFLOW_OPTION_ID {
             return Ok(err_pair(SESSION_LEVEL_OPTION));
@@ -342,6 +375,57 @@ async fn agent_set_option(
     Ok((Some(true), None))
 }
 
+/// Judge every tool call this agent makes before it runs, nested ones
+/// (`batch`, `code_execution`) and MCP tools included. The hook runs before
+/// global `tool.<name>.input` slots and permission prompts. One hook per
+/// agent: a new call replaces it and `nil` removes it. It lives in memory and
+/// is cleared when the plugin that set it unloads or reloads, or when the
+/// agent closes or is reactivated. Forks do not copy it.
+/// The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
+/// input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
+/// ctx. It answers `nil` to run the call, `{ reject = text }` to return
+/// `text` as the tool's error, `{ input = table }` to run it with that input,
+/// or `{ abort = reason }` to reject it, reject every call of the turn that
+/// has not started yet, and fail the turn with `error.kind = "aborted"`.
+/// It fails closed: a hook that raises, times out or answers anything else
+/// rejects the call. See [Hooks](/docs/hooks/#per-agent-pre-tool-call-hook).
+/// @param ctx LuaCtx Invocation context, with the same authority as `set_option`.
+/// @param hook function? Hook to install, or nil to remove it.
+/// @return (boolean?, string?) Success.
+#[lua_fn(name = "set_pre_tool_call_hook")]
+fn agent_set_pre_tool_call_hook(
+    lua: &Lua,
+    this: &LuaAgent,
+    ctx: UserDataRef<LuaCtx>,
+    hook: Option<Function>,
+) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
+    try_pair!(authorize(lua, &ctx, this));
+    try_pair!(validate_plugin_effect(lua));
+    let entry = match hook {
+        Some(handler) => {
+            let (plugin, _) = try_pair!(current_plugin(lua).ok_or(HOOK_NEEDS_PLUGIN));
+            Some(AgentHookEntry {
+                handler: lua.create_registry_value(handler)?,
+                owner: orchestration::plugin_authority(lua, Arc::clone(&plugin)),
+                plugin,
+                manager: this.manager.downgrade(),
+                incarnation: try_pair!(this.manager.incarnation(this.id)),
+            })
+        }
+        None => None,
+    };
+    if entry.is_some() && !this.manager.is_live(this.id) {
+        return Ok(err_pair(ManagerError::NonLiveAgent(this.id)));
+    }
+    let mut hooks = try_pair!(
+        lua.app_data_mut::<AgentHooks>()
+            .ok_or("pre-tool-call hooks are unavailable")
+    );
+    hooks.set(lua, this.id, entry);
+    Ok((Some(true), None))
+}
+
 fn toggle_value(enabled: bool) -> &'static str {
     if enabled {
         ENABLED_VALUE
@@ -370,6 +454,21 @@ async fn set_child_workflow(
             .to_string());
         }
     };
+    let patch = ConfigPatch {
+        workflow: Some(enabled),
+        ..Default::default()
+    };
+    commit_agent_patch(lua, this, ctx, target, patch).await
+}
+
+/// Commits {patch} to {target}'s own config through its config FIFO.
+async fn commit_agent_patch(
+    lua: &Lua,
+    this: UserDataRef<LuaAgent>,
+    ctx: UserDataRef<LuaCtx>,
+    target: &AgentRef,
+    patch: ConfigPatch,
+) -> Result<(), String> {
     let services = orchestration::services(lua).ok_or(NO_ORCHESTRATION_SERVICES)?;
     services.validate_target(target)?;
     orchestration::commit_config_change(&*services, target, async |publication, _| {
@@ -377,10 +476,6 @@ async fn set_child_workflow(
         authorize(lua, &ctx, &this)?;
         drop(this);
         drop(ctx);
-        let patch = ConfigPatch {
-            workflow: Some(enabled),
-            ..Default::default()
-        };
         Ok((claim, ConfigChange::Patch(patch)))
     })
     .await
@@ -397,6 +492,7 @@ fn agent_available_models(
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
 ) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     let service =
         try_pair!(orchestration::services(lua).ok_or("host model catalog is unavailable"));
@@ -420,6 +516,7 @@ fn agent_transcript(
     ctx: UserDataRef<LuaCtx>,
     opts: Table,
 ) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     let through_turn = opts.get::<Option<String>>("through_turn")?;
     let through_turn = try_pair!(through_turn.map(|id| id.parse::<TurnId>()).transpose());
@@ -446,6 +543,196 @@ fn agent_transcript(
     table.set("bytes", snapshot.bytes)?;
     table.set("truncated", snapshot.truncated)?;
     Ok((Some(table), None))
+}
+
+/// Read the whole history as provider messages, uncapped. A ctx of this
+/// agent's own running turn sees the live history, including the turn's
+/// messages so far; any other ctx sees what was committed before a running
+/// turn started. A dormant agent is read from its checkpoint without
+/// reactivation. A spawned agent with no turn yet returns its seed messages.
+/// A compaction strategy's ctx sees the history the compaction started from.
+/// @param ctx LuaCtx Invocation context.
+/// @return (table?, string?) Array of messages `{ role, content, display_text?, kind? }`; content is an array of blocks tagged by `type` (text, thinking, tool_use, tool_result, image, ...). The same shape `Agent:replace_history` and spawn's `messages` accept.
+#[lua_fn(name = "history")]
+fn agent_history(
+    lua: &Lua,
+    this: &LuaAgent,
+    ctx: UserDataRef<LuaCtx>,
+) -> mlua::Result<Pair<LuaValue>> {
+    compaction_guard(&ctx, None)?;
+    let messages = match compacting(&ctx, this.id) {
+        Some(invocation) => invocation.history().messages.to_vec(),
+        None => {
+            let current = try_pair!(observe(lua, &ctx, this));
+            let live = current.is_some_and(|active| active.agent_id() == this.id);
+            try_pair!(this.manager.full_history(this.id, live))
+        }
+    };
+    let messages = serde_json::to_value(messages).map_err(mlua::Error::external)?;
+    Ok((Some(json_to_lua(lua, &messages)?), None))
+}
+
+/// Validates a replacement history: decodes it, drops tool results whose
+/// call is gone, and rejects an empty result.
+fn replacement(
+    lua: &Lua,
+    messages: &LuaValue,
+    opts: Option<&Table>,
+) -> mlua::Result<Result<CompactionReplacement, String>> {
+    let (reason, continuation) = match opts {
+        Some(opts) => (
+            opts.get::<Option<String>>("reason")?,
+            opts.get::<LuaValue>("continue")?,
+        ),
+        None => (None, LuaValue::Nil),
+    };
+    let continue_message = match continuation {
+        LuaValue::Nil | LuaValue::Boolean(true) => ContinueMessage::Default,
+        LuaValue::Boolean(false) => ContinueMessage::None,
+        LuaValue::String(text) => ContinueMessage::Custom(text.to_str()?.to_owned()),
+        other => {
+            return Err(mlua::Error::runtime(format!(
+                "{CONTINUE_OPTION_TYPE}, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let mut messages = match messages_from_lua(lua, messages)? {
+        Ok(messages) => messages,
+        Err(error) => return Ok(Err(error)),
+    };
+    remove_orphaned_tool_results(&mut messages);
+    if messages.is_empty() {
+        return Ok(Err(EMPTY_HISTORY.to_owned()));
+    }
+    Ok(Ok(CompactionReplacement {
+        messages,
+        reason: reason.unwrap_or_else(|| DEFAULT_REPLACE_REASON.to_owned()),
+        continue_message,
+    }))
+}
+
+/// Replace this agent's whole history. The replacement is journaled like a
+/// compaction and starts a fresh provider conversation. Only an idle agent can
+/// be replaced; a busy one returns the busy error. With the ctx of a
+/// compaction of this agent the call records the compaction's result
+/// instead, which the host installs when the strategy returns; a second call
+/// raises and fails the compaction.
+/// @param ctx LuaCtx Invocation context.
+/// @param messages table Provider messages in the shape `Agent:history` returns. Tool results whose tool call is not in the list are dropped; an empty list is rejected.
+/// @param opts table? `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the default continue message after the replacement, a string sends that text, `false` sends nothing.
+/// @return (boolean?, string?) Success.
+#[lua_fn(name = "replace_history")]
+async fn agent_replace_history(
+    lua: Lua,
+    this: UserDataRef<LuaAgent>,
+    ctx: UserDataRef<LuaCtx>,
+    messages: LuaValue,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
+    let replacement = try_pair!(replacement(&lua, &messages, opts.as_ref())?);
+    if let Some(invocation) = compacting(&ctx, this.id) {
+        return match invocation.record(replacement) {
+            Ok(()) => Ok((Some(true), None)),
+            Err(CompactionError::Cancelled) => Err(mlua::Error::external(CompactionCancelled)),
+            Err(error) => Err(mlua::Error::runtime(error)),
+        };
+    }
+    try_pair!(authorize(&lua, &ctx, &this));
+    try_pair!(validate_plugin_effect(&lua));
+    let agent = (*this).clone();
+    drop(this);
+    let context = (*ctx).clone();
+    drop(ctx);
+    try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
+    let actor = try_pair!(agent.manager.actor(agent.id));
+    let guard = try_pair!(actor.prepare_idle().map_err(busy_error));
+    try_pair!(
+        guard
+            .replace_history(replacement.messages, replacement.reason)
+            .await
+            .map_err(busy_error)
+    );
+    Ok((Some(true), None))
+}
+
+/// Spawn a child, like `spawn`, that continues this agent's conversation on a
+/// copy of its history (`Agent:history` rules for {ctx}), with dangling tool
+/// calls closed on the copy only. Its requests send this agent's system
+/// prompt, tools, model and options verbatim: the ones of its last request
+/// when they are still what its next turn would send and that request's
+/// messages still begin the copy, so the provider can reuse its cache;
+/// otherwise what its next turn would send. The fork runs in this agent's
+/// mode and authorization, with its compaction strategy. Its tools stay
+/// bound to the registrations they had at fork time: a tool unloaded or
+/// replaced since then fails the call as unavailable. A durable fork saves its system prompt and tools; on
+/// reactivation each tool is bound to its current registration and tools
+/// that no longer exist are dropped.
+/// @param ctx LuaCtx Invocation context; the fork is a child of its agent.
+/// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`.
+/// @return (Agent?, string?) The fork.
+#[lua_fn(name = "fork")]
+async fn agent_fork(
+    lua: Lua,
+    this: UserDataRef<LuaAgent>,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<LuaAgent>> {
+    let mut temporary = false;
+    if let Some(opts) = &opts {
+        for pair in opts.pairs::<String, LuaValue>() {
+            let (key, _) = pair?;
+            if !FORK_OPTIONS.contains(&key.as_str()) {
+                return Err(mlua::Error::runtime(format!(
+                    "{UNKNOWN_FORK_OPTION}: {key}"
+                )));
+            }
+        }
+        temporary = opts.get::<Option<bool>>("temporary")?.unwrap_or(false);
+    }
+    compaction_guard(&ctx, None)?;
+    let active = try_pair!(authorize(&lua, &ctx, &this));
+    try_pair!(validate_plugin_effect(&lua));
+    let (_, parent) = try_pair!(context_graph(&lua, &ctx));
+    try_pair!(scope(&lua, &ctx, parent));
+    let live = active.filter(|active| active.agent_id() == this.id);
+    let snapshot = compacting(&ctx, this.id).cloned();
+    let owner = ctx
+        .trusted(&lua)
+        .ok()
+        .map(|trusted| Arc::clone(&trusted.plugin))
+        .or_else(|| current_plugin(&lua).map(|(plugin, _)| plugin));
+    let agent = (*this).clone();
+    drop(this);
+    let context = (*ctx).clone();
+    drop(ctx);
+    try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
+    let seed = match snapshot {
+        Some(invocation) => try_pair!(
+            agent
+                .manager
+                .fork_seed_from(
+                    agent.id,
+                    invocation.history(),
+                    invocation.request_inputs().cloned()
+                )
+                .await
+        ),
+        None => try_pair!(agent.manager.fork_seed(agent.id, live).await),
+    };
+    let source = agent.manager.reference(agent.id);
+    let session = try_pair!(build_fork(&lua, &context, &source, seed, temporary).await);
+    let fork = try_pair!(lookup(session.agent.manager(), session.agent_id, &lua));
+    let _ = retain_session(&lua, session, owner);
+    Ok((Some(fork), None))
+}
+
+fn busy_error(error: ActorError) -> String {
+    match error {
+        ActorError::Busy => AGENT_BUSY.to_owned(),
+        other => other.to_string(),
+    }
 }
 
 /// Return another nonowning handle to this agent.
@@ -560,8 +847,9 @@ async fn agent_send(
     ctx: UserDataRef<LuaCtx>,
     message: String,
     opts: Table,
-) -> mlua::Result<Pair<LuaAgentTurn>> {
+) -> mlua::Result<Pair<AnyUserData>> {
     let (when, options) = send_options(&opts)?;
+    compaction_guard(&ctx, Some(this.id))?;
     try_pair!(authorize(&lua, &ctx, &this));
     let agent = (*this).clone();
     drop(this);
@@ -569,7 +857,43 @@ async fn agent_send(
     drop(ctx);
     try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
     let turn = try_pair!(admit(&lua, &agent, &context, message, when, options));
+    let turn = lua.create_userdata(turn)?;
+    raise_cancelled_as_table(&lua, &turn)?;
     Ok((Some(turn), None))
+}
+
+/// Queue a compaction of this agent, run by its selected strategy, and get
+/// the handle its settlement resolves. An idle agent compacts as soon as it
+/// can; a busy one at its next safe point. A strategy cannot compact the
+/// agent it is compacting.
+/// @param ctx LuaCtx Invocation context.
+/// @param opts table? `instructions` (string) steers this one compaction, next to the configured `compaction_instructions`.
+/// @return (AgentCompaction?, string?) The compaction handle, or an admission error.
+#[lua_fn(name = "compact")]
+async fn agent_compact(
+    lua: Lua,
+    this: UserDataRef<LuaAgent>,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<AnyUserData>> {
+    compaction_guard(&ctx, Some(this.id))?;
+    let instructions = match &opts {
+        Some(opts) => opts.get::<Option<String>>("instructions")?,
+        None => None,
+    };
+    try_pair!(authorize(&lua, &ctx, &this));
+    try_pair!(validate_plugin_effect(&lua));
+    let agent = (*this).clone();
+    drop(this);
+    let context = (*ctx).clone();
+    drop(ctx);
+    try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
+    let actor = try_pair!(agent.manager.actor(agent.id));
+    let run_id = actor.reserve_presentation(actor.presentation_id());
+    let handle = try_pair!(actor.push_compact(run_id, instructions));
+    let compaction = lua.create_userdata(LuaAgentCompaction { agent, handle })?;
+    raise_cancelled_as_table(&lua, &compaction)?;
+    Ok((Some(compaction), None))
 }
 
 /// Resolve an exact retained turn without starting or restoring the agent.
@@ -582,11 +906,23 @@ fn agent_turn(
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
     turn_id: String,
-) -> mlua::Result<Pair<LuaAgentTurn>> {
+) -> mlua::Result<Pair<AnyUserData>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     let turn_id = try_pair!(turn_id.parse::<TurnId>());
     let turn = try_pair!(observe_turn(lua, this, Some(turn_id)));
-    Ok((turn.map(|turn| LuaAgentTurn::new(this, turn)), None))
+    Ok((
+        turn.map(|turn| turn_handle(lua, this, turn)).transpose()?,
+        None,
+    ))
+}
+
+/// A ticket handle whose methods raise `{ kind = "cancelled" }` for a
+/// cancelled compaction ctx, however the ticket was obtained.
+fn turn_handle(lua: &Lua, agent: &LuaAgent, turn: RetainedTurn) -> mlua::Result<AnyUserData> {
+    let turn = lua.create_userdata(LuaAgentTurn::new(agent, turn))?;
+    raise_cancelled_as_table(lua, &turn)?;
+    Ok(turn)
 }
 
 /// Read the most recently admitted turn, including turns the runtime admitted
@@ -598,10 +934,14 @@ fn agent_latest_turn(
     lua: &Lua,
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
-) -> mlua::Result<Pair<LuaAgentTurn>> {
+) -> mlua::Result<Pair<AnyUserData>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     let turn = try_pair!(observe_turn(lua, this, None));
-    Ok((turn.map(|turn| LuaAgentTurn::new(this, turn)), None))
+    Ok((
+        turn.map(|turn| turn_handle(lua, this, turn)).transpose()?,
+        None,
+    ))
 }
 
 /// Switch model through a reserved actor configuration operation.
@@ -615,6 +955,7 @@ async fn agent_set_model(
     ctx: UserDataRef<LuaCtx>,
     patch: LuaValue,
 ) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(&lua, &ctx, &this));
     let selection = try_pair!(selection_from_lua(&lua, patch));
     let template = try_pair!(destination_template(&lua, &this));
@@ -694,6 +1035,7 @@ async fn agent_set_mode(
     ctx: UserDataRef<LuaCtx>,
     name: String,
 ) -> mlua::Result<Pair<String>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(&lua, &ctx, &this));
     let target = try_pair!(this.manager.lookup(this.id));
     let services = try_pair!(orchestration::services(&lua).ok_or(NO_ORCHESTRATION_SERVICES));
@@ -733,6 +1075,7 @@ async fn agent_set_mode(
 /// @return (boolean?, string?) Success or error.
 #[lua_fn(name = "cancel")]
 fn agent_cancel(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(lua, &ctx, this));
     try_pair!(this.manager.cancel_agent(this.id));
     Ok((Some(true), None))
@@ -747,6 +1090,7 @@ fn agent_cancel_subtree(
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
 ) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(lua, &ctx, this));
     try_pair!(this.manager.cancel_subtree(this.id));
     Ok((Some(true), None))
@@ -757,6 +1101,7 @@ fn agent_cancel_subtree(
 /// @return (boolean?, string?) Success or error.
 #[lua_fn(name = "close")]
 fn agent_close(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(lua, &ctx, this));
     if let Ok(trusted) = ctx.trusted(lua) {
         let incarnation = try_pair!(trusted.target_incarnation(&this.manager.reference(this.id)));
@@ -777,6 +1122,7 @@ async fn agent_retire(
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
 ) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     let active = try_pair!(authorize(&lua, &ctx, &this));
     let manager = this.manager.clone();
     let id = this.id;
@@ -797,14 +1143,30 @@ fn agent_defer_close(
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
 ) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(lua, &ctx, this));
-    let manager = this.manager.clone();
-    let incarnation = try_pair!(manager.incarnation(this.id));
+    let incarnation = try_pair!(this.manager.incarnation(this.id));
+    try_pair!(close_at_scope_end(lua, this.manager.clone(), incarnation));
+    Ok((Some(true), None))
+}
+
+/// Closes {incarnation} when the running host task ends, even on cancellation.
+pub(crate) fn close_at_scope_end(
+    lua: &Lua,
+    manager: AgentManagerHandle,
+    incarnation: AgentIncarnation,
+) -> Result<(), String> {
     let sessions = lua
         .app_data_ref::<AgentOwners>()
         .map(|sessions| sessions.clone());
-    try_pair!(register_defer_close(
+    let open = {
+        let manager = manager.clone();
+        let incarnation = incarnation.clone();
+        Box::new(move || manager.incarnation_open(&incarnation))
+    };
+    register_defer_close_while(
         lua,
+        open,
         Box::new(move || {
             if manager.close_incarnation(&incarnation).is_err() {
                 return;
@@ -812,9 +1174,8 @@ fn agent_defer_close(
             if let Some(sessions) = sessions {
                 sessions.retire_settled();
             }
-        })
-    ));
-    Ok((Some(true), None))
+        }),
+    )
 }
 
 /// Read a registered agent-scoped slot without reactivating this agent.
@@ -831,6 +1192,7 @@ fn agent_state(
     ctx: UserDataRef<LuaCtx>,
     key: String,
 ) -> mlua::Result<MultiValue> {
+    compaction_guard(&ctx, None)?;
     let context = (*ctx).clone();
     drop(ctx);
     let result: Result<_, String> = (|| {
@@ -855,8 +1217,8 @@ lua_class! {
     /// A held managed handle retains authorized closed-status reads, not mutation rights.
     "makima.agent.Agent" => LuaAgent, AGENT_DOCS [
         agent_id, agent_is_live, agent_turn, agent_latest_turn, agent_status, agent_config, agent_available_models,
-        agent_transcript, agent_state, agent_ref, agent_send, agent_add_tool, agent_remove_tool, agent_set_model,
-        agent_set_mode, agent_set_option, agent_cancel, agent_cancel_subtree, agent_close, agent_retire, agent_defer_close,
+        agent_transcript, agent_history, agent_replace_history, agent_fork, agent_state, agent_ref, agent_send, agent_compact, agent_add_tool, agent_remove_tool, agent_set_model,
+        agent_set_mode, agent_set_option, agent_set_pre_tool_call_hook, agent_cancel, agent_cancel_subtree, agent_close, agent_retire, agent_defer_close,
         on_turn_start, on_turn_end, on_idle, on_config_change, on_close,
         manual tool_transition, manual wake_with_tool, manual new_revision_id,
     ] extra register_methods

@@ -4,6 +4,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
 use test_case::test_case;
 
+#[test_case("compaction", include_str!("../../plugins/compaction/tests/spec.lua") ; "compaction_plugin_spec")]
 #[test_case("edit", include_str!("../../plugins/edit/tests/spec.lua") ; "edit_plugin_spec")]
 #[test_case("bash", include_str!("../../plugins/bash/tests/spec.lua") ; "bash_plugin_spec")]
 #[test_case("goal", include_str!("../../plugins/goal/tests/spec.lua") ; "goal_plugin_spec")]
@@ -63,6 +64,7 @@ fn plugin_spec(name: &str, spec: &str) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let source = match name {
+        "compaction" => Some(include_str!("../../plugins/compaction/init.lua")),
         "goal" => Some(include_str!("../../plugins/goal/init.lua")),
         "sessions" => Some(include_str!("../../plugins/sessions/init.lua")),
         "thinking" => Some(include_str!("../../plugins/thinking/init.lua")),

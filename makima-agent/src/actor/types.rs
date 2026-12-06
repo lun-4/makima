@@ -5,10 +5,13 @@ use std::future::Future;
 use std::pin::Pin;
 
 use makima_providers::{CompleteModelSelection, TokenUsage};
+use makima_storage::session_state::ContextMeasurement;
 use std::sync::Arc;
 
 use crate::actor::{ActorHistory, TurnResult};
+use crate::agent::compaction::CompactionReport;
 use crate::agent::isolated_turn::IsolatedPrompt;
+use crate::agent::request_inputs::RequestInputs;
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::journal::SessionJournal;
 use crate::manager::{CurrentManagedTurn, ManagerInner, WorkAdmission};
@@ -23,6 +26,8 @@ pub(crate) struct ManagedTurnAdmission {
     pub(crate) reservation: u64,
     pub(crate) work: Option<WorkAdmission>,
     pub(crate) is_child: bool,
+    /// Never journaled: no history binding, admissions, terminals or context updates.
+    pub(crate) temporary: bool,
     pub(crate) parent_delivery: Option<super::delivery::ParentDelivery>,
 }
 
@@ -33,6 +38,8 @@ pub struct EffectiveAgentConfig {
     pub mode: AgentMode,
     pub mode_def: Option<crate::ModeDef>,
     pub context: super::AgentContextSnapshot,
+    /// `makima.compaction` strategy name; `None` defers to the configured default.
+    pub compaction: Option<String>,
     pub(super) mode_authority: Option<super::ModeCeiling>,
 }
 
@@ -44,6 +51,7 @@ impl EffectiveAgentConfig {
             mode_def: None,
             mode_authority: None,
             context: super::AgentContextSnapshot::new(".".into()),
+            compaction: None,
         }
     }
 
@@ -83,6 +91,11 @@ impl EffectiveAgentConfig {
         self.mode_def = mode_def;
         self
     }
+
+    pub fn with_compaction(mut self, compaction: Option<String>) -> Self {
+        self.compaction = compaction;
+        self
+    }
 }
 
 impl std::ops::Deref for EffectiveAgentConfig {
@@ -101,6 +114,7 @@ impl ManagedTurnAdmission {
             reservation: 0,
             work: None,
             is_child: false,
+            temporary: false,
             parent_delivery: None,
         }
     }
@@ -139,6 +153,14 @@ pub struct TurnContext {
     pub inbox: Option<Arc<dyn super::TurnInbox>>,
     pub managed_turn: Option<CurrentManagedTurn>,
     pub admission: Option<crate::agent::TurnAdmissionSnapshot>,
+    /// Settles the compactions an accepted turn runs; absent outside actors.
+    pub compactions: Option<super::CompactionSettler>,
+    /// The agent's last provider measurement, which the check before a turn
+    /// prefers over an estimate while the history still ends at its tip.
+    pub measurement: Option<ContextMeasurement>,
+    /// The request the agent's next turn would send, assembled under a
+    /// standalone compaction's lease.
+    pub request_inputs: Option<RequestInputs>,
 }
 
 /// The terminal result of one backend execution. `EnteredRun` is the only
@@ -157,9 +179,17 @@ pub enum BackendResult {
     SetupFailed(Option<TurnFailure>),
     ControlDone,
     ControlFailed,
-    CompactDone,
-    /// A control that compacted the history ended this way.
-    ControlCompacted(super::CompactionStatus),
+    /// A standalone compaction ended. The runner settles it, reporting on
+    /// the sender when the backend has one.
+    Compacted(CompactionReport, Option<crate::EventSender>),
+}
+
+impl BackendResult {
+    /// A compaction that completed without a strategy run, for backends
+    /// that compact by other means.
+    pub fn compacted(outcome: crate::agent::compaction::CompactionOutcome) -> Self {
+        Self::Compacted(CompactionReport::unrun(outcome), None)
+    }
 }
 
 /// A standalone control operation. Carries the actor admission that identified
@@ -210,6 +240,8 @@ pub enum ActorLifecycle {
 pub enum ActorStatus {
     Idle,
     Running(TurnId),
+    /// A standalone compaction, by queue operation id.
+    Compacting(u64),
 }
 
 /// A point-in-time projection of every actor lens: lifecycle, status, active
@@ -290,6 +322,11 @@ pub trait ActorBackend: Send {
     }
 
     fn admission_preparation(&self) -> Option<AdmissionPreparation> {
+        None
+    }
+
+    /// Assembles the next request while idle, the way `run_turn` does.
+    fn request_assembler(&self) -> Option<crate::agent::request_inputs::RequestAssembler> {
         None
     }
 

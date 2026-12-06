@@ -617,6 +617,7 @@ mod tests {
             thinking: None,
             fast: false,
             workflow: false,
+            compaction: None,
             mode: StoredModeSnapshot {
                 id: "normal".into(),
                 label: "Normal".into(),

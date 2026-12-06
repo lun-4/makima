@@ -34,8 +34,9 @@ use super::types::{
 };
 use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
-    CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance,
+    CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance, run_correlation,
 };
+use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::journal::{JournalError, SessionJournal};
 use crate::test_util::poll_until;
 use crate::tools::DescriptionContext;
@@ -47,7 +48,7 @@ use crate::types::{
     AgentId, DoneReason, Envelope, EventSender, TurnCancellationReason, TurnFailure,
     TurnFailureKind, TurnId, TurnOutcome,
 };
-use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, SharedMessages};
+use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, RunLedger, SharedMessages};
 use std::borrow::Cow;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -55,6 +56,13 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
 const COMPACTED: &str = "compacted summary";
+const COMPACT_FAILURE: &str = "scripted compaction failure";
+const COMPACT_USAGE: TokenUsage = TokenUsage {
+    input: 11,
+    output: 5,
+    cache_read: 0,
+    cache_creation: 0,
+};
 const SETUP_ERROR: &str = "configuration unavailable";
 const BILLED_COST: f64 = 0.007;
 const BILLED_LIST_COST: f64 = 0.009;
@@ -110,6 +118,9 @@ struct ScriptedState {
     /// `Some(replaces)` makes a turn extract a queued compact after its gate
     /// and, when `replaces`, compact the history for it.
     interrupt_compaction: Mutex<Option<bool>>,
+    /// The extracted compact waits for its own cancellation instead of
+    /// compacting, and reports it was extracted.
+    interrupt_awaits_cancel: Mutex<Option<flume::Sender<()>>>,
     compact_policies: Mutex<Vec<(Option<bool>, u64)>>,
     compact_modes: Mutex<Vec<Option<AgentMode>>>,
     entered: AtomicU32,
@@ -508,7 +519,7 @@ fn controls_reject_inactive_incarnations_before_mutation(control: bool, replaced
         let error = if control {
             actor.push_control(CORRELATION.into(), CORRELATION.into(), None)
         } else {
-            actor.push_compact(before, None)
+            actor.push_compact(before, None).map(drop)
         }
         .unwrap_err();
         assert!(matches!(error, ActorError::WorkAdmission(_)));
@@ -712,6 +723,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
                 delivery_seen: vec![seen_turn],
                 usage: TokenUsage::default(),
                 generation: GENERATION,
+                measurement: None,
             },
             None,
             Box::new(backend),
@@ -902,14 +914,33 @@ impl ActorBackend for ScriptedBackend {
             }
             let interrupt_compaction = *self.state.interrupt_compaction.lock().unwrap();
             if let Some(replaces) = interrupt_compaction
-                && let Some(crate::ExtractedCommand::Compact(_)) =
+                && let Some(crate::ExtractedCommand::Compact { op, cancel, .. }) =
                     context.interrupt.as_ref().and_then(|source| source.poll())
                 && replaces
             {
-                history
-                    .replace_compacted(vec![Message::user(COMPACTED.into())])
-                    .await
-                    .unwrap();
+                let awaits_cancel = self.state.interrupt_awaits_cancel.lock().unwrap().take();
+                let outcome = match (awaits_cancel, cancel) {
+                    (Some(extracted), Some(cancel)) => {
+                        extracted.send(()).unwrap();
+                        cancel.cancelled().await;
+                        CompactionOutcome::Cancelled
+                    }
+                    _ => {
+                        history
+                            .replace_compacted(vec![Message::user(COMPACTED.into())])
+                            .await
+                            .unwrap();
+                        CompactionOutcome::Completed { context_size: 0 }
+                    }
+                };
+                if let Some(compactions) = &context.compactions {
+                    compactions.settle(
+                        op,
+                        CompactionReport::unrun(outcome),
+                        &EventSender::new(flume::unbounded().0),
+                        &RunLedger::default(),
+                    );
+                }
             }
             if let Some(inbox) = &context.inbox {
                 let mut batch = history.input_batch().await;
@@ -995,9 +1026,17 @@ impl ActorBackend for ScriptedBackend {
                 return BackendResult::ControlFailed;
             }
             if self.state.compact_fails.load(Ordering::SeqCst) {
-                BackendResult::ControlFailed
+                let usage = Arc::new(RunLedger::default());
+                usage.add(COMPACT_USAGE, None, None);
+                BackendResult::Compacted(
+                    CompactionReport {
+                        outcome: CompactionOutcome::failed(COMPACT_FAILURE),
+                        usage,
+                    },
+                    None,
+                )
             } else {
-                BackendResult::CompactDone
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
             }
         })
     }
@@ -1104,7 +1143,7 @@ impl ActorBackend for CancellableBackend {
                 .push(Message::user("compact".to_owned()))
                 .await
                 .unwrap();
-            BackendResult::CompactDone
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
         })
     }
 }
@@ -2781,24 +2820,136 @@ fn compact_keeps_admitted_policy() {
     });
 }
 
-/// An idle compaction is no turn, so it reports how it ended on its own,
-/// a failure included, for every frontend's plugins to hear.
-#[test_case::test_case(false, CompactionStatus::Completed; "completed")]
-#[test_case::test_case(true, CompactionStatus::Failed; "failed")]
-fn idle_compaction_reports_how_it_ended(fails: bool, expected: CompactionStatus) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactPath {
+    IdleCompleted,
+    IdleFailed,
+    EarlyCancel,
+    Drain,
+    Removal,
+    Precancel,
+    Extraction,
+    ExtractionCancelled,
+}
+
+/// Every way a queued compaction ends settles it exactly once: one
+/// `CompactionDone` with the status its handle resolves to, a completed one
+/// only after its replacement is published, and a failed one's spend charged
+/// once to the actor.
+#[test_case::test_case(CompactPath::IdleCompleted, CompactionStatus::Completed; "idle")]
+#[test_case::test_case(CompactPath::IdleFailed, CompactionStatus::Failed; "failed_compaction_usage_rolled_up_once")]
+#[test_case::test_case(CompactPath::EarlyCancel, CompactionStatus::Cancelled; "early_cancel")]
+#[test_case::test_case(CompactPath::Drain, CompactionStatus::Cancelled; "drain")]
+#[test_case::test_case(CompactPath::Removal, CompactionStatus::Cancelled; "removal")]
+#[test_case::test_case(CompactPath::Precancel, CompactionStatus::Cancelled; "precancel")]
+#[test_case::test_case(CompactPath::Extraction, CompactionStatus::Completed; "extraction")]
+#[test_case::test_case(CompactPath::ExtractionCancelled, CompactionStatus::Cancelled; "extracted_compact_cancels_alone")]
+fn compaction_done_emitted_once_per_path(path: CompactPath, expected: CompactionStatus) {
+    const RUN: u64 = 1;
+    const RUNNING: &str = "running";
     smol::block_on(async {
-        let backend = ScriptedBackend::new();
-        backend.state.compact_fails.store(fails, Ordering::SeqCst);
-        let (handle, task) = spawn(backend);
-        let events = handle.subscribe_events();
-        handle.push_compact(1, None).unwrap();
-        let status = loop {
-            if let ActorEvent::CompactionEnd(status) = events.recv_async().await.unwrap() {
-                break status;
-            }
+        let gate = Gate::new();
+        let busy = matches!(
+            path,
+            CompactPath::Drain
+                | CompactPath::Removal
+                | CompactPath::Extraction
+                | CompactPath::ExtractionCancelled
+        );
+        let backend = if busy {
+            ScriptedBackend::gated(Arc::clone(&gate))
+        } else {
+            ScriptedBackend::new()
         };
-        assert_eq!(status, expected);
-        handle.shutdown();
+        backend.state.compact_replaces.store(true, Ordering::SeqCst);
+        backend
+            .state
+            .compact_fails
+            .store(path == CompactPath::IdleFailed, Ordering::SeqCst);
+        *backend.state.interrupt_compaction.lock().unwrap() = matches!(
+            path,
+            CompactPath::Extraction | CompactPath::ExtractionCancelled
+        )
+        .then_some(true);
+        let (extracted, was_extracted) = flume::bounded(1);
+        if path == CompactPath::ExtractionCancelled {
+            *backend.state.interrupt_awaits_cancel.lock().unwrap() = Some(extracted);
+        }
+        let (actor, task) = spawn(backend);
+        let events = actor.subscribe_events();
+        let running = busy.then(|| {
+            actor
+                .admit_turn(input(RUNNING), None, RUNNING.into())
+                .unwrap()
+        });
+        if busy {
+            until(|| turn_popped(&actor)).await;
+        }
+        if path == CompactPath::Precancel {
+            actor.cancel_correlation(&run_correlation(RUN), TurnCancellationReason::User);
+        }
+        let paused = (path == CompactPath::EarlyCancel).then(|| actor.pause_after_next_pop());
+        let handle = actor.push_compact(RUN, None).unwrap();
+        match path {
+            CompactPath::EarlyCancel => {
+                let (popped, release) = paused.unwrap();
+                popped.recv_async().await.unwrap();
+                actor.cancel_existing();
+                release.send(()).unwrap();
+            }
+            CompactPath::Drain => actor.cancel_existing(),
+            CompactPath::Removal => {
+                assert!(
+                    actor
+                        .remove_pending_compact(handle.operation_id())
+                        .is_some()
+                );
+            }
+            CompactPath::Extraction => gate.open(),
+            CompactPath::ExtractionCancelled => {
+                gate.open();
+                was_extracted.recv_async().await.unwrap();
+                actor.cancel_compaction(&handle);
+            }
+            _ => {}
+        }
+        let outcome = handle.wait().await;
+        assert_eq!(outcome.status(), expected);
+        if expected == CompactionStatus::Completed {
+            assert_eq!(
+                actor
+                    .committed_history()
+                    .last()
+                    .unwrap()
+                    .first_text_content(),
+                Some(COMPACTED)
+            );
+        }
+        gate.open();
+        if let Some(running) = running {
+            let outcome = running.wait().await;
+            if path == CompactPath::ExtractionCancelled {
+                assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            }
+        }
+        actor.runtime_barrier().await.unwrap();
+        let settled: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                ActorEvent::CompactionDone { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settled, [expected]);
+        if !busy {
+            let spent = if path == CompactPath::IdleFailed {
+                COMPACT_USAGE
+            } else {
+                TokenUsage::default()
+            };
+            assert_eq!(actor.snapshot().cumulative_usage, spent);
+        }
+        actor.shutdown();
         task.await;
     });
 }
@@ -2819,7 +2970,7 @@ fn cancel_existing_catches_compact_between_pop_and_backend_entry() {
         until(|| handle.snapshot().queued == 0).await;
         assert_eq!(state.compacts.load(Ordering::SeqCst), 0);
         let ended = loop {
-            if let ActorEvent::CompactionEnd(status) = events.recv_async().await.unwrap() {
+            if let ActorEvent::CompactionDone { status, .. } = events.recv_async().await.unwrap() {
                 break status;
             }
         };
@@ -5853,13 +6004,18 @@ fn submit_pending_work_and_configuration_boundaries() {
     });
 }
 
-#[test]
-fn cancel_active_compact_cancels_cleanly_without_panic() {
+/// A cancel that lands while the backend runs settles the compaction as
+/// cancelled, unless the backend already committed its replacement: then it
+/// settles as the completion it is.
+#[test_case(CompactionOutcome::failed(COMPACT_FAILURE), CompactionOutcome::Cancelled ; "cancel_active_compact_cancels_cleanly_without_panic")]
+#[test_case(CompactionOutcome::Completed { context_size: 0 }, CompactionOutcome::Completed { context_size: 0 } ; "committed_compaction_settles_completed_despite_late_cancel")]
+fn cancel_active_compact(reported: CompactionOutcome, settled: CompactionOutcome) {
     smol::block_on(async {
         let (started_tx, started_rx) = flume::bounded(1);
         struct BlockingCompactBackend {
             state: Arc<ScriptedState>,
             started_tx: flume::Sender<()>,
+            reported: CompactionOutcome,
         }
         impl ActorBackend for BlockingCompactBackend {
             fn run_turn<'a>(
@@ -5892,7 +6048,7 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
                     self.state.compacts.fetch_add(1, Ordering::SeqCst);
                     let _ = self.started_tx.send(());
                     context.cancel.cancelled().await;
-                    BackendResult::CompactDone
+                    BackendResult::compacted(self.reported.clone())
                 })
             }
         }
@@ -5900,11 +6056,13 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
         let backend = BlockingCompactBackend {
             state: Arc::clone(&state),
             started_tx,
+            reported,
         };
         let (handle, task) = spawn(backend);
-        handle.push_compact(7, None).unwrap();
+        let compaction = handle.push_compact(7, None).unwrap();
         started_rx.recv_async().await.unwrap();
         handle.cancel_correlation("r7", TurnCancellationReason::User);
+        assert_eq!(compaction.wait().await, settled);
         handle.close();
         task.await;
         assert_eq!(state.compacts.load(Ordering::SeqCst), 1);
@@ -6361,6 +6519,28 @@ fn pending_compacts(actor: &AgentActorHandle) -> Vec<u64> {
         .collect()
 }
 
+/// A standalone compaction's spend, paid even when it fails, is charged to
+/// the agent once and kept in its record, so the restored total has it.
+#[test]
+fn standalone_compaction_spend_survives_reactivation() {
+    smol::block_on(async {
+        let backend = ScriptedBackend::new();
+        backend.state.compact_fails.store(true, Ordering::SeqCst);
+        let (manager, actor, journal) = journaled_root(backend).await;
+        let compaction = actor.push_compact(1, None).unwrap();
+        assert_eq!(compaction.wait().await.status(), CompactionStatus::Failed);
+        assert_eq!(actor.snapshot().cumulative_usage, COMPACT_USAGE);
+        assert_eq!(
+            AgentManagerHandle::restored_usage(
+                &journal.snapshot(),
+                &journal.agent(actor.agent_id()).unwrap()
+            ),
+            COMPACT_USAGE
+        );
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+    });
+}
+
 async fn journaled_root(
     backend: ScriptedBackend,
 ) -> (AgentManagerHandle, AgentActorHandle, Arc<SessionJournal>) {
@@ -6518,7 +6698,7 @@ fn unjournaled_compact_removal_keeps_the_request_queued() {
             .admit_turn(input(RUNNING), None, RUNNING.into())
             .unwrap();
         until(|| turn_popped(&actor)).await;
-        actor.push_compact(1, None).unwrap();
+        let handle = actor.push_compact(1, None).unwrap();
         let [operation_id] = pending_compacts(&actor)[..] else {
             panic!("one compact must be queued");
         };
@@ -6527,9 +6707,11 @@ fn unjournaled_compact_removal_keeps_the_request_queued() {
         assert!(actor.remove_pending_compact(operation_id).is_none());
         assert_eq!(pending_compacts(&actor), vec![operation_id]);
         assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        assert!(handle.peek().is_none());
         journal.set_incarnation(agent, incarnation.reservation);
         assert!(actor.remove_pending_compact(operation_id).is_some());
         assert!(compact_scope(&journal, agent).compacts.is_empty());
+        assert_eq!(handle.peek(), Some(CompactionOutcome::Cancelled));
         gate.open();
         running.wait().await;
         actor.shutdown();

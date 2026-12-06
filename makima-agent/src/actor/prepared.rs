@@ -53,6 +53,8 @@ pub struct PreparedTransactionSnapshot {
     pub clear_pending_fast: bool,
     pub install: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     journal_context: Option<(Arc<SessionJournal>, JournalIncarnation)>,
+    /// A temporary agent keeps its config and state edits in memory only.
+    temporary: bool,
     context_updates: Vec<ContextUpdate>,
     context_event_sender: Option<EventSender>,
 }
@@ -103,9 +105,12 @@ impl PreparedTransaction {
         self
     }
     pub(super) async fn publish(
-        self,
+        mut self,
         mut snapshot: PreparedTransactionSnapshot,
     ) -> Result<(PreparedPublicationFinalization, Option<ActorError>), ActorError> {
+        if snapshot.temporary {
+            self.state_edits.clear();
+        }
         if snapshot
             .journal_context
             .as_ref()
@@ -587,7 +592,12 @@ impl PreparedOperationTicket {
             && publication.publication.cancel()
         {
             let edit = state.idle.as_mut().and_then(|idle| {
-                if idle.edit.as_ref().map(super::HistoryEditWork::prepared_id) == Some(self.id) {
+                if idle
+                    .edit
+                    .as_ref()
+                    .and_then(super::HistoryEditWork::prepared_id)
+                    == Some(self.id)
+                {
                     idle.edit.take()
                 } else {
                     None
@@ -759,6 +769,7 @@ impl PreparedOperation {
         state: &ActorState,
         history: HistorySnapshot<Message>,
     ) -> PreparedTransactionSnapshot {
+        let temporary = inner.is_temporary();
         PreparedTransactionSnapshot {
             config: Arc::clone(&self.ready.as_ref().unwrap().0),
             history,
@@ -766,13 +777,15 @@ impl PreparedOperation {
             journal: None,
             clear_pending_fast: self.clear_pending_fast,
             install: None,
-            journal_context: inner.context_journal(),
+            journal_context: inner.context_journal().filter(|_| !temporary),
+            temporary,
             context_updates: self
                 .ready
                 .as_ref()
                 .and_then(|(_, snapshot)| snapshot.as_ref())
                 .and_then(|snapshot| snapshot.prompt_inputs.as_ref())
                 .and_then(|prompt| prompt.context_update())
+                .filter(|_| !temporary)
                 .into_iter()
                 .collect(),
             context_event_sender: inner.context_event_sender.clone().or_else(|| {
@@ -848,7 +861,7 @@ impl PreparedOperation {
                     context_updates,
                 )
                 .map_err(|error| ActorError::HistoryCheckpoint(error.to_string()))?;
-        } else if !context_updates.is_empty() {
+        } else if !context_updates.is_empty() && !inner.is_temporary() {
             let (journal, incarnation) = inner.context_journal().ok_or_else(|| {
                 ActorError::InvalidConfig("context update requires a session journal".into())
             })?;
@@ -1288,6 +1301,7 @@ mod tests {
                     clear_pending_fast: false,
                     install: None,
                     journal_context: None,
+                    temporary: false,
                     context_updates: Vec::new(),
                     context_event_sender: None,
                 })

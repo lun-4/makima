@@ -4,6 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::actor::{ActorBackend, ActorEvent, AgentContextSnapshot, DeliveryStatus};
+use makima_agent::agent::compaction::{
+    CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
+    DEFAULT_REPLACE_REASON,
+};
 use makima_agent::context::{CONTEXT_CHANGED_NOTICE, root_context};
 use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOptions};
 use makima_agent::journal::SessionJournal;
@@ -14,10 +18,11 @@ use makima_agent::tools::{
 };
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode, AgentParams,
-    AgentRef, CancelToken, EffectiveAgentConfig, Envelope, ModeRegistry, RunSettings, ToolOutput,
-    ToolOutputLines, TurnAdmissionOptions, TurnCancellationReason, TurnId, TurnOutcome,
+    AgentRef, CancelToken, CompactionStatus, EffectiveAgentConfig, Envelope, ModeRegistry,
+    RunSettings, ToolOutput, ToolOutputLines, TurnAdmissionOptions, TurnCancellationReason, TurnId,
+    TurnOutcome,
 };
-use makima_config::{ModelPolicy, PermissionsConfig, ProjectConfig};
+use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
 use makima_providers::{
@@ -1746,17 +1751,52 @@ impl makima_providers::provider::Provider for ExplicitProvider {
     }
 }
 
+/// Holds the compaction until released, then replaces the history with
+/// [`COMPACTED_HISTORY`].
+struct GatedStrategy {
+    entered: flume::Sender<()>,
+    release: flume::Receiver<()>,
+}
+
+const COMPACTED_HISTORY: &str = "compacted history";
+
+impl CompactionStrategy for GatedStrategy {
+    fn run<'a>(
+        &'a self,
+        call: CompactionCall,
+    ) -> makima_agent::tools::registry::BoxFuture<'a, Result<CompactionReplacement, CompactionError>>
+    {
+        Box::pin(async move {
+            self.entered.send_async(()).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            call.invocation.record(CompactionReplacement {
+                messages: vec![Message::user(COMPACTED_HISTORY.into())],
+                reason: DEFAULT_REPLACE_REASON.into(),
+                continue_message: ContinueMessage::Default,
+            })?;
+            call.invocation.take_replacement()
+        })
+    }
+}
+
 #[test_case(false; "success")]
 #[test_case(true; "cancelled")]
-fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
+fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
     smol::block_on(async {
         const PREVIOUS_PRESENTATION: u64 = 7;
+        const ORIGINAL: &str = "summarize this conversation";
         let (mut backend, events) = BackendFixture::new();
-        backend.params.model_policy = Arc::new(ModelPolicy::new(&[], &["*".into()]).unwrap());
+        let (entered, entering) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
+        let registry = Arc::new(ToolRegistry::new());
+        registry.set_compaction_strategy(GatedStrategy {
+            entered,
+            release: released,
+        });
+        backend.params.registry = registry;
         let config = EffectiveAgentConfig::new(
             RunSettings {
-                provider: Arc::new(ExplicitProvider { release: released }),
+                provider: Arc::new(StubProvider),
                 model: crate::components::test_model(),
                 fast: false,
                 workflow: false,
@@ -1768,7 +1808,7 @@ fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
         let root = manager
             .create_root_with_config(
                 Some(config),
-                vec![Message::user("summarize this conversation".into())],
+                vec![Message::user(ORIGINAL.into())],
                 None,
                 |agent_id| Ok::<Box<dyn ActorBackend>, String>(Box::new(backend.build(agent_id))),
             )
@@ -1779,46 +1819,46 @@ fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
         let actor_events = actor.subscribe_events();
         let mut app =
             crate::app::tests::actor_presentation_app(root.clone(), PREVIOUS_PRESENTATION);
-        actor.push_compact(PREVIOUS_PRESENTATION, None).unwrap();
+        app.status = crate::components::Status::Streaming;
+        let handle = actor.push_compact(PREVIOUS_PRESENTATION, None).unwrap();
         let presentation = PREVIOUS_PRESENTATION + 1;
-        loop {
-            let envelope = events.recv_timeout(TEST_TIMEOUT).unwrap();
-            assert_eq!(envelope.presentation(), Some(presentation));
-            let streamed = matches!(envelope.event, AgentEvent::TextDelta { .. });
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
-            assert_eq!(app.run_id, presentation);
-            assert_eq!(app.status, crate::components::Status::Streaming);
-            if streamed {
-                assert!(!app.main_chat().streaming_text_is_empty());
-                break;
-            }
-        }
+        entering.recv_async().await.unwrap();
         if cancel {
             actor.cancel_existing();
         } else {
             release.send(()).unwrap();
         }
-        loop {
+        let status = loop {
             let envelope = events.recv_timeout(TEST_TIMEOUT).unwrap();
-            let finished = matches!(
-                envelope.event,
-                AgentEvent::ControlComplete { .. } | AgentEvent::ControlError { .. }
-            );
+            assert_eq!(envelope.presentation(), Some(presentation));
+            let settled = match &envelope.event {
+                AgentEvent::CompactionDone { status, .. } => Some(*status),
+                _ => None,
+            };
             app.update(crate::app::Msg::Agent(Box::new(envelope)));
-            if finished {
-                break;
+            assert_eq!(app.run_id, presentation);
+            if let Some(status) = settled {
+                break status;
             }
-        }
-        if cancel {
-            assert!(matches!(
-                app.status,
-                crate::components::Status::Error { .. }
-            ));
+        };
+        assert_eq!(app.status, crate::components::Status::Idle);
+        let (expected, history) = if cancel {
+            (CompactionStatus::Cancelled, ORIGINAL)
         } else {
-            assert_eq!(app.status, crate::components::Status::Idle);
-            crate::app::tests::assert_actor_response(&mut app, EXPLICIT_RESPONSE);
-        }
+            (CompactionStatus::Completed, COMPACTED_HISTORY)
+        };
+        assert_eq!(status, expected);
+        assert_eq!(handle.wait().await.status(), expected);
+        assert_eq!(
+            actor
+                .committed_history()
+                .iter()
+                .map(|message| message.first_text_content())
+                .collect::<Vec<_>>(),
+            [Some(history)]
+        );
         await_settlement(&actor_events, presentation).await;
+        assert!(events.try_recv().is_err());
         assert!(
             manager
                 .shutdown(SHUTDOWN_TIMEOUT)

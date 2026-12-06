@@ -1552,7 +1552,7 @@ fn visit_history_epochs(
         *epoch = visit(*epoch);
     }
     for record in state {
-        if let StateChange::Compaction { epoch } = &mut record.change {
+        if let StateChange::Compaction { epoch, .. } = &mut record.change {
             *epoch = visit(*epoch);
         }
     }
@@ -2070,6 +2070,7 @@ impl<M, U, T> Session<M, U, T> {
                         thinking: child.thinking,
                         fast: child.fast,
                         workflow: false,
+                        compaction: None,
                         options: BTreeMap::new(),
                         mode: StoredModeSnapshot {
                             id: "build".into(),
@@ -2386,6 +2387,7 @@ where
             thinking: legacy.thinking,
             fast: legacy.fast,
             workflow: legacy.workflow,
+            compaction: None,
             mode: snapshot,
             options: legacy.session_options,
         })
@@ -3493,6 +3495,7 @@ mod tests {
             generation: 0,
             change: StateChange::Compaction {
                 epoch: session.history_snapshot().epoch,
+                reason: None,
             },
         });
         session.save_to(directory.path()).unwrap();
@@ -4032,6 +4035,7 @@ mod tests {
             thinking: Some(StoredThinking::Adaptive),
             fast: true,
             workflow: true,
+            compaction: None,
             mode: resolved_mode(),
             options: [("host.option".to_owned(), "restored".to_owned())].into(),
         };

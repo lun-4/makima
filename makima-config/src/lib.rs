@@ -53,6 +53,7 @@ pub const DEFAULT_MAX_CHILDREN_PER_AGENT: usize = 16;
 pub const DEFAULT_MAX_ACTIVE_AGENTS: usize = 64;
 pub const DEFAULT_MAX_RETAINED_AGENTS: usize = 1024;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
+pub const DEFAULT_COMPACTION_STRATEGY: &str = "summary";
 /// What one turn asks to generate. A number of makima's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
 /// prompt estimate, and an estimate that reads low buys a rejection from every
@@ -107,6 +108,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
     "code_execution",
+    "compaction",
     "edit",
     "glob",
     "goal",
@@ -762,6 +764,7 @@ pub struct AgentFileConfig {
     pub compaction_buffer: Option<CompactionBuffer>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
+    pub compaction_strategy: Option<String>,
     pub stale_read_check: Option<bool>,
     pub rtk: Option<bool>,
     pub shell: Option<Shell>,
@@ -785,6 +788,7 @@ impl AgentFileConfig {
             compaction_buffer,
             compaction_instructions,
             post_compaction_instructions,
+            compaction_strategy,
             stale_read_check,
             rtk,
             shell
@@ -1607,16 +1611,16 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_CONCURRENT_AGENT_TURNS, min = MIN_AGENT_LIMIT, desc = "Max agent turns running concurrently")]
     pub max_concurrent_agent_turns: usize,
 
-    #[config(default = DEFAULT_MAX_AGENT_DEPTH, min = MIN_AGENT_LIMIT, desc = "Max nesting depth for child agents")]
+    #[config(default = DEFAULT_MAX_AGENT_DEPTH, min = MIN_AGENT_LIMIT, desc = "Max nesting depth for durable child agents; temporary helpers nest within the live temporary cap instead")]
     pub max_agent_depth: usize,
 
-    #[config(default = DEFAULT_MAX_CHILDREN_PER_AGENT, min = MIN_AGENT_LIMIT, desc = "Max direct children with outstanding work")]
+    #[config(default = DEFAULT_MAX_CHILDREN_PER_AGENT, min = MIN_AGENT_LIMIT, desc = "Max direct children with outstanding work; temporary helpers work on their creator's slot")]
     pub max_children_per_agent: usize,
 
-    #[config(default = DEFAULT_MAX_ACTIVE_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max agents with outstanding work in one outer session")]
+    #[config(default = DEFAULT_MAX_ACTIVE_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max agents with outstanding work in one outer session, and max live temporary agents; temporary helpers work on their creator's slot")]
     pub max_active_agents: usize,
 
-    #[config(default = DEFAULT_MAX_RETAINED_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max non-retired agent identities in one outer session; imported legacy agents are exempt")]
+    #[config(default = DEFAULT_MAX_RETAINED_AGENTS, min = MIN_AGENT_LIMIT, desc = "Max non-retired durable agent identities in one outer session; imported legacy and temporary agents are exempt")]
     pub max_retained_agents: usize,
 
     #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
@@ -1635,6 +1639,14 @@ pub struct AgentConfig {
         desc = "Extra instructions the agent receives after any compaction (e.g. re-read plan.md)"
     )]
     pub post_compaction_instructions: Option<String>,
+
+    #[config(
+        ty = "String",
+        default = "DEFAULT_COMPACTION_STRATEGY.to_owned()",
+        default_doc = "summary",
+        desc = "Compaction strategy new agents use, by its `makima.compaction` name: `summary`, `instruct`, `auto` or a plugin's. A child inherits its parent's choice and a resumed agent keeps its saved one"
+    )]
+    pub compaction_strategy: String,
 
     #[config(
         default = true,
@@ -1692,6 +1704,9 @@ impl AgentConfig {
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
+            compaction_strategy: file
+                .compaction_strategy
+                .unwrap_or_else(|| DEFAULT_COMPACTION_STRATEGY.to_owned()),
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),

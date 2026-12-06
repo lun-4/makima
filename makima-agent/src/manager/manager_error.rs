@@ -66,6 +66,8 @@ pub enum ManagerError {
     ActiveAgentLimit { max: usize },
     #[error("retention_limit: agent graph has the configured maximum of {max} retained identities")]
     RetentionLimit { max: usize },
+    #[error("temporary_limit: agent graph has the configured maximum of {max} temporary agents")]
+    TemporaryLimit { max: usize },
     #[error("retired: agent {0} is retired")]
     Retired(AgentId),
     #[error("agent {0} has a newer incarnation")]

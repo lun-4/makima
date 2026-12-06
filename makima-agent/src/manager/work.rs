@@ -33,6 +33,9 @@ struct WorkAgent {
     references: usize,
     revision: u64,
     publications: Vec<Weak<PublicationGuard>>,
+    /// A temporary agent's work counts as its creator's, so it takes no
+    /// active-agent or child slot of its own.
+    rides_on_parent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +95,7 @@ impl WorkLedger {
             references: 0,
             revision: 0,
             publications: Vec::new(),
+            rides_on_parent: false,
         });
         PublicationGuard::cancel_all(&mut agent.publications);
         agent.revision += 1;
@@ -317,7 +321,7 @@ impl WorkLedger {
         let mut additional_children = HashMap::<AgentId, usize>::new();
         for id in &chain {
             let agent = &state.agents[id];
-            if agent.references == 0 {
+            if agent.references == 0 && !agent.rides_on_parent {
                 additional_agents += 1;
                 if let Some(parent_id) = agent.parent_id {
                     *additional_children.entry(parent_id).or_default() += 1;
@@ -383,6 +387,12 @@ impl WorkLedger {
         }
         let parent_id = agent.parent_id;
         let removed = agent.removed;
+        if agent.rides_on_parent {
+            if removed {
+                state.agents.remove(&agent_id);
+            }
+            return;
+        }
         state.active_agents -= 1;
         if let Some(parent_id) = parent_id
             && let Some(children) = state.active_children.get_mut(&parent_id)
@@ -422,6 +432,19 @@ impl Drop for WorkIdleGuard {
 }
 
 impl WorkAdmission {
+    /// Marks the agent's work as its parent's, for a temporary agent.
+    pub(crate) fn ride_on_parent(&self) {
+        if let Some(agent) = self
+            .ledger
+            .state
+            .lock_unpoisoned()
+            .agents
+            .get_mut(&self.agent_id)
+        {
+            agent.rides_on_parent = true;
+        }
+    }
+
     pub(crate) fn register_publication(
         &self,
         publication: &CheckpointPublication,

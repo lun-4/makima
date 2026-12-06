@@ -96,10 +96,12 @@ The rules:
 | [`makima.agent.AgentRef`](#makima-agent-AgentRef) | Visibility-only identity. |
 | [`makima.agent.AgentSubscription`](#makima-agent-AgentSubscription) | An autocmd filtered to one agent. |
 | [`makima.agent.AgentTurn`](#makima-agent-AgentTurn) | An exact-turn ticket with repeatable retained result reads. |
+| [`makima.agent.AgentCompaction`](#makima-agent-AgentCompaction) | A queued compaction from `Agent:compact`. |
 | [`makima.async`](#makima-async) | Tools for running things concurrently in Lua plugins. |
 | [`makima.async.Semaphore`](#makima-async-Semaphore) | A counting semaphore for limiting how many tasks run at once. |
 | [`makima.async.Permit`](#makima-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`makima.base64`](#makima-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
+| [`makima.compaction`](#makima-compaction) | Named compaction strategies. |
 | [`makima.crypto`](#makima-crypto) | Hashing on binary strings. |
 | [`makima.env`](#makima-env) | Paths to makima's own directories (config, state, logs, cache), and whether |
 | [`makima.fn`](#makima-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job |
@@ -1187,8 +1189,10 @@ makima.api.get_session_options()
 ```
 
 Lists the definitions of every option `Agent:set_option` accepts: the
-built-in `workflow` and `yolo` toggles and every plugin's options. A
-session's current values are in `Agent:config(ctx).options`.
+built-in `workflow` and `yolo` toggles and every plugin's options. The
+per-agent `compaction` option is not listed: it takes any strategy name
+`makima.compaction.register` registered. A session's current values are in
+`Agent:config(ctx).options`.
 
 **Returns:** table Array of `{id, name, description, category, values, owner, persistent}`, where `values` is an array of `{value, name}` and `owner` is "builtin" or the plugin name.
 
@@ -1880,7 +1884,11 @@ Requires an active managed turn or a trusted manager-backed parent.
   - `model` (`string|table`) a spec or `{spec, thinking, fast}` selection, validated
     like `Agent:set_model`; omitted fields inherit, thinking is capped at the
     parent's level, and `Agent:config(ctx).model` results can be passed as is.
-  - `system` (`string`) custom text appended after the admitted mode's prompt contribution; defaults to empty and does not inherit the parent's full system prompt.
+  - `system` (`string|table`) custom text appended after the admitted mode's prompt contribution; defaults to empty and does not inherit the parent's full system prompt.
+    `{ replace = "..." }` sends the string as the whole system prompt instead, with no
+    mode prompt and no model identity line.
+  - `messages` (`array`) seed history in the shape `Agent:history` returns; the child's
+    first turn sends it before its input. Unanswered tool calls at the end are closed.
   - `tools` (`array`) request definitions; omitted inherits permitted parent tools.
   - `local_tools` (`table`) name-keyed Lua tool specs with description, input_schema,
     handler(input), and optional capture_input for successful input capture.
@@ -1900,6 +1908,13 @@ Requires an active managed turn or a trusted manager-backed parent.
     the result directly and withdraws the queued notification.
   - `inherit_provider` (`boolean`) defaults to false; reuse the caller's provider
     and model, ignoring model.spec, when true.
+  - `compaction` (`string`) `makima.compaction` strategy name; must be registered.
+    Defaults to the parent's choice (admitted for a turn ctx, committed otherwise).
+  - `temporary` (`boolean`) defaults to false; forced on for children of a temporary agent.
+    A temporary agent is silent, never journaled or restored, hidden from `list`, never
+    auto-compacts, and closes when the creating host task ends. Its spend is charged
+    once to the creating turn's usage (or the creating agent's cumulative usage
+    outside a turn) and to the session's per-model spend.
 
   Any other option key is an error.
 
@@ -2001,7 +2016,7 @@ Read the committed configuration without reactivating a dormant agent.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow is the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
+**Returns:** (`table?`, `string?`) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
 
 ---
 
@@ -2039,6 +2054,78 @@ Snapshots are bounded history views, not an archive immune to compaction.
 - `{opts}` (`table`) Required last_messages (1..1000) and max_bytes (2..1048576); optional through_turn. max_bytes bounds compact JSON of the messages array, not metadata.
 
 **Returns:** (`table?`, `string?`) agent_id, through_turn, messages, epoch, total_messages, omitted_messages, omitted_tool_groups, compacted, bytes, truncated. Tool-call/response groups are indivisible; omitted_tool_groups counts omitted groups, not calls. compacted identifies a history containing a compaction summary, independently of bounded truncation.
+
+---
+
+### `Agent:history()` {#Agent-history}
+
+```lua
+Agent:history({ctx})
+```
+
+Read the whole history as provider messages, uncapped. A ctx of this
+agent's own running turn sees the live history, including the turn's
+messages so far; any other ctx sees what was committed before a running
+turn started. A dormant agent is read from its checkpoint without
+reactivation. A spawned agent with no turn yet returns its seed messages.
+A compaction strategy's ctx sees the history the compaction started from.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+
+**Returns:** (`table?`, `string?`) Array of messages `{ role, content, display_text?, kind? }`; content is an array of blocks tagged by `type` (text, thinking, tool_use, tool_result, image, ...). The same shape `Agent:replace_history` and spawn's `messages` accept.
+
+---
+
+### `Agent:replace_history()` {#Agent-replace_history}
+
+```lua
+Agent:replace_history({ctx}, {messages}, {opts?})
+```
+
+Replace this agent's whole history. The replacement is journaled like a
+compaction and starts a fresh provider conversation. Only an idle agent can
+be replaced; a busy one returns the busy error. With the ctx of a
+compaction of this agent the call records the compaction's result
+instead, which the host installs when the strategy returns; a second call
+raises and fails the compaction.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{messages}` (`table`) Provider messages in the shape `Agent:history` returns. Tool results whose tool call is not in the list are dropped; an empty list is rejected.
+- `{opts?}` (`table?`) `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the default continue message after the replacement, a string sends that text, `false` sends nothing.
+
+**Returns:** (`boolean?`, `string?`) Success.
+
+---
+
+### `Agent:fork()` {#Agent-fork}
+
+```lua
+Agent:fork({ctx}, {opts?})
+```
+
+Spawn a child, like `spawn`, that continues this agent's conversation on a
+copy of its history (`Agent:history` rules for {ctx}), with dangling tool
+calls closed on the copy only. Its requests send this agent's system
+prompt, tools, model and options verbatim: the ones of its last request
+when they are still what its next turn would send and that request's
+messages still begin the copy, so the provider can reuse its cache;
+otherwise what its next turn would send. The fork runs in this agent's
+mode and authorization, with its compaction strategy. Its tools stay
+bound to the registrations they had at fork time: a tool unloaded or
+replaced since then fails the call as unavailable. A durable fork saves its system prompt and tools; on
+reactivation each tool is bound to its current registration and tools
+that no longer exist are dropped.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context; the fork is a child of its agent.
+- `{opts?}` (`table?`) `temporary` (boolean, default false) as for `makima.agent.spawn`.
+
+**Returns:** ([`Agent?`](#makima-agent-Agent), `string?`) The fork.
 
 ---
 
@@ -2100,6 +2187,26 @@ A failed reactivation admits no turn.
 - `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
+
+---
+
+### `Agent:compact()` {#Agent-compact}
+
+```lua
+Agent:compact({ctx}, {opts?})
+```
+
+Queue a compaction of this agent, run by its selected strategy, and get
+the handle its settlement resolves. An idle agent compacts as soon as it
+can; a busy one at its next safe point. A strategy cannot compact the
+agent it is compacting.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{opts?}` (`table?`) `instructions` (string) steers this one compaction, next to the configured `compaction_instructions`.
+
+**Returns:** ([`AgentCompaction?`](#makima-agent-AgentCompaction), `string?`) The compaction handle, or an admission error.
 
 ---
 
@@ -2181,9 +2288,11 @@ Switch mode through the actor configuration FIFO.
 Agent:set_option({ctx}, {id}, {value})
 ```
 
-Set one option: workflow, yolo or a plugin option. Model, thinking, fast
-and mode have typed setters (`set_model`, `set_mode`) and are refused
-here. workflow applies to this agent. yolo and plugin options belong to
+Set one option: workflow, compaction, yolo or a plugin option. Model,
+thinking, fast and mode have typed setters (`set_model`, `set_mode`) and
+are refused here. workflow and compaction apply to this agent; compaction
+must name a registered `makima.compaction` strategy, and children spawned
+later inherit it. yolo and plugin options belong to
 the session, so they are set on its root and refused on a child. Plugin
 options run their owner's validator first.
 See [Configuration changes](/docs/modes/#configuration-changes).
@@ -2193,6 +2302,36 @@ See [Configuration changes](/docs/modes/#configuration-changes).
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{id}` (`string`) Option id.
 - `{value}` (`string`) Selectable value id.
+
+**Returns:** (`boolean?`, `string?`) Success.
+
+---
+
+### `Agent:set_pre_tool_call_hook()` {#Agent-set_pre_tool_call_hook}
+
+```lua
+Agent:set_pre_tool_call_hook({ctx}, {hook?})
+```
+
+Judge every tool call this agent makes before it runs, nested ones
+(`batch`, `code_execution`) and MCP tools included. The hook runs before
+global `tool.<name>.input` slots and permission prompts. One hook per
+agent: a new call replaces it and `nil` removes it. It lives in memory and
+is cleared when the plugin that set it unloads or reloads, or when the
+agent closes or is reactivated. Forks do not copy it.
+The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
+input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
+ctx. It answers `nil` to run the call, `{ reject = text }` to return
+`text` as the tool's error, `{ input = table }` to run it with that input,
+or `{ abort = reason }` to reject it, reject every call of the turn that
+has not started yet, and fail the turn with `error.kind = "aborted"`.
+It fails closed: a hook that raises, times out or answers anything else
+rejects the call. See [Hooks](/docs/hooks/#per-agent-pre-tool-call-hook).
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context, with the same authority as `set_option`.
+- `{hook?}` (`function?`) Hook to install, or nil to remove it.
 
 **Returns:** (`boolean?`, `string?`) Success.
 
@@ -2458,8 +2597,11 @@ duration_ms (immutable elapsed milliseconds for this turn), usage,
 input_tokens, output_tokens (per-turn counters), output (captured array),
 origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
 and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-captured is the last output when present. Failed results include error,
-user_message and retryable; cancelled results include cancellation_reason.
+captured is the last output when present. Failed results include error
+({ kind, message }), user_message and retryable; cancelled results include
+error ({ kind = "cancelled" }) and cancellation_reason. error.kind is one of
+"context_overflow", "aborted", "cancelled", "provider", "tool", "compaction"
+or "internal".
 origin contains kind ("user", "plugin", or "internal"), plugin?,
 plugin_generation?, source_agent?, source_turn?. It conveys provenance only.
 
@@ -2538,6 +2680,42 @@ subtrees it delegated. UI cancellation leaves those child subtrees open.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
 **Returns:** (`boolean?`, `string?`) Success or error.
+
+
+## makima.agent.AgentCompaction {#makima-agent-AgentCompaction}
+
+A queued compaction from `Agent:compact`. Dropping it does not cancel
+the compaction. Results are `{ status, context_size?, error? }`.
+
+---
+
+### `AgentCompaction:result()` {#AgentCompaction-result}
+
+```lua
+AgentCompaction:result()
+```
+
+Read how the compaction settled without waiting.
+
+**Returns:** (`table?`, `string?`) `{ status, context_size?, error? }`, or nil without an error while it has not settled.
+
+---
+
+### `AgentCompaction:wait()` {#AgentCompaction-wait}
+
+```lua
+AgentCompaction:wait({ctx}, {opts?})
+```
+
+Wait until the compaction settles. Timeout stops waiting, not the
+compaction.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{opts?}` (`table?`) timeout is a nonnegative integer number of seconds. Zero returns nil, nil while pending; a positive timeout returns nil and "agent turn wait timed out".
+
+**Returns:** (`table?`, `string?`) `{ status, context_size?, error? }`: status is "completed", "failed" or "cancelled"; context_size estimates the installed history of a completed one; error says why it failed.
 
 
 ## makima.async {#makima-async}
@@ -2904,6 +3082,90 @@ Throws if {str} is not valid Base64.
 
 ```lua
 makima.base64.decode("aGVsbG8=") -- "hello"
+```
+
+
+## makima.compaction {#makima-compaction}
+
+Named compaction strategies. The host decides when an agent's context
+is compacted; the strategy the agent selected decides how.
+
+---
+
+### `makima.compaction.register()` {#makima-compaction-register}
+
+```lua
+makima.compaction.register({name}, {run})
+```
+
+Register compaction strategy {name}. An agent selects a strategy by name
+with its `compaction` option (`Agent:set_option`, the `compaction` spawn
+option, or `agent.compaction_strategy` in config); an agent whose strategy
+is gone uses `summary`, with one warning per agent. The host decides when
+to compact (the context threshold, `/compact`, `Agent:compact`) and runs
+the strategy as `run(agent, ctx, opts)`, as the plugin that registered it,
+with `opts = { instructions?, context_size, context_window? }`.
+`instructions` joins the configured `compaction_instructions` and the
+ones of this request.
+
+The strategy succeeds by calling `agent:replace_history(ctx, messages)`
+exactly once; its return value is ignored. Returning without calling it,
+raising, or calling it twice (even when the second error is caught) fails
+the compaction and keeps the history. The host installs the replacement
+with the message that follows it in one commit: inside a turn the
+continue message (`replace_history`'s `continue` option), between turns
+only `post_compaction_instructions`.
+
+`ctx` belongs to the compaction: `agent:history(ctx)` returns the history
+as it stood when the compaction started, `agent:fork(ctx)` forks from it
+with the agent's request inputs, and agents it spawns run under the
+compaction's lease and charge their spend to the compaction. Sending to
+or compacting `agent` itself raises. When the compaction is cancelled,
+its temporary agents close and every later call with `ctx` (an
+`AgentTurn:wait` included) raises the error value `{ kind = "cancelled" }`,
+so a strategy that catches it cannot keep the compaction alive.
+
+`summary`, `instruct` and `auto` are reserved for bundled plugins. A
+plugin's strategies are replaced when it reloads and removed when it
+unloads. This function is only available while the calling plugin is
+loading.
+
+**Parameters:**
+
+- `{name}` (`string`) Strategy name.
+- `{run}` (`function`) Strategy, called as `run(agent, ctx, opts)`.
+
+**Example:**
+
+```lua
+makima.compaction.register("keep_last", function(agent, ctx, opts)
+  local history = assert(agent:history(ctx))
+  assert(agent:replace_history(ctx, { history[#history] }))
+end)
+```
+
+---
+
+### `makima.compaction.get()` {#makima-compaction-get}
+
+```lua
+makima.compaction.get({name})
+```
+
+Look up compaction strategy {name}, for example to run one strategy from
+another. While a plugin loads, its own strategies registered so far are
+visible to it.
+
+**Parameters:**
+
+- `{name}` (`string`) Strategy name.
+
+**Returns:** function? The strategy, or nil when no plugin registered {name}.
+
+**Example:**
+
+```lua
+local summary = makima.compaction.get("summary")
 ```
 
 

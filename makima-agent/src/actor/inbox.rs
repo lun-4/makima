@@ -18,6 +18,12 @@ pub const MAX_PENDING_INSTRUCTION_BYTES: usize = 256 * 1024;
 pub trait TurnInbox: Send + Sync {
     fn drain_instructions(&self) -> Vec<AgentInput>;
     fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)>;
+    /// Closes admission and takes what is waiting, as one step.
+    fn seal_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+        let instructions = self.drain_presented_instructions();
+        self.close();
+        instructions
+    }
     fn take_initial_submission(&self) -> Option<PendingSubmission> {
         None
     }
@@ -160,6 +166,44 @@ impl ActorTurnInbox {
             })
     }
 
+    /// Takes the instructions waiting for this turn; with {seal}, closes
+    /// its admission under the same lock, so no submission can join between
+    /// the take and the close.
+    fn take_presented_instructions(&self, seal: bool) -> Vec<(PendingSubmission, AgentInput)> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Vec::new();
+        };
+        let inputs = {
+            let mut state = inner.state.lock_unpoisoned();
+            if state.lifecycle != ActorLifecycle::Open {
+                return Vec::new();
+            }
+            let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {
+                return Vec::new();
+            };
+            if !inbox.open {
+                return Vec::new();
+            }
+            inbox.open = !seal;
+            let mut inputs = Vec::with_capacity(inbox.pending.len());
+            for entry in inbox.pending.drain(..) {
+                inbox.drained.push((entry.provenance, entry.bytes));
+                let mut presentation = entry.presentation;
+                presentation.journal_id = entry.journal_id;
+                inputs.push((presentation, entry.input));
+            }
+            for (submission, _) in &inputs {
+                state.emit(super::ActorEvent::SubmissionConsumed(submission.clone()));
+            }
+            inputs
+        };
+        #[cfg(test)]
+        if let Some(probe) = inner.after_instruction_take.lock_unpoisoned().take() {
+            probe();
+        }
+        inputs
+    }
+
     fn close_admission(&self, await_completions: bool) -> bool {
         let Some(inner) = self.inner.upgrade() else {
             return true;
@@ -196,30 +240,11 @@ impl TurnInbox for ActorTurnInbox {
     }
 
     fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
-        let Some(inner) = self.inner.upgrade() else {
-            return Vec::new();
-        };
-        let mut state = inner.state.lock_unpoisoned();
-        if state.lifecycle != ActorLifecycle::Open {
-            return Vec::new();
-        }
-        let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {
-            return Vec::new();
-        };
-        if !inbox.open {
-            return Vec::new();
-        }
-        let mut inputs = Vec::with_capacity(inbox.pending.len());
-        for entry in inbox.pending.drain(..) {
-            inbox.drained.push((entry.provenance, entry.bytes));
-            let mut presentation = entry.presentation;
-            presentation.journal_id = entry.journal_id;
-            inputs.push((presentation, entry.input));
-        }
-        for (submission, _) in &inputs {
-            state.emit(super::ActorEvent::SubmissionConsumed(submission.clone()));
-        }
-        inputs
+        self.take_presented_instructions(false)
+    }
+
+    fn seal_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+        self.take_presented_instructions(true)
     }
 
     fn drain_completions(&self) -> Vec<Message> {

@@ -15,6 +15,7 @@ use crate::journal::{JournalChange, JournalCommit, JournalError, SessionJournal}
 use crate::rewind::{RewindError, RewindOutcome, RewindTargetId};
 use crate::session_recovery::tests::for_each_durable_prefix;
 use crate::session_writer::{Record, SessionIo, SessionWriter, StoredSession, open_log};
+use crate::subagents::{NO_SUBAGENTS, format_subagents};
 use crate::test_util::poll_until;
 use event_listener::Event;
 use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -37,18 +38,21 @@ use makima_storage::sessions::Session;
 use serde_json::Value;
 
 use super::{
-    AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, AgentResidency, GraphLifecycle,
-    ManagerError, SpawnRestoration,
+    AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, AgentResidency,
+    DURABLE_CHILD_OF_TEMPORARY, GraphLifecycle, ManagerError, SpawnPublication, SpawnRestoration,
+    UsageLedger,
 };
+use crate::CompactionOutcome;
 use crate::actor::{
     ActorHistory, ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES,
-    MAX_PENDING_PREVIEW_BYTES, PreparedTurn, TurnOrigin, TurnProvenance, TurnResult,
-    graph_quiescence_barrier,
+    MAX_PENDING_PREVIEW_BYTES, PreparedTransaction, PreparedTurn, TurnOrigin, TurnProvenance,
+    TurnResult, graph_quiescence_barrier,
 };
 use crate::{
     ActorBackend, ActorError, AgentEvent, AgentId, AgentInput, AgentMode, BackendResult, CancelMap,
     CancelScope, CancelToken, ConfigChange, ConfigPatch, ControlWork, EventSender, History,
-    PreparedModel, SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome, WorkKind,
+    PreparedModel, RunLedger, SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome,
+    WorkKind,
 };
 
 const GRAPH_SUBSCRIBER: u64 = 1;
@@ -263,6 +267,7 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
         let spec = StoredAgentSpec {
             model: Default::default(),
             system: String::new(),
+            replace_system: false,
             tools: Vec::new(),
             audience: "general_sub".into(),
             mcp: false,
@@ -276,6 +281,7 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
                 tools: None,
             },
             plugin: None,
+            fork: None,
         };
         let expected_spec = serde_json::to_value(&spec).unwrap();
         let restorable = if private_tools {
@@ -292,13 +298,16 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
         let (done, spawned) = flume::bounded(1);
         smol::spawn(async move {
             let result = spawning
-                .spawn_child_trusted_with_config_and_restoration(
+                .spawn_child_trusted_with_publication(
                     &root,
                     config(SPAWN_MODEL, false),
                     AgentMetadata::default(),
                     Vec::new(),
                     None,
-                    Some(SpawnRestoration { spec, restorable }),
+                    SpawnPublication::Durable(Some(Box::new(SpawnRestoration {
+                        spec,
+                        restorable,
+                    }))),
                     |_| Ok::<_, String>(TestBackend::boxed()),
                 )
                 .await;
@@ -1422,6 +1431,195 @@ fn graph_events_tag_every_actor_and_end_with_the_graph() {
         );
         drop((manager, root, child));
         assert!(events.recv().await.is_none());
+    });
+}
+
+/// A temporary child and its temporary grandchild run turns, spawn, change
+/// config through both commit paths, and are charged without a single agent
+/// record, history, or state record, stay out
+/// of listings and graph events, and leave the graph once closed, even
+/// while the journal cannot produce a checkpoint.
+#[test]
+fn temporary_child_writes_no_journal_records() {
+    smol::block_on(async {
+        const CORRELATION: &str = "temporary";
+        const CONVERSION_FAULT: &str = "injected conversion failure";
+        const SEED: &str = "seeded temporary history";
+        const SPENT: TokenUsage = TokenUsage {
+            input: 11,
+            output: 5,
+            cache_creation: 0,
+            cache_read: 0,
+        };
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let root = manager
+            .create_root(Vec::new(), None, TestBackend::boxed())
+            .await
+            .unwrap();
+        let events = manager.subscribe_events(GRAPH_SUBSCRIBER).unwrap();
+        let journal = manager.journal();
+        let before = journal.snapshot();
+        let gate = Gate::new();
+        let (child_turns, child_current) = flume::unbounded();
+        let child = manager
+            .spawn_child_trusted_with_publication(
+                &root,
+                config(SPAWN_MODEL, false),
+                AgentMetadata::default(),
+                vec![Message::user(SEED.into())],
+                None,
+                SpawnPublication::Temporary(UsageLedger::Agent(root.id())),
+                |_| Ok::<_, String>(TestBackend::reporting(child_turns, Some(Arc::clone(&gate)))),
+            )
+            .await
+            .unwrap();
+        assert!(manager.is_temporary(child.id()));
+        assert_eq!(manager.full_history(child.id(), true).unwrap().len(), 1);
+        let child_ticket = child
+            .actor()
+            .unwrap()
+            .admit_turn(input(), None, CORRELATION.into())
+            .unwrap();
+        let current = child_current.recv_async().await.unwrap();
+        let durable = manager
+            .spawn_child_with_config(
+                &current,
+                config(SPAWN_MODEL, false),
+                AgentMetadata::default(),
+                Vec::new(),
+                None,
+                |_| Ok::<_, String>(TestBackend::boxed()),
+            )
+            .await;
+        assert!(
+            matches!(durable, Err(ManagerError::Policy(message)) if message == DURABLE_CHILD_OF_TEMPORARY)
+        );
+        let child_ledger = Arc::new(RunLedger::default());
+        let (grandchild_turns, grandchild_current) = flume::unbounded();
+        let grandchild = manager
+            .spawn_child_with_publication(
+                &current,
+                config(SPAWN_MODEL, false),
+                AgentMetadata::default(),
+                Vec::new(),
+                None,
+                SpawnPublication::Temporary(UsageLedger::Run(Arc::clone(&child_ledger))),
+                |_| Ok::<_, String>(TestBackend::reporting(grandchild_turns, None)),
+            )
+            .await
+            .unwrap();
+        let grandchild_ticket = grandchild
+            .actor()
+            .unwrap()
+            .admit_turn(input(), None, CORRELATION.into())
+            .unwrap();
+        grandchild_current
+            .recv_async()
+            .await
+            .unwrap()
+            .temporary_usage()
+            .unwrap()
+            .charge(SPAWN_MODEL, SPENT, None, None);
+        assert!(matches!(
+            grandchild_ticket.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        gate.release(1);
+        assert!(matches!(
+            child_ticket.wait().await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(child_ledger.totals().usage, SPENT);
+        let child_actor = child.actor().unwrap();
+        let patched = child_actor
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
+                workflow: Some(true),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        assert!(patched.config.config.settings.workflow);
+        let operation = child_actor.reserve_prepared_operation(None).unwrap();
+        operation
+            .resolve(Some(ConfigChange::ToggleWorkflow))
+            .unwrap();
+        operation.wait_ready().await.unwrap();
+        let durable = operation
+            .commit_durable(PreparedTransaction {
+                publication: CheckpointPublication::default(),
+                options: None,
+                state_edits: Vec::new(),
+                history_changed: true,
+                publish: Box::new(|snapshot, publication| {
+                    Box::pin(async move {
+                        assert!(snapshot.journal.is_none());
+                        assert!(publication.try_publish());
+                        snapshot.install.unwrap()()
+                    })
+                }),
+                finalize: Box::new(|_| {}),
+            })
+            .await
+            .unwrap();
+        assert!(!durable.config.config.settings.workflow);
+        assert_eq!(root.actor().unwrap().snapshot().cumulative_usage, SPENT);
+        assert_eq!(journal.usage().tokens, SPENT);
+        assert_eq!(
+            AgentManagerHandle::restored_usage(
+                &journal.snapshot(),
+                &journal.agent(root.id()).unwrap()
+            ),
+            SPENT
+        );
+        assert_eq!(
+            manager.list().iter().map(AgentRef::id).collect::<Vec<_>>(),
+            [root.id()]
+        );
+        assert_eq!(manager.snapshot().len(), 1);
+        assert_eq!(format_subagents(&manager, root.id()), NO_SUBAGENTS);
+        let temporaries = [child.id(), grandchild.id()];
+        journal.set_conversion_fault(Some(CONVERSION_FAULT.into()));
+        manager.close_subtree(child.id()).unwrap();
+        yield_until(|| {
+            temporaries
+                .iter()
+                .all(|id| manager.runner_finished(*id).unwrap())
+        })
+        .await;
+        journal.set_conversion_fault(None);
+        for id in temporaries {
+            assert!(matches!(
+                manager.node(id),
+                Err(ManagerError::UnknownAgent(_))
+            ));
+        }
+        let after = journal.snapshot();
+        for id in temporaries {
+            assert!(journal.agent(id).is_none());
+            assert!(!after.histories.contains_key(&id));
+            assert!(!after.managed_histories.contains(&id));
+            assert!(after.state.iter().all(|record| record.agent != Some(id)));
+        }
+        assert!(
+            after
+                .agent_revisions
+                .iter()
+                .skip(before.agent_revisions.iter().len())
+                .all(|(_, record)| record.id == root.id())
+        );
+        assert!(root.snapshot().unwrap().children.is_empty());
+        while let Some(Some((source, _))) = poll_once(events.recv()).await {
+            assert!(!temporaries.contains(&source.id()));
+        }
+        assert!(
+            manager
+                .shutdown(COMPLETION_TIMEOUT)
+                .await
+                .timed_out
+                .is_empty()
+        );
     });
 }
 
@@ -2578,7 +2776,9 @@ impl<F: FnMut(&TurnContext) + Send> ActorBackend for CancellableBackend<F> {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -2677,7 +2877,9 @@ impl ActorBackend for SuspendDuringPollBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -2737,7 +2939,9 @@ impl ActorBackend for TestBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -2980,7 +3184,9 @@ impl ActorBackend for NonpersistentHistoryFenceBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -4559,7 +4765,10 @@ fn journal_batch_validation_is_atomic_and_projection_rejects_sequence_collisions
                 changes: vec![JournalChange {
                     agent: None,
                     generation: 0,
-                    change: StateChange::Compaction { epoch: 1 }
+                    change: StateChange::Compaction {
+                        epoch: 1,
+                        reason: None
+                    }
                 }],
                 ..Default::default()
             })
@@ -5240,6 +5449,60 @@ fn retained_agent_limit_is_atomic() {
     assert_eq!(manager.snapshot().len(), 2);
     gate.release(1);
     smol::block_on(manager.shutdown(COMPLETION_TIMEOUT));
+}
+
+/// Temporary agents have no durable identity, so a full retention quota
+/// never blocks a compaction helper; `max_active_agents` bounds the live
+/// temporaries instead, a closed one frees its place at once, and durable
+/// children still meet the quota.
+#[test]
+fn temporary_agents_bypass_retention_quota() {
+    smol::block_on(async {
+        const QUOTA: usize = 1;
+        let manager = AgentManagerHandle::new(AgentLimits {
+            max_retained_agents: QUOTA,
+            max_active_agents: QUOTA,
+            ..AgentLimits::default()
+        })
+        .unwrap();
+        let root = manager
+            .create_root(Vec::new(), None, TestBackend::boxed())
+            .await
+            .unwrap();
+        let temporary = || {
+            manager.spawn_child_trusted_with_publication(
+                &root,
+                config(SPAWN_MODEL, false),
+                AgentMetadata::default(),
+                Vec::new(),
+                None,
+                SpawnPublication::Temporary(UsageLedger::Agent(root.id())),
+                |_| Ok::<_, String>(TestBackend::boxed()),
+            )
+        };
+        let first = temporary().await.unwrap();
+        assert_eq!(
+            temporary().await.err(),
+            Some(ManagerError::TemporaryLimit { max: QUOTA })
+        );
+        manager.close_subtree(first.id()).unwrap();
+        temporary().await.unwrap();
+        let durable = manager
+            .spawn_child_trusted_with_config(
+                &root,
+                config(SPAWN_MODEL, false),
+                AgentMetadata::default(),
+                Vec::new(),
+                None,
+                |_| Ok::<_, String>(TestBackend::boxed()),
+            )
+            .await;
+        assert_eq!(
+            durable.err(),
+            Some(ManagerError::RetentionLimit { max: QUOTA })
+        );
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+    });
 }
 
 #[test]
@@ -6447,7 +6710,7 @@ fn managed_observation_preserves_child_on_timeout_or_drop(drop_wait: bool) {
                 },
             )
             .unwrap();
-        let inner = Arc::clone(&wait.inner);
+        let inner = Arc::clone(&wait.wait.inner);
         if drop_wait {
             drop(wait);
             assert_eq!(
@@ -6538,7 +6801,7 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
         assert_eq!(current.lease.inner.state.lock().unwrap().suspensions, 1);
         current.lease.inner.cancel_waiters();
         assert_eq!(
-            other.inner.wait_result().await,
+            other.wait.inner.wait_result().await,
             Err(super::PromptWaitError::Cancelled)
         );
         if stop {
@@ -6748,7 +7011,7 @@ fn parent_cancellation_while_suspended_retires_wait_and_releases_permit() {
             .lease()
             .observe_descendant(&current, child.id(), child_ticket.clone(), None)
             .unwrap();
-        let wait_inner = Arc::clone(&wait.inner);
+        let wait_inner = Arc::clone(&wait.wait.inner);
         child_entered_rx.recv_async().await.unwrap();
         assert_eq!(current.lease.inner.state.lock().unwrap().suspensions, 1);
         let mut child_completion = Box::pin(child_ticket.wait());
@@ -6856,7 +7119,7 @@ fn two_child_waits_share_one_parent_suspension() {
             .lease()
             .observe_descendant(&current, first.id(), first_ticket, None)
             .unwrap();
-        let first_wait_inner = Arc::clone(&first_wait.inner);
+        let first_wait_inner = Arc::clone(&first_wait.wait.inner);
 
         let second_gate = Gate::new();
         let (second_tx, second_rx) = flume::bounded(1);
@@ -7064,7 +7327,9 @@ impl ActorBackend for JoiningBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 

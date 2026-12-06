@@ -1,9 +1,10 @@
 use makima_domain::LockExt;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use makima_providers::{ContentBlock, Message};
 
-use super::{ActorError, AgentActorHandle};
+use super::{ActorError, ActorStatus, AgentActorHandle};
 use crate::{HistorySnapshot, TurnId};
 
 const MAX_MESSAGES: usize = 1000;
@@ -73,6 +74,30 @@ impl AgentActorHandle {
     #[cfg(any(test, feature = "test-util"))]
     pub fn committed_history(&self) -> std::sync::Arc<Vec<Message>> {
         std::sync::Arc::clone(&self.inner.history.load().messages)
+    }
+
+    /// The whole history, uncapped. `live` reads the running turn's view;
+    /// otherwise a running turn's messages are left out, so only what was
+    /// committed before it started remains.
+    pub fn full_history(&self, live: bool) -> Vec<Message> {
+        self.history_view(live).messages.as_ref().clone()
+    }
+
+    /// [`Self::full_history`] with the conversation it belongs to.
+    pub fn history_view(&self, live: bool) -> HistorySnapshot {
+        let state = self.inner.state.lock_unpoisoned();
+        let mut history = HistorySnapshot::clone(&self.inner.history.load_full());
+        let end = match (live, state.status, state.turn_base) {
+            (false, ActorStatus::Running(_), Some((epoch, end))) if epoch == history.epoch => {
+                end.min(history.messages.len())
+            }
+            _ => history.messages.len(),
+        };
+        if end < history.messages.len() {
+            history.messages = Arc::new(history.messages[..end].to_vec());
+            history.ids = Arc::new(history.ids[..end.min(history.ids.len())].to_vec());
+        }
+        history
     }
 
     pub fn transcript(&self, request: TranscriptRequest) -> Result<TranscriptSnapshot, ActorError> {

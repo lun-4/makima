@@ -27,13 +27,42 @@ pub struct HistoryEditWork {
 type PreparedEditResult =
     Result<(ActorIdleGuard, PreparedCommit, Option<HistoryChange>), ActorError>;
 
-pub(super) type HistoryEditCompletion = (flume::Sender<PreparedEditResult>, PreparedEditResult);
+type ReplaceResult = Result<(), ActorError>;
 
-struct HistoryEditAction {
+pub(super) enum HistoryEditCompletion {
+    Prepared(flume::Sender<PreparedEditResult>, Box<PreparedEditResult>),
+    Replaced(flume::Sender<ReplaceResult>, ReplaceResult),
+}
+
+impl HistoryEditCompletion {
+    pub(super) fn deliver(self) {
+        match self {
+            Self::Prepared(sender, result) => {
+                let _ = sender.send(*result);
+            }
+            Self::Replaced(sender, result) => {
+                let _ = sender.send(result);
+            }
+        }
+    }
+}
+
+enum HistoryEditAction {
+    Prepared(PreparedEdit),
+    Replace(HistoryReplacement),
+}
+
+struct PreparedEdit {
     operation: Box<PreparedOperation>,
     replacement: Option<HistorySnapshot<Message>>,
     transaction: PreparedTransaction,
     completion: flume::Sender<PreparedEditResult>,
+}
+
+struct HistoryReplacement {
+    messages: Vec<Message>,
+    reason: String,
+    completion: flume::Sender<ReplaceResult>,
 }
 
 impl ActorIdleGuard {
@@ -66,12 +95,12 @@ impl ActorIdleGuard {
             state.owned_idle(&self.owner).unwrap().committing = true;
             state.owned_idle(&self.owner).unwrap().edit = Some(HistoryEditWork {
                 owner: Arc::clone(&self.owner),
-                action: HistoryEditAction {
+                action: HistoryEditAction::Prepared(PreparedEdit {
                     operation: Box::new(pending),
                     replacement,
                     transaction,
                     completion,
-                },
+                }),
             });
             self.release = false;
             actor.inner.queue.notify();
@@ -108,21 +137,69 @@ impl ActorIdleGuard {
             .await
             .map_err(|_| ActorError::Closed)?
     }
+
+    /// Replaces the reserved idle history with `messages` as a compaction
+    /// that journals `reason`. The runner owns the history, so the guard hands
+    /// the edit to it and releases the reservation once it is applied.
+    pub async fn replace_history(
+        mut self,
+        messages: Vec<Message>,
+        reason: String,
+    ) -> Result<(), ActorError> {
+        let (completion, response) = flume::bounded(1);
+        {
+            let mut state = self.actor.inner.state.lock_unpoisoned();
+            if state.lifecycle != ActorLifecycle::Open {
+                return Err(super::lifecycle_error(state.lifecycle));
+            }
+            let reservation = state
+                .owned_idle(&self.owner)
+                .filter(|reservation| {
+                    !reservation.committing
+                        && reservation.permission.is_none()
+                        && reservation.edit.is_none()
+                })
+                .ok_or(ActorError::Busy)?;
+            reservation.edit = Some(HistoryEditWork {
+                owner: Arc::clone(&self.owner),
+                action: HistoryEditAction::Replace(HistoryReplacement {
+                    messages,
+                    reason,
+                    completion,
+                }),
+            });
+            self.release = false;
+            self.actor.inner.queue.notify();
+        }
+        response
+            .recv_async()
+            .await
+            .map_err(|_| ActorError::Closed)?
+    }
 }
 
 impl HistoryEditWork {
-    pub(super) fn prepared_id(&self) -> u64 {
-        self.action.operation.id
+    pub(super) fn prepared_id(&self) -> Option<u64> {
+        match &self.action {
+            HistoryEditAction::Prepared(edit) => Some(edit.operation.id),
+            HistoryEditAction::Replace(_) => None,
+        }
     }
 
     pub(super) fn fail(self, error: ActorError) {
-        let HistoryEditAction {
-            operation,
-            completion,
-            ..
-        } = self.action;
-        (*operation).fail(error.clone());
-        let _ = completion.send(Err(error));
+        match self.action {
+            HistoryEditAction::Prepared(PreparedEdit {
+                operation,
+                completion,
+                ..
+            }) => {
+                (*operation).fail(error.clone());
+                let _ = completion.send(Err(error));
+            }
+            HistoryEditAction::Replace(HistoryReplacement { completion, .. }) => {
+                let _ = completion.send(Err(error));
+            }
+        }
     }
 
     pub(super) async fn execute(
@@ -136,12 +213,20 @@ impl HistoryEditWork {
             owner: Arc::clone(&self.owner),
             release: true,
         };
-        let HistoryEditAction {
+        let PreparedEdit {
             operation,
             replacement,
             transaction,
             completion,
-        } = self.action;
+        } = match self.action {
+            HistoryEditAction::Prepared(edit) => edit,
+            HistoryEditAction::Replace(replacement) => {
+                let result =
+                    replace(actor, history, replacement.messages, replacement.reason).await;
+                drop(guard);
+                return HistoryEditCompletion::Replaced(replacement.completion, result);
+            }
+        };
         let snapshot = replacement
             .clone()
             .unwrap_or_else(|| (*actor.inner.history.load_full()).clone());
@@ -235,12 +320,33 @@ impl HistoryEditWork {
             (idle, commit, history)
         });
         drop(guard);
-        (completion, result)
+        HistoryEditCompletion::Prepared(completion, Box::new(result))
     }
+}
+
+async fn replace(
+    actor: &AgentActorHandle,
+    history: &mut History,
+    messages: Vec<Message>,
+    reason: String,
+) -> Result<(), ActorError> {
+    let ended = {
+        let _permit = history.publication_permit().await;
+        history
+            .replace_compacted_with_reason(messages, Some(reason))
+            .map_err(|error| ActorError::InvalidConfig(error.to_string()))?
+    };
+    if let Some(ended) = ended
+        && let Some(policy) = &actor.inner.state.lock_unpoisoned().policy
+    {
+        end_conversation_detached(&policy.settings.provider, ended, ConversationEnd::Compacted);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::CompactionOutcome;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -967,7 +1073,7 @@ mod tests {
                     .replace_compacted(history.as_slice().to_vec())
                     .await
                     .unwrap();
-                BackendResult::CompactDone
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
             })
         }
     }

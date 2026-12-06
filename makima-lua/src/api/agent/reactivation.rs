@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use makima_agent::McpSession;
 use makima_agent::actor::{EffectiveAgentConfig, ModeCeiling};
 use makima_agent::agent::PromptSlotSource;
+use makima_agent::agent::request_inputs::RequestInputs;
 use makima_agent::cancel::CancelToken;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::ReactivationError;
@@ -16,7 +17,7 @@ use makima_agent::tools::{
 };
 use makima_providers::{ModelError, ModelSelection, RequestOptions};
 use makima_storage::session_state::{
-    SessionStateView, StoredAgentConfig, StoredAgentRecord, StoredAgentSpec,
+    SessionStateView, StoredAgentConfig, StoredAgentRecord, StoredAgentSpec, StoredForkInputs,
 };
 use mlua::Lua;
 use serde_json::Value;
@@ -40,6 +41,8 @@ pub(super) struct PreparedReactivation {
     pub(super) commit: Arc<Mutex<Option<Value>>>,
     pub(super) warning: Option<String>,
     pub(super) prompt_slots: PromptSlotSource,
+    /// A fork's saved request inputs, re-pinned to current registrations.
+    pub(super) frozen: Option<Arc<RequestInputs>>,
 }
 
 pub(super) async fn prepare(
@@ -144,6 +147,8 @@ pub(super) async fn prepare(
             fast: Some(opts.fast),
         },
         system: Some(spec.system.clone()),
+        replace_system: spec.replace_system,
+        messages: Vec::new(),
         tools: None,
         local_tools: None,
         name: spec.name.clone().unwrap_or_default(),
@@ -154,6 +159,8 @@ pub(super) async fn prepare(
         silent: spec.silent,
         auto_deliver: spec.auto_deliver,
         show: None,
+        temporary: false,
+        compaction: config.compaction.clone(),
     };
     let child = ChildSettings {
         model: config.model.clone(),
@@ -179,7 +186,13 @@ pub(super) async fn prepare(
     if let Some(mcp) = &template.mcp {
         mcp.ready().await;
     }
-    let tools = restore_tools(spec, &mut template)?;
+    let (tools, frozen) = match &spec.fork {
+        Some(fork) => {
+            let (tools, frozen) = restore_fork_tools(spec, fork, &mut template);
+            (tools, Some(frozen))
+        }
+        None => (restore_tools(spec, &mut template)?, None),
+    };
     let prompt_slots = lua
         .app_data_ref::<RequestTx>()
         .map(|requests| {
@@ -201,7 +214,44 @@ pub(super) async fn prepare(
         commit,
         warning,
         prompt_slots,
+        frozen,
     })
+}
+
+/// Resolves each saved schema of a fork to its current registration, which
+/// becomes its new pin. A schema that no longer resolves is dropped, so the
+/// fork no longer sends exactly what its source did.
+fn restore_fork_tools(
+    spec: &StoredAgentSpec,
+    fork: &StoredForkInputs,
+    template: &mut ToolContext,
+) -> (SessionTools, Arc<RequestInputs>) {
+    template.local_tools = Arc::default();
+    template.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &template.registry,
+        &template.local_tools,
+        template.mcp.as_ref(),
+    ));
+    let inputs = RequestInputs::restored(
+        spec.system.clone(),
+        &fork.tools,
+        Arc::clone(&template.turn_bindings),
+        Arc::clone(&template.local_tools),
+        template.mcp.clone(),
+        Arc::clone(&template.provider),
+        Arc::clone(&template.model),
+        template.opts,
+    );
+    let request =
+        RequestTools::assembled(inputs.schemas.clone(), &template.config, &template.model);
+    template.tool_filter = Arc::clone(request.filter());
+    template.request_tools = Some(request.clone());
+    let tools = SessionTools {
+        request,
+        local: HashMap::new(),
+        structured: None,
+    };
+    (tools, Arc::new(inputs))
 }
 
 fn restore_tools(
@@ -308,12 +358,13 @@ mod tests {
     use makima_providers::{ModelInfo, test_util::offline_registry};
     use makima_storage::session_state::{
         SessionStateView, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord,
-        StoredAgentSpec, StoredModeCeiling,
+        StoredAgentSpec, StoredForkInputs, StoredForkTool, StoredModeCeiling, StoredToolDescriptor,
+        StoredToolRoute,
     };
     use mlua::Lua;
     use serde_json::{Value, json};
 
-    use super::{prepare, restore_tools, structured_output};
+    use super::{prepare, restore_fork_tools, restore_tools, structured_output};
     use crate::api::agent::SessionProviderPreparer;
     use crate::api::util::ctx::AgentContext;
 
@@ -329,6 +380,7 @@ mod tests {
         StoredAgentSpec {
             model: Default::default(),
             system: String::new(),
+            replace_system: false,
             tools,
             audience: ToolAudience::MAIN.name().unwrap().into(),
             mcp: true,
@@ -342,6 +394,7 @@ mod tests {
                 tools: None,
             },
             plugin: None,
+            fork: None,
         }
     }
 
@@ -367,6 +420,7 @@ mod tests {
             thinking: None,
             fast: false,
             workflow: false,
+            compaction: None,
             mode: definition.stored_snapshot(&AgentMode::Plan(plan_path.clone())),
             options: Default::default(),
         };
@@ -469,6 +523,63 @@ mod tests {
             Some(TurnToolRoute::Native(_))
         ));
         assert!(template.tool_filter.matches(TOOL));
+    }
+
+    /// Each saved schema of a fork is bound to its current registration; a
+    /// schema whose tool, server or local handler is gone is dropped, and so
+    /// is an attachment, which only its live owner could re-pin.
+    #[test]
+    fn fork_reactivation_drops_unresolved_schemas() {
+        const GONE: &str = "gone_tool";
+        const FROZEN_SYSTEM: &str = "frozen fork system";
+        let mut template = stub_ctx(&AgentMode::Build);
+        template.registry = Arc::new(ToolRegistry::new());
+        template
+            .registry
+            .register(
+                mock_tool(TOOL, ToolAudience::MODEL),
+                ToolSource::Lua {
+                    plugin: TOOL.into(),
+                },
+            )
+            .unwrap();
+        template.mcp = Some(stub_session(&[("server.lookup", SAVED_DESCRIPTION)]).fresh());
+        let saved = |name: &str, route: StoredToolRoute, mcp_server: Option<&str>| StoredForkTool {
+            schema: json!({"name": name, "description": SAVED_DESCRIPTION}),
+            descriptor: StoredToolDescriptor {
+                route,
+                name: name.into(),
+                mcp_server: mcp_server.map(Into::into),
+                attachment: None,
+            },
+        };
+        let kept = vec![
+            saved(TOOL, StoredToolRoute::Native, None),
+            saved(MCP_TOOL, StoredToolRoute::Mcp, Some(SERVER)),
+        ];
+        let fork = StoredForkInputs {
+            tools: [
+                kept.clone(),
+                vec![
+                    saved(GONE, StoredToolRoute::Native, None),
+                    saved(ROOT_LOCAL, StoredToolRoute::Local, None),
+                    saved(TOOL, StoredToolRoute::Attachment, None),
+                ],
+            ]
+            .concat(),
+        };
+        let mut fork_spec = spec(Vec::new(), None);
+        fork_spec.system = FROZEN_SYSTEM.into();
+        let (tools, frozen) = restore_fork_tools(&fork_spec, &fork, &mut template);
+        assert_eq!(frozen.system, FROZEN_SYSTEM);
+        assert_eq!(frozen.stored_tools(), kept);
+        assert_eq!(tools.request.definitions(), &frozen.schemas);
+        assert!(tools.local.is_empty());
+        assert!(matches!(
+            template.resolve_turn_route(TOOL),
+            Some(TurnToolRoute::Native(_))
+        ));
+        assert!(template.tool_filter.matches(MCP_TOOL) && !template.tool_filter.matches(GONE));
     }
 
     #[test_case::test_case(ToolAudience::empty(); "private")]

@@ -346,6 +346,7 @@ mod tests {
         TrustedTarget, command,
     };
     use arc_swap::ArcSwapOption;
+    use makima_agent::CompactionOutcome;
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
         ActorBackend, AgentInput, AgentManagerHandle, BackendResult, ControlWork, TurnContext,
@@ -388,7 +389,9 @@ mod tests {
             _: TurnContext,
             _: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::CompactDone })
+            Box::pin(async {
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+            })
         }
     }
 

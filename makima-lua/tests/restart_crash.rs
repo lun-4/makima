@@ -72,6 +72,18 @@ local function remember(ids, agent, ticket, interrupted)
         agent = agent:id(), turn = ticket:id(), interrupted = interrupted,
     }
 end
+makima.compaction.register("restart_probe", function(agent, ctx, opts)
+    local helper = assert(makima.agent.spawn(ctx, {
+        inherit_provider = true, tools = {}, mcp = false, temporary = true,
+        messages = assert(agent:history(ctx)),
+    }))
+    local result = assert(assert(helper:send(ctx, opts.instructions, { when = "idle" })):wait(ctx))
+    assert(agent:replace_history(ctx, { { role = "user", content = { { type = "text", text = result.text } } } }))
+end)
+makima.compaction.register("restart_checkpoint", function(agent, ctx)
+    if restart_fail_compaction then error("restart compaction failed") end
+    assert(agent:replace_history(ctx, { { role = "user", content = { { type = "text", text = "restart checkpoint" } } } }))
+end)
 makima.api.register_tool({
     name = "crash_spawn", description = "spawn a child whose result starts a continuation",
     schema = { type = "object", properties = {} },
@@ -110,13 +122,29 @@ makima.api.register_command({
             local ids = { turns = {}, tool_calls = 0 }
             local child = assert(makima.agent.spawn(ctx, {
                 inherit_provider = true, mcp = false, auto_deliver = false,
-                audience = "general_sub",
+                audience = "general_sub", compaction = "restart_probe",
             }))
             ids.parent = child:id()
             if action == "task_parent" then
                 remember(ids, child, assert(child:send(ctx, "parent waiting for disk-backed task", { when = "idle" })), true)
             end
             write(ids)
+        elseif action == "checkpoint_parent" then
+            local child = assert(makima.agent.spawn(ctx, {
+                inherit_provider = true, tools = {}, mcp = false, auto_deliver = false,
+                compaction = "restart_checkpoint",
+            }))
+            write({ turns = {}, tool_calls = 0, parent = child:id() })
+        elseif action == "fail_compaction" then
+            restart_fail_compaction = true
+        elseif action == "send_failed" or action == "send_ok" then
+            local parent = assert(makima.agent.get(ctx, read().parent))
+            local result = assert(assert(parent:send(ctx, "restart next prompt", { when = "idle" })):wait(ctx))
+            if action == "send_failed" then
+                assert(result.status == "failed" and result.error.kind == "compaction", makima.json.encode(result))
+            else
+                assert(result.status == "completed", makima.json.encode(result))
+            end
         elseif action == "wait_parent" then
             local ids = read()
             local parent = assert(makima.agent.get(ctx, ids.parent))
@@ -1162,5 +1190,213 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
     assert!(matches!(
         smol::block_on(common::bounded(ticket.wait())),
         TurnOutcome::Completed { .. }
+    ));
+}
+
+const MEASURED_CONTEXT: u32 = 170_000;
+const RESTART_CHECKPOINT: &str = "restart checkpoint";
+const NEXT_PROMPT: &str = "restart next prompt";
+const MEASURED_PROMPT: &str = "restart measured prompt";
+const OVERSIZED_MARKER: &str = "oversized final reply";
+/// Estimated over the default model's threshold on its own.
+const OVERSIZED_CHARS: usize = 700_000;
+
+fn open_checkpoint_host(tmp: &std::path::Path) -> (RestartHost, flume::Receiver<Request>, AgentId) {
+    let state = StateDir::from_path(tmp.into());
+    let mut session = TestSession::new(&common::default_model().spec(), tmp.to_str().unwrap());
+    session.save(&state).unwrap();
+    let fs = Arc::new(InMemoryFs::new());
+    fs.seed(
+        &tmp.join("plugins").join(format!("{PLUGIN}.lua")),
+        SOURCE
+            .replace("__IDS_PATH__", &json!(tmp.join(IDS)).to_string())
+            .into_bytes(),
+    );
+    let (send, requests) = flume::unbounded();
+    let host = RestartHost::open_with_provider(
+        tmp,
+        session.id,
+        fs,
+        vec![PLUGIN.into()],
+        Arc::new(GatedProvider {
+            requests: send,
+            calls: AtomicUsize::new(0),
+            first_stream_drop: None,
+        }),
+    );
+    command(&host, "checkpoint_parent");
+    let child = ids(&host)["parent"].as_str().unwrap().parse().unwrap();
+    (host, requests, child)
+}
+
+fn start_command(host: &RestartHost, action: &str) -> flume::Receiver<Result<(), String>> {
+    run_command(
+        &host.host.command_registry(),
+        &format!("{COMMAND} {action}"),
+        0,
+        Some(host.root.clone()),
+    )
+}
+
+fn finish_command(finished: flume::Receiver<Result<(), String>>, action: &str) {
+    assert_eq!(
+        smol::block_on(common::bounded_at(action, finished.recv_async())).unwrap(),
+        Ok(())
+    );
+}
+
+fn measured_turn(
+    host: &RestartHost,
+    requests: &flume::Receiver<Request>,
+    child: AgentId,
+    reply: StreamResponse,
+) -> TurnOutcome {
+    let ticket = host
+        .manager
+        .actor(child)
+        .unwrap()
+        .admit_turn(
+            AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),
+            None,
+            MEASURED_PROMPT.into(),
+        )
+        .unwrap();
+    request(requests, "measured turn")
+        .reply
+        .send(reply)
+        .unwrap();
+    smol::block_on(common::bounded_at("measured turn", ticket.wait()))
+}
+
+/// Whether the journal holds a terminal record for {turn}.
+fn has_terminal(journal: &[u8], turn: TurnId) -> bool {
+    fn find(value: &Value, turn: &Value) -> bool {
+        match value {
+            Value::Object(map) => {
+                (map.get("kind") == Some(&json!("turn")) && map.get("turn") == Some(turn))
+                    || map.values().any(|value| find(value, turn))
+            }
+            Value::Array(values) => values.iter().any(|value| find(value, turn)),
+            _ => false,
+        }
+    }
+    let turn = json!(turn);
+    journal
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .any(|record| find(&record, &turn))
+}
+
+/// A provider-measured size over the threshold, with a message estimate
+/// under it, survives a failed compaction before the next turn and a
+/// resume: the failed turn sends nothing and its input goes to the history
+/// once, where the restart finds it; the measurement still covers what it
+/// measured, so the first turn after the restart compacts before its
+/// request.
+#[test]
+fn measured_context_survives_failed_compaction_and_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, requests, child) = open_checkpoint_host(tmp.path());
+    let mut reply = common::canned_reply(REPLY);
+    reply.usage.input = MEASURED_CONTEXT;
+    let outcome = measured_turn(&host, &requests, child, reply);
+    assert!(matches!(
+        outcome,
+        TurnOutcome::Completed {
+            context_size: MEASURED_CONTEXT,
+            measured_tip: Some(_),
+            ..
+        }
+    ));
+    command(&host, "fail_compaction");
+    command(&host, "send_failed");
+    assert!(requests.is_empty());
+    let measured = |host: &RestartHost| {
+        host.manager.journal().snapshot().fold().unwrap().scopes[&Some(child)]
+            .last_measurement
+            .map(|measurement| measurement.context_size)
+    };
+    assert_eq!(measured(&host), Some(MEASURED_CONTEXT));
+
+    let failed_input = |host: &RestartHost| {
+        let history = host.manager.full_history(child, false).unwrap();
+        let kept = history
+            .iter()
+            .filter(|message| {
+                message
+                    .first_text_content()
+                    .is_some_and(|text| text.contains(NEXT_PROMPT))
+            })
+            .count();
+        (
+            kept,
+            history
+                .last()
+                .and_then(|last| last.first_text_content().map(str::to_owned)),
+        )
+    };
+    assert_eq!(failed_input(&host), (1, Some(NEXT_PROMPT.to_owned())));
+
+    let host = host.restart_host(tmp.path());
+    assert_eq!(measured(&host), Some(MEASURED_CONTEXT));
+    assert_eq!(failed_input(&host), (1, Some(NEXT_PROMPT.to_owned())));
+    let finished = start_command(&host, "send_ok");
+    let next = request(&requests, "first request after resume");
+    assert!(contains(&next, RESTART_CHECKPOINT) && contains(&next, NEXT_PROMPT));
+    assert!(!contains(&next, REPLY) && !contains(&next, MEASURED_PROMPT));
+    next.reply.send(common::canned_reply(REPLY)).unwrap();
+    finish_command(finished, "send_ok");
+    assert!(requests.is_empty());
+}
+
+/// A crash after the final reply is journaled but before its outcome is
+/// leaves no measurement; the restored turn estimates its history over the
+/// threshold and compacts before its first request.
+#[test]
+fn crash_before_settlement_compacts_before_first_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, requests, child) = open_checkpoint_host(tmp.path());
+    let actor = host.manager.actor(child).unwrap();
+    let (retired, release) = actor.pause_after_next_finalization_retire();
+    let ticket = actor
+        .admit_turn(
+            AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),
+            None,
+            MEASURED_PROMPT.into(),
+        )
+        .unwrap();
+    let oversized = format!("{OVERSIZED_MARKER} {}", "x".repeat(OVERSIZED_CHARS));
+    request(&requests, "turn before crash")
+        .reply
+        .send(common::canned_reply(&oversized))
+        .unwrap();
+    retired.recv_timeout(RESTORED_REQUEST_TIMEOUT).unwrap();
+    let published = host.capture_journal(tmp.path());
+    assert!(
+        published
+            .windows(OVERSIZED_MARKER.len())
+            .any(|window| window == OVERSIZED_MARKER.as_bytes())
+    );
+    assert!(!has_terminal(&published, ticket.turn_id()));
+    release.send(()).unwrap();
+    drop(actor);
+    let host = host.restart_from(tmp.path(), published);
+    let resumed = restored_request(&host, &requests, "first request after crash");
+    assert!(contains(&resumed, RESTART_CHECKPOINT));
+    assert!(!contains(&resumed, OVERSIZED_MARKER));
+    resumed.reply.send(common::canned_reply(REPLY)).unwrap();
+    let restored = host
+        .manager
+        .actor(child)
+        .unwrap()
+        .turn_ticket(ticket.turn_id())
+        .unwrap();
+    assert!(matches!(
+        smol::block_on(common::bounded(restored.wait())),
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(has_terminal(
+        &host.capture_journal(tmp.path()),
+        ticket.turn_id()
     ));
 }

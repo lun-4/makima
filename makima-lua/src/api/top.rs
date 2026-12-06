@@ -18,6 +18,9 @@ use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{DeferQueue, DeferredCallback};
 
+const HOST_NOTICE_SOURCE: &str = "makima";
+const WARN_LEVEL: &str = "warn";
+
 /// The one `makima.notify` override for the whole process. `create_makima_global`
 /// runs per plugin load, so an override stored on the `makima` table itself would
 /// only ever reach the plugin that installed it. The owner's name rides along
@@ -142,6 +145,37 @@ fn notify(
         Some(t) => t.get::<Option<String>>("title")?,
         None => None,
     };
+    deliver_notice(lua, tx.as_ref(), &plugin, msg, level, title, opts)
+}
+
+/// A host notice, delivered like `makima.notify` from the host itself.
+pub(crate) fn warn_host(lua: &Lua, msg: String) {
+    tracing::warn!("{msg}");
+    let tx = lua
+        .app_data_ref::<flume::Sender<UiAction>>()
+        .map(|tx| tx.clone());
+    if let Err(error) = deliver_notice(
+        lua,
+        tx.as_ref(),
+        HOST_NOTICE_SOURCE,
+        msg,
+        Some(WARN_LEVEL.into()),
+        None,
+        None,
+    ) {
+        tracing::warn!(%error, "host notice failed");
+    }
+}
+
+fn deliver_notice(
+    lua: &Lua,
+    tx: Option<&flume::Sender<UiAction>>,
+    plugin: &str,
+    msg: String,
+    level: Option<String>,
+    title: Option<String>,
+    opts: Option<Table>,
+) -> LuaResult<()> {
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
         let guard = locked(&slot);
         let (plugin, key) = guard.as_ref()?;
@@ -167,7 +201,7 @@ fn notify(
         Some(title) => format!("{title}: {msg}"),
         None => msg,
     };
-    if ui_send(tx.as_ref(), UiAction::Flash(text.clone())).is_err() {
+    if ui_send(tx, UiAction::Flash(text.clone())).is_err() {
         tracing::info!(plugin = %plugin, level = level.as_deref(), "{text}");
     }
     Ok(())

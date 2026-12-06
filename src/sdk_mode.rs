@@ -3045,6 +3045,7 @@ mod tests {
                 thinking: None,
                 fast: true,
                 workflow: false,
+                compaction: None,
                 mode: modes
                     .get(&ModeId::Build)
                     .unwrap()
@@ -3132,6 +3133,7 @@ mod tests {
             thinking: Some(StoredThinking::Off),
             fast: true,
             workflow: true,
+            compaction: None,
             mode: mode.stored_snapshot(&AgentMode::Custom(mode.id.clone())),
             options: BTreeMap::from([(FORK_OPTION.into(), FORK_VALUE.into())]),
         };
@@ -3589,6 +3591,7 @@ mod tests {
                 thinking: None,
                 fast: false,
                 workflow: false,
+                compaction: None,
                 mode: ModeRegistry::builtin()
                     .current(&AgentMode::Build)
                     .stored_snapshot(&AgentMode::Build),

@@ -57,10 +57,15 @@ mod tests;
 pub use actor_error::ActorError;
 pub use inbox::{PendingQueueEntry, PendingSubmission, SubmissionId};
 pub use queue::{ActorQueue, InterruptQueue, QueueProjection};
-pub use tickets::{TurnOrigin, TurnOutput, TurnProvenance, TurnResult, TurnTicket};
+pub use tickets::{
+    CompactionHandle, TurnOrigin, TurnOutput, TurnProvenance, TurnResult, TurnTicket,
+};
 
 const TERMINAL_CHECKPOINT_PANICKED: &str = "terminal checkpoint callback panicked";
 const ADMISSION_PREPARATION_PANICKED: &str = "admission preparation panicked";
+const REQUEST_ASSEMBLY_UNSUPPORTED: &str = "this agent cannot assemble a request outside a turn";
+const REQUEST_ASSEMBLY_NO_POLICY: &str =
+    "this agent has no committed configuration to assemble under";
 
 #[cfg(any(test, feature = "test-util"))]
 const QUIESCENCE_BARRIER_ROUNDS: usize = 128;
@@ -152,22 +157,45 @@ pub enum ActorEvent {
         settled: Option<ActorWorkIdentity>,
     },
     Config(ConfigCommit),
-    /// An idle compaction ended. Compaction inside a turn ends with the turn.
-    CompactionEnd(CompactionStatus),
+    /// A compaction settled, idle or inside a turn. Emitted once per compaction.
+    CompactionDone {
+        status: CompactionStatus,
+        context_size: Option<u32>,
+        error: Option<String>,
+    },
     Close {
         agent_id: AgentId,
         lifecycle: ActorLifecycle,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactionStatus {
-    Completed,
-    Failed,
-    Cancelled,
-}
+pub use crate::agent::compaction::CompactionStatus;
 
 pub(crate) use types::ManagedTurnAdmission;
+
+/// Settles the compactions a turn runs, through the actor that admitted it.
+#[derive(Clone)]
+pub struct CompactionSettler(Arc<ActorInner>);
+
+impl CompactionSettler {
+    /// Settles {op} (or an anonymous compaction), charging its spend to the
+    /// turn's {ledger} and reporting on the turn's {events}.
+    pub fn settle(
+        &self,
+        op: Option<MakimaId>,
+        report: CompactionReport,
+        events: &EventSender,
+        ledger: &RunLedger,
+    ) {
+        self.0.state.lock_unpoisoned().settle_compaction(
+            &self.0,
+            op,
+            report,
+            Some(events),
+            Some(ledger),
+        );
+    }
+}
 pub use types::{
     ActorBackend, ActorLifecycle, ActorSnapshot, ActorStatus, AdmissionPreparation, BackendResult,
     CompletionPolicy, ControlWork, EffectiveAgentConfig, PreparedReadiness, TerminalCheckpoint,
@@ -187,7 +215,9 @@ use futures_lite::FutureExt;
 use makima_providers::{Message, TokenUsage};
 use tracing::info;
 
+use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::agent::isolated_turn::{IsolatedPrompt, IsolatedSnapshot, IsolatedTurnError};
+use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{TurnAdmissionSnapshot, resolve_prompt_inputs};
 use crate::cancel::{CancelToken, PublicationGuard, ReasonedCancelToken, ReasonedCancelTrigger};
 use crate::context::ContextPolicy;
@@ -199,15 +229,18 @@ use crate::state::StateAccess;
 use crate::tools::ToolActivation;
 use crate::tools::offload::OffloadStore;
 use crate::types::{
-    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, EventSender, TurnCancellationReason,
-    TurnId, TurnOutcome,
+    ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, EventSender, RunLedger,
+    TurnCancellationReason, TurnId, TurnOutcome,
 };
 use crate::{
-    AgentInput, AgentMode, CancelTrigger, History, HistorySnapshot, ModeDef, RunSettings,
-    SharedMessages,
+    AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot, ModeDef,
+    RunSettings, SharedMessages,
 };
+use makima_storage::conversation::ConversationState;
 use makima_storage::id::MakimaId;
-use makima_storage::session_state::{MAX_STORED_TURN_RESULTS, StateChange, StoredJoinedInput};
+use makima_storage::session_state::{
+    ContextMeasurement, MAX_STORED_TURN_RESULTS, StateChange, StoredJoinedInput,
+};
 
 /// One scheduler operation. Every admitted turn settles into one outcome;
 /// controls and compaction do not produce turn outcomes.
@@ -286,23 +319,36 @@ pub(crate) struct ActorInner {
     pub(crate) completion_policy: types::CompletionPolicy,
     offload: Option<Arc<OffloadStore>>,
     admission_preparation: Option<AdmissionPreparation>,
+    request_assembler: Option<RequestAssembler>,
     prepared_readiness: Option<PreparedReadiness>,
     context_event_sender: Option<EventSender>,
+    /// The provider measurement of the last turn whose final reply ended the
+    /// history, handed to the next turn's check before it takes its input.
+    pub(crate) measurement: Mutex<Option<ContextMeasurement>>,
     #[cfg(test)]
     pub(crate) after_pop: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
     #[cfg(test)]
     after_close_cut: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
     #[cfg(test)]
     after_work_execution: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
-    #[cfg(test)]
-    pub(crate) after_finalization_retire: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
+    #[cfg(any(test, feature = "test-util"))]
+    after_finalization_retire: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
     #[cfg(test)]
     before_snapshot_state: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
+    /// Runs once, right after a turn's inbox handed out its instructions.
+    #[cfg(test)]
+    pub(super) after_instruction_take: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     stale_preparation: Mutex<Option<flume::Sender<()>>>,
 }
 
 impl ActorInner {
+    fn is_temporary(&self) -> bool {
+        self.managed_admission
+            .as_ref()
+            .is_some_and(|managed| managed.temporary)
+    }
+
     fn context_journal(&self) -> Option<(Arc<SessionJournal>, JournalIncarnation)> {
         self.journal
             .clone()
@@ -565,7 +611,7 @@ impl ActorInner {
 
     /// Must not hold the state lock.
     pub(crate) fn settle_compacts(&self, ids: impl IntoIterator<Item = MakimaId>) {
-        self.settle_drained_compacts(&self.state.lock_unpoisoned(), ids);
+        self.settle_drained_compacts(&mut self.state.lock_unpoisoned(), ids);
     }
 
     /// Records that queued compacts left the queue without running. A
@@ -573,7 +619,21 @@ impl ActorInner {
     /// hold the state lock under which the work was removed, so a removal
     /// made before suspension is always settled. The work is already gone,
     /// so a failed write only warns and the request may return after restart.
-    fn settle_drained_compacts(&self, state: &ActorState, ids: impl IntoIterator<Item = MakimaId>) {
+    fn settle_drained_compacts(
+        &self,
+        state: &mut ActorState,
+        ids: impl IntoIterator<Item = MakimaId>,
+    ) {
+        let ids: Vec<MakimaId> = ids.into_iter().collect();
+        for &id in &ids {
+            state.settle_compaction(
+                self,
+                Some(id),
+                CompactionReport::unrun(CompactionOutcome::Cancelled),
+                None,
+                None,
+            );
+        }
         if state.suspended {
             return;
         }
@@ -640,6 +700,14 @@ impl ProcessingWork {
     }
 }
 
+/// A queued `/compact` the running turn took over, still reachable by its
+/// own run correlation until it settles.
+pub(crate) struct ExtractedCompaction {
+    pub(crate) journal_id: MakimaId,
+    pub(crate) correlation: String,
+    pub(crate) trigger: CancelTrigger,
+}
+
 /// Lifecycle, run status, retained totals, and the active turn's
 /// cancellation wiring. One lock keeps admission/close and snapshots of
 /// lifecycle, status, queue, and latest outcome consistent.
@@ -678,11 +746,14 @@ pub(crate) struct ActorState {
     pub(crate) processing: Option<ProcessingWork>,
     idle: Option<IdleReservation>,
     pub(crate) cancelled_correlations: HashMap<String, TurnCancellationReason>,
+    pub(crate) extracted_compaction: Option<ExtractedCompaction>,
     pub(crate) cancellation_generation: u64,
     pub(crate) policy_generation: u64,
     pub(crate) policy: Option<Arc<EffectiveAgentConfig>>,
     pub(crate) latest: Option<TurnOutcome>,
     latest_history_turn: Option<(TurnId, u64, usize)>,
+    /// History `(epoch, length)` when the running turn started, before its input.
+    turn_base: Option<(u64, usize)>,
     retained_order: VecDeque<TurnId>,
     presentation: u64,
     usage: TokenUsage,
@@ -696,6 +767,8 @@ pub(crate) struct ActorState {
     graph_observers: Vec<(AgentId, flume::Sender<(AgentId, ActorEvent)>)>,
     next_operation_id: u64,
     next_submission_id: u64,
+    /// Handles of queued and running compactions, by journal id, until they settle.
+    compactions: HashMap<MakimaId, CompactionHandle>,
     /// Identity of the work that settled most recently, published with the
     /// idle notification so a frontend can fence the settlement against the
     /// presentation that actually produced it.
@@ -965,20 +1038,25 @@ fn drive_operations(inner: &Arc<ActorInner>, state: &mut ActorState) {
                         .as_ref()
                         .and_then(|prompt| prompt.context_update())
                     {
-                        let (journal, incarnation) = inner.context_journal().ok_or_else(|| {
-                            ActorError::InvalidConfig(
-                                "context update requires a session journal".into(),
-                            )
-                        })?;
-                        journal
-                            .commit_for(
-                                incarnation,
-                                JournalCommit {
-                                    context_updates: vec![update.clone()],
-                                    ..Default::default()
-                                },
-                            )
-                            .map_err(|error| ActorError::HistoryCheckpoint(error.to_string()))?;
+                        if !inner.is_temporary() {
+                            let (journal, incarnation) =
+                                inner.context_journal().ok_or_else(|| {
+                                    ActorError::InvalidConfig(
+                                        "context update requires a session journal".into(),
+                                    )
+                                })?;
+                            journal
+                                .commit_for(
+                                    incarnation,
+                                    JournalCommit {
+                                        context_updates: vec![update.clone()],
+                                        ..Default::default()
+                                    },
+                                )
+                                .map_err(|error| {
+                                    ActorError::HistoryCheckpoint(error.to_string())
+                                })?;
+                        }
                         let sender = inner.context_event_sender.as_ref().or(match &work {
                             ActorOperation::Turn { event_sender, .. } => event_sender.as_ref(),
                             _ => None,
@@ -1205,16 +1283,90 @@ impl ActorState {
         self.presentation
     }
 
-    fn push_compact(&mut self, run_id: u64, instructions: Option<String>, journal_id: MakimaId) {
-        self.next_operation_id = self.next_operation_id.wrapping_add(1);
+    fn push_compact(
+        &mut self,
+        run_id: u64,
+        instructions: Option<String>,
+        journal_id: MakimaId,
+    ) -> CompactionHandle {
+        let handle = self.register_compaction(run_id, journal_id);
         let presentation_id = self.reserve_presentation(0);
         self.operations.push_back(ActorOperation::Compact {
-            id: self.next_operation_id,
+            id: handle.operation_id(),
             run_id,
             instructions,
             presentation_id,
             journal_id,
         });
+        handle
+    }
+
+    fn register_compaction(&mut self, run_id: u64, journal_id: MakimaId) -> CompactionHandle {
+        self.next_operation_id = self.next_operation_id.wrapping_add(1);
+        let handle = CompactionHandle::new(self.next_operation_id, run_id);
+        self.compactions.insert(journal_id, handle.clone());
+        handle
+    }
+
+    /// The only place a compaction settles: it charges the compaction's spend
+    /// to {ledger} (the actor's cumulative usage without one), emits the one
+    /// `CompactionDone`, and resolves the handle of {op}. An {op} that already
+    /// settled is ignored; `None` settles a compaction no handle waits for.
+    pub(super) fn settle_compaction(
+        &mut self,
+        inner: &ActorInner,
+        op: Option<MakimaId>,
+        report: CompactionReport,
+        events: Option<&EventSender>,
+        ledger: Option<&RunLedger>,
+    ) {
+        self.extracted_compaction
+            .take_if(|extracted| Some(extracted.journal_id) == op);
+        let handle = match op {
+            Some(op) => match self.compactions.remove(&op) {
+                Some(handle) => Some(handle),
+                None => return,
+            },
+            None => None,
+        };
+        let totals = report.usage.totals();
+        match ledger {
+            Some(ledger) => ledger.add(totals.usage, totals.cost, totals.list_cost),
+            // No turn stores this spend, so the agent's record keeps it for
+            // reactivation.
+            None => {
+                self.usage += totals.usage;
+                if totals.usage != TokenUsage::default()
+                    && let Some(journal) = &inner.journal
+                    && let Err(error) =
+                        journal.record_agent_usage(inner.agent_id, totals.usage, totals.cost)
+                {
+                    tracing::warn!(%error, agent_id = %inner.agent_id, "compaction spend could not be journaled");
+                }
+            }
+        }
+        let status = report.outcome.status();
+        let context_size = report.outcome.context_size();
+        let error = match &report.outcome {
+            CompactionOutcome::Failed { message } => Some(message.clone()),
+            _ => None,
+        };
+        info!(agent_id = %inner.agent_id, ?status, context_size, error, "compaction settled");
+        self.emit(ActorEvent::CompactionDone {
+            status,
+            context_size,
+            error: error.clone(),
+        });
+        if let Some(events) = events.or(inner.context_event_sender.as_ref()) {
+            let _ = events.send(AgentEvent::CompactionDone {
+                status,
+                context_size,
+                error,
+            });
+        }
+        if let Some(handle) = handle {
+            handle.resolve(report.outcome);
+        }
     }
 
     /// Uses the presentation the frontend already holds, or allocates one.
@@ -1391,11 +1543,13 @@ impl ActorState {
             processing: None,
             idle: None,
             cancelled_correlations: HashMap::new(),
+            extracted_compaction: None,
             cancellation_generation: 0,
             policy_generation: 0,
             policy,
             latest: None,
             latest_history_turn: None,
+            turn_base: None,
             retained_order: VecDeque::new(),
             presentation: 0,
             usage: TokenUsage::default(),
@@ -1409,6 +1563,7 @@ impl ActorState {
             graph_observers: Vec::new(),
             next_operation_id: 0,
             next_submission_id: 0,
+            compactions: HashMap::new(),
             settled: None,
         }
     }
@@ -1649,6 +1804,18 @@ fn retire_and_publish(
         .as_ref()
         .filter(|_| deliver)
         .map(|sender| sender.with_identity_of(sender.identity().or(Some(admission.work))));
+    if let TurnOutcome::Completed {
+        measured_tip: Some(measured),
+        context_size,
+        ..
+    } = &outcome
+    {
+        *inner.measurement.lock_unpoisoned() = Some(ContextMeasurement {
+            tip: measured.tip,
+            request: measured.request,
+            context_size: *context_size,
+        });
+    }
     let mut outcome = outcome;
     if let Some(ticket) = retire_turn(
         inner,
@@ -1658,7 +1825,7 @@ fn retire_and_publish(
         settle_runner,
         history_ready,
     ) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if let Some((retired, release)) = inner.after_finalization_retire.lock_unpoisoned().take() {
             let _ = retired.send(());
             let _ = release.recv();
@@ -1734,6 +1901,53 @@ fn retire_and_publish(
             publish_terminal(inner, turn_id, outcome, ticket, sender);
         }
     }
+}
+
+/// The request {inner}'s next turn would send, assembled under its committed
+/// policy without admitting a turn, and under {managed_turn} when a
+/// standalone compaction holds one. Context updates the admission computes
+/// are discarded.
+pub(crate) async fn assemble_request_inputs(
+    inner: &Arc<ActorInner>,
+    managed_turn: Option<CurrentManagedTurn>,
+) -> Result<RequestInputs, ActorError> {
+    let unsupported = || ActorError::InvalidConfig(REQUEST_ASSEMBLY_UNSUPPORTED.into());
+    let assembler = inner.request_assembler.clone().ok_or_else(unsupported)?;
+    let prepare = inner
+        .admission_preparation
+        .clone()
+        .ok_or_else(unsupported)?;
+    let policy = inner
+        .state
+        .lock_unpoisoned()
+        .policy
+        .clone()
+        .ok_or_else(|| ActorError::InvalidConfig(REQUEST_ASSEMBLY_NO_POLICY.into()))?;
+    let access = inner
+        .context_journal()
+        .map(|(journal, _)| journal.state_access(inner.agent_id, None));
+    let candidate = Arc::clone(&policy);
+    let mut admission = smol::unblock(move || {
+        let mut snapshot = prepare(
+            &crate::AgentInput::new(String::new(), Vec::new()),
+            Some(&candidate),
+        );
+        if let Some(mode_def) = &candidate.mode_def {
+            snapshot.mode_def = Some(Arc::new(mode_def.clone()));
+        }
+        snapshot
+    })
+    .await;
+    ActorInner::bind_prompt_context(&mut admission, access)?;
+    let admission = resolve_prompt_inputs(admission, false, ContextPolicy::Admission).await?;
+    assembler(RequestAssembly {
+        agent_id: inner.agent_id,
+        policy,
+        admission,
+        managed_turn,
+    })
+    .await
+    .map_err(|error| ActorError::InvalidConfig(error.to_string()))
 }
 
 fn replace_terminal_outcome(
@@ -1896,8 +2110,42 @@ impl<'a> ActorHistory<'a> {
         &mut self,
         messages: Vec<Message>,
     ) -> Result<Option<Arc<str>>, HistoryMutationError> {
+        self.replace_compacted_with_reason(messages, None).await
+    }
+
+    pub async fn replace_compacted_with_reason(
+        &mut self,
+        messages: Vec<Message>,
+        reason: Option<String>,
+    ) -> Result<Option<Arc<str>>, HistoryMutationError> {
         let _permit = self.permit().await;
-        self.history.replace_compacted(messages)
+        self.history.replace_compacted_with_reason(messages, reason)
+    }
+
+    /// Commits the compaction unless {cancel} fires first, including while
+    /// the publication permit is awaited. The commit holds the token's
+    /// publication gate, so a cancel either lands before it and prevents it
+    /// or waits for it. `None` means it was cancelled.
+    pub async fn replace_compacted_unless_cancelled(
+        &mut self,
+        messages: Vec<Message>,
+        reason: Option<String>,
+        cancel: &CancelToken,
+    ) -> Option<Result<Option<Arc<str>>, HistoryMutationError>> {
+        let _permit = cancel.race(self.permit()).await.ok()?;
+        let history = &mut *self.history;
+        CancelToken::with_effect(&[cancel], || {
+            history.replace_compacted_with_reason(messages, reason)
+        })
+    }
+
+    pub async fn restore_compacted(
+        &mut self,
+        snapshot: HistorySnapshot,
+        conversation: ConversationState,
+    ) {
+        let _permit = self.permit().await;
+        self.history.restore_compacted(snapshot, conversation);
     }
 
     pub async fn sanitize_cancelled(&mut self, rollback_len: usize) {
@@ -1973,6 +2221,7 @@ pub struct ActorRestoration {
     pub delivery_seen: Vec<TurnId>,
     pub usage: TokenUsage,
     pub generation: u64,
+    pub measurement: Option<ContextMeasurement>,
 }
 
 #[derive(Clone)]
@@ -2084,6 +2333,7 @@ impl AgentActorHandle {
         });
         let runtime_journal = managed_admission
             .as_ref()
+            .filter(|managed| !managed.temporary)
             .and_then(|managed| managed.manager.upgrade())
             .map(|manager| Arc::clone(&manager.journal));
         let journal = runtime_journal
@@ -2161,21 +2411,29 @@ impl AgentActorHandle {
             mode_ceiling,
             offload: backend.offload_store(),
             admission_preparation,
+            request_assembler: backend.request_assembler(),
             prepared_readiness: backend.prepared_readiness(),
             context_event_sender: backend.context_event_sender(),
             terminal_checkpoint: backend.terminal_checkpoint(),
             persist_turn_results: backend.persist_turn_results(),
             hold_input_after_failure: backend.hold_input_after_failure(),
+            measurement: Mutex::new(
+                restoration
+                    .as_ref()
+                    .and_then(|restoration| restoration.measurement),
+            ),
             #[cfg(test)]
             after_pop: Mutex::new(None),
             #[cfg(test)]
             after_close_cut: Mutex::new(None),
             #[cfg(test)]
             after_work_execution: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             after_finalization_retire: Mutex::new(None),
             #[cfg(test)]
             before_snapshot_state: Mutex::new(None),
+            #[cfg(test)]
+            after_instruction_take: Mutex::new(None),
             #[cfg(test)]
             stale_preparation: Mutex::new(None),
         });
@@ -2501,7 +2759,7 @@ impl AgentActorHandle {
             .and_then(|processing| processing.turn_id)
             .or(match state.status {
                 ActorStatus::Running(id) => Some(id),
-                ActorStatus::Idle => None,
+                ActorStatus::Idle | ActorStatus::Compacting(_) => None,
             });
         if let Some(processing) = &mut state.processing
             && processing.turn_id.is_some()
@@ -2518,7 +2776,10 @@ impl AgentActorHandle {
             ActorOperation::Prepared(pending) => pending.turn.is_none(),
             _ => true,
         });
-        if let Some(active) = turn_id.and_then(|_| state.active.take()) {
+        let compacting = matches!(state.status, ActorStatus::Compacting(_));
+        if (turn_id.is_some() || compacting)
+            && let Some(active) = state.active.take()
+        {
             active.fire(TurnCancellationReason::User);
         }
         let drained = self.inner.queue.drain_except(|work| {
@@ -2624,8 +2885,11 @@ impl AgentActorHandle {
             tracing::warn!(%error, agent_id = %self.inner.agent_id, operation_id, "queued compact removal could not be journaled");
             return None;
         }
+        let cancelled = CompactionReport::unrun(CompactionOutcome::Cancelled);
         let Some((index, _)) = deferred else {
-            return self.inner.queue.remove_compact(operation_id);
+            let removed = self.inner.queue.remove_compact(operation_id);
+            state.settle_compaction(&self.inner, Some(journal_id), cancelled, None, None);
+            return removed;
         };
         let Some(ActorOperation::Compact {
             run_id,
@@ -2635,12 +2899,22 @@ impl AgentActorHandle {
         else {
             return None;
         };
+        state.settle_compaction(&self.inner, Some(journal_id), cancelled, None, None);
         drive_operations(&self.inner, &mut state);
         Some(PendingQueueEntry::Compact {
             operation_id,
             run_id,
             instructions,
         })
+    }
+
+    /// Cancels the compaction {handle} waits for, whether it is queued or
+    /// running. Its handle resolves `cancelled` unless it already settled.
+    pub fn cancel_compaction(&self, handle: &CompactionHandle) {
+        self.cancel_correlation(
+            &run_correlation(handle.run_id()),
+            TurnCancellationReason::User,
+        );
     }
 
     pub(crate) fn record_preamble(&self, message: String) -> Result<(), ActorError> {
@@ -2925,8 +3199,17 @@ impl AgentActorHandle {
         (entered_rx, release_tx)
     }
 
+    /// Runs {probe} once, right after a turn's inbox next hands out its
+    /// instructions and before anything else touches the actor.
     #[cfg(test)]
-    fn pause_after_next_finalization_retire(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
+    pub(crate) fn after_next_instruction_take(&self, probe: Box<dyn FnOnce() + Send>) {
+        *self.inner.after_instruction_take.lock_unpoisoned() = Some(probe);
+    }
+
+    /// Pauses the next turn finalization after its final observation is
+    /// published and before its terminal outcome is recorded.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn pause_after_next_finalization_retire(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
         let (retired_tx, retired_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         *self.inner.after_finalization_retire.lock_unpoisoned() = Some((retired_tx, release_rx));
@@ -3012,7 +3295,7 @@ impl AgentActorHandle {
                     .and_then(|work| work.turn_id)
                     .or(match state.status {
                         ActorStatus::Running(id) => Some(id),
-                        ActorStatus::Idle => None,
+                        ActorStatus::Idle | ActorStatus::Compacting(_) => None,
                     });
             let target = active
                 .filter(|_| !state.input_held)
@@ -3336,6 +3619,17 @@ impl AgentActorHandle {
         self.inner.state.lock_unpoisoned().policy.clone()
     }
 
+    /// The request this agent's next turn would send, assembled under its
+    /// committed policy without admitting a turn, and under its running
+    /// {turn} when given. Context updates the admission computes are
+    /// discarded.
+    pub async fn assemble_request_inputs(
+        &self,
+        turn: Option<CurrentManagedTurn>,
+    ) -> Result<RequestInputs, ActorError> {
+        assemble_request_inputs(&self.inner, turn).await
+    }
+
     /// Checks a resolved mode against the child's immutable creation ceiling.
     /// Root actors have no mode ceiling.
     pub fn validate_mode_change(
@@ -3430,11 +3724,14 @@ impl AgentActorHandle {
         Ok(())
     }
 
+    /// Queues a standalone compaction and returns the handle its settlement
+    /// resolves. A compact whose run was precancelled settles `cancelled`
+    /// at once instead of queueing.
     pub fn push_compact(
         &self,
         run_id: u64,
         instructions: Option<String>,
-    ) -> Result<(), ActorError> {
+    ) -> Result<CompactionHandle, ActorError> {
         let mut state = self.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return Err(match state.lifecycle {
@@ -3444,14 +3741,21 @@ impl AgentActorHandle {
             });
         }
         self.inner.validate_effect_admission()?;
-        // A compact whose run_id was precancelled is dropped.
+        let journal_id = MakimaId::generate();
         if state
             .cancelled_correlations
             .contains_key(&run_correlation(run_id))
         {
-            return Ok(());
+            let handle = state.register_compaction(run_id, journal_id);
+            state.settle_compaction(
+                &self.inner,
+                Some(journal_id),
+                CompactionReport::unrun(CompactionOutcome::Cancelled),
+                None,
+                None,
+            );
+            return Ok(handle);
         }
-        let journal_id = MakimaId::generate();
         self.inner.record_input_change(
             state.policy_generation,
             StateChange::CompactQueued {
@@ -3459,9 +3763,9 @@ impl AgentActorHandle {
                 instructions: instructions.clone(),
             },
         )?;
-        state.push_compact(run_id, instructions, journal_id);
+        let handle = state.push_compact(run_id, instructions, journal_id);
         drive_operations(&self.inner, &mut state);
-        Ok(())
+        Ok(handle)
     }
 
     /// Removes an admitted turn from the queue and terminalizes it instead
@@ -3532,7 +3836,7 @@ impl AgentActorHandle {
             }
         }
         self.inner.settle_drained_compacts(
-            &state,
+            &mut state,
             deferred
                 .iter()
                 .filter_map(ActorOperation::compact_journal_id)
@@ -3575,7 +3879,7 @@ impl AgentActorHandle {
         let active = state.active.take();
         let drained = self.inner.queue.drain_all();
         self.inner.settle_drained_compacts(
-            &state,
+            &mut state,
             deferred
                 .iter()
                 .filter_map(ActorOperation::compact_journal_id)
@@ -3704,11 +4008,16 @@ impl AgentActorHandle {
         let matched_active = state.active_matches_correlation(correlation);
         let active_turn = match state.status {
             ActorStatus::Running(turn_id) if matched_active => Some(turn_id),
-            ActorStatus::Running(_) | ActorStatus::Idle => None,
+            ActorStatus::Running(_) | ActorStatus::Idle | ActorStatus::Compacting(_) => None,
         };
         if matched_active && let Some(active) = state.active.take() {
             active.fire(reason);
         }
+        let matched_extracted = state
+            .extracted_compaction
+            .take_if(|extracted| extracted.correlation == correlation)
+            .map(|extracted| extracted.trigger.cancel())
+            .is_some();
         let matched_processing = state.processing.as_mut().is_some_and(|processing| {
             if !processing.matches_correlation(correlation) {
                 return false;
@@ -3799,7 +4108,12 @@ impl AgentActorHandle {
                 .chain(matched.iter().filter_map(ActorWork::compact_journal_id)),
         );
         drive_operations(&self.inner, state);
-        if !matched_active && !matched_processing && matched.is_empty() && deferred.is_empty() {
+        if !matched_active
+            && !matched_extracted
+            && !matched_processing
+            && matched.is_empty()
+            && deferred.is_empty()
+        {
             // Nothing matched now; precancel any later push with this
             // correlation, remembering the reason to terminalize with.
             state
@@ -3852,6 +4166,11 @@ impl AgentActorHandle {
         .then(deliver)
     }
 
+    /// Folds spend made outside this agent's turns into its cumulative usage.
+    pub(crate) fn add_usage(&self, usage: TokenUsage) {
+        self.inner.state.lock_unpoisoned().usage += usage;
+    }
+
     pub fn snapshot(&self) -> ActorSnapshot {
         #[cfg(test)]
         if let Some((entered, release)) = self.inner.before_snapshot_state.lock_unpoisoned().take()
@@ -3864,7 +4183,7 @@ impl AgentActorHandle {
         let status = state.status;
         let active_turn = match status {
             ActorStatus::Running(turn_id) => Some(turn_id),
-            ActorStatus::Idle => None,
+            ActorStatus::Idle | ActorStatus::Compacting(_) => None,
         };
         let mut queue = self.inner.queue.snapshot();
         queue.extend(
@@ -3966,7 +4285,7 @@ impl AgentActorHandle {
             }
             state.cancelled_correlations.clear();
             let edit = state.idle.take().and_then(|idle| idle.edit);
-            if let Some(id) = edit.as_ref().map(HistoryEditWork::prepared_id) {
+            if let Some(id) = edit.as_ref().and_then(HistoryEditWork::prepared_id) {
                 state.end_prepared_publication(id);
             }
             if let Some(active) = state.active.take() {
@@ -3983,7 +4302,7 @@ impl AgentActorHandle {
             }
             let deferred = state.operations.drain(..).collect::<Vec<_>>();
             self.inner.settle_drained_compacts(
-                &state,
+                &mut state,
                 deferred
                     .iter()
                     .filter_map(ActorOperation::compact_journal_id),
@@ -4027,10 +4346,10 @@ impl AgentActorHandle {
         }
         settle_deferred(&self.inner, deferred, reason);
         let drained = {
-            let state = self.inner.state.lock_unpoisoned();
+            let mut state = self.inner.state.lock_unpoisoned();
             let drained = self.inner.queue.drain_all();
             self.inner.settle_drained_compacts(
-                &state,
+                &mut state,
                 drained.iter().filter_map(ActorWork::compact_journal_id),
             );
             drained

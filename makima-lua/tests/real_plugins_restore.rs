@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use makima_agent::CompactionOutcome;
 use makima_agent::actor::{ActorHistory, AgentContextSnapshot, PreparedModel};
 use makima_agent::config_change::unresolved_model;
 use makima_agent::manager::AgentResidency;
@@ -2136,7 +2137,9 @@ impl ActorBackend for BashInvocationBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 

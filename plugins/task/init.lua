@@ -209,7 +209,8 @@ local function project_result(result)
     input_tokens = result.input_tokens,
     output_tokens = result.output_tokens,
     captured = result.captured or output[#output],
-    error = result.error or (result.status == "cancelled" and (result.cancellation_reason or "cancelled")),
+    error = (result.error and result.error.message)
+      or (result.status == "cancelled" and (result.cancellation_reason or "cancelled")),
     user_message = result.user_message,
     retryable = result.retryable,
     turn_id = result.turn_id,

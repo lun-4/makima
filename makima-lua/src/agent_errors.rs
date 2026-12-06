@@ -23,9 +23,12 @@ pub const SELF_TURN_WAIT: &str = "cannot wait for a turn on the calling agent";
 pub const NO_FOCUSED_AGENT: &str = "no agent has UI focus";
 pub const TURN_WAIT_TIMEOUT: &str = "agent turn wait timed out";
 pub const UNKNOWN_SPAWN_OPTION: &str = "unknown spawn option";
+pub const UNKNOWN_FORK_OPTION: &str = "unknown fork option";
 pub const TYPED_OPTION_SETTER: &str =
     "model, thinking, fast and mode have typed setters: use Agent:set_model or Agent:set_mode";
 pub const AGENT_BUSY: &str = "agent has pending work";
+pub const EMPTY_HISTORY: &str = "replacement history must not be empty";
+pub const HOOK_NEEDS_PLUGIN: &str = "pre-tool-call hooks must be set from a plugin";
 pub const SESSION_LEVEL_OPTION: &str =
     "yolo and plugin options belong to the session; set them on its root agent";
 pub const STALE_TURN: &str = "after_turn is not the agent's latest settled turn";
@@ -37,6 +40,7 @@ pub const OUTPUT_SCHEMA_NOT_OBJECT: &str = "output_schema must have type object"
 pub const STRUCTURED_OUTPUT_CONFLICT: &str =
     "output_schema conflicts with existing structured_output tool";
 pub const SHOW_SILENT_AGENT: &str = "silent agents cannot be shown";
+pub const SHOW_TEMPORARY_AGENT: &str = "temporary agents cannot be shown";
 pub const SHOW_TOOL_AGENT: &str = "agents spawned by a tool call are shown by that call";
 pub const SHOW_UNTRUSTED_PARENT: &str = "showing an agent requires a trusted parent";
 pub const BLANK_POST: &str = "post text must not be blank";

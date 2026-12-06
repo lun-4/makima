@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use makima_agent::CompactionOutcome;
 use makima_agent::actor::{
     ActorHistory, DeliveryStatus, TurnAdmissionOptions, TurnOrigin, TurnProvenance,
 };
@@ -585,7 +586,9 @@ impl ActorBackend for LuaToolBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -667,7 +670,9 @@ impl ActorBackend for NestedTaskBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -726,7 +731,9 @@ impl ActorBackend for SpawnManagedChildBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 

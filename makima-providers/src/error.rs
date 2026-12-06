@@ -40,8 +40,12 @@ pub enum AgentError {
     Channel,
     #[error("cancelled")]
     Cancelled,
-    #[error("compaction returned no summary")]
-    EmptySummary,
+    /// The compaction a turn needed failed; the history was kept.
+    #[error("compaction failed: {message}")]
+    Compaction { message: String },
+    /// A pre-tool-call hook stopped the turn.
+    #[error("{reason}")]
+    Aborted { reason: String },
 }
 
 impl AgentError {
@@ -69,7 +73,8 @@ impl AgentError {
             | Self::Json(_)
             | Self::Channel
             | Self::Cancelled
-            | Self::EmptySummary => None,
+            | Self::Compaction { .. }
+            | Self::Aborted { .. } => None,
         }
     }
 
@@ -115,7 +120,10 @@ impl AgentError {
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
-            Self::EmptySummary => "compaction returned no summary, history kept as is".into(),
+            Self::Compaction { message } => {
+                format!("compaction failed, history kept as is: {message}")
+            }
+            Self::Aborted { reason } => reason.clone(),
         }
     }
 

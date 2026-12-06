@@ -322,8 +322,10 @@ fn register_session_option(
 }
 
 /// Lists the definitions of every option `Agent:set_option` accepts: the
-/// built-in `workflow` and `yolo` toggles and every plugin's options. A
-/// session's current values are in `Agent:config(ctx).options`.
+/// built-in `workflow` and `yolo` toggles and every plugin's options. The
+/// per-agent `compaction` option is not listed: it takes any strategy name
+/// `makima.compaction.register` registered. A session's current values are in
+/// `Agent:config(ctx).options`.
 ///
 /// @return table Array of `{id, name, description, category, values, owner, persistent}`, where `values` is an array of `{value, name}` and `owner` is "builtin" or the plugin name.
 /// @example

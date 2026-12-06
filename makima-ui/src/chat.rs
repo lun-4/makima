@@ -15,8 +15,8 @@ use crate::selection::Selection;
 use makima_agent::session::AnswerKey;
 use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
 use makima_agent::{
-    AgentEvent, AgentId, AgentRef, BufferSnapshot, Post, PostLevel, ToolDoneEvent, ToolOutput,
-    ToolStartEvent, TurnId,
+    AgentEvent, AgentId, AgentRef, BufferSnapshot, CompactionStatus, Post, PostLevel,
+    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::{ToolKey, ToolOutputLines, UiConfig};
 use makima_lua::WinView;
@@ -46,6 +46,11 @@ pub enum ChatEventResult {
     Continue,
     Done,
     ControlComplete,
+    /// A compaction settled; `error` says why a failed one failed.
+    CompactionDone {
+        status: CompactionStatus,
+        error: Option<String>,
+    },
     QueueItemConsumed {
         text: String,
         images: Vec<ImageSource>,
@@ -188,8 +193,9 @@ impl Chat {
                     "Auto-compacting conversation...".into(),
                 ));
             }
-            AgentEvent::CompactionDone { .. } => {
+            AgentEvent::CompactionDone { status, error, .. } => {
                 self.messages_panel.flush();
+                return ChatEventResult::CompactionDone { status, error };
             }
             AgentEvent::QueueItemConsumed {
                 text,
@@ -1894,9 +1900,9 @@ mod tests {
 
         chat.handle_event(
             AgentEvent::CompactionDone {
-                context_size_before: 0,
-                context_size_after: 0,
-                context_window: 0,
+                status: CompactionStatus::Completed,
+                context_size: None,
+                error: None,
             },
             None,
         );

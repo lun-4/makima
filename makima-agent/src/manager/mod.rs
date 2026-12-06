@@ -22,12 +22,13 @@ pub(crate) use work::{WorkAdmission, WorkLedger, WorkReservation};
 pub use manager_error::{ManagerError, ReactivationError, SubmitError, WakeError};
 pub use types::{
     AgentIncarnation, AgentLimits, AgentMetadata, AgentNodeSnapshot, AgentRef, AgentResidency,
-    CurrentManagedTurn, GraphLifecycle, ManagedPromptWait, PromptWaitError, ReactivationInput,
-    ResidentAgent, ResidentInitialization, ResidentInitializer, RetainedTurn, ShutdownReport,
-    SpawnRestoration, SubmitOptions, SubmitWhen, TurnPermitLease,
+    CurrentManagedTurn, GraphLifecycle, ManagedCompactionWait, ManagedPromptWait, ManagedWait,
+    PromptWaitError, ReactivationInput, ResidentAgent, ResidentInitialization, ResidentInitializer,
+    RetainedTurn, ShutdownReport, SpawnPublication, SpawnRestoration, SubmitOptions, SubmitWhen,
+    TurnPermitLease, UsageLedger,
 };
 
-use makima_domain::LockExt;
+use makima_domain::{LockExt, TokenUsage as RecordUsage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::io::{self, Error as IoError, ErrorKind};
@@ -48,16 +49,18 @@ use tracing::{info, warn};
 use crate::CancelToken;
 use crate::actor::delivery::{ChildDelivery, DeliveryRejection, admit_delivery_bound};
 use crate::actor::{
-    ActorCloseCut, ActorIdleGuard, ActorRestoration, ActorState, ManagedTurnAdmission, ToolFact,
-    ToolIdleFence, ToolLifecycleTrigger, ToolMailbox, ToolTransition, TranscriptRequest,
-    TranscriptSnapshot, TurnProvenance, TurnResult,
+    ActorCloseCut, ActorIdleGuard, ActorRestoration, ActorState, CompactionHandle,
+    ManagedTurnAdmission, ToolFact, ToolIdleFence, ToolLifecycleTrigger, ToolMailbox,
+    ToolTransition, TranscriptRequest, TranscriptSnapshot, TurnProvenance, TurnResult,
 };
+use crate::agent::request_inputs::{ForkSeed, RequestBaseline, RequestInputs};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
     SessionJournalSnapshot,
 };
 use crate::tools::offload::OffloadStore;
 use crate::tools::{RegisteredTool, ToolActivation, ToolRegistry, ToolSource};
+use crate::types::OwedCharge;
 use crate::{
     ActorBackend, ActorError, ActorEvent, ActorLifecycle, ActorStatus, AgentActorHandle, AgentId,
     HistorySnapshot, ReasonedCancelTrigger, SharedMessages, TurnCancellationReason, TurnFailure,
@@ -75,6 +78,10 @@ const TOOL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(any(test, feature = "test-util"))]
 const MAX_GRAPH_DRAIN_PASSES: usize = 256;
+const UNKNOWN_AGENT: &str = "agent is unknown";
+const HISTORY_UNAVAILABLE: &str = "agent history is unavailable";
+const DURABLE_CHILD_OF_TEMPORARY: &str = "children of a temporary agent must be temporary";
+const FORK_SOURCE_NOT_RESIDENT: &str = "the agent to fork is not resident";
 static NEXT_MANAGER_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TURN_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -263,6 +270,63 @@ struct Node {
     cancel_on_commit: bool,
     turn_owner: Option<(AgentId, TurnId)>,
     terminal: Arc<Mutex<Option<AgentNodeSnapshot>>>,
+    temporary: Option<Arc<TemporaryUsage>>,
+    /// The agent's last request as delivered, for forks to reuse.
+    last_request: Option<Arc<RequestBaseline>>,
+}
+
+/// A temporary agent's spend sink. Each response is charged once to every
+/// creating ledger up to the first durable ancestor, and once to the
+/// session's per-model spend.
+pub(crate) struct TemporaryUsage {
+    ledgers: Vec<UsageLedger>,
+    manager: Weak<ManagerInner>,
+}
+
+impl TemporaryUsage {
+    /// Marks a response this agent is getting as owed to every creating run
+    /// ledger until it is charged or abandoned.
+    pub(crate) fn owe(&self) -> Vec<OwedCharge> {
+        self.ledgers
+            .iter()
+            .filter_map(|ledger| match ledger {
+                UsageLedger::Run(run) => Some(run.owe()),
+                UsageLedger::Agent(_) => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn charge(
+        &self,
+        model: &str,
+        usage: TokenUsage,
+        cost: Option<f64>,
+        list_cost: Option<f64>,
+    ) {
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        for ledger in &self.ledgers {
+            match ledger {
+                UsageLedger::Run(run) => run.add(usage, cost, list_cost),
+                UsageLedger::Agent(agent_id) => {
+                    let actor = manager
+                        .graph
+                        .lock_unpoisoned()
+                        .nodes
+                        .get(agent_id)
+                        .and_then(|node| node.actor.clone());
+                    if let Some(actor) = actor {
+                        actor.add_usage(usage);
+                    }
+                    if let Err(error) = manager.journal.record_agent_usage(*agent_id, usage, cost) {
+                        warn!(%error, %agent_id, "temporary usage could not be journaled");
+                    }
+                }
+            }
+        }
+        manager.journal.record_usage(model, usage, cost);
+    }
 }
 
 struct CapturedNodeSnapshot {
@@ -961,6 +1025,8 @@ impl AgentManagerHandle {
                     cancel_on_commit: false,
                     turn_owner: None,
                     terminal: Arc::new(Mutex::new(None)),
+                    temporary: None,
+                    last_request: None,
                 },
             );
         }
@@ -1548,6 +1614,7 @@ impl AgentManagerHandle {
             delivery_seen,
             usage: Self::restored_usage(&snapshot, &record),
             generation: scope.map_or(0, |scope| scope.generation),
+            measurement: scope.and_then(|scope| scope.last_measurement),
         };
         let (actor, task) = AgentActorHandle::spawn_managed_restored(
             incarnation.agent_id,
@@ -1771,30 +1838,30 @@ impl AgentManagerHandle {
             .map_err(|error| ReactivationError::Initialization(error.to_string()))
     }
 
-    fn restored_usage(snapshot: &SessionJournalSnapshot, record: &StoredAgentRecord) -> TokenUsage {
+    /// The stored turn totals plus what the record kept of usage outside
+    /// any turn.
+    pub(crate) fn restored_usage(
+        snapshot: &SessionJournalSnapshot,
+        record: &StoredAgentRecord,
+    ) -> TokenUsage {
+        let usage = |stored: &RecordUsage| TokenUsage {
+            input: stored.input,
+            output: stored.output,
+            cache_creation: stored.cache_creation,
+            cache_read: stored.cache_read,
+        };
         let mut seen = HashSet::new();
-        let mut usage = None;
+        let mut total = usage(&record.usage);
         for state in snapshot.state.iter().rev() {
             if state.agent == Some(record.id)
                 && state.seq <= snapshot.seq
                 && let StateChange::Turn { turn, result } = &state.change
                 && seen.insert(*turn)
             {
-                let stored = &result.outcome.usage;
-                *usage.get_or_insert_with(TokenUsage::default) += TokenUsage {
-                    input: stored.input,
-                    output: stored.output,
-                    cache_creation: stored.cache_creation,
-                    cache_read: stored.cache_read,
-                };
+                total += usage(&result.outcome.usage);
             }
         }
-        usage.unwrap_or(TokenUsage {
-            input: record.usage.input,
-            output: record.usage.output,
-            cache_creation: record.usage.cache_creation,
-            cache_read: record.usage.cache_read,
-        })
+        total
     }
 
     fn validate_restored_ceiling(
@@ -2403,6 +2470,23 @@ impl AgentManagerHandle {
         Ok(())
     }
 
+    /// Whether {incarnation} is still an open agent, so cleanup registered
+    /// for it still has something to close.
+    pub fn incarnation_open(&self, incarnation: &AgentIncarnation) -> bool {
+        incarnation.manager_generation == self.generation()
+            && self
+                .lock_graph()
+                .nodes
+                .get(&incarnation.agent_id)
+                .is_some_and(|node| {
+                    node.reservation == incarnation.reservation
+                        && matches!(
+                            node.lifecycle,
+                            GraphLifecycle::Reserved | GraphLifecycle::Live
+                        )
+                })
+    }
+
     pub fn incarnation(&self, agent_id: AgentId) -> Result<AgentIncarnation, ManagerError> {
         let graph = self.lock_graph();
         let node = graph
@@ -2414,6 +2498,78 @@ impl AgentManagerHandle {
             manager_generation: self.generation(),
             reservation: node.reservation,
         })
+    }
+
+    /// Remembers the request {turn}'s agent just delivered, while the turn is
+    /// still the active one.
+    pub(crate) fn record_request(&self, turn: &CurrentManagedTurn, baseline: Arc<RequestBaseline>) {
+        let mut graph = self.lock_graph();
+        if graph.active_turns.get(&(turn.agent_id(), turn.turn_id())) == Some(&turn.token.nonce)
+            && let Some(node) = graph.nodes.get_mut(&turn.agent_id())
+        {
+            node.last_request = Some(baseline);
+        }
+    }
+
+    /// What a fork of the resident {agent_id} starts from: its history and
+    /// the request its next turn would send, or its last request when that
+    /// is still exactly what it would send. A fork from the agent's running
+    /// {turn} includes that turn, as `full_history`, and assembles under it,
+    /// so it sees the turn's attachments.
+    pub async fn fork_seed(
+        &self,
+        agent_id: AgentId,
+        turn: Option<CurrentManagedTurn>,
+    ) -> Result<ForkSeed, ActorError> {
+        let actor = self
+            .open_resident_actor(agent_id)?
+            .ok_or_else(|| ActorError::InvalidConfig(FORK_SOURCE_NOT_RESIDENT.into()))?;
+        let live = turn.is_some();
+        let current = actor.assemble_request_inputs(turn).await?;
+        Ok(self
+            .seed_fork(agent_id, &actor.history_view(live), current)
+            .await)
+    }
+
+    /// A fork of {agent_id} from a compaction's {history} snapshot and the
+    /// {inputs} assembled for it, or the agent's next request without them.
+    pub async fn fork_seed_from(
+        &self,
+        agent_id: AgentId,
+        history: &HistorySnapshot,
+        inputs: Option<RequestInputs>,
+    ) -> Result<ForkSeed, ActorError> {
+        let current = match inputs {
+            Some(inputs) => inputs,
+            None => {
+                self.open_resident_actor(agent_id)?
+                    .ok_or_else(|| ActorError::InvalidConfig(FORK_SOURCE_NOT_RESIDENT.into()))?
+                    .assemble_request_inputs(None)
+                    .await?
+            }
+        };
+        Ok(self.seed_fork(agent_id, history, current).await)
+    }
+
+    async fn seed_fork(
+        &self,
+        agent_id: AgentId,
+        history: &HistorySnapshot,
+        current: RequestInputs,
+    ) -> ForkSeed {
+        let baseline = self
+            .lock_graph()
+            .nodes
+            .get(&agent_id)
+            .and_then(|node| node.last_request.clone());
+        ForkSeed::new(history, current, baseline.as_deref()).await
+    }
+
+    pub fn is_temporary(&self, agent_id: AgentId) -> bool {
+        self.lock_graph()
+            .nodes
+            .get(&agent_id)
+            .is_some_and(|node| node.temporary.is_some())
     }
 
     pub fn is_live(&self, agent_id: AgentId) -> bool {
@@ -2546,13 +2702,16 @@ impl AgentManagerHandle {
 
     /// Final publication point for actual advertised bindings after all
     /// filters. An intervening cut removes the schema from this request.
+    /// Records that {turn} advertised {owner}'s attachment: a fork advertises
+    /// the attachments of the agent it was forked from.
     pub(crate) fn record_tool_exposure(
         &self,
+        owner: AgentId,
         turn: &CurrentManagedTurn,
         name: &str,
         activation: &ToolActivation,
     ) -> bool {
-        self.with_tool_root(turn.agent_id(), |state| {
+        self.with_tool_root(owner, |state| {
             if !state.tool_attachments.get(name).is_some_and(|current| {
                 current.id == activation.id && current.matches(&activation.entry)
             }) {
@@ -2630,6 +2789,8 @@ impl AgentManagerHandle {
             cancel_on_commit: false,
             turn_owner: None,
             terminal: Arc::new(Mutex::new(None)),
+            temporary: None,
+            last_request: None,
         };
         self.0.work.register(id, None, 0, true);
         let commit = self.agent_spawn_commit(id, &node, actor, None).unwrap();
@@ -2697,28 +2858,47 @@ impl AgentManagerHandle {
         Ok(())
     }
 
+    /// The whole history of a resident agent, or its checkpoint when dormant.
+    /// See [`AgentActorHandle::full_history`] for `live`.
+    pub fn full_history(&self, agent_id: AgentId, live: bool) -> Result<Vec<Message>, ActorError> {
+        if let Some(actor) = self.open_resident_actor(agent_id)? {
+            return Ok(actor.full_history(live));
+        }
+        let snapshot = self
+            .0
+            .journal
+            .checkpoint_snapshot()
+            .map_err(ActorError::InvalidConfig)?;
+        let history = snapshot
+            .histories
+            .get(&agent_id)
+            .ok_or_else(|| ActorError::InvalidConfig(HISTORY_UNAVAILABLE.into()))?;
+        Ok(history.messages.as_ref().clone())
+    }
+
+    fn open_resident_actor(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<Option<AgentActorHandle>, ActorError> {
+        let graph = self.lock_graph();
+        let node = graph
+            .nodes
+            .get(&agent_id)
+            .ok_or_else(|| ActorError::InvalidConfig(UNKNOWN_AGENT.into()))?;
+        Ok((node.lifecycle == GraphLifecycle::Live
+            && node.residency == AgentResidency::Resident
+            && !node.detach_pending)
+            .then(|| node.actor.clone())
+            .flatten())
+    }
+
     /// Resolves a retained ticket without granting live mutation authority.
     pub fn transcript(
         &self,
         agent_id: AgentId,
         request: TranscriptRequest,
     ) -> Result<TranscriptSnapshot, ActorError> {
-        let actor = {
-            let graph = self.lock_graph();
-            let node = graph
-                .nodes
-                .get(&agent_id)
-                .ok_or_else(|| ActorError::InvalidConfig("agent is unknown".into()))?;
-            if node.lifecycle == GraphLifecycle::Live
-                && node.residency == AgentResidency::Resident
-                && !node.detach_pending
-            {
-                node.actor.clone()
-            } else {
-                None
-            }
-        };
-        if let Some(actor) = actor {
+        if let Some(actor) = self.open_resident_actor(agent_id)? {
             return actor.transcript(request);
         }
         let snapshot = self
@@ -3036,7 +3216,7 @@ impl AgentManagerHandle {
         for actor in graph
             .nodes
             .values()
-            .filter(|node| node.residency == AgentResidency::Resident)
+            .filter(|node| node.residency == AgentResidency::Resident && node.temporary.is_none())
             .filter_map(|node| node.actor.as_ref())
         {
             actor.attach_graph_observer(sender.clone());
@@ -3048,8 +3228,15 @@ impl AgentManagerHandle {
         })
     }
 
+    /// Durable agents only; temporary agents stay out of every listing.
     pub fn list(&self) -> Vec<AgentRef> {
-        let ids = self.lock_graph().nodes.keys().copied().collect::<Vec<_>>();
+        let ids = self
+            .lock_graph()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.temporary.is_none())
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
         ids.into_iter()
             .filter_map(|id| self.lookup(id).ok())
             .collect()
@@ -3282,6 +3469,8 @@ impl AgentManagerHandle {
                     cancel_on_commit: false,
                     turn_owner: None,
                     terminal: Arc::new(Mutex::new(None)),
+                    temporary: None,
+                    last_request: None,
                 },
             );
             graph.revision += 1;
@@ -3352,7 +3541,8 @@ impl AgentManagerHandle {
         .with_mode_def(current.mode_def.clone())
         .with_context(current.context.clone().ok_or_else(|| {
             ManagerError::Policy("child delegation requires a parent context snapshot".into())
-        })?);
+        })?)
+        .with_compaction(current.compaction.clone());
         self.spawn_child_with_config(
             current,
             inherited_config,
@@ -3377,27 +3567,27 @@ impl AgentManagerHandle {
         F: FnOnce(AgentId) -> Result<Box<dyn ActorBackend>, E>,
         E: ToString,
     {
-        self.spawn_child_with_config_and_restoration(
+        self.spawn_child_with_publication(
             current,
             config,
             metadata,
             initial_messages,
             shared_messages,
-            None,
+            SpawnPublication::Durable(None),
             factory,
         )
         .await
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub async fn spawn_child_with_config_and_restoration<F, E>(
+    pub async fn spawn_child_with_publication<F, E>(
         &self,
         current: &CurrentManagedTurn,
         config: crate::actor::EffectiveAgentConfig,
         metadata: AgentMetadata,
         initial_messages: Vec<Message>,
         shared_messages: Option<SharedMessages>,
-        restoration: Option<SpawnRestoration>,
+        publication: SpawnPublication,
         factory: F,
     ) -> Result<AgentRef, ManagerError>
     where
@@ -3412,7 +3602,7 @@ impl AgentManagerHandle {
             metadata,
             initial_messages,
             shared_messages,
-            restoration,
+            publication,
             factory,
         )
         .await
@@ -3432,27 +3622,27 @@ impl AgentManagerHandle {
         F: FnOnce(AgentId) -> Result<Box<dyn ActorBackend>, E>,
         E: ToString,
     {
-        self.spawn_child_trusted_with_config_and_restoration(
+        self.spawn_child_trusted_with_publication(
             parent,
             config,
             metadata,
             initial_messages,
             shared_messages,
-            None,
+            SpawnPublication::Durable(None),
             factory,
         )
         .await
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub async fn spawn_child_trusted_with_config_and_restoration<F, E>(
+    pub async fn spawn_child_trusted_with_publication<F, E>(
         &self,
         parent: &AgentRef,
         config: crate::actor::EffectiveAgentConfig,
         metadata: AgentMetadata,
         initial_messages: Vec<Message>,
         shared_messages: Option<SharedMessages>,
-        restoration: Option<SpawnRestoration>,
+        publication: SpawnPublication,
         factory: F,
     ) -> Result<AgentRef, ManagerError>
     where
@@ -3467,7 +3657,7 @@ impl AgentManagerHandle {
             metadata,
             initial_messages,
             shared_messages,
-            restoration,
+            publication,
             factory,
         )
         .await
@@ -3482,7 +3672,7 @@ impl AgentManagerHandle {
         metadata: AgentMetadata,
         initial_messages: Vec<Message>,
         shared_messages: Option<SharedMessages>,
-        restoration: Option<SpawnRestoration>,
+        publication: SpawnPublication,
         factory: F,
     ) -> Result<AgentRef, ManagerError>
     where
@@ -3500,7 +3690,7 @@ impl AgentManagerHandle {
             if graph.shutting_down {
                 return Err(ManagerError::GraphShutdown);
             }
-            Self::reclaim_finished_closings(&mut graph, &self.0.journal);
+            Self::reclaim_finished_closings(&mut graph, &self.0.journal, &self.0.work);
             if let Some(current) = current
                 && graph.active_turns.get(&(parent_id, current.turn_id()))
                     != Some(&current.token.nonce)
@@ -3510,7 +3700,7 @@ impl AgentManagerHandle {
                     turn_id: current.turn_id(),
                 });
             }
-            let (root_id, depth) = {
+            let (root_id, depth, temporary) = {
                 let parent = graph
                     .nodes
                     .get(&parent_id)
@@ -3525,9 +3715,30 @@ impl AgentManagerHandle {
                 {
                     return Err(ManagerError::NonLiveAgent(parent_id));
                 }
-                (parent.root_id, parent.depth + 1)
+                let temporary = match &publication {
+                    SpawnPublication::Durable(_) if parent.temporary.is_some() => {
+                        return Err(ManagerError::Policy(DURABLE_CHILD_OF_TEMPORARY.into()));
+                    }
+                    SpawnPublication::Durable(_) => None,
+                    SpawnPublication::Temporary(ledger) => Some(Arc::new(TemporaryUsage {
+                        ledgers: std::iter::once(ledger.clone())
+                            .chain(
+                                parent
+                                    .temporary
+                                    .iter()
+                                    .flat_map(|usage| usage.ledgers.iter().cloned()),
+                            )
+                            .collect(),
+                        manager: Arc::downgrade(&self.0),
+                    })),
+                };
+                (parent.root_id, parent.depth + 1, temporary)
             };
-            if depth > self.0.limits.max_agent_depth {
+            // A temporary agent is part of its creator's work, not new graph
+            // capacity: the live-temporary cap below bounds it, and with it how
+            // deep temporaries can nest, so an agent at the depth limit can
+            // still run its compaction helpers.
+            if temporary.is_none() && depth > self.0.limits.max_agent_depth {
                 return Err(ManagerError::DepthExceeded {
                     depth,
                     max: self.0.limits.max_agent_depth,
@@ -3540,28 +3751,57 @@ impl AgentManagerHandle {
                     "child transcript key is empty or already assigned".into(),
                 ));
             }
-            let retained_nodes = graph
-                .nodes
-                .iter()
-                .filter(|(id, node)| {
-                    node.lifecycle != GraphLifecycle::Retired
-                        && !self
-                            .0
-                            .journal
-                            .agent(**id)
-                            .is_some_and(|record| record.legacy)
-                })
-                .count();
-            if retained_nodes >= self.0.limits.max_retained_agents {
-                return Err(ManagerError::RetentionLimit {
-                    max: self.0.limits.max_retained_agents,
-                });
+            // Temporary agents have no durable identity, so the retention
+            // quota never counts them; `max_active_agents` bounds the live
+            // ones instead. A closing one already gave its place back.
+            if temporary.is_some() {
+                let temporary_nodes = graph
+                    .nodes
+                    .values()
+                    .filter(|node| {
+                        node.temporary.is_some()
+                            && matches!(
+                                node.lifecycle,
+                                GraphLifecycle::Reserved | GraphLifecycle::Live
+                            )
+                    })
+                    .count();
+                if temporary_nodes >= self.0.limits.max_active_agents {
+                    return Err(ManagerError::TemporaryLimit {
+                        max: self.0.limits.max_active_agents,
+                    });
+                }
+            } else {
+                let retained_nodes = graph
+                    .nodes
+                    .iter()
+                    .filter(|(id, node)| {
+                        node.temporary.is_none()
+                            && node.lifecycle != GraphLifecycle::Retired
+                            && !self
+                                .0
+                                .journal
+                                .agent(**id)
+                                .is_some_and(|record| record.legacy)
+                    })
+                    .count();
+                if retained_nodes >= self.0.limits.max_retained_agents {
+                    return Err(ManagerError::RetentionLimit {
+                        max: self.0.limits.max_retained_agents,
+                    });
+                }
             }
             let reservation = Self::next_reservation(&mut graph);
-            self.0.journal.set_incarnation(child_id, reservation);
-            self.0
+            if temporary.is_none() {
+                self.0.journal.set_incarnation(child_id, reservation);
+            }
+            let work = self
+                .0
                 .work
                 .register(child_id, Some(parent_id), reservation, false);
+            if temporary.is_some() {
+                work.ride_on_parent();
+            }
             graph
                 .nodes
                 .get_mut(&parent_id)
@@ -3589,6 +3829,8 @@ impl AgentManagerHandle {
                     cancel_on_commit: false,
                     turn_owner: current.map(|current| (parent_id, current.turn_id())),
                     terminal: Arc::new(Mutex::new(None)),
+                    temporary,
+                    last_request: None,
                 },
             );
             graph.revision += 1;
@@ -3604,6 +3846,10 @@ impl AgentManagerHandle {
                 self.rollback_reservation(child_id, reservation);
                 return Err(ManagerError::Factory("agent factory panicked".into()));
             }
+        };
+        let restoration = match publication {
+            SpawnPublication::Durable(restoration) => restoration.map(|restoration| *restoration),
+            SpawnPublication::Temporary(_) => None,
         };
         self.commit_actor(child_id, reservation, restoration, |admission| {
             AgentActorHandle::spawn_managed(
@@ -3733,7 +3979,36 @@ impl AgentManagerHandle {
         drop(graph);
         #[cfg(test)]
         self.wait_at_prompt_wait_registration_gate();
+        let result_ticket = ticket.clone();
+        Ok(ManagedPromptWait {
+            wait: self.lend_permit(lease, timeout, async move { ticket.wait().await })?,
+            ticket: result_ticket,
+        })
+    }
 
+    fn register_compaction_wait(
+        &self,
+        current: &CurrentManagedTurn,
+        lease: &TurnPermitLease,
+        child_id: AgentId,
+        handle: CompactionHandle,
+        timeout: Option<Duration>,
+    ) -> Result<ManagedCompactionWait, ManagerError> {
+        if !Arc::ptr_eq(&lease.inner, &current.lease.inner) {
+            return Err(ManagerError::WrongManager);
+        }
+        drop(self.validate_descendant(current, child_id)?);
+        self.lend_permit(lease, timeout, async move { handle.wait().await })
+    }
+
+    /// Lends {lease}'s permit to whatever {settled} waits on until it
+    /// resolves, times out or the wait is cancelled.
+    fn lend_permit<T: Clone + Send + 'static>(
+        &self,
+        lease: &TurnPermitLease,
+        timeout: Option<Duration>,
+        settled: impl Future<Output = T> + Send + 'static,
+    ) -> Result<ManagedWait<T>, ManagerError> {
         let watcher_id = self.0.next_watcher.fetch_add(1, Ordering::Relaxed);
         let (cancel, cancel_token) = crate::ReasonedCancelToken::new();
         lease.inner.suspend(watcher_id, cancel.clone())?;
@@ -3749,22 +4024,20 @@ impl AgentManagerHandle {
             lease: Arc::clone(&lease.inner),
             watcher_id,
         };
-        let result_ticket = ticket.clone();
         let task = smol::spawn(async move {
             let outcome = match timeout {
                 Some(duration) => {
-                    let timed =
-                        futures_lite::future::race(async { Ok(ticket.wait().await) }, async {
-                            smol::Timer::after(duration).await;
-                            Err(PromptWaitError::Timeout)
-                        });
+                    let timed = futures_lite::future::race(async { Ok(settled.await) }, async {
+                        smol::Timer::after(duration).await;
+                        Err(PromptWaitError::Timeout)
+                    });
                     cancel_token
                         .race(timed)
                         .await
                         .unwrap_or(Err(PromptWaitError::Cancelled))
                 }
                 None => cancel_token
-                    .race(ticket.wait())
+                    .race(settled)
                     .await
                     .map_err(|_| PromptWaitError::Cancelled),
             };
@@ -3787,9 +4060,8 @@ impl AgentManagerHandle {
             })
             .detach();
         }
-        Ok(ManagedPromptWait {
+        Ok(ManagedWait {
             inner: wait,
-            ticket: result_ticket,
             _cancel: cancel,
         })
     }
@@ -3872,7 +4144,19 @@ impl AgentManagerHandle {
                 node.residency = AgentResidency::Dormant;
                 graph.revision += 1;
             }
-            Self::reclaim_finished_closings(&mut graph, &manager.journal);
+            if let Some(node) = graph.nodes.get_mut(&agent_id)
+                && node.temporary.is_some()
+                && node.reservation == reservation
+                && !node.reservation_pending
+                && !node.revision_pending
+                && !node.detach_pending
+                && let Some(runner) = node.task.take()
+            {
+                node.lifecycle = GraphLifecycle::Closed;
+                node.residency = AgentResidency::Dormant;
+                runner.detach();
+            }
+            Self::reclaim_finished_closings(&mut graph, &manager.journal, &manager.work);
             manager.reaped.notify(usize::MAX);
         })
     }
@@ -3900,6 +4184,10 @@ impl AgentManagerHandle {
                 .nodes
                 .get(&agent_id)
                 .is_some_and(|node| node.parent_id.is_some());
+            admission.temporary = graph
+                .nodes
+                .get(&agent_id)
+                .is_some_and(|node| node.temporary.is_some());
             if let Some(node) = graph.nodes.get(&agent_id)
                 && let Some(parent_id) = node.parent_id
             {
@@ -3931,13 +4219,16 @@ impl AgentManagerHandle {
             let shutting_down = graph.shutting_down;
             let node = graph.nodes.get_mut(&agent_id).unwrap();
             let closing = node.lifecycle == GraphLifecycle::Closing;
+            let temporary = node.temporary.is_some();
             node.actor = Some(actor.clone());
             node.task = Some(task);
             graph
                 .observers
                 .retain(|(_, sender)| !sender.is_disconnected());
-            for (_, observer) in &graph.observers {
-                actor.attach_graph_observer(observer.clone());
+            if !temporary {
+                for (_, observer) in &graph.observers {
+                    actor.attach_graph_observer(observer.clone());
+                }
             }
             (closing, shutting_down)
         };
@@ -3991,6 +4282,10 @@ impl AgentManagerHandle {
                     #[cfg(test)]
                     self.wait_at_commit_gate();
                     continue;
+                }
+                if graph.nodes[&agent_id].temporary.is_some() {
+                    publication.armed = false;
+                    return self.finish_spawn(graph, agent_id, reservation, &actor, Ok(()));
                 }
                 if !self.0.journal.agent_revision_blocked() {
                     let commit = self.agent_spawn_commit(
@@ -4324,14 +4619,14 @@ impl AgentManagerHandle {
         {
             node.reservation_pending = false;
         }
-        Self::reclaim_finished_closings(graph, &self.0.journal);
+        Self::reclaim_finished_closings(graph, &self.0.journal, &self.0.work);
         self.0.reaped.notify(usize::MAX);
     }
 
     /// Removed nodes have no runner resources remaining.
     pub fn runner_finished(&self, agent_id: AgentId) -> Result<bool, ManagerError> {
         let mut graph = self.lock_graph();
-        Self::reclaim_finished_closings(&mut graph, &self.0.journal);
+        Self::reclaim_finished_closings(&mut graph, &self.0.journal, &self.0.work);
         Ok(graph.nodes.get(&agent_id).is_none_or(|node| {
             !node.reservation_pending && !node.revision_pending && node.task.is_none()
         }))
@@ -4413,6 +4708,7 @@ impl AgentManagerHandle {
             graph
                 .nodes
                 .iter()
+                .filter(|(_, node)| node.temporary.is_none())
                 .map(|(&id, node)| Self::capture_node_snapshot(id, node))
                 .collect::<Vec<_>>()
         };
@@ -4424,6 +4720,7 @@ impl AgentManagerHandle {
         nodes
     }
 
+    /// The durable descendants of {parent}; temporary agents stay hidden.
     pub(crate) fn descendant_snapshots(&self, parent: AgentId) -> Vec<AgentNodeSnapshot> {
         let nodes = {
             let graph = self.lock_graph();
@@ -4434,6 +4731,7 @@ impl AgentManagerHandle {
                     graph
                         .nodes
                         .get(&id)
+                        .filter(|node| node.temporary.is_none())
                         .map(|node| Self::capture_node_snapshot(id, node))
                 })
                 .collect::<Vec<_>>()
@@ -4963,7 +5261,11 @@ impl AgentManagerHandle {
         }
     }
 
-    fn reclaim_finished_closings(graph: &mut GraphState, journal: &SessionJournal) {
+    fn reclaim_finished_closings(
+        graph: &mut GraphState,
+        journal: &SessionJournal,
+        work: &WorkLedger,
+    ) {
         for (&id, node) in &mut graph.nodes {
             if node.reservation_pending
                 || node.revision_pending
@@ -4993,6 +5295,44 @@ impl AgentManagerHandle {
                     .retain(|(agent_id, _), _| *agent_id != id);
                 journal.revoke_state_agent(id);
             }
+        }
+        Self::reap_temporaries(graph, work);
+    }
+
+    /// Closed temporary nodes have nothing to restore, so they leave the
+    /// graph instead of being retained. Leaves go first, so a parent is
+    /// reaped once its last child is.
+    fn reap_temporaries(graph: &mut GraphState, work: &WorkLedger) {
+        loop {
+            let reapable = graph
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    node.temporary.is_some()
+                        && node.task.is_none()
+                        && node.children.is_empty()
+                        && !node.reservation_pending
+                        && !node.detach_pending
+                        && matches!(
+                            node.lifecycle,
+                            GraphLifecycle::Closed
+                                | GraphLifecycle::Retired
+                                | GraphLifecycle::Dormant
+                        )
+                })
+                .map(|(id, node)| (*id, node.parent_id))
+                .collect::<Vec<_>>();
+            if reapable.is_empty() {
+                return;
+            }
+            for (id, parent_id) in reapable {
+                graph.nodes.remove(&id);
+                let _ = work.remove(id);
+                if let Some(parent) = parent_id.and_then(|parent| graph.nodes.get_mut(&parent)) {
+                    parent.children.retain(|child| *child != id);
+                }
+            }
+            graph.revision += 1;
         }
     }
 
@@ -5034,7 +5374,7 @@ impl AgentManagerHandle {
                 }
             }
         }
-        Self::reclaim_finished_closings(&mut graph, &self.0.journal);
+        Self::reclaim_finished_closings(&mut graph, &self.0.journal, &self.0.work);
         done
     }
 
@@ -5131,6 +5471,60 @@ impl AgentManagerHandle {
         }) {
             return Err(ManagerError::BusySubtree(agent_id));
         }
+        // Temporary agents have nothing durable, so closing only them never
+        // depends on the journal.
+        let durable = ids.iter().any(|id| {
+            graph
+                .nodes
+                .get(id)
+                .is_some_and(|node| node.temporary.is_none())
+        });
+        if durable {
+            Self::journal_subtree_close(journal, graph, &ids)?;
+        }
+        delivery_work
+            .lock_unpoisoned()
+            .retain(|(target, _, _), _| !ids.contains(target));
+        let mut transitioned = false;
+        let actors = ids
+            .into_iter()
+            .filter_map(|id| {
+                journal.revoke_state_agent(id);
+                let node = graph.nodes.get_mut(&id)?;
+                if matches!(
+                    node.lifecycle,
+                    GraphLifecycle::Closed | GraphLifecycle::Retired | GraphLifecycle::Removed
+                ) {
+                    return None;
+                }
+                let _ = work.set_open(id, false);
+                if let Some(attempt) = node.activation.take() {
+                    attempt.complete(Err(ManagerError::NonLiveAgent(id)));
+                }
+                let actor = node.actor.clone();
+                let cut = actor.as_ref().and_then(|actor| actor.capture_close(false));
+                if node.lifecycle != GraphLifecycle::Closing {
+                    node.lifecycle = if actor.is_some() || node.reservation_pending {
+                        GraphLifecycle::Closing
+                    } else {
+                        GraphLifecycle::Closed
+                    };
+                    transitioned = true;
+                }
+                actor.zip(cut)
+            })
+            .collect();
+        graph.revision += u64::from(transitioned);
+        Ok(actors)
+    }
+
+    /// Closes the durable agents of a subtree in the journal and drops the
+    /// deliveries queued for the dormant ones.
+    fn journal_subtree_close(
+        journal: &SessionJournal,
+        graph: &GraphState,
+        ids: &[AgentId],
+    ) -> Result<(), ManagerError> {
         let agents = ids
             .iter()
             .filter_map(|id| journal.agent(*id))
@@ -5183,40 +5577,7 @@ impl AgentManagerHandle {
                 ..Default::default()
             })
             .map_err(|error| ManagerError::Policy(error.to_string()))?;
-        delivery_work
-            .lock_unpoisoned()
-            .retain(|(target, _, _), _| !ids.contains(target));
-        let mut transitioned = false;
-        let actors = ids
-            .into_iter()
-            .filter_map(|id| {
-                journal.revoke_state_agent(id);
-                let node = graph.nodes.get_mut(&id)?;
-                if matches!(
-                    node.lifecycle,
-                    GraphLifecycle::Closed | GraphLifecycle::Retired | GraphLifecycle::Removed
-                ) {
-                    return None;
-                }
-                let _ = work.set_open(id, false);
-                if let Some(attempt) = node.activation.take() {
-                    attempt.complete(Err(ManagerError::NonLiveAgent(id)));
-                }
-                let actor = node.actor.clone();
-                let cut = actor.as_ref().and_then(|actor| actor.capture_close(false));
-                if node.lifecycle != GraphLifecycle::Closing {
-                    node.lifecycle = if actor.is_some() || node.reservation_pending {
-                        GraphLifecycle::Closing
-                    } else {
-                        GraphLifecycle::Closed
-                    };
-                    transitioned = true;
-                }
-                actor.zip(cut)
-            })
-            .collect();
-        graph.revision += u64::from(transitioned);
-        Ok(actors)
+        Ok(())
     }
 
     fn capture_turn_children(
@@ -5451,16 +5812,16 @@ impl LeaseInner {
     }
 }
 
-pub(crate) struct PromptWaitInner {
+pub(crate) struct PromptWaitInner<T> {
     lease: Arc<LeaseInner>,
     manager: Weak<ManagerInner>,
     watcher_id: u64,
-    result: Mutex<Option<Result<crate::TurnOutcome, PromptWaitError>>>,
+    result: Mutex<Option<Result<T, PromptWaitError>>>,
     completed: Event,
 }
 
-impl PromptWaitInner {
-    fn complete(&self, result: Result<crate::TurnOutcome, PromptWaitError>) {
+impl<T: Clone> PromptWaitInner<T> {
+    fn complete(&self, result: Result<T, PromptWaitError>) {
         let mut slot = self.result.lock_unpoisoned();
         if slot.is_none() {
             *slot = Some(result);
@@ -5468,7 +5829,7 @@ impl PromptWaitInner {
         }
     }
 
-    async fn wait_result(&self) -> Result<crate::TurnOutcome, PromptWaitError> {
+    async fn wait_result(&self) -> Result<T, PromptWaitError> {
         loop {
             if let Some(result) = self.result.lock_unpoisoned().clone() {
                 return result;
@@ -5658,6 +6019,42 @@ pub(crate) async fn enter_managed_turn(
     turn_id: TurnId,
     cancel: &crate::ReasonedCancelToken,
 ) -> Result<(ManagedTurnGuard, CurrentManagedTurn), crate::TurnCancellationReason> {
+    enter_managed(
+        manager,
+        agent_id,
+        turn_id,
+        ActorStatus::Running(turn_id),
+        cancel,
+    )
+    .await
+}
+
+/// The lease of a standalone compaction: a work permit like a turn's, under
+/// an invocation id of its own, with no durable state turn.
+pub(crate) async fn enter_managed_compaction(
+    manager: &Weak<ManagerInner>,
+    agent_id: AgentId,
+    operation_id: u64,
+    cancel: &crate::ReasonedCancelToken,
+) -> Result<(ManagedTurnGuard, CurrentManagedTurn), crate::TurnCancellationReason> {
+    enter_managed(
+        manager,
+        agent_id,
+        TurnId::generate(),
+        ActorStatus::Compacting(operation_id),
+        cancel,
+    )
+    .await
+}
+
+async fn enter_managed(
+    manager: &Weak<ManagerInner>,
+    agent_id: AgentId,
+    turn_id: TurnId,
+    status: ActorStatus,
+    cancel: &crate::ReasonedCancelToken,
+) -> Result<(ManagedTurnGuard, CurrentManagedTurn), crate::TurnCancellationReason> {
+    let turn = matches!(status, ActorStatus::Running(_));
     let Some(inner) = manager.upgrade() else {
         return Err(crate::TurnCancellationReason::Shutdown);
     };
@@ -5671,7 +6068,7 @@ pub(crate) async fn enter_managed_turn(
         return Err(crate::TurnCancellationReason::Shutdown);
     }
     let nonce = NEXT_TURN_NONCE.fetch_add(1, Ordering::Relaxed);
-    let registered = {
+    let (registered, temporary) = {
         let mut graph = inner.graph.lock_unpoisoned();
         if graph.shutting_down {
             return Err(crate::TurnCancellationReason::Shutdown);
@@ -5696,13 +6093,16 @@ pub(crate) async fn enter_managed_turn(
                 }
             });
         }
-        let registered = state.status == ActorStatus::Running(turn_id) && state.active.is_some();
+        let registered = state.status == status && state.active.is_some();
         drop(state);
+        let temporary = node.temporary.clone();
         if registered {
             graph.active_turns.insert((agent_id, turn_id), nonce);
-            inner.journal.register_state_turn(agent_id, turn_id, nonce);
+            if turn && temporary.is_none() {
+                inner.journal.register_state_turn(agent_id, turn_id, nonce);
+            }
         }
-        registered
+        (registered, temporary)
     };
     if !registered {
         drop(permit);
@@ -5734,7 +6134,9 @@ pub(crate) async fn enter_managed_turn(
         owned: Event::new(),
     });
     let current = CurrentManagedTurn {
-        state_access: inner.journal.state_access(agent_id, Some((turn_id, nonce))),
+        state_access: inner
+            .journal
+            .state_access(agent_id, turn.then_some((turn_id, nonce))),
         token,
         tool_call: None,
         lease: TurnPermitLease {
@@ -5744,6 +6146,8 @@ pub(crate) async fn enter_managed_turn(
         mode: None,
         mode_def: None,
         context: None,
+        compaction: None,
+        temporary,
     };
     Ok((
         ManagedTurnGuard {

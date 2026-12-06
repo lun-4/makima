@@ -13,6 +13,7 @@ use std::time::Instant;
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::compaction::CompactionOutcome;
 use crate::types::{TurnId, TurnOutcome};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +235,66 @@ impl TurnTicket {
 
     pub fn peek(&self) -> Option<TurnOutcome> {
         self.shared.outcome.lock_unpoisoned().clone()
+    }
+}
+
+/// Resolves once with how one queued compaction settled.
+#[derive(Clone)]
+pub struct CompactionHandle {
+    operation_id: u64,
+    run_id: u64,
+    shared: Arc<CompactionShared>,
+}
+
+struct CompactionShared {
+    outcome: Mutex<Option<CompactionOutcome>>,
+    event: Event,
+}
+
+impl CompactionHandle {
+    pub(crate) fn new(operation_id: u64, run_id: u64) -> Self {
+        Self {
+            operation_id,
+            run_id,
+            shared: Arc::new(CompactionShared {
+                outcome: Mutex::new(None),
+                event: Event::new(),
+            }),
+        }
+    }
+
+    /// The queue operation id `push_compact` allocated.
+    pub fn operation_id(&self) -> u64 {
+        self.operation_id
+    }
+
+    pub(crate) fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    pub(crate) fn resolve(&self, outcome: CompactionOutcome) {
+        let mut slot = self.shared.outcome.lock_unpoisoned();
+        if slot.is_none() {
+            *slot = Some(outcome);
+            self.shared.event.notify(usize::MAX);
+        }
+    }
+
+    pub fn peek(&self) -> Option<CompactionOutcome> {
+        self.shared.outcome.lock_unpoisoned().clone()
+    }
+
+    pub async fn wait(&self) -> CompactionOutcome {
+        loop {
+            if let Some(outcome) = self.peek() {
+                return outcome;
+            }
+            let listener = self.shared.event.listen();
+            if let Some(outcome) = self.peek() {
+                return outcome;
+            }
+            listener.await;
+        }
     }
 }
 

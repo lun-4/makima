@@ -10,8 +10,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use super::{ActorInner, ActorWork, PendingQueueEntry, TurnAdmission, TurnOrigin};
+use super::{
+    ActorInner, ActorWork, ExtractedCompaction, PendingQueueEntry, TurnAdmission, TurnOrigin,
+};
 use crate::agent::CompactSettlements;
+use crate::cancel::CancelToken;
 use crate::types::TurnId;
 use crate::{AgentInput, ExtractedCommand};
 use makima_storage::id::MakimaId;
@@ -268,7 +271,10 @@ impl ActorQueue {
     }
 
     /// Extracts a same-policy compaction without crossing ordered work.
-    pub(crate) fn pop_interrupt(&self, generation: u64) -> Option<(ExtractedCommand, MakimaId)> {
+    pub(crate) fn pop_interrupt(
+        &self,
+        generation: u64,
+    ) -> Option<(ExtractedCommand, MakimaId, u64)> {
         let mut items = self.items.lock_unpoisoned();
         match items.front() {
             Some(ActorWork::Compact {
@@ -281,8 +287,17 @@ impl ActorQueue {
             ActorWork::Compact {
                 instructions,
                 journal_id,
+                run_id,
                 ..
-            } => Some((ExtractedCommand::Compact(instructions), journal_id)),
+            } => Some((
+                ExtractedCommand::Compact {
+                    instructions,
+                    op: Some(journal_id),
+                    cancel: None,
+                },
+                journal_id,
+                run_id,
+            )),
             _ => unreachable!("front was matched as compact"),
         }
     }
@@ -302,6 +317,7 @@ pub struct InterruptQueue {
     cancellation_generation: u64,
     policy_generation: u64,
     settlements: CompactSettlements,
+    cancel: CancelToken,
 }
 
 impl InterruptQueue {
@@ -310,12 +326,14 @@ impl InterruptQueue {
         cancellation_generation: u64,
         policy_generation: u64,
         settlements: CompactSettlements,
+        cancel: CancelToken,
     ) -> Self {
         Self {
             inner,
             cancellation_generation,
             policy_generation,
             settlements,
+            cancel,
         }
     }
 }
@@ -325,12 +343,24 @@ impl crate::InterruptSource for InterruptQueue {
         Box::pin(async { self.poll() })
     }
 
+    /// An extracted compaction keeps its own cancellation route: cancelling
+    /// its run correlation fires a child of the turn's token.
     fn poll(&self) -> Option<ExtractedCommand> {
-        let state = self.inner.state.lock_unpoisoned();
+        let mut state = self.inner.state.lock_unpoisoned();
         if state.cancellation_generation != self.cancellation_generation {
             return None;
         }
-        let (command, journal_id) = self.inner.queue.pop_interrupt(self.policy_generation)?;
+        let (mut command, journal_id, run_id) =
+            self.inner.queue.pop_interrupt(self.policy_generation)?;
+        if let ExtractedCommand::Compact { cancel, .. } = &mut command {
+            let (trigger, token) = self.cancel.child();
+            state.extracted_compaction = Some(ExtractedCompaction {
+                journal_id,
+                correlation: super::run_correlation(run_id),
+                trigger,
+            });
+            *cancel = Some(token);
+        }
         self.settlements
             .lock_unpoisoned()
             .push((journal_id, self.policy_generation));
@@ -375,7 +405,7 @@ mod tests {
         let extracted = queue.pop_interrupt(generation);
         assert_eq!(extracted.is_some(), compatible);
         assert_eq!(queue.len(), usize::from(!compatible));
-        if let Some((ExtractedCommand::Compact(instructions), _)) = extracted {
+        if let Some((ExtractedCommand::Compact { instructions, .. }, _, _)) = extracted {
             assert_eq!(instructions.as_deref(), Some(INSTRUCTIONS));
         } else {
             assert!(!compatible);
@@ -401,7 +431,7 @@ mod tests {
         assert!(matches!(queue.pop(), Some(ActorWork::Control(_))));
         assert!(matches!(
             queue.pop_interrupt(1),
-            Some((ExtractedCommand::Compact(_), _))
+            Some((ExtractedCommand::Compact { .. }, _, _))
         ));
         assert!(queue.is_empty());
     }
@@ -414,12 +444,12 @@ mod tests {
         assert!(queue.pop_interrupt(2).is_none());
         assert!(matches!(
             queue.pop_interrupt(1),
-            Some((ExtractedCommand::Compact(_), _))
+            Some((ExtractedCommand::Compact { .. }, _, _))
         ));
         assert!(queue.pop_interrupt(1).is_none());
         assert!(matches!(
             queue.pop_interrupt(2),
-            Some((ExtractedCommand::Compact(_), _))
+            Some((ExtractedCommand::Compact { .. }, _, _))
         ));
         assert!(queue.is_empty());
     }

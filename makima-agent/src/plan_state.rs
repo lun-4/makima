@@ -531,6 +531,7 @@ mod tests {
             thinking: None,
             fast: false,
             workflow: false,
+            compaction: None,
             mode: registry.current(&mode).stored_snapshot(&mode),
             options: BTreeMap::new(),
         };
@@ -834,6 +835,7 @@ mod tests {
             thinking: None,
             fast: false,
             workflow: false,
+            compaction: None,
             mode: registry.current(&mode).stored_snapshot(&mode),
             options: BTreeMap::new(),
         };

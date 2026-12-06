@@ -159,7 +159,7 @@ fn has_tool_results(message: &Message) -> bool {
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
-fn coalesce_tool_results<'a>(
+pub(crate) fn coalesce_tool_results<'a>(
     messages: &'a [Message],
     previous: Option<&mut ConversationLink>,
 ) -> Cow<'a, [Message]> {

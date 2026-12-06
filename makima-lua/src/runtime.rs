@@ -17,12 +17,13 @@ use event_listener::Event;
 
 use futures::future::BoxFuture;
 use include_dir::Dir;
+use makima_agent::agent::compaction::{CompactionCall, CompactionError, CompactionReplacement};
 use makima_agent::cancel::{CancelMap, CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
 use makima_agent::shell::ResolvedShell;
-use makima_agent::tools::hook::{Authority, Verdict};
+use makima_agent::tools::hook::{Authority, HOOK_FAILED_REJECTION, PreToolVerdict, Verdict};
 use makima_agent::tools::offload::OutputLimits;
 use makima_agent::tools::{
     Deadline, HeaderResult, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
@@ -80,7 +81,7 @@ use crate::api::util::command::{
     ArgumentCompletion, CommandCompletionCallbacks, CommandGenerationMap, CommandHandlerMap,
     HintWriter, StatusContentWriter, UiAction,
 };
-use crate::api::util::convert::{json_to_lua, lua_to_json_within};
+use crate::api::util::convert::{json_to_lua, lua_to_json_strict, lua_to_json_within};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
 use crate::api::util::setup::ConfigStore;
@@ -106,6 +107,8 @@ const DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const NIL_WITHOUT_FINISH_MSG: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
 pub(crate) const CANCELLED_MSG: &str = "cancelled";
+/// The ctx method a cancelled compaction ctx makes raise `{ kind = "cancelled" }`.
+const CTX_AGENT_METHOD: &str = "agent";
 const TOOL_LIFECYCLE_BUDGET: Duration = Duration::from_secs(2);
 const HANDLER_TIMEOUT_MSG: &str = "timeout";
 pub const MAX_INFLIGHT_TOOLS: usize = 64;
@@ -203,6 +206,15 @@ pub(crate) struct HookRun {
     pub call: Value,
 }
 
+/// One call an agent's `pre_tool_call` hook judges.
+pub(crate) struct PreToolHookRun {
+    pub agent_id: AgentId,
+    pub deadline: Instant,
+    /// `{ tool, tool_id, input, origin }`
+    pub call: Value,
+    pub ctx: Box<LuaCtx>,
+}
+
 #[derive(Clone)]
 pub(crate) struct RequestTx(pub(crate) flume::Sender<Request>);
 
@@ -285,6 +297,15 @@ pub enum Request {
     RunHook {
         run: HookRun,
         reply: flume::Sender<Verdict>,
+    },
+    /// An agent's own `pre_tool_call` hook. Only sent for agents that set one.
+    RunPreToolCallHook {
+        run: PreToolHookRun,
+        reply: flume::Sender<PreToolVerdict>,
+    },
+    RunCompaction {
+        call: CompactionCall,
+        reply: flume::Sender<Result<CompactionReplacement, CompactionError>>,
     },
     MutablePath {
         plugin: Arc<str>,
@@ -625,7 +646,7 @@ pub(crate) struct TaskCell {
     ancestors: Arc<[u64]>,
     /// How many event callbacks fired one another to start this task.
     pub(crate) event_depth: u8,
-    defer_close: Vec<Box<dyn FnOnce() + Send>>,
+    defer_close: Vec<ScopeCleanup>,
     /// End of the current kill grace, armed by the first watchdog poke that
     /// sees a doomed task and cleared at every yield.
     kill_at: Cell<Option<Instant>>,
@@ -1247,6 +1268,11 @@ impl TaskScope {
         scope
     }
 
+    #[cfg(test)]
+    pub(crate) fn scope_cleanups(&self) -> usize {
+        lock_cell(&self.handle).defer_close.len()
+    }
+
     pub(crate) fn handle(&self) -> &TaskHandle {
         &self.handle
     }
@@ -1440,8 +1466,8 @@ impl Drop for TaskScope {
             cell.clear_cancel_hooks(&self.lua);
             (cell.id, std::mem::take(&mut cell.defer_close))
         };
-        for close in cleanup.into_iter().rev() {
-            if catch_unwind(std::panic::AssertUnwindSafe(close)).is_err() {
+        for cleanup in cleanup.into_iter().rev() {
+            if catch_unwind(std::panic::AssertUnwindSafe(cleanup.close)).is_err() {
                 tracing::error!(task_id, "scope resource cleanup panicked");
             }
         }
@@ -1553,8 +1579,35 @@ pub(crate) fn validate_plugin_effect(lua: &Lua) -> Result<(), String> {
     lock_cell(&task).validate_plugin_effect()
 }
 
+/// A cleanup the task runs when its scope ends. `pending` says whether it
+/// still has anything to do; one that does not is dropped when the next is
+/// registered, so a callback that keeps creating and closing helpers keeps
+/// as many as it has open.
+struct ScopeCleanup {
+    pending: Option<Box<dyn Fn() -> bool + Send>>,
+    close: Box<dyn FnOnce() + Send>,
+}
+
 pub(crate) fn register_defer_close(
     lua: &Lua,
+    close: Box<dyn FnOnce() + Send>,
+) -> Result<(), String> {
+    register_scope_cleanup(lua, None, close)
+}
+
+/// [`register_defer_close`] for a cleanup that is only needed while
+/// {pending} holds.
+pub(crate) fn register_defer_close_while(
+    lua: &Lua,
+    pending: Box<dyn Fn() -> bool + Send>,
+    close: Box<dyn FnOnce() + Send>,
+) -> Result<(), String> {
+    register_scope_cleanup(lua, Some(pending), close)
+}
+
+fn register_scope_cleanup(
+    lua: &Lua,
+    pending: Option<Box<dyn Fn() -> bool + Send>>,
     close: Box<dyn FnOnce() + Send>,
 ) -> Result<(), String> {
     let handle = lua
@@ -1564,7 +1617,9 @@ pub(crate) fn register_defer_close(
     if !cell.scope_alive || cell.cancel.is_cancelled() {
         return Err("task scope expired".into());
     }
-    cell.defer_close.push(close);
+    cell.defer_close
+        .retain(|cleanup| cleanup.pending.as_ref().is_none_or(|pending| pending()));
+    cell.defer_close.push(ScopeCleanup { pending, close });
     Ok(())
 }
 
@@ -2993,6 +3048,7 @@ impl LuaRuntime {
         lua.set_app_data(Store::default());
         lua.set_app_data(crate::api::state::StateStore::default());
         lua.set_app_data(ProviderStore::default());
+        lua.set_app_data(crate::api::compaction::StrategyStore::default());
         lua.set_app_data(crate::credentials::RefreshFlights::default());
         let layered: Arc<LayeredTools> = Arc::default();
         lua.set_app_data(SlotStore::new(Arc::clone(&layered)));
@@ -3000,6 +3056,15 @@ impl LuaRuntime {
             tx: tx.clone(),
             layered,
         });
+        let agent_hooks = crate::hook::AgentHooks::default();
+        registry.set_pre_tool_call_hook(crate::hook::PreToolCallBridge {
+            tx: tx.clone(),
+            hooked: agent_hooks.hooked(),
+        });
+        registry
+            .set_compaction_strategy(crate::api::compaction::CompactionBridge { tx: tx.clone() });
+        lua.set_app_data(crate::api::compaction::StrategyWarnings::default());
+        lua.set_app_data(agent_hooks);
         lua.set_app_data(crate::splash::VersionInfo::default());
         lua.set_app_data(crate::splash::PerfInfo::default());
         lua.set_app_data(KeymapStore::new());
@@ -3230,6 +3295,12 @@ impl LuaRuntime {
             store.remove(name);
         }
         if let Some(mut store) = self.lua.app_data_mut::<ProviderStore>() {
+            store.clear_plugin(name);
+        }
+        if let Some(mut store) = self
+            .lua
+            .app_data_mut::<crate::api::compaction::StrategyStore>()
+        {
             store.clear_plugin(name);
         }
         if let Some(mut store) = self.lua.app_data_mut::<AutocmdStore>() {
@@ -3816,6 +3887,7 @@ impl LuaRuntime {
             .map_or(1, |store| store.next_generation(&name));
         let pending_session_options = PendingSessionOptions::new(Arc::clone(&name), generation);
         let pending_providers = PendingProviders::default();
+        let pending_strategies = crate::api::compaction::PendingStrategies::default();
         let context = PluginLoadContext {
             pending: Arc::clone(&self.pending),
             pending_rules: Arc::clone(&pending_rules),
@@ -3833,6 +3905,7 @@ impl LuaRuntime {
             pending_prompts: Arc::clone(&pending_prompts),
             pending_hint: Arc::clone(&pending_hint),
             pending_providers: Arc::clone(&pending_providers),
+            pending_strategies: Arc::clone(&pending_strategies),
         };
         // Global and project config share one root, so a plugin sees the
         // same stores from either.
@@ -4156,6 +4229,7 @@ impl LuaRuntime {
         }
         self.commit_pending_store(&name, pending_store);
         crate::api::provider::commit_pending(&self.lua, &name, &pending_providers);
+        crate::api::compaction::commit_pending(&self.lua, &name, &pending_strategies);
         self.commit_pending_options(&name, pending_options);
         self.commit_pending_completion(&name, pending_sources, pending_expanders);
         with_jobs(&self.lua, |store| {
@@ -4216,6 +4290,9 @@ impl LuaRuntime {
             tracing::warn!(plugin, %error, "failed to unload plugin session options");
         }
         self.registry.clear_plugin(plugin);
+        if let Some(mut hooks) = self.lua.app_data_mut::<crate::hook::AgentHooks>() {
+            hooks.sweep(&self.lua);
+        }
         if let Some(generations) = self.lua.app_data_ref::<Arc<Mutex<CommandGenerationMap>>>() {
             generations
                 .lock_unpoisoned()
@@ -4908,6 +4985,151 @@ async fn run_hook(
             );
             Verdict::Unchanged
         }
+    }
+}
+
+/// Runs {run}'s agent hook as the plugin that set it. Fails closed: a hook
+/// that raises, outlives its window or answers anything but `nil`,
+/// `{ reject = string }`, `{ input = table }` or `{ abort = string }` rejects
+/// the call with [`HOOK_FAILED_REJECTION`]. So does a hook that is gone by
+/// now: dispatch only sends a call while the agent has a hook, so the call
+/// was meant to be judged, and whatever removed the hook since (its owner,
+/// an unload, a new incarnation) cannot let it through unjudged. A call
+/// made after the removal never comes here and runs as usual.
+async fn run_pre_tool_call_hook(
+    lua: &Lua,
+    gate: &Rc<InflightGate>,
+    run: PreToolHookRun,
+) -> PreToolVerdict {
+    let PreToolHookRun {
+        agent_id,
+        deadline,
+        call,
+        mut ctx,
+    } = run;
+    let failed = || PreToolVerdict::Reject(HOOK_FAILED_REJECTION.to_owned());
+    let found = lua
+        .app_data_mut::<crate::hook::AgentHooks>()
+        .and_then(|mut hooks| hooks.lookup(lua, agent_id));
+    let (handler, plugin, owner) = match found {
+        None => {
+            tracing::warn!(%agent_id, "pre-tool-call hook removed while a call waited for it, rejecting the call");
+            return failed();
+        }
+        Some(Ok(found)) => found,
+        Some(Err(error)) => {
+            tracing::warn!(%agent_id, error = %strip_traceback(&error), "pre-tool-call hook unavailable");
+            return failed();
+        }
+    };
+    let mut cell = TaskCell::new(ctx.cancel.clone(), Some(deadline), None);
+    cell.managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
+    cell.set_plugin_origin(Some((Arc::clone(&plugin), owner.generation())));
+    cell.plugin_owner = Some(owner);
+    let scope = TaskScope::new(lua, cell);
+    let handle = Arc::clone(scope.handle());
+    ctx.bind_origin(&handle);
+    let args = match (json_to_lua(lua, &call), lua.create_userdata(*ctx)) {
+        (Ok(call), Ok(ctx)) => (call, ctx),
+        (Err(error), _) | (_, Err(error)) => {
+            tracing::warn!(%agent_id, %plugin, error = %strip_traceback(&error), "pre-tool-call hook arguments failed");
+            return failed();
+        }
+    };
+    let answer = covered(
+        Some(GateGuard::new(gate)),
+        until_abandoned(
+            run_scoped(lua, scope, handler.call_async::<LuaValue>(args)),
+            &handle,
+        ),
+    )
+    .await;
+    let verdict = match answer {
+        Ok(Ok(answer)) => pre_tool_verdict(lua, &answer),
+        Ok(Err(error)) => Err(strip_traceback(&error)),
+        Err(reason) => Err(reason.to_owned()),
+    };
+    verdict.unwrap_or_else(|error| {
+        tracing::warn!(%agent_id, %plugin, tool = ?call.get("tool"), %error, "pre-tool-call hook failed, rejecting the call");
+        failed()
+    })
+}
+
+/// Runs the strategy {call} names as `fn(agent, ctx, opts)`, as the plugin
+/// that registered it, in a task scope carrying the compaction's lease. The
+/// outcome is read from the invocation, whatever the strategy returned.
+async fn run_compaction_strategy(
+    lua: &Lua,
+    gate: &Rc<InflightGate>,
+    call: CompactionCall,
+) -> Result<CompactionReplacement, CompactionError> {
+    let invocation = Arc::clone(&call.invocation);
+    let agent_id = invocation.agent_id();
+    let (handler, plugin) = crate::api::compaction::resolve_strategy(lua, agent_id, &call.strategy)
+        .ok_or(CompactionError::NoStrategy)?;
+    let (agent, mut ctx) = crate::api::agent::compaction_arguments(lua, &invocation)
+        .map_err(CompactionError::Failed)?;
+    let owner = crate::orchestration::plugin_authority(lua, Arc::clone(&plugin));
+    let mut cell = TaskCell::new(invocation.cancel().clone(), None, None);
+    cell.managed_turn = invocation.managed_turn().cloned();
+    cell.set_plugin_origin(Some((Arc::clone(&plugin), owner.generation())));
+    cell.plugin_owner = Some(owner);
+    let scope = TaskScope::new(lua, cell);
+    let handle = Arc::clone(scope.handle());
+    ctx.bind_origin(&handle);
+    let args = (|| {
+        let opts = lua.create_table()?;
+        opts.set("instructions", call.instructions.as_deref())?;
+        opts.set("context_size", call.context_size)?;
+        opts.set("context_window", call.context_window)?;
+        let agent = lua.create_userdata(agent)?;
+        crate::api::compaction::raise_cancelled_as_table(lua, &agent)?;
+        let ctx = lua.create_userdata(ctx)?;
+        crate::api::compaction::raise_cancelled_for_methods(lua, &ctx, &[CTX_AGENT_METHOD])?;
+        Ok::<_, mlua::Error>((agent, ctx, opts))
+    })()
+    .map_err(|error| CompactionError::Failed(strip_traceback(&error)))?;
+    let answer = covered(
+        Some(GateGuard::new(gate)),
+        until_abandoned(
+            run_scoped(lua, scope, handler.call_async::<()>(args)),
+            &handle,
+        ),
+    )
+    .await;
+    let result = match answer {
+        Ok(Ok(())) => invocation.take_replacement(),
+        _ if invocation.is_invalidated() => Err(CompactionError::Cancelled),
+        Ok(Err(error)) => Err(CompactionError::Failed(strip_traceback(&error))),
+        Err(reason) => Err(CompactionError::Failed(reason.to_owned())),
+    };
+    if let Err(error) = &result {
+        tracing::warn!(%agent_id, %plugin, strategy = %call.strategy, %error, "compaction strategy failed");
+    }
+    result
+}
+
+fn pre_tool_verdict(lua: &Lua, answer: &LuaValue) -> Result<PreToolVerdict, String> {
+    let table = match answer {
+        LuaValue::Nil => return Ok(PreToolVerdict::Run),
+        LuaValue::Table(table) => table,
+        other => return Err(format!("hook returned a {}", other.type_name())),
+    };
+    let mut fields = table.pairs::<String, LuaValue>();
+    let (key, value) = match (fields.next(), fields.next()) {
+        (Some(field), None) => field.map_err(|error| error.to_string())?,
+        _ => return Err("hook answer must have exactly one field".into()),
+    };
+    match (key.as_str(), value) {
+        ("reject", LuaValue::String(text)) => Ok(PreToolVerdict::Reject(text.to_string_lossy())),
+        ("abort", LuaValue::String(reason)) => Ok(PreToolVerdict::Abort(reason.to_string_lossy())),
+        ("input", input @ LuaValue::Table(_)) => lua_to_json_strict(lua, &input)
+            .map(PreToolVerdict::Replace)
+            .map_err(|error| error.to_string()),
+        (key, value) => Err(format!(
+            "hook answered {key} = {}; expected reject, abort (strings) or input (table)",
+            value.type_name()
+        )),
     }
 }
 
@@ -5778,6 +6000,24 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
+                        Request::RunPreToolCallHook { run, reply } => {
+                            let lua = rt.lua.clone();
+                            let gate = Rc::clone(&gate);
+                            ex.spawn(async move {
+                                let verdict = run_pre_tool_call_hook(&lua, &gate, run).await;
+                                let _ = reply.send(verdict);
+                            })
+                            .detach();
+                        }
+                        Request::RunCompaction { call, reply } => {
+                            let lua = rt.lua.clone();
+                            let gate = Rc::clone(&gate);
+                            ex.spawn(async move {
+                                let result = run_compaction_strategy(&lua, &gate, call).await;
+                                let _ = reply.send(result);
+                            })
+                            .detach();
+                        }
                         Request::RunInitLua {
                             source,
                             source_name,
@@ -5920,6 +6160,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             if event == crate::agent_autocmd::AGENT_CLOSED_EVENT
                                 && let Some(agent) = &agent
                             {
+                                if let Some(mut hooks) = rt.lua.app_data_mut::<crate::hook::AgentHooks>() {
+                                    hooks.set(&rt.lua, agent.id(), None);
+                                }
                                 let changed = rt.lua.app_data_mut::<StatusContentStore>()
                                     .is_some_and(|mut store| store.clear_root(agent.id()));
                                 if changed {
@@ -6256,6 +6499,31 @@ mod tests {
     use std::future::poll_fn;
     use std::task::Poll;
     use test_case::test_case;
+
+    /// A call the bridge sent because the agent had a hook is rejected, and
+    /// its tool never runs, when the hook was cleared before the runtime
+    /// got to it.
+    #[test]
+    fn queued_pre_tool_call_rejects_after_hook_is_cleared() {
+        let lua = Lua::new();
+        lua.set_app_data(crate::hook::AgentHooks::default());
+        let gate = Rc::new(InflightGate::new(lua.clone()));
+        let ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
+        let verdict = smol::block_on(run_pre_tool_call_hook(
+            &lua,
+            &gate,
+            PreToolHookRun {
+                agent_id: AgentId::generate(),
+                deadline: Instant::now() + Duration::from_secs(1),
+                call: serde_json::json!({ "tool": "write", "tool_id": "t1", "input": {}, "origin": "model" }),
+                ctx: Box::new(LuaCtx::handler(&ctx)),
+            },
+        ));
+        assert!(
+            matches!(&verdict, PreToolVerdict::Reject(reason) if reason == HOOK_FAILED_REJECTION),
+            "{verdict:?}"
+        );
+    }
 
     #[test]
     fn nested_slot_keeps_reload_waiting_after_parent_exits() {
