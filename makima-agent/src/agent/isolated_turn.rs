@@ -4,36 +4,32 @@ use std::sync::Arc;
 use flume::Receiver;
 use futures_lite::future;
 
-use makima_providers::provider::Provider;
 use makima_providers::{
-    ConversationEnd, ConversationLink, ConversationRelation, ImageSource, Invocation,
-    InvocationPurpose, Message, Model, ProviderEvent, RequestDeliveryTracker, RequestOptions,
+    ContentBlock, ConversationEnd, ConversationLink, ImageSource, Invocation, InvocationPurpose,
+    Message, ProviderEvent, RequestDeliveryTracker, Role,
 };
 use makima_storage::id::SessionRef;
-use serde_json::Value;
 use thiserror::Error;
 
-use crate::actor::{ActorError, AgentActorHandle, EffectiveAgentConfig};
+use crate::actor::ActorError;
 use crate::cancel::CancelToken;
-use crate::context::{ContextBinding, ContextPolicy, RootContext, root_context};
-use crate::journal::{JournalCommit, JournalError, JournalIncarnation};
 use crate::prompt::ResolvedSlots;
-use crate::state::{StateAccess, StateError};
 use crate::template::env_vars_for;
 use crate::{AgentMode, AgentRef, HistorySnapshot, ManagerError, ModeDef, ModeRegistry};
 
+use super::request_inputs::RequestInputs;
 use super::streaming::{end_conversation_detached, fresh_id};
 use super::{
-    Instructions, PromptSlotSource, UNAVAILABLE_RESULT, build_system_prompt_with_def,
-    close_dangling_tool_calls, load_instructions,
+    Instructions, UNAVAILABLE_RESULT, build_system_prompt_with_def, close_dangling_tool_calls,
 };
 
 pub(crate) const OPERATION_CANCELLED: &str = "operation cancelled";
-const FALLBACK_SYSTEM: &str =
-    "You are a helpful coding assistant. Answer concisely from the conversation context.";
+const MAX_TOOL_REJECTIONS: usize = 2;
+const TOOLS_UNAVAILABLE_RESULT: &str = "Tools are unavailable for side questions. Answer directly.";
+const TOOLS_REJECTED_ERROR: &str = "the model kept calling tools, which side questions cannot use";
 
 const BTW_REMINDER: &str = "<system-reminder>\nThis is a side question. Answer it directly in a \
-single response.\n- You have NO tools: you cannot read files, run commands, or take any action.\n\
+single response.\n- Tools are listed but unavailable: any call is rejected, so do not call them.\n\
 - One-off response: there are no follow-up turns.\n- Answer ONLY from the existing conversation \
 context.\n- Never say \"Let me...\", \"I'll now...\", or promise any action.\n- If you don't know, \
 say so; do not offer to look it up.\n</system-reminder>";
@@ -53,10 +49,6 @@ pub enum IsolatedTurnError {
     Manager(#[from] ManagerError),
     #[error(transparent)]
     Actor(#[from] ActorError),
-    #[error(transparent)]
-    State(#[from] StateError),
-    #[error(transparent)]
-    Journal(#[from] JournalError),
     #[error("agent configuration is not initialized")]
     NoConfig,
 }
@@ -66,7 +58,6 @@ pub struct IsolatedPrompt {
     pub(crate) override_text: Option<Arc<str>>,
     pub(crate) append_text: Option<Arc<str>>,
     pub(crate) modes: Arc<ModeRegistry>,
-    pub(crate) cold_slots: Option<PromptSlotSource>,
     pub(crate) session_id: Option<SessionRef>,
 }
 
@@ -104,7 +95,6 @@ impl IsolatedPrompt {
 }
 
 pub(crate) struct IsolatedSnapshot {
-    pub(crate) config: Arc<EffectiveAgentConfig>,
     pub(crate) history: Arc<HistorySnapshot>,
     pub(crate) prompt: Option<IsolatedPrompt>,
 }
@@ -124,22 +114,13 @@ impl AgentRef {
         self.validate_live()?;
         let incarnation = self.incarnation()?;
         let actor = self.manager().actor_for_incarnation(&incarnation)?;
-        let IsolatedSnapshot {
-            config,
-            history,
-            prompt,
-        } = actor.isolated_snapshot()?;
-        let recorded = root_context(&self.state_access())?;
-        let definition = prompt
-            .as_ref()
-            .map(|prompt| prompt.modes.current(&AgentMode::Build));
-        let cold_slots = prompt.as_ref().and_then(|prompt| prompt.cold_slots.clone());
-        let journal = self.manager().journal();
+        let IsolatedSnapshot { history, prompt } = actor.isolated_snapshot()?;
+        let manager = self.manager();
+        let agent_id = self.id();
+        let journal = manager.journal();
         let session_id = prompt
-            .as_ref()
-            .and_then(|prompt| prompt.session_id.clone())
+            .and_then(|prompt| prompt.session_id)
             .or_else(|| journal.session_id().map(SessionRef::from));
-        let access = self.state_access();
         let (stop, cancel) = cancel.child();
         smol::spawn(async move {
             let closed = smol::spawn({
@@ -149,46 +130,16 @@ impl AgentRef {
                     stop.cancel();
                 }
             });
-            let recorded = if let (None, Some(slots)) = (&recorded, cold_slots) {
-                cancel
-                    .race(async {
-                        let slots = slots.current().await;
-                        initialize_context(
-                            &actor,
-                            access,
-                            config.context.cwd(),
-                            &slots,
-                            incarnation.reservation,
-                        )
-                        .map(Some)
-                    })
-                    .await
-            } else {
-                Ok(Ok(recorded))
-            };
-            match recorded {
-                Ok(Ok(recorded)) => {
-                    let system = match (&prompt, recorded) {
-                        (Some(prompt), Some(context)) => prompt.system(
-                            config.context.cwd(),
-                            &AgentMode::Build,
-                            definition.as_ref(),
-                            &context.instructions,
-                            &context.slots,
-                        ),
-                        (Some(prompt), None) => prompt.compose(|| FALLBACK_SYSTEM.into()),
-                        (None, _) => FALLBACK_SYSTEM.into(),
-                    };
-                    let previous = history.conversation.as_ref().and_then(|conversation| {
-                        conversation.link(ConversationRelation::Branches, history.messages.len())
-                    });
+            match cancel
+                .race(manager.fork_seed_from(agent_id, &history, None))
+                .await
+            {
+                Ok(Ok(seed)) => {
                     run_isolated_turn(
                         IsolatedTurnRequest {
-                            provider: Arc::clone(&config.provider),
-                            model: config.model.clone(),
+                            inputs: seed.inputs,
                             history: history.messages.as_ref().clone(),
-                            previous,
-                            system,
+                            previous: seed.lineage,
                             question,
                             images,
                             session_id,
@@ -214,40 +165,6 @@ impl AgentRef {
     }
 }
 
-fn initialize_context(
-    actor: &AgentActorHandle,
-    access: StateAccess,
-    cwd: &Path,
-    slots: &ResolvedSlots,
-    reservation: u64,
-) -> Result<Arc<RootContext>, IsolatedTurnError> {
-    let idle = actor.prepare_idle().ok();
-    if let Some(context) = root_context(&access)? {
-        return Ok(context);
-    }
-    let journal = Arc::clone(&access.journal);
-    let instructions = load_instructions(&cwd.to_string_lossy());
-    let (context, update) = ContextBinding::capture(access)?.prepare(
-        &instructions,
-        slots,
-        true,
-        ContextPolicy::Admission,
-    )?;
-    if idle.is_some() {
-        journal.commit_for(
-            JournalIncarnation {
-                agent: actor.agent_id(),
-                reservation,
-            },
-            JournalCommit {
-                context_updates: vec![update],
-                ..Default::default()
-            },
-        )?;
-    }
-    Ok(context)
-}
-
 pub async fn collect_answer(events: Receiver<IsolatedTurnEvent>) -> Result<String, String> {
     let mut answer = String::new();
     while let Ok(event) = events.recv_async().await {
@@ -263,123 +180,168 @@ pub async fn collect_answer(events: Receiver<IsolatedTurnEvent>) -> Result<Strin
 }
 
 struct IsolatedTurnRequest {
-    provider: Arc<dyn Provider>,
-    model: Model,
+    inputs: Arc<RequestInputs>,
     history: Vec<Message>,
     /// The link of the conversation `history` was copied from.
     previous: Option<ConversationLink>,
-    system: String,
     question: String,
     images: Vec<ImageSource>,
     session_id: Option<SessionRef>,
     cancel: CancelToken,
 }
 
+fn tool_call_ids(message: &Message) -> Vec<String> {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rejection_message(call_ids: Vec<String>) -> Message {
+    Message {
+        role: Role::User,
+        content: call_ids
+            .into_iter()
+            .map(|tool_use_id| ContentBlock::ToolResult {
+                tool_use_id,
+                content: TOOLS_UNAVAILABLE_RESULT.into(),
+                is_error: true,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
 async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<IsolatedTurnEvent>) {
     let IsolatedTurnRequest {
-        provider,
-        model,
+        inputs,
         mut history,
         previous,
-        mut system,
         question,
         images,
         session_id,
         cancel,
     } = request;
-    crate::prompt::append_model_identity(&mut system, &model);
     close_dangling_tool_calls(&mut history, UNAVAILABLE_RESULT);
     history.push(Message::user_with_images(
         format!("{BTW_REMINDER}\n\n{question}"),
         images,
     ));
-    let messages = makima_providers::adapt_images_for_model(&model, &history).await;
-    let tools = Value::Array(Vec::new());
-    let (provider_tx, provider_rx) = flume::unbounded();
-    let forwarder = smol::spawn({
-        let output = output.clone();
-        async move {
-            while let Ok(event) = provider_rx.recv_async().await {
-                let event = match event {
-                    ProviderEvent::TextDelta { text } => IsolatedTurnEvent::TextDelta(text),
-                    ProviderEvent::ThinkingDelta { text } => IsolatedTurnEvent::ThinkingDelta(text),
-                    ProviderEvent::ThinkingBlockEnd
-                    | ProviderEvent::ToolUseStart { .. }
-                    | ProviderEvent::PromptProgress { .. } => continue,
-                };
-                if output.send_async(event).await.is_err() {
-                    break;
+    let conversation_id = fresh_id();
+    let mut delivered = false;
+    let mut rejections = 0;
+    let terminal = loop {
+        let messages = makima_providers::adapt_images_for_model(&inputs.model, &history).await;
+        let (provider_tx, provider_rx) = flume::unbounded();
+        let forwarder = smol::spawn({
+            let output = output.clone();
+            async move {
+                while let Ok(event) = provider_rx.recv_async().await {
+                    let event = match event {
+                        ProviderEvent::TextDelta { text } => IsolatedTurnEvent::TextDelta(text),
+                        ProviderEvent::ThinkingDelta { text } => {
+                            IsolatedTurnEvent::ThinkingDelta(text)
+                        }
+                        ProviderEvent::ThinkingBlockEnd
+                        | ProviderEvent::ToolUseStart { .. }
+                        | ProviderEvent::PromptProgress { .. } => continue,
+                    };
+                    if output.send_async(event).await.is_err() {
+                        break;
+                    }
                 }
             }
+        });
+        let invocation = Invocation {
+            conversation_id: Arc::clone(&conversation_id),
+            operation_id: fresh_id(),
+            attempt: 0,
+            purpose: InvocationPurpose::Isolated,
+            agent_id: None,
+            previous: previous.clone(),
+        };
+        let delivery = RequestDeliveryTracker::new();
+        let result = future::race(
+            inputs.provider.stream_message(
+                &inputs.model,
+                &messages,
+                &inputs.system,
+                &inputs.schemas,
+                &provider_tx,
+                inputs.options,
+                session_id.as_ref(),
+                &invocation,
+                delivery.attempt(invocation.attempt),
+            ),
+            async {
+                cancel.cancelled().await;
+                Err(crate::AgentError::Cancelled)
+            },
+        )
+        .await;
+        delivery.end_attempt(result.is_ok());
+        drop(provider_tx);
+        forwarder.await;
+        delivered |= delivery.is_delivered();
+        match result {
+            Ok(response) => {
+                let call_ids = tool_call_ids(&response.message);
+                if call_ids.is_empty() {
+                    break IsolatedTurnEvent::Done;
+                }
+                if rejections == MAX_TOOL_REJECTIONS {
+                    break IsolatedTurnEvent::Error(TOOLS_REJECTED_ERROR.into());
+                }
+                rejections += 1;
+                history.push(response.message);
+                history.push(rejection_message(call_ids));
+            }
+            Err(crate::AgentError::Cancelled) => break IsolatedTurnEvent::Cancelled,
+            Err(error) => break IsolatedTurnEvent::Error(error.to_string()),
         }
-    });
-    let invocation = Invocation {
-        conversation_id: fresh_id(),
-        operation_id: fresh_id(),
-        attempt: 0,
-        purpose: InvocationPurpose::Isolated,
-        agent_id: None,
-        previous,
     };
-    let delivery = RequestDeliveryTracker::new();
-    let result = future::race(
-        provider.stream_message(
-            &model,
-            &messages,
-            &system,
-            &tools,
-            &provider_tx,
-            RequestOptions::default(),
-            session_id.as_ref(),
-            &invocation,
-            delivery.attempt(invocation.attempt),
-        ),
-        async {
-            cancel.cancelled().await;
-            Err(crate::AgentError::Cancelled)
-        },
-    )
-    .await;
-    delivery.end_attempt(result.is_ok());
-    drop(provider_tx);
-    forwarder.await;
-    if delivery.is_delivered() {
-        end_conversation_detached(
-            &provider,
-            invocation.conversation_id,
-            ConversationEnd::Closed,
-        );
+    if delivered {
+        end_conversation_detached(&inputs.provider, conversation_id, ConversationEnd::Closed);
     }
-    let terminal = match result {
-        Ok(_) => IsolatedTurnEvent::Done,
-        Err(crate::AgentError::Cancelled) => IsolatedTurnEvent::Cancelled,
-        Err(error) => IsolatedTurnEvent::Error(error.to_string()),
-    };
     let _ = output.send_async(terminal).await;
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use makima_providers::provider::{BoxFuture, Provider};
     use makima_providers::{
-        ContentBlock, ConversationRelation, ProviderEvent, RequestDelivery, Role, StopReason,
-        StreamResponse, TokenUsage,
+        ConversationRelation, Effort, Model, ProviderEvent, RequestDelivery, RequestOptions,
+        StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
+    use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
 
     const SOURCE_CONVERSATION: &str = "source";
     const SOURCE_SHARED: usize = 4;
+    const SYSTEM: &str = "agent system";
+    const MODEL_SPEC: &str = "openai/gpt-4o";
+    const TOOL: &str = "probe";
+    const OPTIONS: RequestOptions = RequestOptions {
+        thinking: ThinkingConfig::Effort(Effort::High),
+        fast: true,
+    };
 
-    #[derive(Default)]
+    #[derive(Clone)]
     struct Captured {
         messages: Vec<Message>,
         tools: Value,
         system: String,
-        invocation: Option<Invocation>,
+        model: String,
+        options: RequestOptions,
+        invocation: Invocation,
     }
 
     enum ProviderOutcome {
@@ -390,47 +352,82 @@ mod tests {
     }
 
     struct CapturingProvider {
-        captured: Arc<Mutex<Captured>>,
+        captured: Arc<Mutex<Vec<Captured>>>,
         outcome: ProviderOutcome,
         ended: Option<flume::Sender<(Arc<str>, ConversationEnd)>>,
+        tool_call_replies: usize,
+    }
+
+    impl CapturingProvider {
+        fn new(outcome: ProviderOutcome) -> (Arc<Self>, Arc<Mutex<Vec<Captured>>>) {
+            let captured = Arc::default();
+            let provider = Arc::new(Self {
+                captured: Arc::clone(&captured),
+                outcome,
+                ended: None,
+                tool_call_replies: 0,
+            });
+            (provider, captured)
+        }
+    }
+
+    fn reply(content: ContentBlock) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![content],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::EndTurn),
+        }
+    }
+
+    fn tool_use(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: TOOL.into(),
+            input: json!({}),
+            thought_signature: None,
+        }
     }
 
     impl Provider for CapturingProvider {
         fn stream_message<'a>(
             &'a self,
-            _model: &'a Model,
+            model: &'a Model,
             messages: &'a [Message],
             system: &'a str,
             tools: &'a Value,
             events: &'a flume::Sender<ProviderEvent>,
-            _opts: RequestOptions,
+            opts: RequestOptions,
             _session_id: Option<&'a SessionRef>,
             invocation: &'a Invocation,
             delivery: RequestDelivery,
         ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
             let mut captured = self.captured.lock().unwrap();
-            captured.invocation = Some(invocation.clone());
-            captured.messages = messages.to_vec();
-            captured.tools = tools.clone();
-            captured.system = system.to_owned();
+            let request_index = captured.len();
+            captured.push(Captured {
+                messages: messages.to_vec(),
+                tools: tools.clone(),
+                system: system.to_owned(),
+                model: model.spec(),
+                options: opts,
+                invocation: invocation.clone(),
+            });
             drop(captured);
             match self.outcome {
+                ProviderOutcome::Success if request_index < self.tool_call_replies => {
+                    Box::pin(async move { Ok(reply(tool_use(&format!("call-{request_index}")))) })
+                }
                 ProviderOutcome::Success => {
                     let _ = events.send(ProviderEvent::TextDelta {
                         text: "answer".into(),
                     });
                     Box::pin(async {
-                        Ok(StreamResponse {
-                            message: Message {
-                                role: Role::Assistant,
-                                content: vec![ContentBlock::Text {
-                                    text: "answer".into(),
-                                }],
-                                ..Default::default()
-                            },
-                            usage: TokenUsage::default(),
-                            stop_reason: Some(StopReason::EndTurn),
-                        })
+                        Ok(reply(ContentBlock::Text {
+                            text: "answer".into(),
+                        }))
                     })
                 }
                 ProviderOutcome::Failure => Box::pin(async {
@@ -458,6 +455,37 @@ mod tests {
         }
     }
 
+    fn agent_inputs(provider: Arc<dyn Provider>) -> Arc<RequestInputs> {
+        Arc::new(RequestInputs::new(
+            SYSTEM.into(),
+            json!([{ "name": TOOL, "description": "probe", "input_schema": {} }]),
+            Arc::default(),
+            None,
+            Arc::default(),
+            None,
+            provider,
+            Arc::new(Model::from_spec(MODEL_SPEC).unwrap()),
+            OPTIONS,
+        ))
+    }
+
+    fn request(
+        provider: Arc<CapturingProvider>,
+        history: Vec<Message>,
+        previous: Option<ConversationLink>,
+        cancel: CancelToken,
+    ) -> IsolatedTurnRequest {
+        IsolatedTurnRequest {
+            inputs: agent_inputs(provider),
+            history,
+            previous,
+            question: "why?".into(),
+            images: Vec::new(),
+            session_id: None,
+            cancel,
+        }
+    }
+
     /// The request owns its history (`IsolatedTurnRequest.history: Vec<Message>`),
     /// so an isolated turn cannot reach the caller's primary history at all --
     /// that guarantee is enforced by the signature, not by an assertion here.
@@ -466,25 +494,15 @@ mod tests {
         outcome: ProviderOutcome,
         cancel: CancelToken,
     ) -> Vec<IsolatedTurnEvent> {
-        let original = vec![Message::user("primary".into())];
-        let provider = Arc::new(CapturingProvider {
-            captured: Arc::new(Mutex::new(Captured::default())),
-            outcome,
-            ended: None,
-        });
+        let (provider, _) = CapturingProvider::new(outcome);
         let (tx, rx) = flume::unbounded();
         run_isolated_turn(
-            IsolatedTurnRequest {
+            request(
                 provider,
-                model: Model::from_spec("openai/gpt-4o").unwrap(),
-                history: original.clone(),
-                previous: None,
-                system: "system".into(),
-                question: "why?".into(),
-                images: Vec::new(),
-                session_id: None,
+                vec![Message::user("primary".into())],
+                None,
                 cancel,
-            },
+            ),
             tx,
         )
         .await;
@@ -514,31 +532,18 @@ mod tests {
             if cancelled {
                 trigger.cancel();
             }
-            let captured = Arc::new(Mutex::new(Captured::default()));
             let (ended_tx, ended_rx) = flume::unbounded();
+            let captured = Arc::new(Mutex::new(Vec::new()));
             let provider = Arc::new(CapturingProvider {
                 captured: Arc::clone(&captured),
                 outcome,
                 ended: Some(ended_tx),
+                tool_call_replies: 0,
             });
             let (tx, _rx) = flume::unbounded();
-            run_isolated_turn(
-                IsolatedTurnRequest {
-                    provider,
-                    model: Model::from_spec("openai/gpt-4o").unwrap(),
-                    history: Vec::new(),
-                    previous: Some(link()),
-                    system: "system".into(),
-                    question: "why?".into(),
-                    images: Vec::new(),
-                    session_id: None,
-                    cancel,
-                },
-                tx,
-            )
-            .await;
+            run_isolated_turn(request(provider, Vec::new(), Some(link()), cancel), tx).await;
 
-            let invocation = captured.lock().unwrap().invocation.clone().unwrap();
+            let invocation = captured.lock().unwrap()[0].invocation.clone();
             assert_eq!(invocation.purpose, InvocationPurpose::Isolated);
             assert_eq!(invocation.attempt, 0);
             assert_eq!(invocation.previous, Some(link()));
@@ -577,40 +582,24 @@ mod tests {
         smol::block_on(async {
             let dangling = Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: "call-1".into(),
-                    name: "read".into(),
-                    input: serde_json::json!({}),
-                    thought_signature: None,
-                }],
+                content: vec![tool_use("call-1")],
                 ..Default::default()
             };
-            let original = vec![Message::user("primary".into()), dangling];
-            let captured = Arc::new(Mutex::new(Captured::default()));
-            let provider = Arc::new(CapturingProvider {
-                captured: Arc::clone(&captured),
-                outcome: ProviderOutcome::Success,
-                ended: None,
-            });
+            let (provider, captured) = CapturingProvider::new(ProviderOutcome::Success);
             let (tx, _rx) = flume::unbounded();
             run_isolated_turn(
-                IsolatedTurnRequest {
+                request(
                     provider,
-                    model: Model::from_spec("openai/gpt-4o").unwrap(),
-                    history: original.clone(),
-                    previous: None,
-                    system: "system".into(),
-                    question: "why?".into(),
-                    images: Vec::new(),
-                    session_id: None,
-                    cancel: CancelToken::none(),
-                },
+                    vec![Message::user("primary".into()), dangling],
+                    None,
+                    CancelToken::none(),
+                ),
                 tx,
             )
             .await;
 
             let captured = captured.lock().unwrap();
-            let closed = captured.messages.iter().any(|message| {
+            let closed = captured[0].messages.iter().any(|message| {
                 message.content.iter().any(|block| {
                     matches!(
                         block,
@@ -627,42 +616,85 @@ mod tests {
     }
 
     #[test]
-    fn isolated_turn_uses_copy_and_empty_tools() {
-        const EXPECTED_SYSTEM: &str =
-            "system\n\n# Model identity\n- Model: gpt-4o\n- Provider: openai";
+    fn isolated_turn_sends_the_agent_request_header_and_extends_its_history() {
         smol::block_on(async {
             let original = vec![Message::user("primary".into())];
-            let captured = Arc::new(Mutex::new(Captured::default()));
-            let provider = Arc::new(CapturingProvider {
-                captured: Arc::clone(&captured),
-                outcome: ProviderOutcome::Success,
-                ended: None,
-            });
+            let (provider, captured) = CapturingProvider::new(ProviderOutcome::Success);
+            let inputs = agent_inputs(provider.clone());
             let (tx, rx) = flume::unbounded();
             run_isolated_turn(
-                IsolatedTurnRequest {
-                    provider,
-                    model: Model::from_spec("openai/gpt-4o").unwrap(),
-                    history: original.clone(),
-                    previous: None,
-                    system: "system".into(),
-                    question: "why?".into(),
-                    images: Vec::new(),
-                    session_id: None,
-                    cancel: CancelToken::none(),
-                },
+                request(provider, original.clone(), None, CancelToken::none()),
                 tx,
             )
             .await;
 
             let captured = captured.lock().unwrap();
-            assert_eq!(captured.tools, Value::Array(Vec::new()));
-            assert_eq!(captured.messages.len(), original.len() + 1);
-            assert_eq!(
-                captured.system, EXPECTED_SYSTEM,
-                "the isolated turn must preserve the caller's system text and identify its model"
-            );
+            let [sent] = captured.as_slice() else {
+                panic!("one request, got {}", captured.len())
+            };
+            assert_eq!(sent.system, inputs.system);
+            assert_eq!(sent.tools, inputs.schemas);
+            assert_eq!(sent.model, inputs.model.spec());
+            assert_eq!(sent.options, OPTIONS);
+            assert!(sent.messages.starts_with(&original));
+            assert_eq!(sent.messages.len(), original.len() + 1);
             assert!(rx.iter().any(|event| event == IsolatedTurnEvent::Done));
+        });
+    }
+
+    #[test_case(0, true ; "answers_directly")]
+    #[test_case(1, true ; "answers_after_one_rejection")]
+    #[test_case(MAX_TOOL_REJECTIONS, true ; "answers_after_the_last_rejection")]
+    #[test_case(MAX_TOOL_REJECTIONS + 1, false ; "fails_when_tools_keep_being_called")]
+    fn isolated_turn_rejects_tool_calls_and_retries_on_the_previous_prefix(
+        tool_call_replies: usize,
+        answered: bool,
+    ) {
+        smol::block_on(async {
+            let original = vec![Message::user("primary".into())];
+            let captured = Arc::default();
+            let provider = Arc::new(CapturingProvider {
+                captured: Arc::clone(&captured),
+                outcome: ProviderOutcome::Success,
+                ended: None,
+                tool_call_replies,
+            });
+            let (tx, rx) = flume::unbounded();
+            run_isolated_turn(
+                request(provider, original.clone(), None, CancelToken::none()),
+                tx,
+            )
+            .await;
+
+            let sent = captured.lock().unwrap().clone();
+            assert_eq!(sent.len(), tool_call_replies.min(MAX_TOOL_REJECTIONS) + 1);
+            for (index, pair) in sent.windows(2).enumerate() {
+                let (previous, next) = (&pair[0], &pair[1]);
+                assert!(next.messages.starts_with(&previous.messages));
+                assert_eq!(next.system, previous.system);
+                assert_eq!(next.tools, previous.tools);
+                let [call, rejection] = &next.messages[previous.messages.len()..] else {
+                    panic!("one assistant message and one rejection are appended")
+                };
+                assert_eq!(call.role, Role::Assistant);
+                assert_eq!(
+                    rejection.content,
+                    vec![ContentBlock::ToolResult {
+                        tool_use_id: format!("call-{index}"),
+                        content: TOOLS_UNAVAILABLE_RESULT.into(),
+                        is_error: true,
+                    }]
+                );
+            }
+            let terminal = rx.iter().last();
+            assert_eq!(
+                terminal,
+                Some(if answered {
+                    IsolatedTurnEvent::Done
+                } else {
+                    IsolatedTurnEvent::Error(TOOLS_REJECTED_ERROR.into())
+                })
+            );
         });
     }
 }

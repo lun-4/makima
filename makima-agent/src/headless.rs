@@ -551,8 +551,6 @@ impl HeadlessBackend {
                 override_text: options.system_override.map(Arc::from),
                 append_text: options.append_system.map(Arc::from),
                 modes: Arc::clone(&params.modes),
-                cold_slots: (profile.question_mode != QuestionMode::Tui && !options.child)
-                    .then(|| setup.slots.clone()),
                 session_id: params.session_id.clone(),
             },
             answers: options.answers,
@@ -1859,6 +1857,65 @@ pub(crate) mod tests {
         }
     }
 
+    struct FullRequest {
+        model: String,
+        system: String,
+        tools: Value,
+        messages: Vec<Message>,
+        options: RequestOptions,
+    }
+
+    struct FullRecordingProvider {
+        requests: flume::Sender<FullRequest>,
+    }
+
+    impl Provider for FullRecordingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            _: &'a flume::Sender<makima_providers::ProviderEvent>,
+            options: RequestOptions,
+            _: Option<&'a SessionRef>,
+            _invocation: &'a Invocation,
+            _delivery: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+            let _ = self.requests.send(FullRequest {
+                model: model.spec(),
+                system: system.into(),
+                tools: tools.clone(),
+                messages: messages.to_vec(),
+                options,
+            });
+            Box::pin(async { Ok(response(FIRST)) })
+        }
+    }
+
+    struct SideQuestionProbe(&'static str);
+
+    impl crate::tools::Tool for SideQuestionProbe {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
+            "side question probe".into()
+        }
+
+        fn schema(&self) -> Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn parse(
+            &self,
+            _: &Value,
+        ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
+            unreachable!("a side question never executes tools")
+        }
+    }
+
     struct RecordingProvider {
         name: &'static str,
         requests: flume::Sender<RecordedRequest>,
@@ -2029,14 +2086,6 @@ pub(crate) mod tests {
             .unwrap();
             let (_, _, system, _, _) = bounded(requests.recv_async()).await.unwrap();
             assert!(system.contains(INSTRUCTIONS));
-            assert!(
-                root_context(&root.state_access())
-                    .unwrap()
-                    .unwrap()
-                    .instructions
-                    .text
-                    .contains(INSTRUCTIONS)
-            );
             assert!(actor.latest_ticket().is_none());
             assert!(actor.committed_history().is_empty());
             bounded(handle.task.cancel()).await;
@@ -2091,6 +2140,65 @@ pub(crate) mod tests {
             assert!(root_context(&root.state_access()).unwrap().is_none());
             bounded(handle.task.cancel()).await;
             bounded(coordinator.close()).await.unwrap();
+        });
+    }
+
+    /// `/btw` sends the agent's last request header and extends its messages
+    /// while the inputs are unchanged, and sends the current inputs, tools
+    /// included, once they changed.
+    #[test_case(false ; "reuses_the_agent_request")]
+    #[test_case(true ; "uses_current_inputs_after_tools_changed")]
+    fn side_question_follows_the_agent_request(tools_changed: bool) {
+        const FIRST_PROBE: &str = "side_probe_first";
+        const SECOND_PROBE: &str = "side_probe_second";
+        const QUESTION: &str = "side question";
+        smol::block_on(async {
+            let (requests, received) = flume::unbounded();
+            let provider: Arc<dyn Provider> = Arc::new(FullRecordingProvider { requests });
+            let registry = scripted_registry();
+            let source = || crate::tools::ToolSource::Lua {
+                plugin: Arc::from("side-question"),
+            };
+            registry
+                .register(Arc::new(SideQuestionProbe(FIRST_PROBE)), source())
+                .unwrap();
+            let mut params = interactive_params(MakimaId::generate(), Vec::new());
+            params.session_id = None;
+            params.registry = Arc::clone(&registry);
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(turn.wait()).await;
+            if tools_changed {
+                registry
+                    .register(Arc::new(SideQuestionProbe(SECOND_PROBE)), source())
+                    .unwrap();
+            }
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            let events = root
+                .ask_isolated(QUESTION.into(), Vec::new(), CancelToken::none())
+                .unwrap();
+            bounded(collect_answer(events)).await.unwrap();
+            let agent = bounded(received.recv_async()).await.unwrap();
+            let side = bounded(received.recv_async()).await.unwrap();
+            assert!(extract_tool_names(&agent.tools).contains(&FIRST_PROBE.to_owned()));
+            assert_eq!(side.model, agent.model);
+            assert_eq!(side.options, agent.options);
+            assert!(side.messages.starts_with(&agent.messages));
+            assert_eq!(side.messages.len(), agent.messages.len() + 2);
+            if tools_changed {
+                assert!(extract_tool_names(&side.tools).contains(&SECOND_PROBE.to_owned()));
+                assert_ne!(side.tools, agent.tools);
+            } else {
+                assert_eq!(side.system, agent.system);
+                assert_eq!(side.tools, agent.tools);
+            }
+            bounded(handle.task.cancel()).await;
         });
     }
 

@@ -2864,9 +2864,10 @@ impl AgentActorHandle {
         if state.lifecycle != ActorLifecycle::Open {
             return Err(lifecycle_error(state.lifecycle).into());
         }
-        let config = state.policy.clone().ok_or(IsolatedTurnError::NoConfig)?;
+        if state.policy.is_none() {
+            return Err(IsolatedTurnError::NoConfig);
+        }
         Ok(IsolatedSnapshot {
-            config,
             history: self.inner.history.load_full(),
             prompt: self.inner.isolated_prompt.clone(),
         })

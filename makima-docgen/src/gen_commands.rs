@@ -288,7 +288,7 @@ pub fn generate() -> color_eyre::Result<String> {
     .unwrap();
     writeln!(
         out,
-        "- **`/btw`**: one-shot side question with no tools and no history pollution."
+        "- **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history."
     )
     .unwrap();
     writeln!(
