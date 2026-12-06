@@ -8,6 +8,7 @@ use makima_agent::agent::compaction::{
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentResidency;
+use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
 use makima_agent::session_coordinator::{
     ConfigMutation, SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     SessionOptionCatalog, builtin_option_definitions,
@@ -31,6 +32,7 @@ use makima_agent::{
     },
 };
 use makima_commands::CommandInvocation;
+use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_lua::{
     PluginHost, UNKNOWN_STRATEGY_ERROR, UiAction,
     agent_errors::{
@@ -49,9 +51,9 @@ use makima_lua::{
     test_support::{InMemoryFs, run_command},
 };
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, Message, Model, ObservationSource, ProviderEvent,
-    RequestDelivery, RequestOptions, RetryKind, Role, StopReason, StreamResponse, ThinkingConfig,
-    TokenUsage,
+    AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model,
+    ObservationSource, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
+    StreamResponse, ThinkingConfig, TokenUsage,
     provider::{BoxFuture, Provider, Timeouts},
 };
 use makima_storage::StateDir;
@@ -116,6 +118,7 @@ struct CapturedRequest {
     attempt: u32,
     conversation_id: Arc<str>,
     previous: Option<ConversationLink>,
+    purpose: InvocationPurpose,
     reply: flume::Sender<StreamResponse>,
     fail: flume::Sender<AgentError>,
 }
@@ -431,6 +434,7 @@ impl Provider for ScriptedProvider {
                     attempt: invocation.attempt,
                     conversation_id: invocation.conversation_id.clone(),
                     previous: invocation.previous.clone(),
+                    purpose: invocation.purpose,
                     reply,
                     fail,
                 })
@@ -646,6 +650,11 @@ struct FixtureOptions {
     /// root and the children inheriting its provider then stream through.
     lua_provider: Option<&'static str>,
     thinking: ThinkingConfig,
+    /// The root asks a TUI to log in again on an authentication error, with
+    /// an answer router to wait on.
+    interactive_reauth: bool,
+    /// Calls no rule claims prompt the user instead of running.
+    prompting_permissions: bool,
 }
 
 impl FixtureOptions {
@@ -771,6 +780,8 @@ impl Fixture {
             bundled_compaction,
             lua_provider,
             thinking,
+            interactive_reauth,
+            prompting_permissions,
         } = options;
         let mode = mode.unwrap_or(AgentMode::Build);
         let registry = Arc::new(ToolRegistry::new());
@@ -895,6 +906,18 @@ impl Fixture {
             context.model = Arc::new(prepared.model);
         }
         context.opts.thinking = thinking;
+        context.interactive_reauth = interactive_reauth;
+        if interactive_reauth {
+            context.answers = Some(makima_agent::session::AnswerRouter::default());
+        }
+        if prompting_permissions {
+            context.permissions = Arc::new(PermissionManager::new(
+                PermissionsConfig::default(),
+                context.cwd.clone(),
+                ProjectConfig::discover(&context.cwd),
+                Arc::default(),
+            ));
+        }
         context.mode = mode.clone();
         if bundled_tasks {
             context.cwd = state_dir.path().to_path_buf();
@@ -1446,6 +1469,7 @@ fn replace_history_rejects_busy_and_empty_then_replaces_idle_with_reason() {
 }
 
 const UNAVAILABLE_TOOL: &str = "tool not available for this agent";
+const UNKNOWN_TOOL: &str = "unknown tool";
 
 fn tool_call(id: &str, tool: &str) -> StreamResponse {
     StreamResponse {
@@ -4498,6 +4522,86 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
     });
 }
 
+/// A fork copies its source's published `structured_output` but not its
+/// sink: the fork's report is refused, and the source's running turn keeps
+/// only its own report.
+#[test]
+fn fork_cannot_report_into_its_source_turn() {
+    const TOOL: &str = "pr_fork_report";
+    const PROBED: &str = "fork reported";
+    const SOURCE_CALL: &str = "source_call";
+    const FORK_CALL: &str = "fork_call";
+    const SOURCE_REPORT: &str = "source_report";
+    const FORK_ANSWER: i64 = 1;
+    const SOURCE_ANSWER: i64 = 42;
+    smol::block_on(async {
+        let fixture = Fixture::start(
+            TOOL,
+            &format!(
+                r#"
+            if fork_probe then return fork_probe(ctx) end
+            fork_probe = function(tool_ctx)
+                local fork = assert(assert(tool_ctx:agent()):fork(tool_ctx, {{ temporary = true }}))
+                local result = assert(assert(fork:send(tool_ctx, "report", {{ when = "idle" }})):wait(tool_ctx))
+                assert(result.text == "{SECOND_REPLY}", result.text)
+                assert(fork:close(tool_ctx))
+                return "{PROBED}"
+            end
+            local child = assert(makima.agent.spawn(ctx, {{
+                inherit_provider = true, silent = true,
+                output_schema = {{ type = "object", properties = {{ answer = {{ type = "integer" }} }}, required = {{ "answer" }} }},
+            }}))
+            local result = assert(assert(child:send(ctx, "source turn", {{ when = "idle" }})):wait(ctx))
+            assert(result.status == "completed" and #result.output == 1, #result.output)
+            assert(result.output[1].answer == {SOURCE_ANSWER}, result.output[1].answer)
+            assert(child:close(ctx))
+        "#
+            ),
+        );
+        let report = |id: &str, answer: i64| {
+            let mut response = tool_call(id, "structured_output");
+            response.message.content[0] =
+                ContentBlock::tool_use(id, "structured_output", json!({ "answer": answer }));
+            response
+        };
+        fixture
+            .request()
+            .await
+            .reply
+            .send(tool_call(SOURCE_CALL, TOOL))
+            .unwrap();
+        fixture
+            .request()
+            .await
+            .reply
+            .send(report(FORK_CALL, FORK_ANSWER))
+            .unwrap();
+        let refused = fixture.request().await;
+        assert!(
+            refused.mentions(&format!("{UNKNOWN_TOOL}: structured_output")),
+            "{:?}",
+            refused.messages
+        );
+        refused
+            .reply
+            .send(common::canned_reply(SECOND_REPLY))
+            .unwrap();
+        let resumed = fixture.request().await;
+        assert!(resumed.mentions(PROBED));
+        resumed
+            .reply
+            .send(report(SOURCE_REPORT, SOURCE_ANSWER))
+            .unwrap();
+        fixture
+            .request()
+            .await
+            .reply
+            .send(common::canned_reply(FIRST_REPLY))
+            .unwrap();
+        fixture.finish().await;
+    });
+}
+
 #[test]
 fn public_output_schema_retries_invalid_reports_and_resets_each_turn() {
     smol::block_on(async {
@@ -6803,8 +6907,8 @@ const THIRD_REPLY: &str = "reply after the in-turn compaction";
 const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
 
 /// Strategies covering the contract: one replacement applies, a caught
-/// second one, a raise after recording and returning without recording all
-/// fail. `pr_once` also checks it cannot re-enter its own agent and records
+/// second one (malformed or not), a raise after recording and returning
+/// without recording all fail. `pr_once` also checks it cannot re-enter its own agent and records
 /// what it was handed.
 fn contract_strategies() -> String {
     format!(
@@ -6831,6 +6935,14 @@ fn contract_strategies() -> String {
             assert(agent:replace_history(ctx, checkpoint("twice")))
             local ok, err = pcall(function() return agent:replace_history(ctx, checkpoint("again")) end)
             assert(not ok and tostring(err):find("{ALREADY_REPLACED_ERROR}", 1, true), tostring(err))
+        end)
+        makima.compaction.register("pr_twice_empty", function(agent, ctx)
+            assert(agent:replace_history(ctx, checkpoint("twice")))
+            pcall(function() return agent:replace_history(ctx, {{}}) end)
+        end)
+        makima.compaction.register("pr_twice_bad_opts", function(agent, ctx)
+            assert(agent:replace_history(ctx, checkpoint("twice")))
+            pcall(function() return agent:replace_history(ctx, checkpoint("again"), "not a table") end)
         end)
         makima.compaction.register("pr_raise", function(agent, ctx)
             assert(agent:replace_history(ctx, checkpoint("raised")))
@@ -6872,6 +6984,8 @@ fn contract_strategies() -> String {
                 local kept = #assert(child:history(ctx))
                 for _, case in ipairs({{
                     {{ "pr_twice", "{ALREADY_REPLACED_ERROR}" }},
+                    {{ "pr_twice_empty", "{ALREADY_REPLACED_ERROR}" }},
+                    {{ "pr_twice_bad_opts", "{ALREADY_REPLACED_ERROR}" }},
                     {{ "pr_raise", "{STRATEGY_RAISE}" }},
                     {{ "pr_skip", "{NO_REPLACEMENT_ERROR}" }},
                 }}) do
@@ -6972,6 +7086,10 @@ const OVERFLOW_PROMPT: &str = "overflowing prompt";
 /// with it before sending anything.
 #[test]
 fn missing_strategy_warns_once_and_fails_compaction() {
+    const ANSWERED_SEED: &str = r#"{
+        { role = "user", content = { { type = "text", text = "seeded question" } } },
+        { role = "assistant", content = { { type = "text", text = "seeded answer" } } },
+    }"#;
     smol::block_on(async {
         let fixture = Fixture::start_with_options(
             "pr_missing_strategy",
@@ -7003,7 +7121,10 @@ fn missing_strategy_warns_once_and_fails_compaction() {
                             assert(turn.status == "failed" and turn.error.kind == "compaction", turn.status)
                             assert(turn.error.message:find("{NO_STRATEGY_ERROR}", 1, true), turn.error.message)
                             assert(pr_warnings == 1, pr_warnings)
-                            local other = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true, tools = {{}} }}))
+                            -- Nothing to compact still needs the strategy.
+                            local other = assert(makima.agent.spawn(ctx, {{
+                                inherit_provider = true, silent = true, tools = {{}},
+                            }}))
                             assert(assert(other:config(ctx)).options.compaction == "{MISSING_STRATEGY}")
                             no_strategy(assert(other:compact(ctx)), ctx)
                             assert(pr_warnings == 2, pr_warnings)
@@ -7015,9 +7136,11 @@ fn missing_strategy_warns_once_and_fails_compaction() {
                 ),
                 ..Default::default()
             },
-            r#"pr_child = assert(makima.agent.spawn(ctx, {
-                inherit_provider = true, silent = true, tools = {},
-            })):id()"#,
+            &format!(
+                r#"pr_child = assert(makima.agent.spawn(ctx, {{
+                inherit_provider = true, silent = true, tools = {{}}, messages = {ANSWERED_SEED},
+            }})):id()"#
+            ),
         );
         root_settled(&fixture).await;
         let command = run_command(&fixture._host.command_registry(), "/pr_missing", 0, None);
@@ -7032,7 +7155,146 @@ fn missing_strategy_warns_once_and_fails_compaction() {
     });
 }
 
+/// Replacing a plugin in place drops the pre-tool-call hooks it installed
+/// from the dispatch index at once, as unloading it does, so no call goes
+/// through the hook path of a plugin generation that is gone.
+#[test]
+fn plugin_replacement_drops_its_agent_hooks() {
+    const PLUGIN: &str = "pr_hook_replacement";
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            PLUGIN,
+            FixtureOptions {
+                plugin_source: r#"
+                    makima.api.register_command({
+                        name = "/pr_hook", tui_only = false,
+                        handler = function(_, ctx)
+                            local child = assert(makima.agent.spawn(ctx, {
+                                inherit_provider = true, silent = true, tools = {},
+                            }))
+                            assert(child:set_pre_tool_call_hook(ctx, function() end))
+                        end,
+                    })
+                "#
+                .into(),
+                ..Default::default()
+            },
+            "",
+        );
+        root_settled(&fixture).await;
+        let command = run_command(&fixture._host.command_registry(), "/pr_hook", 0, None);
+        command_result(&fixture, &command).await;
+        let child = fixture
+            .manager
+            .snapshot()
+            .into_iter()
+            .find(|node| node.parent_id.is_some())
+            .unwrap()
+            .agent_id;
+        let hook = fixture.registry.pre_tool_call_hook().unwrap();
+        assert!(hook.hooks(child));
+        fixture._host.load_source(PLUGIN, "").unwrap();
+        assert!(!hook.hooks(child));
+        shutdown_manager(&fixture.manager).await;
+    });
+}
+
+/// A temporary agent never waits for a login nobody sees: an
+/// authentication error fails its turn as a provider error at once, so a
+/// compaction strategy waiting on it fails instead of hanging.
+#[test]
+fn temporary_agent_fails_on_authentication_error() {
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            "pr_temporary_reauth",
+            FixtureOptions {
+                interactive_reauth: true,
+                plugin_source: format!(
+                    r#"
+                    makima.api.register_command({{
+                        name = "/pr_reauth", tui_only = false,
+                        handler = function(_, ctx)
+                            local helper = assert(makima.agent.spawn(ctx, {{
+                                inherit_provider = true, tools = {{}}, temporary = true,
+                            }}))
+                            local result = assert(assert(helper:send(ctx, "{HELPER_PROMPT}", {{ when = "idle" }})):wait(ctx))
+                            assert(result.status == "failed", result.status)
+                            assert(result.error.kind == "provider", result.error.kind)
+                            assert(helper:close(ctx))
+                        end,
+                    }})
+                "#
+                ),
+                ..Default::default()
+            },
+            "",
+        );
+        root_settled(&fixture).await;
+        let command = run_command(&fixture._host.command_registry(), "/pr_reauth", 0, None);
+        let request =
+            request_with_command_diagnostics(&fixture.requests, &command, "helper request").await;
+        assert!(request.mentions(HELPER_PROMPT));
+        request
+            .fail
+            .send(AgentError::api(UNAUTHORIZED, "expired credential"))
+            .unwrap();
+        command_result(&fixture, &command).await;
+        shutdown_manager(&fixture.manager).await;
+    });
+}
+
+/// A temporary agent never waits on a permission prompt nobody sees: a call
+/// that needs one is denied at once and the helper's model reads the denial.
+#[test]
+fn temporary_agent_denies_a_call_that_needs_a_prompt() {
+    const TOOL: &str = "pr_temporary_permission";
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            TOOL,
+            FixtureOptions {
+                interactive_reauth: true,
+                prompting_permissions: true,
+                ..Default::default()
+            },
+            &format!(
+                r#"
+            if pr_prompt_probe then return pr_prompt_probe(ctx) end
+            pr_prompt_probe = function(tool_ctx)
+                local ok, err = makima.agent.permission_prompt(tool_ctx, {{
+                    tool = "bash", scopes = {{ "probe" }}, force_prompt = true,
+                }})
+                assert(ok == nil, "a prompt nobody sees was allowed")
+                return err
+            end
+            local helper = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, temporary = true }}))
+            local result = assert(assert(helper:send(ctx, "{HELPER_PROMPT}", {{ when = "idle" }})):wait(ctx))
+            assert(result.text == "{SECOND_REPLY}", result.status)
+            assert(helper:close(ctx))
+        "#
+            ),
+        );
+        fixture
+            .request()
+            .await
+            .reply
+            .send(common::canned_tool_use(TOOL, json!({})))
+            .unwrap();
+        let denied = fixture.request().await;
+        assert!(
+            denied.mentions(PERMISSION_DENIED_PREFIX),
+            "{:?}",
+            denied.messages
+        );
+        denied
+            .reply
+            .send(common::canned_reply(SECOND_REPLY))
+            .unwrap();
+        fixture.finish().await;
+    });
+}
+
 const HELPER_PROMPT: &str = "helper prompt";
+const UNAUTHORIZED: u16 = 401;
 
 /// A strategy that wraps everything in `pcall` and waits on a temporary
 /// helper cannot keep a cancelled compaction alive: under a one-permit limit
@@ -7283,6 +7545,12 @@ fn invalidated_compaction_ctx_calls_raise_cancelled() {
                             {{ "get", function() return makima.agent.get(ctx, agent:id()) end }},
                             {{ "root", function() return makima.agent.root(ctx) end }},
                             {{ "list", function() return makima.agent.list(ctx) end }},
+                            {{ "resolve_model", function() return makima.agent.resolve_model(ctx, {{ tier = "weak" }}) end }},
+                            {{ "system_prompt", function() return makima.agent.system_prompt(ctx, {{}}) end }},
+                            {{ "tools", function() return makima.agent.tools(ctx, {{ audience = "general_sub" }}) end }},
+                            {{ "callable_tools", function() return makima.agent.callable_tools(ctx) end }},
+                            {{ "call_tool", function() return makima.agent.call_tool(ctx, "read", {{}}) end }},
+                            {{ "permission_prompt", function() return makima.agent.permission_prompt(ctx, {{}}) end }},
                         }}) do
                             local name, call = case[1], case[2]
                             local ok, err = pcall(call)
@@ -7334,6 +7602,64 @@ fn invalidated_compaction_ctx_calls_raise_cancelled() {
             .unwrap()
             .invalidate_for_test();
         wait_for_gate_drop(&helper, "helper closed by invalidation").await;
+        command_result(&fixture, &command).await;
+        shutdown_manager(&fixture.manager).await;
+    });
+}
+
+/// A ctx a strategy keeps past its successful compaction no longer reads
+/// the compaction's snapshot, records a replacement or forks from it: each
+/// raises `{ kind = "cancelled" }`.
+#[test]
+fn compaction_ctx_kept_past_completion_raises_cancelled() {
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            "pr_kept_compaction_ctx",
+            FixtureOptions {
+                plugin_source: format!(
+                    r#"
+                    makima.compaction.register("pr_keeper", function(agent, ctx)
+                        pr_kept = {{ agent = agent, ctx = ctx }}
+                        assert(agent:replace_history(ctx, {{ {{ role = "user", content = {{ {{ type = "text", text = "{DEFERRED_CHECKPOINT}" }} }} }} }}))
+                    end)
+                    makima.api.register_command({{
+                        name = "/pr_reuse", tui_only = false,
+                        handler = function(_, ctx)
+                            local child = assert(makima.agent.get(ctx, pr_child))
+                            assert(assert(child:send(ctx, "first prompt", {{ when = "idle" }})):wait(ctx))
+                            local result = assert(assert(child:compact(ctx)):wait(ctx))
+                            assert(result.status == "completed", result.status)
+                            local agent, kept = pr_kept.agent, pr_kept.ctx
+                            local failures = {{}}
+                            for _, case in ipairs({{
+                                {{ "history", function() return agent:history(kept) end }},
+                                {{ "replace_history", function() return agent:replace_history(kept, {{ {{ role = "user", content = {{ {{ type = "text", text = "late" }} }} }} }}) end }},
+                                {{ "fork", function() return agent:fork(kept, {{ temporary = true }}) end }},
+                            }}) do
+                                local ok, err = pcall(case[2])
+                                if ok or type(err) ~= "table" or err.kind ~= "cancelled" then
+                                    failures[#failures + 1] = case[1] .. ": " .. tostring(err)
+                                end
+                            end
+                            assert(#failures == 0, table.concat(failures, "; "))
+                            assert(child:close(ctx))
+                        end,
+                    }})
+                "#
+                ),
+                ..Default::default()
+            },
+            r#"pr_child = assert(makima.agent.spawn(ctx, {
+                inherit_provider = true, silent = true, tools = {}, compaction = "pr_keeper",
+            })):id()"#,
+        );
+        root_settled(&fixture).await;
+        let command = run_command(&fixture._host.command_registry(), "/pr_reuse", 0, None);
+        request_with_command_diagnostics(&fixture.requests, &command, "first turn")
+            .await
+            .reply
+            .send(common::canned_reply(FIRST_REPLY))
+            .unwrap();
         command_result(&fixture, &command).await;
         shutdown_manager(&fixture.manager).await;
     });
@@ -7501,6 +7827,8 @@ fn compaction_wait_lends_managed_permit() {
 const FORK_STRATEGY: &str = "pr_attachment_fork";
 const FORK_PROMPT: &str = "call the parent attachment";
 const FORK_HANDOFF: &str = "attachment handoff";
+const FORK_SEED_QUESTION: &str = "seeded attachment question";
+const FORK_SEED_ANSWER: &str = "seeded attachment answer";
 
 /// An idle compaction assembles its request under its lease, so a fork its
 /// strategy makes carries the root's attachment under the same id and the
@@ -7537,11 +7865,19 @@ fn fork_calls_parent_attachment() {
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
         manager.enable_tool_attachments();
         let root = manager
-            .create_root_with_config(Some(config), Vec::new(), None, |_| {
-                Ok::<_, String>(
-                    Box::new(AttachmentBackend(context.clone())) as Box<dyn ActorBackend>
-                )
-            })
+            .create_root_with_config(
+                Some(config),
+                vec![
+                    Message::user(FORK_SEED_QUESTION.into()),
+                    common::canned_reply(FORK_SEED_ANSWER).message,
+                ],
+                None,
+                |_| {
+                    Ok::<_, String>(
+                        Box::new(AttachmentBackend(context.clone())) as Box<dyn ActorBackend>
+                    )
+                },
+            )
             .await
             .unwrap();
         let target = common::install_root(&host, root.clone(), context);
@@ -7697,6 +8033,9 @@ enum CacheRetry {
     None,
     RejectedTool,
     Nudge,
+    /// Two rejected tool calls with a nudge between them: every retry
+    /// limit used up, in a mixed order.
+    Mixed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -7766,6 +8105,11 @@ fn cache_fixture(path: CachePath, retry: CacheRetry, change: CacheChange) -> Str
             None = {{ text(HANDOFF, SMALL) }},
             RejectedTool = {{ call("f1", "{beta}", SMALL), text(HANDOFF, SMALL) }},
             Nudge = {{ text("not a handoff yet", SMALL), text(HANDOFF, SMALL) }},
+            Mixed = {{
+                call("f1", "{beta}", SMALL), text("not a handoff yet", SMALL),
+                call("f2", "{gamma}", SMALL), text("still not a handoff", SMALL),
+                text(HANDOFF, SMALL),
+            }},
         }})["{retry:?}"]
         local function completed(turn, ctx)
             local result = assert(turn:wait(ctx))
@@ -7916,6 +8260,9 @@ fn request_tool_names(request: &Value) -> Vec<String> {
 #[test_case::test_case(CachePath::InTurn, CacheRetry::Nudge ; "in_turn_retry_after_nudge")]
 #[test_case::test_case(CachePath::Idle, CacheRetry::Nudge ; "idle_retry_after_nudge")]
 #[test_case::test_case(CachePath::Deferred, CacheRetry::Nudge ; "deferred_retry_after_nudge")]
+#[test_case::test_case(CachePath::InTurn, CacheRetry::Mixed ; "in_turn_mixed_retries")]
+#[test_case::test_case(CachePath::Idle, CacheRetry::Mixed ; "idle_mixed_retries")]
+#[test_case::test_case(CachePath::Deferred, CacheRetry::Mixed ; "deferred_mixed_retries")]
 fn instruct_request_reuses_parent_prefix(path: CachePath, retry: CacheRetry) {
     let (baseline, forks) = split_cache_requests(run_cache_fixture(cache_fixture(
         path,
@@ -7934,6 +8281,7 @@ fn instruct_request_reuses_parent_prefix(path: CachePath, retry: CacheRetry) {
     let expected_forks = match retry {
         CacheRetry::None => 1,
         CacheRetry::RejectedTool | CacheRetry::Nudge => 2,
+        CacheRetry::Mixed => 5,
     };
     assert_eq!(forks.len(), expected_forks);
     let mut previous = common::cache_view(&baseline);
@@ -8077,6 +8425,7 @@ fn overflow() -> AgentError {
 
 #[track_caller]
 fn assert_summary_request(request: &CapturedRequest, rounds: &[&str]) {
+    assert_eq!(request.purpose, InvocationPurpose::Compaction);
     assert!(request.system.starts_with(SUMMARY_SYSTEM_PREFIX));
     assert_eq!(request.tools, json!([]));
     assert!(

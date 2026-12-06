@@ -1663,6 +1663,11 @@ impl SessionReadHandle {
             .map(|config| config.context.cwd().to_path_buf())
     }
 
+    pub fn context_window(&self) -> Option<u32> {
+        self.config()
+            .map(|config| config.settings.model.context_window)
+    }
+
     /// Waits until no change holds the session option lease.
     pub async fn wait_unreserved(&self) {
         self.options.wait_unreserved().await;

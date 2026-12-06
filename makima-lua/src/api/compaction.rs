@@ -174,6 +174,18 @@ impl CompactionStrategy for CompactionBridge {
                 .unwrap_or(Err(CompactionError::NoStrategy))
         })
     }
+
+    fn resolves<'a>(&'a self, agent: AgentId, name: &'a str) -> BoxFuture<'a, bool> {
+        let (reply, answer) = flume::bounded(1);
+        Box::pin(async move {
+            let request = Request::ResolveCompaction {
+                agent,
+                name: name.to_owned(),
+                reply,
+            };
+            self.tx.send_async(request).await.is_ok() && answer.recv_async().await.unwrap_or(false)
+        })
+    }
 }
 
 /// The function and owning plugin of {name}. An unknown name resolves to
@@ -276,10 +288,11 @@ pub(crate) fn validate_strategy(lua: &Lua, name: &str) -> Result<(), String> {
 /// as it stood when the compaction started, `agent:fork(ctx)` forks from it
 /// with the agent's request inputs, and agents it spawns run under the
 /// compaction's lease and charge their spend to the compaction. Sending to
-/// or compacting `agent` itself raises. When the compaction is cancelled,
-/// its temporary agents close and every later call with `ctx` (an
-/// `AgentTurn:wait` included) raises the error value `{ kind = "cancelled" }`,
-/// so a strategy that catches it cannot keep the compaction alive.
+/// or compacting `agent` itself raises. When the strategy returns or the
+/// compaction is cancelled, its temporary agents close and every later call
+/// with `ctx` (an `AgentTurn:wait` included) raises the error value
+/// `{ kind = "cancelled" }`, so a strategy that catches it cannot keep the
+/// compaction alive and a kept `ctx` cannot outlive it.
 ///
 /// `summary`, `instruct` and `auto` are reserved for bundled plugins. A
 /// plugin's strategies are replaced when it reloads and removed when it

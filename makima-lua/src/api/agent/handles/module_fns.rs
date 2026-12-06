@@ -188,7 +188,8 @@ fn list(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
 ///     Defaults to the parent's choice (admitted for a turn ctx, committed otherwise).
 ///   temporary (boolean): defaults to false; forced on for children of a temporary agent.
 ///     A temporary agent is silent, never journaled or restored, hidden from `list`, never
-///     auto-compacts, and closes when the creating host task ends. Its spend is charged
+///     auto-compacts, never prompts (an authentication error fails its turn and a call
+///     that needs permission is denied), and closes when the creating host task ends. Its spend is charged
 ///     once to the creating turn's usage (or the creating agent's cumulative usage
 ///     outside a turn) and to the session's per-model spend.
 ///   Any other option key is an error.

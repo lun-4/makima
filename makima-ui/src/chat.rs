@@ -1903,6 +1903,7 @@ mod tests {
                 status: CompactionStatus::Completed,
                 context_size: None,
                 error: None,
+                cost: None,
             },
             None,
         );

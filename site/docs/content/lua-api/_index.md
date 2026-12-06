@@ -1281,7 +1281,9 @@ number, or a function read at prepare and after each `reload_auth` or
 (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 `tools`, `thinking`, `fast`, `session_id` and `invocation`
 (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-`previous`). `previous` is `{ id, relation, shared }` on every request of
+`previous`). `purpose` is `compaction` for the requests of the temporary
+agents a compaction strategy runs, `isolated` for an isolated turn and
+`agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
 cancel or rewind) or `branches` (a fork, isolated turn or compaction
 summary), and the first `shared` messages equal those of the last request
@@ -1912,7 +1914,8 @@ Requires an active managed turn or a trusted manager-backed parent.
     Defaults to the parent's choice (admitted for a turn ctx, committed otherwise).
   - `temporary` (`boolean`) defaults to false; forced on for children of a temporary agent.
     A temporary agent is silent, never journaled or restored, hidden from `list`, never
-    auto-compacts, and closes when the creating host task ends. Its spend is charged
+    auto-compacts, never prompts (an authentication error fails its turn and a call
+    that needs permission is denied), and closes when the creating host task ends. Its spend is charged
     once to the creating turn's usage (or the creating agent's cumulative usage
     outside a turn) and to the session's per-model spend.
 
@@ -2089,7 +2092,7 @@ compaction and starts a fresh provider conversation. Only an idle agent can
 be replaced; a busy one returns the busy error. With the ctx of a
 compaction of this agent the call records the compaction's result
 instead, which the host installs when the strategy returns; a second call
-raises and fails the compaction.
+raises and fails the compaction, even one with malformed arguments.
 
 **Parameters:**
 
@@ -2116,7 +2119,9 @@ messages still begin the copy, so the provider can reuse its cache;
 otherwise what its next turn would send. The fork runs in this agent's
 mode and authorization, with its compaction strategy. Its tools stay
 bound to the registrations they had at fork time: a tool unloaded or
-replaced since then fails the call as unavailable. A durable fork saves its system prompt and tools; on
+replaced since then fails the call as unavailable. The source's
+`structured_output` stays in the sent tools but the fork cannot call it,
+so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
 reactivation each tool is bound to its current registration and tools
 that no longer exist are dropped.
 
@@ -3120,10 +3125,11 @@ only `post_compaction_instructions`.
 as it stood when the compaction started, `agent:fork(ctx)` forks from it
 with the agent's request inputs, and agents it spawns run under the
 compaction's lease and charge their spend to the compaction. Sending to
-or compacting `agent` itself raises. When the compaction is cancelled,
-its temporary agents close and every later call with `ctx` (an
-`AgentTurn:wait` included) raises the error value `{ kind = "cancelled" }`,
-so a strategy that catches it cannot keep the compaction alive.
+or compacting `agent` itself raises. When the strategy returns or the
+compaction is cancelled, its temporary agents close and every later call
+with `ctx` (an `AgentTurn:wait` included) raises the error value
+`{ kind = "cancelled" }`, so a strategy that catches it cannot keep the
+compaction alive and a kept `ctx` cannot outlive it.
 
 `summary`, `instruct` and `auto` are reserved for bundled plugins. A
 plugin's strategies are replaced when it reloads and removed when it

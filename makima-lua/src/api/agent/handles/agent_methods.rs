@@ -77,6 +77,7 @@ const AFTER_TURN_NEEDS_IDLE: &str = "send: after_turn needs when = \"idle\"";
 const NO_SESSION_OPTIONS: &str = "agent belongs to no session with options";
 const TYPED_OPTIONS: [&str; 3] = [MODEL_OPTION_ID, THINKING_OPTION_ID, FAST_OPTION_ID];
 const CONTINUE_OPTION_TYPE: &str = "replace_history: opts.continue must be a boolean or a string";
+const OPTS_TYPE: &str = "replace_history: opts must be a table";
 const FORK_OPTIONS: [&str; 1] = ["temporary"];
 
 /// Read the durable agent ID, retained across session restart.
@@ -617,7 +618,7 @@ fn replacement(
 /// be replaced; a busy one returns the busy error. With the ctx of a
 /// compaction of this agent the call records the compaction's result
 /// instead, which the host installs when the strategy returns; a second call
-/// raises and fails the compaction.
+/// raises and fails the compaction, even one with malformed arguments.
 /// @param ctx LuaCtx Invocation context.
 /// @param messages table Provider messages in the shape `Agent:history` returns. Tool results whose tool call is not in the list are dropped; an empty list is rejected.
 /// @param opts table? `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the default continue message after the replacement, a string sends that text, `false` sends nothing.
@@ -628,16 +629,31 @@ async fn agent_replace_history(
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
     messages: LuaValue,
-    opts: Option<Table>,
+    opts: Option<LuaValue>,
 ) -> mlua::Result<Pair<bool>> {
     compaction_guard(&ctx, None)?;
+    let compaction = compacting(&ctx, this.id);
+    let raise = |error: CompactionError| match error {
+        CompactionError::Cancelled => mlua::Error::external(CompactionCancelled),
+        error => mlua::Error::runtime(error),
+    };
+    if let Some(invocation) = compaction {
+        invocation.admit_replacement().map_err(raise)?;
+    }
+    let opts = match opts {
+        None | Some(LuaValue::Nil) => None,
+        Some(LuaValue::Table(opts)) => Some(opts),
+        Some(other) => {
+            return Err(mlua::Error::runtime(format!(
+                "{OPTS_TYPE}, got {}",
+                other.type_name()
+            )));
+        }
+    };
     let replacement = try_pair!(replacement(&lua, &messages, opts.as_ref())?);
-    if let Some(invocation) = compacting(&ctx, this.id) {
-        return match invocation.record(replacement) {
-            Ok(()) => Ok((Some(true), None)),
-            Err(CompactionError::Cancelled) => Err(mlua::Error::external(CompactionCancelled)),
-            Err(error) => Err(mlua::Error::runtime(error)),
-        };
+    if let Some(invocation) = compaction {
+        invocation.record(replacement).map_err(raise)?;
+        return Ok((Some(true), None));
     }
     try_pair!(authorize(&lua, &ctx, &this));
     try_pair!(validate_plugin_effect(&lua));
@@ -666,7 +682,9 @@ async fn agent_replace_history(
 /// otherwise what its next turn would send. The fork runs in this agent's
 /// mode and authorization, with its compaction strategy. Its tools stay
 /// bound to the registrations they had at fork time: a tool unloaded or
-/// replaced since then fails the call as unavailable. A durable fork saves its system prompt and tools; on
+/// replaced since then fails the call as unavailable. The source's
+/// `structured_output` stays in the sent tools but the fork cannot call it,
+/// so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
 /// reactivation each tool is bound to its current registration and tools
 /// that no longer exist are dropped.
 /// @param ctx LuaCtx Invocation context; the fork is a child of its agent.

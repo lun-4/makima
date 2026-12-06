@@ -1545,6 +1545,7 @@ fn compaction_done_settles_standalone_runs(
             status,
             context_size: None,
             error: error.map(str::to_owned),
+            cost: None,
         },
         subagent: None,
         identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -1563,6 +1564,62 @@ fn compaction_done_settles_standalone_runs(
             app.status
         ),
     }
+}
+
+/// A completed standalone compaction moves the context gauge to the
+/// compacted size and adds its spend, which no `TurnComplete` reports.
+#[test]
+fn standalone_compaction_updates_context_and_cost() {
+    const COMPACTED: u32 = 1_234;
+    const COST: f64 = 0.5;
+    let mut app = test_app();
+    app.run_id = 1;
+    app.main_chat().context_size = COMPACTED * 10;
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::CompactionDone {
+            status: CompactionStatus::Completed,
+            context_size: Some(COMPACTED),
+            error: None,
+            cost: Some(COST),
+        },
+        subagent: None,
+        identity: Some(makima_agent::ActorWorkIdentity::new(
+            AgentId::generate(),
+            makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+            1,
+        )),
+    })));
+    assert_eq!(app.main_chat().context_size, COMPACTED);
+    assert_eq!(app.main_chat().cost, Some(COST));
+}
+
+/// A child's standalone `/compact` that fails shows why in the child's chat,
+/// as the root's does in the status.
+#[test]
+fn child_standalone_compaction_failure_shows_in_its_chat() {
+    let mut app = test_app();
+    let info = subagent_info(TASK_ID, "reviewer");
+    let agent_id = info.agent_id;
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::CompactionDone {
+            status: CompactionStatus::Failed,
+            context_size: None,
+            error: Some(STRATEGY_FAILURE.into()),
+            cost: None,
+        },
+        subagent: Some(info),
+        identity: Some(makima_agent::ActorWorkIdentity::new(
+            agent_id,
+            makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+            1,
+        )),
+    })));
+    let chat = &app.chats[app.chat_index[TASK_ID]];
+    assert_eq!(
+        chat.last_message_text(),
+        format!("{COMPACTION_FAILED}: {STRATEGY_FAILURE}")
+    );
+    assert_eq!(chat.last_message_role(), Some(&DisplayRole::Error));
 }
 
 #[test]

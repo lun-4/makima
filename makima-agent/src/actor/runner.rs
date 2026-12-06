@@ -17,7 +17,7 @@ use super::{
 };
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::types::{ActorWorkIdentity, TurnCancellationReason, TurnOutcome};
-use crate::{ActorBackend, ActorLifecycle, History, InterruptSource};
+use crate::{ActorBackend, ActorLifecycle, EventSender, History, InterruptSource};
 use makima_storage::id::MakimaId;
 
 #[cfg(test)]
@@ -269,24 +269,22 @@ impl Runner {
                 work,
                 journal_id,
             } => {
-                let settlements = self.history.compact_settlements();
-                settlements.lock_unpoisoned().push((journal_id, generation));
-                let epoch = self.history.snapshot().epoch;
-                self.run_compact(StandaloneCompact {
-                    operation_id,
-                    run_id,
-                    journal_id,
-                    instructions: instructions.as_deref(),
-                    generation,
-                    policy,
-                    work,
-                })
-                .await;
-                let settled = !settlements
+                self.history
+                    .compact_settlements()
                     .lock_unpoisoned()
-                    .iter()
-                    .any(|(id, _)| *id == journal_id);
-                if settled && self.history.snapshot().epoch == epoch {
+                    .push((journal_id, generation));
+                let rolled_back = self
+                    .run_compact(StandaloneCompact {
+                        operation_id,
+                        run_id,
+                        journal_id,
+                        instructions: instructions.as_deref(),
+                        generation,
+                        policy,
+                        work,
+                    })
+                    .await;
+                if rolled_back {
                     self.inner
                         .requeue_rolled_back_compact(journal_id, instructions);
                 }
@@ -368,8 +366,7 @@ impl Runner {
             }
             state.active = Some(active);
             state.status = ActorStatus::Running(turn_id);
-            let history = self.inner.history.load();
-            state.turn_base = Some((history.epoch, history.messages.len()));
+            state.turn_base = Some(self.inner.history.load_full());
         }
 
         // A cancellation that landed between admission and this check (from a
@@ -479,7 +476,7 @@ impl Runner {
                     Arc::clone(&self.inner),
                     popped_generation,
                     admission.generation,
-                    settlements,
+                    Arc::clone(&settlements),
                     plain.clone(),
                 )) as Arc<dyn InterruptSource>),
                 inbox: Some(super::inbox::ActorTurnInbox::source(
@@ -489,7 +486,10 @@ impl Runner {
                 )),
                 managed_turn: managed_turn.clone(),
                 admission: admission.admission.clone(),
-                compactions: Some(super::CompactionSettler(Arc::clone(&self.inner))),
+                compactions: Some(super::CompactionSettler {
+                    inner: Arc::clone(&self.inner),
+                    settlements,
+                }),
                 measurement: *self.inner.measurement.lock_unpoisoned(),
                 request_inputs: None,
             },
@@ -591,7 +591,9 @@ impl Runner {
         }
     }
 
-    async fn run_compact(&mut self, compact: StandaloneCompact<'_>) {
+    /// Runs a standalone compaction and settles it; returns whether its
+    /// replacement was committed and then rolled back.
+    async fn run_compact(&mut self, compact: StandaloneCompact<'_>) -> bool {
         let StandaloneCompact {
             operation_id,
             run_id,
@@ -608,27 +610,25 @@ impl Runner {
             .as_ref()
             .map(|events| events.for_work(work));
         let (active, plain, reasoned) = ActiveCancel::new(Some(super::run_correlation(run_id)));
-        {
+        let stopped = {
             let mut state = self.inner.state.lock_unpoisoned();
-            if state.lifecycle != ActorLifecycle::Open
+            let reason = state
+                .processing
+                .as_ref()
+                .and_then(|processing| processing.cancellation_reason);
+            let stopped = state.lifecycle != ActorLifecycle::Open
                 || self.inner.validate_effect_admission().is_err()
-                || state
-                    .processing
-                    .as_ref()
-                    .is_some_and(|processing| processing.cancellation_reason.is_some())
-            {
-                state.settle_runner();
-                state.settle_compaction(
-                    &self.inner,
-                    Some(journal_id),
-                    cancelled(),
-                    reported.as_ref(),
-                    None,
-                );
-                return;
+                || reason.is_some();
+            if !stopped {
+                state.active = Some(active);
+                state.status = ActorStatus::Compacting(operation_id);
             }
-            state.active = Some(active);
-            state.status = ActorStatus::Compacting(operation_id);
+            stopped.then_some(state.suspended && reason == Some(TurnCancellationReason::Shutdown))
+        };
+        if let Some(interrupted) = stopped {
+            return self
+                .settle_standalone(journal_id, cancelled(), reported.as_ref(), interrupted)
+                .await;
         }
         let lease = match &self.inner.managed_admission {
             Some(managed) if !plain.is_cancelled() => crate::manager::enter_managed_compaction(
@@ -642,22 +642,26 @@ impl Runner {
             _ => None,
         };
         if plain.is_cancelled() || (self.inner.managed_admission.is_some() && lease.is_none()) {
-            let mut state = self.inner.state.lock_unpoisoned();
-            state.settle_runner();
-            state.settle_compaction(
-                &self.inner,
-                Some(journal_id),
-                cancelled(),
-                reported.as_ref(),
-                None,
-            );
-            return;
+            let interrupted = self.suspension_stopped();
+            return self
+                .settle_standalone(journal_id, cancelled(), reported.as_ref(), interrupted)
+                .await;
+        }
+        if let Some(handle) = self
+            .inner
+            .state
+            .lock_unpoisoned()
+            .compactions
+            .get(&journal_id)
+        {
+            handle.mark_started();
         }
         let managed_turn = lease.as_ref().map(|(_, current)| current.clone());
         let request_inputs = plain
             .race(super::assemble_request_inputs(
                 &self.inner,
                 managed_turn.clone(),
+                policy.clone(),
             ))
             .await
             .ok()
@@ -686,13 +690,23 @@ impl Runner {
         );
         let result = match lease {
             Some((guard, current)) => {
-                crate::manager::manage_execution(backend, guard, current.lease.inner, reasoned)
-                    .await
+                crate::manager::manage_execution(
+                    backend,
+                    guard,
+                    current.lease.inner,
+                    reasoned.clone(),
+                )
+                .await
             }
             None => backend.await,
         };
         let (mut report, events) = match result {
-            BackendResult::Compacted(report, events) => (report, events.or(reported)),
+            // The backend's own stream carries the compaction under this
+            // operation's identity, not one it inherited from its creator.
+            BackendResult::Compacted(report, events) => (
+                report,
+                events.map(|events| events.for_work(work)).or(reported),
+            ),
             other => {
                 warn!(?other, "compact returned unexpected result");
                 (
@@ -704,12 +718,54 @@ impl Runner {
         if plain.is_cancelled() && !matches!(report.outcome, CompactionOutcome::Completed { .. }) {
             report.outcome = CompactionOutcome::Cancelled;
         }
+        let interrupted =
+            matches!(report.outcome, CompactionOutcome::Cancelled) && self.suspension_stopped();
+        self.settle_standalone(journal_id, report, events.as_ref(), interrupted)
+            .await
+    }
+
+    /// Whether suspension stopped the work being processed: its cut records
+    /// `Shutdown` as the reason unless a cancel recorded its own first.
+    fn suspension_stopped(&self) -> bool {
+        let state = self.inner.state.lock_unpoisoned();
+        state.suspended
+            && state
+                .processing
+                .as_ref()
+                .and_then(|processing| processing.cancellation_reason)
+                == Some(TurnCancellationReason::Shutdown)
+    }
+
+    /// Settles a standalone compaction. A request its replacement did not
+    /// already settle is on disk as settled before the result is reported,
+    /// so a caller that saw it never sees the request run again after a
+    /// crash; one {interrupted} by suspension stays queued for after
+    /// restart. Returns whether the replacement was committed, settling the
+    /// request with it, and then rolled back by that suspension, so the
+    /// request has to be queued again.
+    async fn settle_standalone(
+        &mut self,
+        journal_id: MakimaId,
+        mut report: CompactionReport,
+        events: Option<&EventSender>,
+        interrupted: bool,
+    ) -> bool {
+        let completed = matches!(report.outcome, CompactionOutcome::Completed { .. });
+        let pending = super::persist_compact_settlement(
+            &self.inner,
+            &self.history.compact_settlements(),
+            journal_id,
+            &mut report,
+            interrupted,
+        )
+        .await;
         let mut state = self.inner.state.lock_unpoisoned();
         state.settle_runner();
         if report.outcome.status() == CompactionStatus::Failed {
             state.hold_queued_input(&self.inner, None);
         }
-        state.settle_compaction(&self.inner, Some(journal_id), report, events.as_ref(), None);
+        state.settle_compaction(&self.inner, Some(journal_id), report, events, None);
+        !completed && !pending && interrupted
     }
 
     /// Clears the active-turn slot together with retaining the turn's outcome,

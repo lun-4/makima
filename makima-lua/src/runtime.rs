@@ -307,6 +307,12 @@ pub enum Request {
         call: CompactionCall,
         reply: flume::Sender<Result<CompactionReplacement, CompactionError>>,
     },
+    /// Whether a compaction strategy {name} resolves for {agent}.
+    ResolveCompaction {
+        agent: AgentId,
+        name: String,
+        reply: flume::Sender<bool>,
+    },
     MutablePath {
         plugin: Arc<str>,
         tool: Arc<str>,
@@ -4177,6 +4183,11 @@ impl LuaRuntime {
         }
         crate::orchestration::revoke_plugin(&self.lua, &name);
         crate::orchestration::install_plugin_authority(&self.lua, Arc::clone(&name));
+        // Hooks of the replaced generation leave the dispatch index now, as
+        // on unload, instead of on the first call that would reach them.
+        if let Some(mut hooks) = self.lua.app_data_mut::<crate::hook::AgentHooks>() {
+            hooks.sweep(&self.lua);
+        }
         activate_session_options(&self.lua, &pending_session_options);
         crate::api::state::activate(&self.lua, &name, &pending_state);
         if let Some(mut store) = self.lua.app_data_mut::<SessionOptionStore>() {
@@ -6008,6 +6019,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let _ = reply.send(verdict);
                             })
                             .detach();
+                        }
+                        Request::ResolveCompaction { agent, name, reply } => {
+                            let resolved =
+                                crate::api::compaction::resolve_strategy(&rt.lua, agent, &name)
+                                    .is_some();
+                            let _ = reply.send(resolved);
                         }
                         Request::RunCompaction { call, reply } => {
                             let lua = rt.lua.clone();

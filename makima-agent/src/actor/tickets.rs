@@ -7,6 +7,7 @@
 
 use makima_domain::LockExt;
 use std::mem::take;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -248,6 +249,7 @@ pub struct CompactionHandle {
 
 struct CompactionShared {
     outcome: Mutex<Option<CompactionOutcome>>,
+    started: AtomicBool,
     event: Event,
 }
 
@@ -258,6 +260,7 @@ impl CompactionHandle {
             run_id,
             shared: Arc::new(CompactionShared {
                 outcome: Mutex::new(None),
+                started: AtomicBool::new(false),
                 event: Event::new(),
             }),
         }
@@ -282,6 +285,33 @@ impl CompactionHandle {
 
     pub fn peek(&self) -> Option<CompactionOutcome> {
         self.shared.outcome.lock_unpoisoned().clone()
+    }
+
+    /// The actor holds what the compaction needs and runs it.
+    pub(crate) fn mark_started(&self) {
+        self.shared.started.store(true, Ordering::Release);
+        self.shared.event.notify(usize::MAX);
+    }
+
+    /// Waits until the actor starts running this compaction: true once it
+    /// does, false when it settles without ever running.
+    pub async fn started(&self) -> bool {
+        loop {
+            if self.shared.started.load(Ordering::Acquire) {
+                return true;
+            }
+            if self.peek().is_some() {
+                return false;
+            }
+            let listener = self.shared.event.listen();
+            if self.shared.started.load(Ordering::Acquire) {
+                return true;
+            }
+            if self.peek().is_some() {
+                return false;
+            }
+            listener.await;
+        }
     }
 
     pub async fn wait(&self) -> CompactionOutcome {

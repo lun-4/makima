@@ -44,10 +44,11 @@ use super::{
 };
 use crate::CompactionOutcome;
 use crate::actor::{
-    ActorHistory, ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES,
-    MAX_PENDING_PREVIEW_BYTES, PreparedTransaction, PreparedTurn, TurnOrigin, TurnProvenance,
-    TurnResult, graph_quiescence_barrier,
+    ActorEvent, ActorHistory, ActorStatus, ChildDelivery, CompactionStatus, DeliveryRejection,
+    MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, PreparedTransaction, PreparedTurn,
+    TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
 };
+use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
 use crate::{
     ActorBackend, ActorError, AgentEvent, AgentId, AgentInput, AgentMode, BackendResult, CancelMap,
     CancelScope, CancelToken, ConfigChange, ConfigPatch, ControlWork, EventSender, History,
@@ -56,6 +57,13 @@ use crate::{
 };
 
 const GRAPH_SUBSCRIBER: u64 = 1;
+const EXTRACTED_COMPACT_FAILURE: &str = "extracted compaction failed";
+const COMPACTED_CHECKPOINT: &str = "compacted checkpoint";
+const FLUSH_FAULT: &str = "injected flush fault";
+const HELD_CONTROL: &str = "held control";
+const COMPACTION_DONE_EVENT: &str = "compaction done";
+const IDLE_EVENT: &str = "idle";
+const CLOSE_EVENT: &str = "close";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
@@ -192,6 +200,408 @@ fn root_spawn_waits_for_writer_receipt_before_opening_admission() {
         drop(release);
         let root = spawned.recv_async().await.unwrap().unwrap();
         assert!(root.actor().is_ok());
+        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+    });
+}
+
+/// Takes a queued `/compact` over in its turn, once released, and fails it.
+/// Its control work and standalone compaction wait for the gate too; the
+/// compaction ends cancelled when cancelled by then, and otherwise completes, replacing the history when the
+/// second field says so.
+struct FailingExtractionBackend(Arc<Gate>, bool);
+
+impl ActorBackend for FailingExtractionBackend {
+    fn run_turn<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        context: TurnContext,
+        _: AgentInput,
+        _: WorkKind,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.enter().await;
+            if let Some(crate::ExtractedCommand::Compact { op, .. }) =
+                context.interrupt.as_ref().and_then(|source| source.poll())
+                && let Some(settler) = &context.compactions
+            {
+                settler
+                    .settle(
+                        op,
+                        CompactionReport::unrun(CompactionOutcome::failed(
+                            EXTRACTED_COMPACT_FAILURE,
+                        )),
+                        false,
+                        &EventSender::new(flume::unbounded().0),
+                        &RunLedger::default(),
+                    )
+                    .await;
+            }
+            BackendResult::EnteredRun(TurnOutcome::completed(
+                context.agent_id,
+                context.turn_id.unwrap(),
+                TokenUsage::default(),
+                1,
+                crate::DoneReason::EndTurn,
+            ))
+        })
+    }
+
+    fn run_control<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: &'a ControlWork,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async {
+            self.0.enter().await;
+            BackendResult::ControlDone
+        })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        mut history: ActorHistory<'a>,
+        context: TurnContext,
+        _: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.enter().await;
+            if context.cancel.is_cancelled() {
+                return BackendResult::compacted(CompactionOutcome::Cancelled);
+            }
+            if self.1 {
+                history
+                    .replace_compacted(vec![Message::user(COMPACTED_CHECKPOINT.into())])
+                    .await
+                    .unwrap();
+            }
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
+    }
+}
+
+/// How a queued `/compact` settles in
+/// [`compaction_result_waits_for_its_settlement_on_disk`].
+#[derive(Clone, Copy, Debug)]
+enum Settlement {
+    /// Runs on its own and completes without replacing the history.
+    Standalone,
+    /// A turn takes it over and fails it.
+    Extracted,
+    /// Runs on its own and replaces the history, settling in that commit.
+    Replaced,
+    /// Cancelled while still queued behind a turn.
+    QueuedCancel,
+    /// Removed from the queue behind a turn, as the queue editor does.
+    Removed,
+    /// Completes, but the journal cannot flush its settlement.
+    Unsaved,
+    /// A turn takes it over and fails it, and the journal cannot flush that.
+    UnsavedFailure,
+}
+
+/// A queued `/compact` reports its result only once its settlement is on
+/// disk, however it settles, so a crash after the caller saw the result
+/// cannot run the request again; a settlement that cannot be saved is not
+/// reported as a success.
+#[test_case(Settlement::Standalone ; "standalone")]
+#[test_case(Settlement::Extracted ; "extracted")]
+#[test_case(Settlement::Replaced ; "replaced")]
+#[test_case(Settlement::QueuedCancel ; "queued_cancel")]
+#[test_case(Settlement::Removed ; "removed")]
+#[test_case(Settlement::Unsaved ; "unsaved")]
+#[test_case(Settlement::UnsavedFailure ; "unsaved_failure")]
+fn compaction_result_waits_for_its_settlement_on_disk(settlement: Settlement) {
+    receipt_test(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let (writer, syncing, release) = ReceiptGateIo::writer(
+            |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::CompactSettled { .. })),
+        );
+        manager.journal().bind_writer(writer).unwrap();
+        let gate = Gate::new();
+        let root = manager
+            .create_root(
+                Vec::new(),
+                None,
+                Box::new(FailingExtractionBackend(
+                    Arc::clone(&gate),
+                    matches!(settlement, Settlement::Replaced),
+                )),
+            )
+            .await
+            .unwrap();
+        let actor = root.actor().unwrap();
+        let queued = matches!(settlement, Settlement::QueuedCancel | Settlement::Removed);
+        let busy = queued
+            || matches!(
+                settlement,
+                Settlement::Extracted | Settlement::UnsavedFailure
+            );
+        let running = busy.then(|| actor.admit_turn(input(), None, String::new()).unwrap());
+        let unsaved = matches!(settlement, Settlement::Unsaved | Settlement::UnsavedFailure);
+        if unsaved {
+            manager
+                .journal()
+                .set_conversion_fault(Some(FLUSH_FAULT.into()));
+        }
+        let compaction = actor.push_compact(1, None).unwrap();
+        match settlement {
+            Settlement::QueuedCancel => actor.cancel_compaction(&compaction),
+            Settlement::Removed => {
+                assert!(
+                    actor
+                        .remove_pending_compact(compaction.operation_id())
+                        .is_some()
+                );
+            }
+            _ => gate.release(1),
+        }
+        syncing.recv_async().await.unwrap();
+        assert!(unsaved || compaction.peek().is_none());
+        drop(release);
+        let outcome = compaction.wait().await;
+        manager.journal().set_conversion_fault(None);
+        match settlement {
+            Settlement::Standalone | Settlement::Replaced => {
+                assert_eq!(outcome, CompactionOutcome::Completed { context_size: 0 });
+            }
+            Settlement::Extracted => {
+                assert_eq!(
+                    outcome,
+                    CompactionOutcome::failed(EXTRACTED_COMPACT_FAILURE)
+                );
+            }
+            Settlement::QueuedCancel | Settlement::Removed => {
+                assert_eq!(outcome, CompactionOutcome::Cancelled);
+            }
+            Settlement::Unsaved => {
+                let CompactionOutcome::Failed { message } = outcome else {
+                    panic!("an unsaved settlement reported {outcome:?}");
+                };
+                assert_eq!(
+                    message,
+                    format!("{SETTLEMENT_UNSAVED_ERROR}: {FLUSH_FAULT}")
+                );
+            }
+            Settlement::UnsavedFailure => {
+                assert_eq!(
+                    outcome,
+                    CompactionOutcome::failed(format!(
+                        "{EXTRACTED_COMPACT_FAILURE}; {SETTLEMENT_UNSAVED_ERROR}: {FLUSH_FAULT}"
+                    ))
+                );
+            }
+        }
+        if queued {
+            gate.release(1);
+        }
+        if let Some(running) = running {
+            running.wait().await;
+        }
+        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+    });
+}
+
+/// A cancelled queued compaction waiting for its settlement to reach disk
+/// keeps the actor from going idle and from closing, so observers get its
+/// `CompactionDone` before `Idle` and before `Close`.
+#[test]
+fn cancelled_compaction_report_holds_idle_and_close() {
+    receipt_test(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let (writer, syncing, release) = ReceiptGateIo::writer(
+            |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::CompactSettled { .. })),
+        );
+        manager.journal().bind_writer(writer).unwrap();
+        let gate = Gate::new();
+        let root = manager
+            .create_root(
+                Vec::new(),
+                None,
+                Box::new(FailingExtractionBackend(Arc::clone(&gate), false)),
+            )
+            .await
+            .unwrap();
+        let actor = root.actor().unwrap();
+        let events = actor.subscribe_events();
+        actor
+            .push_control(HELD_CONTROL.into(), HELD_CONTROL.into(), None)
+            .unwrap();
+        let compaction = actor.push_compact(1, None).unwrap();
+        actor.cancel_compaction(&compaction);
+        syncing.recv_async().await.unwrap();
+        gate.release(1);
+        let probe = actor.runtime_barrier().await.unwrap();
+        assert_eq!(probe.pending_publications, 1);
+        assert!(!actor.is_settled());
+        actor.close();
+        let before_release: Vec<_> = events.drain().collect();
+        assert!(!before_release.iter().any(|event| matches!(
+            event,
+            ActorEvent::Idle { .. } | ActorEvent::Close { .. } | ActorEvent::CompactionDone { .. }
+        )));
+        drop(release);
+        let mut order = Vec::new();
+        while let Ok(event) = events.recv_async().await {
+            match event {
+                ActorEvent::CompactionDone { status, .. } => {
+                    assert_eq!(status, CompactionStatus::Cancelled);
+                    order.push(COMPACTION_DONE_EVENT);
+                }
+                ActorEvent::Idle { .. } => order.push(IDLE_EVENT),
+                ActorEvent::Close { .. } => {
+                    order.push(CLOSE_EVENT);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(order.first(), Some(&COMPACTION_DONE_EVENT));
+        assert_eq!(order.last(), Some(&CLOSE_EVENT));
+        assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
+        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+    });
+}
+
+/// Replaces the history in its standalone compaction, then, once released,
+/// rolls the replacement back as a failed checkpoint does and ends
+/// cancelled.
+struct RollingBackCompaction(Arc<Gate>);
+
+impl ActorBackend for RollingBackCompaction {
+    fn run_turn<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        context: TurnContext,
+        _: AgentInput,
+        _: WorkKind,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            BackendResult::EnteredRun(TurnOutcome::completed(
+                context.agent_id,
+                context.turn_id.unwrap(),
+                TokenUsage::default(),
+                1,
+                crate::DoneReason::EndTurn,
+            ))
+        })
+    }
+
+    fn run_control<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: &'a ControlWork,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async { BackendResult::ControlDone })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        mut history: ActorHistory<'a>,
+        _: TurnContext,
+        _: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            let previous = history.snapshot().clone();
+            let conversation = history.conversation().clone();
+            history
+                .replace_compacted(vec![Message::user(COMPACTED_CHECKPOINT.into())])
+                .await
+                .unwrap();
+            self.0.enter().await;
+            history.restore_compacted(previous, conversation).await;
+            BackendResult::compacted(CompactionOutcome::Cancelled)
+        })
+    }
+}
+
+/// A standalone compaction whose replacement rolls back runs again after
+/// restart only when suspension stopped it; one the user cancelled first
+/// stays settled.
+#[test_case(false ; "user_cancel_before_suspension")]
+#[test_case(true ; "suspension_interrupts")]
+fn rolled_back_compaction_requeues_only_for_suspension(interrupted: bool) {
+    receipt_test(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let gate = Gate::new();
+        let root = manager
+            .create_root(
+                vec![Message::user(COMPACTED_CHECKPOINT.into())],
+                None,
+                Box::new(RollingBackCompaction(Arc::clone(&gate))),
+            )
+            .await
+            .unwrap();
+        let actor = root.actor().unwrap();
+        let compaction = actor.push_compact(1, None).unwrap();
+        poll_until(RECEIPT_TEST_TIMEOUT, || {
+            matches!(actor.snapshot().status, ActorStatus::Compacting(_)).then_some(())
+        })
+        .await
+        .unwrap();
+        if !interrupted {
+            actor.cancel_compaction(&compaction);
+        }
+        let cut = actor.capture_suspend().unwrap();
+        actor.settle_close(cut);
+        gate.release(1);
+        assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
+        // The runner queues the request again after it reports; shutdown
+        // waits for it.
+        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        let queued = manager
+            .journal()
+            .snapshot()
+            .fold()
+            .unwrap()
+            .scopes
+            .get(&Some(root.id()))
+            .map_or(0, |scope| scope.compacts.len());
+        assert_eq!(queued, usize::from(interrupted));
+    });
+}
+
+/// A claimed compaction the user cancelled stays settled even when
+/// suspension starts before its runner records that; only one suspension
+/// interrupted stays queued to run again after restart.
+#[test_case(false ; "user_cancel_before_suspension")]
+#[test_case(true ; "suspension_interrupts")]
+fn claimed_compaction_replays_only_when_suspension_interrupted_it(interrupted: bool) {
+    receipt_test(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let gate = Gate::new();
+        let root = manager
+            .create_root(
+                Vec::new(),
+                None,
+                Box::new(FailingExtractionBackend(Arc::clone(&gate), false)),
+            )
+            .await
+            .unwrap();
+        let actor = root.actor().unwrap();
+        let compaction = actor.push_compact(1, None).unwrap();
+        poll_until(RECEIPT_TEST_TIMEOUT, || {
+            matches!(actor.snapshot().status, ActorStatus::Compacting(_)).then_some(())
+        })
+        .await
+        .unwrap();
+        if !interrupted {
+            actor.cancel_compaction(&compaction);
+        }
+        let cut = actor.capture_suspend().unwrap();
+        actor.settle_close(cut);
+        gate.release(1);
+        assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
+        let queued = manager
+            .journal()
+            .snapshot()
+            .fold()
+            .unwrap()
+            .scopes
+            .get(&Some(root.id()))
+            .map_or(0, |scope| scope.compacts.len());
+        assert_eq!(queued, usize::from(interrupted));
         manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
     });
 }

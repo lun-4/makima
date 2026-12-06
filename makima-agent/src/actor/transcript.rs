@@ -86,18 +86,11 @@ impl AgentActorHandle {
     /// [`Self::full_history`] with the conversation it belongs to.
     pub fn history_view(&self, live: bool) -> HistorySnapshot {
         let state = self.inner.state.lock_unpoisoned();
-        let mut history = HistorySnapshot::clone(&self.inner.history.load_full());
-        let end = match (live, state.status, state.turn_base) {
-            (false, ActorStatus::Running(_), Some((epoch, end))) if epoch == history.epoch => {
-                end.min(history.messages.len())
-            }
-            _ => history.messages.len(),
+        let history = match (live, state.status, &state.turn_base) {
+            (false, ActorStatus::Running(_), Some(base)) => Arc::clone(base),
+            _ => self.inner.history.load_full(),
         };
-        if end < history.messages.len() {
-            history.messages = Arc::new(history.messages[..end].to_vec());
-            history.ids = Arc::new(history.ids[..end.min(history.ids.len())].to_vec());
-        }
-        history
+        HistorySnapshot::clone(&history)
     }
 
     pub fn transcript(&self, request: TranscriptRequest) -> Result<TranscriptSnapshot, ActorError> {

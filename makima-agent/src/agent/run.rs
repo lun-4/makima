@@ -521,27 +521,38 @@ impl<'h> Agent<'h> {
         self.compaction_pending = false;
         self.bind_admission();
 
-        let loop_result = match self.prepare_turn().await {
+        // A call still waiting for its result is answered first, before
+        // anything that can fail and before the new input, so whatever
+        // happens next no user message ever separates a call from its result.
+        let prepared = match self.resume_pending_calls().await {
+            Ok(()) => self.prepare_turn().await,
+            Err(error) => Err(error),
+        };
+        let mut keep_accepted = false;
+        let loop_result = match prepared {
             Ok(()) => match self.compact_before_turn().await {
                 Ok(()) => {
                     self.rollback_len = self.history.len();
                     self.take_input(turn_id, input).await;
                     self.run_loop().await
                 }
-                Err(error @ AgentError::Compaction { .. }) => {
+                // Input a turn accepted is never lost: when its compaction
+                // fails or is cancelled, or anything before it, the input
+                // goes to its history first.
+                Err(error) => {
                     self.take_input(turn_id, input).await;
+                    keep_accepted = true;
                     Err(error)
                 }
-                Err(error) => Err(error),
             },
             Err(error) => {
                 self.take_input(turn_id, input).await;
+                keep_accepted = true;
                 Err(error)
             }
         };
-        if matches!(loop_result, Err(AgentError::Compaction { .. })) {
-            // Input a turn accepted is never lost: what it has not sent yet
-            // goes to its history before it fails, for the next turn, and
+        if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
+            // What joined it and was not sent yet goes there too, and
             // admission closes in the same step so nothing joins after.
             self.compaction_pending = false;
             if let Err(error) = self.consume_instructions(true).await {
@@ -684,10 +695,19 @@ impl<'h> Agent<'h> {
     /// next turn. Runs before the input is journaled; a failure fails the
     /// turn, whose input then goes to the history for the next turn to retry
     /// with.
+    /// Brings conditional tools up to date as the next request would see
+    /// them, so what is measured, compacted or forked uses the same tools.
+    async fn reconcile_request_tools(&self) {
+        if let Some(turn) = &self.managed_turn {
+            turn.manager().reconcile_request_tools(turn).await;
+        }
+    }
+
     async fn compact_before_turn(&mut self) -> Result<(), AgentError> {
         if !self.auto_compact || self.temporary_usage().is_some() || self.history.is_empty() {
             return Ok(());
         }
+        self.reconcile_request_tools().await;
         self.context_size = self.current_context(self.measurement);
         if !self.over_threshold() {
             return Ok(());
@@ -702,6 +722,7 @@ impl<'h> Agent<'h> {
         })?;
         self.do_compact(None, None, None, CompactionMode::Standalone)
             .await
+            .map(drop)
     }
 
     fn bind_admission(&mut self) {
@@ -819,19 +840,25 @@ impl<'h> Agent<'h> {
         }
     }
 
-    async fn run_loop(&mut self) -> Result<DoneReason, AgentError> {
-        if !super::history::pending_tool_calls(self.history.as_slice()).is_empty() {
-            let ctx = self.tool_context()?;
-            tool_dispatch::resume_tool_calls(
-                &mut self.recent_calls,
-                self.history.reborrow(),
-                &self.event_tx,
-                &ctx,
-                self.cancel_reason_source.as_ref(),
-            )
-            .await?;
-            self.check_tool_abort()?;
+    /// Runs again, or closes as interrupted, the calls of the last reply
+    /// that a restart left without a result.
+    async fn resume_pending_calls(&mut self) -> Result<(), AgentError> {
+        if super::history::pending_tool_calls(self.history.as_slice()).is_empty() {
+            return Ok(());
         }
+        let ctx = self.tool_context()?;
+        tool_dispatch::resume_tool_calls(
+            &mut self.recent_calls,
+            self.history.reborrow(),
+            &self.event_tx,
+            &ctx,
+            self.cancel_reason_source.as_ref(),
+        )
+        .await?;
+        self.check_tool_abort()
+    }
+
+    async fn run_loop(&mut self) -> Result<DoneReason, AgentError> {
         let mut completion_recovery_attempts = 0;
         loop {
             if self.cancel.is_cancelled() {
@@ -1003,10 +1030,9 @@ impl<'h> Agent<'h> {
         self.compact_if_pending().await?;
         self.consume_turn_inbox().await?;
         self.pending_instruction_request = false;
-        if let Some(turn) = &self.managed_turn {
-            turn.manager().reconcile_request_tools(turn).await;
-        }
+        self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;
+        let sent_inputs = estimate_request_inputs(&inputs);
         if let Some(inbox) = &self.turn_inbox {
             inbox.instructions_submitted();
         }
@@ -1021,7 +1047,14 @@ impl<'h> Agent<'h> {
                 &*self.provider,
                 Conversation {
                     id: Arc::clone(self.history.conversation_id()),
-                    purpose: InvocationPurpose::Agent,
+                    purpose: if self
+                        .temporary_usage()
+                        .is_some_and(TemporaryUsage::serves_compaction)
+                    {
+                        InvocationPurpose::Compaction
+                    } else {
+                        InvocationPurpose::Agent
+                    },
                     agent_id: Some(self.agent_id.to_string().into()),
                     previous: self.history.conversation().previous.clone(),
                 },
@@ -1087,7 +1120,14 @@ impl<'h> Agent<'h> {
                 }
                 return Err(AgentError::Cancelled);
             }
-            Err(StreamError::Other(e)) if self.interactive_reauth && e.is_auth_error() => {
+            // A temporary agent works for its creator without a frontend of
+            // its own, so nobody would see its login prompt: it fails, and
+            // its creator handles the provider error.
+            Err(StreamError::Other(e))
+                if self.interactive_reauth
+                    && self.temporary_usage().is_none()
+                    && e.is_auth_error() =>
+            {
                 return self.wait_for_reauth(e).await;
             }
             Err(StreamError::Other(e)) => {
@@ -1125,6 +1165,15 @@ impl<'h> Agent<'h> {
             self.land_mailbox().await;
             self.context_size +=
                 estimate_message_tokens(&self.history.as_slice()[history_len_before..]);
+            // Tools the round changed reach the next request: count them
+            // in the measured size before deciding whether to compact.
+            self.reconcile_request_tools().await;
+            if let Ok(next) = self.assemble_request_inputs() {
+                self.context_size = self
+                    .context_size
+                    .saturating_sub(sent_inputs)
+                    .saturating_add(estimate_request_inputs(&next));
+            }
         } else {
             if response.message.first_text_content().is_some() {
                 self.history
@@ -1333,7 +1382,12 @@ impl<'h> Agent<'h> {
             cwd,
             tool_use_id: None,
             call: None,
-            answers: self.answers.clone(),
+            // Nobody sees a temporary agent's prompts: a call that needs one
+            // is denied instead of waiting forever.
+            answers: self
+                .answers
+                .clone()
+                .filter(|_| self.temporary_usage().is_none()),
             loaded_instructions: self.loaded_instructions.clone(),
             cancel: self.cancel.clone(),
             mcp: self.mcp.clone(),
@@ -1446,6 +1500,7 @@ impl<'h> Agent<'h> {
     /// round, counting the reply the provider did not measure.
     async fn compact_if_pending(&mut self) -> Result<(), AgentError> {
         if std::mem::take(&mut self.compaction_pending) {
+            self.reconcile_request_tools().await;
             let context_size = self.current_context(self.measured);
             if self.exceeds_threshold(context_size) {
                 self.context_size = context_size;
@@ -1457,15 +1512,17 @@ impl<'h> Agent<'h> {
 
     /// Runs a compaction for this agent and settles it: {op} is the queued
     /// `/compact` it answers, `None` an automatic or deferred one. {cancel}
-    /// cancels this compaction alone; the turn then goes on.
+    /// cancels this compaction alone; the turn then goes on. Returns whether
+    /// it compacted the history.
     async fn do_compact(
         &mut self,
         instructions: Option<&str>,
         op: Option<MakimaId>,
         cancel: Option<CancelToken>,
         mode: CompactionMode,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
         let own_cancel = cancel.is_some();
+        self.reconcile_request_tools().await;
         let call = CompactionCall {
             strategy: compaction::strategy_name(self.compaction.as_deref(), &self.config),
             instructions: compaction::compaction_instructions(&self.config, instructions),
@@ -1489,10 +1546,18 @@ impl<'h> Agent<'h> {
             None,
         )
         .await;
-        let outcome = report.outcome.clone();
-        match &self.compactions {
-            Some(settler) => settler.settle(op, report, &self.event_tx, &self.ledger),
+        let outcome = match &self.compactions {
+            Some(settler) => {
+                // One the turn's suspension stopped stays queued for after
+                // restart; the settler knows when the user cancelled it first.
+                let interrupted =
+                    matches!(report.outcome, CompactionOutcome::Cancelled) && self.is_suspended();
+                settler
+                    .settle(op, report, interrupted, &self.event_tx, &self.ledger)
+                    .await
+            }
             None => {
+                let outcome = report.outcome.clone();
                 let totals = report.usage.totals();
                 self.ledger.add(totals.usage, totals.cost, totals.list_cost);
                 self.event_tx.send(AgentEvent::CompactionDone {
@@ -1502,18 +1567,20 @@ impl<'h> Agent<'h> {
                         CompactionOutcome::Failed { message } => Some(message.clone()),
                         _ => None,
                     },
+                    cost: totals.cost,
                 })?;
+                outcome
             }
-        }
+        };
         match outcome {
             CompactionOutcome::Completed { context_size } => {
                 self.compaction_pending = false;
                 self.context_size = context_size;
                 self.rollback_len = self.history.len();
-                Ok(())
+                Ok(true)
             }
             CompactionOutcome::Failed { message } => Err(AgentError::Compaction { message }),
-            CompactionOutcome::Cancelled if own_cancel && !self.cancel.is_cancelled() => Ok(()),
+            CompactionOutcome::Cancelled if own_cancel && !self.cancel.is_cancelled() => Ok(false),
             CompactionOutcome::Cancelled => Err(AgentError::Cancelled),
         }
     }
@@ -1671,8 +1738,14 @@ impl<'h> Agent<'h> {
                 cancel,
             } => {
                 drop(history);
-                self.do_compact(instructions.as_deref(), op, cancel, CompactionMode::InTurn)
-                    .await?;
+                // A compaction cancelled on its own changed nothing: the turn
+                // goes on as it was, without another request for it.
+                if !self
+                    .do_compact(instructions.as_deref(), op, cancel, CompactionMode::InTurn)
+                    .await?
+                {
+                    return Ok(false);
+                }
             }
         }
         compacted?;
@@ -4040,8 +4113,10 @@ mod tests {
     }
 
     /// A compaction taken from the queue runs in the turn; cancelling it
-    /// through its own token cancels it alone and the turn goes on. A final
-    /// reply over the threshold still compacts before the next request.
+    /// through its own token cancels it alone, before its strategy runs, and
+    /// the turn goes on. After a final reply that leaves the turn nothing
+    /// to do, so a reply over the threshold compacts before the next turn's
+    /// request instead.
     #[test_case(
         vec![ExtractedCommand::Compact { instructions: None, op: None, cancel: None }],
         vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn)],
@@ -4052,16 +4127,16 @@ mod tests {
     #[test_case(
         vec![ExtractedCommand::Compact { instructions: None, op: None, cancel: Some(cancelled_token()) }],
         vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn)],
-        1,
+        0,
         false
         ; "cancelled_extracted_compaction_keeps_the_turn"
     )]
     #[test_case(
         vec![ExtractedCommand::Compact { instructions: None, op: None, cancel: Some(cancelled_token()) }],
-        vec![measured_reply(), text_response(StopReason::EndTurn)],
-        2,
-        true
-        ; "cancelled_extracted_compaction_keeps_pending_auto_compaction"
+        vec![measured_reply()],
+        0,
+        false
+        ; "cancelled_extracted_compaction_leaves_auto_compaction_to_next_turn"
     )]
     fn compaction_through_interrupt(
         commands: Vec<ExtractedCommand>,
@@ -4092,12 +4167,37 @@ mod tests {
         });
     }
 
+    /// A compaction taken from the queue after a final reply and cancelled
+    /// on its own changes nothing, so the turn ends with that reply instead
+    /// of asking the provider again.
+    #[test]
+    fn cancelled_extracted_compaction_after_final_reply_ends_the_turn() {
+        smol::block_on(async {
+            let source = MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                instructions: None,
+                op: None,
+                cancel: Some(cancelled_token()),
+            }]);
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(Vec::new());
+            let (agent, _events) = make_agent(provider, &mut history);
+            let strategy = ScriptedStrategy::install(&agent.registry);
+            let mut agent = agent.with_interrupt_source(source);
+            let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            assert!(strategy.calls.lock().unwrap().is_empty());
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        });
+    }
+
     #[test_case(true,  170_000, true  ; "enabled_and_over_threshold")]
     #[test_case(true,  150_000, false ; "enabled_but_below_threshold")]
     #[test_case(false, 170_000, false ; "disabled_even_over_threshold")]
     fn try_auto_compact_behavior(enabled: bool, context_size: u32, expected: bool) {
         smol::block_on(async {
-            let mut history = History::new(vec![Message::user("go".into())]);
+            let mut history =
+                History::new(vec![Message::user("go".into()), reply_text("done".into())]);
             let (mut agent, event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
             let strategy = ScriptedStrategy::install(&agent.registry);
             agent.model = Arc::new(small_context_model(200_000, 8_192));
@@ -4122,7 +4222,8 @@ mod tests {
     fn do_compact_appends_post_instructions_to_continue_message() {
         smol::block_on(async {
             const POST: &str = "Re-read plan.md";
-            let mut history = History::new(vec![Message::user("go".into())]);
+            let mut history =
+                History::new(vec![Message::user("go".into()), reply_text("done".into())]);
             let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
             ScriptedStrategy::install(&agent.registry);
             agent.config.post_compaction_instructions = Some(POST.into());
@@ -4202,6 +4303,215 @@ mod tests {
         let mut reply = unmeasured_reply();
         reply.usage.input = SMALL_MEASURED;
         reply
+    }
+
+    const RESUMABLE_TOOL: &str = "resumable_probe";
+    const RESUMED_OUTPUT: &str = "resumed answer";
+
+    /// A stateless tool a restart runs again.
+    struct ResumableProbe;
+
+    struct ResumableRun;
+
+    impl crate::tools::ToolInvocation for ResumableRun {
+        fn start_header(&self) -> crate::tools::HeaderFuture {
+            crate::tools::HeaderFuture::Ready(crate::tools::HeaderResult::plain(
+                RESUMABLE_TOOL.into(),
+            ))
+        }
+
+        fn execute<'a>(self: Box<Self>, _: &'a ToolContext) -> crate::tools::ExecFuture<'a> {
+            Box::pin(async { Ok(crate::ToolOutput::Plain(RESUMED_OUTPUT.into())).into() })
+        }
+    }
+
+    impl crate::tools::Tool for ResumableProbe {
+        fn name(&self) -> &str {
+            RESUMABLE_TOOL
+        }
+
+        fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
+            "resumable probe".into()
+        }
+
+        fn schema(&self) -> Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn resumable(&self) -> bool {
+            true
+        }
+
+        fn parse(
+            &self,
+            _: &Value,
+        ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
+            Ok(Box::new(ResumableRun))
+        }
+    }
+
+    /// Whether every call in {messages} has its result in the next message.
+    fn results_follow_calls(messages: &[Message]) -> bool {
+        messages.iter().enumerate().all(|(index, message)| {
+            message.tool_uses().all(|(id, _, _)| {
+                messages.get(index + 1).is_some_and(|next| {
+                    next.content.iter().any(|block| {
+                        matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)
+                    })
+                })
+            })
+        })
+    }
+
+    /// How the turns after a restart with a pending call go.
+    #[derive(Clone, Copy, Debug)]
+    enum Restart {
+        /// One turn, under the threshold.
+        Plain,
+        /// One turn that compacts first.
+        Compacting,
+        /// A turn whose compaction fails, then one whose compaction works.
+        CompactionRetried,
+        /// A turn whose model preparation fails, then one that runs.
+        PreparationRetried,
+    }
+
+    const PREPARATION_FAILURE: &str = "model preparation failed";
+
+    /// Fails its first model preparation, then streams through {inner}.
+    struct FlakyPreparation {
+        inner: MockProvider,
+        failed: AtomicBool,
+    }
+
+    impl Provider for FlakyPreparation {
+        fn model_preparation(
+            &self,
+        ) -> Option<BoxFuture<'_, Result<&makima_providers::PreparedProvider, AgentError>>>
+        {
+            (!self.failed.swap(true, Ordering::SeqCst)).then(|| {
+                Box::pin(async {
+                    Err(AgentError::Config {
+                        message: PREPARATION_FAILURE.into(),
+                    })
+                }) as BoxFuture<'_, _>
+            })
+        }
+
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            events: &'a flume::Sender<ProviderEvent>,
+            options: RequestOptions,
+            session: Option<&'a SessionRef>,
+            invocation: &'a Invocation,
+            delivery: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            self.inner.stream_message(
+                model, messages, system, tools, events, options, session, invocation, delivery,
+            )
+        }
+    }
+
+    /// A session restored while a resumable call still waited for its result
+    /// answers the call before anything else: no provider request and no
+    /// compacted history ever has a user message between a call and its
+    /// result, also when a compaction fails and the next turn retries it.
+    #[test_case(Restart::Plain ; "plain_restart")]
+    #[test_case(Restart::Compacting ; "pre_turn_compaction")]
+    #[test_case(Restart::CompactionRetried ; "failed_compaction_then_retry")]
+    #[test_case(Restart::PreparationRetried ; "failed_preparation_then_retry")]
+    fn restored_pending_call_is_answered_before_new_input(restart: Restart) {
+        smol::block_on(async {
+            const PENDING_CALL: &str = "pending";
+            let calling = Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    PENDING_CALL,
+                    RESUMABLE_TOOL,
+                    serde_json::json!({}),
+                )],
+                ..Default::default()
+            };
+            let first = match restart {
+                Restart::Plain | Restart::PreparationRetried => Message::user(NEXT_INPUT.into()),
+                Restart::Compacting | Restart::CompactionRetried => {
+                    Message::user("x".repeat(OVER_THRESHOLD_CHARS))
+                }
+            };
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::restored_exact(HistorySnapshot::new(vec![
+                first,
+                reply_text(NEXT_INPUT.into()),
+                Message::user(NEXT_INPUT.into()),
+                calling.clone(),
+            ]));
+            let (mut agent, _events) = match restart {
+                Restart::PreparationRetried => make_agent(
+                    FlakyPreparation {
+                        inner: provider,
+                        failed: AtomicBool::new(false),
+                    },
+                    &mut history,
+                ),
+                _ => make_agent(provider, &mut history),
+            };
+            agent
+                .registry
+                .register(
+                    Arc::new(ResumableProbe),
+                    crate::tools::ToolSource::Lua {
+                        plugin: Arc::from(RESUMABLE_TOOL),
+                    },
+                )
+                .unwrap();
+            agent.model = Arc::new(compacting_model());
+            let mut histories = Vec::new();
+            if matches!(restart, Restart::PreparationRetried) {
+                let failed = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+                assert!(matches!(failed, TurnOutcome::Failed { .. }));
+            }
+            if matches!(restart, Restart::CompactionRetried) {
+                let raising = ScriptedStrategy::new(Script::Raise(NEXT_INPUT.into()));
+                agent.registry.set_compaction_strategy(Arc::clone(&raising));
+                let failed = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+                assert!(matches!(failed, TurnOutcome::Failed { .. }));
+                histories.extend(raising.histories.lock().unwrap().iter().cloned());
+            }
+            let strategy = ScriptedStrategy::install(&agent.registry);
+
+            let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            drop(agent);
+            histories.extend(strategy.histories.lock().unwrap().iter().cloned());
+            assert_eq!(
+                histories.is_empty(),
+                matches!(restart, Restart::Plain | Restart::PreparationRetried)
+            );
+            let requests = requests.lock().unwrap();
+            assert!(
+                histories
+                    .iter()
+                    .map(|history| &history[..])
+                    .chain(requests.iter().map(|request| &request[..]))
+                    .all(results_follow_calls)
+            );
+            let answered = histories
+                .iter()
+                .map(|history| &history[..])
+                .chain(requests.iter().map(|request| &request[..]))
+                .any(|messages| {
+                    messages.iter().flat_map(|message| &message.content).any(|block| {
+                        matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false }
+                            if tool_use_id == PENDING_CALL && content == RESUMED_OUTPUT)
+                    })
+                });
+            assert!(answered);
+        });
     }
 
     /// A final reply over the threshold ends its turn intact and records the
@@ -4477,7 +4787,9 @@ mod tests {
     /// A failed compaction before the turn fails it with a compaction error
     /// before any request is sent, and the input the turn accepted goes to
     /// its history. The next turn retries the compaction, which compacts
-    /// both failed inputs, once each and in order, then sends its own.
+    /// what the model saw and keeps both failed inputs out of it: they
+    /// follow the checkpoint and its instructions, once each and in order,
+    /// so the model answers them before the new input.
     #[test]
     fn pre_turn_compaction_failure_keeps_input_and_retries() {
         const FAILED_INPUTS: [&str; 2] = ["first failed input", "second failed input"];
@@ -4493,6 +4805,7 @@ mod tests {
             let failing = ScriptedStrategy::new(Script::Raise(COMPACTION_RAISED.into()));
             agent.registry.set_compaction_strategy(Arc::clone(&failing));
             agent.model = Arc::new(compacting_model());
+            agent.config.post_compaction_instructions = Some(POST_COMPACTION.into());
             for (turn, text) in FAILED_INPUTS.into_iter().enumerate() {
                 let mut input = default_input();
                 input.message = text.into();
@@ -4513,16 +4826,22 @@ mod tests {
             assert!(matches!(outcome, TurnOutcome::Completed { .. }));
             drop(agent);
             assert_eq!(failing.calls.lock().unwrap().len(), 2);
-            let compacted = &compacting.histories.lock().unwrap()[0];
-            assert_eq!(compacted[..before.messages.len()], before.messages[..]);
-            let kept: Vec<_> = compacted[before.messages.len()..]
-                .iter()
-                .map(Message::first_text_content)
-                .collect();
-            assert_eq!(kept, FAILED_INPUTS.map(Some));
+            for compacted in failing.histories.lock().unwrap().iter() {
+                assert_eq!(compacted[..], before.messages[..]);
+            }
+            assert_eq!(
+                compacting.histories.lock().unwrap()[0][..],
+                before.messages[..]
+            );
             assert_eq!(
                 texts(&requests.lock().unwrap()[0]),
-                [SCRIPTED_CHECKPOINT, NEXT_INPUT]
+                [
+                    SCRIPTED_CHECKPOINT,
+                    POST_COMPACTION,
+                    FAILED_INPUTS[0],
+                    FAILED_INPUTS[1],
+                    NEXT_INPUT
+                ]
             );
             assert_eq!(
                 compaction_events(&drain_events(&events)).1,

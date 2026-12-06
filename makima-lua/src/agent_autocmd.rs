@@ -286,6 +286,7 @@ mod tests {
                 status,
                 context_size,
                 error: None,
+                cost: None,
             })
             .is_none()
         );

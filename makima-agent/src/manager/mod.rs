@@ -284,13 +284,21 @@ pub(crate) struct TemporaryUsage {
 }
 
 impl TemporaryUsage {
+    /// Whether this agent, or a temporary creator of it, works for a
+    /// compaction.
+    pub(crate) fn serves_compaction(&self) -> bool {
+        self.ledgers
+            .iter()
+            .any(|ledger| matches!(ledger, UsageLedger::Compaction(_)))
+    }
+
     /// Marks a response this agent is getting as owed to every creating run
     /// ledger until it is charged or abandoned.
     pub(crate) fn owe(&self) -> Vec<OwedCharge> {
         self.ledgers
             .iter()
             .filter_map(|ledger| match ledger {
-                UsageLedger::Run(run) => Some(run.owe()),
+                UsageLedger::Run(run) | UsageLedger::Compaction(run) => Some(run.owe()),
                 UsageLedger::Agent(_) => None,
             })
             .collect()
@@ -308,7 +316,9 @@ impl TemporaryUsage {
         };
         for ledger in &self.ledgers {
             match ledger {
-                UsageLedger::Run(run) => run.add(usage, cost, list_cost),
+                UsageLedger::Run(run) | UsageLedger::Compaction(run) => {
+                    run.add(usage, cost, list_cost)
+                }
                 UsageLedger::Agent(agent_id) => {
                     let actor = manager
                         .graph

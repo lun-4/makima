@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use makima_config::AgentConfig;
 use makima_domain::LockExt;
 use makima_providers::provider::Provider;
-use makima_providers::{ConversationEnd, Message};
+use makima_providers::{ConversationEnd, Message, estimate_prompt_tokens};
 use serde::Serialize;
 
-use super::history::HistorySnapshot;
+use super::history::{HistorySnapshot, split_unanswered_tail};
 use super::request_inputs::RequestInputs;
 use super::run::estimate_message_tokens;
 use super::streaming::end_conversation_detached;
@@ -23,12 +23,14 @@ use crate::{AgentId, CurrentManagedTurn, RunLedger};
 pub(crate) use threshold::{auto_compact_enabled, is_overflow};
 
 pub const NO_STRATEGY_ERROR: &str = "no compaction strategy is available";
+pub const PENDING_INPUT_TOO_LARGE_ERROR: &str = "the pending input, with the system prompt and tools, is larger than the context window, so compaction cannot make it fit; shorten it (edit or rewind that message) or switch to a model with a larger context window";
 pub const NO_REPLACEMENT_ERROR: &str =
     "the compaction strategy returned without replacing the history";
 pub const ALREADY_REPLACED_ERROR: &str = "this compaction already replaced the history";
 pub const REENTRANT_COMPACTION_ERROR: &str =
     "a compaction cannot send to or compact the agent it is compacting";
 pub const COMPACTION_CANCELLED_ERROR: &str = "compaction was cancelled";
+pub const SETTLEMENT_UNSAVED_ERROR: &str = "compaction result could not be saved";
 pub const DEFAULT_REPLACE_REASON: &str = "compaction";
 const CONTINUE_AFTER_COMPACT: &str = "Continue with the next step; do not stop just because the turn ended, and only ask for clarification if you are genuinely blocked. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
 
@@ -86,6 +88,17 @@ impl CompactionOutcome {
         Self::Failed {
             message: message.into(),
         }
+    }
+
+    /// What to report when this outcome's settlement could not be saved: the
+    /// request may run again after a restart, so it fails, keeping any error
+    /// it already had next to the save {error}.
+    pub fn unsaved(self, error: &str) -> Self {
+        let unsaved = format!("{SETTLEMENT_UNSAVED_ERROR}: {error}");
+        Self::failed(match self.error() {
+            Some(earlier) => format!("{earlier}; {unsaved}"),
+            None => unsaved,
+        })
     }
 }
 
@@ -166,6 +179,9 @@ pub struct CompactionInvocation {
     cancel: CancelToken,
     usage: Arc<RunLedger>,
     state: Mutex<InvocationState>,
+    /// Input the model has not answered, kept out of `history` and installed
+    /// verbatim after the replacement.
+    unanswered: Vec<Message>,
 }
 
 impl CompactionInvocation {
@@ -176,9 +192,11 @@ impl CompactionInvocation {
         managed_turn: Option<CurrentManagedTurn>,
         cancel: CancelToken,
     ) -> Arc<Self> {
+        let (history, unanswered) = split_unanswered_tail(history);
         Arc::new(Self {
             agent_id,
             history,
+            unanswered,
             inputs,
             managed_turn,
             cancel,
@@ -191,7 +209,9 @@ impl CompactionInvocation {
         self.agent_id
     }
 
-    /// The history as it stood when the compaction started.
+    /// The history as it stood when the compaction started, without the
+    /// input the model has not answered yet: the strategy compacts what the
+    /// model has seen, and that input goes back after the replacement.
     pub fn history(&self) -> &HistorySnapshot {
         &self.history
     }
@@ -219,6 +239,18 @@ impl CompactionInvocation {
     /// invocation: nothing is applied, even if the strategy catches the error.
     pub fn record(&self, replacement: CompactionReplacement) -> Result<(), CompactionError> {
         let mut state = self.state.lock_unpoisoned();
+        self.admit(&mut state)?;
+        state.recorded = Some(replacement);
+        Ok(())
+    }
+
+    /// Fails as [`Self::record`] would, poisoning on a second call, before
+    /// the replacement is decoded: a malformed second call still poisons.
+    pub fn admit_replacement(&self) -> Result<(), CompactionError> {
+        self.admit(&mut self.state.lock_unpoisoned())
+    }
+
+    fn admit(&self, state: &mut InvocationState) -> Result<(), CompactionError> {
         if state.invalidated || self.cancel.is_cancelled() {
             return Err(CompactionError::Cancelled);
         }
@@ -227,7 +259,6 @@ impl CompactionInvocation {
             state.recorded = None;
             return Err(CompactionError::AlreadyReplaced);
         }
-        state.recorded = Some(replacement);
         Ok(())
     }
 
@@ -317,6 +348,12 @@ pub trait CompactionStrategy: Send + Sync + 'static {
         &'a self,
         call: CompactionCall,
     ) -> BoxFuture<'a, Result<CompactionReplacement, CompactionError>>;
+
+    /// Whether {name} names a strategy this can run for {agent}, asked when
+    /// there is nothing to compact so a missing strategy still fails.
+    fn resolves<'a>(&'a self, _agent: AgentId, _name: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(std::future::ready(true))
+    }
 }
 
 /// `ArcSwapOption` needs a sized payload, hence the `Box`.
@@ -389,6 +426,29 @@ pub async fn run_compaction(
     report
 }
 
+/// Everything is input the model has not answered, which no compaction may
+/// summarize away: with the strategy still there the compaction completes
+/// without change.
+async fn nothing_to_compact(
+    invocation: &CompactionInvocation,
+    strategy: &dyn CompactionStrategy,
+    call: &CompactionCall,
+    history: &ActorHistory<'_>,
+) -> CompactionOutcome {
+    let resolved = invocation
+        .cancel
+        .race(strategy.resolves(invocation.agent_id(), &call.strategy))
+        .await;
+    invocation.invalidate();
+    match resolved {
+        _ if invocation.cancel.is_cancelled() => CompactionOutcome::Cancelled,
+        Ok(false) | Err(_) => CompactionOutcome::failed(NO_STRATEGY_ERROR),
+        Ok(true) => CompactionOutcome::Completed {
+            context_size: estimate_message_tokens(history.as_slice()),
+        },
+    }
+}
+
 async fn compact(
     mut history: ActorHistory<'_>,
     strategy: Option<InstalledCompactionStrategy>,
@@ -408,6 +468,33 @@ async fn compact(
         return report(CompactionOutcome::failed(NO_STRATEGY_ERROR));
     };
     let cancel = invocation.cancel.clone();
+    if cancel.is_cancelled() {
+        invocation.invalidate();
+        return report(CompactionOutcome::Cancelled);
+    }
+    // No compaction makes room for input it must keep whole, so none is paid
+    // for when that input, with the system prompt and tools every request
+    // carries, overflows the window.
+    let pending = match &invocation.inputs {
+        Some(inputs) => {
+            estimate_prompt_tokens(&invocation.unanswered, &inputs.system, &inputs.schemas)
+        }
+        None => estimate_message_tokens(&invocation.unanswered),
+    };
+    // The window of the request the compaction was assembled for, as the
+    // provider prepared it, over the one its call was configured with.
+    let window = invocation
+        .inputs
+        .as_ref()
+        .map(|inputs| inputs.model.context_window)
+        .or(call.context_window);
+    if window.is_some_and(|window| pending > window) {
+        invocation.invalidate();
+        return report(CompactionOutcome::failed(PENDING_INPUT_TOO_LARGE_ERROR));
+    }
+    if invocation.history.messages.is_empty() {
+        return report(nothing_to_compact(&invocation, &**strategy, &call, &history).await);
+    }
     // Invalidates as soon as the token fires, even while the lease waits for
     // its lent permit, so the temporaries holding it close.
     let watcher = smol::spawn({
@@ -431,6 +518,8 @@ async fn compact(
         Ok(Err(error)) => Err(error),
         Err(_) => Err(CompactionError::Cancelled),
     };
+    // The strategy is done: a ctx it kept must not read or record anymore.
+    invocation.invalidate();
     let replacement = match replacement {
         Ok(replacement) => replacement,
         Err(CompactionError::Cancelled) => return report(CompactionOutcome::Cancelled),
@@ -440,6 +529,7 @@ async fn compact(
     if let Some(text) = trailing_message(mode, replacement.continue_message, config) {
         messages.push(Message::synthetic(text));
     }
+    messages.extend(invocation.unanswered.iter().cloned());
     let context_size = estimate_message_tokens(&messages);
     let previous = history.snapshot().clone();
     let conversation = history.conversation().clone();
@@ -486,6 +576,8 @@ pub(crate) mod test_support {
         Hang,
         /// Reports it entered, then raises once released.
         RaiseWhenReleased(flume::Sender<()>, flume::Receiver<()>, String),
+        /// Names no strategy it can run.
+        Missing,
     }
 
     pub(crate) struct ScriptedStrategy {
@@ -551,6 +643,7 @@ pub(crate) mod test_support {
                             .record(replacement(messages, ContinueMessage::Default));
                     }
                     Script::Skip => {}
+                    Script::Missing => return Err(CompactionError::NoStrategy),
                     Script::Raise(message) => return Err(CompactionError::Failed(message)),
                     Script::Hang => std::future::pending::<()>().await,
                     Script::RaiseWhenReleased(entered, release, message) => {
@@ -561,6 +654,10 @@ pub(crate) mod test_support {
                 }
                 call.invocation.take_replacement()
             })
+        }
+
+        fn resolves<'a>(&'a self, _: AgentId, _: &'a str) -> BoxFuture<'a, bool> {
+            Box::pin(std::future::ready(!matches!(self.script, Script::Missing)))
         }
     }
 
@@ -587,10 +684,19 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::journal::{JournalChange, JournalCommit, JournalError, SessionJournal};
+    use makima_providers::{ContentBlock, Role};
     use makima_storage::id::MakimaId;
     use makima_storage::session_state::StateChange;
 
     const KEPT_HISTORY: &str = "history before compaction";
+    const KEPT_ANSWER: &str = "answer before compaction";
+    /// Context windows {KEPT_HISTORY} alone fits in and overflows.
+    const UNANSWERED_FITS: u32 = 1_000;
+    const UNANSWERED_OVERFLOWS: u32 = 1;
+    /// A system prompt of this many characters per token of
+    /// [`UNANSWERED_FITS`] overflows that window on its own.
+    const OVERHEAD_CHARS_PER_FIT: usize = 8;
+    const OVERHEAD_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const CHECKPOINT: &str = "checkpoint";
     const RAISED: &str = "strategy raised";
     const CUSTOM: &str = "carry on";
@@ -606,6 +712,20 @@ mod tests {
         vec![Message::user(CHECKPOINT.into())]
     }
 
+    /// A question and the model's answer: history a compaction may compact.
+    fn answered_history() -> Vec<Message> {
+        vec![
+            Message::user(KEPT_HISTORY.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: KEPT_ANSWER.into(),
+                }],
+                ..Default::default()
+            },
+        ]
+    }
+
     fn texts(history: &History) -> Vec<String> {
         history
             .as_slice()
@@ -615,7 +735,8 @@ mod tests {
     }
 
     /// One `replace_history` call installs the replacement and its trailing
-    /// message in one commit; anything else keeps the history.
+    /// message in one commit; anything else keeps the history. Either way the
+    /// invocation is spent once the strategy returns, so a kept ctx fails.
     #[test_case(Script::Replace(checkpoint(), ContinueMessage::Default), CompactionMode::InTurn, None; "single_replace_applies_with_continue")]
     #[test_case(Script::Replace(checkpoint(), ContinueMessage::Custom(CUSTOM.into())), CompactionMode::InTurn, None; "single_replace_custom_continue")]
     #[test_case(Script::Replace(checkpoint(), ContinueMessage::None), CompactionMode::InTurn, None; "single_replace_without_continue")]
@@ -625,7 +746,7 @@ mod tests {
     #[test_case(Script::Raise(RAISED.into()), CompactionMode::Standalone, Some(RAISED); "raise_fails_and_keeps_history")]
     fn single_replace_applies(script: Script, mode: CompactionMode, failure: Option<&str>) {
         smol::block_on(async {
-            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())]);
+            let mut history = History::new(answered_history());
             history.mark_sent();
             let before = history.snapshot().clone();
             let conversation = Arc::clone(history.conversation_id());
@@ -635,16 +756,19 @@ mod tests {
             };
             let provider = MockProvider::new(Vec::new());
             let (_, installed) = ScriptedStrategy::installed(script.clone());
+            let call = call(before.clone(), CancelToken::none());
+            let invocation = Arc::clone(&call.invocation);
             let report = run_compaction(
                 ActorHistory::new(&mut history),
                 Some(installed),
-                call(before.clone(), CancelToken::none()),
+                call,
                 mode,
                 &config,
                 &dyn_provider(&provider),
                 None,
             )
             .await;
+            assert!(invocation.is_invalidated());
             let ended = provider.ended.1.clone();
             drop(provider);
             if let Some(failure) = failure {
@@ -685,13 +809,133 @@ mod tests {
         });
     }
 
+    /// Input nothing has answered yet is never summarized: with nothing else
+    /// in the history, the strategy there and the input inside the window the
+    /// compaction completes without running it or touching the history.
+    /// Cancellation and a missing strategy end it as on every other path, and
+    /// input that alone overflows the window fails before any strategy runs,
+    /// since no compaction can make it fit.
+    #[test_case(Vec::new(), Script::Skip, false, None, None ; "no_window_completes")]
+    #[test_case(Vec::new(), Script::Skip, false, Some(UNANSWERED_FITS), None ; "input_inside_window_completes")]
+    #[test_case(Vec::new(), Script::Skip, false, Some(UNANSWERED_OVERFLOWS), Some(CompactionOutcome::failed(PENDING_INPUT_TOO_LARGE_ERROR)) ; "input_over_window_fails")]
+    #[test_case(Vec::new(), Script::Skip, true, None, Some(CompactionOutcome::Cancelled) ; "cancelled")]
+    #[test_case(Vec::new(), Script::Missing, false, None, Some(CompactionOutcome::failed(NO_STRATEGY_ERROR)) ; "missing_strategy_fails")]
+    #[test_case(answered_history(), Script::Replace(checkpoint(), ContinueMessage::Default), false, Some(UNANSWERED_OVERFLOWS), Some(CompactionOutcome::failed(PENDING_INPUT_TOO_LARGE_ERROR)) ; "answered_prefix_input_over_window_fails_unpaid")]
+    fn unanswered_input_is_never_compacted(
+        answered: Vec<Message>,
+        script: Script,
+        cancelled: bool,
+        context_window: Option<u32>,
+        expected: Option<CompactionOutcome>,
+    ) {
+        smol::block_on(async {
+            let mut history = History::new(
+                answered
+                    .into_iter()
+                    .chain([Message::user(KEPT_HISTORY.into())])
+                    .collect(),
+            );
+            history.mark_sent();
+            let before = history.snapshot().clone();
+            let provider = MockProvider::new(Vec::new());
+            let (strategy, installed) = ScriptedStrategy::installed(script);
+            let (trigger, cancel) = CancelToken::new();
+            if cancelled {
+                trigger.cancel();
+            }
+            let mut call = call(before.clone(), cancel);
+            call.context_window = context_window;
+            let report = run_compaction(
+                ActorHistory::new(&mut history),
+                Some(installed),
+                call,
+                CompactionMode::Standalone,
+                &AgentConfig::default(),
+                &dyn_provider(&provider),
+                None,
+            )
+            .await;
+            assert_eq!(
+                report.outcome,
+                expected.unwrap_or(CompactionOutcome::Completed {
+                    context_size: estimate_message_tokens(&before.messages)
+                })
+            );
+            assert!(strategy.calls.lock().unwrap().is_empty());
+            assert_eq!(history.snapshot().epoch, before.epoch);
+            assert_eq!(history.snapshot().messages, before.messages);
+        });
+    }
+
+    /// The request the compaction was assembled for decides what fits: the
+    /// system prompt and tools it carries count too, and its prepared
+    /// model's window wins over the one the call was configured with. Input
+    /// that does not fit fails before any strategy runs.
+    #[test_case(UNANSWERED_FITS as usize * OVERHEAD_CHARS_PER_FIT, UNANSWERED_FITS ; "system_and_tools_count")]
+    #[test_case(0, u32::MAX ; "prepared_window_wins")]
+    fn unanswered_input_over_window_with_request_overhead_fails(
+        system_chars: usize,
+        configured_window: u32,
+    ) {
+        smol::block_on(async {
+            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())]);
+            history.mark_sent();
+            let before = history.snapshot().clone();
+            let provider = MockProvider::new(Vec::new());
+            let (strategy, installed) = ScriptedStrategy::installed(Script::Skip);
+            let mut model = makima_providers::Model::from_spec(OVERHEAD_MODEL).unwrap();
+            model.context_window = if system_chars == 0 {
+                UNANSWERED_OVERFLOWS
+            } else {
+                UNANSWERED_FITS
+            };
+            let inputs = RequestInputs::restored(
+                "x".repeat(system_chars),
+                &[],
+                Arc::default(),
+                Arc::default(),
+                None,
+                dyn_provider(&provider),
+                Arc::new(model),
+                makima_providers::RequestOptions::default(),
+            );
+            let call = CompactionCall {
+                context_window: Some(configured_window),
+                invocation: CompactionInvocation::new(
+                    AgentId::generate(),
+                    before.clone(),
+                    Some(inputs),
+                    None,
+                    CancelToken::none(),
+                ),
+                ..call(before.clone(), CancelToken::none())
+            };
+            let report = run_compaction(
+                ActorHistory::new(&mut history),
+                Some(installed),
+                call,
+                CompactionMode::Standalone,
+                &AgentConfig::default(),
+                &dyn_provider(&provider),
+                None,
+            )
+            .await;
+            assert_eq!(
+                report.outcome,
+                CompactionOutcome::failed(PENDING_INPUT_TOO_LARGE_ERROR)
+            );
+            assert!(strategy.calls.lock().unwrap().is_empty());
+            assert_eq!(history.snapshot().messages, before.messages);
+        });
+    }
+
     #[test]
     fn publication_failure_settles_failed() {
         smol::block_on(async {
             let journal = Arc::new(SessionJournal::default());
             let agent = AgentId::generate();
-            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())])
-                .with_journal(agent, Arc::clone(&journal));
+            let mut history =
+                History::new(answered_history()).with_journal(agent, Arc::clone(&journal));
             history.mark_sent();
             let before = history.snapshot().clone();
             let conversation = Arc::clone(history.conversation_id());
@@ -743,8 +987,8 @@ mod tests {
         smol::block_on(async {
             let journal = Arc::new(SessionJournal::default());
             let agent = AgentId::generate();
-            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())])
-                .with_journal(agent, Arc::clone(&journal));
+            let mut history =
+                History::new(answered_history()).with_journal(agent, Arc::clone(&journal));
             history.mark_sent();
             let before = history.snapshot().clone();
             let conversation = Arc::clone(history.conversation_id());
@@ -849,8 +1093,8 @@ mod tests {
         smol::block_on(async {
             let journal = Arc::new(SessionJournal::default());
             let agent = AgentId::generate();
-            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())])
-                .with_journal(agent, Arc::clone(&journal));
+            let mut history =
+                History::new(answered_history()).with_journal(agent, Arc::clone(&journal));
             let before = history.snapshot().clone();
             let (_, installed) =
                 ScriptedStrategy::installed(Script::Replace(checkpoint(), ContinueMessage::None));
@@ -903,8 +1147,8 @@ mod tests {
         smol::block_on(async {
             let journal = Arc::new(SessionJournal::default());
             let agent = AgentId::generate();
-            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())])
-                .with_journal(agent, Arc::clone(&journal));
+            let mut history =
+                History::new(answered_history()).with_journal(agent, Arc::clone(&journal));
             let before = history.snapshot().clone();
             let revision = journal.snapshot().revision;
             let config = AgentConfig {
@@ -941,7 +1185,7 @@ mod tests {
     #[test]
     fn missing_strategy_and_cancellation_keep_history() {
         smol::block_on(async {
-            let mut history = History::new(vec![Message::user(KEPT_HISTORY.into())]);
+            let mut history = History::new(answered_history());
             let before = history.snapshot().clone();
             let provider = dyn_provider(&MockProvider::new(Vec::new()));
             let missing = run_compaction(

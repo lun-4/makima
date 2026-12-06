@@ -10,6 +10,7 @@ use makima_storage::conversation::{ConversationLink, ConversationRelation};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
 };
+use serde::Serialize;
 use serde_json::Value;
 
 use super::history::{HistorySnapshot, close_dangling_tool_calls};
@@ -98,6 +99,17 @@ pub struct RequestInputs {
     pub(crate) attachment_owner: Option<AgentId>,
     pub local_tools: LocalTools,
     pub mcp: Option<McpSession>,
+}
+
+/// The model and options as they reach the provider: images become notes
+/// without vision, and options are clamped to what the model supports.
+#[derive(PartialEq, Serialize)]
+struct ProviderView {
+    spec: String,
+    context_window: u32,
+    max_output_tokens: Option<u32>,
+    vision: bool,
+    options: RequestOptions,
 }
 
 fn schema_name(schema: &Value) -> &str {
@@ -216,38 +228,34 @@ impl RequestInputs {
             .collect()
     }
 
+    /// What of the model and options the provider receives.
+    fn provider_view(&self) -> ProviderView {
+        ProviderView {
+            spec: self.model.spec(),
+            context_window: self.model.context_window,
+            max_output_tokens: self.model.max_output_tokens,
+            vision: self.model.supports_vision(),
+            options: self.options.clamped(&self.model),
+        }
+    }
+
     /// A digest of what a provider measures besides the messages: the model
-    /// with its window and output limit, the system prompt, the tool schemas
-    /// and the options. It stays the same across runs.
+    /// as the provider sees it, the system prompt, the tool schemas and the
+    /// effective options. It stays the same across runs.
     pub fn fingerprint(&self) -> u64 {
-        let spec = self.model.spec();
-        let window = self.model.context_window.to_le_bytes();
-        let output = self
-            .model
-            .max_output_tokens
-            .unwrap_or_default()
-            .to_le_bytes();
+        let view = serde_json::to_vec(&self.provider_view()).unwrap_or_default();
         let schemas = self.schemas.to_string();
-        let options = serde_json::to_vec(&self.options).unwrap_or_default();
-        let parts: [&[u8]; 6] = [
-            spec.as_bytes(),
-            &window,
-            &output,
-            self.system.as_bytes(),
-            schemas.as_bytes(),
-            &options,
-        ];
+        let parts: [&[u8]; 3] = [&view, self.system.as_bytes(), schemas.as_bytes()];
         stable_digest(parts.iter().flat_map(|part| part.iter().chain(&[0])))
     }
 
-    /// Same system, schemas, model as the provider receives it, and options,
-    /// and every schema still pinned to the same binding.
+    /// Same provider client, system, schemas, model and options as the
+    /// provider receives them, and every schema still pinned to the same
+    /// binding.
     pub fn same_request(&self, other: &Self) -> bool {
-        self.system == other.system
-            && self.options == other.options
-            && self.model.spec() == other.model.spec()
-            && self.model.context_window == other.model.context_window
-            && self.model.max_output_tokens == other.model.max_output_tokens
+        Arc::ptr_eq(&self.provider, &other.provider)
+            && self.system == other.system
+            && self.provider_view() == other.provider_view()
             && self.schemas == other.schemas
             && self.tools.len() == other.tools.len()
             && self.tools.iter().zip(&other.tools).all(|(left, right)| {
@@ -315,16 +323,20 @@ pub struct ForkSeed {
 
 impl ForkSeed {
     /// The baseline is reused only when {current} equals its inputs and its
-    /// provider-visible messages prefix {history}; otherwise the fork sends
-    /// what the source's next request would.
+    /// provider-visible messages prefix the copy the fork sends, dangling
+    /// calls closed; otherwise the fork sends what the source's next request
+    /// would.
     pub async fn new(
         history: &HistorySnapshot,
         current: RequestInputs,
         baseline: Option<&RequestBaseline>,
     ) -> Self {
+        let kept = history.messages.len();
+        let mut messages = history.messages.as_ref().clone();
+        close_dangling_tool_calls(&mut messages, UNAVAILABLE_RESULT);
         let exact = match baseline {
             Some(baseline) if baseline.inputs.same_request(&current) => {
-                provider_prefix(&current.model, &baseline.messages, &history.messages).await
+                provider_prefix(&current.model, &baseline.messages, &messages).await
             }
             _ => false,
         };
@@ -332,9 +344,6 @@ impl ForkSeed {
             Some(baseline) if exact => baseline.inputs.clone(),
             _ => current,
         };
-        let kept = history.messages.len();
-        let mut messages = history.messages.as_ref().clone();
-        close_dangling_tool_calls(&mut messages, UNAVAILABLE_RESULT);
         Self {
             lineage: history
                 .conversation
@@ -363,48 +372,159 @@ mod tests {
 
     use super::*;
     use crate::agent::test_support::{MockProvider, dyn_provider};
+    use makima_providers::{
+        ContentBlock, Effort, ImageMediaType, ImageSource, Role, ThinkingConfig, ThinkingSupport,
+    };
 
     const SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const OUTPUT_LIMIT: u32 = 8_192;
+    const IMAGE_DATA: &str = "dGVzdA==";
+    const QUESTION: &str = "question";
+    const TOOL: &str = "probe";
+    const ANSWERED_CALL: &str = "answered";
+    const DANGLING_CALL: &str = "dangling";
 
-    fn inputs(model: Model) -> RequestInputs {
+    fn inputs(model: Model, provider: &Arc<dyn Provider>) -> RequestInputs {
         RequestInputs::restored(
             "system".into(),
             &[],
             Arc::default(),
             Arc::default(),
             None,
-            dyn_provider(&MockProvider::new(Vec::new())),
+            Arc::clone(provider),
             Arc::new(model),
-            RequestOptions::default(),
+            RequestOptions {
+                thinking: ThinkingConfig::Effort(Effort::High),
+                fast: false,
+            },
         )
     }
 
-    /// A fork reuses its source's last request only while the model reaches
-    /// the provider unchanged; a refresh that keeps the spec but changes the
-    /// window or the output limit makes it send the current request.
-    #[test_case(0, 0, true ; "unchanged_model_reuses_baseline")]
-    #[test_case(1, 0, false ; "refreshed_context_window_uses_current")]
-    #[test_case(0, 1, false ; "refreshed_output_limit_uses_current")]
-    fn fork_reuses_baseline_only_for_same_model(window_delta: u32, output_delta: u32, exact: bool) {
+    fn keep(_: &mut Model) {}
+
+    fn widen_window(model: &mut Model) {
+        model.context_window += 1;
+    }
+
+    fn raise_output_limit(model: &mut Model) {
+        model.max_output_tokens = Some(OUTPUT_LIMIT + 1);
+    }
+
+    fn drop_vision(model: &mut Model) {
+        model.vision = Some(false);
+    }
+
+    fn drop_thinking(model: &mut Model) {
+        model.thinking_support = Some(ThinkingSupport::No);
+    }
+
+    fn reprice(model: &mut Model) {
+        model.pricing.input += 1.0;
+    }
+
+    /// A fork reuses its source's last request, and a measurement its tip,
+    /// only while the request reaches the provider unchanged; a refresh that
+    /// keeps the spec but changes what the provider receives (limits, images
+    /// as pixels or notes, clamped options) makes both use the current one.
+    #[test_case(keep, true ; "unchanged_model_reuses_baseline")]
+    #[test_case(reprice, true ; "refreshed_pricing_reuses_baseline")]
+    #[test_case(widen_window, false ; "refreshed_context_window_uses_current")]
+    #[test_case(raise_output_limit, false ; "refreshed_output_limit_uses_current")]
+    #[test_case(drop_vision, false ; "refreshed_vision_uses_current")]
+    #[test_case(drop_thinking, false ; "refreshed_thinking_support_uses_current")]
+    fn fork_reuses_baseline_only_for_same_model(refresh: fn(&mut Model), exact: bool) {
         smol::block_on(async {
             let mut model = Model::from_spec(SPEC).unwrap();
             model.max_output_tokens = Some(OUTPUT_LIMIT);
+            model.vision = Some(true);
+            model.thinking_support = Some(ThinkingSupport::Yes);
             let mut refreshed = model.clone();
-            refreshed.context_window += window_delta;
-            refreshed.max_output_tokens = Some(OUTPUT_LIMIT + output_delta);
-            let history = HistorySnapshot::new(vec![Message::user("question".into())]);
+            refresh(&mut refreshed);
+            let history = HistorySnapshot::new(vec![Message::user_with_images(
+                QUESTION.into(),
+                vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            )]);
+            let provider = dyn_provider(&MockProvider::new(Vec::new()));
             let baseline = RequestBaseline {
-                inputs: inputs(model),
+                inputs: inputs(model, &provider),
                 messages: Arc::clone(&history.messages),
             };
-            let seed = ForkSeed::new(&history, inputs(refreshed.clone()), Some(&baseline)).await;
+            let current = inputs(refreshed.clone(), &provider);
+            assert_eq!(
+                baseline.inputs.fingerprint() == current.fingerprint(),
+                exact
+            );
+            let seed = ForkSeed::new(&history, current, Some(&baseline)).await;
             assert_eq!(seed.exact, exact);
             assert_eq!(seed.inputs.model.context_window, refreshed.context_window);
             assert_eq!(
                 seed.inputs.model.max_output_tokens,
                 refreshed.max_output_tokens
             );
+            assert_eq!(seed.inputs.model.vision, refreshed.vision);
+            assert_eq!(
+                seed.inputs.model.thinking_support,
+                refreshed.thinking_support
+            );
+        });
+    }
+
+    fn model() -> Model {
+        let mut model = Model::from_spec(SPEC).unwrap();
+        model.max_output_tokens = Some(OUTPUT_LIMIT);
+        model
+    }
+
+    /// A provider prepared again for the same model is a different client,
+    /// so the fork sends with the current one.
+    #[test]
+    fn fork_uses_current_provider_after_it_is_prepared_again() {
+        smol::block_on(async {
+            let history = HistorySnapshot::new(vec![Message::user(QUESTION.into())]);
+            let baseline = RequestBaseline {
+                inputs: inputs(model(), &dyn_provider(&MockProvider::new(Vec::new()))),
+                messages: Arc::clone(&history.messages),
+            };
+            let prepared = dyn_provider(&MockProvider::new(Vec::new()));
+            let seed = ForkSeed::new(&history, inputs(model(), &prepared), Some(&baseline)).await;
+            assert!(!seed.exact);
+            assert!(Arc::ptr_eq(&seed.inputs.provider, &prepared));
+        });
+    }
+
+    /// The prefix check runs on the copy the fork sends: a closure result
+    /// for a dangling call merges into the baseline's trailing tool results,
+    /// so the baseline no longer begins the fork's request.
+    #[test]
+    fn fork_checks_prefix_after_closing_dangling_calls() {
+        smol::block_on(async {
+            let calls = Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::tool_use(ANSWERED_CALL, TOOL, Value::Null),
+                    ContentBlock::tool_use(DANGLING_CALL, TOOL, Value::Null),
+                ],
+                ..Default::default()
+            };
+            let answered = Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: ANSWERED_CALL.into(),
+                    content: QUESTION.into(),
+                    is_error: false,
+                }],
+                ..Default::default()
+            };
+            let history =
+                HistorySnapshot::new(vec![Message::user(QUESTION.into()), calls, answered]);
+            let provider = dyn_provider(&MockProvider::new(Vec::new()));
+            let baseline = RequestBaseline {
+                inputs: inputs(model(), &provider),
+                messages: Arc::clone(&history.messages),
+            };
+            let seed = ForkSeed::new(&history, inputs(model(), &provider), Some(&baseline)).await;
+            assert!(!seed.exact);
+            assert_eq!(seed.messages.len(), history.messages.len() + 1);
         });
     }
 }

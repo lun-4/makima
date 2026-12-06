@@ -123,6 +123,10 @@ makima.api.register_command({
             local child = assert(makima.agent.spawn(ctx, {
                 inherit_provider = true, mcp = false, auto_deliver = false,
                 audience = "general_sub", compaction = "restart_probe",
+                messages = action == "joined_parent" and {
+                    { role = "user", content = { { type = "text", text = "seeded question" } } },
+                    { role = "assistant", content = { { type = "text", text = "seeded answer" } } },
+                } or nil,
             }))
             ids.parent = child:id()
             if action == "task_parent" then
@@ -139,7 +143,8 @@ makima.api.register_command({
             restart_fail_compaction = true
         elseif action == "send_failed" or action == "send_ok" then
             local parent = assert(makima.agent.get(ctx, read().parent))
-            local result = assert(assert(parent:send(ctx, "restart next prompt", { when = "idle" })):wait(ctx))
+            local prompt = action == "send_failed" and "restart failed prompt" or "restart next prompt"
+            local result = assert(assert(parent:send(ctx, prompt, { when = "idle" })):wait(ctx))
             if action == "send_failed" then
                 assert(result.status == "failed" and result.error.kind == "compaction", makima.json.encode(result))
             else
@@ -1196,6 +1201,7 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
 const MEASURED_CONTEXT: u32 = 170_000;
 const RESTART_CHECKPOINT: &str = "restart checkpoint";
 const NEXT_PROMPT: &str = "restart next prompt";
+const FAILED_PROMPT: &str = "restart failed prompt";
 const MEASURED_PROMPT: &str = "restart measured prompt";
 const OVERSIZED_MARKER: &str = "oversized final reply";
 /// Estimated over the default model's threshold on its own.
@@ -1292,7 +1298,8 @@ fn has_terminal(journal: &[u8], turn: TurnId) -> bool {
 /// resume: the failed turn sends nothing and its input goes to the history
 /// once, where the restart finds it; the measurement still covers what it
 /// measured, so the first turn after the restart compacts before its
-/// request.
+/// request, which carries the failed input right after the checkpoint,
+/// once, before its own.
 #[test]
 fn measured_context_survives_failed_compaction_and_resume() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1325,7 +1332,7 @@ fn measured_context_survives_failed_compaction_and_resume() {
             .filter(|message| {
                 message
                     .first_text_content()
-                    .is_some_and(|text| text.contains(NEXT_PROMPT))
+                    .is_some_and(|text| text.contains(FAILED_PROMPT))
             })
             .count();
         (
@@ -1335,14 +1342,23 @@ fn measured_context_survives_failed_compaction_and_resume() {
                 .and_then(|last| last.first_text_content().map(str::to_owned)),
         )
     };
-    assert_eq!(failed_input(&host), (1, Some(NEXT_PROMPT.to_owned())));
+    assert_eq!(failed_input(&host), (1, Some(FAILED_PROMPT.to_owned())));
 
     let host = host.restart_host(tmp.path());
     assert_eq!(measured(&host), Some(MEASURED_CONTEXT));
-    assert_eq!(failed_input(&host), (1, Some(NEXT_PROMPT.to_owned())));
+    assert_eq!(failed_input(&host), (1, Some(FAILED_PROMPT.to_owned())));
     let finished = start_command(&host, "send_ok");
     let next = request(&requests, "first request after resume");
-    assert!(contains(&next, RESTART_CHECKPOINT) && contains(&next, NEXT_PROMPT));
+    let order = [RESTART_CHECKPOINT, FAILED_PROMPT, NEXT_PROMPT];
+    let sent: Vec<_> = next
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let text = message.first_text_content()?;
+            order.into_iter().find(|wanted| text.contains(wanted))
+        })
+        .collect();
+    assert_eq!(sent, order);
     assert!(!contains(&next, REPLY) && !contains(&next, MEASURED_PROMPT));
     next.reply.send(common::canned_reply(REPLY)).unwrap();
     finish_command(finished, "send_ok");

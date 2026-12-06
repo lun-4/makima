@@ -3142,6 +3142,16 @@ impl App {
             }
         }
 
+        if let AgentEvent::CompactionDone {
+            context_size, cost, ..
+        } = &envelope.event
+        {
+            add_cost(&mut self.chats[chat_idx].cost, *cost);
+            if let Some(context_size) = context_size {
+                self.chats[chat_idx].context_size = *context_size;
+            }
+        }
+
         let plan_path = if self.root_mode() == Mode::Plan && !self.plan_submit_active() {
             self.state.plan.path()
         } else {
@@ -3207,6 +3217,22 @@ impl App {
                 ));
             }
             return vec![];
+        }
+
+        if chat_idx != 0
+            && standalone
+            && let ChatEventResult::CompactionDone {
+                status: CompactionStatus::Failed,
+                error,
+            } = &result
+        {
+            self.chats[chat_idx].push(DisplayMessage::new(
+                DisplayRole::Error,
+                format!(
+                    "{COMPACTION_FAILED}: {}",
+                    error.as_deref().unwrap_or_default()
+                ),
+            ));
         }
 
         let mut actions = Vec::new();

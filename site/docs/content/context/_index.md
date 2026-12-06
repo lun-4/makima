@@ -114,7 +114,9 @@ The bundled `compaction` plugin ships three strategies:
 
 ### A reply is never lost to compaction
 
-When the final reply of a turn is the response that crosses the threshold, the reply stays as it is: a parent waiting on a subagent gets the answer it asked for. The compaction runs at the start of the agent's next turn, before the new message reaches the model. The same check runs after a resume, so a session saved near the limit compacts before its first request. If that compaction fails, the turn fails and keeps the history, and the next turn tries again.
+When the final reply of a turn is the response that crosses the threshold, the reply stays as it is: a parent waiting on a subagent gets the answer it asked for. The compaction runs at the start of the agent's next turn, before the new message reaches the model. The same check runs after a resume, so a session saved near the limit compacts before its first request. If that compaction fails, the turn fails, and the message it accepted joins the history, so the next turn tries again with it.
+
+Input the model has not answered yet, like that message, is never summarized. A compaction hands the strategy the history up to that input and puts the input back after the checkpoint, so the model answers it next. The same goes for a reply whose tool call has no result yet, like a question still waiting for you: the reply stays whole after the checkpoint, and the turn picks the call up again. When the model has answered nothing yet, there is nothing to compact and the history stays. Unanswered input stays whole even when it, with the system prompt and tools, is larger than the window. Then no compaction can make it fit, so the compaction fails and asks you to shorten that input (edit or rewind the message) or to switch to a model with a larger window.
 
 ### Writing your own
 

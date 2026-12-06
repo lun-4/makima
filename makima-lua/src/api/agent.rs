@@ -19,8 +19,8 @@ pub(crate) use handles::{
     selection_json,
 };
 use handles::{
-    get__doc, get__register, list__doc, list__register, root__doc, root__register, spawn__doc,
-    spawn__register,
+    compaction_guard, get__doc, get__register, list__doc, list__register, root__doc,
+    root__register, spawn__doc, spawn__register,
 };
 
 use futures::future::{Either, select};
@@ -809,6 +809,7 @@ async fn resolve_model(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(resolve_ctx(&lua, &ctx));
     let tier_str = opts
         .as_ref()
@@ -848,6 +849,7 @@ async fn system_prompt(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Table,
 ) -> LuaResult<Pair<String>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "system_prompt"));
     let root_context = agent.root_context.clone();
     let slots = root_context.as_ref().map_or_else(
@@ -906,6 +908,7 @@ async fn system_prompt(
 /// print(#defs .. " tools available")
 #[lua_fn]
 async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<LuaValue>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "tools"));
     let audience_str: String = opts.get("audience")?;
     let audience = try_pair!(
@@ -981,6 +984,7 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
 /// end
 #[lua_fn]
 async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "callable_tools"));
     let out = lua.create_table()?;
     for (i, tool) in tool_dispatch::callable(&agent.to_tool_context())
@@ -1041,6 +1045,7 @@ async fn call_tool(
     input: LuaValue,
     opts: Option<Table>,
 ) -> LuaResult<(Option<String>, Option<String>, LuaValue)> {
+    compaction_guard(&ctx, None)?;
     if let Err(error) = ctx.validate_origin(&lua) {
         return Ok((None, Some(error), LuaValue::Nil));
     }
@@ -1138,6 +1143,7 @@ async fn permission_prompt(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Table,
 ) -> LuaResult<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "permission_prompt"));
     let invocation = try_pair!(InvocationGuard::capture(&lua));
     let tool: String = opts.get("tool")?;
@@ -1273,10 +1279,14 @@ impl SessionParent {
         }
     }
 
-    /// A turn ctx charges the turn's own ledger; a trusted ctx outside any
-    /// turn charges its target's cumulative usage.
+    /// A turn ctx charges the turn's own ledger, a compaction ctx the
+    /// compaction's; a trusted ctx outside any turn charges its target's
+    /// cumulative usage.
     fn usage_ledger(&self) -> UsageLedger {
         match (&self.managed_turn, &self.trusted) {
+            _ if self.compaction.is_some() => {
+                UsageLedger::Compaction(Arc::clone(&self.context.ledger))
+            }
             (None, Some(trusted)) => UsageLedger::Agent(trusted.target.id()),
             _ => UsageLedger::Run(Arc::clone(&self.context.ledger)),
         }
@@ -2302,7 +2312,11 @@ pub(in crate::api::agent) async fn build_fork(
     let local: HashMap<String, LocalTool> = inputs
         .local_tools
         .iter()
-        .filter(|(name, _)| published.contains(name.as_str()))
+        // The source's `structured_output` reports into the source's turn, so
+        // a fork keeps the published definition but cannot call it.
+        .filter(|(name, _)| {
+            published.contains(name.as_str()) && name.as_str() != structured_output::TOOL_NAME
+        })
         .map(|(name, tool)| (name.clone(), tool.clone()))
         .collect();
     let restorable = if local.is_empty() {
@@ -3328,7 +3342,16 @@ mod tests {
                 measurement: None,
                 request_inputs: None,
             };
-            let mut history = History::new(vec![Message::user("original child prompt".into())]);
+            let mut history = History::new(vec![
+                Message::user("original child prompt".into()),
+                Message {
+                    role: makima_providers::Role::Assistant,
+                    content: vec![makima_providers::ContentBlock::Text {
+                        text: "original child answer".into(),
+                    }],
+                    ..Default::default()
+                },
+            ]);
             let original = serde_json::to_value(history.as_slice()).unwrap();
             let result = LuaActorBackend::new(Arc::clone(&state))
                 .run_compact(ActorHistory::new(&mut history), context, None)

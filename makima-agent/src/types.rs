@@ -874,13 +874,17 @@ pub enum AgentEvent {
         context_window: u32,
     },
     /// A compaction settled. `context_size` estimates the installed history
-    /// of a completed one; `error` says why one failed.
+    /// of a completed one; `error` says why one failed. `cost` is what the
+    /// compaction itself spent, inside a turn or not: its requests and its
+    /// helpers' reach no `TurnComplete` a frontend sees.
     CompactionDone {
         status: crate::actor::CompactionStatus,
         #[serde(skip_serializing_if = "Option::is_none")]
         context_size: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<f64>,
     },
     Retry {
         attempt: u32,

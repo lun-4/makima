@@ -55,6 +55,16 @@ const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
 
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
+/// Adds what {event} charged to {total}: each response's cost and each
+/// compaction's own, which no response event carries.
+pub(crate) fn add_event_cost(total: &mut Option<f64>, event: &AgentEvent) {
+    match event {
+        AgentEvent::TurnComplete(turn) => add_cost(total, turn.cost),
+        AgentEvent::CompactionDone { cost, .. } => add_cost(total, *cost),
+        _ => {}
+    }
+}
+
 fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
     paths
         .iter()
@@ -586,6 +596,7 @@ pub fn run(
                             } = envelope;
                             let parent_tool_use_id =
                                 subagent.as_ref().map(|s| s.parent_tool_use_id.as_str());
+                            add_event_cost(&mut cost, event);
 
                             match event {
                                 AgentEvent::TextDelta { text } => {
@@ -637,7 +648,6 @@ pub fn run(
                                     }
                                 }
                                 AgentEvent::TurnComplete(tc) => {
-                                    add_cost(&mut cost, tc.cost);
                                     if let Some(out) = &mut verbose_out {
                                         let content_value =
                                             serde_json::to_value(&tc.message.content)?;
@@ -2118,6 +2128,39 @@ mod tests {
             makima_agent::ImageMediaType::Webp
         );
         assert_eq!(received.images[0].data.as_ref(), "AAAA");
+    }
+
+    /// The total counts every response's cost and each compaction's own,
+    /// which arrives on `CompactionDone`, once each.
+    #[test]
+    fn event_cost_counts_compaction_spend() {
+        const TURN_COST: f64 = 0.25;
+        const COMPACTION_COST: f64 = 0.5;
+        let events = [
+            AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
+                message: makima_providers::Message::default(),
+                usage: TokenUsage::default(),
+                model: String::new(),
+                cost: Some(TURN_COST),
+                context_size: None,
+                context_window: 0,
+            })),
+            AgentEvent::CompactionDone {
+                status: makima_agent::CompactionStatus::Completed,
+                context_size: Some(1),
+                error: None,
+                cost: Some(COMPACTION_COST),
+            },
+            AgentEvent::AutoCompacting {
+                context_size: 1,
+                context_window: 1,
+            },
+        ];
+        let mut total = None;
+        for event in &events {
+            add_event_cost(&mut total, event);
+        }
+        assert_eq!(total, Some(TURN_COST + COMPACTION_COST));
     }
 
     #[test]

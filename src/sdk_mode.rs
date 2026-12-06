@@ -72,9 +72,7 @@ use makima_lua::orchestration::{
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
-use makima_providers::{
-    ImageSource, Message, ProviderRegistry, StopReason, Timeouts, TokenUsage, add_cost,
-};
+use makima_providers::{ImageSource, Message, ProviderRegistry, StopReason, Timeouts, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::conversation::{ConversationRelation, ConversationState};
 use makima_storage::id::{MakimaId, SessionRef};
@@ -87,6 +85,7 @@ use tracing::warn;
 
 use crate::cli::Cli;
 use crate::command_attachments;
+use crate::print::add_event_cost;
 
 const WORK_ACTIVE: &str = "a command is already running";
 const OUTPUT_CLOSED: &str = "the SDK output is closed";
@@ -2325,6 +2324,7 @@ impl EventPump {
             .subagent
             .as_ref()
             .map(|s| s.parent_tool_use_id.clone());
+        add_event_cost(&mut self.cost, &envelope.event);
 
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
@@ -2400,7 +2400,6 @@ impl EventPump {
                 )?;
             }
             AgentEvent::TurnComplete(tc) => {
-                add_cost(&mut self.cost, tc.cost);
                 if self.include_partial_messages {
                     let events = self.synth.finish_message(&tc.usage);
                     self.emit_stream(events)?;
@@ -6745,6 +6744,68 @@ mod tests {
                 && record["result"] == CHECKPOINT_FAILED
         });
         assert_eq!((warned, failed), (outcome_first, !outcome_first));
+    }
+
+    /// The result's total counts a compaction's own spend, which reaches
+    /// the frontend on `CompactionDone`, once, next to the turns' responses.
+    #[test]
+    fn result_cost_includes_compaction_spend() {
+        const TURN_COST: f64 = 0.25;
+        const COMPACTION_COST: f64 = 0.5;
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut pump = EventPump {
+            writer: SdkWriter {
+                session_id: SessionRef::generate(),
+                out_tx,
+            },
+            shared: Arc::new(Mutex::new(Shared::new())),
+            read: unbound_coordinator(MakimaId::generate()).read(),
+            permissions: Arc::new(test_permissions()),
+            answers: AnswerRouter::default(),
+            include_partial_messages: false,
+            synth: StreamSynth::new(),
+            tool_inputs: HashMap::new(),
+            result_text: String::new(),
+            cost: None,
+            terminal_run_id: None,
+        };
+        let root = |event| Envelope {
+            event,
+            subagent: None,
+            identity: None,
+        };
+        pump.handle(root(AgentEvent::CompactionDone {
+            status: makima_agent::CompactionStatus::Completed,
+            context_size: Some(1),
+            error: None,
+            cost: Some(COMPACTION_COST),
+        }))
+        .unwrap();
+        pump.handle(root(AgentEvent::TurnComplete(Box::new(
+            makima_agent::TurnCompleteEvent {
+                message: Message::default(),
+                usage: TokenUsage::default(),
+                model: String::new(),
+                cost: Some(TURN_COST),
+                context_size: None,
+                context_window: 0,
+            },
+        ))))
+        .unwrap();
+        pump.handle(root(AgentEvent::TurnOutcome(TurnOutcome::completed(
+            makima_agent::AgentId::generate(),
+            makima_agent::TurnId::generate(),
+            TokenUsage::default(),
+            1,
+            makima_agent::DoneReason::EndTurn,
+        ))))
+        .unwrap();
+        let result = out_rx
+            .try_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .find(|record| record["type"] == "result")
+            .unwrap();
+        assert_eq!(result["total_cost_usd"], TURN_COST + COMPACTION_COST);
     }
 
     #[test]

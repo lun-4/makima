@@ -353,6 +353,9 @@ impl crate::InterruptSource for InterruptQueue {
         let (mut command, journal_id, run_id) =
             self.inner.queue.pop_interrupt(self.policy_generation)?;
         if let ExtractedCommand::Compact { cancel, .. } = &mut command {
+            if let Some(handle) = state.compactions.get(&journal_id) {
+                handle.mark_started();
+            }
             let (trigger, token) = self.cancel.child();
             state.extracted_compaction = Some(ExtractedCompaction {
                 journal_id,

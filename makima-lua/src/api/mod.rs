@@ -55,8 +55,20 @@ use crate::credentials::create_credentials_table;
 use crate::ctx::PluginCtx;
 use crate::plugin_permissions::PluginPermissions;
 
-/// The `makima.agent` functions a cancelled compaction ctx makes raise.
-const CANCELLABLE_FUNCTIONS: [&str; 4] = ["spawn", "get", "root", "list"];
+/// The `makima.agent` functions a cancelled compaction ctx makes raise:
+/// every one that takes a ctx.
+const CANCELLABLE_FUNCTIONS: [&str; 10] = [
+    "resolve_model",
+    "system_prompt",
+    "tools",
+    "callable_tools",
+    "call_tool",
+    "permission_prompt",
+    "root",
+    "list",
+    "get",
+    "spawn",
+];
 
 #[derive(Clone)]
 pub(crate) struct PluginLoadContext {

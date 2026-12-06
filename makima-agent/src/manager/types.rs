@@ -104,8 +104,11 @@ pub enum SpawnPublication {
 /// Where a temporary agent's spend is charged besides its own turns.
 #[derive(Clone)]
 pub enum UsageLedger {
-    /// The creating turn's ledger, or a compaction invocation's accumulator.
+    /// The creating turn's ledger.
     Run(Arc<RunLedger>),
+    /// A compaction invocation's accumulator: the agent works for that
+    /// compaction, and its requests say so.
+    Compaction(Arc<RunLedger>),
     /// The creating agent's cumulative usage, when it has no open run.
     Agent(AgentId),
 }
