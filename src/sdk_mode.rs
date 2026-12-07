@@ -1040,6 +1040,7 @@ impl SdkRuntime {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         }
         .spawn(self.handle.events.subscribe());
@@ -2223,6 +2224,9 @@ struct EventPump {
     /// Summed as the turns land: rates move mid-prompt, and only a turn knows
     /// the rate it paid.
     cost: Option<f64>,
+    /// Spend that belongs to no turn, such as a compaction a command waited
+    /// for: the command's result takes it, or else the next turn's result.
+    outside_turns_cost: Option<f64>,
     terminal_run_id: Option<u64>,
 }
 
@@ -2288,7 +2292,7 @@ impl EventPump {
         match end.result {
             DispatchResult::Completed => match held.pop() {
                 Some(mut result) => {
-                    result.total_cost_usd += self.cost.take().unwrap_or_default();
+                    result.total_cost_usd += self.outside_turns_cost.take().unwrap_or_default();
                     self.writer.emit(WireInner::Result(result))?;
                 }
                 None => emit_costed_result(
@@ -2296,14 +2300,20 @@ impl EventPump {
                     &self.shared,
                     false,
                     String::new(),
-                    self.cost.take(),
+                    self.outside_turns_cost.take(),
                 )?,
             },
             DispatchResult::Command { is_error, text } => {
                 for result in held {
                     self.writer.emit(WireInner::Result(result))?;
                 }
-                emit_costed_result(&self.writer, &self.shared, is_error, text, self.cost.take())?;
+                emit_costed_result(
+                    &self.writer,
+                    &self.shared,
+                    is_error,
+                    text,
+                    self.outside_turns_cost.take(),
+                )?;
             }
             DispatchResult::Elsewhere => {
                 for result in held {
@@ -2352,7 +2362,8 @@ impl EventPump {
             .elapsed()
             .as_millis();
         // Zero on an unpriced model, which is what its turns reported too.
-        let total_cost_usd = self.cost.unwrap_or_default();
+        let total_cost_usd =
+            self.cost.unwrap_or_default() + self.outside_turns_cost.take().unwrap_or_default();
         let payload = ResultPayload {
             subtype: if is_error {
                 "error_during_execution"
@@ -2382,7 +2393,19 @@ impl EventPump {
             .subagent
             .as_ref()
             .map(|s| s.parent_tool_use_id.clone());
-        add_event_cost(&mut self.cost, &envelope.event);
+        // A running prompt keeps its spend for its own result, even when a
+        // command settles meanwhile.
+        let in_turn = envelope
+            .identity
+            .is_some_and(|work| work.kind.turn_id().is_some());
+        add_event_cost(
+            if in_turn {
+                &mut self.cost
+            } else {
+                &mut self.outside_turns_cost
+            },
+            &envelope.event,
+        );
 
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
@@ -3936,6 +3959,7 @@ mod tests {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         }
         .spawn(handle.events.subscribe());
@@ -5837,6 +5861,7 @@ mod tests {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         }
         .spawn(handle.events.subscribe());
@@ -6682,6 +6707,7 @@ mod tests {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         };
         let outcome = || {
@@ -6747,6 +6773,7 @@ mod tests {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         };
         let agent_id = makima_agent::AgentId::generate();
@@ -6826,6 +6853,7 @@ mod tests {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         };
         let root = |event| Envelope {
@@ -6876,6 +6904,88 @@ mod tests {
         assert_eq!(costs, [COMPACTION_COST, TURN_COST]);
     }
 
+    /// A prompt's response is charged while it waits at a tool approval; an
+    /// unknown command answered meanwhile takes none of it, and the prompt's
+    /// result reports its full cost.
+    #[test]
+    fn command_result_leaves_a_running_prompts_spend() {
+        const UNKNOWN_COMMAND: &str = "unknown command: /nope";
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut pump = EventPump {
+            writer: SdkWriter {
+                session_id: SessionRef::generate(),
+                out_tx,
+            },
+            shared: Arc::new(Mutex::new(Shared::new())),
+            read: unbound_coordinator(MakimaId::generate()).read(),
+            permissions: Arc::new(test_permissions()),
+            answers: AnswerRouter::default(),
+            include_partial_messages: false,
+            synth: StreamSynth::new(),
+            tool_inputs: HashMap::new(),
+            result_text: String::new(),
+            cost: None,
+            outside_turns_cost: None,
+            terminal_run_id: None,
+        };
+        let agent_id = makima_agent::AgentId::generate();
+        let turn_id = makima_agent::TurnId::generate();
+        pump.handle(Envelope {
+            event: AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
+                message: Message::default(),
+                usage: TokenUsage::default(),
+                model: String::new(),
+                cost: Some(TURN_COST),
+                context_size: None,
+                context_window: 0,
+            })),
+            subagent: None,
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                agent_id,
+                makima_agent::ActorWorkKind::Turn {
+                    operation_id: 1,
+                    turn_id,
+                },
+                1,
+            )),
+        })
+        .unwrap();
+        let (reported, _) = flume::bounded(1);
+        pump.settle_dispatch(DispatchEnd {
+            result: DispatchResult::Command {
+                is_error: true,
+                text: UNKNOWN_COMMAND.into(),
+            },
+            reported,
+        })
+        .unwrap();
+        pump.handle(Envelope {
+            event: AgentEvent::TurnOutcome(TurnOutcome::completed(
+                agent_id,
+                turn_id,
+                TokenUsage::default(),
+                1,
+                makima_agent::DoneReason::EndTurn,
+            )),
+            subagent: None,
+            identity: None,
+        })
+        .unwrap();
+        let costs: Vec<_> = out_rx
+            .try_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .filter(|record| record["type"] == "result")
+            .map(|record| {
+                (
+                    record["result"].clone(),
+                    record["total_cost_usd"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(costs[0], (Value::from(UNKNOWN_COMMAND), 0.0));
+        assert_eq!(costs[1].1, TURN_COST);
+    }
+
     /// The result's total counts an automatic compaction's own spend, which
     /// reaches the frontend on `CompactionDone`, once, next to the turns'
     /// responses. One a `/compact` result reports belongs to that result, so
@@ -6898,6 +7008,7 @@ mod tests {
             tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
+            outside_turns_cost: None,
             terminal_run_id: None,
         };
         let root = |event| Envelope {
