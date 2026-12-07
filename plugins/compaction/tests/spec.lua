@@ -151,7 +151,7 @@ case("summary_sends_stripped_history_without_tools", function()
   same(spawned.tools, {})
   eq(spawned.mcp, false)
   eq(spawned.temporary, true)
-  same(spawned.model, { spec = MODEL.spec, thinking = MODEL.thinking, fast = false })
+  same(spawned.model, { spec = MODEL.spec, thinking = "off", fast = false })
   eq(
     texts(spawned.messages),
     "user[text:look,text:[image]] "

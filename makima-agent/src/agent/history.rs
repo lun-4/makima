@@ -13,7 +13,7 @@ use makima_providers::{
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::MakimaId;
 use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
-use makima_storage::sessions::next_epoch;
+use makima_storage::sessions::{RetainedMessage, next_epoch};
 use serde_json::Value;
 use tracing::warn;
 
@@ -499,20 +499,30 @@ impl History {
         &mut self,
         messages: Vec<Message>,
     ) -> Result<Option<Arc<str>>, HistoryMutationError> {
-        self.replace_compacted_with_reason(messages, None)
+        self.replace_compacted_with_reason(messages, &[], None)
     }
 
     /// [`Self::replace_compacted`] that journals why the history was replaced.
+    /// The last messages are copies of {origins}, in order.
     pub fn replace_compacted_with_reason(
         &mut self,
         messages: Vec<Message>,
+        origins: &[MakimaId],
         reason: Option<String>,
     ) -> Result<Option<Arc<str>>, HistoryMutationError> {
         let previous_snapshot = self.snapshot.clone();
         let previous_conversation = self.conversation.clone();
         self.snapshot.epoch = next_epoch();
         self.snapshot.covered = self.snapshot.ids.last().copied();
-        self.snapshot.ids = Arc::new(messages.iter().map(|_| MakimaId::generate()).collect());
+        let ids: Vec<_> = messages.iter().map(|_| MakimaId::generate()).collect();
+        self.snapshot.retained = Arc::new(
+            ids[ids.len().saturating_sub(origins.len())..]
+                .iter()
+                .zip(origins)
+                .map(|(&id, &origin)| RetainedMessage { id, origin })
+                .collect(),
+        );
+        self.snapshot.ids = Arc::new(ids);
         self.snapshot.messages = Arc::new(messages);
         self.snapshot.compacted = true;
         let ended = self.set_conversation(ConversationState::fresh(None));
@@ -582,6 +592,7 @@ impl History {
     fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         self.snapshot.epoch = next_epoch();
         self.snapshot.covered = self.snapshot.ids.last().copied();
+        self.snapshot.retained = Arc::default();
         let previous = Arc::clone(&self.snapshot.messages);
         f(Arc::make_mut(&mut self.snapshot.messages));
         let mut remaining = previous.iter().zip(self.snapshot.ids.iter());
@@ -778,7 +789,7 @@ pub(crate) fn pending_tool_calls(messages: &[Message]) -> Vec<(String, String, V
 /// compaction never summarizes this tail away.
 pub(crate) fn split_unanswered_tail(
     mut snapshot: HistorySnapshot,
-) -> (HistorySnapshot, Vec<Message>) {
+) -> (HistorySnapshot, Vec<Message>, Vec<MakimaId>) {
     let messages = &snapshot.messages;
     let last_reply = messages
         .iter()
@@ -795,12 +806,13 @@ pub(crate) fn split_unanswered_tail(
             })
             .map(|offset| after_reply + offset)
     }) else {
-        return (snapshot, Vec::new());
+        return (snapshot, Vec::new(), Vec::new());
     };
     let tail = messages[unanswered..].to_vec();
+    let tail_ids = snapshot.ids[unanswered..].to_vec();
     snapshot.messages = Arc::new(messages[..unanswered].to_vec());
     snapshot.ids = Arc::new(snapshot.ids[..unanswered].to_vec());
-    (snapshot, tail)
+    (snapshot, tail, tail_ids)
 }
 
 /// A mirror that seeds a spawned history with a conversation branching off
@@ -914,7 +926,7 @@ mod tests {
         unanswered: usize,
     ) {
         let history = History::new(messages.clone());
-        let (kept, tail) = split_unanswered_tail(history.snapshot().clone());
+        let (kept, tail, _) = split_unanswered_tail(history.snapshot().clone());
         assert_eq!(tail[..], messages[messages.len() - unanswered..]);
         assert_eq!(kept.messages[..], messages[..messages.len() - unanswered]);
         assert_eq!(kept.ids.len(), kept.messages.len());

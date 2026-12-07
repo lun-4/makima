@@ -368,6 +368,7 @@ impl RecoveryCandidate {
                 messages: history.messages.as_ref().clone(),
                 ids: history.ids.as_ref().clone(),
                 covered,
+                retained: Vec::new(),
             };
             seq = seq
                 .checked_add(1)
@@ -421,6 +422,7 @@ impl RecoveryCandidate {
                     messages: history.messages.as_ref().clone(),
                     ids: history.ids.as_ref().clone(),
                     covered,
+                    retained: Vec::new(),
                 };
                 seq = seq
                     .checked_add(1)

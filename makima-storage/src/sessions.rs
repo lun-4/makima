@@ -241,6 +241,14 @@ pub enum HistoryDestination {
     Child(String),
 }
 
+/// A message a compaction carried over verbatim: the copy's id and the id of
+/// the message it copies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedMessage {
+    pub id: MakimaId,
+    pub origin: MakimaId,
+}
+
 /// Messages plus the token of the run they belong to. Comparing tokens tells
 /// an append from a rewrite, with no need to diff the lists.
 #[derive(Debug, Clone)]
@@ -251,6 +259,8 @@ pub struct HistorySnapshot<M> {
     pub messages: Arc<Vec<M>>,
     pub ids: Arc<Vec<MakimaId>>,
     pub covered: Option<MakimaId>,
+    /// The messages the compaction that started this epoch carried over.
+    pub retained: Arc<Vec<RetainedMessage>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +277,7 @@ impl<M> HistorySnapshot<M> {
             conversation: None,
             ids: Arc::new(messages.iter().map(|_| MakimaId::generate()).collect()),
             covered: None,
+            retained: Arc::default(),
             messages: Arc::new(messages),
         }
     }
@@ -459,6 +470,8 @@ pub enum SessionRecord<M, U, T> {
         ids: Vec<MakimaId>,
         #[serde(default)]
         covered: Option<MakimaId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained: Vec<RetainedMessage>,
     },
     #[serde(rename = "fork")]
     Fork {
@@ -1290,7 +1303,7 @@ where
                     agent,
                     messages: summary,
                     ids,
-                    covered: _,
+                    ..
                 } => {
                     agent_message_ids.insert(
                         agent,
@@ -2532,6 +2545,7 @@ where
             messages: Arc::clone(&self.messages),
             ids: Arc::new(self.message_ids.clone()),
             covered: None,
+            retained: Arc::default(),
         }
     }
 
@@ -2728,6 +2742,7 @@ where
                 messages: Arc::clone(messages),
                 ids: Arc::new(self.chat_message_ids(Some(id))),
                 covered: None,
+                retained: Arc::default(),
             }
         })
     }
@@ -2816,6 +2831,7 @@ where
                 messages: snapshot.messages.iter().collect(),
                 ids: snapshot.ids.as_ref().clone(),
                 covered: snapshot.covered.or_else(|| previous.last().copied()),
+                retained: snapshot.retained.as_ref().clone(),
             })
             .map(|record| vec![record])
         };

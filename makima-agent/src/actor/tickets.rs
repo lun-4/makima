@@ -249,6 +249,7 @@ pub struct CompactionHandle {
 
 struct CompactionShared {
     outcome: Mutex<Option<CompactionOutcome>>,
+    cost: Mutex<Option<f64>>,
     started: AtomicBool,
     event: Event,
 }
@@ -260,6 +261,7 @@ impl CompactionHandle {
             run_id,
             shared: Arc::new(CompactionShared {
                 outcome: Mutex::new(None),
+                cost: Mutex::new(None),
                 started: AtomicBool::new(false),
                 event: Event::new(),
             }),
@@ -275,12 +277,18 @@ impl CompactionHandle {
         self.run_id
     }
 
-    pub(crate) fn resolve(&self, outcome: CompactionOutcome) {
+    pub(crate) fn resolve(&self, outcome: CompactionOutcome, cost: Option<f64>) {
         let mut slot = self.shared.outcome.lock_unpoisoned();
         if slot.is_none() {
+            *self.shared.cost.lock_unpoisoned() = cost;
             *slot = Some(outcome);
             self.shared.event.notify(usize::MAX);
         }
+    }
+
+    /// What the compaction spent, failed or not, once it settled.
+    pub fn cost(&self) -> Option<f64> {
+        *self.shared.cost.lock_unpoisoned()
     }
 
     pub fn peek(&self) -> Option<CompactionOutcome> {

@@ -18,8 +18,8 @@ use tracing::warn;
 
 use crate::actor::{
     ActorError, ActorHistory, AdmissionPreparation, AgentActorHandle, AgentContextSnapshot,
-    ConfigCommit, PreparedModel, PreparedReadiness, TerminalCheckpoint, TurnAdmissionOptions,
-    TurnOrigin, TurnProvenance, run_correlation,
+    CompactionHandle, ConfigCommit, PreparedModel, PreparedReadiness, TerminalCheckpoint,
+    TurnAdmissionOptions, TurnOrigin, TurnProvenance, run_correlation,
 };
 use crate::agent::History;
 use crate::agent::compaction::{
@@ -198,6 +198,21 @@ pub struct InteractiveParams {
     pub answers: bool,
 }
 
+/// How a `/compact` ended and what it spent, failed or not.
+pub struct ManualCompactionReport {
+    pub result: Result<(), String>,
+    pub cost: Option<f64>,
+}
+
+impl ManualCompactionReport {
+    fn unrun(error: String) -> Self {
+        Self {
+            result: Err(error),
+            cost: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManualCompactionEvent {
     Started,
@@ -227,7 +242,7 @@ impl InteractiveControlSender {
             .await?
             .actor()
             .map_err(|error| error.to_string())?;
-        self.send_to(actor, control)
+        self.send_to(actor, control).map(drop)
     }
 
     /// Queues the compaction as a standalone operation and reports when the
@@ -237,7 +252,7 @@ impl InteractiveControlSender {
         &self,
         actor: AgentActorHandle,
         control: InteractiveControl,
-    ) -> Result<(), String> {
+    ) -> Result<CompactionHandle, String> {
         let InteractiveControl::ManualCompaction {
             instructions,
             output,
@@ -250,6 +265,7 @@ impl InteractiveControlSender {
         let handle = actor
             .push_compact(run_id, instructions)
             .map_err(|error| error.to_string())?;
+        let settled = handle.clone();
         smol::spawn(async move {
             let run = async {
                 if handle.started().await {
@@ -270,7 +286,7 @@ impl InteractiveControlSender {
             });
         })
         .detach();
-        Ok(())
+        Ok(settled)
     }
 
     pub async fn compact_to(
@@ -278,24 +294,31 @@ impl InteractiveControlSender {
         actor: AgentActorHandle,
         instructions: Option<String>,
         cancel: CancelToken,
-    ) -> Result<(), String> {
+    ) -> ManualCompactionReport {
         let (output, events) = flume::unbounded();
-        self.send_to(
+        let handle = match self.send_to(
             actor,
             InteractiveControl::ManualCompaction {
                 instructions,
                 output,
                 cancel,
             },
-        )?;
-        loop {
+        ) {
+            Ok(handle) => handle,
+            Err(error) => return ManualCompactionReport::unrun(error),
+        };
+        let result = loop {
             match events.recv_async().await {
                 Ok(ManualCompactionEvent::Started) => {}
-                Ok(ManualCompactionEvent::Completed) => return Ok(()),
-                Ok(ManualCompactionEvent::Failed(error)) => return Err(error),
-                Ok(ManualCompactionEvent::Cancelled) => return Err(COMPACTION_CANCELLED.into()),
-                Err(_) => return Err(OPERATION_CANCELLED.into()),
+                Ok(ManualCompactionEvent::Completed) => break Ok(()),
+                Ok(ManualCompactionEvent::Failed(error)) => break Err(error),
+                Ok(ManualCompactionEvent::Cancelled) => break Err(COMPACTION_CANCELLED.into()),
+                Err(_) => break Err(OPERATION_CANCELLED.into()),
             }
+        };
+        ManualCompactionReport {
+            result,
+            cost: handle.cost(),
         }
     }
 }
@@ -4311,6 +4334,7 @@ pub(crate) mod tests {
                     .compact_to(actor.clone(), None, CancelToken::none()),
             )
             .await
+            .result
             .unwrap();
             bounded(actor.runtime_barrier()).await.unwrap();
             assert!(requests.try_recv().is_err());
@@ -5521,7 +5545,7 @@ pub(crate) mod tests {
                 CancelToken::none(),
             ))
             .await;
-            assert_eq!(result, Err(NO_STRATEGY_ERROR.to_owned()));
+            assert_eq!(result.result, Err(NO_STRATEGY_ERROR.to_owned()));
             bounded(actor.runtime_barrier()).await.unwrap();
             assert_eq!(
                 compaction_settlements(&settlements),
@@ -5536,6 +5560,63 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>(),
                 [Some(SECOND)]
             );
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// A `/compact` that spends and then fails reports that spend with its
+    /// result, and marks its `CompactionDone` as requested so no turn's
+    /// result counts it again.
+    #[test]
+    fn compact_to_reports_a_failed_compactions_spend() {
+        const COMPACTION_COST: f64 = 0.75;
+        const RAISED: &str = "no valid handoff";
+        smol::block_on(async {
+            let (provider, _requests) = recording();
+            let answered = vec![
+                Message::user(SECOND.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: SECOND.into(),
+                    }],
+                    ..Default::default()
+                },
+            ];
+            let mut params = interactive_params(MakimaId::generate(), answered);
+            params.session_id = None;
+            let registry = Arc::new(ToolRegistry::new());
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseAfterSpending(
+                COMPACTION_COST,
+                RAISED.into(),
+            )));
+            params.registry = registry;
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            let actor = root.actor().unwrap();
+            let report = bounded(handle.control_tx.compact_to(
+                actor.clone(),
+                None,
+                CancelToken::none(),
+            ))
+            .await;
+            assert!(report.result.unwrap_err().contains(RAISED));
+            assert_eq!(report.cost, Some(COMPACTION_COST));
+            bounded(actor.runtime_barrier()).await.unwrap();
+            assert!(handle.event_rx.try_iter().any(|envelope| matches!(
+                envelope.event,
+                AgentEvent::CompactionDone {
+                    cost: Some(COMPACTION_COST),
+                    requested: true,
+                    ..
+                }
+            )));
             bounded(handle.task.cancel()).await;
         });
     }

@@ -56,11 +56,16 @@ const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
 /// Adds what {event} charged to {total}: each response's cost and each
-/// compaction's own, which no response event carries.
+/// compaction's own, which no response event carries. A requested
+/// compaction's cost belongs to its `/compact` result.
 pub(crate) fn add_event_cost(total: &mut Option<f64>, event: &AgentEvent) {
     match event {
         AgentEvent::TurnComplete(turn) => add_cost(total, turn.cost),
-        AgentEvent::CompactionDone { cost, .. } => add_cost(total, *cost),
+        AgentEvent::CompactionDone {
+            cost,
+            requested: false,
+            ..
+        } => add_cost(total, *cost),
         _ => {}
     }
 }
@@ -730,10 +735,10 @@ pub fn run(
                         instructions,
                         CancelToken::none(),
                     ));
-                    (
-                        operation_result(compacted.map(|()| String::new()), session_id),
-                        None,
-                    )
+                    let mut result =
+                        operation_result(compacted.result.map(|()| String::new()), session_id);
+                    result.total_cost_usd = compacted.cost.unwrap_or_default();
+                    (result, None)
                 }
             };
             result.duration_ms = start.elapsed().as_millis();
@@ -2151,6 +2156,15 @@ mod tests {
                 summary: None,
                 error: None,
                 cost: Some(COMPACTION_COST),
+                requested: false,
+            },
+            AgentEvent::CompactionDone {
+                status: makima_agent::CompactionStatus::Failed,
+                context_size: None,
+                summary: None,
+                error: None,
+                cost: Some(COMPACTION_COST),
+                requested: true,
             },
             AgentEvent::CompactionStarted {
                 strategy: String::new(),

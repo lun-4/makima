@@ -1587,6 +1587,7 @@ fn compaction_done_settles_standalone_runs(
             summary: None,
             error: error.map(str::to_owned),
             cost: None,
+            requested: false,
         },
         subagent: None,
         identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -1623,6 +1624,7 @@ fn standalone_compaction_updates_context_and_cost() {
             summary: None,
             error: None,
             cost: Some(COST),
+            requested: false,
         },
         subagent: None,
         identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -1663,6 +1665,7 @@ fn compaction_done(status: CompactionStatus, error: Option<&str>) -> AgentEvent 
         summary: completed.then(|| CHECKPOINT_SUMMARY.into()),
         error: error.map(str::to_owned),
         cost: None,
+        requested: false,
     }
 }
 

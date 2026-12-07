@@ -2721,6 +2721,9 @@ impl AgentManagerHandle {
         name: &str,
         activation: &ToolActivation,
     ) -> bool {
+        // A temporary agent's schemas are request-only: exposing another
+        // agent's tool would replace that agent's own exposure.
+        let records = owner == turn.agent_id() || turn.temporary_usage().is_none();
         self.with_tool_root(owner, |state| {
             if !state.tool_attachments.get(name).is_some_and(|current| {
                 current.id == activation.id && current.matches(&activation.entry)
@@ -2736,7 +2739,7 @@ impl AgentManagerHandle {
                 {
                     return false;
                 }
-                if let Some(scope) = mailbox.scope {
+                if records && let Some(scope) = mailbox.scope {
                     let turn = turn.turn_id();
                     if mailbox.last_exposure != Some((turn, scope)) {
                         mailbox.push(ToolFact::Exposed { turn, scope });

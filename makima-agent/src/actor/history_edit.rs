@@ -333,7 +333,7 @@ async fn replace(
     let ended = {
         let _permit = history.publication_permit().await;
         history
-            .replace_compacted_with_reason(messages, Some(reason))
+            .replace_compacted_with_reason(messages, &[], Some(reason))
             .map_err(|error| ActorError::InvalidConfig(error.to_string()))?
     };
     if let Some(ended) = ended

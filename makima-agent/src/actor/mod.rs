@@ -1493,10 +1493,11 @@ impl ActorState {
                 summary: report.installed_summary(),
                 error,
                 cost: totals.cost,
+                requested: op.is_some(),
             });
         }
         if let Some(handle) = handle {
-            handle.resolve(report.outcome);
+            handle.resolve(report.outcome, totals.cost);
         }
     }
 
@@ -2286,7 +2287,8 @@ impl<'a> ActorHistory<'a> {
         reason: Option<String>,
     ) -> Result<Option<Arc<str>>, HistoryMutationError> {
         let _permit = self.permit().await;
-        self.history.replace_compacted_with_reason(messages, reason)
+        self.history
+            .replace_compacted_with_reason(messages, &[], reason)
     }
 
     /// Commits the compaction unless {cancel} fires first, including while
@@ -2296,13 +2298,14 @@ impl<'a> ActorHistory<'a> {
     pub async fn replace_compacted_unless_cancelled(
         &mut self,
         messages: Vec<Message>,
+        origins: &[MakimaId],
         reason: Option<String>,
         cancel: &CancelToken,
     ) -> Option<Result<Option<Arc<str>>, HistoryMutationError>> {
         let _permit = cancel.race(self.permit()).await.ok()?;
         let history = &mut *self.history;
         CancelToken::with_effect(&[cancel], || {
-            history.replace_compacted_with_reason(messages, reason)
+            history.replace_compacted_with_reason(messages, origins, reason)
         })
     }
 

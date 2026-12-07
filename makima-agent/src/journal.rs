@@ -2923,6 +2923,7 @@ impl SessionJournal {
                     messages: history.messages.as_ref().clone(),
                     ids: history.ids.as_ref().clone(),
                     covered: history.covered,
+                    retained: history.retained.as_ref().clone(),
                 });
             }
             if previous.is_none_or(|previous| {

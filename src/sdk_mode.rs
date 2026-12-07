@@ -1488,12 +1488,16 @@ impl UserDispatch {
                     shared,
                     LocalOperation::Isolated,
                     move |cancel| async move {
-                        pinned.validate()?;
-                        let events = pinned
-                            .target
-                            .ask_isolated(turn.content.text.to_string(), images, cancel)
-                            .map_err(|error| error.to_string())?;
-                        collect_answer(events).await
+                        let answer = async {
+                            pinned.validate()?;
+                            let events = pinned
+                                .target
+                                .ask_isolated(turn.content.text.to_string(), images, cancel)
+                                .map_err(|error| error.to_string())?;
+                            collect_answer(events).await
+                        }
+                        .await;
+                        (answer, None)
                     },
                 )?;
                 return Ok(true);
@@ -1505,10 +1509,12 @@ impl UserDispatch {
                     shared,
                     LocalOperation::Compaction,
                     move |cancel| async move {
-                        control
-                            .compact_to(pinned.actor()?, instructions, cancel)
-                            .await
-                            .map(|()| String::new())
+                        let actor = match pinned.actor() {
+                            Ok(actor) => actor,
+                            Err(error) => return (Err(error), None),
+                        };
+                        let report = control.compact_to(actor, instructions, cancel).await;
+                        (report.result.map(|()| String::new()), report.cost)
                     },
                 )?;
                 return Ok(true);
@@ -1628,7 +1634,7 @@ fn spawn_sdk_operation<F>(
     operation: impl FnOnce(CancelToken) -> F + Send + 'static,
 ) -> Result<()>
 where
-    F: Future<Output = Result<String, String>> + Send + 'static,
+    F: Future<Output = (Result<String, String>, Option<f64>)> + Send + 'static,
 {
     let (trigger, cancel) = CancelToken::new();
     let begun = match begin_sdk_operation(shared, kind, trigger) {
@@ -1638,12 +1644,12 @@ where
     let writer = writer.clone();
     let shared = Arc::clone(shared);
     smol::spawn(async move {
-        let result = operation(cancel).await;
+        let (result, cost) = operation(cancel).await;
         let (is_error, text) = match result {
             Ok(text) => (false, text),
             Err(error) => (true, error),
         };
-        if let Err(error) = emit_command_result(&writer, &shared, is_error, text) {
+        if let Err(error) = emit_costed_result(&writer, &shared, is_error, text, cost) {
             warn!(%error, "failed to report SDK command result");
         }
         end_sdk_operation(&shared, begun);
@@ -1658,6 +1664,17 @@ fn emit_command_result(
     is_error: bool,
     result: String,
 ) -> Result<()> {
+    emit_costed_result(writer, shared, is_error, result, None)
+}
+
+/// A command's result with what the command itself spent.
+fn emit_costed_result(
+    writer: &SdkWriter,
+    shared: &Mutex<Shared>,
+    is_error: bool,
+    result: String,
+    cost: Option<f64>,
+) -> Result<()> {
     writer.emit(WireInner::Result(ResultPayload {
         subtype: if is_error {
             "error_during_execution"
@@ -1669,7 +1686,7 @@ fn emit_command_result(
         duration_api_ms: 0,
         num_turns: 0,
         result,
-        total_cost_usd: 0.0,
+        total_cost_usd: cost.unwrap_or_default(),
         usage: TokenUsage::default(),
         permission_denials: Vec::new(),
     }))
@@ -2582,6 +2599,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use test_case::test_case;
 
+    const TURN_COST: f64 = 0.25;
+    const COMPACTION_COST: f64 = 0.5;
     const SDK_UNAUTHORIZED_STATUS: u16 = 401;
     const SDK_AUTH_FAILURE: &str =
         "authentication failed, run `makima auth login` or check your API key";
@@ -6746,12 +6765,13 @@ mod tests {
         assert_eq!((warned, failed), (outcome_first, !outcome_first));
     }
 
-    /// The result's total counts a compaction's own spend, which reaches
-    /// the frontend on `CompactionDone`, once, next to the turns' responses.
-    #[test]
-    fn result_cost_includes_compaction_spend() {
-        const TURN_COST: f64 = 0.25;
-        const COMPACTION_COST: f64 = 0.5;
+    /// The result's total counts an automatic compaction's own spend, which
+    /// reaches the frontend on `CompactionDone`, once, next to the turns'
+    /// responses. A requested one belongs to its `/compact` result, so the
+    /// next turn's result leaves it out.
+    #[test_case(false, TURN_COST + COMPACTION_COST ; "automatic_counts")]
+    #[test_case(true, TURN_COST ; "requested_is_left_to_its_command")]
+    fn result_cost_includes_compaction_spend(requested: bool, expected: f64) {
         let (out_tx, out_rx) = flume::unbounded();
         let mut pump = EventPump {
             writer: SdkWriter {
@@ -6780,6 +6800,7 @@ mod tests {
             summary: None,
             error: None,
             cost: Some(COMPACTION_COST),
+            requested,
         }))
         .unwrap();
         pump.handle(root(AgentEvent::TurnComplete(Box::new(
@@ -6806,7 +6827,7 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(&line).unwrap())
             .find(|record| record["type"] == "result")
             .unwrap();
-        assert_eq!(result["total_cost_usd"], TURN_COST + COMPACTION_COST);
+        assert_eq!(result["total_cost_usd"], expected);
     }
 
     #[test]

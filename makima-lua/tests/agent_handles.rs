@@ -6648,14 +6648,40 @@ fn goal_fixture() -> (
     flume::Receiver<CapturedRequest>,
     flume::Receiver<makima_agent::Envelope>,
 ) {
+    goal_fixture_with(None, "")
+}
+
+/// {compaction} names the root's strategy and loads the bundled ones;
+/// {probe} runs with the goal reducer in scope.
+fn goal_fixture_with(
+    compaction: Option<&str>,
+    probe: &str,
+) -> (
+    PluginHost,
+    tempfile::TempDir,
+    makima_storage::session_lock::ClaimedSessionLock,
+    makima_storage::plugin_session::PluginSession,
+    AgentManagerHandle,
+    makima_agent::AgentRef,
+    makima_lua::orchestration::TrustedTarget,
+    flume::Receiver<CapturedRequest>,
+    flume::Receiver<makima_agent::Envelope>,
+) {
     let registry = Arc::new(ToolRegistry::new());
     let source = format!(
-        "local function build_reducer()\n{}\nend\nlocal reducer = build_reducer()\nlocal function require(_) return reducer end\n{}",
+        "local function build_reducer()\n{}\nend\nlocal reducer = build_reducer()\n{probe}\nlocal function require(_) return reducer end\n{}",
         include_str!("../../plugins/goal/goal_reducer.lua"),
         include_str!("../../plugins/goal/init.lua")
     );
     let host = PluginHost::new(registry.clone()).unwrap();
     host.load_source("goal", &source).unwrap();
+    if compaction.is_some() {
+        host.load_source(
+            "compaction",
+            include_str!("../../plugins/compaction/init.lua"),
+        )
+        .unwrap();
+    }
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     std::fs::create_dir(&sessions).unwrap();
@@ -6665,7 +6691,8 @@ fn goal_fixture() -> (
         .unwrap();
     let sidecar =
         makima_storage::plugin_session::PluginSession::new(id, lease.publication_guard()).unwrap();
-    let (manager, root, target, requests, events) = open_goal_root(&host, sidecar.clone());
+    let (manager, root, target, requests, events) =
+        open_goal_root(&host, sidecar.clone(), compaction);
     (
         host, dir, lease, sidecar, manager, root, target, requests, events,
     )
@@ -6674,6 +6701,7 @@ fn goal_fixture() -> (
 fn open_goal_root(
     host: &PluginHost,
     sidecar: makima_storage::plugin_session::PluginSession,
+    compaction: Option<&str>,
 ) -> (
     AgentManagerHandle,
     makima_agent::AgentRef,
@@ -6691,7 +6719,8 @@ fn open_goal_root(
     context.registry = host.registry();
     context.session_id = Some(SessionRef::from_id(sidecar.id()));
     let config = common::effective_config(&context)
-        .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()));
+        .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()))
+        .with_compaction(compaction.map(Into::into));
     let root = smol::block_on(manager.create_root_with_config(
         Some(config),
         Vec::new(),
@@ -6737,7 +6766,7 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
             sidecar.read("goal", "goal").unwrap().unwrap()["state"],
             "active"
         );
-        let (manager, root, target, requests, _) = open_goal_root(&host, sidecar.clone());
+        let (manager, root, target, requests, _) = open_goal_root(&host, sidecar.clone(), None);
         let actor = root.actor().unwrap();
         assert!(actor.latest_ticket().is_none());
         assert_eq!(
@@ -6829,6 +6858,106 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
         assert_eq!(saved["state"], if claim { "complete" } else { "capped" });
         assert_eq!(saved["count"], 10);
         current.reply.send(common::canned_reply("done")).unwrap();
+        shutdown_manager(&manager).await;
+    });
+}
+
+/// Records the turn of every exposure the goal reduces; `/pr_exposed <turn>`
+/// checks they all belong to that turn.
+const EXPOSURE_PROBE: &str = r#"
+    local exposed_turns = {}
+    local reduce = reducer.reduce
+    reducer.reduce = function(record, id, facts, ...)
+        for _, fact in ipairs(facts) do
+            if fact.kind == "exposed" then
+                table.insert(exposed_turns, tostring(fact.turn))
+            end
+        end
+        return reduce(record, id, facts, ...)
+    end
+    makima.api.register_command({
+        name = "pr_exposed", tui_only = true, arguments = { raw = true },
+        handler = function(opts)
+            assert(#exposed_turns > 0, "no exposure was reduced")
+            for _, turn in ipairs(exposed_turns) do
+                assert(turn == opts.args, "exposed by turn " .. turn .. ", not " .. opts.args)
+            end
+        end,
+    })
+"#;
+
+/// The root reports completion in the tool round that triggers an in-turn
+/// `instruct` compaction. The fork advertises the inherited goal schema,
+/// but a temporary agent never records exposure for the root: every
+/// exposure the goal sees is the root's, and the claim counts when the
+/// root's turn settles.
+#[test]
+fn goal_completion_survives_in_turn_instruct_compaction() {
+    smol::block_on(async {
+        let (host, _dir, _lease, sidecar, manager, root, target, requests, _events) =
+            goal_fixture_with(Some("instruct"), EXPOSURE_PROBE);
+        assert_eq!(
+            bounded(
+                run_command(
+                    &host.command_registry(),
+                    "/goal Run tests",
+                    0,
+                    Some(target.clone())
+                )
+                .recv_async(),
+                "set goal"
+            )
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        let request = || bounded(requests.recv_async(), "goal provider request");
+        let first = request().await.unwrap();
+        assert_eq!(common::tool_names(&first.tools), ["goal"]);
+        let ticket = root.actor().unwrap().latest_ticket().unwrap();
+        let mut claim =
+            common::canned_tool_use("goal", json!({"op": "complete", "evidence": "Passed"}));
+        claim.usage = MEASURED_OVER_THRESHOLD;
+        first.reply.send(claim).unwrap();
+        let fork = request().await.unwrap();
+        assert_eq!(fork.purpose, InvocationPurpose::Compaction);
+        assert_eq!(common::tool_names(&fork.tools), ["goal"]);
+        fork.reply.send(common::canned_reply(HANDOFF)).unwrap();
+        let next = request().await.unwrap();
+        assert_eq!(texts(&next)[..2], [CHECKPOINT_QUESTION, HANDOFF]);
+        next.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        assert!(matches!(
+            bounded(ticket.wait(), "goal turn").await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            bounded(
+                run_command(&host.command_registry(), "/goal", 0, Some(target.clone()))
+                    .recv_async(),
+                "inspect goal"
+            )
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        let saved = sidecar.read("goal", "goal").unwrap().unwrap();
+        assert_eq!(saved["state"], "complete", "{saved:?}");
+        assert_eq!(
+            bounded(
+                run_command(
+                    &host.command_registry(),
+                    &format!("/pr_exposed {}", ticket.turn_id()),
+                    0,
+                    Some(target.clone())
+                )
+                .recv_async(),
+                "exposures"
+            )
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        assert!(requests.is_empty());
         shutdown_manager(&manager).await;
     });
 }
@@ -8886,11 +9015,12 @@ fn bundled_instruct_fork_over_threshold_reaches_provider_without_nested_compacti
     });
 }
 
-/// The bundled `summary` helper runs at standard speed on the agent's fast
-/// model, and a reply cut by the output limit is the summary: the helper
-/// never resends it as prefill to continue.
+/// The bundled `summary` helper runs with standard options, thinking off and
+/// standard speed, on the agent's fast thinking model, and a reply cut by
+/// the output limit is the summary: the helper never resends it as prefill
+/// to continue.
 #[test]
-fn bundled_summary_runs_at_standard_speed_and_keeps_a_truncated_reply() {
+fn bundled_summary_runs_with_standard_options_and_keeps_a_truncated_reply() {
     smol::block_on(async {
         let fixture = Fixture::start_with_options(
             "pr_bundled_summary_truncated",
@@ -8919,11 +9049,7 @@ fn bundled_summary_runs_at_standard_speed_and_keeps_a_truncated_reply() {
         let summary = fixture.request().await;
         assert!(summary.system.starts_with(SUMMARY_SYSTEM_PREFIX));
         assert_eq!(summary.model, FAST_MODEL);
-        assert_eq!(
-            summary.options.thinking,
-            ThinkingConfig::Effort(Effort::Low)
-        );
-        assert!(!summary.options.fast);
+        assert_eq!(summary.options, RequestOptions::default());
         let mut truncated = common::canned_reply(SUMMARY_TEXT);
         truncated.stop_reason = Some(StopReason::MaxTokens);
         summary.reply.send(truncated).unwrap();

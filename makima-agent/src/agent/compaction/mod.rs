@@ -19,6 +19,7 @@ use crate::actor::ActorHistory;
 use crate::cancel::CancelToken;
 use crate::tools::registry::BoxFuture;
 use crate::{AgentId, CurrentManagedTurn, RunLedger};
+use makima_storage::id::MakimaId;
 
 pub(crate) use threshold::{auto_compact_enabled, is_overflow};
 
@@ -202,6 +203,8 @@ pub struct CompactionInvocation {
     /// Input the model has not answered, kept out of `history` and installed
     /// verbatim after the replacement.
     unanswered: Vec<Message>,
+    /// The ids of the `unanswered` messages, which their copies record.
+    unanswered_ids: Vec<MakimaId>,
 }
 
 impl CompactionInvocation {
@@ -212,11 +215,12 @@ impl CompactionInvocation {
         managed_turn: Option<CurrentManagedTurn>,
         cancel: CancelToken,
     ) -> Arc<Self> {
-        let (history, unanswered) = split_unanswered_tail(history);
+        let (history, unanswered, unanswered_ids) = split_unanswered_tail(history);
         Arc::new(Self {
             agent_id,
             history,
             unanswered,
+            unanswered_ids,
             inputs,
             managed_turn,
             cancel,
@@ -556,7 +560,12 @@ async fn compact(
     let previous = history.snapshot().clone();
     let conversation = history.conversation().clone();
     let ended = match history
-        .replace_compacted_unless_cancelled(messages, Some(replacement.reason), &cancel)
+        .replace_compacted_unless_cancelled(
+            messages,
+            &invocation.unanswered_ids,
+            Some(replacement.reason),
+            &cancel,
+        )
         .await
     {
         None => {
@@ -588,6 +597,7 @@ async fn compact(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use makima_providers::TokenUsage;
 
     pub(crate) const SCRIPTED_CHECKPOINT: &str = "scripted checkpoint";
 
@@ -603,6 +613,8 @@ pub(crate) mod test_support {
         RaiseWhenReleased(flume::Sender<()>, flume::Receiver<()>, String),
         /// Names no strategy it can run.
         Missing,
+        /// Spends what it is given, then raises.
+        RaiseAfterSpending(f64, String),
     }
 
     pub(crate) struct ScriptedStrategy {
@@ -670,6 +682,12 @@ pub(crate) mod test_support {
                     Script::Skip => {}
                     Script::Missing => return Err(CompactionError::NoStrategy),
                     Script::Raise(message) => return Err(CompactionError::Failed(message)),
+                    Script::RaiseAfterSpending(cost, message) => {
+                        call.invocation
+                            .usage
+                            .add(TokenUsage::default(), Some(cost), Some(cost));
+                        return Err(CompactionError::Failed(message));
+                    }
                     Script::Hang => std::future::pending::<()>().await,
                     Script::RaiseWhenReleased(entered, release, message) => {
                         entered.send(()).unwrap();
@@ -712,6 +730,7 @@ mod tests {
     use makima_providers::{ContentBlock, Role};
     use makima_storage::id::MakimaId;
     use makima_storage::session_state::StateChange;
+    use makima_storage::sessions::RetainedMessage;
 
     const KEPT_HISTORY: &str = "history before compaction";
     const KEPT_ANSWER: &str = "answer before compaction";
@@ -831,6 +850,50 @@ mod tests {
                 ended.recv_async().await.unwrap(),
                 (conversation, ConversationEnd::Compacted)
             );
+        });
+    }
+
+    /// Each input carried over records the message it copies, so identical
+    /// inputs keep their own provenance.
+    #[test]
+    fn retained_input_records_its_origin() {
+        smol::block_on(async {
+            let mut history = History::new(
+                answered_history()
+                    .into_iter()
+                    .chain([
+                        Message::user(KEPT_HISTORY.into()),
+                        Message::user(KEPT_HISTORY.into()),
+                    ])
+                    .collect(),
+            );
+            history.mark_sent();
+            let before = history.snapshot().clone();
+            let provider = MockProvider::new(Vec::new());
+            let (_, installed) =
+                ScriptedStrategy::installed(Script::Replace(checkpoint(), ContinueMessage::None));
+            let report = run_compaction(
+                ActorHistory::new(&mut history),
+                Some(installed),
+                call(before.clone(), CancelToken::none()),
+                CompactionMode::Standalone,
+                &AgentConfig::default(),
+                &dyn_provider(&provider),
+                None,
+            )
+            .await;
+            assert!(matches!(
+                report.outcome,
+                CompactionOutcome::Completed { .. }
+            ));
+            let after = history.snapshot();
+            let copies = &after.ids[after.ids.len() - 2..];
+            let expected: Vec<_> = copies
+                .iter()
+                .zip(&before.ids[2..])
+                .map(|(&id, &origin)| RetainedMessage { id, origin })
+                .collect();
+            assert_eq!(after.retained.as_ref(), &expected);
         });
     }
 

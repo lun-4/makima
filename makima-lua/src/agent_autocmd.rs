@@ -294,6 +294,7 @@ mod tests {
                 summary: None,
                 error: None,
                 cost: None,
+                requested: false,
             })
             .is_none()
         );
