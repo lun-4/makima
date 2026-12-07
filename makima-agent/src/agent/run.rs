@@ -716,10 +716,6 @@ impl<'h> Agent<'h> {
             context_size = self.context_size,
             "compacting before the turn"
         );
-        self.event_tx.send(AgentEvent::AutoCompacting {
-            context_size: self.context_size,
-            context_window: self.model.context_window,
-        })?;
         self.do_compact(None, None, None, CompactionMode::Standalone)
             .await
             .map(drop)
@@ -1440,10 +1436,6 @@ impl<'h> Agent<'h> {
             return Ok(false);
         }
         info!(context_size = self.context_size, "auto-compacting");
-        self.event_tx.send(AgentEvent::AutoCompacting {
-            context_size: self.context_size,
-            context_window: self.model.context_window,
-        })?;
         self.do_compact(None, None, None, CompactionMode::InTurn)
             .await?;
         Ok(true)
@@ -1523,8 +1515,14 @@ impl<'h> Agent<'h> {
     ) -> Result<bool, AgentError> {
         let own_cancel = cancel.is_some();
         self.reconcile_request_tools().await;
+        let strategy = compaction::strategy_name(self.compaction.as_deref(), &self.config);
+        self.event_tx.try_send(AgentEvent::CompactionStarted {
+            strategy: strategy.clone(),
+            context_size: self.context_size,
+            context_window: self.model.context_window,
+        });
         let call = CompactionCall {
-            strategy: compaction::strategy_name(self.compaction.as_deref(), &self.config),
+            strategy,
             instructions: compaction::compaction_instructions(&self.config, instructions),
             context_size: self.context_size,
             context_window: Some(self.model.context_window),
@@ -1563,6 +1561,7 @@ impl<'h> Agent<'h> {
                 self.event_tx.send(AgentEvent::CompactionDone {
                     status: outcome.status(),
                     context_size: outcome.context_size(),
+                    summary: report.installed_summary(),
                     error: match &outcome {
                         CompactionOutcome::Failed { message } => Some(message.clone()),
                         _ => None,
@@ -4211,7 +4210,7 @@ mod tests {
             assert_eq!(
                 has_event(&drain_events(&event_rx), |e| matches!(
                     e,
-                    AgentEvent::AutoCompacting { .. }
+                    AgentEvent::CompactionStarted { .. }
                 )),
                 expected,
             );
@@ -4277,9 +4276,9 @@ mod tests {
     }
 
     fn compaction_events(events: &[Envelope]) -> (usize, Vec<CompactionStatus>) {
-        let auto = events
+        let started = events
             .iter()
-            .filter(|envelope| matches!(envelope.event, AgentEvent::AutoCompacting { .. }))
+            .filter(|envelope| matches!(envelope.event, AgentEvent::CompactionStarted { .. }))
             .count();
         let done = events
             .iter()
@@ -4288,7 +4287,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        (auto, done)
+        (started, done)
     }
 
     /// An over-threshold final reply without usage from the provider.
@@ -4919,9 +4918,9 @@ mod tests {
             let switched = events
                 .iter()
                 .position(|envelope| matches!(envelope.event, AgentEvent::ModelSwitched { .. }));
-            let compacting = events
-                .iter()
-                .position(|envelope| matches!(envelope.event, AgentEvent::AutoCompacting { .. }));
+            let compacting = events.iter().position(|envelope| {
+                matches!(envelope.event, AgentEvent::CompactionStarted { .. })
+            });
             assert!(switched.is_some() && switched < compacting);
         });
     }

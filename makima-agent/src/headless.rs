@@ -712,6 +712,7 @@ impl HeadlessBackend {
         history: ActorHistory<'_>,
         context: &TurnContext,
         instructions: Option<&str>,
+        event_tx: &EventSender,
     ) -> CompactionReport {
         let Some(config) = &context.policy else {
             return CompactionReport::unrun(CompactionOutcome::failed(NO_TURN_CONFIG));
@@ -735,6 +736,11 @@ impl HeadlessBackend {
                 context.cancel.clone(),
             ),
         };
+        event_tx.try_send(AgentEvent::CompactionStarted {
+            strategy: call.strategy.clone(),
+            context_size: call.context_size,
+            context_window: config.model.context_window,
+        });
         compaction::run_compaction(
             history,
             self.params.registry.compaction_strategy(),
@@ -1032,7 +1038,9 @@ impl ActorBackend for HeadlessBackend {
                     context_window: config.model.context_window,
                 });
             }
-            let report = self.compact(history, &context, instructions).await;
+            let report = self
+                .compact(history, &context, instructions, &event_tx)
+                .await;
             BackendResult::Compacted(report, Some(event_tx))
         })
     }

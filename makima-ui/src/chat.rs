@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::app::COMPACTION_FAILED;
 use crate::components::keybindings::key;
-use crate::components::messages::{MessagesPanel, PromptProgress};
+use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
 use crate::components::tool_display::append_annotation;
 use crate::components::{DisplayMessage, DisplayRole, RetryInfo, ToolRole, ToolStatus};
 use crate::markdown::truncate_output;
@@ -20,7 +21,9 @@ use makima_agent::{
 };
 use makima_config::{ToolKey, ToolOutputLines, UiConfig};
 use makima_lua::WinView;
-use makima_providers::{ContentBlock, ImageSource, Message, ObservationSource, Role};
+use makima_providers::{
+    ContentBlock, ImageSource, Message, ObservationSource, Role, format_tokens,
+};
 use makima_storage::id::MakimaId;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
@@ -41,6 +44,30 @@ pub(crate) const COMPLETION_PREVIEW_CHARS: usize = 512;
 pub(crate) const COMPLETION_TRUNCATED: &str = "... [truncated]";
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
 const NUDGE_TEXT: &str = "Model stalled after tool calls, nudging...";
+const COMPACTION_ROW_PREFIX: &str = "compaction-";
+pub(crate) const COMPACTING_TEXT: &str = "Compacting context";
+pub(crate) const COMPACTED_TEXT: &str = "Context compacted";
+pub(crate) const COMPACTION_CANCELLED: &str = "Compaction cancelled";
+
+/// The compaction a chat's in-progress row stands for.
+struct CompactionRow {
+    id: String,
+    strategy: String,
+    context_size: u32,
+}
+
+fn compaction_row_event(id: String, header: String) -> ToolStartEvent {
+    ToolStartEvent {
+        id,
+        tool: Arc::from(COMPACTION_TOOL),
+        summary: header,
+        render_header: None,
+        annotation: None,
+        input: None,
+        raw_input: None,
+        output: None,
+    }
+}
 
 pub enum ChatEventResult {
     Continue,
@@ -86,6 +113,7 @@ pub struct Chat {
     finished: bool,
     started_at: Option<SystemTime>,
     turn: Option<TurnId>,
+    compaction: Option<CompactionRow>,
 }
 
 impl Chat {
@@ -110,6 +138,7 @@ impl Chat {
             finished: false,
             started_at: None,
             turn: None,
+            compaction: None,
         }
     }
 
@@ -186,15 +215,21 @@ impl Chat {
                     self.messages_panel.set_turn_usage_on_last_tool(usage);
                 }
             }
-            AgentEvent::AutoCompacting { .. } => {
+            AgentEvent::CompactionStarted {
+                strategy,
+                context_size,
+                ..
+            } => self.start_compaction_row(strategy, context_size),
+            AgentEvent::CompactionDone {
+                status,
+                context_size,
+                summary,
+                error,
+                ..
+            } => {
                 self.messages_panel.flush();
-                self.messages_panel.push(DisplayMessage::new(
-                    DisplayRole::Assistant,
-                    "Auto-compacting conversation...".into(),
-                ));
-            }
-            AgentEvent::CompactionDone { status, error, .. } => {
-                self.messages_panel.flush();
+                let header = self.compaction_header(status, context_size, error.as_deref());
+                self.settle_compaction_row(header, status, summary);
                 return ChatEventResult::CompactionDone { status, error };
             }
             AgentEvent::QueueItemConsumed {
@@ -468,7 +503,87 @@ impl Chat {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        if self.compaction.is_some() {
+            self.settle_compaction_row(
+                COMPACTION_CANCELLED.into(),
+                CompactionStatus::Cancelled,
+                None,
+            );
+        }
         self.messages_panel.cancel_in_progress();
+    }
+
+    fn start_compaction_row(&mut self, strategy: String, context_size: u32) {
+        let id = format!("{COMPACTION_ROW_PREFIX}{}", self.message_count());
+        self.messages_panel.tool_start(compaction_row_event(
+            id.clone(),
+            format!("{COMPACTING_TEXT} ({strategy})…"),
+        ));
+        self.compaction = Some(CompactionRow {
+            id,
+            strategy,
+            context_size,
+        });
+    }
+
+    fn compaction_header(
+        &self,
+        status: CompactionStatus,
+        context_size: Option<u32>,
+        error: Option<&str>,
+    ) -> String {
+        match status {
+            CompactionStatus::Completed => {
+                let sizes = context_size.map(|after| match &self.compaction {
+                    Some(row) => format!(
+                        "{} → {} tokens",
+                        format_tokens(row.context_size),
+                        format_tokens(after)
+                    ),
+                    None => format!("{} tokens", format_tokens(after)),
+                });
+                let details: Vec<&str> = self
+                    .compaction
+                    .as_ref()
+                    .map(|row| row.strategy.as_str())
+                    .into_iter()
+                    .chain(sizes.as_deref())
+                    .collect();
+                if details.is_empty() {
+                    COMPACTED_TEXT.into()
+                } else {
+                    format!("{COMPACTED_TEXT} ({})", details.join(", "))
+                }
+            }
+            CompactionStatus::Cancelled => COMPACTION_CANCELLED.into(),
+            CompactionStatus::Failed => {
+                format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default())
+            }
+        }
+    }
+
+    /// Replaces the running compaction's row with how it ended, or adds the
+    /// row when the compaction ended before it began.
+    fn settle_compaction_row(
+        &mut self,
+        header: String,
+        status: CompactionStatus,
+        summary: Option<String>,
+    ) {
+        let id = match self.compaction.take() {
+            Some(row) => row.id,
+            None => format!("{COMPACTION_ROW_PREFIX}{}", self.message_count()),
+        };
+        self.messages_panel
+            .tool_start(compaction_row_event(id.clone(), header));
+        self.messages_panel.tool_done(ToolDoneEvent {
+            id,
+            tool: Arc::from(COMPACTION_TOOL),
+            output: ToolOutput::Markdown(summary.unwrap_or_default().into()),
+            is_error: status != CompactionStatus::Completed,
+            annotation: None,
+            written_path: None,
+        });
     }
 
     pub fn fail_in_progress_with_message(&mut self, message: String) {
@@ -1875,7 +1990,8 @@ mod tests {
         );
 
         chat.handle_event(
-            AgentEvent::AutoCompacting {
+            AgentEvent::CompactionStarted {
+                strategy: String::new(),
                 context_size: 0,
                 context_window: 0,
             },
@@ -1902,6 +2018,7 @@ mod tests {
             AgentEvent::CompactionDone {
                 status: CompactionStatus::Completed,
                 context_size: None,
+                summary: None,
                 error: None,
                 cost: None,
             },

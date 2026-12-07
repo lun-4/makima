@@ -1875,13 +1875,14 @@ impl makima_providers::provider::Provider for ExplicitProvider {
 }
 
 /// Holds the compaction until released, then replaces the history with
-/// [`COMPACTED_HISTORY`].
+/// [`COMPACTED_HISTORY`] and its [`COMPACTION_SUMMARY`].
 struct GatedStrategy {
     entered: flume::Sender<()>,
     release: flume::Receiver<()>,
 }
 
 const COMPACTED_HISTORY: &str = "compacted history";
+const COMPACTION_SUMMARY: &str = "summary of the compacted history";
 
 impl CompactionStrategy for GatedStrategy {
     fn run<'a>(
@@ -1893,7 +1894,16 @@ impl CompactionStrategy for GatedStrategy {
             self.entered.send_async(()).await.unwrap();
             self.release.recv_async().await.unwrap();
             call.invocation.record(CompactionReplacement {
-                messages: vec![Message::user(COMPACTED_HISTORY.into())],
+                messages: vec![
+                    Message::user(COMPACTED_HISTORY.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: COMPACTION_SUMMARY.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ],
                 reason: DEFAULT_REPLACE_REASON.into(),
                 continue_message: ContinueMessage::Default,
             })?;
@@ -1981,9 +1991,20 @@ fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
                 vec![Some(ORIGINAL), Some(ANSWER)],
             )
         } else {
-            (CompactionStatus::Completed, vec![Some(COMPACTED_HISTORY)])
+            (
+                CompactionStatus::Completed,
+                vec![Some(COMPACTED_HISTORY), Some(COMPACTION_SUMMARY)],
+            )
         };
         assert_eq!(status, expected);
+        let row = app.main_chat().last_message_text();
+        let header = if cancel {
+            crate::chat::COMPACTION_CANCELLED
+        } else {
+            crate::chat::COMPACTED_TEXT
+        };
+        assert!(row.starts_with(header), "{row}");
+        assert_eq!(row.contains(COMPACTION_SUMMARY), !cancel, "{row}");
         assert_eq!(handle.wait().await.status(), expected);
         assert_eq!(
             actor

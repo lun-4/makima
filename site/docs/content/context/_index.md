@@ -83,6 +83,8 @@ Long sessions eventually approach the model's context limit. Makima reserves a s
 
 Compaction replaces older turns in the model's context only. The original messages stay in [session storage](/docs/agent-work/#session-storage).
 
+In the TUI, every compaction gets a row in the agent's chat: `Compacting context (summary)…` with a spinner, and the status bar spins too, so Esc cancels it like a turn. When it ends, the row reads `Context compacted (summary, 120.0k → 8.0k tokens)` with the new checkpoint below it (click to expand a long one), or `Compaction cancelled`, or `Compaction failed: <why>`. The messages above stay on screen. A resumed session (`-c`) shows the conversation from the last checkpoint on.
+
 ### Who decides what
 
 The host decides *when* to compact. A strategy, written in Lua, decides *how*:

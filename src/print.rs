@@ -617,7 +617,7 @@ pub fn run(
                                 | AgentEvent::QueueItemConsumed { .. }
                                 | AgentEvent::ModelSwitched { .. }
                                 | AgentEvent::QueueSettled
-                                | AgentEvent::AutoCompacting { .. }
+                                | AgentEvent::CompactionStarted { .. }
                                 | AgentEvent::CompactionDone { .. }
                                 | AgentEvent::AuthRequired { .. }
                                 | AgentEvent::PermissionRequest { .. }
@@ -2148,10 +2148,12 @@ mod tests {
             AgentEvent::CompactionDone {
                 status: makima_agent::CompactionStatus::Completed,
                 context_size: Some(1),
+                summary: None,
                 error: None,
                 cost: Some(COMPACTION_COST),
             },
-            AgentEvent::AutoCompacting {
+            AgentEvent::CompactionStarted {
+                strategy: String::new(),
                 context_size: 1,
                 context_window: 1,
             },

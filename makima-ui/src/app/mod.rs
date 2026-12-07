@@ -850,6 +850,7 @@ impl App {
             return matches!(
                 actor.snapshot().status,
                 makima_agent::actor::ActorStatus::Running(_)
+                    | makima_agent::actor::ActorStatus::Compacting(_)
             );
         }
         *self.status_for_chat(self.active_chat) == Status::Streaming
@@ -2843,6 +2844,7 @@ impl App {
                 envelope.event,
                 AgentEvent::QueueItemConsumed { .. }
                     | AgentEvent::ModelSwitched { .. }
+                    | AgentEvent::CompactionStarted { .. }
                     | AgentEvent::CompactionDone { .. }
             )
             && presentation > self.run_id
@@ -3217,22 +3219,6 @@ impl App {
                 ));
             }
             return vec![];
-        }
-
-        if chat_idx != 0
-            && standalone
-            && let ChatEventResult::CompactionDone {
-                status: CompactionStatus::Failed,
-                error,
-            } = &result
-        {
-            self.chats[chat_idx].push(DisplayMessage::new(
-                DisplayRole::Error,
-                format!(
-                    "{COMPACTION_FAILED}: {}",
-                    error.as_deref().unwrap_or_default()
-                ),
-            ));
         }
 
         let mut actions = Vec::new();

@@ -2302,6 +2302,7 @@ fn start_event_pump(
                     error,
                     context_size,
                     cost,
+                    ..
                 } if standalone_compaction => {
                     tool_inputs.clear();
                     // A completed compaction moves the gauge; a paid one that
@@ -6646,6 +6647,7 @@ mod tests {
                 event: AgentEvent::CompactionDone {
                     status,
                     context_size: None,
+                    summary: None,
                     error: error.map(str::to_owned),
                     cost: None,
                 },
@@ -7006,6 +7008,7 @@ mod tests {
                 event: AgentEvent::CompactionDone {
                     status,
                     context_size,
+                    summary: None,
                     error: None,
                     cost: Some(COMPACTION_COST),
                 },
@@ -7072,6 +7075,7 @@ mod tests {
                 event: AgentEvent::CompactionDone {
                     status: CompactionStatus::Completed,
                     context_size: Some(COMPACTED),
+                    summary: None,
                     error: None,
                     cost: None,
                 },

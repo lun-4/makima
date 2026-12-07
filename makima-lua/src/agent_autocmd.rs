@@ -22,6 +22,7 @@ pub const TURN_END_EVENT: &str = "TurnEnd";
 pub const AGENT_IDLE_EVENT: &str = "AgentIdle";
 pub const AGENT_CLOSED_EVENT: &str = "AgentClosed";
 pub const CONFIG_CHANGED_EVENT: &str = "ConfigChanged";
+pub const COMPACTION_STARTED_EVENT: &str = "CompactionStarted";
 pub const COMPACTION_DONE_EVENT: &str = "CompactionDone";
 pub const SESSION_CWD_CHANGED_EVENT: &str = "SessionCwdChanged";
 
@@ -97,12 +98,17 @@ fn envelope_autocmd(event: &AgentEvent) -> Option<(&'static str, Value)> {
     match event {
         AgentEvent::ToolStart(e) => Some(("ToolStart", json!({ "tool_id": e.id, "tool": e.tool }))),
         AgentEvent::ToolDone(e) => Some(("ToolDone", json!({ "tool_id": e.id, "tool": e.tool }))),
-        AgentEvent::AutoCompacting {
+        AgentEvent::CompactionStarted {
+            strategy,
             context_size,
             context_window,
         } => Some((
-            "AutoCompacting",
-            json!({ "context_size": context_size, "context_window": context_window }),
+            COMPACTION_STARTED_EVENT,
+            json!({
+                "strategy": strategy,
+                "context_size": context_size,
+                "context_window": context_window,
+            }),
         )),
         _ => None,
     }
@@ -285,10 +291,28 @@ mod tests {
             envelope_autocmd(&AgentEvent::CompactionDone {
                 status,
                 context_size,
+                summary: None,
                 error: None,
                 cost: None,
             })
             .is_none()
+        );
+    }
+
+    #[test]
+    fn compaction_start_fires_compaction_started() {
+        const STRATEGY: &str = "summary";
+        const WINDOW: u32 = 200_000;
+        let (event, data) = envelope_autocmd(&AgentEvent::CompactionStarted {
+            strategy: STRATEGY.into(),
+            context_size: CONTEXT_SIZE,
+            context_window: WINDOW,
+        })
+        .unwrap();
+        assert_eq!(event, COMPACTION_STARTED_EVENT);
+        assert_eq!(
+            data,
+            json!({ "strategy": STRATEGY, "context_size": CONTEXT_SIZE, "context_window": WINDOW })
         );
     }
 

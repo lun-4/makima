@@ -1490,6 +1490,7 @@ impl ActorState {
             let _ = events.send(AgentEvent::CompactionDone {
                 status,
                 context_size,
+                summary: report.installed_summary(),
                 error,
                 cost: totals.cost,
             });

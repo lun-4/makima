@@ -2,7 +2,9 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
-use crate::chat::{CANCELLED_TEXT, DONE_TEXT};
+use crate::chat::{
+    CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED, DONE_TEXT,
+};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
 use crate::components::btw_modal::BtwEvent;
 use crate::components::command::ParsedCommand;
@@ -54,7 +56,7 @@ use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
 };
-use makima_storage::sessions::{StoredMode, StoredPost};
+use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredMode, StoredPost};
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -1078,6 +1080,44 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
     }
 }
 
+/// Resuming a compacted session shows the conversation from its checkpoint
+/// on, without the compaction row the live session showed.
+#[test]
+fn resumed_compacted_session_shows_only_the_checkpoint() {
+    const PROMPT: &str = "fix the parser";
+    const REPLY: &str = "the parser is fixed";
+    const CHECKPOINT_QUESTION: &str = "What happened so far?";
+    let (_tmp, _dir, _writer, mut app) = tempdir_app();
+    app.edit_session_fixture(|session| {
+        session.push_message(Message::user(PROMPT.into()));
+        session.push_message(assistant_text(REPLY));
+        session.adopt_history(&StoredHistorySnapshot {
+            compacted: true,
+            ..StoredHistorySnapshot::new(vec![
+                Message::user(CHECKPOINT_QUESTION.into()),
+                assistant_text(CHECKPOINT_SUMMARY),
+            ])
+        });
+    });
+    app.session_fixture().save(&app.storage).unwrap();
+    let loaded = AppSession::load(app.session_projection().id, &app.storage).unwrap();
+    let mut resumed = build_app(app.storage.clone(), None);
+    resumed.apply_loaded_session(loaded, &test_model());
+    let screen = rendered(&mut resumed);
+    assert!(screen.contains(CHECKPOINT_SUMMARY), "{screen}");
+    for gone in [PROMPT, REPLY, COMPACTED_TEXT] {
+        assert!(!screen.contains(gone), "{gone:?} shown in:\n{screen}");
+    }
+}
+
+fn assistant_text(text: &str) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        ..Default::default()
+    }
+}
+
 #[test_case(false; "unique_legacy_link")]
 #[test_case(true; "ambiguous_legacy_link")]
 fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
@@ -1544,6 +1584,7 @@ fn compaction_done_settles_standalone_runs(
         event: AgentEvent::CompactionDone {
             status,
             context_size: None,
+            summary: None,
             error: error.map(str::to_owned),
             cost: None,
         },
@@ -1579,6 +1620,7 @@ fn standalone_compaction_updates_context_and_cost() {
         event: AgentEvent::CompactionDone {
             status: CompactionStatus::Completed,
             context_size: Some(COMPACTED),
+            summary: None,
             error: None,
             cost: Some(COST),
         },
@@ -1593,33 +1635,192 @@ fn standalone_compaction_updates_context_and_cost() {
     assert_eq!(app.main_chat().cost, Some(COST));
 }
 
-/// A child's standalone `/compact` that fails shows why in the child's chat,
-/// as the root's does in the status.
+const SPINNER_GLYPHS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+const COMPACTION_STRATEGY: &str = "summary";
+const CHECKPOINT_SUMMARY: &str = "The parser fix landed; next run the tests.";
+const OLD_QUESTION: &str = "what broke the parser?";
+const OLD_ANSWER: &str = "a missing bracket";
+const BEFORE_TOKENS: u32 = 120_000;
+const AFTER_TOKENS: u32 = 8_000;
+const COMPACTING_ROW: &str = "Compacting context (summary)…";
+const COMPACTED_ROW: &str = "Context compacted (summary, 120.0k → 8.0k tokens)";
+const STRATEGY_FAILED_ROW: &str = "Compaction failed: no compaction strategy is available";
+const SCREEN: Rect = Rect::new(0, 0, 100, 30);
+
+fn compaction_started() -> AgentEvent {
+    AgentEvent::CompactionStarted {
+        strategy: COMPACTION_STRATEGY.into(),
+        context_size: BEFORE_TOKENS,
+        context_window: crate::components::TEST_CONTEXT_WINDOW,
+    }
+}
+
+fn compaction_done(status: CompactionStatus, error: Option<&str>) -> AgentEvent {
+    let completed = status == CompactionStatus::Completed;
+    AgentEvent::CompactionDone {
+        status,
+        context_size: completed.then_some(AFTER_TOKENS),
+        summary: completed.then(|| CHECKPOINT_SUMMARY.into()),
+        error: error.map(str::to_owned),
+        cost: None,
+    }
+}
+
+fn show_old_conversation(chat: &mut Chat) {
+    chat.show_user_message(OLD_QUESTION, Vec::new());
+    chat.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        OLD_ANSWER.into(),
+    ));
+}
+
+/// The screen and whether the status bar spins.
+fn compaction_screen(app: &mut App) -> (String, bool) {
+    let rows = rendered_rows(app, SCREEN.width, SCREEN.height);
+    let spinning = rows
+        .last()
+        .is_some_and(|status| status.chars().any(|ch| SPINNER_GLYPHS.contains(ch)));
+    (rows.join("\n"), spinning)
+}
+
+fn assert_settled_row(screen: &str, status: CompactionStatus, row: &str) {
+    assert!(screen.contains(row), "missing {row:?} in:\n{screen}");
+    assert!(
+        !screen.contains(COMPACTING_TEXT),
+        "row still running:\n{screen}"
+    );
+    assert_eq!(
+        screen.contains(CHECKPOINT_SUMMARY),
+        status == CompactionStatus::Completed,
+        "summary shown only after a completed compaction:\n{screen}"
+    );
+    for old in [OLD_QUESTION, OLD_ANSWER] {
+        assert!(screen.contains(old), "old message {old:?} left:\n{screen}");
+    }
+}
+
+/// A standalone `/compact` on an idle root shows a spinning row and spins
+/// the status bar while it runs, then the row says how it ended; the
+/// conversation before it stays on screen.
+#[test_case(CompactionStatus::Completed, None, COMPACTED_ROW ; "completed")]
+#[test_case(CompactionStatus::Cancelled, None, COMPACTION_CANCELLED ; "cancelled")]
+#[test_case(CompactionStatus::Failed, Some(STRATEGY_FAILURE), STRATEGY_FAILED_ROW ; "failed")]
+fn root_standalone_compaction_shows_its_row(
+    status: CompactionStatus,
+    error: Option<&str>,
+    settled: &str,
+) {
+    let (started_tx, started) = flume::bounded(1);
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CompactingBackend(started_tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let agent_id = root.id();
+    let actor = root.actor().unwrap();
+    let mut app = app_with_root(root.clone());
+    app.root_agent = Some(root);
+    show_old_conversation(app.main_chat());
+    let run_id = actor.reserve_presentation(app.run_id);
+    actor.push_compact(run_id, None).unwrap();
+    started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    let compact = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: None,
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                agent_id,
+                makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                run_id,
+            )),
+        }))
+    };
+
+    app.update(compact(compaction_started()));
+    let (screen, spinning) = compaction_screen(&mut app);
+    assert!(screen.contains(COMPACTING_ROW), "{screen}");
+    assert!(
+        !screen.contains(kb::BACKGROUND.label),
+        "a compaction is no call to background:\n{screen}"
+    );
+    assert!(spinning, "the status bar must spin while compacting");
+    assert!(screen.contains(OLD_QUESTION) && screen.contains(OLD_ANSWER));
+
+    app.update(compact(compaction_done(status, error)));
+    assert_settled_row(&compaction_screen(&mut app).0, status, settled);
+}
+
+/// Automatic compaction in a turn and deferred compaction before its first
+/// request show the same row, and the turn goes on.
+#[test_case(true ; "mid_turn")]
+#[test_case(false ; "before_turn")]
+fn in_turn_compaction_shows_its_row(streamed: bool) {
+    const STREAMED: &str = "reading the parser";
+    let mut app = streaming_app();
+    show_old_conversation(app.main_chat());
+    if streamed {
+        app.update(agent_msg(AgentEvent::TextDelta {
+            text: STREAMED.into(),
+        }));
+    }
+    app.update(agent_msg(compaction_started()));
+    let (screen, spinning) = compaction_screen(&mut app);
+    assert!(screen.contains(COMPACTING_ROW), "{screen}");
+    assert!(spinning);
+    assert_eq!(screen.contains(STREAMED), streamed);
+
+    app.update(agent_msg(compaction_done(
+        CompactionStatus::Completed,
+        None,
+    )));
+    let (screen, spinning) = compaction_screen(&mut app);
+    assert_settled_row(&screen, CompactionStatus::Completed, COMPACTED_ROW);
+    assert!(spinning, "the turn is still running");
+    assert_eq!(app.status, Status::Streaming);
+}
+
+/// A visible child's compaction shows the row in the child's chat, as the
+/// root's does.
 #[test]
-fn child_standalone_compaction_failure_shows_in_its_chat() {
+fn child_compaction_shows_its_row() {
     let mut app = test_app();
     let info = subagent_info(TASK_ID, "reviewer");
-    let agent_id = info.agent_id;
-    app.update(Msg::Agent(Box::new(Envelope {
-        event: AgentEvent::CompactionDone {
-            status: CompactionStatus::Failed,
-            context_size: None,
-            error: Some(STRATEGY_FAILURE.into()),
-            cost: None,
+    let compact = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(info.clone()),
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                info.agent_id,
+                makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                1,
+            )),
+        }))
+    };
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: String::new(),
         },
-        subagent: Some(info),
-        identity: Some(makima_agent::ActorWorkIdentity::new(
-            agent_id,
-            makima_agent::ActorWorkKind::Compact { operation_id: 1 },
-            1,
-        )),
-    })));
-    let chat = &app.chats[app.chat_index[TASK_ID]];
-    assert_eq!(
-        chat.last_message_text(),
-        format!("{COMPACTION_FAILED}: {STRATEGY_FAILURE}")
+        TASK_ID,
+        Some("reviewer"),
+    ));
+    app.active_chat = app.chat_index[TASK_ID];
+    show_old_conversation(&mut app.chats[app.active_chat]);
+    app.update(compact(compaction_started()));
+    let screen = compaction_screen(&mut app).0;
+    assert!(screen.contains(COMPACTING_ROW), "{screen}");
+
+    app.update(compact(compaction_done(
+        CompactionStatus::Failed,
+        Some(STRATEGY_FAILURE),
+    )));
+    assert_settled_row(
+        &compaction_screen(&mut app).0,
+        CompactionStatus::Failed,
+        STRATEGY_FAILED_ROW,
     );
-    assert_eq!(chat.last_message_role(), Some(&DisplayRole::Error));
 }
 
 #[test]
@@ -4449,8 +4650,6 @@ fn rendered_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
 
 #[test]
 fn focused_running_subagent_draws_status_bar_spinner_while_main_is_idle() {
-    const SPINNER_GLYPHS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
-
     let mut app = app_with_subagent();
     app.status = Status::Idle;
     app.active_chat = 1;

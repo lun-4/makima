@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use makima_config::AgentConfig;
 use makima_domain::LockExt;
 use makima_providers::provider::Provider;
-use makima_providers::{ConversationEnd, Message, estimate_prompt_tokens};
+use makima_providers::{ConversationEnd, Message, Role, estimate_prompt_tokens};
 use serde::Serialize;
 
 use super::history::{HistorySnapshot, split_unanswered_tail};
@@ -103,11 +103,13 @@ impl CompactionOutcome {
 }
 
 /// What one compaction produced, and the spend of everything it ran, which
-/// settlement charges to whoever compacted.
+/// settlement charges to whoever compacted. `summary` is the assistant text
+/// of the checkpoint it installed.
 #[derive(Debug)]
 pub struct CompactionReport {
     pub outcome: CompactionOutcome,
     pub usage: Arc<RunLedger>,
+    pub summary: Option<String>,
 }
 
 impl CompactionReport {
@@ -115,8 +117,26 @@ impl CompactionReport {
         Self {
             outcome,
             usage: Arc::default(),
+            summary: None,
         }
     }
+
+    /// The summary to report, which only a completed compaction installed.
+    pub fn installed_summary(&self) -> Option<String> {
+        matches!(self.outcome, CompactionOutcome::Completed { .. })
+            .then(|| self.summary.clone())
+            .flatten()
+    }
+}
+
+fn checkpoint_summary(messages: &[Message]) -> Option<String> {
+    let summary = messages
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .filter_map(Message::first_text_content)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!summary.is_empty()).then_some(summary)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -463,6 +483,7 @@ async fn compact(
     let report = |outcome| CompactionReport {
         outcome,
         usage: Arc::clone(&usage),
+        summary: None,
     };
     let Some(strategy) = strategy else {
         return report(CompactionOutcome::failed(NO_STRATEGY_ERROR));
@@ -525,6 +546,7 @@ async fn compact(
         Err(CompactionError::Cancelled) => return report(CompactionOutcome::Cancelled),
         Err(error) => return report(CompactionOutcome::failed(error.to_string())),
     };
+    let summary = checkpoint_summary(&replacement.messages);
     let mut messages = replacement.messages;
     if let Some(text) = trailing_message(mode, replacement.continue_message, config) {
         messages.push(Message::synthetic(text));
@@ -557,7 +579,10 @@ async fn compact(
     if let Some(ended) = ended {
         end_conversation_detached(provider, ended, ConversationEnd::Compacted);
     }
-    report(CompactionOutcome::Completed { context_size })
+    CompactionReport {
+        summary,
+        ..report(CompactionOutcome::Completed { context_size })
+    }
 }
 
 #[cfg(test)]

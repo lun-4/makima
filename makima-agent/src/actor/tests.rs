@@ -1046,6 +1046,7 @@ impl ActorBackend for ScriptedBackend {
                     CompactionReport {
                         outcome: CompactionOutcome::failed(COMPACT_FAILURE),
                         usage,
+                        summary: None,
                     },
                     None,
                 )
@@ -5251,6 +5252,7 @@ fn billed_compaction() -> CompactionReport {
             context_size: COMPACTED_CONTEXT,
         },
         usage,
+        summary: None,
     }
 }
 
