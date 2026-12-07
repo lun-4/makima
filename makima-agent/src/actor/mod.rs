@@ -1493,7 +1493,7 @@ impl ActorState {
                 summary: report.installed_summary(),
                 error,
                 cost: totals.cost,
-                requested: op.is_some(),
+                reported: handle.as_ref().is_some_and(CompactionHandle::is_reported),
             });
         }
         if let Some(handle) = handle {
@@ -3111,6 +3111,17 @@ impl AgentActorHandle {
         self.inner.state.lock_unpoisoned().input_held
     }
 
+    /// Whether a standalone compaction runs, waits for a permit, or is
+    /// queued: input submitted now waits behind it.
+    pub fn compaction_pending(&self) -> bool {
+        let state = self.inner.state.lock_unpoisoned();
+        matches!(state.status, ActorStatus::Compacting(_))
+            || state
+                .operations
+                .iter()
+                .any(|operation| matches!(operation, ActorOperation::Compact { .. }))
+    }
+
     pub fn pending_submissions(&self) -> Vec<PendingSubmission> {
         let state = self.inner.state.lock_unpoisoned();
         let mut pending: Vec<_> = state
@@ -3905,6 +3916,17 @@ impl AgentActorHandle {
         run_id: u64,
         instructions: Option<String>,
     ) -> Result<CompactionHandle, ActorError> {
+        self.push_compact_reported(run_id, instructions, false)
+    }
+
+    /// [`Self::push_compact`] for a caller whose own result reports the
+    /// compaction's cost when {reported}.
+    pub(crate) fn push_compact_reported(
+        &self,
+        run_id: u64,
+        instructions: Option<String>,
+        reported: bool,
+    ) -> Result<CompactionHandle, ActorError> {
         let mut state = self.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return Err(match state.lifecycle {
@@ -3920,6 +3942,9 @@ impl AgentActorHandle {
             .contains_key(&run_correlation(run_id))
         {
             let handle = state.register_compaction(run_id, journal_id);
+            if reported {
+                handle.mark_reported();
+            }
             state.settle_compaction(
                 &self.inner,
                 Some(journal_id),
@@ -3937,6 +3962,9 @@ impl AgentActorHandle {
             },
         )?;
         let handle = state.push_compact(run_id, instructions, journal_id);
+        if reported {
+            handle.mark_reported();
+        }
         drive_operations(&self.inner, &mut state);
         Ok(handle)
     }

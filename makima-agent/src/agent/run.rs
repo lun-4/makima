@@ -1579,7 +1579,7 @@ impl<'h> Agent<'h> {
                         _ => None,
                     },
                     cost: totals.cost,
-                    requested: op.is_some(),
+                    reported: false,
                 })?;
                 outcome
             }

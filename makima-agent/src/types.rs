@@ -881,8 +881,8 @@ pub enum AgentEvent {
     /// of a completed one, `summary` is the assistant text of its checkpoint;
     /// `error` says why one failed. `cost` is what the compaction itself
     /// spent, inside a turn or not: its requests and its helpers' reach no
-    /// `TurnComplete` a frontend sees. A `requested` one answers a `/compact`,
-    /// whose result reports that cost instead of a turn's.
+    /// `TurnComplete` a frontend sees. A `reported` one answers a `/compact`
+    /// whose own result reports that cost, so no turn's result counts it.
     CompactionDone {
         status: crate::actor::CompactionStatus,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -894,7 +894,7 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
-        requested: bool,
+        reported: bool,
     },
     Retry {
         attempt: u32,

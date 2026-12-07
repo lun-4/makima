@@ -6962,6 +6962,93 @@ fn goal_completion_survives_in_turn_instruct_compaction() {
     });
 }
 
+const DURABLE_FORK_PROMPT: &str = "fork question";
+const DURABLE_FORK_REPORT: &str = "child_result";
+/// `/pr_fork` forks the root as a durable agent and asks it one question.
+const DURABLE_FORK_COMMAND: &str = r#"
+    makima.api.register_command({
+        name = "pr_fork", tui_only = true,
+        handler = function(_, ctx)
+            local fork = assert(assert(ctx:agent()):fork(ctx))
+            local result = assert(assert(fork:send(ctx, "fork question", { when = "idle" })):wait(ctx))
+            assert(result.status == "completed", result.error and result.error.message)
+            assert(fork:close(ctx))
+        end,
+    })
+"#;
+
+/// A durable fork sends the root's goal schema, so its requests keep the
+/// root's cache, while the root finishes the turn that claimed completion.
+/// Only the root owns the tool's exposure: the fork's request never replaces
+/// it, and the claim counts when the root's turn settles. The fork's result
+/// reaches the root afterwards as a turn of its own.
+#[test]
+fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
+    smol::block_on(async {
+        let (host, _dir, _lease, sidecar, manager, root, target, requests, _events) =
+            goal_fixture_with(None, &format!("{EXPOSURE_PROBE}{DURABLE_FORK_COMMAND}"));
+        let command =
+            |cmd: &str| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
+        assert_eq!(
+            bounded(command("/goal Run tests").recv_async(), "set goal")
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let request = || bounded(requests.recv_async(), "goal provider request");
+        let first = request().await.unwrap();
+        let ticket = root.actor().unwrap().latest_ticket().unwrap();
+        first
+            .reply
+            .send(common::canned_tool_use(
+                "goal",
+                json!({"op": "complete", "evidence": "Passed"}),
+            ))
+            .unwrap();
+        let last = request().await.unwrap();
+        assert!(last_attachment_output(&last).0.contains("Provisional"));
+        let forked = command("/pr_fork");
+        let fork = request().await.unwrap();
+        assert!(fork.mentions(DURABLE_FORK_PROMPT));
+        assert_eq!(fork.tools, last.tools);
+        last.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        assert!(matches!(
+            bounded(ticket.wait(), "goal turn").await,
+            TurnOutcome::Completed { .. }
+        ));
+        fork.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        assert_eq!(
+            bounded(forked.recv_async(), "fork command").await.unwrap(),
+            Ok(())
+        );
+        let report = request().await.unwrap();
+        assert!(report.mentions(DURABLE_FORK_REPORT));
+        report
+            .reply
+            .send(common::canned_reply(FINAL_REPLY))
+            .unwrap();
+        assert_eq!(
+            bounded(command("/goal").recv_async(), "inspect goal")
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let saved = sidecar.read("goal", "goal").unwrap().unwrap();
+        assert_eq!(saved["state"], "complete", "{saved:?}");
+        assert_eq!(
+            bounded(
+                command(&format!("/pr_exposed {}", ticket.turn_id())).recv_async(),
+                "exposures"
+            )
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        assert!(requests.is_empty());
+        shutdown_manager(&manager).await;
+    });
+}
+
 #[test]
 fn goal_replacement_rejects_same_turn_old_request_and_unload_drains_new_claim() {
     smol::block_on(async {

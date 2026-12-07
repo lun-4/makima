@@ -56,14 +56,14 @@ const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
 /// Adds what {event} charged to {total}: each response's cost and each
-/// compaction's own, which no response event carries. A requested
-/// compaction's cost belongs to its `/compact` result.
+/// compaction's own, which no response event carries. A compaction whose
+/// `/compact` result reports its cost is left to that result.
 pub(crate) fn add_event_cost(total: &mut Option<f64>, event: &AgentEvent) {
     match event {
         AgentEvent::TurnComplete(turn) => add_cost(total, turn.cost),
         AgentEvent::CompactionDone {
             cost,
-            requested: false,
+            reported: false,
             ..
         } => add_cost(total, *cost),
         _ => {}
@@ -2156,7 +2156,7 @@ mod tests {
                 summary: None,
                 error: None,
                 cost: Some(COMPACTION_COST),
-                requested: false,
+                reported: false,
             },
             AgentEvent::CompactionDone {
                 status: makima_agent::CompactionStatus::Failed,
@@ -2164,7 +2164,7 @@ mod tests {
                 summary: None,
                 error: None,
                 cost: Some(COMPACTION_COST),
-                requested: true,
+                reported: true,
             },
             AgentEvent::CompactionStarted {
                 strategy: String::new(),

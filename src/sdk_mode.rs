@@ -6767,11 +6767,11 @@ mod tests {
 
     /// The result's total counts an automatic compaction's own spend, which
     /// reaches the frontend on `CompactionDone`, once, next to the turns'
-    /// responses. A requested one belongs to its `/compact` result, so the
-    /// next turn's result leaves it out.
+    /// responses. One a `/compact` result reports belongs to that result, so
+    /// the next turn's result leaves it out.
     #[test_case(false, TURN_COST + COMPACTION_COST ; "automatic_counts")]
-    #[test_case(true, TURN_COST ; "requested_is_left_to_its_command")]
-    fn result_cost_includes_compaction_spend(requested: bool, expected: f64) {
+    #[test_case(true, TURN_COST ; "reported_is_left_to_its_command")]
+    fn result_cost_includes_compaction_spend(reported: bool, expected: f64) {
         let (out_tx, out_rx) = flume::unbounded();
         let mut pump = EventPump {
             writer: SdkWriter {
@@ -6800,7 +6800,7 @@ mod tests {
             summary: None,
             error: None,
             cost: Some(COMPACTION_COST),
-            requested,
+            reported,
         }))
         .unwrap();
         pump.handle(root(AgentEvent::TurnComplete(Box::new(

@@ -2721,9 +2721,10 @@ impl AgentManagerHandle {
         name: &str,
         activation: &ToolActivation,
     ) -> bool {
-        // A temporary agent's schemas are request-only: exposing another
-        // agent's tool would replace that agent's own exposure.
-        let records = owner == turn.agent_id() || turn.temporary_usage().is_none();
+        // Only the owner records exposure: another agent, such as a fork
+        // that keeps the schema for its cache, sends it request-only, so it
+        // never replaces the owner's exposure.
+        let records = owner == turn.agent_id();
         self.with_tool_root(owner, |state| {
             if !state.tool_attachments.get(name).is_some_and(|current| {
                 current.id == activation.id && current.matches(&activation.entry)

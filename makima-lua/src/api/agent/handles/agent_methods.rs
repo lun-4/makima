@@ -680,7 +680,9 @@ async fn agent_replace_history(
 /// when they are still what its next turn would send and that request's
 /// messages still begin the copy, so the provider can reuse its cache;
 /// otherwise what its next turn would send. The fork runs in this agent's
-/// mode and authorization, with its compaction strategy. Its tools stay
+/// mode and authorization, with its compaction strategy, and compacts like
+/// any agent: a durable fork whose copy is above the compaction threshold
+/// compacts it before its first request. Its tools stay
 /// bound to the registrations they had at fork time: a tool unloaded or
 /// replaced since then fails the call as unavailable. The source's
 /// `structured_output` stays in the sent tools but the fork cannot call it,

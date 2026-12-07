@@ -242,7 +242,7 @@ impl InteractiveControlSender {
             .await?
             .actor()
             .map_err(|error| error.to_string())?;
-        self.send_to(actor, control).map(drop)
+        self.send_to(actor, control)
     }
 
     /// Queues the compaction as a standalone operation and reports when the
@@ -252,6 +252,17 @@ impl InteractiveControlSender {
         &self,
         actor: AgentActorHandle,
         control: InteractiveControl,
+    ) -> Result<(), String> {
+        self.queue(actor, control, false).map(drop)
+    }
+
+    /// [`Self::send_to`] whose caller reports the compaction's cost in its
+    /// own result when {reported}.
+    fn queue(
+        &self,
+        actor: AgentActorHandle,
+        control: InteractiveControl,
+        reported: bool,
     ) -> Result<CompactionHandle, String> {
         let InteractiveControl::ManualCompaction {
             instructions,
@@ -263,7 +274,7 @@ impl InteractiveControlSender {
             actor.cancel_correlation(&run_correlation(run_id), TurnCancellationReason::User);
         }
         let handle = actor
-            .push_compact(run_id, instructions)
+            .push_compact_reported(run_id, instructions, reported)
             .map_err(|error| error.to_string())?;
         let settled = handle.clone();
         smol::spawn(async move {
@@ -296,13 +307,14 @@ impl InteractiveControlSender {
         cancel: CancelToken,
     ) -> ManualCompactionReport {
         let (output, events) = flume::unbounded();
-        let handle = match self.send_to(
+        let handle = match self.queue(
             actor,
             InteractiveControl::ManualCompaction {
                 instructions,
                 output,
                 cancel,
             },
+            true,
         ) {
             Ok(handle) => handle,
             Err(error) => return ManualCompactionReport::unrun(error),
@@ -5565,10 +5577,12 @@ pub(crate) mod tests {
     }
 
     /// A `/compact` that spends and then fails reports that spend with its
-    /// result, and marks its `CompactionDone` as requested so no turn's
-    /// result counts it again.
-    #[test]
-    fn compact_to_reports_a_failed_compactions_spend() {
+    /// result, and marks its `CompactionDone` as reported so no turn's result
+    /// counts it again. One a plugin queues has no such result, so its spend
+    /// is left for the turn results.
+    #[test_case(true ; "compact_command_reports_its_spend")]
+    #[test_case(false ; "plugin_compaction_leaves_its_spend_to_turns")]
+    fn compaction_spend_is_reported_once(command: bool) {
         const COMPACTION_COST: f64 = 0.75;
         const RAISED: &str = "no valid handoff";
         smol::block_on(async {
@@ -5600,22 +5614,31 @@ pub(crate) mod tests {
             );
             let root = bounded(handle.initialized_root()).await.unwrap();
             let actor = root.actor().unwrap();
-            let report = bounded(handle.control_tx.compact_to(
-                actor.clone(),
-                None,
-                CancelToken::none(),
-            ))
-            .await;
-            assert!(report.result.unwrap_err().contains(RAISED));
-            assert_eq!(report.cost, Some(COMPACTION_COST));
+            if command {
+                let report = bounded(handle.control_tx.compact_to(
+                    actor.clone(),
+                    None,
+                    CancelToken::none(),
+                ))
+                .await;
+                assert!(report.result.unwrap_err().contains(RAISED));
+                assert_eq!(report.cost, Some(COMPACTION_COST));
+            } else {
+                let run_id = actor.reserve_presentation(actor.presentation_id());
+                let queued = actor.push_compact(run_id, None).unwrap();
+                assert_eq!(
+                    bounded(queued.wait()).await.status(),
+                    CompactionStatus::Failed
+                );
+            }
             bounded(actor.runtime_barrier()).await.unwrap();
             assert!(handle.event_rx.try_iter().any(|envelope| matches!(
                 envelope.event,
                 AgentEvent::CompactionDone {
                     cost: Some(COMPACTION_COST),
-                    requested: true,
+                    reported,
                     ..
-                }
+                } if reported == command
             )));
             bounded(handle.task.cancel()).await;
         });

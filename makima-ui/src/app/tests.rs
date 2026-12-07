@@ -1587,7 +1587,7 @@ fn compaction_done_settles_standalone_runs(
             summary: None,
             error: error.map(str::to_owned),
             cost: None,
-            requested: false,
+            reported: false,
         },
         subagent: None,
         identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -1624,7 +1624,7 @@ fn standalone_compaction_updates_context_and_cost() {
             summary: None,
             error: None,
             cost: Some(COST),
-            requested: false,
+            reported: false,
         },
         subagent: None,
         identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -1665,7 +1665,7 @@ fn compaction_done(status: CompactionStatus, error: Option<&str>) -> AgentEvent 
         summary: completed.then(|| CHECKPOINT_SUMMARY.into()),
         error: error.map(str::to_owned),
         cost: None,
-        requested: false,
+        reported: false,
     }
 }
 
@@ -1754,6 +1754,54 @@ fn root_standalone_compaction_shows_its_row(
 
     app.update(compact(compaction_done(status, error)));
     assert_settled_row(&compaction_screen(&mut app).0, status, settled);
+}
+
+/// A prompt submitted while a `/compact` waits waits behind it, so the
+/// compaction keeps the displayed presentation and its failure, which holds
+/// the prompt, is shown.
+#[test]
+fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
+    const QUEUED_PROMPT: &str = "run the tests next";
+    let (started_tx, started) = flume::bounded(1);
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CompactingBackend(started_tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let agent_id = root.id();
+    let actor = root.actor().unwrap();
+    let mut app = app_with_root(root.clone());
+    app.root_agent = Some(root.clone());
+    let run_id = actor.reserve_presentation(app.run_id);
+    actor.push_compact(run_id, None).unwrap();
+    started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.admit_user_turn(
+        &root,
+        AgentInput::new(QUEUED_PROMPT.into(), Vec::new()),
+        Some(QUEUED_PROMPT.into()),
+    )
+    .unwrap();
+    let compact = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: None,
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                agent_id,
+                makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                run_id,
+            )),
+        }))
+    };
+    app.update(compact(compaction_started()));
+    app.update(compact(compaction_done(
+        CompactionStatus::Failed,
+        Some(STRATEGY_FAILURE),
+    )));
+    let (screen, _) = compaction_screen(&mut app);
+    assert!(screen.contains(STRATEGY_FAILED_ROW), "{screen}");
 }
 
 /// Automatic compaction in a turn and deferred compaction before its first

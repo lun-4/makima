@@ -82,6 +82,9 @@ impl AgentRef {
         let active: HashSet<_> = active.iter().map(ContextEntry::id).collect();
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
+        // Each prompt's message and every copy compactions made of it, in
+        // journal order.
+        let mut copies: Vec<Vec<MakimaId>> = Vec::new();
         for event in events {
             if event["agent"] != serde_json::json!(self.id()) {
                 continue;
@@ -102,24 +105,33 @@ impl AgentRef {
                             prompt: Some(prompt),
                             cut_off: !active.contains(&id),
                         });
+                        copies.push(vec![id]);
                     }
                 }
-                // A prompt the compaction carried over moves its target to the
-                // copy after the checkpoint.
                 Some("compaction") => {
                     let retained: Vec<RetainedMessage> =
                         serde_json::from_value(event["retained"].clone()).unwrap_or_default();
                     for RetainedMessage { id, origin } in retained {
-                        if let Some(target) = targets
-                            .iter_mut()
-                            .find(|target| target.id == RewindTargetId::Message(origin))
-                        {
-                            target.id = RewindTargetId::Message(id);
-                            target.cut_off = !active.contains(&id);
+                        if let Some(ids) = copies.iter_mut().find(|ids| ids.contains(&origin)) {
+                            ids.push(id);
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        // A prompt targets its copy on the active branch, so a rewind cuts the
+        // branch the user is on; one cut off everywhere targets its latest.
+        for (target, ids) in targets.iter_mut().zip(&copies) {
+            let id = ids
+                .iter()
+                .rev()
+                .find(|id| active.contains(id))
+                .or(ids.last())
+                .copied();
+            if let Some(id) = id {
+                target.id = RewindTargetId::Message(id);
+                target.cut_off = !active.contains(&id);
             }
         }
         let parent = (projection.root_agent_id() == Some(self.id()))
@@ -886,6 +898,9 @@ mod tests {
         AbandonedBranch,
         /// A record written before compactions kept provenance.
         Legacy,
+        /// The second of two carried prompts was rewound, the first carried
+        /// again, then the second redone: the first copy is active again.
+        RedoAfterRecompaction,
     }
 
     /// A prompt a compaction carried over unanswered rewinds to its own copy
@@ -895,6 +910,7 @@ mod tests {
     #[test_case(Retained::RepeatedPrompts ; "repeated_prompts_keep_one_target_each")]
     #[test_case(Retained::AbandonedBranch ; "abandoned_branch_prompt_stays_cut_off")]
     #[test_case(Retained::Legacy ; "legacy_record_keeps_original_targets")]
+    #[test_case(Retained::RedoAfterRecompaction ; "redo_targets_the_active_copy")]
     fn rewind_to_prompt_retained_by_compaction(case: Retained) {
         smol::block_on(async {
             let (manager, root, _) = fixture(None).await;
@@ -959,6 +975,34 @@ mod tests {
                     let copies = compact(&manager, &root, &tail, true);
                     assert_eq!(find(ids[2]), Some(true));
                     (copies[0], 0)
+                }
+                Retained::RedoAfterRecompaction => {
+                    let ids = append(
+                        &manager,
+                        &root,
+                        vec![
+                            assistant(REPORT),
+                            Message::user(REPLACEMENT.into()),
+                            Message::user(OLD_DRAFT.into()),
+                        ],
+                    );
+                    let first = compact(&manager, &root, &ids[1..], true);
+                    root.begin_rewind()
+                        .unwrap()
+                        .commit(target(first[1]))
+                        .await
+                        .unwrap();
+                    let tail = root_history(&manager, &root).ids[2..].to_vec();
+                    let second = compact(&manager, &root, &tail, true);
+                    assert_eq!(find(second[0]), Some(false));
+                    root.begin_rewind()
+                        .unwrap()
+                        .commit(target(first[1]))
+                        .await
+                        .unwrap();
+                    assert_eq!(find(second[0]), None);
+                    assert_eq!(find(first[0]), Some(false));
+                    (first[0], 0)
                 }
                 Retained::Legacy => {
                     let ids = append(

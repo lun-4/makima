@@ -348,16 +348,14 @@ where
                     .map_err(|error| error.to_string()),
                 (CommandOutcome::ManualCompaction(instructions), None) => {
                     let (output, _) = flume::unbounded();
-                    control
-                        .send_to(
-                            actor,
-                            InteractiveControl::ManualCompaction {
-                                instructions,
-                                output,
-                                cancel: CancelToken::none(),
-                            },
-                        )
-                        .map(drop)
+                    control.send_to(
+                        actor,
+                        InteractiveControl::ManualCompaction {
+                            instructions,
+                            output,
+                            cancel: CancelToken::none(),
+                        },
+                    )
                 }
                 (CommandOutcome::ManualCompaction(instructions), Some(actor)) => {
                     let run_id = actor.reserve_presentation(actor.presentation_id());

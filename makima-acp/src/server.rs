@@ -6651,7 +6651,7 @@ mod tests {
                     summary: None,
                     error: error.map(str::to_owned),
                     cost: None,
-                    requested: false,
+                    reported: false,
                 },
                 subagent: None,
                 identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -7013,7 +7013,7 @@ mod tests {
                     summary: None,
                     error: None,
                     cost: Some(COMPACTION_COST),
-                    requested: false,
+                    reported: false,
                 },
                 subagent: None,
                 identity: Some(makima_agent::ActorWorkIdentity::new(
@@ -7081,7 +7081,7 @@ mod tests {
                     summary: None,
                     error: None,
                     cost: None,
-                    requested: false,
+                    reported: false,
                 },
                 subagent: None,
                 identity: Some(makima_agent::ActorWorkIdentity::new(

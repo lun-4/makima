@@ -250,6 +250,7 @@ pub struct CompactionHandle {
 struct CompactionShared {
     outcome: Mutex<Option<CompactionOutcome>>,
     cost: Mutex<Option<f64>>,
+    reported: AtomicBool,
     started: AtomicBool,
     event: Event,
 }
@@ -262,6 +263,7 @@ impl CompactionHandle {
             shared: Arc::new(CompactionShared {
                 outcome: Mutex::new(None),
                 cost: Mutex::new(None),
+                reported: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 event: Event::new(),
             }),
@@ -284,6 +286,16 @@ impl CompactionHandle {
             *slot = Some(outcome);
             self.shared.event.notify(usize::MAX);
         }
+    }
+
+    /// Marks that the caller's own result reports what this compaction
+    /// spends, so turn results leave it out.
+    pub(crate) fn mark_reported(&self) {
+        self.shared.reported.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_reported(&self) -> bool {
+        self.shared.reported.load(Ordering::Acquire)
     }
 
     /// What the compaction spent, failed or not, once it settled.
