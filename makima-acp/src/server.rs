@@ -1570,6 +1570,7 @@ async fn project_isolated_turn(
         match events.recv_async().await {
             Ok(IsolatedTurnEvent::TextDelta(text)) => answer.push_str(&text),
             Ok(IsolatedTurnEvent::ThinkingDelta(_)) => {}
+            Ok(IsolatedTurnEvent::Discard) => answer.clear(),
             Ok(IsolatedTurnEvent::Done) => break Ok(StopReason::EndTurn),
             Ok(IsolatedTurnEvent::Cancelled) => break Ok(StopReason::Cancelled),
             Ok(IsolatedTurnEvent::Error(message)) => break Err(message),

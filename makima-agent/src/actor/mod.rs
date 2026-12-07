@@ -2101,11 +2101,17 @@ pub(crate) async fn assemble_request_inputs(
     .await;
     ActorInner::bind_prompt_context(&mut admission, access)?;
     let admission = resolve_prompt_inputs(admission, false, ContextPolicy::Admission).await?;
+    let manager = inner
+        .managed_admission
+        .as_ref()
+        .and_then(|managed| managed.manager.upgrade())
+        .map(crate::AgentManagerHandle::from_inner);
     assembler(RequestAssembly {
         agent_id: inner.agent_id,
         policy,
         admission,
         managed_turn,
+        manager,
     })
     .await
     .map_err(|error| ActorError::InvalidConfig(error.to_string()))

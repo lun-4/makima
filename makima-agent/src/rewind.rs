@@ -12,6 +12,7 @@ use makima_storage::{
     session_state::ParentLink,
     sessions::{ContextEntry, SessionRecord, context_entries, next_epoch},
 };
+use serde_json::Value;
 use std::{collections::HashSet, sync::Arc};
 use thiserror::Error;
 
@@ -80,25 +81,34 @@ impl AgentRef {
         let active = context_entries(events, self.id())
             .map_err(|error| RewindError::Context(error.to_string()))?;
         let active: HashSet<_> = active.iter().map(ContextEntry::id).collect();
-        let mut targets = Vec::new();
+        let mut targets: Vec<RewindTarget> = Vec::new();
         let mut seen = HashSet::new();
         for event in events {
-            if event["t"] != "msg" || event["agent"] != serde_json::json!(self.id()) {
+            if event["agent"] != serde_json::json!(self.id()) {
                 continue;
             }
-            let Ok(prompt) = serde_json::from_value::<Message>(event["d"].clone()) else {
-                continue;
-            };
-            if !History::is_user_input_message(&prompt) {
-                continue;
-            }
-            let id = serde_json::from_value(event["id"].clone())
-                .map_err(|error| RewindError::Context(error.to_string()))?;
-            if seen.insert(id) {
+            for (id, prompt) in event_prompts(event) {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let cut_off = !active.contains(&id);
+                if event["t"] == "compaction" {
+                    // A prompt the compaction retained moves its target to
+                    // the copy after the checkpoint.
+                    if let Some(original) = targets
+                        .iter_mut()
+                        .rev()
+                        .find(|target| target.prompt.as_ref() == Some(&prompt))
+                    {
+                        original.id = RewindTargetId::Message(id);
+                        original.cut_off = cut_off;
+                    }
+                    continue;
+                }
                 targets.push(RewindTarget {
                     id: RewindTargetId::Message(id),
                     prompt: Some(prompt),
-                    cut_off: !active.contains(&id),
+                    cut_off,
                 });
             }
         }
@@ -121,6 +131,28 @@ impl AgentRef {
             parent,
         })
     }
+}
+
+/// The user prompts a context event adds: a message, or the messages a
+/// compaction keeps.
+fn event_prompts(event: &Value) -> Vec<(MakimaId, Message)> {
+    let pairs: Vec<(&Value, &Value)> = match event["t"].as_str() {
+        Some("msg") => vec![(&event["id"], &event["d"])],
+        Some("compaction") => match (event["ids"].as_array(), event["messages"].as_array()) {
+            (Some(ids), Some(messages)) => ids.iter().zip(messages).collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    pairs
+        .into_iter()
+        .filter_map(|(id, message)| {
+            let prompt = serde_json::from_value::<Message>(message.clone())
+                .ok()
+                .filter(History::is_user_input_message)?;
+            Some((serde_json::from_value(id.clone()).ok()?, prompt))
+        })
+        .collect()
 }
 
 impl RewindGuard {
@@ -158,14 +190,17 @@ impl RewindGuard {
         let position = events
             .iter()
             .position(|event| {
-                event["t"] == "msg"
-                    && event["agent"] == agent_value
-                    && event["id"] == serde_json::json!(prompt_id)
+                event["agent"] == agent_value
+                    && event_prompts(event).iter().any(|(id, _)| *id == prompt_id)
             })
             .ok_or(RewindError::InvalidTarget)?;
-        let before = context_entries(&events[..position], agent)
+        let through = context_entries(&events[..=position], agent)
             .map_err(|error| RewindError::Context(error.to_string()))?;
-        let predecessor = before.last().map(ContextEntry::id);
+        let at = through
+            .iter()
+            .position(|entry| entry.id() == prompt_id)
+            .ok_or(RewindError::InvalidTarget)?;
+        let predecessor = at.checked_sub(1).map(|index| through[index].id());
         let actor = self
             .agent
             .actor()
@@ -261,11 +296,11 @@ mod tests {
         tools::NullProvider,
     };
     use futures_lite::future::poll_once;
-    use makima_providers::{Message, Model, TokenUsage};
+    use makima_providers::{ContentBlock, Message, Model, Role, TokenUsage};
     use makima_storage::{
         id::{AgentId, MakimaId, TurnId},
         session_state::{ParentLink, StateChange, StoredDeliveryOp},
-        sessions::{ContextEntry, initialize_session_log},
+        sessions::{ContextEntry, initialize_session_log, next_epoch},
     };
     use std::{
         fs::{File, OpenOptions, read_to_string},
@@ -297,6 +332,8 @@ mod tests {
     const RUNNING: &str = "running";
     const DONE: &str = "done";
     const NO_SUBAGENTS: &str = "No subagents.";
+    const CHECKPOINT_QUESTION: &str = "What did we do so far?";
+    const CHECKPOINT: &str = "the checkpoint";
 
     struct ForkGateIo {
         file: File,
@@ -768,6 +805,78 @@ mod tests {
                 .unwrap();
             assert!(matches!(outcome, RewindOutcome::PlanningSession(link) if link == parent));
             assert_eq!(manager.journal().snapshot().revision, before.revision);
+            root.actor().unwrap().close();
+        });
+    }
+
+    /// A prompt a compaction carried over unanswered rewinds to its copy
+    /// after the checkpoint, so the checkpoint stays in the active branch.
+    #[test]
+    fn rewind_to_prompt_retained_by_compaction_keeps_checkpoint() {
+        smol::block_on(async {
+            let (manager, root, session) = fixture(None).await;
+            let journal = manager.journal();
+            let mut compacted = journal.projection().histories[&root.id()].clone();
+            compacted.epoch = next_epoch();
+            compacted.covered = compacted.ids.last().copied();
+            compacted.messages = Arc::new(vec![
+                Message::user(CHECKPOINT_QUESTION.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: CHECKPOINT.into(),
+                    }],
+                    ..Default::default()
+                },
+                Message::user(SECOND.into()),
+            ]);
+            compacted.ids = Arc::new(
+                compacted
+                    .messages
+                    .iter()
+                    .map(|_| MakimaId::generate())
+                    .collect(),
+            );
+            compacted.compacted = true;
+            let retained = compacted.ids[2];
+            journal
+                .commit(JournalCommit {
+                    incarnations: vec![journal.incarnation(root.id())],
+                    histories: [(root.id(), compacted)].into(),
+                    managed_histories: [root.id()].into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let guard = root.begin_rewind().unwrap();
+            let target = guard
+                .targets()
+                .iter()
+                .find(|target| target.prompt == Some(Message::user(SECOND.into())))
+                .unwrap();
+            assert_eq!(target.id, RewindTargetId::Message(retained));
+            assert!(!target.cut_off);
+            assert!(
+                !guard
+                    .targets()
+                    .iter()
+                    .any(|target| target.id
+                        == RewindTargetId::Message(session.message_id(2).unwrap()))
+            );
+            let RewindOutcome::Fork { history, draft, .. } = guard
+                .commit(RewindTargetId::Message(retained))
+                .await
+                .unwrap()
+            else {
+                panic!("expected fork")
+            };
+            assert_eq!(draft, SECOND);
+            let texts: Vec<_> = history
+                .messages
+                .iter()
+                .map(|message| message.first_text_content().unwrap())
+                .collect();
+            assert_eq!(texts[..2], [CHECKPOINT_QUESTION, CHECKPOINT]);
+            assert_eq!(texts.len(), 3);
             root.actor().unwrap().close();
         });
     }

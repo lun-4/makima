@@ -65,7 +65,8 @@ local function summary(agent, ctx, opts)
       system = { replace = prompts.summary_system },
       tools = {},
       mcp = false,
-      model = config.model,
+      -- Fast mode bills at premium rates; the summary needs no speed.
+      model = { spec = config.model.spec, thinking = config.model.thinking, fast = false },
       temporary = true,
     }))
     local ok, text, err = pcall(ask, summarizer, ctx, prompts.summary_user(opts.instructions))

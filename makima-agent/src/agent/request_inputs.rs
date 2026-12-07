@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Message, Model, RequestOptions, adapt_images_for_model};
+use makima_providers::{Message, Model, RequestOptions};
 use makima_storage::conversation::{ConversationLink, ConversationRelation};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
@@ -14,12 +14,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::history::{HistorySnapshot, close_dangling_tool_calls};
-use super::streaming::coalesce_tool_results;
+use super::streaming::provider_messages;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
 use crate::mcp::McpSession;
 use crate::tools::{LocalTools, TOOL_NAME_FIELD, ToolActivation, TurnToolBindings, TurnToolRoute};
-use crate::{AgentError, AgentId};
+use crate::{AgentError, AgentId, AgentManagerHandle};
 
 /// The live binding dispatch checks a call against: the route a name had
 /// when the schema was published, or the attachment that advertised it.
@@ -304,6 +304,9 @@ pub struct RequestAssembly {
     /// The lease a standalone compaction assembles under, which brings the
     /// agent's managed attachments as its turns publish them.
     pub managed_turn: Option<crate::CurrentManagedTurn>,
+    /// The manager whose tool attachments an assembly without a lease
+    /// advertises, as the agent's next turn would.
+    pub manager: Option<AgentManagerHandle>,
 }
 
 pub type RequestAssembler = Arc<
@@ -359,11 +362,10 @@ impl ForkSeed {
 /// Whether {baseline} is a prefix of {messages} as the provider sees both,
 /// after tool-result coalescing and image adaptation for {model}.
 async fn provider_prefix(model: &Model, baseline: &[Message], messages: &[Message]) -> bool {
-    let baseline = coalesce_tool_results(baseline, None);
-    let baseline = adapt_images_for_model(model, &baseline).await;
-    let messages = coalesce_tool_results(messages, None);
-    let messages = adapt_images_for_model(model, &messages).await;
-    messages.starts_with(&baseline)
+    let baseline = provider_messages(model, baseline, None).await;
+    provider_messages(model, messages, None)
+        .await
+        .starts_with(&baseline)
 }
 
 #[cfg(test)]

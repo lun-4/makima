@@ -18,7 +18,7 @@ use crate::template::env_vars_for;
 use crate::{AgentMode, AgentRef, HistorySnapshot, ManagerError, ModeDef, ModeRegistry};
 
 use super::request_inputs::RequestInputs;
-use super::streaming::{end_conversation_detached, fresh_id};
+use super::streaming::{end_conversation_detached, fresh_id, provider_messages};
 use super::{
     Instructions, UNAVAILABLE_RESULT, build_system_prompt_with_def, close_dangling_tool_calls,
 };
@@ -38,6 +38,9 @@ say so; do not offer to look it up.\n</system-reminder>";
 pub enum IsolatedTurnEvent {
     TextDelta(String),
     ThinkingDelta(String),
+    /// The model called a tool, so what streamed since the last discard was
+    /// not the answer: the answer starts over.
+    Discard,
     Done,
     Cancelled,
     Error(String),
@@ -171,6 +174,7 @@ pub async fn collect_answer(events: Receiver<IsolatedTurnEvent>) -> Result<Strin
         match event {
             IsolatedTurnEvent::TextDelta(text) => answer.push_str(&text),
             IsolatedTurnEvent::ThinkingDelta(_) => {}
+            IsolatedTurnEvent::Discard => answer.clear(),
             IsolatedTurnEvent::Done => return Ok(answer),
             IsolatedTurnEvent::Error(error) => return Err(error),
             IsolatedTurnEvent::Cancelled => break,
@@ -235,7 +239,8 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
     let mut delivered = false;
     let mut rejections = 0;
     let terminal = loop {
-        let messages = makima_providers::adapt_images_for_model(&inputs.model, &history).await;
+        let mut previous = previous.clone();
+        let messages = provider_messages(&inputs.model, &history, previous.as_mut()).await;
         let (provider_tx, provider_rx) = flume::unbounded();
         let forwarder = smol::spawn({
             let output = output.clone();
@@ -262,7 +267,7 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
             attempt: 0,
             purpose: InvocationPurpose::Isolated,
             agent_id: None,
-            previous: previous.clone(),
+            previous,
         };
         let delivery = RequestDeliveryTracker::new();
         let result = future::race(
@@ -272,7 +277,7 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
                 &inputs.system,
                 &inputs.schemas,
                 &provider_tx,
-                inputs.options,
+                inputs.options.clamped(&inputs.model),
                 session_id.as_ref(),
                 &invocation,
                 delivery.attempt(invocation.attempt),
@@ -299,6 +304,7 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
                 rejections += 1;
                 history.push(response.message);
                 history.push(rejection_message(call_ids));
+                let _ = output.send_async(IsolatedTurnEvent::Discard).await;
             }
             Err(crate::AgentError::Cancelled) => break IsolatedTurnEvent::Cancelled,
             Err(error) => break IsolatedTurnEvent::Error(error.to_string()),
@@ -317,7 +323,7 @@ mod tests {
     use makima_providers::provider::{BoxFuture, Provider};
     use makima_providers::{
         ConversationRelation, Effort, Model, ProviderEvent, RequestDelivery, RequestOptions,
-        StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+        StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
     };
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -329,6 +335,8 @@ mod tests {
     const SYSTEM: &str = "agent system";
     const MODEL_SPEC: &str = "openai/gpt-4o";
     const TOOL: &str = "probe";
+    const ANSWER: &str = "answer";
+    const PREAMBLE: &str = "Let me check the file first.";
     const OPTIONS: RequestOptions = RequestOptions {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
@@ -418,15 +426,18 @@ mod tests {
             drop(captured);
             match self.outcome {
                 ProviderOutcome::Success if request_index < self.tool_call_replies => {
+                    let _ = events.send(ProviderEvent::TextDelta {
+                        text: PREAMBLE.into(),
+                    });
                     Box::pin(async move { Ok(reply(tool_use(&format!("call-{request_index}")))) })
                 }
                 ProviderOutcome::Success => {
                     let _ = events.send(ProviderEvent::TextDelta {
-                        text: "answer".into(),
+                        text: ANSWER.into(),
                     });
                     Box::pin(async {
                         Ok(reply(ContentBlock::Text {
-                            text: "answer".into(),
+                            text: ANSWER.into(),
                         }))
                     })
                 }
@@ -455,7 +466,11 @@ mod tests {
         }
     }
 
+    /// The agent asks for thinking on a model without it, so the request
+    /// must clamp it off like the agent's own requests.
     fn agent_inputs(provider: Arc<dyn Provider>) -> Arc<RequestInputs> {
+        let mut model = Model::from_spec(MODEL_SPEC).unwrap();
+        model.thinking_support = Some(ThinkingSupport::No);
         Arc::new(RequestInputs::new(
             SYSTEM.into(),
             json!([{ "name": TOOL, "description": "probe", "input_schema": {} }]),
@@ -464,7 +479,7 @@ mod tests {
             Arc::default(),
             None,
             provider,
-            Arc::new(Model::from_spec(MODEL_SPEC).unwrap()),
+            Arc::new(model),
             OPTIONS,
         ))
     }
@@ -635,7 +650,7 @@ mod tests {
             assert_eq!(sent.system, inputs.system);
             assert_eq!(sent.tools, inputs.schemas);
             assert_eq!(sent.model, inputs.model.spec());
-            assert_eq!(sent.options, OPTIONS);
+            assert_eq!(sent.options.thinking, ThinkingConfig::Off);
             assert!(sent.messages.starts_with(&original));
             assert_eq!(sent.messages.len(), original.len() + 1);
             assert!(rx.iter().any(|event| event == IsolatedTurnEvent::Done));
@@ -686,14 +701,13 @@ mod tests {
                     }]
                 );
             }
-            let terminal = rx.iter().last();
             assert_eq!(
-                terminal,
-                Some(if answered {
-                    IsolatedTurnEvent::Done
+                collect_answer(rx).await,
+                if answered {
+                    Ok(ANSWER.into())
                 } else {
-                    IsolatedTurnEvent::Error(TOOLS_REJECTED_ERROR.into())
-                })
+                    Err(TOOLS_REJECTED_ERROR.into())
+                }
             );
         });
     }

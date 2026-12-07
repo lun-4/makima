@@ -38,9 +38,9 @@ use crate::tools::{
     ToolContext, ToolOutputMode, TurnToolBindings,
 };
 use crate::{
-    AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentMode, CurrentManagedTurn,
-    DoneReason, EventSender, ExtractedCommand, InterruptSource, RunLedger, SessionMailbox,
-    TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnId, TurnOutcome,
+    AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode,
+    CurrentManagedTurn, DoneReason, EventSender, ExtractedCommand, InterruptSource, RunLedger,
+    SessionMailbox, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnId, TurnOutcome,
 };
 use makima_config::{ModelPolicy, ToolOutputLines};
 use makima_storage::id::{MakimaId, SessionRef};
@@ -242,6 +242,8 @@ pub struct Agent<'h> {
     file_write_locks: Arc<crate::tools::FileWriteLocks>,
     offload: Option<Arc<OffloadStore>>,
     managed_turn: Option<crate::CurrentManagedTurn>,
+    /// Where an assembly without a managed turn finds the agent's attachments.
+    attachment_manager: Option<AgentManagerHandle>,
     admission: Option<TurnAdmissionSnapshot>,
     completion_check: Option<CompletionCheck>,
     completion_exhausted: Option<CompletionExhausted>,
@@ -298,7 +300,7 @@ impl<'h> Agent<'h> {
         assembly: &RequestAssembly,
         loaded: LoadedInstructions,
     ) -> Self {
-        Self::for_policy(
+        let mut agent = Self::for_policy(
             params,
             run,
             assembly.agent_id,
@@ -306,7 +308,9 @@ impl<'h> Agent<'h> {
             Some(&assembly.policy),
             Some(assembly.admission.clone()),
         )
-        .with_loaded_instructions(loaded)
+        .with_loaded_instructions(loaded);
+        agent.attachment_manager = assembly.manager.clone();
+        agent
     }
 
     fn for_policy(
@@ -396,6 +400,7 @@ impl<'h> Agent<'h> {
             file_write_locks: params.file_write_locks,
             offload: params.offload,
             managed_turn: params.managed_turn,
+            attachment_manager: None,
             admission: None,
             completion_check: None,
             completion_exhausted: None,
@@ -966,11 +971,13 @@ impl<'h> Agent<'h> {
         })?;
         let mut ctx = self.tool_context()?;
         let candidates = self.tools.attachable();
-        let mut attachments = self
-            .managed_turn
-            .as_ref()
-            .filter(|turn| !candidates.is_empty() && turn.agent_id() == self.agent_id)
-            .map(|turn| turn.manager().tool_attachments(turn.agent_id(), candidates))
+        let manager = match &self.managed_turn {
+            Some(turn) => (turn.agent_id() == self.agent_id).then(|| turn.manager()),
+            None => self.attachment_manager.clone(),
+        };
+        let mut attachments = manager
+            .filter(|_| !candidates.is_empty())
+            .map(|manager| manager.tool_attachments(self.agent_id, candidates))
             .unwrap_or_default();
         let mut tools = Cow::Borrowed(self.tools.definitions());
         if !attachments.is_empty() {
@@ -1043,10 +1050,7 @@ impl<'h> Agent<'h> {
                 &*self.provider,
                 Conversation {
                     id: Arc::clone(self.history.conversation_id()),
-                    purpose: if self
-                        .temporary_usage()
-                        .is_some_and(TemporaryUsage::serves_compaction)
-                    {
+                    purpose: if self.serves_compaction() {
                         InvocationPurpose::Compaction
                     } else {
                         InvocationPurpose::Agent
@@ -1192,8 +1196,11 @@ impl<'h> Agent<'h> {
                 return Ok(TurnProgress::Continue);
             }
 
+            // A compaction's helper keeps a truncated reply: continuing would
+            // resend it as assistant prefill, which some providers reject.
             if stop_reason == Some(StopReason::MaxTokens)
                 && self.num_turns <= self.config.max_continuation_turns
+                && !self.serves_compaction()
             {
                 warn!(
                     self.num_turns,
@@ -1427,6 +1434,11 @@ impl<'h> Agent<'h> {
         self.managed_turn
             .as_ref()
             .and_then(CurrentManagedTurn::temporary_usage)
+    }
+
+    fn serves_compaction(&self) -> bool {
+        self.temporary_usage()
+            .is_some_and(TemporaryUsage::serves_compaction)
     }
 
     /// Temporary agents never compact: an oversized request surfaces as a

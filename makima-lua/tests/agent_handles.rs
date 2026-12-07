@@ -7916,6 +7916,116 @@ fn fork_calls_parent_attachment() {
     });
 }
 
+const BTW_QUESTION: &str = "side question";
+const BTW_ANSWER: &str = "side answer";
+
+/// `/btw` sends what the agent's next request would: the attached tool and
+/// the tool results coalesced, with the lineage counting the coalesced
+/// messages the last request sent.
+#[test]
+fn btw_sends_the_next_request_with_attachments() {
+    smol::block_on(async {
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::new(registry.clone()).unwrap();
+        host.load_source("attachment_owner", ATTACHMENT_LUA)
+            .unwrap();
+        let (requests_tx, requests) = flume::unbounded();
+        let (mut context, _events, _cancel) =
+            common::ctx_with_provider(Arc::new(ScriptedProvider {
+                requests: requests_tx,
+            }));
+        context.registry = registry;
+        let config = common::effective_config(&context)
+            .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()));
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        manager.enable_tool_attachments();
+        let tool_use = |id: &str| ContentBlock::ToolUse {
+            id: id.into(),
+            name: NESTING_TOOL.into(),
+            input: json!({}),
+            thought_signature: None,
+        };
+        let tool_result = |id: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: FIRST_REPLY.into(),
+                is_error: false,
+            }],
+            ..Default::default()
+        };
+        let seed = vec![
+            Message::user(SEED.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![tool_use("a"), tool_use("b")],
+                ..Default::default()
+            },
+            tool_result("a"),
+            tool_result("b"),
+            common::canned_reply(SECOND_REPLY).message,
+        ];
+        let root = manager
+            .create_root_with_config(Some(config), seed, None, |_| {
+                Ok::<_, String>(
+                    Box::new(AttachmentBackend(context.clone())) as Box<dyn ActorBackend>
+                )
+            })
+            .await
+            .unwrap();
+        let target = common::install_root(&host, root.clone(), context);
+        assert_eq!(
+            bounded(
+                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async(),
+                "attach"
+            )
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        let ticket = root
+            .actor()
+            .unwrap()
+            .admit_turn(
+                AgentInput::new(NEXT_PROMPT.into(), Vec::new()),
+                None,
+                String::new(),
+            )
+            .unwrap();
+        let normal = bounded(requests.recv_async(), "normal request")
+            .await
+            .unwrap();
+        assert!(common::tool_names(&normal.tools).contains(&ATTACHED_TOOL.to_owned()));
+        normal
+            .reply
+            .send(common::canned_reply(FINAL_REPLY))
+            .unwrap();
+        assert!(matches!(
+            bounded(ticket.wait(), "normal turn").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let answer = root
+            .ask_isolated(BTW_QUESTION.into(), Vec::new(), CancelToken::none())
+            .unwrap();
+        let btw = bounded(requests.recv_async(), "btw request").await.unwrap();
+        assert_eq!(btw.tools, normal.tools);
+        assert_eq!(btw.system, normal.system);
+        assert_eq!(btw.options, normal.options);
+        assert!(btw.messages.starts_with(&normal.messages));
+        assert_eq!(btw.previous.as_ref().unwrap().shared, normal.messages.len());
+        btw.reply.send(common::canned_reply(BTW_ANSWER)).unwrap();
+        assert!(
+            bounded(
+                makima_agent::agent::isolated_turn::collect_answer(answer),
+                "btw answer"
+            )
+            .await
+            .is_ok()
+        );
+        shutdown_manager(&manager).await;
+    });
+}
+
 const LIVE_FORK_TOOL: &str = "attachment_fork_now";
 const LIVE_FORK_REPLY: &str = "forked";
 
@@ -8772,6 +8882,51 @@ fn bundled_instruct_fork_over_threshold_reaches_provider_without_nested_compacti
         let next = fixture.request().await;
         assert_eq!(texts(&next), [CHECKPOINT_QUESTION, HANDOFF, NEXT_PROMPT]);
         next.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        fixture.finish().await;
+    });
+}
+
+/// The bundled `summary` helper runs at standard speed on the agent's fast
+/// model, and a reply cut by the output limit is the summary: the helper
+/// never resends it as prefill to continue.
+#[test]
+fn bundled_summary_runs_at_standard_speed_and_keeps_a_truncated_reply() {
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            "pr_bundled_summary_truncated",
+            FixtureOptions {
+                bundled_compaction: true,
+                ..Default::default()
+            },
+            &format!(
+                r#"
+                local child = assert(makima.agent.spawn(ctx, {{
+                    inherit_provider = true, silent = true, tools = {{}}, compaction = "summary",
+                    messages = {{
+                        {{ role = "user", content = {{ {{ type = "text", text = "{SEED}" }} }} }},
+                        {{ role = "assistant", content = {{ {{ type = "text", text = "{FIRST_REPLY}" }} }} }},
+                    }},
+                }}))
+                assert(child:set_model(ctx, {{ spec = "{FAST_MODEL}", thinking = "low", fast = true }}))
+                local done = assert(assert(child:compact(ctx)):wait(ctx))
+                assert(done.status == "completed", tostring(done.error))
+                local history = assert(child:history(ctx))
+                assert(#history == 2 and history[2].content[1].text == "{SUMMARY_TEXT}", makima.json.encode(history))
+                assert(child:close(ctx))
+                "#
+            ),
+        );
+        let summary = fixture.request().await;
+        assert!(summary.system.starts_with(SUMMARY_SYSTEM_PREFIX));
+        assert_eq!(summary.model, FAST_MODEL);
+        assert_eq!(
+            summary.options.thinking,
+            ThinkingConfig::Effort(Effort::Low)
+        );
+        assert!(!summary.options.fast);
+        let mut truncated = common::canned_reply(SUMMARY_TEXT);
+        truncated.stop_reason = Some(StopReason::MaxTokens);
+        summary.reply.send(truncated).unwrap();
         fixture.finish().await;
     });
 }
