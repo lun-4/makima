@@ -1609,13 +1609,16 @@ fn compaction_done_settles_standalone_runs(
 }
 
 /// A completed standalone compaction moves the context gauge to the
-/// compacted size and adds its spend, which no `TurnComplete` reports.
-#[test]
-fn standalone_compaction_updates_context_and_cost() {
+/// compacted size and adds its spend, which no `TurnComplete` reports. One
+/// whose run the user cancelled is stale for the screen, but its spend still
+/// counts.
+#[test_case(1, true ; "current_run")]
+#[test_case(2, false ; "cancelled_run")]
+fn standalone_compaction_updates_context_and_cost(run_id: u64, current: bool) {
     const COMPACTED: u32 = 1_234;
     const COST: f64 = 0.5;
     let mut app = test_app();
-    app.run_id = 1;
+    app.run_id = run_id;
     app.main_chat().context_size = COMPACTED * 10;
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::CompactionDone {
@@ -1633,7 +1636,7 @@ fn standalone_compaction_updates_context_and_cost() {
             1,
         )),
     })));
-    assert_eq!(app.main_chat().context_size, COMPACTED);
+    assert_eq!(app.main_chat().context_size == COMPACTED, current);
     assert_eq!(app.main_chat().cost, Some(COST));
 }
 

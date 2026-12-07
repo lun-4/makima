@@ -756,6 +756,7 @@ async fn relay_session_events_scoped(
     state: Option<Weak<LuaActorState>>,
 ) {
     let mut cost = None;
+    let mut usage = TokenUsage::default();
     while let Ok(mut envelope) = sub_rx.recv_async().await {
         if silent
             || state.as_ref().is_some_and(|state| {
@@ -769,8 +770,19 @@ async fn relay_session_events_scoped(
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
                 add_cost(&mut cost, turn.cost);
+                usage = turn.usage;
                 if let Some(sink) = &live_sink {
-                    let _ = sink.send(ToolLive::Usage(turn.usage.format_sum_cost(cost)));
+                    let _ = sink.send(ToolLive::Usage(usage.format_sum_cost(cost)));
+                }
+            }
+            // A compaction's spend reaches no `TurnComplete`.
+            AgentEvent::CompactionDone {
+                cost: Some(compaction),
+                ..
+            } => {
+                add_cost(&mut cost, Some(*compaction));
+                if let Some(sink) = &live_sink {
+                    let _ = sink.send(ToolLive::Usage(usage.format_sum_cost(cost)));
                 }
             }
             AgentEvent::ToolOutput { .. }
@@ -4444,6 +4456,14 @@ mod tests {
 
         for event in [
             turn(tokens(100, 20), 0.25),
+            AgentEvent::CompactionDone {
+                status: makima_agent::CompactionStatus::Completed,
+                context_size: None,
+                summary: None,
+                error: None,
+                cost: Some(1.0),
+                reported: false,
+            },
             turn(tokens(50, 10), 0.5),
             AgentEvent::TurnOutcome(outcome.clone()),
         ] {
@@ -4468,7 +4488,8 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = [
             tokens(100, 20).format_sum_cost(Some(0.25)),
-            tokens(50, 10).format_sum_cost(Some(0.75)),
+            tokens(100, 20).format_sum_cost(Some(1.25)),
+            tokens(50, 10).format_sum_cost(Some(1.75)),
         ];
         assert_eq!(live, expected);
 

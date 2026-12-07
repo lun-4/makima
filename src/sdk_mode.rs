@@ -607,8 +607,20 @@ enum LocalOperation {
     Isolated,
 }
 
+/// How a dispatch ended, for the pump to report with whatever the command
+/// spent meanwhile.
+enum DispatchResult {
+    /// Turns or operations report for themselves.
+    Elsewhere,
+    /// A command that finished on its own: the last turn it waited for is its
+    /// result, or an empty one.
+    Completed,
+    /// A command that answered with this text.
+    Command { is_error: bool, text: String },
+}
+
 struct DispatchEnd {
-    completed: bool,
+    result: DispatchResult,
     reported: Sender<()>,
 }
 
@@ -1210,7 +1222,7 @@ impl SdkSession {
             while let Ok((prompt, images)) = receiver.recv_async().await {
                 let runtime = session.current();
                 let dispatched = runtime.dispatch().dispatch(&prompt, &images).await;
-                end_dispatch(&runtime.shared, false).await;
+                end_dispatch(&runtime.shared, DispatchResult::Elsewhere).await;
                 session.drain_retired().await?;
                 if !dispatched? {
                     break;
@@ -1474,11 +1486,15 @@ impl UserDispatch {
                 command_attachments::into_images(&content.attachments)?,
             ),
             InputDispatch::Dispatched(CommandOutcome::Completed) => {
-                end_dispatch(shared, true).await;
+                end_dispatch(shared, DispatchResult::Completed).await;
                 return Ok(true);
             }
             InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(feedback)) => {
-                emit_command_result(writer, shared, false, feedback.to_string())?;
+                let result = DispatchResult::Command {
+                    is_error: false,
+                    text: feedback.to_string(),
+                };
+                end_dispatch(shared, result).await;
                 return Ok(true);
             }
             InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(turn)) => {
@@ -1520,7 +1536,11 @@ impl UserDispatch {
                 return Ok(true);
             }
             InputDispatch::Dispatched(CommandOutcome::Failed(error)) => {
-                emit_command_result(writer, shared, true, error.to_string())?;
+                let result = DispatchResult::Command {
+                    is_error: true,
+                    text: error.to_string(),
+                };
+                end_dispatch(shared, result).await;
                 return Ok(true);
             }
         };
@@ -2009,17 +2029,14 @@ fn cancel_sdk_work(shared: &Mutex<Shared>) {
 
 /// Waits for the pump to report the dispatch in flight, unless it has
 /// stopped or already reported it.
-async fn end_dispatch(shared: &Mutex<Shared>, completed: bool) {
+async fn end_dispatch(shared: &Mutex<Shared>, result: DispatchResult) {
     let (reported, done) = flume::bounded(1);
     {
         let shared = shared.lock_unpoisoned();
         if shared.output_closed || !shared.dispatching {
             return;
         }
-        let _ = shared.dispatch_end.0.send(DispatchEnd {
-            completed,
-            reported,
-        });
+        let _ = shared.dispatch_end.0.send(DispatchEnd { result, reported });
     }
     let _ = done.recv_async().await;
 }
@@ -2249,29 +2266,53 @@ impl EventPump {
     /// by now, so they are held first; a completed command reports the last
     /// of them as its result, like print does, or an empty one. Any other
     /// dispatch reported for itself, and what was held goes out as it came.
+    /// A command's result carries what was spent outside its turns meanwhile,
+    /// such as a compaction it waited for, so none of it reaches the next
+    /// result.
     fn report_dispatch(&mut self, events: &SessionSubscription, end: DispatchEnd) -> Result<bool> {
         while let Some(SessionEvent::Agent(envelope)) = events.try_next() {
             if !self.pump(envelope)? {
                 return Ok(false);
             }
         }
+        self.settle_dispatch(end)?;
+        Ok(true)
+    }
+
+    fn settle_dispatch(&mut self, end: DispatchEnd) -> Result<()> {
         let mut held = {
             let mut shared = self.shared.lock_unpoisoned();
             shared.dispatching = false;
             mem::take(&mut shared.held)
         };
-        if end.completed {
-            match held.pop() {
-                Some(result) => self.writer.emit(WireInner::Result(result))?,
-                None => emit_command_result(&self.writer, &self.shared, false, String::new())?,
+        match end.result {
+            DispatchResult::Completed => match held.pop() {
+                Some(mut result) => {
+                    result.total_cost_usd += self.cost.take().unwrap_or_default();
+                    self.writer.emit(WireInner::Result(result))?;
+                }
+                None => emit_costed_result(
+                    &self.writer,
+                    &self.shared,
+                    false,
+                    String::new(),
+                    self.cost.take(),
+                )?,
+            },
+            DispatchResult::Command { is_error, text } => {
+                for result in held {
+                    self.writer.emit(WireInner::Result(result))?;
+                }
+                emit_costed_result(&self.writer, &self.shared, is_error, text, self.cost.take())?;
             }
-        } else {
-            for result in held {
-                self.writer.emit(WireInner::Result(result))?;
+            DispatchResult::Elsewhere => {
+                for result in held {
+                    self.writer.emit(WireInner::Result(result))?;
+                }
             }
         }
         let _ = end.reported.send(());
-        Ok(true)
+        Ok(())
     }
 
     fn model_id(&self) -> String {
@@ -6763,6 +6804,76 @@ mod tests {
                 && record["result"] == CHECKPOINT_FAILED
         });
         assert_eq!((warned, failed), (outcome_first, !outcome_first));
+    }
+
+    /// A command that only waits for a compaction reports its spend in its
+    /// own result, and none of it reaches the next prompt's result.
+    #[test_case(DispatchResult::Completed ; "completed_command")]
+    #[test_case(DispatchResult::Command { is_error: true, text: String::new() } ; "failed_command")]
+    fn command_result_takes_the_spend_settled_during_it(end: DispatchResult) {
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut pump = EventPump {
+            writer: SdkWriter {
+                session_id: SessionRef::generate(),
+                out_tx,
+            },
+            shared: Arc::new(Mutex::new(Shared::new())),
+            read: unbound_coordinator(MakimaId::generate()).read(),
+            permissions: Arc::new(test_permissions()),
+            answers: AnswerRouter::default(),
+            include_partial_messages: false,
+            synth: StreamSynth::new(),
+            tool_inputs: HashMap::new(),
+            result_text: String::new(),
+            cost: None,
+            terminal_run_id: None,
+        };
+        let root = |event| Envelope {
+            event,
+            subagent: None,
+            identity: None,
+        };
+        pump.handle(root(AgentEvent::CompactionDone {
+            status: makima_agent::CompactionStatus::Completed,
+            context_size: Some(1),
+            summary: None,
+            error: None,
+            cost: Some(COMPACTION_COST),
+            reported: false,
+        }))
+        .unwrap();
+        let (reported, _) = flume::bounded(1);
+        pump.settle_dispatch(DispatchEnd {
+            result: end,
+            reported,
+        })
+        .unwrap();
+        pump.handle(root(AgentEvent::TurnComplete(Box::new(
+            makima_agent::TurnCompleteEvent {
+                message: Message::default(),
+                usage: TokenUsage::default(),
+                model: String::new(),
+                cost: Some(TURN_COST),
+                context_size: None,
+                context_window: 0,
+            },
+        ))))
+        .unwrap();
+        pump.handle(root(AgentEvent::TurnOutcome(TurnOutcome::completed(
+            makima_agent::AgentId::generate(),
+            makima_agent::TurnId::generate(),
+            TokenUsage::default(),
+            1,
+            makima_agent::DoneReason::EndTurn,
+        ))))
+        .unwrap();
+        let costs: Vec<_> = out_rx
+            .try_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .filter(|record| record["type"] == "result")
+            .map(|record| record["total_cost_usd"].as_f64().unwrap())
+            .collect();
+        assert_eq!(costs, [COMPACTION_COST, TURN_COST]);
     }
 
     /// The result's total counts an automatic compaction's own spend, which

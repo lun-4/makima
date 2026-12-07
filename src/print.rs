@@ -22,7 +22,9 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::command::{self, StandardCommands, StandardCompletions, session_capabilities};
 use makima_agent::headless::{self, FrontendProfile, InteractiveParams, ProviderPreparation};
 use makima_agent::permissions::PluginRuleStore;
-use makima_agent::session::{Durability, OpenRequest, SessionEvent, SessionHandle, open};
+use makima_agent::session::{
+    Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
+};
 use makima_agent::session_coordinator::SessionOptionCatalog;
 use makima_agent::session_defaults;
 use makima_agent::tools::offload::OffloadCleanup;
@@ -68,6 +70,16 @@ pub(crate) fn add_event_cost(total: &mut Option<f64>, event: &AgentEvent) {
         } => add_cost(total, *cost),
         _ => {}
     }
+}
+
+/// What the events already queued charged: the spend a command settled
+/// before it replied, such as a compaction it waited for.
+fn settled_cost(events: &SessionSubscription) -> Option<f64> {
+    let mut cost = None;
+    while let Some(SessionEvent::Agent(envelope)) = events.try_next() {
+        add_event_cost(&mut cost, &envelope.event);
+    }
+    cost
 }
 
 fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
@@ -728,7 +740,12 @@ pub fn run(
                     let answer = smol::block_on(async { collect_answer(answer?).await });
                     (operation_result(answer, session_id), None)
                 }
-                PrintWork::Reply(text) => (operation_result(Ok(text), session_id), None),
+                PrintWork::Reply(text) => {
+                    let mut result = operation_result(Ok(text), session_id);
+                    result.total_cost_usd =
+                        settled_cost(&handle.events.subscribe()).unwrap_or_default();
+                    (result, None)
+                }
                 PrintWork::Compaction(instructions) => {
                     let compacted = smol::block_on(handle.control_tx.compact_to(
                         admission.actor().map_err(|error| eyre!(error))?,
@@ -2177,6 +2194,33 @@ mod tests {
             add_event_cost(&mut total, event);
         }
         assert_eq!(total, Some(TURN_COST + COMPACTION_COST));
+    }
+
+    /// A command that replied after waiting for a compaction reports the
+    /// spend already queued; one its own `/compact` result reported is not
+    /// counted again.
+    #[test]
+    fn reply_takes_the_spend_settled_before_it() {
+        const COMPACTION_COST: f64 = 0.5;
+        let (raw_tx, raw) = flume::unbounded();
+        let events = makima_agent::session::SessionEventPump::new(raw).subscribe();
+        for reported in [false, true] {
+            raw_tx
+                .send(Envelope {
+                    event: AgentEvent::CompactionDone {
+                        status: makima_agent::CompactionStatus::Completed,
+                        context_size: None,
+                        summary: None,
+                        error: None,
+                        cost: Some(COMPACTION_COST),
+                        reported,
+                    },
+                    subagent: None,
+                    identity: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(settled_cost(&events), Some(COMPACTION_COST));
     }
 
     #[test]

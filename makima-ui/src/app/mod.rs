@@ -2935,6 +2935,11 @@ impl App {
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
         if envelope.subagent.is_none() && presentation != Some(self.run_id) {
+            // A cancelled run's compaction still spent: only its presentation
+            // is stale, so its cost is counted.
+            if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
+                add_cost(&mut self.chats[0].cost, *cost);
+            }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
             | AgentEvent::ToolHeaderSnapshot { id, .. }

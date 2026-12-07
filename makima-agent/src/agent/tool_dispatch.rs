@@ -985,6 +985,11 @@ async fn run_native_tool(
     {
         return done_error(format!("{UNAVAILABLE_TOOL_PREFIX}: {name}"));
     }
+    // A sibling may have aborted the turn while this call waited for its
+    // permission or lock: nothing starts once the latch is set.
+    if let Some(reason) = ctx.tool_abort.get() {
+        return done_error(reason.clone());
+    }
     if origin.is_model() {
         let _ = ctx
             .event_tx
@@ -1280,6 +1285,9 @@ async fn execute_mcp_tool(
     };
     if let Err(e) = futures_lite::future::or(decision, withdrawn).await {
         return done(e, true);
+    }
+    if let Some(reason) = ctx.tool_abort.get() {
+        return done(reason.clone(), true);
     }
 
     if origin.is_model() {
@@ -4379,6 +4387,49 @@ mod tests {
         ctx.execution_agent_id = Some(AgentId::generate());
         ctx.deadline = Deadline::after(HELD_BUDGET);
         (ctx, answers, events)
+    }
+
+    const ABORT_FIELD: &str = "abort";
+
+    fn pre_hook_aborts_marked(input: &Value) -> PreToolVerdict {
+        if input.get(ABORT_FIELD).is_some() {
+            PreToolVerdict::Abort(PRE_HOOK_ABORT.into())
+        } else {
+            PreToolVerdict::Run
+        }
+    }
+
+    /// In a parallel round a call waits at its permission prompt while a
+    /// sibling's hook aborts the turn: approving the prompt afterwards starts
+    /// nothing, and the call ends with the abort.
+    #[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME ; "native")]
+    #[test_case(
+        with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
+        PROBE_WIRE
+        ; "mcp"
+    )]
+    fn sibling_abort_stops_a_call_waiting_for_approval(ctx: ToolContext, tool: &str) {
+        smol::block_on(async {
+            let (mut ctx, answers, events) = prompt_answering_ctx(ctx);
+            ScriptedPreToolHook::install(&mut ctx, pre_hook_aborts_marked);
+            let input = json!({});
+            let mut waiting = Box::pin(dispatch(&ctx, tool, &input));
+            let ask = open_prompt(&mut waiting, &events).await;
+            let sibling = dispatch(&ctx, tool, &json!({ ABORT_FIELD: true })).await;
+            assert_eq!(sibling.output.as_text(), PRE_HOOK_ABORT);
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .unwrap();
+            let done = waiting.await;
+            assert!(done.is_error);
+            assert_eq!(done.output.as_text(), PRE_HOOK_ABORT);
+            assert!(
+                !events.try_iter().any(|envelope| matches!(
+                    envelope.event,
+                    AgentEvent::ToolExecutionStart { .. }
+                ))
+            );
+        });
     }
 
     #[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME ; "native")]
