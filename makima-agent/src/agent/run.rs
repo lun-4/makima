@@ -1180,7 +1180,7 @@ impl<'h> Agent<'h> {
             &self.model_policy,
         )
         .await;
-        let compaction_usage = compaction::compact_history(
+        let (compaction_usage, summary) = compaction::compact_history(
             &compact_provider,
             &self.provider,
             &compact_model,
@@ -1204,6 +1204,7 @@ impl<'h> Agent<'h> {
             context_size_before,
             context_size_after,
             context_window: self.model.context_window,
+            summary,
         })?;
         self.history
             .push(Message::synthetic(compaction::continue_message(
@@ -3585,6 +3586,31 @@ mod tests {
                 )),
                 expected,
             );
+        });
+    }
+
+    #[test]
+    fn auto_compaction_reports_the_summary() {
+        const SUMMARY: &str = "we fixed the build";
+        const CONTEXT_WINDOW: u32 = 200_000;
+        const MAX_OUTPUT: u32 = 8_192;
+        const OVER_THRESHOLD: u32 = 170_000;
+        smol::block_on(async {
+            let mut summary = text_response(StopReason::EndTurn);
+            summary.message.content = vec![ContentBlock::Text {
+                text: SUMMARY.into(),
+            }];
+            let mut history = History::new(vec![Message::user("go".into())]);
+            let (mut agent, event_rx) = make_agent(MockProvider::new(vec![summary]), &mut history);
+            agent.model = Arc::new(small_context_model(CONTEXT_WINDOW, MAX_OUTPUT));
+            agent.auto_compact = true;
+            agent.context_size = OVER_THRESHOLD;
+            assert!(agent.try_auto_compact().await.unwrap());
+            drop(agent);
+            assert!(has_event(&drain_events(&event_rx), |e| matches!(
+                e,
+                AgentEvent::CompactionDone { summary, .. } if summary == SUMMARY
+            )));
         });
     }
 

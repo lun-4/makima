@@ -72,7 +72,7 @@ use makima_lua::orchestration::{
     ModelCatalog, OrchestrationServices, PinnedCommandTarget, TrustedTarget,
 };
 use makima_lua::session_snapshot::{
-    STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionSnapshot, session_usage,
+    STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionSnapshot, messages_json, session_usage,
 };
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
@@ -3409,6 +3409,12 @@ impl<'t> EventLoop<'t> {
                     Ok(idx) => Ok(self.session_snapshot_json(idx)),
                     Err(e) => Err(e),
                 };
+                let _ = reply_tx.send(reply);
+            }
+            SessionRequest::Messages { id, last } => {
+                let reply = self.resolve_session_index(id).map(|idx| {
+                    messages_json(&self.sessions[idx].handles.history.load().messages, last)
+                });
                 let _ = reply_tx.send(reply);
             }
             SessionRequest::New { prompt, focus } => {
@@ -11067,6 +11073,44 @@ end })
         assert_eq!(runtime.coordinator.read().cwd().unwrap(), expected_cwd);
         assert_eq!(*runtime.handles.cwd_slot().load_full(), expected_cwd);
         release_runtime(runtime);
+    }
+
+    /// The event loop owns its sessions' histories, so it answers a plugin's
+    /// transcript read itself: the newest `last` of an open session, and the
+    /// not-live error for an id it does not have.
+    #[test]
+    fn messages_request_reads_an_open_session() {
+        const FIRST: &str = "first";
+        const SECOND: &str = "second";
+        with_event_loop(|event_loop| {
+            let runtime = &event_loop.sessions[event_loop.focused];
+            let id = runtime.id();
+            runtime
+                .handles
+                .history
+                .store(Arc::new(HistorySnapshot::new(vec![
+                    Message::user(FIRST.into()),
+                    Message::user(SECOND.into()),
+                ])));
+            let (reply_tx, reply_rx) = flume::bounded(2);
+            event_loop.handle_session_request(
+                SessionRequest::Messages { id, last: Some(1) },
+                reply_tx.clone(),
+            );
+            event_loop.handle_session_request(
+                SessionRequest::Messages {
+                    id: MakimaId::generate(),
+                    last: None,
+                },
+                reply_tx,
+            );
+
+            let messages = reply_rx.try_recv().unwrap().unwrap();
+            let messages = messages.as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["content"][0]["text"], SECOND);
+            assert_eq!(reply_rx.try_recv().unwrap(), Err(NOT_LIVE_ERR.into()));
+        });
     }
 
     #[test]

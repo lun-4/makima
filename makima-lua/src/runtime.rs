@@ -39,7 +39,9 @@ use mlua::{
     ffi,
 };
 
+use crate::agent_autocmd::ToolCalls;
 use crate::agent_errors::INVOCATION_EXPIRED;
+use crate::api::session::HeadlessSession;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
 use crate::splash::{SplashFrame, SplashPull};
 use serde_json::Value;
@@ -216,11 +218,9 @@ pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
-    /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
-    /// one so `makima.session.read` works without a UI to ask.
-    InstallSessionSnapshot {
-        provider: crate::api::session::SessionSnapshotFn,
-    },
+    /// Install a `HeadlessSession` on the Lua thread. Headless drivers send one
+    /// so `makima.session.read` and `messages` work without a UI to ask.
+    InstallHeadlessSession(HeadlessSession),
     InstallOrchestrationServices(crate::orchestration::OrchestrationServicesSlot),
     NotifyStateRestored(makima_agent::AgentRef),
     ReactivateAgent {
@@ -5147,6 +5147,9 @@ pub(crate) struct LuaThread {
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
     pub session_options: makima_agent::session_coordinator::SessionOptionCatalog,
+    /// Calls the frontend has seen start and not yet seen end. The host owns
+    /// them, so every handle from it reads the same map.
+    pub tool_calls: ToolCalls,
 }
 
 /// Pulls one `splash.render` frame. The shared Lua keeps the last task's
@@ -5500,9 +5503,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::SaveNoPreferences => {
                             rt.lua.set_app_data(crate::api::session::NoPreferences);
                         }
-                        Request::InstallSessionSnapshot { provider } => {
-                            rt.lua
-                                .set_app_data(crate::api::session::SessionSnapshotSlot(provider));
+                        Request::InstallHeadlessSession(session) => {
+                            rt.lua.set_app_data(session);
                         }
                         Request::LoadSource {
                             name,
@@ -6242,6 +6244,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         ui_action_rx,
         modes,
         session_options,
+        tool_calls: ToolCalls::default(),
     })
 }
 
