@@ -206,7 +206,7 @@ pub fn generate() -> color_eyre::Result<String> {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Lua commands declare their arguments with `arguments`. Use `arguments = {{ raw = true }}` for an optional unparsed argument string, or add `required = true` to reject empty input. Provide a dense array of typed positional descriptors for decoded values. Each typed argument has a name and one of `string`, `integer`, `enum`, `file`, or `directory` types. Set `optional = true` only after required arguments, and set `variadic = true` only on the final argument."
+        "Lua commands declare their arguments with `arguments`. Use `arguments = {{ raw = true }}` for an optional unparsed argument string, or add `required = true` to reject empty input. Provide a dense array of typed positional descriptors for decoded values. Each typed argument has a name and one of `string`, `integer`, `enum`, `file`, `directory`, or `model` types. Set `optional = true` only after required arguments, and set `variadic = true` only on the final argument."
     )
     .unwrap();
     writeln!(out).unwrap();
