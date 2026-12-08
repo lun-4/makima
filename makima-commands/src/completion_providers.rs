@@ -11,6 +11,7 @@ pub enum CompletionKind {
     Enum,
     File,
     Directory,
+    Model,
 }
 
 impl From<&ArgumentKind> for CompletionKind {
@@ -21,6 +22,7 @@ impl From<&ArgumentKind> for CompletionKind {
             ArgumentKind::Enum(_) | ArgumentKind::EnumWithDefault { .. } => Self::Enum,
             ArgumentKind::File => Self::File,
             ArgumentKind::Directory => Self::Directory,
+            ArgumentKind::Model => Self::Model,
         }
     }
 }

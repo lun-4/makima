@@ -51,6 +51,7 @@ pub enum ArgumentKind {
     },
     File,
     Directory,
+    Model,
 }
 
 impl From<StaticArgumentKind> for ArgumentKind {
@@ -111,6 +112,7 @@ impl ArgumentKind {
             Self::Enum(_) | Self::EnumWithDefault { .. } => "enum",
             Self::File => "file",
             Self::Directory => "directory",
+            Self::Model => "model",
         }
     }
 }
@@ -619,7 +621,9 @@ fn parse_value(
 ) -> Result<ArgumentValue, ArgumentParseError> {
     let value = token.value.as_ref();
     let result = match &argument.kind {
-        ArgumentKind::String => Ok(ArgumentValue::String(Arc::clone(&token.value))),
+        ArgumentKind::String | ArgumentKind::Model => {
+            Ok(ArgumentValue::String(Arc::clone(&token.value)))
+        }
         ArgumentKind::Integer => value
             .parse::<i64>()
             .ok()
@@ -844,6 +848,38 @@ mod tests {
             parsed.get("directory"),
             Some(&ArgumentValue::Directory(PathBuf::from("target")))
         );
+    }
+
+    #[test]
+    fn model_argument_kind_parses_as_string() {
+        let mut model = PositionalArgument::optional("model", ArgumentKind::Model);
+        model.variadic = true;
+        let schema: Arc<[PositionalArgument]> = Arc::from([model]);
+        assert_eq!(ArgumentKind::Model.type_name(), "model");
+        for (input, expected) in [
+            ("openai/gpt-5", vec!["openai/gpt-5"]),
+            (
+                "openai/gpt-5 thinking=high",
+                vec!["openai/gpt-5", "thinking=high"],
+            ),
+            (
+                "openai/gpt-5{thinking=high}",
+                vec!["openai/gpt-5{thinking=high}"],
+            ),
+        ] {
+            let parsed = parse_positional(input, schema.clone()).unwrap();
+            let values: Vec<&str> = parsed
+                .variadic("model")
+                .unwrap()
+                .iter()
+                .map(|value| match value {
+                    ArgumentValue::String(value) => value.as_ref(),
+                    _ => panic!("model argument must parse as string values"),
+                })
+                .collect();
+            assert_eq!(values, expected);
+        }
+        assert_eq!(ArgumentKind::Model.type_name(), "model");
     }
 
     #[test]
