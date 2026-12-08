@@ -41,7 +41,7 @@
       mkCraneLib =
         pkgs:
         let
-          rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
+          rustToolchain = pkgs.rust-bin.stable."1.100.1".default.override {
             extensions = [
               "rust-src"
               "rust-analyzer"

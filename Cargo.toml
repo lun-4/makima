@@ -10,7 +10,7 @@ homepage = "https://makima.ln4.net"
 readme = "README.md"
 keywords = ["ai", "agent", "cli", "tui", "coding"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.88"
+rust-version = "1.100"
 
 [[bin]]
 name = "makima"
@@ -84,7 +84,7 @@ edition = "2024"
 authors = ["Luna <luna@l4.pm>", "Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/lun-4/makima"
-rust-version = "1.88"
+rust-version = "1.100"
 
 [workspace.dependencies]
 makima-agent = { path = "makima-agent" }
