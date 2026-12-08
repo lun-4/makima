@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -133,6 +133,26 @@ include!(concat!(env!("OUT_DIR"), "/bundled_themes.rs"));
 
 static THEME: LazyLock<ArcSwap<Theme>> =
     LazyLock::new(|| ArcSwap::from_pointee(Theme::load_or_bundled()));
+
+static CURSOR_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_cursor_focused(focused: bool) {
+    CURSOR_FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+pub(crate) fn cursor_style() -> Style {
+    let t = current();
+    if CURSOR_FOCUSED.load(Ordering::Relaxed) {
+        t.cursor
+    } else {
+        t.cursor_unfocused
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn cursor_focused() -> bool {
+    CURSOR_FOCUSED.load(Ordering::Relaxed)
+}
 
 /// Theme catalog and identity: which themes exist, which one the user picked
 /// and persisted, which one is active this run, and the invalidation
@@ -416,6 +436,7 @@ pub fn style_by_name(name: &str) -> Style {
         "item_match" | "match" => t.item_match,
         "item_match_selected" | "match_selected" => t.item_match_selected,
         "cursor" => t.cursor,
+        "cursor_unfocused" => t.cursor_unfocused,
         "foreground" => Style::new().fg(t.foreground),
         "accent" => t.accent,
         "active" => t.active,
@@ -503,6 +524,7 @@ pub struct Theme {
     pub panel_border: Style,
     pub panel_title: Style,
     pub cursor: Style,
+    pub cursor_unfocused: Style,
     pub input_border: Style,
     pub accent: Style,
     pub active: Style,
@@ -825,6 +847,15 @@ impl Theme {
             .map(|def| resolve_style(def, &palette).add_modifier(Modifier::BOLD | Modifier::ITALIC))
             .unwrap_or_else(|| bold_style.add_modifier(Modifier::ITALIC));
 
+        let cursor = match style("cursor") {
+            s if s == Style::default() => Style::new().reversed(),
+            s => s,
+        };
+        let cursor_unfocused = match style("cursor_unfocused") {
+            s if s == Style::default() => cursor,
+            s => s,
+        };
+
         Ok(Self {
             background: color("background"),
             foreground: color("foreground"),
@@ -911,7 +942,8 @@ impl Theme {
             },
             panel_border: style("panel_border"),
             panel_title: style("panel_title"),
-            cursor: style("cursor"),
+            cursor,
+            cursor_unfocused,
             input_border: style("input_border"),
             accent: style("accent"),
             active: {
@@ -1286,6 +1318,33 @@ user_bg = { bg = "background" }
     }
 
     #[test]
+    fn cursor_styles_fall_back_at_load() {
+        let t = Theme::from_toml("[ui]\n").unwrap();
+        assert_eq!(t.cursor, Style::new().reversed());
+        assert_eq!(t.cursor_unfocused, t.cursor);
+
+        let t = Theme::from_toml(
+            r##"
+[ui]
+cursor = { fg = "#ff0000" }
+"##,
+        )
+        .unwrap();
+        assert_eq!(t.cursor.fg, Some(Color::Rgb(0xff, 0, 0)));
+        assert_eq!(t.cursor_unfocused, t.cursor);
+
+        let t = Theme::from_toml(
+            r##"
+[ui]
+cursor = { fg = "#ff0000" }
+cursor_unfocused = { fg = "#00ff00" }
+"##,
+        )
+        .unwrap();
+        assert_eq!(t.cursor_unfocused.fg, Some(Color::Rgb(0, 0xff, 0)));
+    }
+
+    #[test]
     fn invalid_toml_returns_error() {
         assert!(Theme::from_toml("not valid {{{{").is_err());
     }
@@ -1551,6 +1610,7 @@ mode_build = "#112233"
         assert_eq!(style_by_name("item"), t.item);
         assert_eq!(style_by_name("item_desc"), t.item_desc);
         assert_eq!(style_by_name("cursor"), t.cursor);
+        assert_eq!(style_by_name("cursor_unfocused"), t.cursor_unfocused);
         assert_eq!(style_by_name("accent"), t.accent);
         assert_eq!(style_by_name("active"), t.active);
         assert_eq!(style_by_name("foreground"), Style::new().fg(t.foreground));

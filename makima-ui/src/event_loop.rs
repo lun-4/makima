@@ -4150,6 +4150,7 @@ impl<'t> EventLoop<'t> {
         if let Some(focused) = terminal_focus_event(&raw) {
             if supports_focus_reporting {
                 self.terminal_focused = focused;
+                crate::theme::set_cursor_focused(focused);
             }
             return (None, None);
         }

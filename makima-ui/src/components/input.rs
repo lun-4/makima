@@ -522,7 +522,10 @@ impl InputBox {
             };
             let mut spans = vec![super::chevron_span()];
             if focused && !head.is_empty() {
-                spans.push(Span::styled(&head[..1], placeholder_base.reversed()));
+                spans.push(Span::styled(
+                    &head[..1],
+                    placeholder_base.patch(theme::cursor_style()),
+                ));
                 spans.push(Span::styled(&head[1..], placeholder_base));
             } else {
                 spans.push(Span::styled(head, placeholder_base));
@@ -975,7 +978,10 @@ fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span
             let Some(cursor_char) = cs.next() else {
                 break;
             };
-            result.push(Span::styled(cursor_char.to_string(), span.style.reversed()));
+            result.push(Span::styled(
+                cursor_char.to_string(),
+                span.style.patch(theme::cursor_style()),
+            ));
             let rest: String = cs.collect();
             if !rest.is_empty() {
                 result.push(Span::styled(rest.to_string(), span.style));
@@ -987,7 +993,7 @@ fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span
         pos += span_len;
     }
     if !cursor_placed {
-        result.push(Span::styled(" ", Style::new().reversed()));
+        result.push(Span::styled(" ", theme::cursor_style()));
     }
     result
 }
@@ -1240,12 +1246,12 @@ abcdef"
         let chars: Vec<char> = "a界界".chars().collect();
         let rows: Vec<Row> = input.layout(5).rows_from(&input.buffer, 0).collect();
         let lines = wrap_line(&chars, &rows, 2, Some(2), None, None, true);
-        let reversed: usize = lines
+        let caret_spans: usize = lines
             .iter()
             .flat_map(|line| &line.spans)
-            .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+            .filter(|span| span.style == theme::cursor_style())
             .count();
-        assert_eq!(reversed, 1);
+        assert_eq!(caret_spans, 1);
         input.last_width = 5;
         input.handle_key(KeyEvent::new(
             KeyCode::Up,
@@ -1599,6 +1605,47 @@ abcdef"
     }
 
     #[test]
+    fn caret_paints_with_the_theme_cursor_style() {
+        let _guard = crate::theme::theme_test_guard();
+        let previous = crate::theme::cursor_focused();
+        crate::theme::set_cursor_focused(true);
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, "abc");
+        input.buffer.set_cursor(0, 1);
+        let terminal = render_input(&mut input, 20, 4);
+        crate::theme::set_cursor_focused(previous);
+
+        let t = theme::current();
+        assert_eq!(t.cursor.fg, Some(t.background));
+        assert_eq!(t.cursor.bg, Some(t.foreground));
+        assert!(!t.cursor.add_modifier.contains(Modifier::REVERSED));
+        let cell = terminal.backend().buffer().cell((3, 1)).unwrap();
+        assert_eq!(cell.symbol(), "b");
+        assert_eq!(cell.fg, t.background);
+        assert_eq!(cell.bg, t.foreground);
+        assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn caret_recolors_when_terminal_focus_is_lost() {
+        let _guard = crate::theme::theme_test_guard();
+        let previous = crate::theme::cursor_focused();
+        crate::theme::set_cursor_focused(false);
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, "abc");
+        input.buffer.set_cursor(0, 1);
+        let terminal = render_input(&mut input, 20, 4);
+        crate::theme::set_cursor_focused(previous);
+
+        let t = theme::current();
+        assert_eq!(t.cursor_unfocused, t.cursor);
+        let cell = terminal.backend().buffer().cell((3, 1)).unwrap();
+        assert_eq!(cell.symbol(), "b");
+        assert_eq!(cell.fg, t.cursor_unfocused.fg.unwrap_or(t.foreground));
+        assert_eq!(cell.bg, t.cursor_unfocused.bg.unwrap_or(Color::Reset));
+    }
+
+    #[test]
     fn newline_only_buffer_renders_without_placeholder() {
         let mut input = InputBox::new(InputHistory::default(), 20);
         input.set_input("\n\n".into());
@@ -1606,7 +1653,9 @@ abcdef"
         let terminal = render_input(&mut input, 30, 6);
         assert!(!rendered_row(&terminal, 1).contains("Ask makima"));
         let cursor = terminal.backend().buffer().cell((2, 3)).unwrap();
-        assert!(cursor.modifier.contains(Modifier::REVERSED));
+        let t = theme::current();
+        assert_eq!(cursor.fg, t.cursor.fg.unwrap_or(t.foreground));
+        assert_eq!(cursor.bg, t.cursor.bg.unwrap_or(Color::Reset));
     }
 
     #[test]
