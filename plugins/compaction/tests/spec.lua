@@ -15,6 +15,7 @@ local SPAWN_ERROR = "spawn failed"
 local FORK_ERROR = "fork failed"
 local INCOMPLETE = "a reply without the sections"
 local INCOMPLETE_HANDOFF = "the handoff note is missing required sections"
+local NO_STRATEGY = "no compaction strategy is available"
 local CHECKPOINT_QUESTION = "What did we do so far?"
 local HANDOFF = table.concat(prompts.required_headings, "\n- x\n")
 
@@ -283,6 +284,20 @@ case("auto_falls_back_when_child_cancelled_independently", function()
   assert(run("auto", agent))
   eq(#log.spawns, 1)
   same(log.replaced, checkpoint(SUMMARY))
+end)
+
+case("auto_reports_no_strategy_when_strategies_are_missing", function()
+  local auto = strategies.auto
+  assert(auto ~= nil)
+  local agent, log = world({ text("user", "u1") }, { completed(SUMMARY) })
+  local registered = strategies
+  strategies = {}
+  local ok, err = pcall(auto, agent, CTX, {})
+  strategies = registered
+  eq(ok, false)
+  eq(err, NO_STRATEGY)
+  eq(#log.spawns, 0)
+  eq(log.replaced, nil)
 end)
 
 th.report()

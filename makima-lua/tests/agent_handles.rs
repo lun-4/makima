@@ -1436,6 +1436,9 @@ fn replace_history_rejects_busy_and_empty_then_replaces_idle_with_reason() {
                 ok, err = child:replace_history(ctx, empty)
                 assert(ok == nil and err == "{EMPTY_HISTORY}", tostring(err))
             end
+            local bad = {{ role = "assistant", content = {{ {{ type = "tool_use", id = "t1", name = "read", input = {{ limit = math.huge }} }} }} }}
+            ok, err = child:replace_history(ctx, bad)
+            assert(ok == nil and tostring(err):find("messages must be an array of provider messages", 1, true), tostring(err))
             assert(child:replace_history(ctx, replacement, {{ reason = "{REASON}" }}))
             local history = assert(child:history(ctx))
             assert(#history == 2 and #history[2].content == 1 and history[2].content[1].text == "{KEPT}", #history)
@@ -8611,7 +8614,6 @@ fn instruct_request_reuses_parent_prefix(path: CachePath, retry: CacheRetry) {
     };
     assert_eq!(forks.len(), expected_forks);
     let mut previous = common::cache_view(&baseline);
-    let mut ratios = Vec::new();
     for request in &forks {
         let view = common::cache_view(request);
         assert!(
@@ -8625,10 +8627,8 @@ fn instruct_request_reuses_parent_prefix(path: CachePath, retry: CacheRetry) {
             ratio >= common::MIN_CACHED_PREFIX_RATIO,
             "{path:?}/{retry:?}: cached prefix ratio {ratio:.4}"
         );
-        ratios.push(ratio);
         previous = view;
     }
-    println!("{path:?}/{retry:?} cached prefix ratios: {ratios:.4?}");
 }
 
 /// When the tools or the history changed since the parent's last request,

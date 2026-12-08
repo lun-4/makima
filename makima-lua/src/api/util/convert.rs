@@ -313,15 +313,17 @@ fn build_lua(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
 }
 
 /// Decodes provider messages in the shape [`json_to_lua`] gives them to Lua.
-/// A malformed list is a runtime error, not a programmer error, since it is
-/// often built from model output.
+/// A malformed list is reported to the caller rather than raised, since it is
+/// often built from model output, and a value JSON cannot hold fails the same
+/// way instead of being silently rewritten (see [`lua_to_json_strict`]).
 pub(crate) fn messages_from_lua(
     lua: &Lua,
     value: &Value,
 ) -> LuaResult<Result<Vec<Message>, String>> {
-    let json = match lua_to_json(lua, value)? {
-        JsonValue::Object(map) if map.is_empty() => return Ok(Ok(Vec::new())),
-        json => json,
+    let json = match lua_to_json_strict(lua, value) {
+        Ok(JsonValue::Object(map)) if map.is_empty() => return Ok(Ok(Vec::new())),
+        Ok(json) => json,
+        Err(error) => return Ok(Err(format!("{INVALID_MESSAGES}: {error}"))),
     };
     Ok(serde_json::from_value(json).map_err(|error| format!("{INVALID_MESSAGES}: {error}")))
 }
@@ -527,9 +529,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        json_to_lua, lua_to_json, lua_to_json_within, opt_bool, state_value_from_lua,
-        state_value_to_lua,
+        INVALID_MESSAGES, json_to_lua, lua_to_json, lua_to_json_within, messages_from_lua,
+        opt_bool, state_value_from_lua, state_value_to_lua,
     };
+    use makima_providers::ContentBlock;
     use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH};
     use mlua::UserData;
     use std::ffi::c_void;
@@ -967,5 +970,51 @@ mod tests {
         let table = lua.create_table().unwrap();
         table.set(invalid, true).unwrap();
         assert!(state_value_from_lua(&lua, &Value::Table(table)).is_err());
+    }
+
+    #[test]
+    fn messages_from_lua_decodes_a_history() {
+        let lua = Lua::new();
+        let value = lua
+            .load(r#"{{ role = "user", content = { { type = "text", text = "hi" } } }}"#)
+            .eval::<Value>()
+            .unwrap();
+        let messages = messages_from_lua(&lua, &value).unwrap().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0].content[0],
+            ContentBlock::Text { text } if text == "hi"
+        ));
+    }
+
+    #[test]
+    fn messages_from_lua_empty_table_is_an_empty_history() {
+        let lua = Lua::new();
+        let value = lua.create_table().unwrap();
+        let messages = messages_from_lua(&lua, &Value::Table(value))
+            .unwrap()
+            .unwrap();
+        assert!(messages.is_empty());
+    }
+
+    #[test_case(
+        r#"{{ role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = { limit = math.huge } } } }}"#
+        ; "non_finite_tool_input"
+    )]
+    #[test_case(
+        r#"{{ role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = { callback = function() end } } } }}"#
+        ; "function_tool_input"
+    )]
+    #[test_case(
+        r#"{{ role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = { [1] = "a", ["1"] = "b" } } } }}"#
+        ; "colliding_tool_input_keys"
+    )]
+    #[test_case(r#""not messages""# ; "not_a_list")]
+    fn messages_from_lua_rejects_unrepresentable_histories(source: &str) {
+        let lua = Lua::new();
+        let value = lua.load(source).eval::<Value>().unwrap();
+        let result = messages_from_lua(&lua, &value).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(INVALID_MESSAGES), "{error}");
     }
 }

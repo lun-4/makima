@@ -12,6 +12,7 @@ local MAX_NUDGES = 2
 local CHECKPOINT_QUESTION = "What did we do so far?"
 local EMPTY_REPLY = "the compaction reply was empty"
 local INCOMPLETE_HANDOFF = "the handoff note is missing required sections"
+local NO_STRATEGY = "no compaction strategy is available"
 
 local function fail(message)
   error({ kind = "failed", message = tostring(message) }, 0)
@@ -134,15 +135,22 @@ local function instruct(agent, ctx, opts)
 end
 
 local function auto(agent, ctx, opts)
-  local ok, err = pcall(makima.compaction.get("instruct"), agent, ctx, opts)
-  if ok then
-    return
+  local instruct = makima.compaction.get("instruct")
+  if instruct then
+    local ok, err = pcall(instruct, agent, ctx, opts)
+    if ok then
+      return
+    end
+    if type(err) == "table" and err.kind == "cancelled" then
+      error(err, 0)
+    end
+    makima.log.warn("instruct compaction failed, summarizing instead: " .. tostring(err))
   end
-  if type(err) == "table" and err.kind == "cancelled" then
-    error(err, 0)
+  local summary = makima.compaction.get("summary")
+  if not summary then
+    fail(NO_STRATEGY)
   end
-  makima.log.warn("instruct compaction failed, summarizing instead: " .. tostring(err))
-  makima.compaction.get("summary")(agent, ctx, opts)
+  summary(agent, ctx, opts)
 end
 
 --- The host reports a raised string, so a failure leaves the strategy as
