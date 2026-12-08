@@ -1480,6 +1480,55 @@ fn ctrl_c_clears_nonempty_input(setup: fn(&mut App)) {
     assert!(app.input_box.is_empty());
 }
 
+/// Shift+Home to Shift+End over whatever the input holds.
+fn select_input(app: &mut App) {
+    app.update(Msg::Key(key(KeyCode::Home)));
+    app.update(Msg::Key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT)));
+}
+
+fn idle_app() -> App {
+    let mut app = test_app();
+    app.status = Status::Idle;
+    app
+}
+
+fn quits(app: &App, actions: &[Action]) -> bool {
+    app.exit_request == ExitRequest::Success && matches!(actions, [Action::ManualExit])
+}
+
+fn cancels(app: &App, actions: &[Action]) -> bool {
+    app.exit_request != ExitRequest::Success
+        && matches!(actions.first(), Some(Action::CancelAgent { .. }))
+}
+
+/// A selection makes `Ctrl+C` copy first, and copying drops it, so the presses
+/// after it clear and then quit or cancel just as they do without one.
+#[test_case(idle_app, quits ; "idle_quits")]
+#[test_case(streaming_app, cancels ; "streaming_cancels")]
+fn ctrl_c_copies_then_clears_then_quits_or_cancels(
+    setup: fn() -> App,
+    last_press: fn(&App, &[Action]) -> bool,
+) {
+    let mut app = setup();
+    with_text(&mut app);
+    select_input(&mut app);
+    assert_eq!(app.input_box.buffer.selected_text().as_deref(), Some("hi"));
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(actions.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "hi", "a copy leaves the text");
+    assert!(!app.input_box.buffer.has_selection());
+    assert_eq!(app.exit_request, ExitRequest::None);
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(actions.is_empty());
+    assert!(app.input_box.is_empty(), "the second press clears");
+    assert_eq!(app.exit_request, ExitRequest::None);
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(last_press(&app, &actions));
+}
+
 #[test]
 fn ctrl_c_quits_when_input_empty() {
     let mut app = test_app();
