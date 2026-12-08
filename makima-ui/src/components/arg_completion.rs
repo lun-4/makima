@@ -219,17 +219,39 @@ impl CommandCompletion for ModelArgSource {
                 .map(|spec| Arc::from(spec.as_str()))
                 .collect()
         });
-        let preceding = context
+        let is_builtin_model =
+            context.canonical_name.as_ref() == makima_commands::MODEL_COMMAND_NAME;
+        let preceding: Vec<&str> = context
             .preceding_arguments
             .iter()
+            .filter(|argument| {
+                is_builtin_model
+                    || context
+                        .argument_name
+                        .as_deref()
+                        .is_some_and(|name| argument.name.as_ref() == name)
+            })
             .flat_map(|argument| argument.values.iter())
             .filter_map(|value| match value {
                 makima_commands::ArgumentValue::String(value) => Some(value.as_ref()),
                 _ => None,
             })
-            .collect::<Vec<_>>();
+            .collect();
         let range = context.argument_range.as_ref();
-        let open_brace = range.and_then(|range| context.arguments[..range.start].rfind('{'));
+        let open_brace = range.and_then(|range| {
+            let token_start = makima_commands::lex_tolerant(&context.arguments[..range.start])
+                .ok()
+                .and_then(|tokens| {
+                    tokens
+                        .get(context.argument_index)
+                        .map(|token| token.range.start)
+                })
+                .unwrap_or(range.start);
+            context.arguments[token_start..range.start]
+                .rfind('{')
+                .map(|open| token_start + open)
+                .filter(|open| !context.arguments[*open..range.start].contains('}'))
+        });
         let named_model = match open_brace {
             Some(open) => {
                 let head = &context.arguments[..open];
@@ -454,18 +476,27 @@ impl CommandCompletion for ThemeArgSource {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
 
-    use makima_commands::{
-        CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture,
-        CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionInput,
-        CompletionResult, CompletionSnapshotSink, HostResponse, ProducerPrecedence, Registration,
-        TargetCapabilities,
+    use makima_agent::actor::ActorHistory;
+    use makima_agent::{
+        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, ControlWork, TurnContext,
+        WorkKind,
     };
+    use makima_commands::{
+        ArgumentKind, CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture,
+        CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionInput,
+        CompletionKind, CompletionProviders, CompletionResult, CompletionSnapshotSink,
+        HostResponse, PositionalArgument, ProducerPrecedence, Registration, TargetCapabilities,
+    };
+    use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
     use makima_providers::{MODEL_FAST_KEY, MODEL_THINKING_KEY};
+    use std::future::Future;
+    use std::pin::Pin;
 
     use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, seeded};
 
@@ -622,6 +653,257 @@ mod tests {
                 .insertion
                 .starts_with(&format!("{MODEL_FAST_KEY}="))),
             fast
+        );
+    }
+
+    struct IdleBackend;
+
+    impl ActorBackend for IdleBackend {
+        fn run_turn<'a>(
+            &'a mut self,
+            _: ActorHistory<'a>,
+            _: TurnContext,
+            _: AgentInput,
+            _: WorkKind,
+        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn run_control<'a>(
+            &'a mut self,
+            _: ActorHistory<'a>,
+            _: TurnContext,
+            _: &'a ControlWork,
+        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+            Box::pin(async { BackendResult::ControlDone })
+        }
+
+        fn run_compact<'a>(
+            &'a mut self,
+            _: ActorHistory<'a>,
+            _: TurnContext,
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
+            Box::pin(async { BackendResult::CompactDone })
+        }
+    }
+
+    fn model_source_with_pinned_target(
+        registry: &CommandRegistry,
+        target_id: InvocationTargetId,
+    ) -> Arc<ModelArgSource> {
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let root =
+            smol::block_on(manager.create_root(Vec::new(), None, Box::new(IdleBackend))).unwrap();
+        let mut template = makima_agent::tools::cli_tool_ctx(std::env::current_dir().unwrap());
+        template.model_policy = Arc::new(
+            makima_config::ModelPolicy::new(
+                &["openai/gpt-5".into(), THINKING_ONLY_MODEL.into()],
+                &[],
+            )
+            .unwrap(),
+        );
+        let pinned = PinnedCommandTarget::pin(TrustedTarget {
+            target: root,
+            template,
+        })
+        .unwrap();
+        let admissions: Arc<Mutex<HashMap<InvocationTargetId, PinnedCommandTarget>>> =
+            Arc::new(Mutex::new(HashMap::from([(target_id, pinned)])));
+        let _ = registry;
+        Arc::new(
+            ModelArgSource::new(
+                Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
+                    "openai/gpt-5".into(),
+                    THINKING_ONLY_MODEL.into(),
+                    "disallowed/model".into(),
+                ])))),
+                seeded(
+                    &[
+                        ("openai/gpt-5", ALL_OPTIONS),
+                        (THINKING_ONLY_MODEL, THINKING_ONLY),
+                    ],
+                    &[],
+                ),
+            )
+            .with_targets(admissions),
+        )
+    }
+
+    fn complete_insertions(
+        session: &makima_commands::CompletionSession,
+        arguments: &str,
+        argument: &str,
+        index: usize,
+    ) -> Vec<String> {
+        let CompletionResult::Items(items) = smol::block_on(session.complete(
+            Arc::from(arguments),
+            Arc::from(argument),
+            index,
+            Arc::from("insert"),
+        )) else {
+            panic!("expected completion items");
+        };
+        let mut insertions: Vec<String> = items
+            .iter()
+            .map(|item| item.item().insertion.to_string())
+            .collect();
+        insertions.sort();
+        insertions.dedup();
+        insertions
+    }
+
+    #[test]
+    fn model_kind_completion_matches_model_builtin() {
+        // (a) builtin /model via its CompletionKey path
+        let registry_a = CommandRegistry::new();
+        let producer_a = registry_a.create_producer(ProducerPrecedence::Application);
+        let definition = makima_commands::BUILTIN_COMMANDS
+            .iter()
+            .find(|definition| definition.id == makima_commands::BuiltinId::Model)
+            .unwrap();
+        let target_a = registry_a.bind_target(TargetCapabilities::ALL, Arc::new(NoBehavior));
+        let source_a = model_source_with_pinned_target(&registry_a, target_a.id());
+        producer_a
+            .replace(vec![Registration {
+                spec: definition.spec(),
+                behavior: Arc::new(NoBehavior),
+                argument_completions: vec![Some(source_a)],
+            }])
+            .unwrap();
+        let command_a = registry_a.resolve_for(&target_a, "/model").unwrap();
+        let session_a = registry_a
+            .open_completion(command_a, target_a.id())
+            .unwrap();
+
+        // (b) application command with a Model-kind variadic arg + kind default
+        let registry_b = CommandRegistry::new();
+        let producer_b = registry_b.create_producer(ProducerPrecedence::Application);
+        let target_b = registry_b.bind_target(TargetCapabilities::ALL, Arc::new(NoBehavior));
+        let source_b = model_source_with_pinned_target(&registry_b, target_b.id());
+        let mut model_arg = PositionalArgument::optional("model", ArgumentKind::Model);
+        model_arg.variadic = true;
+        producer_b
+            .replace(vec![Registration {
+                spec: CommandSpec {
+                    name: Arc::from("/pickmodel"),
+                    aliases: Vec::new().into(),
+                    arguments: CommandArguments::Positional(Arc::from([model_arg])),
+                    docs: CommandDocs {
+                        summary: Arc::from("pick a model"),
+                        argument_hint: None,
+                    },
+                    required_capabilities: TargetCapabilities::default(),
+                },
+                behavior: Arc::new(NoBehavior),
+                argument_completions: vec![None],
+            }])
+            .unwrap();
+        let command_b = registry_b.resolve_for(&target_b, "/pickmodel").unwrap();
+        let defaults_b = CompletionProviders::default().with(
+            CompletionKind::Model,
+            source_b as Arc<dyn makima_commands::CommandCompletion>,
+        );
+        let session_b = registry_b
+            .open_completion_with_defaults(command_b, target_b.id(), defaults_b, Arc::from(""))
+            .unwrap();
+
+        for (arguments, argument, index) in [
+            ("", "", 0usize),
+            ("openai/gpt-5 ", "", 1),
+            ("zai/glm-5 ", "", 1),
+            ("openai/gpt-5 thinking=", "thinking=", 1),
+            ("openai/gpt-5 fast=true ", "", 2),
+        ] {
+            let a = complete_insertions(&session_a, arguments, argument, index);
+            let b = complete_insertions(&session_b, arguments, argument, index);
+            assert_eq!(a, b, "builtin vs kind-default mismatch for {arguments:?}");
+            assert!(
+                !b.iter().any(|item| item == "disallowed/model"),
+                "policy-filtered spec leaked for {arguments:?}"
+            );
+        }
+        // Named thinking-only model must not offer fast presets.
+        let named = complete_insertions(&session_b, "zai/glm-5 ", "", 1);
+        assert!(
+            !named.iter().any(|item| item.starts_with("fast=")),
+            "{named:?}"
+        );
+        assert!(
+            named.iter().any(|item| item.starts_with("thinking=")),
+            "{named:?}"
+        );
+    }
+
+    #[test]
+    fn model_kind_completion_scoped_to_active_argument() {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Application);
+        let target = registry.bind_target(TargetCapabilities::ALL, Arc::new(NoBehavior));
+        let source = model_source_with_pinned_target(&registry, target.id());
+        producer
+            .replace(vec![Registration {
+                spec: CommandSpec {
+                    name: Arc::from("/pick"),
+                    aliases: Vec::new().into(),
+                    arguments: CommandArguments::Positional(Arc::from([
+                        PositionalArgument::required("first", ArgumentKind::String),
+                        PositionalArgument::required("second", ArgumentKind::String),
+                        PositionalArgument::required("model", ArgumentKind::Model),
+                    ])),
+                    docs: CommandDocs {
+                        summary: Arc::from("pick"),
+                        argument_hint: None,
+                    },
+                    required_capabilities: TargetCapabilities::default(),
+                },
+                behavior: Arc::new(NoBehavior),
+                argument_completions: vec![None, None, None],
+            }])
+            .unwrap();
+        let command = registry.resolve_for(&target, "/pick").unwrap();
+        let defaults = CompletionProviders::default().with(
+            CompletionKind::Model,
+            source as Arc<dyn makima_commands::CommandCompletion>,
+        );
+        let session = registry
+            .open_completion_with_defaults(command, target.id(), defaults, Arc::from(""))
+            .unwrap();
+
+        // Earlier args contain a brace and a key=value-shaped token; neither may
+        // flip the model arg into embedded/options mode or name a model.
+        let insertions = complete_insertions(&session, "hello{world thinking=high ", "", 2);
+        assert!(
+            insertions.iter().any(|item| item == "openai/gpt-5"),
+            "specs must complete at index 2 ignoring earlier args: {insertions:?}"
+        );
+        assert!(
+            !insertions.contains(&"disallowed/model".to_string()),
+            "{insertions:?}"
+        );
+
+        // Brace-embedded completion needs the normalized range inside the
+        // braces (the palette supplies it; session.complete passes None).
+        let arguments: Arc<str> = Arc::from("a b openai/gpt-5{thi");
+        let range = arguments.rfind('{').unwrap() + 1..arguments.len();
+        let CompletionResult::Items(items) =
+            smol::block_on(session.complete_input(CompletionInput {
+                arguments: Arc::clone(&arguments),
+                argument: Arc::from("thi"),
+                argument_index: 2,
+                argument_range: Some(range),
+                mode: Arc::from("insert"),
+            }))
+        else {
+            panic!("expected completion items");
+        };
+        let insertions: Vec<String> = items
+            .iter()
+            .map(|item| item.item().insertion.to_string())
+            .collect();
+        assert!(
+            insertions.iter().any(|item| item.starts_with("thinking=")),
+            "brace options must complete at index 2: {insertions:?}"
         );
     }
 

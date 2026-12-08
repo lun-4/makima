@@ -3324,6 +3324,94 @@ fn register_command_typed_arguments_projects_schema() {
 }
 
 #[test]
+fn register_command_model_argument_kind() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(
+        "model_cmd",
+        r#"
+        makima.api.register_command({
+            name = "/usemodel",
+            tui_only = false,
+            arguments = {
+                { name = "model", type = "model", variadic = true },
+            },
+            handler = function(opts)
+                local values = opts.values.model
+                local joined = type(values) == "table" and table.concat(values, "|") or tostring(values)
+                makima.ui.flash(table.concat(opts.fargs, ",") .. "|" .. joined)
+            end,
+        })
+        "#,
+    )
+    .unwrap();
+    let snapshot = command_snapshot(&host);
+    let makima_commands::CommandArguments::Positional(arguments) =
+        &snapshot.commands()[0].spec().arguments
+    else {
+        panic!("expected positional arguments");
+    };
+    assert_eq!(arguments[0].kind, makima_commands::ArgumentKind::Model);
+    assert!(arguments[0].variadic);
+    let rx = host.ui_action_rx();
+    let echoed = run_command(
+        &host.command_registry(),
+        "/usemodel openai/gpt-5 thinking=high",
+        0,
+        None,
+    );
+    let action = rx
+        .recv_timeout(HANG_GUARD)
+        .expect("model command handler did not run");
+    assert!(
+        matches!(action, makima_lua::UiAction::Flash(msg) if msg == "openai/gpt-5,thinking=high|openai/gpt-5|thinking=high")
+    );
+    assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
+}
+
+#[test]
+fn model_kind_without_frontend_default_completes_empty() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(
+        "model_cmd",
+        r#"
+        makima.api.register_command({
+            name = "/usemodel",
+            tui_only = false,
+            arguments = {
+                { name = "model", type = "model", variadic = true },
+            },
+            handler = function() end,
+        })
+        "#,
+    )
+    .unwrap();
+    let registry = host.command_registry();
+    let target = registry.bind_target(
+        makima_commands::TargetCapabilities::ALL,
+        Arc::new(FakeCommandHost),
+    );
+    let command = registry.resolve_for(&target, "/usemodel").unwrap();
+    let session = registry
+        .open_completion_with_defaults(
+            command,
+            target.id(),
+            makima_commands::CompletionProviders::default(),
+            Arc::from(""),
+        )
+        .unwrap();
+    let result = smol::block_on(session.complete(
+        Arc::from("openai/gpt-5 "),
+        Arc::from(""),
+        1,
+        Arc::from("insert"),
+    ));
+    assert!(
+        matches!(result, makima_commands::CompletionResult::Items(ref items) if items.is_empty()),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn register_command_typed_arguments_registers_descriptor_completion_and_context() {
     let host = PluginHost::new(fresh_registry()).unwrap();
     host.load_source(
@@ -3450,6 +3538,8 @@ fn register_command_removed_fields_include_migration_hint(field: &str, expected:
 }
 
 #[test_case::test_case("{ name = 'value', type = 'string', typo = true }", "unknown argument field 'typo'"; "unknown_scalar_field")]
+#[test_case::test_case("{ name = 'value', type = 'model', choices = { 'x' } }", "unknown argument field 'choices'"; "choices_on_model")]
+#[test_case::test_case("{ name = 'value', type = 'bogus' }", "argument 'type' must be string, integer, enum, file, directory, or model"; "unknown_type")]
 #[test_case::test_case("{ name = 'value', type = 'string', choices = { 'x' } }", "unknown argument field 'choices'"; "choices_on_scalar")]
 #[test_case::test_case("{ name = 'value', type = 'enum', choices = { 'x' }, typo = true }", "unknown argument field 'typo'"; "unknown_enum_field")]
 #[test_case::test_case("{ name = 'value', type = 'enum', choices = { 'x', 'x' } }", "non-empty array of strings"; "duplicate_enum_choice")]
