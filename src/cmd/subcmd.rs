@@ -277,9 +277,8 @@ pub fn provider_host(
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let mut host =
-        PluginHost::with_jit(Arc::clone(ToolRegistry::global_arc()), !no_jit, headless())
-            .context("initialize lua plugin host")?;
+    let mut host = PluginHost::with_jit(Arc::clone(ToolRegistry::global()), !no_jit, headless())
+        .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let config = load_effective_config(&host, no_plugins, &trust.project_config, &mut warnings)?;
     host.load_configured_builtins(&config)
@@ -348,9 +347,8 @@ pub fn index(
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let mut host =
-        PluginHost::with_jit(Arc::clone(ToolRegistry::global_arc()), !no_jit, headless())
-            .context("initialize lua plugin host")?;
+    let mut host = PluginHost::with_jit(Arc::clone(ToolRegistry::global()), !no_jit, headless())
+        .context("initialize lua plugin host")?;
 
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let raw_config = host
@@ -372,7 +370,7 @@ pub fn index(
         .canonicalize()
         .unwrap_or_else(|_| Path::new(path).to_path_buf());
     let input = serde_json::json!({"path": abs_path.to_str().unwrap_or(path)});
-    let reg = ToolRegistry::global_arc();
+    let reg = ToolRegistry::global();
     let entry = reg
         .get("index")
         .ok_or_else(|| color_eyre::eyre::eyre!("index tool not registered"))?;
@@ -451,7 +449,7 @@ pub fn prompt(
     load_env_files(&trust.project_config);
 
     let vars = template::env_vars_for(cwd);
-    let reg = ToolRegistry::global_arc();
+    let reg = ToolRegistry::global();
     let mut host = PluginHost::with_jit(Arc::clone(reg), !no_jit, headless())
         .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();

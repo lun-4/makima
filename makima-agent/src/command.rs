@@ -721,21 +721,6 @@ impl StandardCommands {
             registry: registry.clone(),
         })
     }
-
-    pub fn register_custom_commands(
-        &self,
-        commands: &[CustomCommand],
-    ) -> Result<(), RegistrationError> {
-        register_commands(&self.application, commands)
-    }
-
-    pub fn builtin_producer(&self) -> &Producer {
-        &self.builtin
-    }
-
-    pub fn application_producer(&self) -> &Producer {
-        &self.application
-    }
 }
 
 fn registration_error(error: RegistrationError) -> CommandError {

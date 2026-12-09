@@ -728,12 +728,11 @@ impl Provider for NullProvider {
     }
 }
 
-pub fn interpreter_ctx(
+/// A context for running tools outside any agent turn: no model, no session.
+fn modelless_ctx(
     mode: &AgentMode,
     event_tx: &EventSender,
-    cancel: CancelToken,
     permissions: Arc<PermissionManager>,
-    file_tracker: Arc<FileReadTracker>,
     registry: Arc<ToolRegistry>,
     cwd: PathBuf,
 ) -> ToolContext {
@@ -763,7 +762,7 @@ pub fn interpreter_ctx(
         call: None,
         answers: None,
         loaded_instructions: LoadedInstructions::new(),
-        cancel,
+        cancel: CancelToken::none(),
         mcp: None,
         deadline: Deadline::default(),
         config: AgentConfig::default(),
@@ -773,7 +772,7 @@ pub fn interpreter_ctx(
         output_mode: ToolOutputMode::Full,
         permissions,
         timeouts: makima_providers::Timeouts::default(),
-        file_tracker,
+        file_tracker: Arc::new(FileReadTracker::new()),
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         root_context: None,
         modes,
@@ -805,16 +804,14 @@ pub fn interpreter_ctx(
     }
 }
 
-/// Minimal ToolContext for CLI one-shot tool execution (e.g. `makima index`).
-/// Allows everything, sends events to a dummy channel, uses no model.
+/// For CLI one-shot tool execution (e.g. `makima index`).
 pub fn cli_tool_ctx(cwd: PathBuf) -> ToolContext {
     let (tx, _rx) = flume::unbounded::<crate::Envelope>();
     let event_tx = crate::EventSender::new(tx);
     let project_config = makima_config::ProjectConfig::discover(&cwd);
-    interpreter_ctx(
+    modelless_ctx(
         &AgentMode::Build,
         &event_tx,
-        CancelToken::none(),
         Arc::new(PermissionManager::new(
             makima_config::PermissionsConfig {
                 default: makima_config::DefaultEffect::Allow,
@@ -825,8 +822,7 @@ pub fn cli_tool_ctx(cwd: PathBuf) -> ToolContext {
             project_config,
             Arc::default(),
         )),
-        Arc::new(FileReadTracker::new()),
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(ToolRegistry::global()),
         cwd,
     )
 }
@@ -956,12 +952,10 @@ pub mod test_support {
                 &fallback_tx
             }
         };
-        let mut ctx = interpreter_ctx(
+        let mut ctx = modelless_ctx(
             mode,
             event_tx,
-            CancelToken::none(),
             Arc::clone(&TEST_PERMISSIONS),
-            Arc::new(FileReadTracker::new()),
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
@@ -996,12 +990,10 @@ pub mod test_support {
     ) -> ToolContext {
         let (tx, _rx) = flume::unbounded::<crate::Envelope>();
         let event_tx = EventSender::new(tx);
-        let mut ctx = interpreter_ctx(
+        let mut ctx = modelless_ctx(
             mode,
             &event_tx,
-            CancelToken::none(),
             permissions,
-            Arc::new(FileReadTracker::new()),
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );

@@ -239,7 +239,7 @@ impl InteractiveParams {
             model_policy,
             providers,
             modes,
-            registry: Arc::clone(ToolRegistry::global_arc()),
+            registry: Arc::clone(ToolRegistry::global()),
             plugin_rules: Arc::default(),
             project_config,
             local_tools: LocalTools::default(),

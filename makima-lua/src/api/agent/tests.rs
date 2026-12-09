@@ -512,7 +512,7 @@ fn session_fixture(
         root_context: ctx.root_context.clone(),
         modes: Arc::clone(&ctx.modes),
         subagent_cancels: Arc::new(CancelMap::new()),
-        registry: Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+        registry: Arc::clone(makima_agent::tools::ToolRegistry::global()),
         audience: ToolAudience::GENERAL_SUB,
         question_mode: ctx.question_mode,
         interactive_reauth: ctx.interactive_reauth,

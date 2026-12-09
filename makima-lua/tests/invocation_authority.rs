@@ -33,7 +33,7 @@ fn host(registry: Arc<ToolRegistry>) -> PluginHost {
 #[test_case(true; "accepted_reload_revokes_effects")]
 #[test_case(false; "rejected_reload_preserves_effects")]
 fn suspended_command_effects_use_captured_owner(accepted: bool) {
-    let host = host(Arc::clone(ToolRegistry::global_arc()));
+    let host = host(Arc::clone(ToolRegistry::global()));
     host.load_source(
         CONTROLLER,
         r#"

@@ -29,7 +29,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -173,7 +173,7 @@ impl ServerEntry {
                 true
             })
             .map(|info| McpToolDef {
-                qualified_name: intern(format!("{}{SEPARATOR}{}", self.name, info.name)),
+                qualified_name: Arc::from(format!("{}{SEPARATOR}{}", self.name, info.name)),
                 raw_name: info.name,
                 description: info.description,
                 input_schema: info.input_schema,
@@ -765,16 +765,6 @@ impl McpHandle {
         self.published.load().index.tools.contains_key(name)
     }
 
-    pub fn interned_name(&self, name: &str) -> Arc<str> {
-        self.published
-            .load()
-            .index
-            .tools
-            .get_key_value(name)
-            .map(|(k, _)| Arc::clone(k))
-            .unwrap_or_else(|| Arc::from(UNKNOWN_MCP))
-    }
-
     /// Where wire names (`server__tool`, what providers send) and internal names
     /// (`server.tool`, what the index holds) meet. Returns the interned qualified
     /// name every other MCP entry point takes, or `None` when no server publishes
@@ -902,43 +892,14 @@ async fn start_inner(
     (start_with_config_inner(config, commands), config_errors)
 }
 
-/// `start` for callers with no frame to protect, who want the tools up front.
-pub async fn start_connected(
-    cwd: &Path,
-    project_config: ProjectConfig,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    let (handle, config_errors) = start(cwd, project_config).await;
-    if let Some(handle) = &handle {
-        handle.ready().await;
-    }
-    (handle, config_errors)
-}
-
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
 /// runtime server can never swap out the credentials the user configured or
 /// revive one they disabled.
-pub async fn start_with_extra(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    extra: Vec<(String, RawTransport)>,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_with_extra_inner(cwd, project_config, extra, None).await
-}
-
 pub async fn start_with_extra_and_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     extra: Vec<(String, RawTransport)>,
     registry: CommandRegistry,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_with_extra_inner(cwd, project_config, extra, Some(registry)).await
-}
-
-async fn start_with_extra_inner(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    extra: Vec<(String, RawTransport)>,
-    commands: Option<CommandRegistry>,
 ) -> (Option<McpHandle>, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
@@ -953,7 +914,10 @@ async fn start_with_extra_inner(
             }
         }
     }
-    (start_with_config_inner(config, commands), config_errors)
+    (
+        start_with_config_inner(config, Some(registry)),
+        config_errors,
+    )
 }
 
 pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
@@ -1745,21 +1709,6 @@ pub fn kill_process_groups(pids: &[u32]) {
 #[cfg(not(unix))]
 pub fn kill_process_groups(_pids: &[u32]) {}
 
-/// Dedup cache for qualified MCP tool names. The set is bounded (finite per session)
-/// and `Arc<str>` means entries get freed when the cache drops, unlike the old `Box::leak`.
-fn intern(name: String) -> Arc<str> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<str>>>> = OnceLock::new();
-    let mut map = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock_unpoisoned();
-    if let Some(existing) = map.get(&name) {
-        return Arc::clone(existing);
-    }
-    let arc: Arc<str> = Arc::from(name.as_str());
-    map.insert(name, Arc::clone(&arc));
-    arc
-}
-
 #[cfg(test)]
 mod tests {
     use super::tool_search::{
@@ -2008,7 +1957,7 @@ mod tests {
     }
 
     fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
-        let qualified = intern(format!("{name}{SEPARATOR}tool"));
+        let qualified: Arc<str> = Arc::from(format!("{name}{SEPARATOR}tool"));
         ServerEntry {
             name: name.into(),
             config: None,
@@ -2162,7 +2111,7 @@ mod tests {
         let mut entry = fake_entry("srv", Arc::clone(&transport));
         entry.tools = (0..MAX_SEARCH_LOADS + 2)
             .map(|i| McpToolDef {
-                qualified_name: intern(format!("srv{SEPARATOR}tool-{i}")),
+                qualified_name: Arc::from(format!("srv{SEPARATOR}tool-{i}")),
                 raw_name: format!("tool-{i}"),
                 description: String::new(),
                 input_schema: json!({}),
@@ -2189,7 +2138,7 @@ mod tests {
         let mut entry = fake_entry("srv", Arc::clone(&transport));
         entry.tools = (0..MAX_SEARCH_LOADS + 1)
             .map(|i| McpToolDef {
-                qualified_name: intern(format!("srv{SEPARATOR}{prefix}{i}")),
+                qualified_name: Arc::from(format!("srv{SEPARATOR}{prefix}{i}")),
                 raw_name: format!("{prefix}{i}"),
                 description: "tool".into(),
                 input_schema: json!({}),
@@ -2259,7 +2208,7 @@ mod tests {
 
     fn tool_def(server: &str, raw: &str, description: &str, schema: Value) -> McpToolDef {
         McpToolDef {
-            qualified_name: intern(format!("{server}{SEPARATOR}{raw}")),
+            qualified_name: Arc::from(format!("{server}{SEPARATOR}{raw}")),
             raw_name: raw.into(),
             description: description.into(),
             input_schema: schema,

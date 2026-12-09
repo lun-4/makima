@@ -1075,18 +1075,6 @@ impl SessionJournal {
         self.commit(commit)
     }
 
-    pub fn commit_with_for(
-        &self,
-        binding: JournalIncarnation,
-        build: impl FnOnce(&SessionJournalSnapshot) -> JournalCommit,
-    ) -> Result<u64, JournalError> {
-        self.commit_with(|snapshot| {
-            let mut commit = build(snapshot);
-            commit.incarnations.push(binding);
-            commit
-        })
-    }
-
     pub fn bind_session(&self, session: MakimaId) -> Result<(), JournalError> {
         let mut state = self.lock();
         if state.session_id.is_some_and(|id| id != session) {

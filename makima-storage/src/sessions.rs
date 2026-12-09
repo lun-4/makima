@@ -233,12 +233,6 @@ impl LegacyConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HistoryDestination {
-    Main,
-    Child(String),
-}
-
 /// A message a compaction carried over verbatim: the copy's id and the id of
 /// the message it copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2537,10 +2531,6 @@ where
             covered: None,
             retained: Arc::default(),
         }
-    }
-
-    pub fn take_messages(self) -> Vec<M> {
-        Arc::unwrap_or_clone(self.messages)
     }
 
     pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {

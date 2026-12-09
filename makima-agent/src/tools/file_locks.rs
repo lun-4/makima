@@ -116,7 +116,11 @@ impl FileWriteLocks {
         let owner = self.inner.next_owner.fetch_add(1, Ordering::Relaxed);
         let gate = wait_for_gate(&entry, cancel, deadline).await?;
         *entry.holder.lock().expect("lock holder poisoned") = Some(owner);
-        Ok(WriteLockGuard { entry, owner, gate })
+        Ok(WriteLockGuard {
+            entry,
+            owner,
+            _gate: gate,
+        })
     }
 }
 
@@ -165,11 +169,8 @@ async fn wait_for_gate(
 pub(crate) struct WriteLockGuard {
     entry: Arc<KeyEntry>,
     owner: u64,
-    /// Held for RAII only: the gate must stay locked while the mutation
-    /// critical section runs, and the drop order (hook clears the holder
-    /// first, then this releases the gate) is load-bearing for waiters.
-    #[expect(dead_code)]
-    gate: async_lock::MutexGuardArc<()>,
+    /// Released after `Drop` clears the holder; waiters rely on that order.
+    _gate: async_lock::MutexGuardArc<()>,
 }
 
 impl WriteLockGuard {

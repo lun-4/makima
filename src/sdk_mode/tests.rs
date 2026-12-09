@@ -826,7 +826,7 @@ fn sdk_recovery_does_not_recreate_previously_resolved_missing_session() {
 #[test]
 fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
     let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::clone(ToolRegistry::global_arc());
+    let registry = Arc::clone(ToolRegistry::global());
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
         registry,
@@ -2760,7 +2760,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let child_provider = Arc::clone(&provider);
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(ToolRegistry::global()),
         Default::default(),
         true,
         Arc::new(makima_lua::test_support::InMemoryFs::new()),

@@ -327,7 +327,7 @@ impl Provider for ChildProvider {
 fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<bool>) {
     with_event_loop(|event_loop| {
         let (index, path, requests, host) =
-            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global_arc()));
+            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global()));
         let names = child_names();
         host.load_source(
             &names.plugin,
@@ -598,7 +598,7 @@ fn managed_child_approval(
     const CHECKPOINT_FLASH: &str = "history checkpoint failed: child approval checkpoint failed";
     with_event_loop(|event_loop| {
         let (index, path, requests, host) =
-            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global_arc()));
+            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global()));
         let names = child_names();
         host.load_source(&names.plugin, &child_tool(&names.tool, false))
             .unwrap();

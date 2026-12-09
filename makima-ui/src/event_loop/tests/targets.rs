@@ -233,7 +233,7 @@ fn lua_command_runs_without_authority_for_closed_task(closed_before_dispatch: bo
         event_loop.sessions[0].app.command_runtime = Arc::clone(&command_runtime);
         let registry = command_runtime.registry.clone();
         let host = makima_lua::PluginHost::with_command_registry(
-            Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+            Arc::clone(makima_agent::tools::ToolRegistry::global()),
             registry.clone(),
             false,
             makima_lua::ui_sink::HostUi::Frontend,
@@ -695,7 +695,7 @@ fn temporary_child_creates_no_chat() {
             app.command_target = command_runtime.bind_target();
             app.command_runtime = Arc::clone(&command_runtime);
             let host = makima_lua::PluginHost::with_command_registry(
-                Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+                Arc::clone(makima_agent::tools::ToolRegistry::global()),
                 command_runtime.registry.clone(),
                 false,
                 makima_lua::ui_sink::HostUi::Frontend,
@@ -766,7 +766,7 @@ fn tasks_selection_routes_keyboard_submission_through_child_actor() {
         app.command_target = command_runtime.bind_target();
         app.command_runtime = Arc::clone(&command_runtime);
         let host = makima_lua::PluginHost::with_command_registry(
-            Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+            Arc::clone(makima_agent::tools::ToolRegistry::global()),
             command_runtime.registry.clone(),
             false,
             makima_lua::ui_sink::HostUi::Frontend,
@@ -972,7 +972,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         app.command_target = command_runtime.bind_target();
         app.command_runtime = Arc::clone(&command_runtime);
         let host = makima_lua::PluginHost::with_command_registry(
-            Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+            Arc::clone(makima_agent::tools::ToolRegistry::global()),
             command_runtime.registry.clone(),
             false,
             makima_lua::ui_sink::HostUi::Frontend,
@@ -1145,7 +1145,7 @@ fn keymap_run_command_addresses_its_pinned_target_after_focus_moves() {
         event_loop.sessions[0].app.command_runtime = Arc::clone(&command_runtime);
         let registry = command_runtime.registry.clone();
         let host = makima_lua::PluginHost::with_command_registry(
-            Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+            Arc::clone(makima_agent::tools::ToolRegistry::global()),
             registry.clone(),
             false,
             makima_lua::ui_sink::HostUi::Frontend,
@@ -1237,7 +1237,7 @@ fn nested_lua_command_acts_on_target_pinned_before_selection_changes() {
         event_loop.sessions[0].app.command_runtime = Arc::clone(&command_runtime);
         let registry = command_runtime.registry.clone();
         let host = makima_lua::PluginHost::with_command_registry(
-            Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+            Arc::clone(makima_agent::tools::ToolRegistry::global()),
             registry.clone(),
             false,
             makima_lua::ui_sink::HostUi::Frontend,

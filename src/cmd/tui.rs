@@ -120,7 +120,7 @@ fn build_stack(
 
     let command_registry = makima_commands::CommandRegistry::new();
     let mut plugin_host = PluginHost::with_command_registry(
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(ToolRegistry::global()),
         command_registry,
         !cli.no_jit,
         if cli.print || cli.is_sdk_mode() {
