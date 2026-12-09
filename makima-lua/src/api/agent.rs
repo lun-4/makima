@@ -714,7 +714,9 @@ impl Drop for LuaSession {
         if let Some(services) = &self.services {
             services.unregister_child_target(&self.agent, &self.actor.identity());
         }
-        let _ = self.agent.manager().detach_incarnation(&self.incarnation);
+        if let Err(error) = self.agent.manager().detach_incarnation(&self.incarnation) {
+            tracing::debug!(agent_id = %self.agent_id, %error, "dropped agent session was already detached");
+        }
         let snapshot = self.actor.snapshot();
         info!(
             name = %self.state.name,

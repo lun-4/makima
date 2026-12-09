@@ -818,14 +818,18 @@ pub(super) async fn spawn_session_actor(
                 invocation.on_invalidate(
                     open,
                     Box::new(move || {
-                        let _ = manager.close_incarnation(&incarnation);
+                        if let Err(error) = manager.close_incarnation(&incarnation) {
+                            tracing::debug!(%error, "temporary agent was already closed on invalidation");
+                        }
                     }),
                 );
             }
             super::handles::close_at_scope_end(lua, child.manager(), incarnation)
         });
     if let Err(error) = bound {
-        let _ = child.close_subtree();
+        if let Err(close_error) = child.close_subtree() {
+            warn!(%close_error, "failed to close an agent whose spawn could not bind");
+        }
         return Err(error);
     }
     Ok((actor, child))
