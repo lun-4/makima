@@ -40,18 +40,13 @@ pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
 const PROJECT_INIT_OWNER: &str = "makima_init.project";
 #[allow(dead_code)]
 pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
-/// Tests assert on this exact text, so a wording tweak here updates them too.
 pub const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
      tool of the same name, together with any \"always allow\" you saved";
 pub const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
 
-/// How far user `init.lua` may reach. `--no-plugins` turns it off, and a
-/// project folder nobody vouched for stops at the global file.
-///
-/// The project variant carries the path instead of a trust verdict, so the only
-/// way to build one is a `Some` out of [`ProjectConfig::gated_path`] and
-/// "trusted" cannot disagree with "which file".
+/// How far user `init.lua` may reach. An untrusted project stops at the global
+/// file; the project variant is only built from [`ProjectConfig::gated_path`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InitFiles {
     Disabled,
@@ -199,12 +194,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         name: "providers",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/providers"),
     },
-    // Bundled splashes: the default starfield plus the named picker entries.
     BundledPlugin {
         name: "splashes_default",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes_default"),
     },
-    // Splash picker: presents the `splash` registry as a switchable set.
     BundledPlugin {
         name: "splashes",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes"),
@@ -287,9 +280,8 @@ impl PluginHost {
         )
     }
 
-    /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
-    /// interpreter with full debug info. Applied at VM creation, so
-    /// every chunk gets it, init.lua files included.
+    /// `jit: false` (`--no-jit`) runs plugin Lua on the O1 interpreter with
+    /// full debug info, for every chunk including init.lua files.
     pub fn with_jit(
         registry: Arc<ToolRegistry>,
         jit: bool,
@@ -337,8 +329,6 @@ impl PluginHost {
         })
     }
 
-    /// The tool registry the host booted with, so tests can execute the
-    /// plugins' tools outside the Lua thread.
     pub fn registry(&self) -> Arc<ToolRegistry> {
         Arc::clone(&self.registry)
     }
@@ -351,12 +341,9 @@ impl PluginHost {
     }
 
     /// Stop the Lua thread from taking new work without joining it, so the
-    /// caller can rebuild shared state (like the tool registry) while the
-    /// old VM winds down on its own. The flag makes the watchdog abort
-    /// in-flight callbacks, `Shutdown` on the priority lane skips ahead of
-    /// queued bulk work, and swapping the senders for disconnected ones
-    /// makes every later host call fail right at the send; `&mut self`
-    /// rules out a call racing the swap. `Drop` still joins the thread.
+    /// caller can rebuild shared state while the old VM winds down. The
+    /// watchdog aborts in-flight callbacks, `Shutdown` skips queued bulk work,
+    /// and later host calls fail at the send. `Drop` still joins the thread.
     pub fn begin_shutdown(&mut self) {
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.inner.prio_tx.send(Request::Shutdown);
@@ -364,9 +351,7 @@ impl PluginHost {
         self.inner.prio_tx = flume::unbounded().0;
     }
 
-    /// Boots the runtime and loads every default bundled plugin into `registry`.
-    /// For callers like tests and docgen that want the full builtin set
-    /// without building a config.
+    /// Loads every default bundled plugin without a config, for tests and docgen.
     pub fn with_all_builtins(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
         let mut host = Self::new(registry)?;
         host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))?;
@@ -426,8 +411,7 @@ impl PluginHost {
     }
 
     /// `--no-plugins` recovery path: skip every user `init.lua` while the
-    /// host and builtin plugins stay live. Centralized so every entry point
-    /// (TUI, index, acp, prompt) honors the flag identically.
+    /// host and builtin plugins stay live.
     pub fn load_init_files_or_skip(
         &self,
         no_plugins: bool,
@@ -565,8 +549,7 @@ impl PluginHost {
         reply_rx.recv().map_err(|_| PluginError::HostDead)?
     }
 
-    /// Option specs declared by loaded plugins via `makima.api.register_options`,
-    /// keyed by plugin name. Used by docgen.
+    /// Specs from `makima.api.register_options`, keyed by plugin name.
     pub fn plugin_options(&self) -> Result<PluginOptionSpecs, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
@@ -678,10 +661,7 @@ impl PluginHost {
         })?;
         let plugin_dir = path.parent().map(Path::to_path_buf);
         let permissions = load_plugin_permissions(plugin_dir.as_deref());
-        // Test-only path today. Once user plugin dirs exist: derive a real
-        // plugin name, since the hardcoded "user" would collide across files,
-        // pass the `plugins.<name>` opts through, and teach the
-        // unknown-plugin guards about user plugin names.
+        // Test-only: the hardcoded "user" name would collide across real plugin files.
         self.send_load(
             Arc::from("user"),
             source,
@@ -691,11 +671,8 @@ impl PluginHost {
         )
     }
 
-    /// The names the plugin registered that makima's own permission defaults are
-    /// keyed on. Taking such a name is allowed, and a drop-in replacement may
-    /// want the builtin's rules, but the user has to be told which rules the
-    /// plugin just inherited. One warning lists them all, because the TUI
-    /// flashes a single warning and a per-tool one would drop the rest.
+    /// Names the plugin registered that makima's permission defaults are keyed
+    /// on. One warning lists them all: the TUI flashes only a single warning.
     pub fn permission_name_warning(&self, plugin: &str) -> Option<String> {
         let snapshot = self.registry.iter();
         let names: Vec<String> = snapshot
@@ -756,9 +733,8 @@ impl PluginHost {
 #[derive(Clone)]
 pub struct EventHandle {
     pub(crate) tx: flume::Sender<Request>,
-    /// Set once the host starts shutting down. A handle outlives
-    /// `begin_shutdown` -- it holds its own sender clone -- so without this it
-    /// would race the dispatch loop for whether a request still gets served.
+    /// A handle holds its own sender clone and outlives `begin_shutdown`;
+    /// without this flag it would race the dispatch loop.
     pub(crate) shutdown: Arc<AtomicBool>,
     /// User-initiated requests bypass queued bulk work (session restores).
     pub(crate) prio_tx: flume::Sender<Request>,
@@ -836,11 +812,8 @@ impl EventHandle {
             .map_err(|_| crate::SessionOptionMutationError::HostDead)?
     }
 
-    /// True when no runtime is draining requests. Production handles stay
-    /// connected for the host's lifetime; a hostless test handle
-    /// and a host whose thread has shut down both report true. Callers use
-    /// this to skip async side effects (e.g. a restore-complete flip) that
-    /// no live consumer would ever observe.
+    /// True when no runtime is draining requests (hostless test handle or a
+    /// host whose thread has shut down).
     pub fn is_disconnected(&self) -> bool {
         self.tx.is_disconnected() && self.prio_tx.is_disconnected()
     }
@@ -864,7 +837,6 @@ impl EventHandle {
         self.post(Request::NotifyStateRestored(target));
     }
 
-    /// Install explicit agent target and discovery services supplied by the host.
     pub fn install_orchestration_services(
         &self,
         services: Arc<dyn crate::orchestration::OrchestrationServices>,
@@ -897,8 +869,7 @@ impl EventHandle {
         self.request_prompt_slots().recv().unwrap_or_default()
     }
 
-    /// Gather `@`-completion candidates from every registered source, for the
-    /// popup opened with `ctx` (mode + available models). Returns empty when no
+    /// `@`-completion candidates from every registered source; empty when no
     /// host is connected.
     pub fn collect_command_argument_items(
         &self,
@@ -1003,7 +974,7 @@ impl EventHandle {
     /// Like [`Self::request_click`], but when the runtime no longer holds
     /// a live or warm handle for the tool it restores from `item` (whose
     /// `clicks` must already include `row`) and emits fresh snapshots on
-    /// `event_tx`. Callers need no knowledge of the runtime's warm cache.
+    /// `event_tx`.
     pub fn request_click_with_fallback(
         &self,
         tool_use_id: String,
@@ -1084,7 +1055,6 @@ impl EventHandle {
         }
     }
 
-    /// Convenience: frame-only view of [`Self::splash_pull`].
     pub fn splash_frame(
         &self,
         width: u16,
@@ -1095,9 +1065,8 @@ impl EventHandle {
         self.splash_pull(width, height, elapsed_secs, fade).frame()
     }
 
-    /// Push fresh version/update info into the Lua-side `VersionStore` via the
-    /// priority lane so a frame pull queued right after sees it in channel
-    /// order. Only called when the reported version actually changes.
+    /// Goes through the priority lane so a frame pull queued right after sees
+    /// it in channel order.
     pub fn set_version(&self, current: &str, latest: Option<&str>) {
         self.post(Request::SetVersion {
             current: current.to_owned(),

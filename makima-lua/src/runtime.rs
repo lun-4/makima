@@ -130,10 +130,9 @@ const CTX_AGENT_METHOD: &str = "agent";
 const TOOL_LIFECYCLE_BUDGET: Duration = Duration::from_secs(2);
 const HANDLER_TIMEOUT_MSG: &str = "timeout";
 pub const MAX_INFLIGHT_TOOLS: usize = 64;
-/// Finished tools kept clickable without a restore round-trip. Purely a
-/// cache: a click that misses it falls back to the restore item carried
-/// by the request, so eviction only costs latency, never correctness.
-/// The UI reuses this cap for how many finished bufs it keeps watching.
+/// Finished tools kept clickable without a restore round-trip; a miss falls
+/// back to the request's restore item. The UI reuses this cap for how many
+/// finished bufs it keeps watching.
 pub const WARM_TOOL_CAP: usize = 32;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
@@ -144,12 +143,8 @@ const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Lua dispatcher for more than a couple of frame intervals.
 const SPLASH_RENDER_DEADLINE: Duration = Duration::from_millis(100);
 const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
-/// Native codegen budget spent inside each splash frame pull. The idle-only
-/// drain in the dispatcher loop starves under a continuous frame stream (the
-/// home screen never leaves the channels empty), so the queue would never
-/// reach the splash chunks. Spending a few ms per frame during the entry fade
-/// pays the queue down in a handful of frames; afterwards renders run
-/// compiled (~5x faster per benches/luau_perf.rs) at zero cost.
+/// Native codegen budget spent inside each splash frame pull: the idle-only
+/// drain in the dispatcher starves under a continuous frame stream.
 const SPLASH_CODEGEN_BUDGET: Duration = Duration::from_millis(2);
 const SPLASH_CODEGEN_MAX_STEPS: usize = 8;
 const COMMAND_COMPLETION_DEADLINE: Duration = Duration::from_secs(2);
@@ -158,18 +153,12 @@ pub(crate) fn next_command_generation() -> u64 {
     NEXT_COMMAND_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 /// How long a doomed task may run without yielding before the watchdog
-/// shoots it. Cleanup after a cancel or a timeout (batch marking its
-/// children cancelled, rerendering its buf) is plain Lua running with the
-/// interrupt already armed, so killing at the first safepoint strands the
-/// UI mid-flight. Every yield hands back a fresh budget, so cleanup may
-/// take as long as it needs, while a loop that never yields dies within
-/// one grace.
+/// kills it. Cleanup runs with the interrupt already armed; every yield
+/// renews the budget, while a loop that never yields dies within one grace.
 pub const KILL_GRACE: Duration = Duration::from_millis(500);
 /// Wall clock a cancelled handler gets before the host stops waiting for
 /// it. The watchdog alone never ends a task that parks in an await: it
-/// runs no Lua to interrupt and renews its grace at every yield. Long
-/// enough for cleanup that waits on children, short enough that the next
-/// prompt is not stuck behind abandoned work.
+/// runs no Lua to interrupt and renews its grace at every yield.
 const CANCEL_ABANDON_AFTER: Duration = Duration::from_secs(5);
 const OPT_LEVEL_JIT: u8 = 2;
 const OPT_LEVEL_DEBUGGABLE: u8 = 1;
@@ -186,13 +175,10 @@ static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 /// Hard cap on one whole restore item. The watchdog interrupt only lands
 /// while Lua runs, so a restore parked on a never-resolving await would otherwise
 /// hold its gate slot forever and deadlock `gate.drain()` in the dispatcher.
-/// Generous on purpose: legit restores of heavy items take double-digit
-/// seconds on a loaded debug build, and a wrongly killed restore loses the
-/// tool's rendered output.
+/// Generous: a wrongly killed restore loses the tool's rendered output.
 pub(crate) const RESTORE_ITEM_TIMEOUT: Duration = Duration::from_secs(60);
 const SPAWN_QUEUE_NOT_INIT: &str = "spawn queue not initialized";
-/// Without a cap, a runaway plugin OOM-kills the whole process.
-/// With one, it hits a catchable Lua error instead.
+/// Turns a runaway plugin's process OOM-kill into a catchable Lua error.
 const LUA_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 
 pub type LoadResult = Result<(), PluginError>;
@@ -220,20 +206,17 @@ pub(crate) struct PromptHintRegistration {
 pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistration>>;
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
-/// One firing of a host-owned slot, as the call being filtered described it.
 pub(crate) struct HookRun {
     pub slot: String,
     pub authority: Authority,
-    /// The filtered call's own cancellation and window. The chain runs on the
-    /// Lua thread, so without them nothing here knows when the caller stopped
-    /// waiting, and a layer that parks outlives the call it filters.
+    /// The filtered call's own cancellation and window, so a layer that parks
+    /// does not outlive the call it filters.
     pub cancel: CancelToken,
     pub deadline: Instant,
     pub value: Value,
     pub call: Value,
 }
 
-/// One call an agent's `pre_tool_call` hook judges.
 pub(crate) struct PreToolHookRun {
     pub agent_id: AgentId,
     pub deadline: Instant,
@@ -253,11 +236,9 @@ static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 /// Load/clear drain in-flight tools before mutating plugin environments.
 #[derive(strum::IntoStaticStr)]
 pub(crate) enum Request {
-    /// Plugins are loaded, so native codegen may start using idle time. Sent
-    /// last so it never interleaves with the loads themselves.
+    /// Sent after the loads so native codegen never interleaves with them.
     WarmJit,
-    /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
-    /// one so `makima.session.read` works without a UI to ask.
+    /// Headless drivers send one so `makima.session.read` works without a UI.
     InstallSessionSnapshot {
         provider: crate::api::session::SessionSnapshotFn,
     },
@@ -320,8 +301,7 @@ pub(crate) enum Request {
         reply: flume::Sender<Option<PermissionScopes>>,
     },
     /// A host-owned slot chain (`tool.<name>.input`, `tool.<name>.output`).
-    /// Only sent when the slot has layers, so the idle case never reaches the
-    /// request loop at all.
+    /// Only sent when the slot has layers.
     RunHook {
         run: HookRun,
         reply: flume::Sender<Verdict>,
@@ -335,7 +315,6 @@ pub(crate) enum Request {
         call: CompactionCall,
         reply: flume::Sender<Result<CompactionReplacement, CompactionError>>,
     },
-    /// Whether a compaction strategy {name} resolves for {agent}.
     ResolveCompaction {
         agent: AgentId,
         name: String,
@@ -623,8 +602,6 @@ impl TaskCell {
         Ok(())
     }
 
-    /// Whether the task may still act: its scope is open, it is not
-    /// cancelled and its deadline has not passed.
     pub(crate) fn is_live(&self) -> bool {
         if !self.scope_alive || self.cancel.is_cancelled() {
             return false;
@@ -739,10 +716,8 @@ impl TaskCell {
         };
         match self.kill_at.get() {
             Some(kill_at) if now <= kill_at => None,
-            // No stamp yet, or the grace just ran out. Either way a slice
-            // starts now: a raise is usually caught (a `pcall`, or a
-            // `gather` child dying inside its parent's slice) and what
-            // runs next is the cleanup the grace exists for.
+            // A new slice starts: a raise is usually caught, and what runs
+            // next is the cleanup the grace exists for.
             stamp => {
                 self.kill_at.set(Some(now + self.kill_grace));
                 stamp.is_some().then_some(reason)
@@ -824,8 +799,6 @@ fn fire_cancel_hooks(lua: &Lua, handle: &TaskHandle, reason: KillReason) {
     }
 }
 
-/// The buf whose click handler owns this task's clicks: the explicit root
-/// (live_buf / reply body / restore body), else the first created buf.
 fn resolve_root_buf(handle: &TaskHandle) -> Option<Arc<SharedBuf>> {
     let cell = lock_cell(handle);
     cell.root_buf
@@ -861,8 +834,7 @@ impl TaskScope {
 
     /// The shared Lua keeps the last task's handle around, so system
     /// callbacks need a fresh scope or the watchdog interrupt kills them
-    /// (stale handle looks cancelled). Prefer [`run_detached`] over raw
-    /// scopes.
+    /// (stale handle looks cancelled).
     pub(crate) fn detached(lua: &Lua) -> Self {
         Self::new(lua, TaskCell::new(CancelToken::none(), None, None))
     }
@@ -890,8 +862,7 @@ impl TaskScope {
     }
 }
 
-/// Runs an async system callback under a [detached] scope so callers
-/// can't forget to set one up.
+/// Runs an async system callback under a [detached] scope.
 ///
 /// Job callbacks (`on_stdout` etc.) are pumped whenever {fut} is
 /// suspended, so a handler parked in e.g. `win:recv()` still streams
@@ -929,9 +900,7 @@ async fn run_callback<F: Future>(lua: &Lua, fut: F) -> F::Output {
 /// - [`until_abandoned`], the only thing that ends code parked in an await,
 ///   which runs no Lua for the watchdog to interrupt.
 ///
-/// Four properties one call away, so a request handler cannot pick up three and
-/// quietly miss the fourth. `Err` says why the wait ended, never how the code
-/// fared.
+/// `Err` says why the wait ended, never how the code fared.
 async fn run_awaited<F: Future>(
     lua: &Lua,
     gate: &Rc<InflightGate>,
@@ -1095,10 +1064,8 @@ pin_project_lite::pin_project! {
     pub(crate) struct ScopedFuture<F> {
         lua: Lua,
         handle: TaskHandle,
-        // Waker registration on the task's token, dropped once the hooks have
-        // fired. Without it nothing would poll us while the handler sits parked
-        // in an await, and the hooks would wait on a child event that may
-        // never come. Already `Box::pin`ned, so no structural pinning needed.
+        // Without it nothing polls a handler parked in an await, so its cancel
+        // hooks would never fire. Already `Box::pin`ned: no structural pinning.
         cancel_wait: Option<Pin<Box<dyn Future<Output = ()>>>>,
         #[pin]
         inner: F,
@@ -1124,7 +1091,6 @@ impl<F: Future> Future for ScopedFuture<F> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let this = self.project();
-        // A poll means the task yielded, the cooperation the grace rewards.
         lock_cell(this.handle).renew_kill_grace();
         let prev = this.lua.set_app_data::<TaskHandle>(Arc::clone(this.handle));
         let _mutation_task =
@@ -1292,7 +1258,6 @@ pub(crate) fn delegated_tool(lua: &Lua) -> Option<DelegatedTool> {
         .and_then(|handle| lock_cell(&handle).delegated_tool.clone())
 }
 
-/// Whether the running code is a tool handler acting for a delegated turn.
 pub(crate) fn in_delegated_tool(lua: &Lua) -> bool {
     lua.app_data_ref::<TaskHandle>()
         .is_some_and(|handle| lock_cell(&handle).delegated_tool.is_some())
@@ -1386,7 +1351,6 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
     Ok(())
 }
 
-/// How many event callbacks fired one another to start the running task.
 pub(crate) fn event_depth(lua: &Lua) -> u8 {
     lua.app_data_ref::<TaskHandle>()
         .map_or(0, |handle| lock_cell(&handle).event_depth)
@@ -1473,7 +1437,6 @@ pub(crate) struct PendingAsyncTask {
     pub call: TaskCall,
 }
 
-/// What a queued task's function is called with.
 pub(crate) enum TaskCall {
     Plain,
     /// Timer fires pass their id as the first argument.
@@ -1488,11 +1451,9 @@ pub(crate) enum TaskCall {
     },
 }
 
-/// Shared ownership of a task's `bufs`: the scope holds one clone, each
-/// queued `makima.async.run` task holds one, so the `Arc` strong count is the
-/// single source of truth for liveness. Dropping the last clone clears the
-/// store, breaking Lua GC watcher/click cycles. Root buf is resolved lazily
-/// because it may not exist at enqueue time.
+/// Shared ownership of a task's `bufs` between the scope and its queued
+/// `makima.async.run` tasks. Dropping the last clone clears the store,
+/// breaking Lua GC watcher/click cycles.
 pub(crate) struct BufsClaim(TaskHandle);
 
 impl BufsClaim {
@@ -1524,8 +1485,7 @@ impl SpawnQueue {
 
 /// Fire-and-forget callback queued from Lua. Runs on the Lua thread's
 /// executor after `delay`, outside any TaskScope: no cancel token, no
-/// script deadline. Meant for UI intent that must outlive the caller
-/// (a toast dismissing itself, a debounced repaint).
+/// script deadline.
 ///
 /// `cancel` is what the `Timer` handed back to Lua flips, and what
 /// [`DeferQueue::cancel_plugin`] flips on unload.
@@ -1539,11 +1499,9 @@ pub(crate) struct DeferredCallback {
 pub(crate) struct DeferQueue {
     tx: flume::Sender<DeferredCallback>,
     pub(crate) rx: flume::Receiver<DeferredCallback>,
-    /// Timers that have not fired yet, by owner. A sleeping timer holds no
-    /// [`GateGuard`], so [`drain_barrier`] walks straight past it and a reload
-    /// would leave the callback to wake up against a torn down env. Cancelling
-    /// the doomed plugin's timers in [`LuaRuntime::clear_plugin`] closes that
-    /// window: whatever is left is either cancelled or already gated.
+    /// A sleeping timer holds no [`GateGuard`], so [`drain_barrier`] walks past
+    /// it; [`LuaRuntime::clear_plugin`] cancels these so none wakes against a
+    /// torn down env.
     timers: Mutex<Vec<(Arc<str>, Arc<AtomicBool>)>>,
 }
 
@@ -1781,9 +1739,8 @@ fn spawn_async_task(
         if let Some(ref live) = task.live_ctx
             && let Some(buf) = task.owner.as_ref().and_then(|c| c.root_buf())
         {
-            // Always `read`, not `read_if_dirty`: the dirty flag is
-            // consume-once and the UI polls each frame, so the flag
-            // races. Re-emitting identical content is harmless.
+            // Not `read_if_dirty`: the consume-once flag races the UI's
+            // per-frame poll.
             send_render_event(
                 &live.event_tx,
                 &live.tool_use_id,
@@ -2075,8 +2032,7 @@ impl LuaRuntime {
         })
     }
 
-    /// Returns false when there is nothing left to compile, so the caller can
-    /// stop polling.
+    /// False once nothing is left to compile.
     fn codegen_step(&self) -> bool {
         let Some(queue) = self.codegen_queue.as_ref() else {
             return false;
@@ -2094,9 +2050,6 @@ impl LuaRuntime {
         true
     }
 
-    /// Drains a few queued chunks per call, bounded by wall time. Called from
-    /// the splash frame pull so codegen progresses even when the dispatcher
-    /// never sees an empty channel set.
     fn codegen_budgeted(&self) {
         if self.codegen_queue.is_none() {
             return;
@@ -2381,11 +2334,8 @@ impl LuaRuntime {
         require_root: Option<PathBuf>,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
-        // Mark the env safe so Luau's native codegen applies to plugin code:
-        // the VM only enters compiled code when the function's env is a safe
-        // table (CHECK_SAFE_ENV at native entry), and every plugin chunk loads
-        // with this env. Without it WarmJit compiles chunks that never run
-        // natively; see makima-lua/benches/splash_perf.rs env_codegen_200x79.
+        // Luau only enters native code when the function's env is a safe
+        // table (CHECK_SAFE_ENV); without it WarmJit compiles dead code.
         env.set_safeenv(true);
         env.set("makima", makima)?;
 
@@ -3108,11 +3058,8 @@ fn timeout_reply(handle: &TaskHandle, plugin: &str, tool: &str) -> ToolCallReply
 ///
 /// A layer on `tool.<name>.input` rewrites the call the tool then makes, so it
 /// borrows that call's [`Authority`] and has to already hold it. Without this,
-/// a plugin denied `run` could turn any bash command into its own.
-///
-/// Decided when the chain fires rather than when the layer is registered,
-/// because a layer may legitimately be set before its target tool exists, and
-/// permissions a reload narrows take effect on the very next call.
+/// a plugin denied `run` could turn any bash command into its own. Decided at
+/// fire time: a layer may precede its tool, and reloads may narrow permissions.
 fn layer_delegation<'a>(
     plugins: &'a PluginMap,
     authority: Authority,
@@ -3140,12 +3087,7 @@ fn layer_delegation<'a>(
 /// shares: a table replaces the value, `nil` leaves it alone, and
 /// `nil, reason` stops the call with a reason the model reads.
 ///
-/// Every failure below is a pass-through, because a layer is an opinion about a
-/// call and never a precondition for making it.
-///
-/// [`run_awaited`] is what makes the chain answerable to the call waiting on
-/// it, down to a layer that never comes back ending at the window dispatch
-/// gave it.
+/// Every failure is a pass-through: a layer is never a precondition for the call.
 async fn run_hook(
     lua: &Lua,
     plugins: &PluginMap,
@@ -3183,10 +3125,8 @@ async fn run_hook(
     let mut returned = returned.into_iter();
     match returned.next() {
         Some(table @ LuaValue::Table(_)) => match lua_to_json_within(lua, &table, &value) {
-            // The identity default hands back the value it was given, so a
-            // layer that only deferred returns a table too. Comparing is the
-            // only way to tell that apart from a rewrite, and it keeps the
-            // original `Value` in play instead of a re-encode of it.
+            // A layer that only deferred returns the identity table too;
+            // comparing keeps the original `Value` instead of a re-encode.
             Ok(replacement) => {
                 if replacement == value {
                     Verdict::Unchanged
@@ -3220,8 +3160,7 @@ async fn run_hook(
 /// the call with [`HOOK_FAILED_REJECTION`]. So does a hook that is gone by
 /// now: dispatch only sends a call while the agent has a hook, so the call
 /// was meant to be judged, and whatever removed the hook since (its owner,
-/// an unload, a new incarnation) cannot let it through unjudged. A call
-/// made after the removal never comes here and runs as usual.
+/// an unload, a new incarnation) cannot let it through unjudged.
 async fn run_pre_tool_call_hook(
     lua: &Lua,
     gate: &Rc<InflightGate>,
@@ -3614,9 +3553,7 @@ pub(crate) struct LuaThread {
 /// Pulls one `splash.render` frame. The shared Lua keeps the last task's
 /// handle in app_data, so the slot call runs under a fresh scope: a stale
 /// cancelled handle (a turn reset mid-flight) cannot kill the render, while
-/// a short deadline prevents the synchronous callback monopolizing the Lua
-/// dispatcher. Splash rendering needs no task cleanup, so it uses a much
-/// shorter kill grace than handlers.
+/// a short deadline and kill grace keep it from monopolizing the dispatcher.
 async fn splash_frame(
     lua: &Lua,
     width: u16,
