@@ -491,7 +491,7 @@ pub fn prompt(
     }
 
     let instructions =
-        load_instructions(&cwd, makima_storage::paths::config_dir().ok().as_deref()).text;
+        load_instructions(cwd, makima_storage::paths::config_dir().ok().as_deref()).text;
     let slots = host.event_handle().collect_prompt_slots();
 
     let output = match variant {
