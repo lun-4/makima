@@ -1,6 +1,6 @@
 //! Persistent storage. `atomic_write` writes to a `tempfile` in the same
 //! directory then persists (atomic rename) for crash safety.
-//! `atomic_write_permissions` sets file mode before persist (for auth keys at 0600).
+//! `atomic_write_owner_only` also forces the mode to 0600 (for auth keys).
 
 #[cfg(test)]
 mod atomic_test_hook;
@@ -47,6 +47,9 @@ use tracing::warn;
 pub use offload_cleanup::remove_offload_dir_from;
 use paths::state_dir;
 pub use resources::RootResource;
+
+#[cfg(unix)]
+const OWNER_ONLY_MODE: u32 = 0o600;
 
 #[cfg(windows)]
 const RENAME_ATTEMPTS: usize = 20;
@@ -120,21 +123,22 @@ fn atomic_write_at(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     persist(tmp, path)
 }
 
-pub(crate) fn atomic_write_permissions(
-    path: &Path,
-    data: &[u8],
-    mode: u32,
-) -> Result<(), StorageError> {
+pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let path = atomic_destination(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(data)?;
     #[cfg(unix)]
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
-    #[cfg(not(unix))]
-    let _ = mode;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(OWNER_ONLY_MODE))?;
     tmp.as_file().sync_all()?;
     persist(tmp, &path)
+}
+
+/// The trimmed content of a one-value file, `None` when missing or blank.
+pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let value = raw.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// `into_parts` drops the auto-cleanup-on-drop guarantee, but we need the
@@ -209,7 +213,6 @@ mod tests {
     use super::*;
 
     const ORIGINAL: &[u8] = b"original";
-    const OWNER_ONLY_FILE_MODE: u32 = 0o600;
     const REPLACEMENT: &[u8] = b"replacement";
     #[cfg(unix)]
     const FILE_MODE_MASK: u32 = 0o777;
@@ -226,12 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_permissions_replaces_existing_file() {
+    fn atomic_write_owner_only_replaces_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
         fs::write(&path, ORIGINAL).unwrap();
 
-        atomic_write_permissions(&path, REPLACEMENT, OWNER_ONLY_FILE_MODE).unwrap();
+        atomic_write_owner_only(&path, REPLACEMENT).unwrap();
 
         assert_eq!(fs::read(path).unwrap(), REPLACEMENT);
     }
@@ -246,7 +249,7 @@ mod tests {
 
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & FILE_MODE_MASK,
-            OWNER_ONLY_FILE_MODE
+            OWNER_ONLY_MODE
         );
     }
 

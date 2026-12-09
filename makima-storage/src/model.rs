@@ -3,7 +3,7 @@ use std::fs;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::{StateDir, StorageError, atomic_write};
+use crate::{StateDir, StorageError, atomic_write, read_trimmed};
 
 pub const MODEL_FILE: &str = "model";
 const RECENT_FILE: &str = "recent-models";
@@ -14,9 +14,7 @@ pub fn persist_model(dir: &StateDir, spec: &str) -> Result<(), StorageError> {
 }
 
 pub fn read_model(dir: &StateDir) -> Option<String> {
-    let raw = fs::read_to_string(dir.path().join(MODEL_FILE)).ok()?;
-    let spec = raw.trim();
-    (!spec.is_empty()).then(|| spec.to_owned())
+    read_trimmed(&dir.path().join(MODEL_FILE))
 }
 
 #[derive(Serialize, Deserialize, Default)]
