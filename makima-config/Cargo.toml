@@ -10,6 +10,7 @@ test-util = []
 
 [dependencies]
 makima-config-macro = { workspace = true }
+makima-domain = { workspace = true }
 makima-storage = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

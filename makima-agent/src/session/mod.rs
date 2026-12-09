@@ -1,9 +1,10 @@
 use std::{path::Path, sync::Arc};
 
+use makima_domain::StoredThinking;
 use makima_storage::{
     id::MakimaId,
     session_lock,
-    sessions::{SessionRecord, StoredThinking, normalize_title},
+    sessions::{SessionRecord, normalize_title},
 };
 
 use crate::actor::PreparedModel;

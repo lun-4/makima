@@ -12,6 +12,7 @@ use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
+use makima_domain::StoredThinking;
 use makima_providers::Effort;
 use makima_providers::model::FastSupport;
 use makima_providers::{Model, ThinkingSupport};
@@ -19,7 +20,7 @@ use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointAck;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::model::read_model;
-use makima_storage::sessions::{StoredThinking, read_prefs};
+use makima_storage::sessions::read_prefs;
 use std::sync::atomic::AtomicBool;
 use test_case::test_case;
 

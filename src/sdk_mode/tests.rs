@@ -18,6 +18,7 @@ use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, PreparedModel};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
 use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use makima_domain::StoredThinking;
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
 use makima_providers::ProviderRegistry;
 use makima_providers::StopReason;
@@ -35,9 +36,7 @@ use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredStateRecord,
     StoredTurnOrigin,
 };
-use makima_storage::sessions::{
-    HistorySnapshot, Prefs, SessionMeta, StoredEffect, StoredRule, StoredThinking,
-};
+use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect, StoredRule};
 use std::collections::BTreeMap;
 use std::iter::from_fn;
 use std::path::PathBuf;

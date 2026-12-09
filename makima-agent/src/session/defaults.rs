@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use makima_config::{ModelPolicy, SessionDefaults};
+use makima_domain::StoredThinking;
 use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
 use makima_storage::StateDir;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
-use makima_storage::sessions::{Prefs, SessionMeta, StoredThinking};
+use makima_storage::sessions::{Prefs, SessionMeta};
 use tracing::warn;
 
 use crate::actor::{AgentActorHandle, EffectiveAgentConfig};
@@ -185,8 +186,8 @@ fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_domain::Effort;
     use makima_providers::model::{FastSupport, ThinkingSupport};
-    use makima_storage::sessions::Effort;
     use test_case::test_case;
 
     const SPEC: &str = "anthropic/claude-opus-5";

@@ -36,9 +36,7 @@ use makima_domain::TokenUsage;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use makima_domain::{
-    Effort, MIN_THINKING_BUDGET, Post, PostLevel, StoredThinking, ThinkingParseError,
-};
+use makima_domain::{Post, StoredThinking};
 
 use crate::{
     StateDir, StorageError, atomic_destination, atomic_write, now_epoch, session_lock,
@@ -3164,9 +3162,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::Effort;
-    use super::StoredThinking;
-    use super::ThinkingParseError;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DEFAULT_TITLE, MAX_TITLE_LEN, SESSIONS_DIR, TAIL_BUF,
         generate_title, jsonl_path, load_cwd_index, migrate_v2_before_append, offload_dir,
@@ -3177,7 +3172,7 @@ mod tests {
         StorageError, TitleSource, context_entries, encode_records,
     };
     use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
-    use super::{Post, PostLevel, StoredPost};
+    use super::{Post, StoredPost};
     use super::{Prefs, read_prefs, write_prefs};
     use crate::StateDir;
     use crate::conversation::ConversationState;
@@ -3187,6 +3182,7 @@ mod tests {
     use crate::session_state::{
         StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredStateRecord,
     };
+    use makima_domain::{Effort, PostLevel, StoredThinking, ThinkingParseError};
     use serde_json::Value;
     use std::collections::{BTreeSet, HashMap};
     use std::fs::{self, OpenOptions};
