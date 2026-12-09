@@ -19,7 +19,6 @@ use makima_agent::command::CustomCommand;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::permissions::PermissionManager;
-use makima_agent::rewind::RewindOutcome;
 use makima_agent::session::PrepareOptions;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::tools::FileWriteLocks;
@@ -47,7 +46,7 @@ use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
 use crate::app::{App, Msg};
 use crate::color_compat;
-use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent, CommandRuntime};
+use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
 use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
@@ -114,7 +113,6 @@ use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
-const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
 const NOT_LIVE_ERR: &str = "session not live";
 
 pub(crate) struct ShutdownReport {
@@ -638,30 +636,7 @@ impl<'t> EventLoop<'t> {
                 agent,
                 operation,
                 result,
-            } => {
-                let Some(idx) = self.runtime_position(&runtime) else {
-                    return;
-                };
-                self.sync_orchestration();
-                let app = &mut self.sessions[idx].app;
-                match operation {
-                    WakeOperation::Input(_) => app.input_wake_pending = false,
-                    WakeOperation::Rewind => app.rewind_pending = false,
-                }
-                if let Err(error) = result {
-                    app.flash(error);
-                } else if app.selected_agent_id() != Some(agent) {
-                    app.flash(CLOSED_TARGET_ERR.into());
-                } else {
-                    match operation {
-                        WakeOperation::Input(submission) => {
-                            let actions = app.handle_submit(submission);
-                            self.dispatch(idx, actions);
-                        }
-                        WakeOperation::Rewind => self.handle_action(idx, Action::BeginRewind),
-                    }
-                }
-            }
+            } => self.complete_agent_wake(&runtime, agent, operation, result),
             InternalEvent::PlanApprovalReady {
                 session,
                 runtime,
@@ -715,39 +690,7 @@ impl<'t> EventLoop<'t> {
                 runtime,
                 agent,
                 result,
-            } => {
-                if let Some(idx) = self.runtime_position(&runtime) {
-                    let rt = &mut self.sessions[idx];
-                    rt.app.rewind_pending = false;
-                    let (manager, root) = rt.handles.manager_and_root();
-                    match result {
-                        Ok(RewindOutcome::Fork {
-                            history,
-                            draft,
-                            warning,
-                        }) => {
-                            rt.app.refresh_session_projection();
-                            if agent == root {
-                                rt.app.finish_root_rewind(draft);
-                            } else {
-                                rt.app.finish_child_rewind(
-                                    manager.reference(agent),
-                                    history,
-                                    draft,
-                                );
-                            }
-                            if let Some(warning) = warning {
-                                rt.app.flash(format!("{REWIND_UNCERTAIN}: {warning}"));
-                            }
-                        }
-                        Ok(RewindOutcome::PlanningSession(parent)) if agent == root => {
-                            self.back_to_planning(idx, parent.session);
-                        }
-                        Ok(RewindOutcome::PlanningSession(_)) => {}
-                        Err(error) => rt.app.flash(error),
-                    }
-                }
-            }
+            } => self.complete_rewind(&runtime, agent, result),
             InternalEvent::SessionOp {
                 session,
                 runtime,

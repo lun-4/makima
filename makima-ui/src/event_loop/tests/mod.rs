@@ -1,3 +1,6 @@
+use makima_agent::rewind::RewindOutcome;
+
+use super::actions::REWIND_UNCERTAIN;
 use super::commands::{command_target_index, live_session_row};
 use super::config::CONFIG_EXPIRED_ERR;
 use super::config::{ConfigTarget, reserve_config_change};

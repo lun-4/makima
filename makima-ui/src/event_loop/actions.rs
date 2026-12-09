@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use color_eyre::Result;
 
+use makima_agent::AgentId;
+use makima_agent::rewind::RewindOutcome;
 use makima_agent::{AgentRef, CancelToken, GraphLifecycle, McpCommand};
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 
@@ -20,6 +22,8 @@ use super::{
     dispatch_option_change, prepare_terminal_handoff,
 };
 
+pub(super) const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
+
 const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
@@ -29,6 +33,76 @@ pub(super) enum WakeOperation {
 }
 
 impl EventLoop<'_> {
+    /// The agent behind a deferred input or rewind is awake: carry on with
+    /// that operation, unless the user has moved to another agent meanwhile.
+    pub(super) fn complete_agent_wake(
+        &mut self,
+        runtime: &Arc<()>,
+        agent: AgentId,
+        operation: WakeOperation,
+        result: Result<(), String>,
+    ) {
+        let Some(idx) = self.runtime_position(runtime) else {
+            return;
+        };
+        self.sync_orchestration();
+        let app = &mut self.sessions[idx].app;
+        match operation {
+            WakeOperation::Input(_) => app.input_wake_pending = false,
+            WakeOperation::Rewind => app.rewind_pending = false,
+        }
+        if let Err(error) = result {
+            app.flash(error);
+        } else if app.selected_agent_id() != Some(agent) {
+            app.flash(CLOSED_TARGET_ERR.into());
+        } else {
+            match operation {
+                WakeOperation::Input(submission) => {
+                    let actions = app.handle_submit(submission);
+                    self.dispatch(idx, actions);
+                }
+                WakeOperation::Rewind => self.handle_action(idx, Action::BeginRewind),
+            }
+        }
+    }
+
+    pub(super) fn complete_rewind(
+        &mut self,
+        runtime: &Arc<()>,
+        agent: AgentId,
+        result: Result<RewindOutcome, String>,
+    ) {
+        let Some(idx) = self.runtime_position(runtime) else {
+            return;
+        };
+        let rt = &mut self.sessions[idx];
+        rt.app.rewind_pending = false;
+        let (manager, root) = rt.handles.manager_and_root();
+        match result {
+            Ok(RewindOutcome::Fork {
+                history,
+                draft,
+                warning,
+            }) => {
+                rt.app.refresh_session_projection();
+                if agent == root {
+                    rt.app.finish_root_rewind(draft);
+                } else {
+                    rt.app
+                        .finish_child_rewind(manager.reference(agent), history, draft);
+                }
+                if let Some(warning) = warning {
+                    rt.app.flash(format!("{REWIND_UNCERTAIN}: {warning}"));
+                }
+            }
+            Ok(RewindOutcome::PlanningSession(parent)) if agent == root => {
+                self.back_to_planning(idx, parent.session);
+            }
+            Ok(RewindOutcome::PlanningSession(_)) => {}
+            Err(error) => rt.app.flash(error),
+        }
+    }
+
     /// Lends the terminal to {run} (an editor, a suspend) with input paused;
     /// the terminal's focus is unknown until the next event proves it.
     fn hand_off_terminal<T>(&mut self, run: impl FnOnce(&mut DefaultTerminal) -> T) -> T {
