@@ -4,8 +4,8 @@ use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
-use crate::components::list_picker::click_search_buffer;
-use crate::components::modal::Modal;
+use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
+use crate::components::modal::{Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -14,17 +14,12 @@ use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 
 const MODAL_TITLE: &str = " Search ";
-const MODAL_WIDTH_PERCENT: u16 = 50;
-const MODAL_MAX_HEIGHT_PERCENT: u16 = 60;
 const SEARCH_ROW: u16 = 1;
 const SEARCH_PREFIX: &str = "/ ";
-const NO_MATCHES: &str = "  No matches";
-const LABEL_INDENT: &str = "  ";
 
 struct SearchMatch {
     segment_index: usize,
@@ -43,9 +38,7 @@ pub enum SearchAction {
 pub struct SearchModal {
     search: TextBuffer,
     publication: Published<String, Vec<SearchMatch>>,
-    selected: usize,
-    scroll_offset: usize,
-    viewport_height: usize,
+    viewport: ListViewport,
     open: bool,
     saved_scroll: Option<(u16, bool)>,
     scrollbar_hit: Option<ScrollbarHit>,
@@ -60,9 +53,7 @@ impl SearchModal {
         Self {
             search: TextBuffer::new(String::new()),
             publication: Published::default(),
-            selected: 0,
-            scroll_offset: 0,
-            viewport_height: 0,
+            viewport: ListViewport::default(),
             open: false,
             saved_scroll: None,
             scrollbar_hit: None,
@@ -91,8 +82,7 @@ impl SearchModal {
         self.open = false;
         self.search.clear();
         self.publication.commit_sync(String::new(), Vec::new());
-        self.selected = 0;
-        self.scroll_offset = 0;
+        self.viewport.reset();
         self.saved_scroll = None;
         self.input_area = Rect::default();
         self.row_hits.clear();
@@ -111,18 +101,18 @@ impl SearchModal {
         match key.code {
             KeyCode::Esc => SearchAction::Close(self.saved_scroll.take()),
             KeyCode::Enter => {
-                if let Some(m) = self.matches().get(self.selected) {
+                if let Some(m) = self.matches().get(self.viewport.selected) {
                     SearchAction::Select(m.segment_index)
                 } else {
                     SearchAction::Close(self.saved_scroll.take())
                 }
             }
             KeyCode::Up => {
-                self.move_up();
+                self.move_selection(-1);
                 SearchAction::Navigate
             }
             KeyCode::Down => {
-                self.move_down();
+                self.move_selection(1);
                 SearchAction::Navigate
             }
             _ => {
@@ -136,32 +126,9 @@ impl SearchModal {
         }
     }
 
-    fn move_up(&mut self) {
-        if !self.matches().is_empty() {
-            self.selected = self
-                .selected
-                .checked_sub(1)
-                .unwrap_or(self.matches().len() - 1);
-            self.ensure_visible();
-        }
-    }
-
-    fn move_down(&mut self) {
-        if !self.matches().is_empty() {
-            self.selected = (self.selected + 1) % self.matches().len();
-            self.ensure_visible();
-        }
-    }
-
-    fn ensure_visible(&mut self) {
-        if self.viewport_height == 0 {
-            return;
-        }
-        if self.selected < self.scroll_offset {
-            self.scroll_offset = self.selected;
-        } else if self.selected >= self.scroll_offset + self.viewport_height {
-            self.scroll_offset = self.selected + 1 - self.viewport_height;
-        }
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.matches().len();
+        self.viewport.move_wrapping(delta, len, len);
     }
 
     /// `corpus` is called only once there is something to match, so an empty
@@ -174,8 +141,7 @@ impl SearchModal {
             self.build_matches(&query, &corpus())
         };
         self.publication.commit_sync(query, matches);
-        self.selected = 0;
-        self.scroll_offset = 0;
+        self.viewport.reset();
     }
 
     fn build_matches<S: AsRef<str>>(
@@ -223,42 +189,28 @@ impl SearchModal {
     }
 
     pub fn current_segment_index(&self) -> Option<usize> {
-        self.matches().get(self.selected).map(|m| m.segment_index)
+        self.matches()
+            .get(self.viewport.selected)
+            .map(|m| m.segment_index)
     }
 
     pub fn scroll(&mut self, delta: i32) {
-        let max = self.matches().len().saturating_sub(self.viewport_height);
-        let offset = if delta > 0 {
-            self.scroll_offset.saturating_sub(delta as usize)
-        } else {
-            self.scroll_offset
-                .saturating_add(delta.unsigned_abs() as usize)
-        };
-        self.scroll_offset = offset.min(max);
+        let len = self.matches().len();
+        self.viewport.scroll(delta, len);
     }
 
     pub fn click_input(&mut self, pos: Position) -> bool {
-        self.open
-            && click_search_buffer(
-                &mut self.search,
-                self.input_area,
-                pos,
-                SEARCH_PREFIX.len() as u16,
-            )
+        self.open && search_line().click(&mut self.search, self.input_area, pos)
     }
 
     pub fn select(&mut self, index: usize) -> bool {
-        if index >= self.matches().len() {
-            return false;
-        }
-        self.selected = index;
-        self.ensure_visible();
-        true
+        let len = self.matches().len();
+        self.viewport.select(index, len, len)
     }
 
     pub fn scroll_to_line(&mut self, line: u16) {
-        let max = self.matches().len().saturating_sub(self.viewport_height);
-        self.scroll_offset = usize::from(line).min(max);
+        let len = self.matches().len();
+        self.viewport.scroll_to(line, len);
     }
 
     pub fn hits(&self) -> Vec<HitTarget> {
@@ -293,7 +245,7 @@ impl SearchModal {
     }
 
     pub fn scroll_line(&self) -> u16 {
-        saturating_u16(self.scroll_offset)
+        saturating_u16(self.viewport.offset)
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
@@ -313,21 +265,20 @@ impl SearchModal {
 
         let modal = Modal {
             title: MODAL_TITLE,
-            width_percent: MODAL_WIDTH_PERCENT,
-            max_height_percent: MODAL_MAX_HEIGHT_PERCENT,
+            size: ModalSize::SEARCH,
         };
         let content_rows = content_rows.min(area.height.saturating_sub(SEARCH_ROW + 2));
         let (popup, inner) = modal.render(frame, area, content_rows + SEARCH_ROW);
         self.popup = popup;
         let viewport_h = inner.height.saturating_sub(SEARCH_ROW) as usize;
-        self.viewport_height = viewport_h;
+        self.viewport.height = viewport_h;
 
         let [list_area, search_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
 
         self.row_hits = self.render_list(frame, list_area, viewport_h);
         self.input_area = search_area;
-        self.render_search(frame, search_area);
+        search_line().render(frame, search_area, &self.search);
 
         let total = saturating_u16(self.matches().len());
         if total > viewport_h as u16 {
@@ -335,7 +286,7 @@ impl SearchModal {
                 frame,
                 list_area,
                 total,
-                saturating_u16(self.scroll_offset),
+                saturating_u16(self.viewport.offset),
             );
         }
 
@@ -348,58 +299,30 @@ impl SearchModal {
         area: Rect,
         viewport_height: usize,
     ) -> Vec<(Rect, usize)> {
-        let t = theme::current();
-
         if self.matches().is_empty() {
             if !self.search.value().is_empty() {
-                let line = Line::from(Span::styled(NO_MATCHES, t.item_desc));
-                frame.render_widget(Paragraph::new(vec![line]), area);
+                frame.render_widget(Paragraph::new(no_matches_line()), area);
             }
             return Vec::new();
         }
 
-        let max_label_width = area.width.saturating_sub(LABEL_INDENT.len() as u16) as usize;
-        let mut lines: Vec<Line> = Vec::new();
+        let offset = self.viewport.offset;
+        let end = (offset + viewport_height).min(self.matches().len());
+        let mut lines = Vec::new();
         let mut row_hits = Vec::new();
-        let end = (self.scroll_offset + viewport_height).min(self.matches().len());
-
-        for i in self.scroll_offset..end {
+        for (row, i) in (offset..end).enumerate() {
             let m = &self.matches()[i];
-            let is_selected = i == self.selected;
-            let line = build_highlighted_line(
+            row_hits.push((Rect::new(area.x, area.y + row as u16, area.width, 1), i));
+            lines.push(match_row(
                 &m.display_line,
                 &m.display_indices,
-                max_label_width,
-                is_selected,
-                &t,
-            );
-            row_hits.push((
-                Rect::new(area.x, area.y + lines.len() as u16, area.width, 1),
-                i,
+                area.width,
+                i == self.viewport.selected,
             ));
-            lines.push(line);
         }
 
         frame.render_widget(Paragraph::new(lines), area);
         row_hits
-    }
-
-    fn render_search(&self, frame: &mut Frame, area: Rect) {
-        let t = theme::current();
-        let query = self.search.value();
-        let cursor_byte = TextBuffer::char_to_byte(&query, self.search.x());
-        let (before, rest) = query.split_at(cursor_byte);
-        let mut chars = rest.chars();
-        let cursor_char = chars.next().unwrap_or(' ');
-        let after = chars.as_str();
-
-        let line = Line::from(vec![
-            Span::styled(SEARCH_PREFIX, t.tool_dim),
-            Span::styled(before.to_owned(), Style::default()),
-            Span::styled(cursor_char.to_string(), t.cursor),
-            Span::styled(after.to_owned(), Style::default()),
-        ]);
-        frame.render_widget(Paragraph::new(vec![line]), area);
     }
 }
 
@@ -419,11 +342,12 @@ fn pick_display_line(text: &str, indices: &[u32]) -> (String, Vec<u32>) {
     for line in text.lines() {
         let line_char_count = line.chars().count() as u32;
         if first_idx < char_offset + line_char_count {
-            let remapped: Vec<u32> = indices
+            let mut remapped: Vec<u32> = indices
                 .iter()
                 .filter(|&&i| i >= char_offset && i < char_offset + line_char_count)
                 .map(|&i| i - char_offset)
                 .collect();
+            remapped.sort_unstable();
             return (line.to_string(), remapped);
         }
         char_offset += line_char_count + 1;
@@ -432,48 +356,8 @@ fn pick_display_line(text: &str, indices: &[u32]) -> (String, Vec<u32>) {
     (first_line, Vec::new())
 }
 
-fn build_highlighted_line<'a>(
-    text: &str,
-    indices: &[u32],
-    max_width: usize,
-    is_selected: bool,
-    t: &'a theme::Theme,
-) -> Line<'a> {
-    let index_set: std::collections::HashSet<u32> = indices.iter().copied().collect();
-    let base_style = if is_selected { t.item_selected } else { t.item };
-    let match_style = base_style
-        .fg(t.accent.fg.unwrap_or_default())
-        .add_modifier(Modifier::BOLD);
-
-    let mut spans = vec![Span::styled(LABEL_INDENT, base_style)];
-    let mut current_highlighted = false;
-    let mut run = String::new();
-
-    for (char_pos, ch) in text.chars().enumerate().take(max_width) {
-        let is_match = index_set.contains(&(char_pos as u32));
-
-        if is_match != current_highlighted && !run.is_empty() {
-            let style = if current_highlighted {
-                match_style
-            } else {
-                base_style
-            };
-            spans.push(Span::styled(std::mem::take(&mut run), style));
-        }
-        current_highlighted = is_match;
-        run.push(ch);
-    }
-
-    if !run.is_empty() {
-        let style = if current_highlighted {
-            match_style
-        } else {
-            base_style
-        };
-        spans.push(Span::styled(run, style));
-    }
-
-    Line::from(spans)
+fn search_line() -> SearchLine {
+    SearchLine::new(Span::styled(SEARCH_PREFIX, theme::current().tool_dim))
 }
 
 #[cfg(test)]
@@ -499,7 +383,7 @@ mod tests {
             .collect();
         let generation = modal.publication.begin(query.clone());
         modal.publication.commit(generation, query, matches);
-        modal.scroll_offset = count - 1;
+        modal.viewport.offset = count - 1;
         assert_eq!(modal.scroll_line(), saturating_u16(count - 1));
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -512,8 +396,8 @@ mod tests {
         assert_eq!(modal.scrollbar_hit.unwrap().content_len, u16::MAX);
         modal.scroll_to_line(u16::MAX);
         assert_eq!(
-            modal.scroll_offset,
-            usize::from(u16::MAX).min(count - modal.viewport_height)
+            modal.viewport.offset,
+            usize::from(u16::MAX).min(count - modal.viewport.height)
         );
         assert_eq!(modal.matches().len(), count);
     }
@@ -588,17 +472,17 @@ mod tests {
     #[test]
     fn navigation_wraps_around() {
         let mut modal = modal_with_query("item", &["item a", "item b", "item c"]);
-        assert_eq!(modal.selected, 0);
+        assert_eq!(modal.viewport.selected, 0);
 
         modal.handle_key(key_event(KeyCode::Down));
-        assert_eq!(modal.selected, 1);
+        assert_eq!(modal.viewport.selected, 1);
         modal.handle_key(key_event(KeyCode::Down));
-        assert_eq!(modal.selected, 2);
+        assert_eq!(modal.viewport.selected, 2);
         modal.handle_key(key_event(KeyCode::Down));
-        assert_eq!(modal.selected, 0);
+        assert_eq!(modal.viewport.selected, 0);
 
         modal.handle_key(key_event(KeyCode::Up));
-        assert_eq!(modal.selected, 2);
+        assert_eq!(modal.viewport.selected, 2);
     }
 
     #[test]

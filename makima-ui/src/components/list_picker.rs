@@ -13,7 +13,8 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
-use crate::components::modal::{CHROME_LINES, Modal};
+use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
+use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::repaint::Cadence;
 use crate::text_buffer::TextBuffer;
@@ -27,11 +28,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const NO_MATCHES: &str = "No matches";
-const MIN_WIDTH_PERCENT: u16 = 65;
-const MAX_HEIGHT_PERCENT: u16 = 80;
 const SEARCH_ROW: u16 = 1;
-pub(super) const SEARCH_PREFIX_WIDTH: u16 = 2;
 const DETAIL_RIGHT_PAD: u16 = 1;
 const LABEL_PREFIX_WIDTH: usize = 2;
 const DEPTH_INDENT_WIDTH: usize = 2;
@@ -772,7 +769,7 @@ impl<T: PickerItem> ListPicker<T> {
         let Some(s) = self.state.as_mut() else {
             return false;
         };
-        let clicked = click_search_buffer(&mut s.search, s.input_area, pos, SEARCH_PREFIX_WIDTH);
+        let clicked = SearchLine::chevron().click(&mut s.search, s.input_area, pos);
         if clicked {
             self.confirming_delete = None;
         }
@@ -982,8 +979,7 @@ fn render_ready<T: PickerItem>(
     let error_rows = error_text.is_some() as u16;
     let modal = Modal {
         title,
-        width_percent: MIN_WIDTH_PERCENT,
-        max_height_percent: MAX_HEIGHT_PERCENT,
+        size: ModalSize::PICKER,
     };
     let (popup, inner) = modal.render(
         frame,
@@ -1049,7 +1045,7 @@ fn render_ready<T: PickerItem>(
         now,
     );
     s.input_area = search_area;
-    render_search(frame, search_area, &s.search);
+    SearchLine::chevron().render(frame, search_area, &s.search);
 
     if footer_rows > 0 {
         frame.render_widget(Paragraph::new(footer), areas[area_idx]);
@@ -1212,23 +1208,8 @@ fn label_spans(
             prefix_width + truncated.width(),
         );
     };
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(prefix, base)];
-    let mut run = String::new();
-    let mut in_match = false;
-    for (pos, ch) in truncated.chars().enumerate() {
-        let is_match = indices.binary_search(&(pos as u32)).is_ok();
-        if is_match != in_match && !run.is_empty() {
-            spans.push(Span::styled(
-                mem::take(&mut run),
-                if in_match { match_style } else { base },
-            ));
-        }
-        in_match = is_match;
-        run.push(ch);
-    }
-    if !run.is_empty() {
-        spans.push(Span::styled(run, if in_match { match_style } else { base }));
-    }
+    let mut spans = vec![Span::styled(prefix, base)];
+    spans.extend(highlighted_spans(&truncated, indices, base, match_style, usize::MAX).0);
     (spans, prefix_width + truncated.width())
 }
 
@@ -1246,11 +1227,7 @@ fn render_list<T: PickerItem>(
     now: &ClockSample,
 ) -> Vec<(Rect, usize)> {
     if filtered.is_empty() {
-        let line = Line::from(Span::styled(
-            format!("  {NO_MATCHES}"),
-            theme::current().item_desc,
-        ));
-        frame.render_widget(Paragraph::new(vec![line]), area);
+        frame.render_widget(Paragraph::new(no_matches_line()), area);
         return Vec::new();
     }
 
@@ -1452,48 +1429,6 @@ fn render_list<T: PickerItem>(
 
     frame.render_widget(Paragraph::new(lines), area);
     row_hits
-}
-
-pub(super) fn click_search_buffer(
-    search: &mut TextBuffer,
-    area: Rect,
-    pos: Position,
-    prefix_width: u16,
-) -> bool {
-    if !area.contains(pos) {
-        return false;
-    }
-    let column = pos.x.saturating_sub(area.x + prefix_width) as usize;
-    let query = search.value();
-    let mut width = 0;
-    let mut offset = query.len();
-    for (index, ch) in query.char_indices() {
-        width += ch.width().unwrap_or(0);
-        if width > column {
-            offset = index;
-            break;
-        }
-    }
-    search.set_cursor_byte_offset(offset);
-    true
-}
-
-fn render_search(frame: &mut Frame, area: Rect, search: &TextBuffer) {
-    let query = search.value();
-    let cursor_x = search.x();
-    let chars: Vec<char> = query.chars().collect();
-    let before: String = chars[..cursor_x].iter().collect();
-    let cursor_char = chars.get(cursor_x).copied().unwrap_or(' ');
-    let after_start = cursor_x.saturating_add(1).min(chars.len());
-    let after: String = chars[after_start..].iter().collect();
-
-    let line = Line::from(vec![
-        super::chevron_span(),
-        Span::styled(before, Style::default()),
-        Span::styled(cursor_char.to_string(), theme::current().cursor),
-        Span::styled(after, Style::default()),
-    ]);
-    frame.render_widget(Paragraph::new(vec![line]), area);
 }
 
 #[cfg(test)]

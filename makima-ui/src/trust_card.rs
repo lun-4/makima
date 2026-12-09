@@ -16,9 +16,10 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
+use crate::components::modal::{framed_height, panel_block};
 use crate::components::{hint_line, is_ctrl};
 use crate::theme;
 
@@ -35,7 +36,6 @@ const INTERRUPTED_EXIT_CODE: i32 = 130;
 const SELECTED_MARKER: &str = "> ";
 const UNSELECTED_MARKER: &str = "  ";
 const INDENT: &str = "  ";
-const BORDER_LINES: u16 = 2;
 const FALLBACK_WIDTH: u16 = 80;
 
 struct Choice {
@@ -148,20 +148,12 @@ impl TrustCard {
     }
 
     fn height(&self, width: u16) -> u16 {
-        Paragraph::new(self.lines())
-            .wrap(Wrap { trim: false })
-            .line_count(width.saturating_sub(BORDER_LINES)) as u16
-            + BORDER_LINES
+        framed_height(self.lines(), width)
     }
 
     fn view(&self, frame: &mut Frame, area: Rect) {
         let theme = theme::current();
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme.panel_border)
-            .title(TITLE)
-            .title_style(theme.panel_title)
-            .style(Style::new().bg(theme.background));
+        let block = panel_block(TITLE).style(Style::new().bg(theme.background));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         frame.render_widget(

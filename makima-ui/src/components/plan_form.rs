@@ -1,7 +1,7 @@
 use crate::click::{ClickTarget, HitTarget};
-use crate::components::form::{form_height, render_form, selected_prefix};
 use crate::components::hint_line;
 use crate::components::keybindings::key;
+use crate::components::modal::{framed_height, render_form};
 use crate::theme::{self, Theme};
 use crate::wrap::Measure;
 
@@ -203,7 +203,7 @@ impl PlanForm {
 
     pub fn height(&self, width: u16, current_model: &str) -> u16 {
         if self.is_visible() {
-            form_height(self.lines(current_model), width)
+            framed_height(self.lines(current_model), width)
         } else {
             0
         }
@@ -310,7 +310,7 @@ impl PlanForm {
             row = row.saturating_add(rows);
         }
         let t = theme::current();
-        render_form(&t, FORM_LABEL, frame, area, lines, (0, 0));
+        render_form(&t, FORM_LABEL, frame, area, lines);
         hits
     }
 
@@ -431,6 +431,14 @@ pub(super) fn wrapped_key_hits(
         }
     }
     hits
+}
+
+fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, Style) {
+    if is_selected {
+        ("▸ ", t.active)
+    } else {
+        ("  ", Style::new().fg(t.foreground))
+    }
 }
 
 #[cfg(test)]

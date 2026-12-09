@@ -10,7 +10,6 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
 use smol::Task;
-use unicode_width::UnicodeWidthStr;
 
 use makima_config::ModelPolicy;
 use makima_providers::login::{
@@ -22,8 +21,9 @@ use makima_storage::StateDir;
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem, click_search_buffer};
-use crate::components::modal::Modal;
+use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_view::SearchLine;
+use crate::components::modal::{Modal, ModalSize};
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -343,9 +343,7 @@ impl LoginPicker {
         let area = self.input_area;
         match &mut self.step {
             Step::Choice { picker, .. } => picker.click_input(pos),
-            Step::Input { input, .. } => {
-                click_search_buffer(input, area, pos, super::CHEVRON.width() as u16)
-            }
+            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
             _ => false,
         }
     }
@@ -448,8 +446,7 @@ fn placeholder_line(text: &str) -> Line<'static> {
 fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect) {
     let modal = Modal {
         title: TITLE,
-        width_percent: 65,
-        max_height_percent: 45,
+        size: ModalSize::NOTES,
     };
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let (popup, inner) = modal.render(frame, area, height);
@@ -463,22 +460,11 @@ fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rec
 }
 
 fn input_line_with_cursor(input: &TextBuffer, secret: bool) -> Line<'static> {
-    let t = theme::current();
     let value = match secret {
         true => SECRET_MASK.repeat(input.value().chars().count()),
         false => input.value(),
     };
-    let cursor_byte = TextBuffer::char_to_byte(&value, input.x());
-    let (before, rest) = value.split_at(cursor_byte);
-    let mut chars = rest.chars();
-    let cursor_char = chars.next().unwrap_or(' ');
-    let after = chars.as_str();
-    Line::from(vec![
-        super::chevron_span(),
-        Span::raw(before.to_string()),
-        Span::styled(cursor_char.to_string(), t.cursor),
-        Span::raw(after.to_string()),
-    ])
+    SearchLine::chevron().line(&value, input.x())
 }
 
 pub enum LoginPickerAction {
