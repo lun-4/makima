@@ -114,6 +114,7 @@ pub(crate) struct CommandRuntime {
     event_rx: flume::Receiver<CommandEvent>,
     theme_completion: Arc<ThemeArgSource>,
     pub(crate) path_completion: Arc<PathArgSource>,
+    pub(crate) model_completion: Arc<ModelArgSource>,
     _standard_commands: StandardCommands,
 }
 
@@ -147,7 +148,9 @@ impl CommandRuntime {
             &registry,
             custom_commands,
             StandardCompletions {
-                model: Some(model_completion),
+                model: Some(
+                    Arc::clone(&model_completion) as Arc<dyn makima_commands::CommandCompletion>
+                ),
                 theme: Some(Arc::clone(&theme_completion) as Arc<_>),
             },
         )
@@ -160,6 +163,7 @@ impl CommandRuntime {
                 #[cfg(test)]
                 event_rx: event_rx.clone(),
                 path_completion: Arc::new(PathArgSource::new(makima_storage::paths::home())),
+                model_completion,
                 theme_completion,
                 _standard_commands: standard_commands,
             },

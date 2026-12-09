@@ -7,8 +7,8 @@ use makima_commands::{
     ArgumentKind, CommandArguments, CommandId, CommandRegistry, CompletionCandidate,
     CompletionInput, CompletionItem, CompletionItemNavigation, CompletionPolicy,
     CompletionProviders, CompletionResult, CompletionSession, CompletionSnapshot,
-    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, PositionalArgument, QuoteStyle,
-    RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, classify_input,
+    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, PositionalArgument,
+    QuoteStyle, RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, classify_input,
     encode_completion_value, lex_strict, lex_tolerant,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
@@ -671,6 +671,18 @@ impl CommandPalette {
         };
         let arguments = command_args(input);
         let arguments_start = input.len() - arguments.len();
+        let is_model = command.spec().name.as_ref() == MODEL_COMMAND_NAME
+            || (typed
+                && command
+                    .spec()
+                    .arguments
+                    .positional()
+                    .and_then(|schema| {
+                        schema
+                            .get(index)
+                            .or_else(|| schema.last().filter(|argument| argument.variadic))
+                    })
+                    .is_some_and(|argument| argument.kind == ArgumentKind::Model));
         let completion_input = CompletionInput {
             arguments: Arc::from(arguments),
             argument: Arc::from(argument.as_str()),
@@ -678,7 +690,7 @@ impl CommandPalette {
             argument_range: Some(start - arguments_start..end - arguments_start),
             mode: Arc::from(mode),
         }
-        .normalized(command.spec().name.as_ref(), cursor - arguments_start);
+        .normalized(is_model, cursor - arguments_start);
         let Some(range) = completion_input.argument_range.as_ref() else {
             self.cancel_arguments();
             return abandoned;
@@ -3108,6 +3120,83 @@ mod tests {
             argument_visible_rows(3, 20, 20, DEFAULT_AUTOCOMPLETE_HEIGHT),
             3
         );
+    }
+
+    #[test_case("/pickmodel openai/gpt-5{thi", "/pickmodel openai/gpt-5{thinking=high"; "variadic_first")]
+    #[test_case("/picktyped a b openai/gpt-5{thi", "/picktyped a b openai/gpt-5{thinking=high"; "index2")]
+    #[test_case("/picktyped x hello{world openai/gpt", "/picktyped x hello{world openai/gpt-5"; "earlier_brace_ignored")]
+    fn model_kind_brace_completion_inserts_option_only(input: &str, expected: &str) {
+        use crate::components::arg_completion::ModelArgSource;
+        use arc_swap::ArcSwapOption;
+
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        let source = Arc::new(ModelArgSource::new(
+            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
+                "openai/gpt-5".into(),
+            ])))),
+            crate::model_capabilities::test_support::seeded(
+                &[(
+                    "openai/gpt-5",
+                    crate::model_capabilities::test_support::ALL_OPTIONS,
+                )],
+                &[],
+            ),
+        ));
+        let mut variadic = PositionalArgument::optional("model", ArgumentKind::Model);
+        variadic.variadic = true;
+        let mut reg_first = registration("/pickmodel", "Pick model");
+        reg_first.spec.arguments = CommandArguments::Positional(Arc::from([variadic]));
+        reg_first.argument_completions = vec![None];
+        let mut reg_typed = registration("/picktyped", "Pick typed");
+        reg_typed.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("first", ArgumentKind::String),
+            PositionalArgument::required("second", ArgumentKind::String),
+            PositionalArgument::required("model", ArgumentKind::Model),
+        ]));
+        reg_typed.argument_completions = vec![None, None, None];
+        producer.replace(vec![reg_first, reg_typed]).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let defaults = CompletionProviders::default().with(
+            CompletionKind::Model,
+            Arc::clone(&source) as Arc<dyn makima_commands::CommandCompletion>,
+        );
+        let mut palette = CommandPalette::with_defaults(registry, target, defaults, Arc::from(""));
+        palette.sync_arguments(input, input.len(), "insert");
+        let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
+        while palette.pending_arguments.is_some() {
+            let _ = palette.poll_arguments();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let items = palette.argument_match_items();
+        let wanted = expected.rsplit([' ', '{']).next().unwrap_or(expected);
+        let item = items
+            .iter()
+            .find(|item| {
+                item.insertion.as_ref() == "thinking=high"
+                    || item.insertion.as_ref() == wanted
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "thinking=high not offered for {input:?}: items={items:?} kind={:?} range={:?} pending={}",
+                    palette.argument_kind,
+                    palette.argument_range,
+                    palette.pending_arguments.is_some()
+                )
+            });
+        palette.select_for_test(item);
+        let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
+        let CommandAction::Complete { text, cursor } = action else {
+            panic!("expected argument completion");
+        };
+        assert_eq!(text, expected);
+        let inserted = if expected.contains("thinking=high") {
+            "thinking=high"
+        } else {
+            expected.rsplit(' ').next().unwrap()
+        };
+        assert_eq!(cursor, expected.rfind(inserted).unwrap() + inserted.len());
     }
 
     #[test_case("/model openai/gpt-5{thi", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "open_brace")]

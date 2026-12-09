@@ -157,6 +157,15 @@ fn write_theme_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
+        "The input caret uses `cursor` when the terminal has focus and \
+         `cursor_unfocused` when focus is lost. `cursor_unfocused` defaults \
+         to `cursor`, so themes only need it when the two should differ. \
+         Terminals that do not report focus events keep the focused caret. \
+         A theme without a `cursor` entry keeps a reversed caret.\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
         "Theme files can also carry an optional `[completion]` table that \
          recolors the `@` reference popup per candidate kind. Each key takes \
          the same style definition as other UI styles: `fg` and `bg` (a \

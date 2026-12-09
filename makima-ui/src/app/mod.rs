@@ -195,6 +195,10 @@ fn command_palette_defaults(runtime: &CommandRuntime) -> makima_commands::Comple
             makima_commands::CompletionKind::Directory,
             Arc::clone(&runtime.path_completion) as Arc<dyn makima_commands::CommandCompletion>,
         )
+        .with(
+            makima_commands::CompletionKind::Model,
+            Arc::clone(&runtime.model_completion) as Arc<dyn makima_commands::CommandCompletion>,
+        )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

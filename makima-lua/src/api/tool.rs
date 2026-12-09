@@ -72,7 +72,7 @@ const ARGUMENT_HINT_ERR: &str = "register_command: 'argument_hint' must be a str
 const ARGUMENTS_ERR: &str = "register_command: 'arguments' must be an array of argument tables";
 const ARGUMENT_NAME_ERR: &str = "register_command: argument 'name' must be a non-empty string";
 const ARGUMENT_TYPE_ERR: &str =
-    "register_command: argument 'type' must be string, integer, enum, file, or directory";
+    "register_command: argument 'type' must be string, integer, enum, file, directory, or model";
 const ARGUMENT_ENUM_ERR: &str =
     "register_command: enum argument 'choices' must be a non-empty array of strings";
 const ARGUMENT_OPTIONAL_ERR: &str = "register_command: argument 'optional' must be a boolean";
@@ -1026,9 +1026,17 @@ fn allow_is_delegated(
 ///   argument_hint (string)  Optional. Short hint describing the command arguments.
 ///   arguments   (array)    Optional. A dense typed positional schema. Each
 ///                            descriptor has a unique non-empty `name` and a
-///                            `type` of `string`, `integer`, `enum`, `file`, or
-///                            `directory`. Enum descriptors also require a
+///                            `type` of `string`, `integer`, `enum`, `file`,
+///                            `directory`, or `model`. Enum descriptors also require a
 ///                            non-empty `choices` array of distinct strings.
+///                            A `model` value is a string: a model spec with
+///                            optional `key=value` options (trailing tokens on a
+///                            variadic argument, or the brace form
+///                            `spec{key=value,...}`). The handler receives the
+///                            raw string in `opts.values`/`fargs` and parses it
+///                            itself. Trailing options complete only on a
+///                            variadic model argument; the brace form completes
+///                            in any position.
 ///                            `optional` and `variadic` are false by default.
 ///                            A required scalar consumes exactly one value. An
 ///                            optional scalar consumes zero or one value. A
@@ -1068,7 +1076,7 @@ fn allow_is_delegated(
 ///                          keeps inner whitespace and source quotes. For typed
 ///                          commands, `opts.fargs` is the decoded token array
 ///                          and `opts.values` is a name-keyed table. String,
-///                          enum, file, and directory values are strings.
+///                          enum, file, directory, and model values are strings.
 ///                          Integer values are Lua integers. A missing optional
 ///                          scalar is `nil`. A missing optional variadic is an
 ///                          empty array. A variadic value is always an array.
@@ -1085,9 +1093,11 @@ fn allow_is_delegated(
 ///                            or a provider table. A provider table contains exactly
 ///                            one of `items` and `get_items`, and may set `mode` to
 ///                            `"replace"` or `"extend"` (`"replace"` is the default).
-///                            Defaults are enum choices in the core and file or
-///                            directory discovery in the TUI. String and integer
-///                            defaults are empty. Provider callbacks receive the
+///                            Defaults are enum choices in the core, file or
+///                            directory discovery and model specs/options in
+///                            the TUI. String and integer defaults are empty.
+///                            Frontends that supply no model default (headless,
+///                            ACP) offer no model completions. Provider callbacks receive the
 ///                            typed argument name, type, parsed preceding values,
 ///                            and the command completion context. Raw commands do
 ///                            not have argument completion providers.
@@ -2030,6 +2040,7 @@ fn parse_argument_kind(argument: &Table) -> LuaResult<ArgumentKind> {
         "integer" => Ok(ArgumentKind::Integer),
         "file" => Ok(ArgumentKind::File),
         "directory" => Ok(ArgumentKind::Directory),
+        "model" => Ok(ArgumentKind::Model),
         "enum" => {
             let choices: Table = argument
                 .get("choices")
