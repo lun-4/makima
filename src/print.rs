@@ -40,11 +40,13 @@ use makima_lua::orchestration::{
     TrustedTarget,
 };
 use makima_providers::TokenUsage;
+use makima_providers::image_file::{load_file_image, media_type_for};
 use makima_storage::StateDir;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::sessions::{SessionMeta, read_prefs};
 use serde::Serialize;
 use serde_json::Value;
+use tracing::warn;
 
 use crate::cli::Cli;
 use crate::command_attachments;
@@ -66,10 +68,9 @@ fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
     paths
         .iter()
         .map(|path| {
-            let media_type = makima_ui::image::media_type_for(path)
+            let media_type = media_type_for(path)
                 .ok_or_else(|| eyre!("unsupported image type: {}", path.display()))?;
-            makima_ui::image::load_file_image(path, media_type)
-                .map_err(|e| eyre!("failed to load image: {e}"))
+            load_file_image(path, media_type).map_err(|e| eyre!("failed to load image: {e}"))
         })
         .collect()
 }
@@ -370,7 +371,9 @@ fn with_print_session<T>(
             futures_lite::future::zip(
                 manager.suspend(deadline.saturating_duration_since(Instant::now())),
                 async {
-                    let _ = closing.close().await;
+                    if let Err(error) = closing.close().await {
+                        warn!(%error, "print session coordinator close failed");
+                    }
                 },
             )
             .await;
@@ -380,7 +383,9 @@ fn with_print_session<T>(
             Err(panic) => resume_unwind(panic),
         },
     );
-    let _ = smol::block_on(coordinator.close());
+    if let Err(error) = smol::block_on(coordinator.close()) {
+        warn!(%error, "print session coordinator close failed");
+    }
     settled
 }
 

@@ -24,7 +24,6 @@ use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCance
 use makima_agent::command::CustomCommand;
 use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::headless::RootBinding;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
     RootSubmission, WorkCancel,
@@ -40,8 +39,8 @@ use makima_agent::session::recovery::{OpenSessionError, SessionSource, seed_fork
 #[cfg(test)]
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{
-    AnswerKey, AnswerRouter, Durability, FrontendObserver, FrontendServices, OpenRequest,
-    PrepareOptions, ResetSeed, SessionEvent, SessionHandle, SessionSubscription, prepare,
+    AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed,
+    SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
 use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{
@@ -384,8 +383,8 @@ struct SdkServices<'a> {
 }
 
 impl FrontendServices for SdkServices<'_> {
-    fn root_binding(&mut self) -> Option<RootBinding> {
-        self.lua.root_binding()
+    fn extends(&mut self) -> Option<&mut (dyn FrontendServices + Send)> {
+        Some(&mut self.lua)
     }
 
     fn configure<'a>(
@@ -427,10 +426,6 @@ impl FrontendServices for SdkServices<'_> {
             );
             Ok(())
         })
-    }
-
-    fn observe(&mut self, session: &SessionHandle) -> FrontendObserver {
-        self.lua.observe(session)
     }
 }
 
@@ -756,20 +751,13 @@ impl SdkSession {
         let prepared = SdkRuntime::prepare(self, Some(seed))
             .await
             .map_err(sdk_command_error)?;
-        if active_work() {
-            let _ = prepared.close().await;
-            return Err(sdk_command_error(WORK_ACTIVE));
-        }
-        old.handle.manager.wait_settled().await;
-        if let Err(error) = old.handle.drain().await {
-            let _ = prepared.close().await;
-            return Err(sdk_command_error(error));
-        }
-        if let Err(error) = pinned.validate() {
-            let _ = prepared.close().await;
-            return Err(sdk_command_error(error));
-        }
-        let published = (|| -> Result<(), CommandError> {
+        let switched = async {
+            if active_work() {
+                return Err(sdk_command_error(WORK_ACTIVE));
+            }
+            old.handle.manager.wait_settled().await;
+            old.handle.drain().await.map_err(sdk_command_error)?;
+            pinned.validate().map_err(sdk_command_error)?;
             let mut current = self.current.lock_unpoisoned();
             prepared
                 .writer
@@ -784,9 +772,12 @@ impl SdkSession {
             *current = Some(Arc::clone(&prepared));
             prepared.activate(self);
             Ok(())
-        })();
-        if let Err(error) = published {
-            let _ = prepared.close().await;
+        }
+        .await;
+        if let Err(error) = switched {
+            if let Err(close) = prepared.close().await {
+                warn!(error = %close, "failed to close the unused reset runtime");
+            }
             return Err(error);
         }
         self.params.lua_handle.fire_autocmd(
@@ -938,7 +929,9 @@ pub fn run(params: HeadlessParams) -> Result<()> {
     smol::block_on(runtime.close())?;
     drop(runtime);
     drop(session);
-    let _ = writer_thread.join();
+    if writer_thread.join().is_err() {
+        warn!("SDK stdout writer panicked");
+    }
     input_result.and(dispatched).and(finished)
 }
 
@@ -1011,12 +1004,8 @@ fn handle_sdk_message(
             else {
                 return Ok(true);
             };
-            if let Some(ask) = shared.lock_unpoisoned().pending.remove(&ccr.request_id) {
-                let _ = runtime
-                    .handle
-                    .answers
-                    .answer(ask, PermissionAnswer::Deny.encode());
-            }
+            let cancelled = shared.lock_unpoisoned().pending.remove(&ccr.request_id);
+            runtime.handle.answers.refuse_permissions(cancelled);
         }
         InboundMessageType::Unknown(message_type) => {
             warn!("unknown inbound message type: {message_type}")
@@ -1557,9 +1546,7 @@ async fn finish_in_flight(
         shared.input_closed = true;
         mem::take(&mut shared.pending)
     };
-    for ask in unanswered.into_values() {
-        let _ = answers.answer(ask, PermissionAnswer::Deny.encode());
-    }
+    answers.refuse_permissions(unanswered.into_values());
     let until = |done: fn(&Shared) -> bool| async move {
         loop {
             let idle = {
@@ -1995,9 +1982,7 @@ impl EventPump {
                     let mut shared = self.shared.lock_unpoisoned();
                     if shared.input_closed {
                         drop(shared);
-                        let _ = self
-                            .answers
-                            .answer(ask.clone(), PermissionAnswer::Deny.encode());
+                        self.answers.refuse_permissions([ask.clone()]);
                         return Ok(());
                     }
                     shared.pending.insert(req_id.clone(), ask.clone());

@@ -7,6 +7,8 @@ use makima_storage::id::{AgentId, MakimaId};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::permissions::PermissionAnswer;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct AnswerKey {
     agent_id: AgentId,
@@ -44,6 +46,14 @@ impl AnswerRouter {
     pub fn answer(&self, key: AnswerKey, payload: String) -> Result<(), AnswerError> {
         let tx = self.0.lock_unpoisoned().remove(&key).ok_or(AnswerError)?;
         tx.try_send(payload).map_err(|_| AnswerError)
+    }
+
+    /// Denies permission asks the client can no longer answer, such as after
+    /// its input closed. An ask that is already gone needs no answer.
+    pub fn refuse_permissions(&self, keys: impl IntoIterator<Item = AnswerKey>) {
+        for key in keys {
+            let _ = self.answer(key, PermissionAnswer::Deny.encode());
+        }
     }
 }
 

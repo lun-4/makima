@@ -10,6 +10,7 @@ use globset::{Glob, GlobMatcher};
 use makima_agent::tools::grep::GrepParams;
 use makima_agent::tools::offload::OffloadBackend;
 use makima_agent::{GrepFileEntry, GrepLine, GrepMatchGroup};
+use makima_storage::paths::expand_tilde;
 use regex::Regex;
 
 use super::{
@@ -205,7 +206,7 @@ fn create_dir_all(inner: &mut Inner, path: &Path) -> IoResult<()> {
 fn resolve_root(path: Option<&str>) -> Result<PathBuf, FsError> {
     match path {
         Some(p) => {
-            let expanded = super::expand_tilde(p);
+            let expanded = expand_tilde(Path::new(p));
             if expanded.is_absolute() {
                 Ok(expanded)
             } else {

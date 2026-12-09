@@ -34,7 +34,7 @@ const OVERSIZED_PROMPT_BYTES: usize = 300 * 1024;
 
 fn install_expanders(event_loop: &mut EventLoop<'_>) -> makima_lua::PluginHost {
     let host = makima_lua::PluginHost::with_session_provider_preparer(
-        Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+        Arc::clone(makima_agent::tools::ToolRegistry::global()),
         event_loop.ctx.command_runtime.registry.clone(),
         false,
         Arc::new(makima_lua::test_support::InMemoryFs::new()),

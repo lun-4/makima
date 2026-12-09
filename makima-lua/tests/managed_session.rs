@@ -899,7 +899,7 @@ impl Provider for RecordingProvider {
 #[test]
 fn managed_lua_requests_follow_resolved_and_updated_configuration() {
     smol::block_on(async {
-        let registry = Arc::clone(ToolRegistry::global_arc());
+        let registry = Arc::clone(ToolRegistry::global());
         let (first_tx, first_rx) = flume::unbounded();
         let selected_provider: Arc<dyn Provider> =
             Arc::new(RecordingProvider { requests: first_tx });

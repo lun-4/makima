@@ -3,35 +3,26 @@
 //! the process cwd.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::path::Path;
 use std::time::SystemTime;
 
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
+use makima_storage::paths;
 
 const INVALID_GLOB: &str = "invalid glob pattern";
 const NO_HOME: &str = "cannot expand ~: HOME not set";
 
-static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(makima_storage::paths::home);
-
 /// Expands `~` and joins a relative {path} onto {cwd}.
 pub fn resolve_path(path: &str, cwd: &Path) -> Result<String, String> {
-    let expanded = if let Some(rest) = path.strip_prefix("~/") {
-        let home = HOME.as_deref().ok_or(NO_HOME)?;
-        home.join(rest).to_string_lossy().into_owned()
-    } else if path == "~" {
-        let home = HOME.as_deref().ok_or(NO_HOME)?;
-        home.to_string_lossy().into_owned()
-    } else {
-        path.to_string()
-    };
-
-    if Path::new(&expanded).is_relative() {
-        Ok(cwd.join(&expanded).to_string_lossy().into_owned())
-    } else {
-        Ok(expanded)
+    let path = Path::new(path);
+    if path.starts_with("~") && paths::home().is_none() {
+        return Err(NO_HOME.into());
     }
+    Ok(cwd
+        .join(paths::expand_tilde(path))
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// The root a search starts from: {path} resolved, or {cwd} itself.
@@ -49,8 +40,8 @@ pub fn relative_path(path: &str, cwd: &Path) -> String {
     if let Ok(rel) = path_ref.strip_prefix(cwd) {
         return format_rel("", ".", rel);
     }
-    if let Some(home) = HOME.as_deref()
-        && let Ok(rel) = path_ref.strip_prefix(home)
+    if let Some(home) = paths::home()
+        && let Ok(rel) = path_ref.strip_prefix(&home)
     {
         return format_rel("~/", "~", rel);
     }

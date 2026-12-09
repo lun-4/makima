@@ -4,6 +4,7 @@ use std::fs::{OpenOptions, read};
 use std::slice::from_ref;
 
 use flume::Receiver;
+use makima_agent::Envelope;
 use makima_agent::actor::{ActorLifecycle, ActorStatus, TurnResult};
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::compaction::{
@@ -368,7 +369,7 @@ async fn managed_test_session(
         permission,
     });
     let prepared = Arc::clone(&provider);
-    let registry = Arc::clone(makima_agent::tools::ToolRegistry::global_arc());
+    let registry = Arc::clone(makima_agent::tools::ToolRegistry::global());
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
         registry,
@@ -3246,7 +3247,7 @@ fn child_authentication_failure_does_not_fail_parent_prompt() {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let host = PluginHost::with_jit(
-            Arc::clone(ToolRegistry::global_arc()),
+            Arc::clone(ToolRegistry::global()),
             true,
             HostUi::Sink(Box::new(HeadlessUi)),
         )

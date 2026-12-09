@@ -129,6 +129,7 @@ pub fn incremental_canonicalize(path: &Path) -> Option<PathBuf> {
 /// spelling one layer expands and another does not is two names for one file.
 pub fn expand_tilde(path: &Path) -> PathBuf {
     match (path.strip_prefix("~"), home()) {
+        (Ok(rest), Some(home)) if rest.as_os_str().is_empty() => home,
         (Ok(rest), Some(home)) => home.join(rest),
         _ => path.to_path_buf(),
     }

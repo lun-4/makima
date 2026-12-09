@@ -69,7 +69,7 @@ makima.api.register_tool({
 
 fn load_reviewer_host(real_tools: bool) -> (Arc<ToolRegistry>, PluginHost) {
     let reg: Arc<ToolRegistry> = if real_tools {
-        ToolRegistry::global_arc().clone()
+        ToolRegistry::global().clone()
     } else {
         Arc::new(ToolRegistry::new())
     };

@@ -677,19 +677,11 @@ fn append_global_permission(
     let path = global
         .ok_or_else(|| "cannot determine home directory".to_string())?
         .join(PERMISSIONS_FILE);
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = content
-        .parse()
-        .map_err(|e| format!("failed to parse permissions: {e}"))?;
-
-    insert_permission_entry(&mut doc, tool, scope, effect)?;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create config dir: {e}"))?;
-    }
-    makima_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write permissions: {e}"))?;
-    Ok(())
+    let labels = FileLabels {
+        file: "permissions",
+        dir: "config",
+    };
+    append_to_file(&path, &labels, tool, scope, effect)
 }
 
 fn append_project_permission(
@@ -702,21 +694,45 @@ fn append_project_permission(
         return Err(UNTRUSTED_PROJECT_WRITE.to_string());
     }
     let path = project_config.project_file(GatedFile::Permissions);
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    let file = format!("{PROJECT_DIR}/{PERMISSIONS_FILE}");
+    let labels = FileLabels {
+        file: &file,
+        dir: PROJECT_DIR,
+    };
+    append_to_file(&path, &labels, tool, scope, effect)?;
+    project::record_written_file(project_config, PERMISSIONS_FILE);
+    Ok(())
+}
+
+struct FileLabels<'a> {
+    file: &'a str,
+    dir: &'a str,
+}
+
+fn append_to_file(
+    path: &Path,
+    labels: &FileLabels,
+    tool: &ToolKey,
+    scope: Option<&str>,
+    effect: Effect,
+) -> Result<(), String> {
+    let FileLabels { file, dir } = labels;
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("cannot read {file}: {error}")),
+    };
     let mut doc: toml_edit::DocumentMut = content
         .parse()
-        .map_err(|e| format!("failed to parse {PROJECT_DIR}/{PERMISSIONS_FILE}: {e}"))?;
+        .map_err(|e| format!("failed to parse {file}: {e}"))?;
 
     insert_permission_entry(&mut doc, tool, scope, effect)?;
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {PROJECT_DIR} dir: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create {dir} dir: {e}"))?;
     }
-    makima_storage::atomic_write(&path, doc.to_string().as_bytes())
-        .map_err(|e| format!("cannot write {PROJECT_DIR}/{PERMISSIONS_FILE}: {e}"))?;
-    project::record_written_file(project_config, PERMISSIONS_FILE);
-    Ok(())
+    makima_storage::atomic_write(path, doc.to_string().as_bytes())
+        .map_err(|e| format!("cannot write {file}: {e}"))
 }
 
 fn insert_permission_entry(

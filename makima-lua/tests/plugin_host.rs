@@ -5951,7 +5951,7 @@ fn nested_calls_run_deeper_than_the_inflight_cap() {
 
 #[test]
 fn call_tool_resolves_lua_tool_and_reports_unknown() {
-    let reg = Arc::clone(ToolRegistry::global_arc());
+    let reg = Arc::clone(ToolRegistry::global());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source("echo_plugin", ECHO_PLUGIN).unwrap();
     let src = format!(

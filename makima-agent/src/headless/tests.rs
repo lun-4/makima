@@ -711,7 +711,7 @@ fn tui_backend(
         root_context: None,
         modes: Arc::new(ModeRegistry::builtin()),
         subagent_cancels: Arc::default(),
-        registry: Arc::clone(ToolRegistry::global_arc()),
+        registry: Arc::clone(ToolRegistry::global()),
         audience: ToolAudience::MAIN,
         question_mode: QuestionMode::Headless,
         interactive_reauth: false,

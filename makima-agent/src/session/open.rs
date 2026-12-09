@@ -70,28 +70,43 @@ pub enum Durability<'a> {
 
 pub type FrontendObserver = Box<dyn FnMut(&Envelope) + Send>;
 
+/// Every method a frontend does not override forwards to the services it
+/// [`extends`](FrontendServices::extends), or does nothing when it extends none.
 pub trait FrontendServices {
+    fn extends(&mut self) -> Option<&mut (dyn FrontendServices + Send)> {
+        None
+    }
+
     fn configure<'a>(
         &'a mut self,
-        _params: &'a mut InteractiveParams,
-        _continuing_root: bool,
+        params: &'a mut InteractiveParams,
+        continuing_root: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        match self.extends() {
+            Some(base) => base.configure(params, continuing_root),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 
     fn root_binding(&mut self) -> Option<RootBinding> {
-        None
+        self.extends()?.root_binding()
     }
 
     fn bind_root<'a>(
         &'a mut self,
-        _session: &'a SessionHandle,
+        session: &'a SessionHandle,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        match self.extends() {
+            Some(base) => base.bind_root(session),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 
-    fn observe(&mut self, _session: &SessionHandle) -> FrontendObserver {
-        Box::new(|_| {})
+    fn observe(&mut self, session: &SessionHandle) -> FrontendObserver {
+        match self.extends() {
+            Some(base) => base.observe(session),
+            None => Box::new(|_| {}),
+        }
     }
 }
 

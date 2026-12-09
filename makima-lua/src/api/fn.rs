@@ -12,10 +12,11 @@ use makima_agent::shell::{ResolvedShell, command};
 use makima_config::Shell;
 use makima_domain::LockExt;
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_storage::paths::expand_tilde;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 
 use crate::api::env::resolved_shell;
-use crate::api::fs::expand_tilde;
+
 use crate::api::registry::release_keys;
 use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::pair::{Pair, try_pair};
@@ -153,7 +154,7 @@ impl JobStore {
             }
         }
 
-        if let Some(dir) = cwd.as_deref().map(expand_tilde) {
+        if let Some(dir) = cwd.as_deref().map(|dir| expand_tilde(Path::new(dir))) {
             if !dir.is_dir() {
                 return Err(format!("cwd is not a directory: {}", dir.display()));
             }

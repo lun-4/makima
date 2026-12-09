@@ -34,7 +34,7 @@ pub fn run(
     )
     .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(ToolRegistry::global()),
         command_registry.clone(),
         !cli.no_jit,
         HostUi::Sink(Box::new(HeadlessUi)),
