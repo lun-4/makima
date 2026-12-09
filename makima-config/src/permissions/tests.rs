@@ -125,6 +125,28 @@ fn append_permission_rule_writes_to_permissions_file() {
 }
 
 #[test]
+fn append_permission_rule_keeps_unreadable_file() {
+    let dir = TempDir::new().unwrap();
+    let global = global_config_dir(dir.path());
+    fs::create_dir_all(&global).unwrap();
+    let path = global.join(PERMISSIONS_FILE);
+    let not_utf8 = [0xff, 0xfe, 0xfd];
+    fs::write(&path, not_utf8).unwrap();
+
+    let error = append_permission_rule_with_global(
+        &ToolKey::native("bash"),
+        Some("cargo *"),
+        Effect::Allow,
+        &PermissionTarget::Global,
+        Some(global.clone()),
+    )
+    .unwrap_err();
+
+    assert!(error.starts_with("cannot read permissions"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), not_utf8);
+}
+
+#[test]
 fn append_permission_rule_writes_mcp_nested_form() {
     let dir = TempDir::new().unwrap();
     let global = global_config_dir(dir.path());
