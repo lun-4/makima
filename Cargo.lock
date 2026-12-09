@@ -722,7 +722,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cba78a5abb515610e10af297615434b019755b5d7be14e559ff5340dff50c4"
 dependencies = [
  "castaway",
- "get-size2 0.11.1",
+ "get-size2",
  "itoa",
  "ryu",
 ]
@@ -1757,12 +1757,6 @@ dependencies = [
  "quote",
  "syn 3.0.3",
 ]
-
-[[package]]
-name = "get-size2"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "823645bc6404ae2915707777061a47d3a031a9ee0bff51b34ec973df3d8d2990"
 
 [[package]]
 name = "get-size2"
@@ -3009,7 +3003,6 @@ dependencies = [
 name = "makima-interpreter"
 version = "0.6.0"
 dependencies = [
- "get-size2 0.10.1",
  "monty",
  "monty-types",
  "serde_json",
@@ -4853,7 +4846,7 @@ dependencies = [
  "bitflags 2.13.1",
  "char_str",
  "compact_str 0.10.0",
- "get-size2 0.11.1",
+ "get-size2",
  "is-macro",
  "memchr",
  "ruff_python_trivia",
@@ -4899,7 +4892,7 @@ dependencies = [
  "bitflags 2.13.1",
  "bstr",
  "drop_bomb",
- "get-size2 0.11.1",
+ "get-size2",
  "hashbrown 0.17.1",
  "memchr",
  "ruff_python_ast",
@@ -4955,7 +4948,7 @@ version = "0.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb9ffcbeaefe5f3a7bef2c80dbf591a0fa1f9ec22c5ce7bf4f4c2397104e6496"
 dependencies = [
- "get-size2 0.11.1",
+ "get-size2",
 ]
 
 [[package]]

@@ -204,7 +204,6 @@ tree-sitter-json = "0.24"
 tree-sitter-make = "1.1"
 monty = "1"
 monty-types = "1"
-get-size2 = "=0.10.1"
 notify = { version = "9.0.0-rc.2", default-features = false, features = ["flume", "macos_fsevent"] }
 serde-saphyr = { version = "2", default-features = false }
 serde-value = "0.7"
