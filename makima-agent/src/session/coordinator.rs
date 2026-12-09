@@ -35,7 +35,7 @@ use crate::journal::{
 };
 use crate::manager::{AgentRef, ManagerError};
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session::checkpoint::stored_agent_config;
+use crate::session::checkpoint::{CheckpointFailure, stored_agent_config};
 use crate::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, FAST_PENDING_MODEL_OPTION_ID, FreeValueDomain,
     MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionError,
@@ -48,8 +48,6 @@ use crate::{AgentActorHandle, SessionMailbox};
 static DIRECTORY: LazyLock<Mutex<HashMap<MakimaId, DirectoryEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: AtomicU64 = AtomicU64::new(1);
-const ACK_MISMATCH: &str = "checkpoint acknowledgement did not match request";
-const CHECKPOINT_CANCELLED: &str = "checkpoint cancelled";
 const STALE_SNAPSHOT: &str = "session option snapshot changed during validation";
 const PARTICIPANT_CLOSED_MESSAGE: &str =
     "session option participant closed before the catalog decision";
@@ -514,7 +512,7 @@ pub fn publication_claim() -> CheckpointClaim {
         if publication.try_publish() {
             Ok(())
         } else {
-            Err(Arc::from(CHECKPOINT_CANCELLED))
+            Err(Arc::from(CheckpointFailure::Cancelled))
         }
     })
 }
@@ -2040,15 +2038,20 @@ async fn finish_plugin_options(
                 ))
                 .await
                 .map_err(|_| {
-                    SessionOptionError::CallbackFailed(Arc::from(CHECKPOINT_CANCELLED))
+                    SessionOptionError::CallbackFailed(Arc::from(CheckpointFailure::Cancelled))
                 })??;
         }
         let mut publications = invocation
             .race(prepare_catalog_publications(&prepared))
             .await
-            .map_err(|_| SessionOptionError::CallbackFailed(Arc::from(CHECKPOINT_CANCELLED)))??;
+            .map_err(|_| {
+                SessionOptionError::CallbackFailed(Arc::from(CheckpointFailure::Cancelled))
+            })??;
         if !invocation.claim_publication(&publication) {
-            return Err(SessionOptionError::CallbackFailed(Arc::from(CHECKPOINT_CANCELLED)).into());
+            return Err(SessionOptionError::CallbackFailed(Arc::from(
+                CheckpointFailure::Cancelled,
+            ))
+            .into());
         }
         let snapshots = {
             let directory = DIRECTORY.lock_unpoisoned();
@@ -2303,10 +2306,7 @@ async fn verify_ack(
     if ack.session_id == session_id && ack.version == version {
         Ok(())
     } else {
-        Err(CheckpointError::Save {
-            session_id,
-            message: Arc::from(ACK_MISMATCH),
-        })
+        Err(CheckpointFailure::AckMismatch.save(session_id))
     }
 }
 
@@ -2548,7 +2548,7 @@ async fn checkpoint_options_for_actor(
         if let Some(claim) = &original_claim {
             claim(publication)?;
         } else if !publication.try_publish() {
-            return Err(Arc::from(CHECKPOINT_CANCELLED));
+            return Err(Arc::from(CheckpointFailure::Cancelled));
         }
         let mut staged = install.lock_unpoisoned();
         install_options_publication(&mut staged.0, session_id)
@@ -4611,7 +4611,7 @@ pub(crate) mod tests {
                     assert!(!claimed.swap(true, Ordering::SeqCst));
                     assert!(received.same_request(&expected));
                     if !received.try_publish() {
-                        return Err(Arc::from(CHECKPOINT_CANCELLED));
+                        return Err(Arc::from(CheckpointFailure::Cancelled));
                     }
                     Ok(())
                 })
@@ -5328,7 +5328,7 @@ pub(crate) mod tests {
                 if invocation.claim_publication(publication) {
                     Ok(())
                 } else {
-                    Err(Arc::from(CHECKPOINT_CANCELLED))
+                    Err(Arc::from(CheckpointFailure::Cancelled))
                 }
             });
             let operation = smol::spawn({

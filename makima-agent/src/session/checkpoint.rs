@@ -11,15 +11,41 @@ use makima_storage::{
         CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,
         CheckpointRequest, CheckpointWriter,
     },
+    id::MakimaId,
     session_state::StoredAgentConfig,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
 const CONFIG_MODE_UNRESOLVED: &str = "agent mode definition is not resolved";
-const CHECKPOINT_CANCELLED: &str = "checkpoint publication was cancelled";
-const SESSION_MISMATCH: &str = "checkpoint belongs to a different session";
-const HISTORY_MISSING_REVISION: &str = "history checkpoint is missing its revision";
-const HISTORY_MISSING_SNAPSHOT: &str = "history checkpoint is missing its snapshot";
+
+/// Why a checkpoint did not publish. Carried as the message of a storage
+/// `CheckpointError::Save` or a claim error, so the wording is the contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CheckpointFailure {
+    #[error("checkpoint cancelled")]
+    Cancelled,
+    #[error("checkpoint publication was cancelled")]
+    PublicationCancelled,
+    #[error("checkpoint acknowledgement did not match request")]
+    AckMismatch,
+    #[error("checkpoint belongs to a different session")]
+    SessionMismatch,
+}
+
+impl CheckpointFailure {
+    pub fn save(self, session_id: MakimaId) -> CheckpointError {
+        CheckpointError::Save {
+            session_id,
+            message: self.into(),
+        }
+    }
+}
+
+impl From<CheckpointFailure> for Arc<str> {
+    fn from(failure: CheckpointFailure) -> Self {
+        Arc::from(failure.to_string())
+    }
+}
 
 impl From<WriterError> for CheckpointError {
     fn from(error: WriterError) -> Self {
@@ -79,10 +105,7 @@ impl SessionWriter {
         if !cancel.claim_publication_if(&publication, || {
             journal.incarnation(incarnation.agent) == incarnation
         }) {
-            return Err(CheckpointError::Save {
-                session_id: self.session_id(),
-                message: CHECKPOINT_CANCELLED.into(),
-            });
+            return Err(CheckpointFailure::PublicationCancelled.save(self.session_id()));
         }
         prepared.install().map_err(|error| CheckpointError::Save {
             session_id: self.session_id(),
@@ -135,24 +158,9 @@ fn validate_session(
     request: &CheckpointRequest<SessionCheckpoint>,
 ) -> Result<(), CheckpointError> {
     if writer.session_id() != request.session_id {
-        return Err(CheckpointError::Save {
-            session_id: request.session_id,
-            message: SESSION_MISMATCH.into(),
-        });
+        return Err(CheckpointFailure::SessionMismatch.save(request.session_id));
     }
     Ok(())
-}
-
-pub fn validate_checkpoint_history(
-    checkpoint: &SessionCheckpoint,
-    has_history: bool,
-) -> Result<(), &'static str> {
-    match checkpoint.kind {
-        SessionCheckpointKind::Options => Ok(()),
-        SessionCheckpointKind::History if !has_history => Err(HISTORY_MISSING_SNAPSHOT),
-        _ if has_history && checkpoint.history_revision.is_none() => Err(HISTORY_MISSING_REVISION),
-        _ => Ok(()),
-    }
 }
 
 pub fn stored_agent_config(
@@ -177,7 +185,7 @@ pub fn stored_agent_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{CHECKPOINT_CANCELLED, SessionCheckpoint, SessionCheckpointKind, SessionWriter};
+    use super::{CheckpointFailure, SessionCheckpoint, SessionCheckpointKind, SessionWriter};
     use crate::{
         cancel::CancelToken,
         journal::{JournalChange, JournalCommit, SessionJournal},
@@ -251,7 +259,7 @@ mod tests {
             let prepared = Mutex::new(prepared);
             let claim: CheckpointClaim = Arc::new(move |publication| {
                 if !publication.try_publish() {
-                    return Err(CHECKPOINT_CANCELLED.into());
+                    return Err(CheckpointFailure::PublicationCancelled.into());
                 }
                 prepared
                     .lock()
@@ -347,7 +355,7 @@ mod tests {
                         publication
                             .try_publish()
                             .then_some(())
-                            .ok_or_else(|| CHECKPOINT_CANCELLED.into())
+                            .ok_or_else(|| CheckpointFailure::PublicationCancelled.into())
                     }),
                 )
             } else {

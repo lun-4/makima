@@ -25,6 +25,7 @@ mod types;
 mod work;
 pub(crate) use work::{WorkAdmission, WorkLedger, WorkReservation};
 
+use manager_error::ToolRootUnavailable;
 pub use manager_error::{ManagerError, ReactivationError, SubmitError, WakeError};
 pub use types::{
     AgentIncarnation, AgentLimits, AgentMetadata, AgentNodeSnapshot, AgentRef, AgentResidency,
@@ -595,7 +596,7 @@ impl AgentManagerHandle {
         &self,
         agent_id: AgentId,
         f: impl FnOnce(&mut ActorState) -> R,
-    ) -> Result<R, &'static str> {
+    ) -> Result<R, ToolRootUnavailable> {
         self.with_tool_actor(agent_id, |state, _| f(state))
     }
 
@@ -603,29 +604,28 @@ impl AgentManagerHandle {
         &self,
         agent_id: AgentId,
         f: impl FnOnce(&mut ActorState, &AgentActorHandle) -> R,
-    ) -> Result<R, &'static str> {
-        const ROOT_REQUIRED: &str = "tool attachments require a live TUI root";
+    ) -> Result<R, ToolRootUnavailable> {
         if !self.0.tool_attachments.load(Ordering::Acquire) {
-            return Err(ROOT_REQUIRED);
+            return Err(ToolRootUnavailable);
         }
         // Same lock order as root idle reservation. Snapshot/mutation share
         // the actor state lock with close and future retirement fences.
         let graph = self.lock_graph();
         if graph.shutting_down || graph.root_id != Some(agent_id) {
-            return Err(ROOT_REQUIRED);
+            return Err(ToolRootUnavailable);
         }
-        let node = graph.nodes.get(&agent_id).ok_or(ROOT_REQUIRED)?;
+        let node = graph.nodes.get(&agent_id).ok_or(ToolRootUnavailable)?;
         if node.lifecycle != GraphLifecycle::Live {
-            return Err(ROOT_REQUIRED);
+            return Err(ToolRootUnavailable);
         }
-        let actor = node.actor.as_ref().ok_or(ROOT_REQUIRED)?;
+        let actor = node.actor.as_ref().ok_or(ToolRootUnavailable)?;
         let mut state = actor
             .inner
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if state.lifecycle != ActorLifecycle::Open {
-            return Err(ROOT_REQUIRED);
+            return Err(ToolRootUnavailable);
         }
         Ok(f(&mut state, actor))
     }
