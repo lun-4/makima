@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 fn spawn_root_workflow_toggle(
@@ -502,7 +503,7 @@ fn fast_model(id: &str, support: FastSupport) -> Model {
 
 fn model_change(model: Model) -> ConfigChange {
     ConfigChange::Patch(ConfigPatch {
-        model: Some(makima_agent::actor::PreparedModel {
+        model: Some(PreparedProvider {
             provider: Arc::new(StubProvider),
             model,
         }),
@@ -553,11 +554,11 @@ async fn discover_fast_support(
         .reserve_prepared_operation(None)
         .unwrap()
         .commit_when_ready(Some(ConfigChange::Refresh {
-            expected: PreparedModel {
+            expected: PreparedProvider {
                 provider: Arc::clone(&current.provider),
                 model: current.model.clone(),
             },
-            replacement: PreparedModel {
+            replacement: PreparedProvider {
                 provider: Arc::clone(&current.provider),
                 model: fast_model(PENDING_FAST_MODEL, FastSupport::Supported),
             },
@@ -618,11 +619,11 @@ fn model_switch_supersedes_pending_fast_before_stale_discovery() {
         assert!(pending_fast_model(&runtime).is_none());
         let discovered = discovery
             .commit_when_ready(Some(ConfigChange::Refresh {
-                expected: PreparedModel {
+                expected: PreparedProvider {
                     provider: Arc::clone(&original.provider),
                     model: original.model.clone(),
                 },
-                replacement: PreparedModel {
+                replacement: PreparedProvider {
                     provider: Arc::clone(&original.provider),
                     model: fast_model(PENDING_FAST_MODEL, FastSupport::Supported),
                 },
@@ -674,7 +675,7 @@ fn combined_model_thinking_toggle_uses_predecessor_atomically() {
         model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
         let combined = smol::spawn(combined.commit_when_ready(Some(ConfigChange::Patch(
             ConfigPatch {
-                model: Some(makima_agent::actor::PreparedModel {
+                model: Some(PreparedProvider {
                     provider: Arc::new(StubProvider),
                     model,
                 }),
@@ -840,7 +841,7 @@ fn retired_runtime_completion_and_projection_are_ignored() {
             )
             .unwrap()
             .commit_change(ConfigChange::Patch(ConfigPatch {
-                model: Some(makima_agent::actor::PreparedModel {
+                model: Some(PreparedProvider {
                     model: model_named("retired-model"),
                     provider: Arc::new(StubProvider),
                 }),
@@ -909,7 +910,7 @@ fn lua_model_option_updates_actor_policy() {
         });
         reservation
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(makima_agent::actor::PreparedModel {
+                model: Some(PreparedProvider {
                     provider: Arc::new(StubProvider),
                     model: target_model.clone(),
                 }),
@@ -1652,7 +1653,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         let (requests, received) = flume::unbounded();
         let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(requests));
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model: adjusted(model),
                 provider: Arc::clone(&provider),
             })

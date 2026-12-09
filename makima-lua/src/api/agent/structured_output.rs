@@ -127,6 +127,7 @@ impl StructuredOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_agent::SubmitWhen;
 
     #[test]
     fn validates_reports_recovers_and_resets_between_turns() {
@@ -210,10 +211,11 @@ mod tests {
         let (actor, task) =
             AgentActorHandle::spawn(AgentId::generate(), Vec::new(), None, Box::new(Backend));
         let ticket = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new("report".into(), Vec::new()),
                 None,
                 "report".into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let reports = StructuredOutput::compile(json!({"type":"object"})).unwrap();

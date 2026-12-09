@@ -1,6 +1,7 @@
 //! The one sequence every agent config change commits through.
 
 use makima_domain::LockExt;
+use makima_providers::PreparedProvider;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, MutexGuard};
@@ -14,8 +15,7 @@ use thiserror::Error;
 
 use crate::AgentMode;
 use crate::actor::{
-    ConfigChange, ConfigCommit, ConfigPatch, EffectiveAgentConfig, PreparedModel,
-    PreparedOperationTicket,
+    ConfigChange, ConfigCommit, ConfigPatch, EffectiveAgentConfig, PreparedOperationTicket,
 };
 use crate::modes::{self, ModeDef, ModeError, ModeRegistry};
 use crate::session::coordinator::{
@@ -317,7 +317,7 @@ pub async fn prepare_model(
     spec: &str,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
-) -> Result<PreparedModel, ConfigChangeError> {
+) -> Result<PreparedProvider, ConfigChangeError> {
     if !policy.allows(spec) {
         return Err(SessionOptionError::PolicyRejected(spec.into()).into());
     }

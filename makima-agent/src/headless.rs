@@ -1,3 +1,4 @@
+use makima_providers::PreparedProvider;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -18,8 +19,8 @@ use tracing::warn;
 
 use crate::actor::{
     ActorError, ActorHistory, AdmissionPreparation, AgentActorHandle, AgentContextSnapshot,
-    CompactionHandle, ConfigCommit, PreparedModel, PreparedReadiness, TerminalCheckpoint,
-    TurnAdmissionOptions, TurnOrigin, TurnProvenance, run_correlation,
+    CompactionHandle, ConfigCommit, PreparedReadiness, TerminalCheckpoint, TurnAdmissionOptions,
+    TurnOrigin, TurnProvenance, run_correlation,
 };
 use crate::agent::History;
 use crate::agent::compaction::{
@@ -39,7 +40,7 @@ use crate::config_change::{ConfigChangeError, unresolved_model};
 use crate::context::root_context;
 use crate::journal::{JournalChange, JournalCommit, JournalIncarnation, SessionJournal};
 use crate::manager::{
-    ReactivationError, ResidentAgent, ResidentInitialization, ResidentInitializer, SubmitOptions,
+    ReactivationError, ResidentAgent, ResidentInitialization, ResidentInitializer,
 };
 use crate::permissions::{PermissionManager, PermissionSnapshot, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
@@ -431,19 +432,18 @@ impl RootSubmission {
     /// Joins the root's compatible turn in flight, or starts one, and returns
     /// the ticket and presentation of the turn that carries {input}.
     pub fn submit(self, input: AgentInput) -> Result<(TurnTicket, u64), ActorError> {
-        SubmitOptions {
-            presentation: Some(EventSender::new(self.events)),
-            correlation: format!("run:{}", self.run),
-            admission: TurnAdmissionOptions {
+        self.actor.submit_presented(
+            input,
+            Some(EventSender::new(self.events)),
+            format!("run:{}", self.run),
+            TurnAdmissionOptions {
                 provenance: TurnProvenance {
                     origin: TurnOrigin::User,
                     ..Default::default()
                 },
                 ..Default::default()
             },
-            ..Default::default()
-        }
-        .submit_to(&self.actor, input)
+        )
     }
 }
 
@@ -517,8 +517,9 @@ impl InteractiveHandle {
     }
 }
 
-pub type ProviderPreparation =
-    Box<dyn FnOnce(Model) -> BoxFuture<'static, Result<PreparedModel, crate::AgentError>> + Send>;
+pub type ProviderPreparation = Box<
+    dyn FnOnce(Model) -> BoxFuture<'static, Result<PreparedProvider, crate::AgentError>> + Send,
+>;
 
 pub async fn checkpoint_startup_config(
     root: &AgentRef,

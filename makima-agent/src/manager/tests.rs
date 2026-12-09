@@ -1,4 +1,6 @@
+use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
+use makima_providers::PreparedProvider;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -55,8 +57,7 @@ use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
 use crate::{
     ActorBackend, ActorError, AgentEvent, AgentId, AgentInput, AgentMode, BackendResult, CancelMap,
     CancelScope, CancelToken, ConfigChange, ConfigPatch, ControlWork, EventSender, History,
-    PreparedModel, RunLedger, SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome,
-    WorkKind,
+    RunLedger, SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome, WorkKind,
 };
 
 const GRAPH_SUBSCRIBER: u64 = 1;
@@ -338,7 +339,11 @@ fn compaction_result_waits_for_its_settlement_on_disk(settlement: Settlement) {
                 settlement,
                 Settlement::Extracted | Settlement::UnsavedFailure
             );
-        let running = busy.then(|| actor.admit_turn(input(), None, String::new()).unwrap());
+        let running = busy.then(|| {
+            actor
+                .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+                .unwrap()
+        });
         let unsaved = matches!(settlement, Settlement::Unsaved | Settlement::UnsavedFailure);
         if unsaved {
             manager
@@ -1021,11 +1026,12 @@ fn durable_admission_prefix_preserves_user_input() {
         let actor = root.actor().unwrap();
         let root = root.id();
         let turn = actor
-            .admit_turn_with_options(
+            .submit(
                 AgentInput::new(INPUT.into(), Vec::new()),
                 None,
                 String::new(),
                 TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: TurnProvenance {
                         origin: TurnOrigin::User,
                         ..Default::default()
@@ -1074,7 +1080,9 @@ fn generic_terminal_waits_for_writer_receipt_before_end() {
             |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::Turn { .. })),
         );
         manager.journal().bind_writer(writer).unwrap();
-        let ticket = actor.admit_turn(input(), None, String::new()).unwrap();
+        let ticket = actor
+            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+            .unwrap();
         syncing.recv_async().await.unwrap();
         assert!(ticket.peek_result().is_some());
         assert!(ticket.peek().is_none());
@@ -1108,7 +1116,9 @@ fn closed_resident_transcript_uses_journal_before_writer_receipt() {
             .await
             .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor.admit_turn(input(), None, String::new()).unwrap();
+        let ticket = actor
+            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+            .unwrap();
         ticket.wait_result().await;
         graph_quiescence_barrier(&[actor]).await.unwrap();
         let request = crate::actor::TranscriptRequest {
@@ -1179,7 +1189,7 @@ fn held_ticket_observation_checks_manager_and_survives_graph_removal() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         let result = ticket.wait_result().await;
         assert!(matches!(
@@ -1303,7 +1313,9 @@ fn deferred_runtime_does_not_execute_before_activation() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         yield_until(|| actor.inner.policy_changed.total_listeners() > 0).await;
         assert_eq!(actor.snapshot().queued, 1);
         assert!(entered_rx.is_empty());
@@ -1337,7 +1349,9 @@ fn deferred_runtime_drop_settles_admissions() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         drop(start_tx);
         let outcome = futures_lite::future::or(async { Some(ticket.wait().await) }, async {
             smol::Timer::after(HANG_GUARD).await;
@@ -1355,7 +1369,7 @@ fn deferred_runtime_drop_settles_admissions() {
         assert_eq!(actor.snapshot().lifecycle, crate::ActorLifecycle::Closed);
         assert_eq!(actor.outcome(ticket.turn_id()), Some(outcome));
         assert!(matches!(
-            actor.admit_turn(input(), None, CORRELATION.into()),
+            actor.submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into()),
             Err(ActorError::Closed)
         ));
         assert!(entered_rx.is_empty());
@@ -1384,7 +1398,9 @@ fn deferred_runtime_terminal_lifecycle_exits_with_start_sender_retained(shutdown
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         if !shutdown {
             manager.close_subtree(root.id()).unwrap();
         }
@@ -1416,7 +1432,9 @@ fn idle_guard_rejects_popped_work() {
             .unwrap();
         let actor = root.actor().unwrap();
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-        let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         popped.recv_async().await.unwrap();
         assert!(matches!(
             manager.prepare_idle_subtree(root.id()),
@@ -1469,10 +1487,11 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
         let ticket = match work {
             PoppedWork::Admitted => Some(
                 actor
-                    .admit_turn(
+                    .submit(
                         input(),
                         Some(EventSender::new(event_tx)),
                         CORRELATION.into(),
+                        SubmitWhen::Queue.into(),
                     )
                     .unwrap(),
             ),
@@ -1503,7 +1522,11 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
         let (successor_ticket, successor_operation) = match successor {
             MatchingSuccessor::None => (None, None),
             MatchingSuccessor::Admitted => (
-                Some(actor.admit_turn(input(), None, CORRELATION.into()).unwrap()),
+                Some(
+                    actor
+                        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+                        .unwrap(),
+                ),
                 None,
             ),
             MatchingSuccessor::Prepared => {
@@ -1519,7 +1542,9 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
                 (None, Some(operation))
             }
         };
-        let unrelated = actor.admit_turn(input(), None, UNRELATED.into()).unwrap();
+        let unrelated = actor
+            .submit(input(), None, UNRELATED.into(), SubmitWhen::Queue.into())
+            .unwrap();
         manager
             .cancel_correlation(root.id(), CORRELATION, reason)
             .unwrap();
@@ -1574,7 +1599,9 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
         }
         assert!(event_rx.is_empty());
         assert!(Arc::ptr_eq(&identity, &actor.identity()));
-        let reused = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let reused = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(reused.wait().await, TurnOutcome::Completed { .. }));
         assert_eq!(
             entered_rx.recv_async().await.unwrap().turn_id(),
@@ -1625,7 +1652,9 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
         start_tx.send(()).unwrap();
         popped.recv_async().await.unwrap();
         assert_eq!(actor.snapshot().queued, 0);
-        let unrelated = actor.admit_turn(input(), None, UNRELATED.into()).unwrap();
+        let unrelated = actor
+            .submit(input(), None, UNRELATED.into(), SubmitWhen::Queue.into())
+            .unwrap();
         manager
             .cancel_correlation(root.id(), EARLIER, reason)
             .unwrap();
@@ -1657,7 +1686,9 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
         ) {}
         assert!(actor.inner.state.lock().unwrap().processing.is_none());
         for correlation in [EARLIER, LAST] {
-            let reused = actor.admit_turn(input(), None, correlation.into()).unwrap();
+            let reused = actor
+                .submit(input(), None, correlation.into(), SubmitWhen::Queue.into())
+                .unwrap();
             assert!(matches!(reused.wait().await, TurnOutcome::Completed { .. }));
             assert_eq!(
                 entered_rx.recv_async().await.unwrap().turn_id(),
@@ -1688,7 +1719,9 @@ fn queued_only_correlation_cancel_does_not_precancel_later_work() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let cancelled = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let cancelled = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         manager
             .cancel_correlation(root.id(), CORRELATION, crate::TurnCancellationReason::User)
             .unwrap();
@@ -1708,7 +1741,9 @@ fn queued_only_correlation_cancel_does_not_precancel_later_work() {
                 .cancelled_correlations
                 .is_empty()
         );
-        let reused = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let reused = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         start_tx.send(()).unwrap();
         assert!(matches!(reused.wait().await, TurnOutcome::Completed { .. }));
         assert_eq!(
@@ -1741,8 +1776,12 @@ fn idle_guard_permission_for_retired_turn_does_not_hold_actor(permitted_first: b
             .unwrap();
         let actor = root.actor().unwrap();
         let guard = manager.prepare_idle_subtree(root.id()).unwrap();
-        let approved = actor.admit_turn(input(), None, APPROVED.into()).unwrap();
-        let later = actor.admit_turn(input(), None, LATER.into()).unwrap();
+        let approved = actor
+            .submit(input(), None, APPROVED.into(), SubmitWhen::Queue.into())
+            .unwrap();
+        let later = actor
+            .submit(input(), None, LATER.into(), SubmitWhen::Queue.into())
+            .unwrap();
         if permitted_first {
             guard.allow_turn(&approved).unwrap();
             actor.cancel_turn(approved.turn_id()).unwrap();
@@ -1849,7 +1888,7 @@ fn temporary_child_writes_no_journal_records() {
         let child_ticket = child
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = child_current.recv_async().await.unwrap();
         let durable = manager
@@ -1882,7 +1921,7 @@ fn temporary_child_writes_no_journal_records() {
         let grandchild_ticket = grandchild
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         grandchild_current
             .recv_async()
@@ -2006,7 +2045,9 @@ fn idle_guard_reports_closed_actor_as_non_live(managed: bool) {
             .unwrap();
         let actor = root.actor().unwrap();
         let guard = manager.prepare_idle_subtree(root.id()).unwrap();
-        let approved = actor.admit_turn(input(), None, "approved".into()).unwrap();
+        let approved = actor
+            .submit(input(), None, "approved".into(), SubmitWhen::Queue.into())
+            .unwrap();
         if managed {
             manager.close_subtree(root.id()).unwrap();
         } else {
@@ -2099,7 +2140,9 @@ fn idle_acquisition_rejects_turn_awaiting_managed_registration() {
         acquire_release_rx,
     );
     let events = actor.subscribe_events();
-    let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+    let ticket = actor
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+        .unwrap();
     acquire_rx.recv_timeout(HANG_GUARD).unwrap();
     assert!(manager.lock_graph().active_turns.is_empty());
     assert_eq!(actor.snapshot().active_turn, Some(ticket.turn_id()));
@@ -2157,7 +2200,9 @@ fn cancel_cut_prevents_late_managed_registration_before_trigger(
         acquire_tx,
         acquire_release_rx,
     );
-    let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+    let ticket = actor
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+        .unwrap();
     acquire_rx.recv_timeout(HANG_GUARD).unwrap();
     let (cut_tx, cut_rx) = flume::bounded(1);
     let (cut_release_tx, cut_release_rx) = flume::bounded(1);
@@ -2267,7 +2312,9 @@ fn runner_finished_observes_reclaimed_resources_after_gated_close() {
     ))
     .unwrap();
     let actor = child.actor().unwrap();
-    let ticket = actor.admit_turn(input(), None, String::new()).unwrap();
+    let ticket = actor
+        .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+        .unwrap();
     smol::block_on(async {
         running.recv_async().await.unwrap();
         child.close_subtree().unwrap();
@@ -2382,7 +2429,7 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     .unwrap();
     let root_actor = root.actor().unwrap();
     let ticket = root_actor
-        .admit_turn(input(), None, CORRELATION.into())
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
         .unwrap();
     let current = current_rx.recv_timeout(HANG_GUARD).unwrap();
     let root_cancel = cancel_rx.recv_timeout(HANG_GUARD).unwrap();
@@ -2474,7 +2521,7 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     root_gate.release(1);
     smol::block_on(ticket.wait());
     let later = root_actor
-        .admit_turn(input(), None, "later".into())
+        .submit(input(), None, "later".into(), SubmitWhen::Queue.into())
         .unwrap();
     let later_current = current_rx.recv_timeout(HANG_GUARD).unwrap();
     let later_child = smol::block_on(manager.spawn_child(
@@ -2529,7 +2576,11 @@ fn exact_cancel_pop_gap_preserves_same_correlation_successor(
             .unwrap();
         None
     } else {
-        Some(actor.admit_turn(input(), None, CORRELATION.into()).unwrap())
+        Some(
+            actor
+                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+                .unwrap(),
+        )
     };
     popped.recv_timeout(HANG_GUARD).unwrap();
     let target_id = actor.processing_turn_id().unwrap();
@@ -2538,7 +2589,9 @@ fn exact_cancel_pop_gap_preserves_same_correlation_successor(
     assert!(actor.turn_ticket(target_id).is_some());
     assert!(target.peek().is_none());
     assert!(entered_rx.is_empty());
-    let successor = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+    let successor = actor
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+        .unwrap();
     manager
         .cancel_turn(root.id(), target.turn_id(), reason)
         .unwrap();
@@ -2583,7 +2636,9 @@ fn late_exact_cancel_closes_children_of_a_turn_cut_first() {
     ))
     .unwrap();
     let actor = root.actor().unwrap();
-    let ticket = actor.admit_turn(input(), None, "cut".into()).unwrap();
+    let ticket = actor
+        .submit(input(), None, "cut".into(), SubmitWhen::Queue.into())
+        .unwrap();
     let current = entered_rx.recv_timeout(HANG_GUARD).unwrap();
     let child = smol::block_on(manager.spawn_child(
         &current,
@@ -2643,7 +2698,11 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
             .unwrap();
         None
     } else {
-        Some(actor.admit_turn(input(), None, CORRELATION.into()).unwrap())
+        Some(
+            actor
+                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+                .unwrap(),
+        )
     };
     let first_current = entered_rx.recv_timeout(HANG_GUARD).unwrap();
     let captured = actor.processing_turn_id().unwrap();
@@ -2670,7 +2729,11 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
             .unwrap();
         None
     } else {
-        Some(actor.admit_turn(input(), None, CORRELATION.into()).unwrap())
+        Some(
+            actor
+                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+                .unwrap(),
+        )
     };
     let current = entered_rx.recv_timeout(HANG_GUARD).unwrap();
     let successor = successor.unwrap_or_else(|| actor.turn_ticket(current.turn_id()).unwrap());
@@ -2712,7 +2775,7 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
     let child_turn = child
         .actor()
         .unwrap()
-        .admit_turn(input(), None, CORRELATION.into())
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
         .unwrap();
     assert!(matches!(
         smol::block_on(child_turn.wait()),
@@ -2826,7 +2889,9 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let initial = actor.admit_turn(input(), None, "root".into()).unwrap();
+        let initial = actor
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let current = root_rx.recv_async().await.unwrap();
         let child_gate = Gate::new();
         let (child_tx, child_rx) = flume::unbounded();
@@ -2875,14 +2940,20 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
         let queued: Vec<_> = if explicit {
             [FIRST, SECOND]
                 .into_iter()
-                .map(|correlation| actor.admit_turn(input(), None, correlation.into()).unwrap())
+                .map(|correlation| {
+                    actor
+                        .submit(input(), None, correlation.into(), SubmitWhen::Queue.into())
+                        .unwrap()
+                })
                 .collect()
         } else {
             Vec::new()
         };
         let child_actor = child.actor().unwrap();
         child_actor.configure_parent_delivery(true).unwrap();
-        let child_ticket = child_actor.admit_turn(input(), None, CHILD.into()).unwrap();
+        let child_ticket = child_actor
+            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
+            .unwrap();
         child_rx.recv_timeout(HANG_GUARD).unwrap();
         child_gate.release(1);
         assert!(matches!(
@@ -3009,7 +3080,7 @@ fn idle_guard_rejects_busy_child(work: ChildWork) {
     let events = child_actor.subscribe_events();
     let (popped, release) = child_actor.checkpoints().pause(ActorCheckpoint::AfterPop);
     let ticket = child_actor
-        .admit_turn(input(), None, "child".into())
+        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
         .unwrap();
     popped.recv_timeout(HANG_GUARD).unwrap();
     if matches!(work, ChildWork::Running) {
@@ -3378,7 +3449,7 @@ async fn active_root_async(
         .unwrap();
     root.actor()
         .unwrap()
-        .admit_turn(input(), None, "root".into())
+        .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
         .unwrap();
     let current = rx.recv_async().await.unwrap();
     (manager, root, current, gate)
@@ -3573,7 +3644,12 @@ fn nonpersistent_actor_history_fences_old_invocation_and_accepts_new(compact: bo
         let actor = root.actor().unwrap();
         assert!(actor.inner.journal.is_none());
         let ticket = actor
-            .admit_turn(input(), None, "runtime-fence".into())
+            .submit(
+                input(),
+                None,
+                "runtime-fence".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         assert!(!journal.snapshot().state.iter().any(|record| matches!(
@@ -3646,7 +3722,7 @@ fn actor_owned_config_inherits_and_isolates_nodes() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = rx.recv_async().await.unwrap();
         let captured = current.policy_snapshot().unwrap();
@@ -3698,7 +3774,7 @@ fn agent_config_isolation_and_failed_switch() {
         let first_actor = first_root.actor().unwrap();
         let second_actor = second_root.actor().unwrap();
         let first_ticket = first_actor
-            .admit_turn(input(), None, "first".into())
+            .submit(input(), None, "first".into(), SubmitWhen::Queue.into())
             .unwrap();
         let first_turn = rx.recv_async().await.unwrap();
         let child = first_turn
@@ -3711,7 +3787,7 @@ fn agent_config_isolation_and_failed_switch() {
             .await
             .unwrap();
         let second_ticket = second_actor
-            .admit_turn(input(), None, "second".into())
+            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
             .unwrap();
         let second_turn = rx.recv_async().await.unwrap();
         assert!(Arc::ptr_eq(
@@ -3770,7 +3846,7 @@ fn child_spawn_without_parent_policy_fails_closed() {
         .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = smol::block_on(rx.recv_async()).unwrap();
         (manager, root, current, gate)
@@ -3805,7 +3881,7 @@ fn child_configuration_can_change_independently() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = rx.recv_async().await.unwrap();
         let child = current
@@ -3842,7 +3918,7 @@ fn child_configuration_can_change_independently() {
             .unwrap();
         update
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedModel {
+                model: Some(PreparedProvider {
                     provider: Arc::clone(&updated.provider),
                     model: updated.model.clone(),
                 }),
@@ -3894,7 +3970,7 @@ fn child_config_changes_leave_the_new_session_defaults() {
             .reserve_prepared_operation(None)
             .unwrap()
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedModel {
+                model: Some(PreparedProvider {
                     provider: Arc::clone(&switched.provider),
                     model: switched.model.clone(),
                 }),
@@ -3930,7 +4006,9 @@ fn restrictive_parent_delegates_without_broadening_child_mode() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        actor.admit_turn(input(), None, "root".into()).unwrap();
+        actor
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let current = rx.recv_async().await.unwrap();
         let child = current
             .spawn_child(
@@ -3945,7 +4023,7 @@ fn restrictive_parent_delegates_without_broadening_child_mode() {
         assert_eq!(child_actor.effective_config().unwrap().mode, plan_mode);
         assert!(
             child_actor
-                .admit_turn(input(), None, "plan-child".into())
+                .submit(input(), None, "plan-child".into(), SubmitWhen::Queue.into())
                 .is_ok()
         );
         gate.release(1);
@@ -3972,7 +4050,12 @@ fn custom_parent_mode_is_admitted_by_managed_child() {
             .unwrap();
         let actor = root.actor().unwrap();
         actor
-            .admit_turn(input(), None, "root-custom".into())
+            .submit(
+                input(),
+                None,
+                "root-custom".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let current = rx.recv_async().await.unwrap();
         let child = current
@@ -3988,7 +4071,12 @@ fn custom_parent_mode_is_admitted_by_managed_child() {
         assert_eq!(child_actor.effective_config().unwrap().mode, custom_mode);
         assert!(
             child_actor
-                .admit_turn(input(), None, "custom-child".into())
+                .submit(
+                    input(),
+                    None,
+                    "custom-child".into(),
+                    SubmitWhen::Queue.into()
+                )
                 .is_ok()
         );
         gate.release(1);
@@ -4050,7 +4138,7 @@ fn backend_poll_holds_physical_permit_while_suspension_races() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = current_rx.recv_async().await.unwrap();
 
@@ -4463,7 +4551,12 @@ fn child_spawn_inherits_running_turn_cwd_not_later_config() {
             .unwrap();
         let actor = root.actor().unwrap();
         actor
-            .admit_turn(input(), None, original.display().to_string())
+            .submit(
+                input(),
+                None,
+                original.display().to_string(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let current = rx.recv_async().await.unwrap();
         let update = actor.reserve_prepared_operation(None).unwrap();
@@ -4511,7 +4604,7 @@ fn root_and_nested_children_use_one_factory() {
     child
         .actor()
         .unwrap()
-        .admit_turn(input(), None, "child".into())
+        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
         .unwrap();
     let child_turn = smol::block_on(rx.recv_async()).unwrap();
     let grandchild = smol::block_on(manager.spawn_child(
@@ -5372,14 +5465,29 @@ fn suspend_preserves_active_and_queued_root_and_child_admissions(
         let child_actor = child.actor().unwrap();
         let root_active = root_actor.latest_ticket().unwrap();
         let child_active = child_actor
-            .admit_turn(input(), None, "child-active".into())
+            .submit(
+                input(),
+                None,
+                "child-active".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         contexts.recv_async().await.unwrap();
         let root_queued = root_actor
-            .admit_turn(input(), None, "root-queued".into())
+            .submit(
+                input(),
+                None,
+                "root-queued".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let child_queued = child_actor
-            .admit_turn(input(), None, "child-queued".into())
+            .submit(
+                input(),
+                None,
+                "child-queued".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let before = manager.journal().checkpoint_snapshot().unwrap();
         for ticket in [&root_active, &root_queued, &child_active, &child_queued] {
@@ -5432,7 +5540,12 @@ fn suspend_preserves_active_and_queued_root_and_child_admissions(
         assert!(manager.runner_finished(root.id()).unwrap());
         assert!(manager.runner_finished(child.id()).unwrap());
         assert!(matches!(
-            root_actor.admit_turn(input(), None, "after-suspend".into()),
+            root_actor.submit(
+                input(),
+                None,
+                "after-suspend".into(),
+                SubmitWhen::Queue.into()
+            ),
             Err(ActorError::Shutdown)
         ));
         for ticket in [&root_active, &root_queued, &child_active, &child_queued] {
@@ -5483,9 +5596,13 @@ fn shutdown_still_terminalizes_active_and_queued_turns() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let active = actor.admit_turn(input(), None, "active".into()).unwrap();
+        let active = actor
+            .submit(input(), None, "active".into(), SubmitWhen::Queue.into())
+            .unwrap();
         running.recv_async().await.unwrap();
-        let queued = actor.admit_turn(input(), None, "queued".into()).unwrap();
+        let queued = actor
+            .submit(input(), None, "queued".into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         for ticket in [&active, &queued] {
             assert!(matches!(
@@ -5643,7 +5760,7 @@ fn idle_spawn_ignores_active_and_child_limits_but_enforces_depth() {
     child
         .actor()
         .unwrap()
-        .admit_turn(input(), None, "child".into())
+        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
         .unwrap();
     let child_current = smol::block_on(contexts.recv_async()).unwrap();
     let idle = smol::block_on(manager.spawn_child(
@@ -5695,7 +5812,9 @@ fn completed_children_preserve_early_open_actor(task_count: usize, retained_quot
                 .await
                 .unwrap();
             let actor = child.actor().unwrap();
-            let ticket = actor.admit_turn(input(), None, String::new()).unwrap();
+            let ticket = actor
+                .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+                .unwrap();
             assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
             children.push((child, actor.identity()));
             graph_quiescence_barrier(&[actor]).await.unwrap();
@@ -5706,7 +5825,9 @@ fn completed_children_preserve_early_open_actor(task_count: usize, retained_quot
         let (early, identity) = &children[0];
         let actor = early.actor().unwrap();
         assert!(Arc::ptr_eq(identity, &actor.identity()));
-        let ticket = actor.admit_turn(input(), None, String::new()).unwrap();
+        let ticket = actor
+            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         graph_quiescence_barrier(&[actor]).await.unwrap();
         assert!(Arc::ptr_eq(identity, &early.actor().unwrap().identity()));
@@ -5984,7 +6105,7 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         let ticket = child
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "active".into())
+            .submit(input(), None, "active".into(), SubmitWhen::Queue.into())
             .unwrap();
         entered_rx.recv_async().await.unwrap();
 
@@ -6086,10 +6207,11 @@ fn managed_child_cancelled_while_waiting_for_permit_never_enters_backend() {
         let actor = child.actor().unwrap();
         let (event_tx, event_rx) = flume::unbounded();
         let ticket = actor
-            .admit_turn(
+            .submit(
                 input(),
                 Some(EventSender::new(event_tx)),
                 "waiting-for-permit".into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let turn_id = ticket.turn_id();
@@ -6162,12 +6284,12 @@ fn cancel_agent_is_reusable_and_isolates_siblings() {
         let first_ticket = first
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "first".into())
+            .submit(input(), None, "first".into(), SubmitWhen::Queue.into())
             .unwrap();
         let second_ticket = second
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "second".into())
+            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
             .unwrap();
         first_rx.recv_async().await.unwrap();
         second_rx.recv_async().await.unwrap();
@@ -6190,7 +6312,7 @@ fn cancel_agent_is_reusable_and_isolates_siblings() {
         let reused = first
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "reused".into())
+            .submit(input(), None, "reused".into(), SubmitWhen::Queue.into())
             .unwrap();
         first_rx.recv_async().await.unwrap();
         manager.cancel_agent(first.id()).unwrap();
@@ -6238,7 +6360,7 @@ fn cancel_subtree_marks_reserved_descendant_and_preserves_reuse() {
     let ticket = child
         .actor()
         .unwrap()
-        .admit_turn(input(), None, "after-cut".into())
+        .submit(input(), None, "after-cut".into(), SubmitWhen::Queue.into())
         .unwrap();
     assert!(matches!(
         smol::block_on(ticket.wait()),
@@ -6271,9 +6393,13 @@ fn scoped_cancellation_distinguishes_turn_subtree_and_tool_use() {
     ))
     .unwrap();
     let actor = child.actor().unwrap();
-    let active = actor.admit_turn(input(), None, ACTIVE.into()).unwrap();
+    let active = actor
+        .submit(input(), None, ACTIVE.into(), SubmitWhen::Queue.into())
+        .unwrap();
     entering.recv_timeout(HANG_GUARD).unwrap();
-    let queued = actor.admit_turn(input(), None, QUEUED.into()).unwrap();
+    let queued = actor
+        .submit(input(), None, QUEUED.into(), SubmitWhen::Queue.into())
+        .unwrap();
     let tools = Arc::new(CancelMap::new());
     let (startup, initializing) = CancelToken::new();
     let cancellation = SessionCancellation::new(
@@ -6476,7 +6602,12 @@ fn reserved_cancellation_precedes_live_publication() {
             match observing.actor(child_id) {
                 Ok(actor) => {
                     break actor
-                        .admit_turn(input(), None, "after-publication".into())
+                        .submit(
+                            input(),
+                            None,
+                            "after-publication".into(),
+                            SubmitWhen::Queue.into(),
+                        )
                         .unwrap();
                 }
                 Err(ManagerError::NonLiveAgent(id)) if id == child_id => {
@@ -6556,7 +6687,9 @@ fn unauthorized_descendant_wait_does_not_cancel_child_turn() {
             .await
             .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor.admit_turn(input(), None, "child".into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
+            .unwrap();
         child_rx.recv_async().await.unwrap();
         let (wrong_manager, _, wrong_current, wrong_gate) = active_root(AgentLimits::default());
 
@@ -6619,7 +6752,7 @@ fn descendant_wait_rejects_ticket_from_another_actor_without_suspending() {
         let ticket = second
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "second".into())
+            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
             .unwrap();
 
         let error = current
@@ -6683,7 +6816,7 @@ fn real_nested_child_completion_targets_recorded_parent(closed: bool) {
             parent_actor.close();
         }
         let ticket = child_actor
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         ticket.wait().await;
         if closed {
@@ -6768,7 +6901,9 @@ fn real_child_settlement_reports_parent_delivery_overflow() {
         let child_events = actor.subscribe_events();
         let mut pending_turns = Vec::new();
         for _ in 0..crate::actor::MAX_PENDING_DELIVERIES {
-            let ticket = actor.admit_turn(input(), None, CHILD.into()).unwrap();
+            let ticket = actor
+                .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
+                .unwrap();
             ticket.wait().await;
             let event = loop {
                 if let crate::ActorEvent::Delivery(event) =
@@ -6786,7 +6921,9 @@ fn real_child_settlement_reports_parent_delivery_overflow() {
             assert_eq!(parent.snapshot().queued, 0);
             assert!(parent.latest_ticket().is_none());
         }
-        let rejected = actor.admit_turn(input(), None, CHILD.into()).unwrap();
+        let rejected = actor
+            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
+            .unwrap();
         rejected.wait().await;
         let event = loop {
             if let crate::ActorEvent::Delivery(event) = child_events.recv_async().await.unwrap() {
@@ -6857,7 +6994,9 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
             .await
             .unwrap();
         let parent = root.actor().unwrap();
-        let root_ticket = parent.admit_turn(input(), None, "root".into()).unwrap();
+        let root_ticket = parent
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let current = root_rx.recv_async().await.unwrap();
         let events = parent.subscribe_events();
         let child_gate = Gate::new();
@@ -6874,8 +7013,12 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
             .unwrap();
         let child_actor = child.actor().unwrap();
         child_actor.configure_parent_delivery(true).unwrap();
-        let user = parent.admit_turn(input(), None, USER.into()).unwrap();
-        let ticket = child_actor.admit_turn(input(), None, CHILD.into()).unwrap();
+        let user = parent
+            .submit(input(), None, USER.into(), SubmitWhen::Queue.into())
+            .unwrap();
+        let ticket = child_actor
+            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
+            .unwrap();
         let wait = current
             .lease()
             .observe_descendant(&current, child.id(), ticket.clone(), None)
@@ -6944,7 +7087,9 @@ fn managed_observation_waits_for_a_closing_child(exact: bool) {
             .unwrap();
         let actor = child.actor().unwrap();
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-        let ticket = actor.admit_turn(input(), None, "child".into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
+            .unwrap();
         popped.recv_timeout(HANG_GUARD).unwrap();
         child.close_subtree().unwrap();
         assert!(!manager.is_live(child.id()));
@@ -7001,7 +7146,12 @@ fn managed_observation_preserves_child_on_timeout_or_drop(drop_wait: bool) {
             .unwrap();
         let actor = child.actor().unwrap();
         let ticket = actor
-            .admit_turn(input(), None, CHILD_CORRELATION.into())
+            .submit(
+                input(),
+                None,
+                CHILD_CORRELATION.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         child_rx.recv_async().await.unwrap();
         let wait = current
@@ -7077,7 +7227,9 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
             .await
             .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor.admit_turn(input(), None, "child".into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let observe = || {
             current
                 .lease()
@@ -7148,7 +7300,7 @@ fn parent_waiting_for_child_yields_permit() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = root_rx.recv_async().await.unwrap();
         let child_gate = Gate::new();
@@ -7166,7 +7318,7 @@ fn parent_waiting_for_child_yields_permit() {
         let ticket = child
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "child".into())
+            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
             .unwrap();
         let wait = current
             .lease()
@@ -7206,7 +7358,7 @@ fn parent_cancellation_seals_descendant_wait_registration() {
     .unwrap();
     let child_actor = child.actor().unwrap();
     let child_ticket = child_actor
-        .admit_turn(input(), None, "child".into())
+        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
         .unwrap();
     let (registration_entered_tx, registration_entered_rx) = flume::bounded(1);
     let (registration_release_tx, registration_release_rx) = flume::bounded(1);
@@ -7286,7 +7438,7 @@ fn parent_cancellation_while_suspended_retires_wait_and_releases_permit() {
         let root_ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = current_rx.recv_async().await.unwrap();
         let child_gate = Gate::new();
@@ -7304,7 +7456,7 @@ fn parent_cancellation_while_suspended_retires_wait_and_releases_permit() {
         let child_ticket = child
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "child".into())
+            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
             .unwrap();
         let wait = current
             .lease()
@@ -7393,7 +7545,7 @@ fn two_child_waits_share_one_parent_suspension() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = root_rx.recv_async().await.unwrap();
 
@@ -7412,7 +7564,7 @@ fn two_child_waits_share_one_parent_suspension() {
         let first_ticket = first
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "first".into())
+            .submit(input(), None, "first".into(), SubmitWhen::Queue.into())
             .unwrap();
         let first_wait = current
             .lease()
@@ -7435,7 +7587,7 @@ fn two_child_waits_share_one_parent_suspension() {
         let second_ticket = second
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "second".into())
+            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
             .unwrap();
         let second_wait = current
             .lease()
@@ -7499,7 +7651,7 @@ fn shutdown_timeout_reaper_eventually_joins_timed_out_node() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "held".into())
+            .submit(input(), None, "held".into(), SubmitWhen::Queue.into())
             .unwrap();
         entered_rx.recv_async().await.unwrap();
 
@@ -7539,7 +7691,7 @@ fn active_turns_never_exceed_manager_limit() {
             .unwrap();
         root.actor()
             .unwrap()
-            .admit_turn(input(), None, "root".into())
+            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
             .unwrap();
         let current = root_rx.recv_async().await.unwrap();
         let (child_tx, child_rx) = flume::bounded(1);
@@ -7556,7 +7708,7 @@ fn active_turns_never_exceed_manager_limit() {
         child
             .actor()
             .unwrap()
-            .admit_turn(input(), None, "child".into())
+            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
             .unwrap();
         assert!(child_rx.try_recv().is_err());
         gate.release(1);
@@ -7678,7 +7830,7 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
             let ticket = root
                 .actor()
                 .unwrap()
-                .admit_turn(input(), None, JOINER.into())
+                .submit(input(), None, JOINER.into(), SubmitWhen::Queue.into())
                 .unwrap();
             (root, ticket)
         } else {
@@ -7696,7 +7848,7 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
             let root_ticket = root
                 .actor()
                 .unwrap()
-                .admit_turn(input(), None, ROOT.into())
+                .submit(input(), None, ROOT.into(), SubmitWhen::Queue.into())
                 .unwrap();
             let root_turn = root_rx.recv_async().await.unwrap();
             let joiner = manager
@@ -7714,7 +7866,7 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
             let ticket = joiner
                 .actor()
                 .unwrap()
-                .admit_turn(input(), None, JOINER.into())
+                .submit(input(), None, JOINER.into(), SubmitWhen::Queue.into())
                 .unwrap();
             (joiner, ticket)
         };
@@ -7735,10 +7887,14 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
         child_actor
             .configure_parent_delivery(!matches!(case, JoinCase::NonReportingChildOfChild))
             .unwrap();
-        let child_ticket = child_actor.admit_turn(input(), None, CHILD.into()).unwrap();
+        let child_ticket = child_actor
+            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
+            .unwrap();
         let cancelled_successor = matches!(case, JoinCase::CancelledSuccessorOfRunningTurn);
         if cancelled_successor {
-            let successor = child_actor.admit_turn(input(), None, CHILD.into()).unwrap();
+            let successor = child_actor
+                .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
+                .unwrap();
             child_actor.cancel_turn(successor.turn_id()).unwrap();
             assert!(matches!(
                 successor.wait().await,
@@ -7812,7 +7968,9 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let initial = actor.admit_turn(input(), None, String::new()).unwrap();
+        let initial = actor
+            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+            .unwrap();
         root_rx.recv_async().await.unwrap();
         assert!(matches!(root.begin_rewind(), Err(RewindError::Busy)));
         root_gate.release(1);
@@ -7866,7 +8024,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
         let child_actor = child.actor().unwrap();
         child_actor.configure_parent_delivery(false).unwrap();
         let child_ticket = child_actor
-            .admit_turn(input(), None, String::new())
+            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
             .unwrap();
         child_rx.recv_async().await.unwrap();
         let child_before = manager.journal().snapshot().histories[&child.id()].clone();
@@ -7890,7 +8048,9 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
         let report_id = (child.id(), envelope.result.outcome.turn_id());
         let guard = root.begin_rewind().unwrap();
         manager.deliver(root.id(), Arc::clone(&envelope)).unwrap();
-        let queued = actor.admit_turn(input(), None, String::new()).unwrap();
+        let queued = actor
+            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
+            .unwrap();
         actor.runtime_barrier().await.unwrap();
         assert!(root_rx.is_empty());
         assert!(queued.peek().is_none());

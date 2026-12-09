@@ -15,7 +15,7 @@ use super::{ActorError, AgentContextSnapshot, EffectiveAgentConfig};
 impl EffectiveAgentConfig {
     pub fn from_stored(
         stored: &StoredAgentConfig,
-        prepared: PreparedModel,
+        prepared: PreparedProvider,
         (mode, definition): (AgentMode, ModeDef),
     ) -> Result<Self, ActorError> {
         if prepared.model.spec() != stored.model {
@@ -118,11 +118,9 @@ impl ModeCeiling {
     }
 }
 
-pub type PreparedModel = PreparedProvider;
-
 #[derive(Clone, Default)]
 pub struct ConfigPatch {
-    pub model: Option<PreparedModel>,
+    pub model: Option<PreparedProvider>,
     pub thinking: Option<ThinkingConfig>,
     pub toggle_thinking: bool,
     pub fast: Option<bool>,
@@ -158,8 +156,8 @@ pub enum ConfigChange {
     ToggleWorkflow,
     ToggleThinking,
     Refresh {
-        expected: PreparedModel,
-        replacement: PreparedModel,
+        expected: PreparedProvider,
+        replacement: PreparedProvider,
     },
 }
 
@@ -212,11 +210,11 @@ impl ConfigChange {
     ) -> Option<Self> {
         let model = rediscovered_model(providers, &config.model).await?;
         Some(Self::Refresh {
-            expected: PreparedModel {
+            expected: PreparedProvider {
                 provider: Arc::clone(&config.provider),
                 model: config.model.clone(),
             },
-            replacement: PreparedModel {
+            replacement: PreparedProvider {
                 provider: Arc::clone(&config.provider),
                 model,
             },

@@ -18,7 +18,9 @@ use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use makima_agent::CompactionOutcome;
-use makima_agent::actor::{ActorHistory, HistoryChange, PreparedModel};
+use makima_agent::SubmissionPresentation;
+use makima_agent::TurnAdmissionOptions;
+use makima_agent::actor::{ActorHistory, HistoryChange};
 use makima_agent::command::{CommandScope, CustomCommand};
 use makima_agent::headless::{
     FrontendProfile, InteractiveHandle, InteractiveParams, spawn_interactive_with_checkpoint,
@@ -43,6 +45,7 @@ use makima_commands::ModelSelection;
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{BuiltinAction, CommandArgumentItem, HintReader, KeymapReader};
+use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
@@ -517,9 +520,12 @@ fn running_root_app() -> (App, flume::Receiver<AgentInput>) {
             AgentInput::new(RUNNING_TURN_TEXT.into(), Vec::new()),
             None,
             String::new(),
-            makima_agent::actor::TurnAdmissionOptions {
-                already_displayed: true,
-                displayed_presentation: Some(run_id),
+            TurnAdmissionOptions {
+                presentation: SubmissionPresentation {
+                    id: Some(run_id),
+                    already_displayed: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -657,7 +663,7 @@ fn commit_root_model(app: &App, model: Model) {
     commit_root_config(
         app,
         makima_agent::actor::ConfigChange::Patch(makima_agent::actor::ConfigPatch {
-            model: Some(makima_agent::actor::PreparedModel {
+            model: Some(PreparedProvider {
                 provider: cli_tool_ctx(std::env::current_dir().unwrap()).provider,
                 model,
             }),
@@ -1028,7 +1034,7 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
                 },
                 Box::new(|model| {
                     Box::pin(async move {
-                        Ok(PreparedModel {
+                        Ok(PreparedProvider {
                             model,
                             provider: Arc::new(ScriptedProvider),
                         })
@@ -8836,7 +8842,7 @@ fn configure_model_options(
             .unwrap()
             .commit_when_ready(Some(makima_agent::actor::ConfigChange::Patch(
                 makima_agent::actor::ConfigPatch {
-                    model: Some(makima_agent::actor::PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: cli_tool_ctx(std::env::current_dir().unwrap()).provider,
                         model,
                     }),

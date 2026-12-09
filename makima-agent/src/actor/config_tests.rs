@@ -1,3 +1,4 @@
+use crate::SubmitWhen;
 use std::sync::Arc;
 
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
@@ -60,11 +61,21 @@ fn admitted_prompt_dependencies_remain_pinned() {
         }));
         let (actor, task) = spawn(backend);
         let active = actor
-            .admit_turn(input("active"), None, "active".into())
+            .submit(
+                input("active"),
+                None,
+                "active".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         super::until(|| super::turn_popped(&actor)).await;
         let queued = actor
-            .admit_turn(input("queued"), None, "queued".into())
+            .submit(
+                input("queued"),
+                None,
+                "queued".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let barrier = actor.reserve_prepared_operation(None).unwrap();
         assert!(barrier.commit_when_ready(None).await.is_err());
@@ -272,7 +283,7 @@ fn combined_model_options_and_metadata_refresh() {
             .initialize_config(EffectiveAgentConfig::new(policy(false), AgentMode::Build))
             .unwrap();
         let replacement = policy(false);
-        let prepared = crate::PreparedModel {
+        let prepared = PreparedProvider {
             provider: replacement.provider,
             model: replacement.model,
         };
@@ -310,7 +321,7 @@ fn combined_model_options_and_metadata_refresh() {
         let stale = policy(false);
         let unchanged = obsolete
             .commit_when_ready(Some(ConfigChange::Refresh {
-                expected: crate::PreparedModel {
+                expected: PreparedProvider {
                     provider: stale.provider,
                     model: stale.model,
                 },
@@ -338,10 +349,11 @@ fn cancel_during_preparation_terminalizes_once() {
         let (actor, task) = spawn(backend);
         let (events_tx, events_rx) = flume::unbounded();
         let ticket = actor
-            .admit_turn(
+            .submit(
                 input("cancel"),
                 Some(EventSender::new(events_tx)),
                 "cancel".into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         entered_rx.recv_async().await.unwrap();
@@ -1145,7 +1157,9 @@ fn control_waits_for_earlier_preparation(root: bool) {
                 )
                 .unwrap();
         } else {
-            actor.admit_turn(input(WORK), None, WORK.into()).unwrap();
+            actor
+                .submit(input(WORK), None, WORK.into(), SubmitWhen::Queue.into())
+                .unwrap();
         }
         entered_rx.recv_async().await.unwrap();
         actor
@@ -1194,7 +1208,9 @@ fn deferred_control_queue_operations(action: &str) {
             empty_snapshot()
         }));
         let (actor, task) = spawn(backend);
-        let ticket = actor.admit_turn(input(WORK), None, WORK.into()).unwrap();
+        let ticket = actor
+            .submit(input(WORK), None, WORK.into(), SubmitWhen::Queue.into())
+            .unwrap();
         entered_rx.recv_async().await.unwrap();
         let control = || (CONTROL.to_string(), WORK.to_string());
         actor.push_control(control().0, control().1, None).unwrap();
@@ -1273,7 +1289,7 @@ fn acceptance_does_not_run_blocking_preparation_inline(root: bool) {
         } else {
             Some(
                 actor
-                    .admit_turn(input("work"), None, "work".into())
+                    .submit(input("work"), None, "work".into(), SubmitWhen::Queue.into())
                     .unwrap(),
             )
         };
@@ -1318,7 +1334,9 @@ fn submitted_preparation_failure_is_visible_once_and_successors_progress() {
                 crate::actor::TurnAdmissionOptions::default(),
             )
             .unwrap();
-        let next = actor.admit_turn(input(NEXT), None, NEXT.into()).unwrap();
+        let next = actor
+            .submit(input(NEXT), None, NEXT.into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(failed.wait().await, TurnOutcome::Failed { .. }));
         assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
         let mut failed_ends = 0;
@@ -1399,10 +1417,15 @@ fn preparation_panic_releases_successors() {
         }));
         let (actor, task) = spawn(backend);
         let failed = actor
-            .admit_turn(input("panic"), None, "panic".into())
+            .submit(
+                input("panic"),
+                None,
+                "panic".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let next = actor
-            .admit_turn(input("next"), None, "next".into())
+            .submit(input("next"), None, "next".into(), SubmitWhen::Queue.into())
             .unwrap();
         assert!(matches!(failed.wait().await, TurnOutcome::Failed { .. }));
         assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
@@ -1421,7 +1444,12 @@ fn close_settles_fifo() {
             .unwrap();
         let first = actor.reserve_prepared_operation(None).unwrap();
         let turn = actor
-            .admit_turn(input("queued"), None, "queued".into())
+            .submit(
+                input("queued"),
+                None,
+                "queued".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let second = smol::spawn(
             actor
@@ -1540,7 +1568,12 @@ fn cancelled_preparation_does_not_block_successors() {
             .initialize_config(EffectiveAgentConfig::new(policy(false), AgentMode::Build))
             .unwrap();
         let blocked = actor
-            .admit_turn(input("blocked"), None, "blocked".into())
+            .submit(
+                input("blocked"),
+                None,
+                "blocked".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         entered_rx.recv_async().await.unwrap();
         let config = smol::spawn(
@@ -1552,7 +1585,7 @@ fn cancelled_preparation_does_not_block_successors() {
         actor.cancel_turn(blocked.turn_id()).unwrap();
         assert!(config.await.unwrap().config.config.workflow);
         let next = actor
-            .admit_turn(input("next"), None, "next".into())
+            .submit(input("next"), None, "next".into(), SubmitWhen::Queue.into())
             .unwrap();
         successor_rx.recv_async().await.unwrap();
         let owner = actor.inner.state.lock().unwrap().preparing;
@@ -1660,7 +1693,7 @@ fn refresh_queued_behind_a_patch_refreshes_the_patched_model() {
         let patch = actor.reserve_prepared_operation(None).unwrap();
         patch
             .resolve(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(crate::PreparedModel {
+                model: Some(PreparedProvider {
                     provider,
                     model: cold_model(DISCOVERED_MODEL_ID),
                 }),
@@ -1834,7 +1867,7 @@ fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
             .reserve_prepared_operation(None)
             .unwrap()
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(crate::PreparedModel {
+                model: Some(PreparedProvider {
                     provider: Arc::clone(&opening[0]),
                     model: changed_model.clone(),
                 }),

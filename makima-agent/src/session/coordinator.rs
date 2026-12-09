@@ -1,4 +1,5 @@
 use makima_domain::LockExt;
+use makima_providers::PreparedProvider;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -21,7 +22,7 @@ use thiserror::Error;
 
 use crate::actor::{
     ActorError, ConfigChange, ConfigCommit, ConfigPatch, ConfigPublicationGuard,
-    EffectiveAgentConfig, PreparedModel, PreparedOperationTicket, PreparedTransaction,
+    EffectiveAgentConfig, PreparedOperationTicket, PreparedTransaction,
 };
 use crate::cancel::{CancelToken, CancelTrigger, PublicationGuard, PublicationRegistration};
 use crate::config_change::{
@@ -98,7 +99,9 @@ impl PublicationLifetime {
 /// Resolves a spec and prepares its provider without changing host state or
 /// awaiting the actor runner.
 pub type ModelPreparer = Arc<
-    dyn Fn(Arc<str>) -> BoxFuture<'static, Result<PreparedModel, ConfigChangeError>> + Send + Sync,
+    dyn Fn(Arc<str>) -> BoxFuture<'static, Result<PreparedProvider, ConfigChangeError>>
+        + Send
+        + Sync,
 >;
 /// Applies the committed host snapshot synchronously. It must not fail, panic,
 /// acquire the actor lock, or enqueue work on that actor.

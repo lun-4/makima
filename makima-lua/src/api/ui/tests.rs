@@ -1,4 +1,5 @@
 use super::*;
+use makima_agent::SubmitWhen;
 use makima_highlight::StyledSegment;
 use mlua::Lua;
 use test_case::test_case;
@@ -110,7 +111,7 @@ fn delegated_editor_uses_only_its_active_turn(expired: bool) {
         let ticket = manager
             .actor(root.id())
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: "editor".into(),
                     images: Vec::new(),
@@ -119,6 +120,7 @@ fn delegated_editor_uses_only_its_active_turn(expired: bool) {
                 },
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let turn = entered_rx.recv_async().await.unwrap();

@@ -284,6 +284,7 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::SubmitWhen;
     use makima_domain::LockExt;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -601,10 +602,20 @@ mod tests {
                 assert!(open(actor), "every node starts open");
             }
             let active = leaf_actor
-                .admit_turn(turn_input(), None, "active".into())
+                .submit(
+                    turn_input(),
+                    None,
+                    "active".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             let queued = leaf_actor
-                .admit_turn(turn_input(), None, "queued".into())
+                .submit(
+                    turn_input(),
+                    None,
+                    "queued".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             // Cancelling the parent must spare its descendants.
             assert!(parent.cancel().is_ok());

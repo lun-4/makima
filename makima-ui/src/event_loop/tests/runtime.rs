@@ -1,4 +1,6 @@
 use super::*;
+use makima_agent::SubmitWhen;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 const RECOVERY_ACTIVATION_FAILED: &str = "recovery activation failed";
@@ -27,10 +29,11 @@ fn planning_switch_suspends_implementation_without_terminal_results() {
         let actor = manager.actor(root).unwrap();
         let idle = actor.prepare_idle().unwrap();
         actor
-            .admit_turn(
+            .submit(
                 AgentInput::new("queued implementation work".into(), vec![]),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let before = manager.journal().snapshot().fold().unwrap();
@@ -903,7 +906,7 @@ fn owned_existing_runtime_discards_provider_prepared_from_stale_checkpoint(expli
     harness.ctx.as_mut().unwrap().prepare_provider = sync_preparer(move |model| {
         assert!(session_lock::claim(&sessions, &id).unwrap().is_none());
         requested.send(model.spec()).unwrap();
-        Ok(PreparedModel {
+        Ok(PreparedProvider {
             model,
             provider: Arc::new(StubProvider),
         })

@@ -15,7 +15,7 @@ use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
 use makima_agent::test_util::HANG_GUARD;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
-use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, PreparedModel};
+use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
 use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use makima_domain::StoredThinking;
@@ -931,7 +931,7 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
             .reserve_prepared_operation(None)
             .unwrap()
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedModel {
+                model: Some(PreparedProvider {
                     model: Model::from_spec(RESET_MODEL).unwrap(),
                     provider: Arc::new(ResetToolProvider),
                 }),
@@ -1279,7 +1279,7 @@ fn pending_sdk_session() -> PendingSdkSession {
     });
     let handle = headless::spawn_interactive_with_binding(
         idle_params(),
-        Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+        Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         None,
         None,
     );
@@ -2266,9 +2266,7 @@ fn sdk_resume_retains_opted_out_recovery_results_without_reissuing_work() {
             let handle = headless::spawn_interactive_with_binding(
                 params,
                 Box::new(move |model| {
-                    Box::pin(
-                        async move { Ok(makima_agent::actor::PreparedModel { model, provider }) },
-                    )
+                    Box::pin(async move { Ok(PreparedProvider { model, provider }) })
                 }),
                 Some(recovered.session().history_snapshot()),
                 Some(binding),
@@ -2486,7 +2484,9 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
         let recovered_history = recovered.session().history_snapshot();
         let handle = headless::spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(recovered_history.clone()),
             None,
         );
@@ -2882,7 +2882,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         },
         Box::new(move |model| {
             Box::pin(async move {
-                Ok(PreparedModel {
+                Ok(PreparedProvider {
                     model,
                     provider: prepared_provider,
                 })
@@ -2944,7 +2944,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             move |spec: Arc<str>| {
                 let provider = Arc::clone(&provider);
                 let model = sdk_model(&spec);
-                Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
             }
         }),
     ))
@@ -3277,7 +3277,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         services.as_ref(),
         &child_ref,
         ConfigPatch {
-            model: Some(PreparedModel {
+            model: Some(PreparedProvider {
                 model: sdk_model(TARGET_MODEL),
                 provider: Arc::clone(&provider),
             }),
@@ -3529,7 +3529,7 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
         params,
         Box::new(move |model| {
             Box::pin(async move {
-                Ok(PreparedModel {
+                Ok(PreparedProvider {
                     model,
                     provider: prepared_provider,
                 })
@@ -3549,7 +3549,7 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
             Arc::new(move |spec| {
                 let provider = Arc::clone(&provider);
                 Box::pin(async move {
-                    Ok(PreparedModel {
+                    Ok(PreparedProvider {
                         model: Model::from_spec(&spec).unwrap(),
                         provider,
                     })

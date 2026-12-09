@@ -1,3 +1,4 @@
+use crate::SubmitWhen;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -107,10 +108,11 @@ fn clearing_user_work_keeps_child_deliveries() {
             Some(rx),
         );
         let user = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new(String::new(), Vec::new()),
                 None,
                 CORRELATION.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         admit_delivery(&actor.inner, delivery(actor.agent_id())).unwrap();
@@ -137,10 +139,11 @@ fn completion_admission_does_not_allocate_ticket() {
         );
         assert!(actor.latest_ticket().is_none());
         let user = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new(String::new(), Vec::new()),
                 None,
                 CORRELATION.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         assert_eq!(actor.latest_ticket().unwrap().turn_id(), user.turn_id());
@@ -571,10 +574,11 @@ fn deferred_cancel_delivers_result_to_actual_parent() {
         let barrier = child.reserve_prepared_operation(None).unwrap();
         let events = parent.subscribe_events();
         let ticket = child
-            .admit_turn(
+            .submit(
                 delivery(parent.agent_id()).input(),
                 None,
                 CORRELATION.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         child.cancel_turn(ticket.turn_id()).unwrap();
@@ -1267,10 +1271,11 @@ fn nested_continuations_report_once_and_quiesce() {
         let ancestor_events = ancestor.subscribe_events();
         let parent_events = parent.subscribe_events();
         let child_ticket = child
-            .admit_turn(
+            .submit(
                 delivery(parent.agent_id()).input(),
                 None,
                 CORRELATION.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         child.cancel_turn(child_ticket.turn_id()).unwrap();
@@ -1333,10 +1338,11 @@ fn cancelled_parent_resumes_and_reports_upward() {
         let (ancestor, ancestor_task, _ancestor_start) = deferred_actor(&manager, None);
         let (parent, parent_task, _parent_start) = deferred_actor(&manager, Some(&ancestor));
         let original = parent
-            .admit_turn(
+            .submit(
                 delivery(parent.agent_id()).input(),
                 None,
                 CORRELATION.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         parent.cancel_turn(original.turn_id()).unwrap();

@@ -5,8 +5,10 @@
 #[path = "config_tests.rs"]
 mod config_tests;
 
+use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
 use makima_domain::LockExt;
+use makima_providers::PreparedProvider;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -466,7 +468,12 @@ fn work_admission_rejects_before_mutation_and_queued_turns_share_capacity(submit
                     Default::default(),
                 )
             } else {
-                actor.admit_turn(input(CORRELATION), None, CORRELATION.into())
+                actor.submit(
+                    input(CORRELATION),
+                    None,
+                    CORRELATION.into(),
+                    SubmitWhen::Queue.into(),
+                )
             }
         };
         assert!(matches!(admit(), Err(ActorError::WorkAdmission(_))));
@@ -479,7 +486,12 @@ fn work_admission_rejects_before_mutation_and_queued_turns_share_capacity(submit
         drop(held);
         let first = admit().unwrap();
         let second = actor
-            .admit_turn(input(CORRELATION), None, CORRELATION.into())
+            .submit(
+                input(CORRELATION),
+                None,
+                CORRELATION.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert_ne!(first.turn_id(), second.turn_id());
         assert_eq!(ledger.active_agents(), 1);
@@ -796,7 +808,12 @@ fn terminal_checkpoint_holds_exact_wait_settlement_and_runner_exit(fail: bool, s
             Box::new(backend),
         );
         let ticket = actor
-            .admit_turn(input("checkpoint"), None, "checkpoint".into())
+            .submit(
+                input("checkpoint"),
+                None,
+                "checkpoint".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         checkpoint_entered.recv_async().await.unwrap();
         assert!(ticket.peek().is_none());
@@ -1210,12 +1227,22 @@ fn synthetic_settlement_has_unavailable_history_boundary(close: bool) {
         let state = Arc::clone(&backend.state);
         let (actor, task) = spawn(backend);
         let active = actor
-            .admit_turn(input("active"), None, "active".into())
+            .submit(
+                input("active"),
+                None,
+                "active".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         active.output().append_text("partial");
         let settled = actor
-            .admit_turn(input("queued"), None, "queued".into())
+            .submit(
+                input("queued"),
+                None,
+                "queued".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         if close {
             actor.close();
@@ -1256,7 +1283,12 @@ fn setup_failure_settles_without_turn_history(error: Option<&str>) {
             }))];
         let (actor, task) = spawn(backend);
         let ticket = actor
-            .admit_turn(input("setup"), None, "setup".into())
+            .submit(
+                input("setup"),
+                None,
+                "setup".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let TurnOutcome::Failed { failure, .. } = ticket.wait().await else {
             panic!("setup failure must settle as Failed");
@@ -1339,7 +1371,12 @@ fn typed_actor_events_are_ordered_future_only_and_broadcast() {
             ));
         }
         let ticket = actor
-            .admit_turn(input("events"), None, "events".into())
+            .submit(
+                input("events"),
+                None,
+                "events".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         for events in [&first, &second] {
             assert!(
@@ -1423,12 +1460,22 @@ fn idle_admission_frozen_result_and_future_events(close: bool) {
         let events = actor.subscribe_events();
         let other_events = actor.subscribe_events();
         let ticket = actor
-            .admit_turn_if_idle(input("first"), None, "first".into(), None)
+            .submit(
+                input("first"),
+                None,
+                "first".into(),
+                SubmitWhen::Idle.into(),
+            )
             .unwrap();
         let output = ticket.output();
         output.append_text(PARTIAL);
         assert!(matches!(
-            actor.admit_turn_if_idle(input("second"), None, "second".into(), None),
+            actor.submit(
+                input("second"),
+                None,
+                "second".into(),
+                SubmitWhen::Idle.into()
+            ),
             Err(ActorError::Busy)
         ));
         assert!(
@@ -1458,16 +1505,29 @@ fn idle_admission_frozen_result_and_future_events(close: bool) {
         if !close {
             until(|| !actor.has_pending_work()).await;
             assert!(matches!(
-                actor.admit_turn_if_idle(
+                actor.submit(
                     input("stale"),
                     None,
                     "stale".into(),
-                    Some(crate::TurnId::generate())
+                    SubmitWhen::After {
+                        turn: crate::TurnId::generate(),
+                        tool_fence: None
+                    }
+                    .into()
                 ),
                 Err(ActorError::StaleTurn)
             ));
             let second = actor
-                .admit_turn_if_idle(input("next"), None, "next".into(), Some(ticket.turn_id()))
+                .submit(
+                    input("next"),
+                    None,
+                    "next".into(),
+                    SubmitWhen::After {
+                        turn: ticket.turn_id(),
+                        tool_fence: None,
+                    }
+                    .into(),
+                )
                 .unwrap();
             second.wait().await;
             actor.close();
@@ -1572,7 +1632,12 @@ fn default_transcript_excludes_first_active_and_later_active_history() {
             max_bytes: 1024,
         };
         let first = actor
-            .admit_turn(input("first"), None, "first".into())
+            .submit(
+                input("first"),
+                None,
+                "first".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         let empty = actor.transcript(request.clone()).unwrap();
@@ -1584,7 +1649,12 @@ fn default_transcript_excludes_first_active_and_later_active_history() {
         until(|| !actor.has_pending_work()).await;
         gate.opened.store(false, Ordering::Release);
         let second = actor
-            .admit_turn(input("second"), None, "second".into())
+            .submit(
+                input("second"),
+                None,
+                "second".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 2).await;
         let bounded = actor.transcript(request).unwrap();
@@ -1611,13 +1681,15 @@ fn transcript_releases_locks_before_encoding_while_turn_settles() {
             let backend = ScriptedBackend::gated(Arc::clone(&gate));
             let state = Arc::clone(&backend.state);
             let (actor, task) = spawn(backend);
-            let first = actor.admit_turn(input(FIRST), None, FIRST.into()).unwrap();
+            let first = actor
+                .submit(input(FIRST), None, FIRST.into(), SubmitWhen::Queue.into())
+                .unwrap();
             gate.open();
             first.wait().await;
             until(|| !actor.has_pending_work()).await;
             gate.opened.store(false, Ordering::Release);
             let second = actor
-                .admit_turn(input(SECOND), None, SECOND.into())
+                .submit(input(SECOND), None, SECOND.into(), SubmitWhen::Queue.into())
                 .unwrap();
             until(|| state.entered.load(Ordering::SeqCst) == 2).await;
             let epoch = actor.inner.history.load().epoch;
@@ -1678,7 +1750,12 @@ fn terminal_runner_exits_without_requiring_another_wake() {
         let (actor, task) = spawn(ScriptedBackend::new());
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let ticket = actor
-            .admit_turn(input(CORRELATION), None, CORRELATION.into())
+            .submit(
+                input(CORRELATION),
+                None,
+                CORRELATION.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         popped.recv_async().await.unwrap();
         actor.close();
@@ -1758,11 +1835,12 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
         let barrier = actor.reserve_prepared_operation(None).unwrap();
         let constraint_actor = actor.clone();
         let ticket = actor
-            .admit_turn_with_options(
+            .submit(
                 input(CORRELATION),
                 None,
                 CORRELATION.into(),
                 super::TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     policy_constraint: Some(Arc::new(move |config| {
                         let deadline = Instant::now() + HANG_GUARD;
                         while constraint_actor.inner.state.try_lock().is_err() {
@@ -1788,7 +1866,7 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
         barrier
             .commit_when_ready(Some(super::ConfigChange::PatchAndMode {
                 patch: super::ConfigPatch {
-                    model: Some(super::PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::new(PolicyTestProvider),
                         model,
                     }),
@@ -1841,7 +1919,12 @@ fn presentation_counter_is_actor_owned_and_cancel_fences_late_allocation() {
         actor.observe_presentation(9);
         assert_eq!(actor.presentation_id(), 9);
         let ticket = actor
-            .admit_turn(input(CORRELATION), None, CORRELATION.into())
+            .submit(
+                input(CORRELATION),
+                None,
+                CORRELATION.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         // Admission stamps the work with its own presentation, so a later
         // allocation only moves past it rather than reusing the displayed id.
@@ -1878,11 +1961,13 @@ fn retained_results_evict_without_invalidating_held_tickets() {
     smol::block_on(async {
         const TEXT: &str = "retained";
         let (actor, task) = spawn(ScriptedBackend::new());
-        let first = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
+        let first = actor
+            .submit(input(TEXT), None, TEXT.into(), SubmitWhen::Queue.into())
+            .unwrap();
         first.wait().await;
         for _ in 0..MAX_STORED_TURN_RESULTS {
             actor
-                .admit_turn(input(TEXT), None, TEXT.into())
+                .submit(input(TEXT), None, TEXT.into(), SubmitWhen::Queue.into())
                 .unwrap()
                 .wait()
                 .await;
@@ -1913,11 +1998,15 @@ fn default_transcript_ignores_cancelled_queued_turn() {
     smol::block_on(async {
         const TEXT: &str = "terminal history";
         let (actor, task) = spawn(ScriptedBackend::new());
-        let first = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
+        let first = actor
+            .submit(input(TEXT), None, TEXT.into(), SubmitWhen::Queue.into())
+            .unwrap();
         first.wait().await;
         let barrier = actor.reserve_prepared_operation(None).unwrap();
         for _ in 0..=MAX_STORED_TURN_RESULTS {
-            let queued = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
+            let queued = actor
+                .submit(input(TEXT), None, TEXT.into(), SubmitWhen::Queue.into())
+                .unwrap();
             actor.cancel_turn(queued.turn_id()).unwrap();
             queued.wait().await;
         }
@@ -1968,7 +2057,12 @@ fn transcript_exact_boundary_pending_unknown_and_rewrite() {
         let gate = Gate::new();
         let (actor, task) = spawn(ScriptedBackend::gated(Arc::clone(&gate)));
         let ticket = actor
-            .admit_turn(input("first"), None, "first".into())
+            .submit(
+                input("first"),
+                None,
+                "first".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let request = super::TranscriptRequest {
             through_turn: Some(ticket.turn_id()),
@@ -1992,7 +2086,12 @@ fn transcript_exact_boundary_pending_unknown_and_rewrite() {
         assert_eq!(snapshot.total_messages, 1);
         assert_eq!(snapshot.messages[0]["content"][0]["text"], "first");
         let second = actor
-            .admit_turn(input("second"), None, "second".into())
+            .submit(
+                input("second"),
+                None,
+                "second".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         second.wait().await;
         assert_eq!(actor.transcript(request.clone()).unwrap().total_messages, 1);
@@ -2031,11 +2130,11 @@ fn busy_parent_consumes_delivery_without_reordering_config_fifo() {
             .unwrap();
         let events = parent.subscribe_events();
         let active = parent
-            .admit_turn(input(ACTIVE), None, ACTIVE.into())
+            .submit(input(ACTIVE), None, ACTIVE.into(), SubmitWhen::Queue.into())
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         let before = parent
-            .admit_turn(input(BEFORE), None, BEFORE.into())
+            .submit(input(BEFORE), None, BEFORE.into(), SubmitWhen::Queue.into())
             .unwrap();
         let config = parent.reserve_prepared_operation(None).unwrap();
         let source_agent = AgentId::generate();
@@ -2057,7 +2156,9 @@ fn busy_parent_consumes_delivery_without_reordering_config_fifo() {
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
-        let after = parent.admit_turn(input(AFTER), None, AFTER.into()).unwrap();
+        let after = parent
+            .submit(input(AFTER), None, AFTER.into(), SubmitWhen::Queue.into())
+            .unwrap();
         let config = smol::spawn(config.commit_when_ready(Some(fast_change(true))));
         assert_eq!(state.entered.load(Ordering::SeqCst), 1);
         gate.open();
@@ -2120,7 +2221,12 @@ fn parent_delivery_policy_is_creation_time_only() {
             Err(ActorError::Busy)
         ));
         let ticket = actor
-            .admit_turn(input("first"), None, "first".into())
+            .submit(
+                input("first"),
+                None,
+                "first".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         ticket.wait().await;
         assert!(matches!(
@@ -2163,8 +2269,9 @@ fn admission_preparation_does_not_hold_actor_state_lock() {
     }));
     let (handle, task) = spawn(backend);
     let actor = handle.clone();
-    let admission =
-        std::thread::spawn(move || actor.admit_turn(input("work"), None, "work".into()));
+    let admission = std::thread::spawn(move || {
+        actor.submit(input("work"), None, "work".into(), SubmitWhen::Queue.into())
+    });
     entered_rx.recv().unwrap();
     handle.close();
     release_tx.send(()).unwrap();
@@ -2206,16 +2313,22 @@ fn pending_cancellation_publishes_end_before_single_idle(
         let events = handle.subscribe_events();
         let (presentation_tx, presentation) = flume::unbounded();
         let ticket = handle
-            .admit_turn(
+            .submit(
                 input("pending"),
                 Some(EventSender::new(presentation_tx)),
                 "pending".into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         entered_rx.recv_async().await.unwrap();
         let second = clear.then(|| {
             handle
-                .admit_turn(input("second"), None, "second".into())
+                .submit(
+                    input("second"),
+                    None,
+                    "second".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap()
         });
         let stale_rx = handle
@@ -2317,12 +2430,22 @@ fn clearing_pending_work_waits_for_processing_before_idle() {
         let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         assert_eq!(handle.processing_turn_id(), None);
         let active = handle
-            .admit_turn(input("active"), None, "active".into())
+            .submit(
+                input("active"),
+                None,
+                "active".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         popped.recv_async().await.unwrap();
         assert_eq!(handle.processing_turn_id(), Some(active.turn_id()));
         let pending = handle
-            .admit_turn(input("pending"), None, "pending".into())
+            .submit(
+                input("pending"),
+                None,
+                "pending".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert_eq!(handle.clear(), 1);
         assert!(matches!(
@@ -2406,11 +2529,21 @@ fn queued_turn_keeps_admitted_mode_and_tool_binding() {
         }));
         let (handle, task) = spawn(backend);
         let first = handle
-            .admit_turn(input("first"), None, "first".into())
+            .submit(
+                input("first"),
+                None,
+                "first".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| observations.entered.load(Ordering::SeqCst) == 1).await;
         let second = handle
-            .admit_turn(input("second"), None, "second".into())
+            .submit(
+                input("second"),
+                None,
+                "second".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let barrier = handle.reserve_prepared_operation(None).unwrap();
         assert!(barrier.commit_when_ready(None).await.is_err());
@@ -2443,11 +2576,15 @@ fn fifo_order_is_strict() {
         let backend = ScriptedBackend::new();
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
-        let a = handle.admit_turn(input("first"), None, "a".into()).unwrap();
-        let b = handle
-            .admit_turn(input("second"), None, "b".into())
+        let a = handle
+            .submit(input("first"), None, "a".into(), SubmitWhen::Queue.into())
             .unwrap();
-        let c = handle.admit_turn(input("third"), None, "c".into()).unwrap();
+        let b = handle
+            .submit(input("second"), None, "b".into(), SubmitWhen::Queue.into())
+            .unwrap();
+        let c = handle
+            .submit(input("third"), None, "c".into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert_eq!(a.wait().await.turn_id(), a.turn_id());
         assert_eq!(b.wait().await.turn_id(), b.turn_id());
         assert_eq!(c.wait().await.turn_id(), c.turn_id());
@@ -2469,7 +2606,9 @@ fn exact_wait_and_lookup() {
     smol::block_on(async {
         let backend = ScriptedBackend::new();
         let (handle, task) = spawn(backend);
-        let ticket = handle.admit_turn(input("work"), None, "w".into()).unwrap();
+        let ticket = handle
+            .submit(input("work"), None, "w".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let outcome = ticket.wait().await;
         assert_eq!(outcome.turn_id(), ticket.turn_id());
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
@@ -2525,11 +2664,12 @@ fn queued_input_after_failure(hold_input: bool, cancel: bool) {
         let (actor, task) = spawn(backend);
         let admit = |text| {
             actor
-                .admit_turn_with_options(
+                .submit(
                     input(text),
                     None,
                     String::new(),
                     super::TurnAdmissionOptions {
+                        when: SubmitWhen::Queue,
                         provenance: TurnProvenance {
                             origin: TurnOrigin::User,
                             ..Default::default()
@@ -2592,7 +2732,12 @@ fn failed_actor_is_reusable() {
         let (handle, task) = spawn(backend);
         let (sink, delivered) = flume::unbounded();
         let a = handle
-            .admit_turn(input("one"), Some(EventSender::new(sink)), "a".into())
+            .submit(
+                input("one"),
+                Some(EventSender::new(sink)),
+                "a".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         // The actor synthesizes and delivers exactly one Failed outcome,
         // stamped with the admitted work so frontends can fence on it.
@@ -2606,7 +2751,9 @@ fn failed_actor_is_reusable() {
         ));
 
         // Reuse: the second turn succeeds.
-        let b = handle.admit_turn(input("two"), None, "b".into()).unwrap();
+        let b = handle
+            .submit(input("two"), None, "b".into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(b.wait().await, TurnOutcome::Completed { .. }));
         assert_eq!(state.runs.lock().unwrap().len(), 2);
         handle.close();
@@ -2621,17 +2768,23 @@ fn close_drains_queued_turns_and_cancels_active_with_closed_reason() {
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let t1 = handle
-            .admit_turn(input("running"), None, "t1".into())
+            .submit(
+                input("running"),
+                None,
+                "t1".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let t2 = handle
-            .admit_turn(input("queued"), None, "t2".into())
+            .submit(input("queued"), None, "t2".into(), SubmitWhen::Queue.into())
             .unwrap();
         let (tx, rx) = flume::unbounded();
         let t3 = handle
-            .admit_turn(
+            .submit(
                 input("queued-with-sink"),
                 Some(EventSender::new(tx)),
                 "t3".into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
 
@@ -2681,7 +2834,12 @@ fn cancel_all_is_reusable() {
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let t1 = handle
-            .admit_turn(input("running"), None, "t1".into())
+            .submit(
+                input("running"),
+                None,
+                "t1".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         // Status leaves Idle at pop; only the backend entering guarantees
         // t1, not t3, is the run that blocks until cancelled.
@@ -2696,7 +2854,7 @@ fn cancel_all_is_reusable() {
             )
             .unwrap();
         let t2 = handle
-            .admit_turn(input("queued"), None, "t2".into())
+            .submit(input("queued"), None, "t2".into(), SubmitWhen::Queue.into())
             .unwrap();
 
         handle.cancel_existing();
@@ -2727,7 +2885,7 @@ fn cancel_all_is_reusable() {
 
         // The actor stayed open: a new turn runs normally.
         let t3 = handle
-            .admit_turn(input("after"), None, "t3".into())
+            .submit(input("after"), None, "t3".into(), SubmitWhen::Queue.into())
             .unwrap();
         assert!(matches!(t3.wait().await, TurnOutcome::Completed { .. }));
         handle.close();
@@ -2743,7 +2901,12 @@ fn cancel_existing_catches_turn_between_pop_and_active_install() {
         let (handle, task) = spawn(backend);
         let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         let cancelled = handle
-            .admit_turn(input("cancelled"), None, "cancelled".into())
+            .submit(
+                input("cancelled"),
+                None,
+                "cancelled".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
 
         popped.recv_async().await.unwrap();
@@ -2760,7 +2923,12 @@ fn cancel_existing_catches_turn_between_pop_and_active_install() {
         assert_eq!(state.entered.load(Ordering::SeqCst), 0);
 
         let surviving = handle
-            .admit_turn(input("surviving"), None, "surviving".into())
+            .submit(
+                input("surviving"),
+                None,
+                "surviving".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(
             surviving.wait().await,
@@ -2889,7 +3057,12 @@ fn compaction_done_emitted_once_per_path(path: CompactPath, expected: Compaction
         let events = actor.subscribe_events();
         let running = busy.then(|| {
             actor
-                .admit_turn(input(RUNNING), None, RUNNING.into())
+                .submit(
+                    input(RUNNING),
+                    None,
+                    RUNNING.into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap()
         });
         if busy {
@@ -3011,7 +3184,12 @@ fn cancel_turn_catches_exact_turn_between_pop_and_active_install() {
 
         let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         let cancelled = handle
-            .admit_turn(input("cancelled"), None, "same-correlation".into())
+            .submit(
+                input("cancelled"),
+                None,
+                "same-correlation".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let cancelled_id = cancelled.turn_id();
         popped.recv_async().await.unwrap();
@@ -3032,7 +3210,12 @@ fn cancel_turn_catches_exact_turn_between_pop_and_active_install() {
         ));
 
         let surviving = handle
-            .admit_turn(input("surviving"), None, "same-correlation".into())
+            .submit(
+                input("surviving"),
+                None,
+                "same-correlation".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(
             surviving.wait().await,
@@ -3053,11 +3236,21 @@ fn cancel_turn_terminalizes_only_the_queued_exact_ticket() {
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
         let first = handle
-            .admit_turn(input("first"), None, "shared".into())
+            .submit(
+                input("first"),
+                None,
+                "shared".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         let second = handle
-            .admit_turn(input("second"), None, "shared".into())
+            .submit(
+                input("second"),
+                None,
+                "shared".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
 
         handle.cancel_turn(second.turn_id()).unwrap();
@@ -3108,7 +3301,12 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
             .pause(ActorCheckpoint::AfterFinalizationRetire);
         let (tx, rx) = flume::unbounded();
         let ticket = handle
-            .admit_turn(input("work"), Some(EventSender::new(tx)), "work".into())
+            .submit(
+                input("work"),
+                Some(EventSender::new(tx)),
+                "work".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let turn_id = ticket.turn_id();
 
@@ -3165,7 +3363,7 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
             ));
             const NEXT: &str = "next idle turn";
             handle
-                .admit_turn_if_idle(input(NEXT), None, NEXT.into(), None)
+                .submit(input(NEXT), None, NEXT.into(), SubmitWhen::Idle.into())
                 .unwrap()
                 .wait()
                 .await;
@@ -3217,7 +3415,12 @@ fn ui_terminal_observes_sealed_immutable_result(setup_failure: bool, cancel: boo
             }
         });
         let ticket = handle
-            .admit_turn(input("work"), Some(sender), "work".into())
+            .submit(
+                input("work"),
+                Some(sender),
+                "work".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         *observed_ticket.lock().unwrap() = Some(ticket.clone());
         if cancel {
@@ -3239,7 +3442,12 @@ fn entered_run_is_never_emitted_twice() {
         let (handle, task) = spawn(backend);
         let (tx, rx) = flume::unbounded();
         let ticket = handle
-            .admit_turn(input("work"), Some(EventSender::new(tx)), "w".into())
+            .submit(
+                input("work"),
+                Some(EventSender::new(tx)),
+                "w".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         ticket.wait().await;
         assert!(matches!(
@@ -3264,7 +3472,12 @@ fn event_sink_failure_still_retains() {
         let (tx, rx) = flume::unbounded();
         drop(rx); // receiver dropped before admission so delivery fails
         let ticket = handle
-            .admit_turn(input("work"), Some(EventSender::new(tx)), "w".into())
+            .submit(
+                input("work"),
+                Some(EventSender::new(tx)),
+                "w".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let outcome = ticket.wait().await;
         assert!(matches!(outcome, TurnOutcome::Failed { .. }));
@@ -3355,15 +3568,17 @@ fn managed_ticket_journals_origin_once_and_join_adds_no_admission(
             source_turn: Some(TurnId::generate()),
         };
         let options = super::TurnAdmissionOptions {
+            when: if direct {
+                SubmitWhen::Queue
+            } else {
+                SubmitWhen::Join
+            },
             provenance: provenance.clone(),
             ..Default::default()
         };
-        let ticket = if direct {
-            actor.admit_turn_with_options(input(INITIAL), None, INITIAL.into(), options)
-        } else {
-            actor.submit(input(INITIAL), None, INITIAL.into(), options)
-        }
-        .unwrap();
+        let ticket = actor
+            .submit(input(INITIAL), None, INITIAL.into(), options)
+            .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         let expected = [(ticket.turn_id(), StoredTurnOrigin::from(origin))];
         let admitted = admission_scope(&journal, actor.agent_id(), &expected);
@@ -3426,11 +3641,12 @@ fn managed_queued_cancellation_keeps_admission_and_terminal_origin(origin: TurnO
             ..Default::default()
         };
         let ticket = actor
-            .admit_turn_with_options(
+            .submit(
                 input(QUEUED),
                 None,
                 QUEUED.into(),
                 super::TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: provenance.clone(),
                     ..Default::default()
                 },
@@ -3759,11 +3975,12 @@ fn permitted_idle_turn_with_invalid_backend_result_settles_and_releases_actor() 
         let events = handle.subscribe_events();
         let guard = handle.prepare_idle().unwrap();
         let approved = handle
-            .admit_turn_with_options(
+            .submit(
                 input("approved"),
                 None,
                 "approved".into(),
                 super::TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: super::TurnProvenance {
                         origin: super::TurnOrigin::User,
                         ..Default::default()
@@ -3773,7 +3990,12 @@ fn permitted_idle_turn_with_invalid_backend_result_settles_and_releases_actor() 
             )
             .unwrap();
         let later = handle
-            .admit_turn(input("later"), None, "later".into())
+            .submit(
+                input("later"),
+                None,
+                "later".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         guard.allow_turn(&approved).unwrap();
         assert!(matches!(later.wait().await, TurnOutcome::Completed { .. }));
@@ -3798,10 +4020,20 @@ fn permitted_idle_turn_runs_ahead_of_earlier_queued_turn() {
         let (handle, task) = spawn(backend);
         let guard = handle.prepare_idle().unwrap();
         let earlier = handle
-            .admit_turn(input(EARLIER), None, EARLIER.into())
+            .submit(
+                input(EARLIER),
+                None,
+                EARLIER.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let approved = handle
-            .admit_turn(input(APPROVED), None, APPROVED.into())
+            .submit(
+                input(APPROVED),
+                None,
+                APPROVED.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         guard.allow_turn(&approved).unwrap();
         earlier.wait().await;
@@ -3825,7 +4057,12 @@ fn snapshot_queued_excludes_controls_from_pending_work_count() {
         let gate = Gate::new();
         let (handle, task) = spawn(ScriptedBackend::gated(Arc::clone(&gate)));
         let running = handle
-            .admit_turn(input("running"), None, "running".into())
+            .submit(
+                input("running"),
+                None,
+                "running".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| handle.snapshot().status != ActorStatus::Idle).await;
         handle
@@ -3902,7 +4139,7 @@ fn control_settles_after_a_turn_cancelled_while_it_ran() {
             .unwrap();
         popped.recv_async().await.unwrap();
         let queued = handle
-            .admit_turn(input("queued"), None, "q".into())
+            .submit(input("queued"), None, "q".into(), SubmitWhen::Queue.into())
             .unwrap();
         handle.cancel_turn(queued.turn_id()).unwrap();
         assert!(matches!(queued.wait().await, TurnOutcome::Cancelled { .. }));
@@ -3997,7 +4234,9 @@ fn first_reason_wins_across_sources(source: &str) {
         backend.after_cancel = Some(Arc::clone(&gate));
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
-        let ticket = handle.admit_turn(input("work"), None, "w".into()).unwrap();
+        let ticket = handle
+            .submit(input("work"), None, "w".into(), SubmitWhen::Queue.into())
+            .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) > 0).await;
         match source {
             "turn" => handle.cancel_turn(ticket.turn_id()).unwrap(),
@@ -4046,7 +4285,12 @@ fn close_retains_billed_request_after_active_backend_unwinds(shutdown: bool, use
         let (actor, task) = spawn(backend);
         let events = actor.subscribe_events();
         let ticket = actor
-            .admit_turn(input("active"), Some(sender), "active".into())
+            .submit(
+                input("active"),
+                Some(sender),
+                "active".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         assert!(matches!(
@@ -4054,7 +4298,12 @@ fn close_retains_billed_request_after_active_backend_unwinds(shutdown: bool, use
             super::ActorEvent::Start { .. }
         ));
         let queued = actor
-            .admit_turn(input("queued"), None, "queued".into())
+            .submit(
+                input("queued"),
+                None,
+                "queued".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         if user_cancel {
             actor.cancel_turn(ticket.turn_id()).unwrap();
@@ -4079,7 +4328,9 @@ fn close_retains_billed_request_after_active_backend_unwinds(shutdown: bool, use
         assert_eq!(actor.snapshot().lifecycle, lifecycle);
         assert_eq!(actor.snapshot().active_turn, Some(ticket.turn_id()));
         assert_eq!(
-            actor.admit_turn(input("late"), None, "late".into()).err(),
+            actor
+                .submit(input("late"), None, "late".into(), SubmitWhen::Queue.into())
+                .err(),
             Some(error)
         );
         assert!(ticket.peek_result().is_none());
@@ -4175,7 +4426,7 @@ fn close_rejects_new_admissions() {
         let (handle, task) = spawn(backend);
         handle.close();
         assert!(matches!(
-            handle.admit_turn(input("late"), None, "late".into()),
+            handle.submit(input("late"), None, "late".into(), SubmitWhen::Queue.into()),
             Err(ActorError::Closed)
         ));
         assert_eq!(handle.snapshot().lifecycle, ActorLifecycle::Closed);
@@ -4222,12 +4473,16 @@ fn reserved_policy_orders_admissions_and_failed_updates() {
                 AgentMode::Build,
             ))
             .unwrap();
-        let a = handle.admit_turn(input("a"), None, "a".into()).unwrap();
+        let a = handle
+            .submit(input("a"), None, "a".into(), SubmitWhen::Queue.into())
+            .unwrap();
         until(|| turn_popped(&handle)).await;
         let options = handle.reserve_prepared_operation(None).unwrap();
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let next = handle.clone();
-        let b = next.admit_turn(input("b"), None, "b".into()).unwrap();
+        let b = next
+            .submit(input("b"), None, "b".into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(handle.effective_config().is_some_and(|p| !p.fast));
         let options = smol::spawn(options.commit_when_ready(Some(fast_change(true))));
         let reservation = smol::spawn(
@@ -4261,7 +4516,9 @@ fn reserved_policy_orders_admissions_and_failed_updates() {
         );
 
         let failed = handle.reserve_prepared_operation(None).unwrap();
-        let c = handle.admit_turn(input("c"), None, "c".into()).unwrap();
+        let c = handle
+            .submit(input("c"), None, "c".into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(
             failed
                 .commit_when_ready(Some(super::ConfigChange::Patch(super::ConfigPatch {
@@ -4352,7 +4609,12 @@ fn overlapping_reservations_commit_fifo_and_cancel_preserves_pending_policy() {
             );
         assert!(!handle.effective_config().unwrap().fast);
         let after = handle
-            .admit_turn(input("after"), None, "after".into())
+            .submit(
+                input("after"),
+                None,
+                "after".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         first
             .commit_when_ready(Some(fast_change(true)))
@@ -4370,7 +4632,12 @@ fn overlapping_reservations_commit_fifo_and_cancel_preserves_pending_policy() {
         );
         let pending = handle.reserve_prepared_operation(None).unwrap();
         let cancelled = handle
-            .admit_turn(input("cancelled"), None, "cancelled".into())
+            .submit(
+                input("cancelled"),
+                None,
+                "cancelled".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         handle.cancel_existing();
         pending
@@ -4382,7 +4649,12 @@ fn overlapping_reservations_commit_fifo_and_cancel_preserves_pending_policy() {
             TurnOutcome::Cancelled { .. }
         ));
         let after_cancel = handle
-            .admit_turn(input("cancelled"), None, "cancelled".into())
+            .submit(
+                input("cancelled"),
+                None,
+                "cancelled".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert_eq!(after_cancel.wait().await.agent_id(), handle.agent_id());
         handle.close();
@@ -4410,7 +4682,12 @@ fn cancel_all_preserves_config_changes() {
             pending.commit_when_ready(Some(fast_change(true))).await
         });
         let deferred = handle
-            .admit_turn(input("deferred"), None, "deferred".into())
+            .submit(
+                input("deferred"),
+                None,
+                "deferred".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
 
         handle.cancel_existing();
@@ -4425,7 +4702,7 @@ fn cancel_all_preserves_config_changes() {
         assert!(handle.effective_config().is_some_and(|policy| policy.fast));
 
         let next = handle
-            .admit_turn(input("next"), None, "next".into())
+            .submit(input("next"), None, "next".into(), SubmitWhen::Queue.into())
             .unwrap();
         next.wait().await;
         assert_eq!(
@@ -4450,9 +4727,13 @@ fn admissions_between_setters_keep_their_fifo_policy() {
             ))
             .unwrap();
         let first = handle.reserve_prepared_operation(None).unwrap();
-        let b = handle.admit_turn(input("b"), None, "b".into()).unwrap();
+        let b = handle
+            .submit(input("b"), None, "b".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let second = handle.reserve_prepared_operation(None).unwrap();
-        let c = handle.admit_turn(input("c"), None, "c".into()).unwrap();
+        let c = handle
+            .submit(input("c"), None, "c".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let second = smol::spawn(second.commit_when_ready(Some(fast_change(false))));
         assert!(b.peek().is_none());
         first
@@ -4484,9 +4765,13 @@ fn first_setter_releases_b_while_second_still_blocks_c() {
             ))
             .unwrap();
         let first = handle.reserve_prepared_operation(None).unwrap();
-        let b = handle.admit_turn(input("b"), None, "b".into()).unwrap();
+        let b = handle
+            .submit(input("b"), None, "b".into(), SubmitWhen::Queue.into())
+            .unwrap();
         let second = handle.reserve_prepared_operation(None).unwrap();
-        let c = handle.admit_turn(input("c"), None, "c".into()).unwrap();
+        let c = handle
+            .submit(input("c"), None, "c".into(), SubmitWhen::Queue.into())
+            .unwrap();
         first
             .commit_when_ready(Some(fast_change(true)))
             .await
@@ -4517,10 +4802,20 @@ fn deferred_work_projects_and_removes_without_orphan_tickets() {
         let (handle, task) = spawn(ScriptedBackend::new());
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let removed = handle
-            .admit_turn(input("removed"), None, "removed".into())
+            .submit(
+                input("removed"),
+                None,
+                "removed".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let cleared = handle
-            .admit_turn(input("cleared"), None, "cleared".into())
+            .submit(
+                input("cleared"),
+                None,
+                "cleared".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         handle
             .submit(
@@ -4691,7 +4986,12 @@ fn targeted_cancel_settles_deferred_turn_before_policy_commit() {
             .unwrap();
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let cancelled = handle
-            .admit_turn(input("cancelled"), None, "cancelled".into())
+            .submit(
+                input("cancelled"),
+                None,
+                "cancelled".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         handle.cancel_turn(cancelled.turn_id()).unwrap();
         assert!(matches!(
@@ -4723,7 +5023,12 @@ fn precancelled_deferred_turn_is_cancelled_after_policy_commit() {
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         handle.cancel_correlation("deferred", TurnCancellationReason::User);
         let ticket = handle
-            .admit_turn(input("cancelled"), None, "deferred".into())
+            .submit(
+                input("cancelled"),
+                None,
+                "deferred".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         reservation
             .commit_when_ready(Some(fast_change(true)))
@@ -4750,7 +5055,12 @@ fn dropped_reservation_releases_async_admission() {
             .unwrap();
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let ticket = handle
-            .admit_turn(input("after"), None, "after".into())
+            .submit(
+                input("after"),
+                None,
+                "after".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(ticket.peek().is_none());
         drop(reservation);
@@ -4770,7 +5080,12 @@ fn close_wakes_policy_waiter() {
         let (handle, task) = spawn(ScriptedBackend::new());
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let ticket = handle
-            .admit_turn(input("after"), None, "after".into())
+            .submit(
+                input("after"),
+                None,
+                "after".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         handle.close();
         let outcome = ticket.wait().await;
@@ -4786,7 +5101,12 @@ fn close_wakes_policy_waiter() {
         assert!(handle.inner.state.lock().unwrap().operations.is_empty());
         assert!(handle.effective_config().is_none());
         assert!(matches!(
-            handle.admit_turn(input("after close"), None, "after close".into()),
+            handle.submit(
+                input("after close"),
+                None,
+                "after close".into(),
+                SubmitWhen::Queue.into()
+            ),
             Err(ActorError::Closed)
         ));
         task.await;
@@ -4801,7 +5121,12 @@ fn cancelled_running_turn_does_not_fold_next_generation() {
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let running = handle
-            .admit_turn(input("running"), None, "running".into())
+            .submit(
+                input("running"),
+                None,
+                "running".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         handle.cancel_existing();
@@ -4854,14 +5179,24 @@ fn remove_terminalizes_instead_of_stranding() {
         let backend = ScriptedBackend::gated(Arc::clone(&gate));
         let (handle, task) = spawn(backend);
         let t1 = handle
-            .admit_turn(input("running"), None, "t1".into())
+            .submit(
+                input("running"),
+                None,
+                "t1".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&handle)).await;
         let t2 = handle
-            .admit_turn(input("queued"), None, "t2".into())
+            .submit(input("queued"), None, "t2".into(), SubmitWhen::Queue.into())
             .unwrap();
         let t3 = handle
-            .admit_turn(input("also-queued"), None, "t3".into())
+            .submit(
+                input("also-queued"),
+                None,
+                "t3".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
 
         let removed = handle.remove(t2.turn_id()).unwrap();
@@ -4902,14 +5237,19 @@ fn targeted_cancel_matching_queued_correlation_and_reuse() {
         let backend = ScriptedBackend::gated(Arc::clone(&gate));
         let (handle, task) = spawn(backend);
         let t1 = handle
-            .admit_turn(input("one"), None, "keep".into())
+            .submit(input("one"), None, "keep".into(), SubmitWhen::Queue.into())
             .unwrap();
         until(|| turn_popped(&handle)).await;
         let t2 = handle
-            .admit_turn(input("two"), None, "drop".into())
+            .submit(input("two"), None, "drop".into(), SubmitWhen::Queue.into())
             .unwrap();
         let t3 = handle
-            .admit_turn(input("three"), None, "keep".into())
+            .submit(
+                input("three"),
+                None,
+                "keep".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         // Queue root work sharing the "drop" correlation, behind the turns.
         handle
@@ -4939,7 +5279,7 @@ fn targeted_cancel_matching_queued_correlation_and_reuse() {
         assert!(matches!(t3.wait().await, TurnOutcome::Completed { .. }));
         // The actor stays reusable.
         let t4 = handle
-            .admit_turn(input("four"), None, "new".into())
+            .submit(input("four"), None, "new".into(), SubmitWhen::Queue.into())
             .unwrap();
         assert!(matches!(t4.wait().await, TurnOutcome::Completed { .. }));
         handle.close();
@@ -4954,7 +5294,12 @@ fn targeted_cancel_matching_active_run() {
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let running = handle
-            .admit_turn(input("running"), None, "run-a".into())
+            .submit(
+                input("running"),
+                None,
+                "run-a".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| state.entered.load(Ordering::SeqCst) > 0).await;
         handle.cancel_correlation("run-a", TurnCancellationReason::User);
@@ -4967,7 +5312,12 @@ fn targeted_cancel_matching_active_run() {
         ));
         // Unrelated correlation left the actor reusable.
         let later = handle
-            .admit_turn(input("later"), None, "run-b".into())
+            .submit(
+                input("later"),
+                None,
+                "run-b".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(later.wait().await, TurnOutcome::Completed { .. }));
         handle.close();
@@ -4984,13 +5334,18 @@ fn started_run_retires_superseded_precancel_marks() {
         // only shields later pushes with r2.
         handle.cancel_correlation("r2", TurnCancellationReason::User);
         let first = handle
-            .admit_turn(input("first"), None, "r1".into())
+            .submit(input("first"), None, "r1".into(), SubmitWhen::Queue.into())
             .unwrap();
         assert!(matches!(first.wait().await, TurnOutcome::Completed { .. }));
         // Starting r1 retires the r2 mark: run-id pushes always stamp the
         // latest run, so the mark could never match again.
         let retried = handle
-            .admit_turn(input("retried"), None, "r2".into())
+            .submit(
+                input("retried"),
+                None,
+                "r2".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(
             retried.wait().await,
@@ -5012,7 +5367,12 @@ fn precancel_marks_match_and_do_not_poison() {
         // once, without executing or stranding.
         let (tx, rx) = flume::unbounded();
         let ticket = handle
-            .admit_turn(input("late"), Some(EventSender::new(tx)), "run-5".into())
+            .submit(
+                input("late"),
+                Some(EventSender::new(tx)),
+                "run-5".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(
             ticket.wait().await,
@@ -5035,7 +5395,12 @@ fn precancel_marks_match_and_do_not_poison() {
         assert_eq!(handle.snapshot().queued, 0);
         // The mark is retired: a later unrelated correlation runs fine.
         let ok = handle
-            .admit_turn(input("other"), None, "other".into())
+            .submit(
+                input("other"),
+                None,
+                "other".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         assert!(matches!(ok.wait().await, TurnOutcome::Completed { .. }));
         handle.close();
@@ -5050,15 +5415,25 @@ fn remove_turn_terminalizes_exact_queued_turn() {
         let backend = ScriptedBackend::gated(Arc::clone(&gate));
         let (handle, task) = spawn(backend);
         let t1 = handle
-            .admit_turn(input("running"), None, "r1".into())
+            .submit(
+                input("running"),
+                None,
+                "r1".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&handle)).await;
 
         let t2 = handle
-            .admit_turn(input("queued"), None, "r2".into())
+            .submit(input("queued"), None, "r2".into(), SubmitWhen::Queue.into())
             .unwrap();
         let t3 = handle
-            .admit_turn(input("queued2"), None, "r3".into())
+            .submit(
+                input("queued2"),
+                None,
+                "r3".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
 
         assert!(matches!(
@@ -5125,7 +5500,12 @@ fn cancel_r7_precancels_and_drops_compact_7_but_not_8() {
         let backend = ScriptedBackend::gated(Arc::clone(&gate));
         let (handle, task) = spawn(backend);
         let running = handle
-            .admit_turn(input("running"), None, "run-1".into())
+            .submit(
+                input("running"),
+                None,
+                "run-1".into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&handle)).await;
         handle.push_compact(7, None).unwrap();
@@ -5328,7 +5708,7 @@ fn compaction_reports_its_spend(in_turn: bool) {
         ));
         let turn = in_turn.then(|| {
             actor
-                .admit_turn(input("busy"), None, "busy".into())
+                .submit(input("busy"), None, "busy".into(), SubmitWhen::Queue.into())
                 .unwrap()
         });
         let compaction = actor.push_compact(1, None).unwrap();
@@ -5413,7 +5793,7 @@ fn outside_history_stays_committed_after_the_turn_compacts() {
             Box::new(CompactingTurn(Arc::clone(&gate))),
         );
         let turn = actor
-            .admit_turn(input(PROMPT), None, PROMPT.into())
+            .submit(input(PROMPT), None, PROMPT.into(), SubmitWhen::Queue.into())
             .unwrap();
         until(|| {
             actor
@@ -5755,7 +6135,9 @@ fn task_submit_busy_and_idle_turn_ids() {
             .unwrap();
         assert_eq!(first.turn_id(), joined.turn_id());
         assert_ne!(joined.provenance(), &provenance);
-        let exact = actor.admit_turn(input(NEXT), None, NEXT.into()).unwrap();
+        let exact = actor
+            .submit(input(NEXT), None, NEXT.into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert_ne!(exact.turn_id(), first.turn_id());
         gate.open();
         first.wait().await;
@@ -5834,7 +6216,7 @@ fn existing_only_submit_rejects_successor_without_admitting_work() {
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
         let existing_only = || super::TurnAdmissionOptions {
-            existing_only: true,
+            when: SubmitWhen::Existing,
             ..Default::default()
         };
         assert_eq!(
@@ -6226,8 +6608,11 @@ fn stable_submission_removal_preserves_promoted_input_and_metadata() {
                 None,
                 NEXT.into(),
                 super::TurnAdmissionOptions {
-                    already_displayed: true,
-                    mcp_startup_notice: Some(NOTICE),
+                    presentation: super::SubmissionPresentation {
+                        already_displayed: true,
+                        mcp_startup_notice: Some(NOTICE),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )
@@ -6368,7 +6753,9 @@ fn submit_pending_work_and_configuration_boundaries() {
         let first = actor
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
-        let exact = actor.admit_turn(input(TEXT), None, TEXT.into()).unwrap();
+        let exact = actor
+            .submit(input(TEXT), None, TEXT.into(), SubmitWhen::Queue.into())
+            .unwrap();
         let next = actor
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
@@ -6508,7 +6895,9 @@ fn nonpersistent_graph_descendants_deliver_oversized_results_without_journaling(
         let (retired, release) = actor
             .checkpoints()
             .pause(ActorCheckpoint::AfterFinalizationRetire);
-        let ticket = actor.admit_turn(input(TOOL), None, TOOL.into()).unwrap();
+        let ticket = actor
+            .submit(input(TOOL), None, TOOL.into(), SubmitWhen::Queue.into())
+            .unwrap();
         smol::unblock(move || retired.recv().unwrap()).await;
         let text = TOOL.repeat(MAX_INLINE_TURN_RESULT_BYTES);
         ticket.output().append_text(&text);
@@ -6579,7 +6968,7 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
         child.configure_parent_delivery(true).unwrap();
         let events = parent.subscribe_events();
         let child_turn = child
-            .admit_turn(input(CHILD), None, CHILD.into())
+            .submit(input(CHILD), None, CHILD.into(), SubmitWhen::Queue.into())
             .unwrap()
             .turn_id();
         child.cancel_turn(child_turn).unwrap();
@@ -6679,7 +7068,7 @@ fn delivery_arrival_during_finalization() {
             .checkpoints()
             .pause(ActorCheckpoint::AfterFinalizationRetire);
         let finished = parent
-            .admit_turn(input(ACTIVE), None, ACTIVE.into())
+            .submit(input(ACTIVE), None, ACTIVE.into(), SubmitWhen::Queue.into())
             .unwrap();
         retired.recv_async().await.unwrap();
         assert!(finished.peek_result().is_none());
@@ -6741,7 +7130,9 @@ fn delivery_arrival_during_finalization() {
             Some(TurnOutcome::Completed { .. })
         ));
 
-        let later = parent.admit_turn(input(LATER), None, LATER.into()).unwrap();
+        let later = parent
+            .submit(input(LATER), None, LATER.into(), SubmitWhen::Queue.into())
+            .unwrap();
         until(|| later.peek().is_some()).await;
         let mut started = Vec::new();
         let mut statuses = Vec::new();
@@ -6796,7 +7187,7 @@ fn unjournaled_admission_is_refused() {
         let incarnation = journal.incarnation(agent.id());
         journal.set_incarnation(agent.id(), incarnation.reservation.wrapping_add(1));
         let before = journal.snapshot().state;
-        let result = actor.admit_turn(input(PROMPT), None, PROMPT.into());
+        let result = actor.submit(input(PROMPT), None, PROMPT.into(), SubmitWhen::Queue.into());
         assert!(matches!(result, Err(ActorError::WorkAdmission(error))
             if error == JournalError::StaleIncarnation(agent.id()).to_string()));
         assert!(actor.latest_ticket().is_none());
@@ -6835,7 +7226,12 @@ fn queued_compacts_are_journaled_until_removed_or_run() {
                 .map_or(0, |scope| scope.compacts.len())
         };
         let running = actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         actor.push_compact(7, None).unwrap();
@@ -7014,7 +7410,12 @@ fn interrupt_compact_settles_with_its_turn(replaces: bool) {
         let (_manager, actor, journal) = journaled_root(backend).await;
         let agent = actor.agent_id();
         let running = actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         actor.push_compact(1, None).unwrap();
@@ -7080,7 +7481,12 @@ fn compact_records_keep_the_policy_generation() {
         let generation = actor.config_snapshot().unwrap().generation;
         assert_ne!(generation, 0);
         let running = actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         actor.push_compact(1, None).unwrap();
@@ -7107,7 +7513,12 @@ fn unjournaled_compact_removal_keeps_the_request_queued() {
             journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
         let agent = actor.agent_id();
         let running = actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         let handle = actor.push_compact(1, None).unwrap();
@@ -7170,7 +7581,12 @@ fn bulk_cancel_settles_drained_compacts(journaled: bool) {
             journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
         let agent = actor.agent_id();
         let running = actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         actor.push_compact(1, None).unwrap();
@@ -7206,7 +7622,12 @@ fn compact_removed_while_suspension_drains_stays_removed() {
             journaled_root(ScriptedBackend::gated(Arc::clone(&gate))).await;
         let agent = actor.agent_id();
         actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         actor.push_compact(1, None).unwrap();
@@ -7270,7 +7691,12 @@ fn admission_warning_clears_only_with_a_staged_terminal(staging: TerminalStaging
         let (_manager, actor, journal) = journaled_root(backend).await;
         let agent = actor.agent_id();
         let running = actor
-            .admit_turn(input(RUNNING), None, RUNNING.into())
+            .submit(
+                input(RUNNING),
+                None,
+                RUNNING.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         until(|| turn_popped(&actor)).await;
         journal.set_admission_error(agent, running.turn_id(), ADMISSION_ERROR.into());
@@ -7334,7 +7760,7 @@ fn rolled_back_compaction_requeues_only_while_suspending(suspending: bool) {
         } else {
             gate.open();
             actor
-                .admit_turn(input(NEXT), None, NEXT.into())
+                .submit(input(NEXT), None, NEXT.into(), SubmitWhen::Queue.into())
                 .unwrap()
                 .wait()
                 .await;

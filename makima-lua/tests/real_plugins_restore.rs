@@ -2,6 +2,8 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+use makima_agent::SubmitWhen;
+use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -9,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::CompactionOutcome;
-use makima_agent::actor::{ActorHistory, AgentContextSnapshot, PreparedModel};
+use makima_agent::actor::{ActorHistory, AgentContextSnapshot};
 use makima_agent::config_change::unresolved_model;
 use makima_agent::manager::AgentResidency;
 use makima_agent::permissions::{
@@ -721,10 +723,11 @@ fn task_retire_command_rejects_busy_nonleaf_and_recovers_retained_quota() {
     let ticket = leaf
         .actor()
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new("keep retirement busy".into(), Vec::new()),
             None,
             "retire busy".into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let busy = retire(leaf.id()).unwrap_err();
@@ -2199,7 +2202,7 @@ fn exec_bash_real(
                 let model = Model::from_spec(&spec);
                 let provider = Arc::clone(&prepared_provider);
                 Box::pin(async move {
-                    Ok(PreparedModel {
+                    Ok(PreparedProvider {
                         model: model.map_err(unresolved_model)?,
                         provider,
                     })
@@ -2226,10 +2229,11 @@ fn exec_bash_real(
     let ticket = root
         .actor()
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new("run bash".into(), Vec::new()),
             None,
             "bash".into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let result = smol::block_on(futures_lite::future::race(

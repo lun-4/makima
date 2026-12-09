@@ -8,7 +8,7 @@ use color_eyre::Result;
 use crossterm::event::Event;
 use futures_lite::future::or;
 use makima_agent::AgentId;
-use makima_agent::actor::{ActorEvent, PreparedModel};
+use makima_agent::actor::ActorEvent;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::rewind::RewindOutcome;
 use makima_agent::session::SessionEvent;
@@ -69,8 +69,8 @@ pub(super) enum InternalEvent {
     StartupPrepared {
         spec: Arc<str>,
         root: bool,
-        targets: Vec<(MakimaId, PreparedModel)>,
-        result: Result<PreparedModel, String>,
+        targets: Vec<(MakimaId, PreparedProvider)>,
+        result: Result<PreparedProvider, String>,
         fallback_waiter: Option<Arc<PendingProvider>>,
     },
     /// A session's model finished preparing off the loop; see

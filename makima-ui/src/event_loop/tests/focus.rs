@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use makima_agent::actor::{ConfigChange, ConfigPatch, PendingQueueEntry, PreparedModel};
+use makima_agent::actor::{ConfigChange, ConfigPatch, PendingQueueEntry};
 use makima_agent::{AgentError, ThinkingConfig};
 use makima_commands::{CommandError, CommandOutcome, HostContextRequest, HostRequest};
 use makima_config::SessionDefaults;
@@ -204,7 +204,7 @@ fn live_slash_controls_commit_on_the_admitted_actor(command: &str) {
             let ticket = actor.reserve_prepared_operation(None).unwrap();
             smol::block_on(
                 ticket.commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(PreparedModel {
+                    model: Some(PreparedProvider {
                         model,
                         provider: Arc::clone(&config.settings.provider),
                     }),
@@ -669,7 +669,7 @@ fn lua_mode_command_reaches_the_provider() {
                 .reserve_prepared_operation(None)
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(PreparedModel { model, provider }),
+                    model: Some(PreparedProvider { model, provider }),
                     ..ConfigPatch::default()
                 }))),
         )

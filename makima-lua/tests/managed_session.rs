@@ -1,4 +1,6 @@
+use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
+use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -708,7 +710,7 @@ impl ActorBackend for SpawnManagedChildBackend {
             let ticket = child
                 .actor()
                 .unwrap()
-                .admit_turn(input(), None, CORRELATION.into())
+                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
                 .unwrap();
             self.child.send((child, ticket)).unwrap();
             BackendResult::EnteredRun(TurnOutcome::completed(
@@ -830,7 +832,7 @@ async fn spawn_managed_parent(
     let root_ticket = root
         .actor()
         .unwrap()
-        .admit_turn(input(), None, CORRELATION.into())
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
         .unwrap();
     let child = child_rx.recv_async().await.unwrap();
     assert!(matches!(
@@ -988,7 +990,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(completed_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
@@ -1029,7 +1031,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             .unwrap()
             .commit_when_ready(Some(makima_agent::actor::ConfigChange::Patch(
                 makima_agent::actor::ConfigPatch {
-                    model: Some(makima_agent::actor::PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::clone(&updated.provider),
                         model: updated.model.clone(),
                     }),
@@ -1041,7 +1043,9 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             )))
             .await
             .unwrap();
-        let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         let requests: Vec<_> = updated_rx.try_iter().collect();
         // The nested child inherits the provider of the configuration it was
@@ -2180,7 +2184,7 @@ fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
         let first_ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(first_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(
@@ -2238,7 +2242,7 @@ fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
         let second_ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(first_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(
@@ -2277,7 +2281,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let capture = origin
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(captured_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(
@@ -2304,7 +2308,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(
@@ -2360,7 +2364,7 @@ fn managed_session_uses_root_authority_and_closes_its_node() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(
@@ -2412,7 +2416,7 @@ fn silent_managed_session_returns_result_without_parent_visibility() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(completed_rx.recv_async().await.unwrap(), Ok(()));
@@ -2460,7 +2464,7 @@ fn retained_managed_prompt_outside_turn_is_rejected_without_mutation() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(completed_rx.recv_async().await.unwrap(), Ok(()));
@@ -2528,7 +2532,7 @@ fn managed_prompt_timeout_returns_pair_closes_child_and_resumes_parent() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(

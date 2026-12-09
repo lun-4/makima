@@ -463,7 +463,7 @@ async fn managed_test_session(
         },
         Box::new(move |model| {
             Box::pin(async move {
-                Ok(makima_agent::actor::PreparedModel {
+                Ok(PreparedProvider {
                     model,
                     provider: initial,
                 })
@@ -480,7 +480,7 @@ async fn managed_test_session(
         Arc::new(move |spec| {
             let provider = Arc::clone(&replacement);
             let model = spec_providers().model(&spec).unwrap();
-            Box::pin(async move { Ok(makima_agent::actor::PreparedModel { provider, model }) })
+            Box::pin(async move { Ok(PreparedProvider { provider, model }) })
         }),
     )
     .await
@@ -1862,7 +1862,7 @@ fn server_with_parked_provider(
         model_options: vec![Arc::from(FAST_SPEC), Arc::from(OFFLINE_SPEC)],
         prepare: Box::new(move |model| {
             Box::pin(async move {
-                Ok(makima_agent::actor::PreparedModel {
+                Ok(PreparedProvider {
                     model,
                     provider: prepared,
                 })
@@ -1902,7 +1902,7 @@ fn server_with_parked_provider(
                     .model(&spec)
                     .map_err(makima_agent::config_change::unresolved_model);
                 Box::pin(async move {
-                    Ok(makima_agent::actor::PreparedModel {
+                    Ok(PreparedProvider {
                         model: model?,
                         provider,
                     })

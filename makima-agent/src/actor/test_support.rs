@@ -4,11 +4,9 @@ use makima_domain::LockExt;
 
 use super::queue::ActorQueue;
 use super::{ActorError, ActorLifecycle, ActorState, AgentActorHandle, lifecycle_error};
-#[cfg(test)]
-use super::{TurnAdmissionOptions, TurnTicket};
 use crate::test_util::Checkpoints;
 #[cfg(test)]
-use crate::{AgentInput, EventSender, types::TurnId};
+use crate::types::TurnId;
 
 const QUIESCENCE_BARRIER_ROUNDS: usize = 128;
 
@@ -120,25 +118,6 @@ impl AgentActorHandle {
             .processing
             .as_ref()
             .and_then(|processing| processing.turn_id)
-    }
-
-    pub(crate) fn admit_turn_if_idle(
-        &self,
-        input: AgentInput,
-        event_sender: Option<EventSender>,
-        correlation: String,
-        after_turn: Option<TurnId>,
-    ) -> Result<TurnTicket, ActorError> {
-        self.admit_turn_with_options(
-            input,
-            event_sender,
-            correlation,
-            TurnAdmissionOptions {
-                idle_only: true,
-                after_turn,
-                ..TurnAdmissionOptions::default()
-            },
-        )
     }
 }
 

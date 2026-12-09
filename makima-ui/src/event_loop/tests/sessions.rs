@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 #[test_case(false; "session_picker")]
@@ -455,7 +456,6 @@ fn new_session_inherits_focused_model_and_provider() {
 #[test_case("/model anthropic/claude-opus-4-6 thinking=high fast=false"; "trailing_options")]
 #[test_case("/model anthropic/claude-opus-4-6{thinking=high,fast=false}"; "embedded_options")]
 fn live_session_requests_remain_independent_during_changes_and_restore(command: &str) {
-    use makima_agent::actor::PreparedModel;
     use makima_providers::{RequestOptions, Role, StopReason, StreamResponse};
 
     const FIRST: &str = "anthropic/claude-opus-4-6";
@@ -578,7 +578,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
                 THIRD => ("restored", restored_gate.clone()),
                 _ => panic!("unexpected provider preparation: {spec}"),
             };
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model: model(&spec),
                 provider: Arc::new(RecordingProvider {
                     name,
@@ -702,7 +702,7 @@ fn only_a_resumed_session_saves_its_opening_config_as_the_defaults() {
         assert_eq!(read_model(&storage), None);
         assert_eq!(read_prefs(&storage).default_thinking, None);
         event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })
@@ -748,7 +748,7 @@ fn bringing_back_a_session_this_process_opened_saves_nothing() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
         event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })
@@ -897,7 +897,7 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
         event_loop.ctx.initial_model_override = explicit_model;
         event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
             model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })
@@ -931,7 +931,7 @@ fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
     with_event_loop(|event_loop| {
         event_loop.ctx.prepare_provider = sync_preparer(|mut model| {
             model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })

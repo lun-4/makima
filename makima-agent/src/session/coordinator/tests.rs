@@ -14,6 +14,7 @@ use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
 use makima_domain::StoredThinking;
 use makima_providers::Effort;
+use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::{Model, ThinkingSupport};
 use makima_storage::StateDir;
@@ -299,7 +300,7 @@ fn bind_config(
             agent.clone(),
             Arc::new(|spec| {
                 Box::pin(async move {
-                    Ok(PreparedModel {
+                    Ok(PreparedProvider {
                         provider: Arc::new(NullProvider),
                         model: test_model(&spec),
                     })
@@ -1516,7 +1517,7 @@ fn revoked_model_preparation_does_not_install_or_checkpoint() {
             Box::pin(async move {
                 started_tx.send_async(()).await.unwrap();
                 release_rx.recv_async().await.unwrap();
-                Ok(PreparedModel {
+                Ok(PreparedProvider {
                     provider: Arc::new(NullProvider),
                     model: test_model(&spec),
                 })
@@ -3303,7 +3304,7 @@ async fn commit_root(agent: &AgentRef, spec: &str, thinking: Option<ThinkingConf
         .reserve_prepared_operation(None)
         .unwrap()
         .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-            model: Some(PreparedModel {
+            model: Some(PreparedProvider {
                 provider: Arc::new(NullProvider),
                 model: test_model(spec),
             }),

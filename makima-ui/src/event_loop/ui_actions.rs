@@ -1,3 +1,4 @@
+use makima_agent::SubmitWhen;
 use makima_agent::actor::TurnAdmissionOptions;
 use makima_agent::{AgentInput, TurnOrigin, TurnProvenance};
 use makima_lua::UiAction;
@@ -35,7 +36,7 @@ impl UiSink for EventLoop<'_> {
                     && rt.app.exit_request == ExitRequest::None
                     && let Ok(actor) = root.manager().actor(root.id())
                 {
-                    let _ = actor.admit_turn_with_options(
+                    let _ = actor.submit(
                         AgentInput {
                             message,
                             images: Vec::new(),
@@ -45,9 +46,10 @@ impl UiSink for EventLoop<'_> {
                         None,
                         String::new(),
                         TurnAdmissionOptions {
-                            idle_only: true,
-                            after_turn: Some(after),
-                            tool_fence: Some(fence),
+                            when: SubmitWhen::After {
+                                turn: after,
+                                tool_fence: Some(fence),
+                            },
                             provenance: TurnProvenance {
                                 origin: TurnOrigin::Plugin,
                                 plugin: Some(plugin.to_string()),

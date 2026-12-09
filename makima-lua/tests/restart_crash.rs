@@ -1,3 +1,4 @@
+use makima_agent::SubmitWhen;
 use makima_agent::actor::ActorCheckpoint;
 use makima_agent::test_util::poll_until;
 mod common;
@@ -525,10 +526,11 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
     let child: AgentId = ids(&host)["parent"].as_str().unwrap().parse().unwrap();
     let actor = host.manager.actor(child).unwrap();
     let ticket = actor
-        .admit_turn(
+        .submit(
             AgentInput::new(RUNNING.into(), Vec::new()),
             None,
             RUNNING.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let parked = request(&requests, "initial child request");
@@ -1261,10 +1263,11 @@ fn measured_turn(
         .manager
         .actor(child)
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),
             None,
             MEASURED_PROMPT.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     request(requests, "measured turn")
@@ -1377,10 +1380,11 @@ fn crash_before_settlement_compacts_before_first_request() {
         .checkpoints()
         .pause(ActorCheckpoint::AfterFinalizationRetire);
     let ticket = actor
-        .admit_turn(
+        .submit(
             AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),
             None,
             MEASURED_PROMPT.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let oversized = format!("{OVERSIZED_MARKER} {}", "x".repeat(OVERSIZED_CHARS));
