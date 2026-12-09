@@ -40,6 +40,7 @@ pub(crate) const TYPE_UNKNOWN: &str = "unknown";
 /// `dir` error prefixes, shared by both backends and asserted by tests.
 pub(crate) const DIR_MISSING_PREFIX: &str = "dir: path does not exist: ";
 pub(crate) const DIR_NOT_A_DIR_PREFIX: &str = "dir: not a directory: ";
+const NO_FS_BACKEND: &str = "makima.fs: this Lua state has no file system backend";
 
 /// Metadata as seen by plugins.
 #[derive(Debug)]
@@ -97,17 +98,10 @@ pub trait FsBackend: Send + Sync + std::any::Any {
 
 pub(crate) struct FsBackendHandle(pub(crate) std::sync::Arc<dyn FsBackend>);
 
-/// The backend for the current Lua state. Falls back to `RealFs` when the
-/// state carries none, so bare `Lua::new()` suites still exercise the disk.
-fn backend(lua: &Lua) -> std::sync::Arc<dyn FsBackend> {
+fn backend(lua: &Lua) -> LuaResult<std::sync::Arc<dyn FsBackend>> {
     lua.app_data_ref::<FsBackendHandle>()
         .map(|h| std::sync::Arc::clone(&h.0))
-        .unwrap_or_else(default_real_backend)
-}
-
-fn default_real_backend() -> std::sync::Arc<dyn FsBackend> {
-    static DEFAULT: std::sync::OnceLock<std::sync::Arc<dyn FsBackend>> = std::sync::OnceLock::new();
-    DEFAULT.get_or_init(|| std::sync::Arc::new(RealFs)).clone()
+        .ok_or_else(|| mlua::Error::runtime(NO_FS_BACKEND))
 }
 
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
@@ -155,7 +149,7 @@ fn path_to_string(p: &Path) -> LuaResult<String> {
 #[lua_fn(guard = FsRead)]
 async fn read(lua: Lua, path: String) -> LuaResult<Pair<String>> {
     let abs = make_absolute(&path)?;
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     match fs.read(abs).await {
         Ok(s) => Ok((Some(s), None)),
         Err(e) if e.kind() == ErrorKind::InvalidData => {
@@ -177,7 +171,7 @@ async fn read(lua: Lua, path: String) -> LuaResult<Pair<String>> {
 #[lua_fn(guard = FsRead)]
 async fn read_bytes(lua: Lua, path: String) -> LuaResult<Pair<Buffer>> {
     let abs = make_absolute(&path)?;
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     let bytes = try_pair!(fs.read_bytes(abs).await);
     Ok((Some(lua.create_buffer(bytes)?), None))
 }
@@ -198,7 +192,7 @@ async fn read_bytes(lua: Lua, path: String) -> LuaResult<Pair<Buffer>> {
 #[lua_fn(guard = FsRead)]
 async fn metadata(lua: Lua, path: String) -> LuaResult<Pair<Table>> {
     let abs = make_absolute(&path)?;
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     match fs.stat(abs).await {
         Ok(meta) => {
             let tbl = lua.create_table()?;
@@ -348,7 +342,7 @@ async fn root(lua: Lua, source: String, marker: Value) -> LuaResult<Option<Strin
         }
     };
 
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     // `stat` follows symlinks, like the old `is_file`/`exists` probes.
     // Any stat error counts as missing, as `!Path::exists()` did.
     let start = Path::new(&source);
@@ -437,7 +431,7 @@ async fn dir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Tabl
         Some(t) => t.get::<u32>("depth").unwrap_or(1),
         None => 1,
     };
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
 
     let result = fs.dir(abs, max_depth).await;
 
@@ -466,7 +460,7 @@ async fn write(lua: Lua, path: String, content: Value) -> LuaResult<Pair<bool>> 
     let content = bytes_arg(&content, "fs.write")?;
     let abs = make_absolute(&path)?;
     try_pair!(validate_fs_mutation(&lua));
-    let result = backend(&lua).write(abs, content).await;
+    let result = backend(&lua)?.write(abs, content).await;
     Ok(pair(result.map(|()| true)))
 }
 
@@ -485,7 +479,7 @@ async fn atomic_write(lua: Lua, path: String, content: Value) -> LuaResult<Pair<
     let content = bytes_arg(&content, "fs.atomic_write")?;
     let abs = make_absolute(&path)?;
     try_pair!(validate_fs_mutation(&lua));
-    let result = backend(&lua).atomic_write(abs, content).await;
+    let result = backend(&lua)?.atomic_write(abs, content).await;
     Ok(pair(result.map(|()| true)))
 }
 
@@ -512,7 +506,7 @@ async fn rm(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>
         .as_ref()
         .and_then(|t| opt_bool(t, "force"))
         .unwrap_or(false);
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     try_pair!(validate_fs_mutation(&lua));
     let result = fs.rm(abs, recursive, force).await;
     Ok(pair(result.map(|()| true)))
@@ -533,7 +527,7 @@ async fn mkdir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bo
         .as_ref()
         .and_then(|t| opt_bool(t, "parents"))
         .unwrap_or(false);
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     try_pair!(validate_fs_mutation(&lua));
     let result = fs.mkdir(abs, parents).await;
     Ok(pair(result.map(|()| true)))
@@ -577,7 +571,7 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
     let sort = opts.as_ref().and_then(|t| t.get::<String>("sort").ok());
     let sort_mtime = sort.as_deref() == Some("mtime");
 
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     let result: Result<Vec<String>, String> = fs
         .glob(patterns, path, limit, gitignore, sort_mtime)
         .await
@@ -636,7 +630,7 @@ async fn grep(lua: Lua, pattern: String, opts: Option<Table>) -> LuaResult<Pair<
         }
     }
 
-    let fs = backend(&lua);
+    let fs = backend(&lua)?;
     let result = fs.grep(params).await;
 
     let (base, entries) = try_pair!(result.map_err(|e| e.to_string()));
@@ -698,6 +692,11 @@ mod tests {
     const REPLACEMENT_CONTENT: &str = "replacement";
     const FS_WRITE_PERMISSION: &str = "fs_write";
 
+    fn real_fs_table(lua: &Lua) -> Table {
+        lua.set_app_data(FsBackendHandle(std::sync::Arc::new(RealFs)));
+        create_fs_table(lua, &PluginPermissions::trusted()).unwrap()
+    }
+
     #[test]
     fn read_file_ok() {
         let tmp = TempDir::new().unwrap();
@@ -705,7 +704,7 @@ mod tests {
         std::fs::write(&file, "world").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let read: mlua::Function = tbl.get("read").unwrap();
         let result: String = smol::block_on(read.call_async(file.to_str().unwrap())).unwrap();
         assert_eq!(result, "world");
@@ -740,7 +739,7 @@ mod tests {
     #[test]
     fn read_missing_returns_nil_err() {
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
 
         for func_name in ["read", "read_bytes"] {
             let f: mlua::Function = tbl.get(func_name).unwrap();
@@ -761,7 +760,7 @@ mod tests {
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
         let (result, err): (Table, mlua::Value) =
             smol::block_on(dir.call_async::<(Table, mlua::Value)>(tmp.path().to_str().unwrap()))
@@ -788,7 +787,7 @@ mod tests {
         std::fs::write(tmp.path().join("d/nested.txt"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -814,7 +813,7 @@ mod tests {
     fn dir_nonexistent_returns_nil_err() {
         let tmp = TempDir::new().unwrap();
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
         let missing = tmp.path().join("does_not_exist");
         let (val, err): (mlua::Value, mlua::Value) =
@@ -838,7 +837,7 @@ mod tests {
         std::fs::write(&file, "hello").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let metadata: mlua::Function = tbl.get("metadata").unwrap();
 
         let f: Table =
@@ -869,7 +868,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, tmp.path().join("link")).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -901,7 +900,7 @@ mod tests {
         std::os::unix::fs::symlink("/nonexistent_target_xyz", tmp.path().join("broken")).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
 
         let (result, err): (Table, mlua::Value) =
@@ -931,7 +930,7 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), child.join("loop")).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -956,7 +955,7 @@ mod tests {
         let file = tmp.path().join("new.txt");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let write: mlua::Function = tbl.get("write").unwrap();
 
         let (ok, err): (mlua::Value, mlua::Value) =
@@ -979,7 +978,7 @@ mod tests {
         let file = tmp.path().join("bytes.bin");
         std::fs::write(&file, FIRST_CONTENT).unwrap();
         let lua = Lua::new();
-        let table = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let table = real_fs_table(&lua);
         let write: mlua::Function = table.get(method).unwrap();
         let content = lua.create_buffer(BINARY_CONTENT).unwrap();
         let (ok, error): (Value, Value) =
@@ -994,7 +993,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("state.json");
         let lua = Lua::new();
-        let table = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let table = real_fs_table(&lua);
         let atomic_write: mlua::Function = table.get("atomic_write").unwrap();
 
         for content in [FIRST_CONTENT, REPLACEMENT_CONTENT] {
@@ -1011,7 +1010,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("missing/state.json");
         let lua = Lua::new();
-        let table = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let table = real_fs_table(&lua);
         let atomic_write: mlua::Function = table.get("atomic_write").unwrap();
 
         let (ok, err): (Value, Value) =
@@ -1047,7 +1046,7 @@ mod tests {
         std::fs::write(&file, "bye").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let (ok, _): (mlua::Value, mlua::Value) =
             smol::block_on(rm.call_async(file.to_str().unwrap())).unwrap();
@@ -1061,7 +1060,7 @@ mod tests {
         let file = tmp.path().join("ghost.txt");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let (ok, err): (mlua::Value, mlua::Value) =
             smol::block_on(rm.call_async(file.to_str().unwrap())).unwrap();
@@ -1078,7 +1077,7 @@ mod tests {
         let file = tmp.path().join("ghost.txt");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let opts = lua.create_table().unwrap();
         opts.set("force", true).unwrap();
@@ -1097,7 +1096,7 @@ mod tests {
         let dir = tmp.path().join("never_existed");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let opts = lua.create_table().unwrap();
         opts.set("recursive", true).unwrap();
@@ -1115,7 +1114,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let (ok, _): (mlua::Value, mlua::Value) =
             smol::block_on(rm.call_async(dir.to_str().unwrap())).unwrap();
@@ -1131,7 +1130,7 @@ mod tests {
         std::fs::write(dir.join("child.txt"), "x").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let (ok, err): (mlua::Value, mlua::Value) =
             smol::block_on(rm.call_async(dir.to_str().unwrap())).unwrap();
@@ -1153,7 +1152,7 @@ mod tests {
         std::fs::write(dir.join("sub/deeper/c.txt"), "c").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let opts = lua.create_table().unwrap();
         opts.set("recursive", true).unwrap();
@@ -1173,7 +1172,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let (ok, _): (mlua::Value, mlua::Value) =
             smol::block_on(rm.call_async(link.to_str().unwrap())).unwrap();
@@ -1193,7 +1192,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_dir, &link).unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let rm: mlua::Function = tbl.get("rm").unwrap();
         let opts = lua.create_table().unwrap();
         opts.set("recursive", true).unwrap();
@@ -1214,7 +1213,7 @@ mod tests {
         let dir = tmp.path().join("newdir");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
         let (ok, _): (mlua::Value, mlua::Value) =
             smol::block_on(mkdir.call_async(dir.to_str().unwrap())).unwrap();
@@ -1228,7 +1227,7 @@ mod tests {
         let dir = tmp.path().join("a/b/c");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
         let (ok, err): (mlua::Value, mlua::Value) =
             smol::block_on(mkdir.call_async(dir.to_str().unwrap())).unwrap();
@@ -1245,7 +1244,7 @@ mod tests {
         let dir = tmp.path().join("x/y/z");
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
         let opts = lua.create_table().unwrap();
         opts.set("parents", true).unwrap();
@@ -1263,7 +1262,7 @@ mod tests {
         let dir_str = tmp.path().to_string_lossy().to_string();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -1296,7 +1295,7 @@ mod tests {
         std::fs::write(tmp.path().join("c.py"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let patterns = lua.create_table().unwrap();
@@ -1328,7 +1327,7 @@ mod tests {
         }
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -1344,7 +1343,7 @@ mod tests {
     #[test]
     fn glob_invalid_pattern_type_errors() {
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let result =
@@ -1355,7 +1354,7 @@ mod tests {
     #[test]
     fn glob_invalid_pattern_returns_nil_err() {
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -1378,7 +1377,7 @@ mod tests {
         std::fs::write(&file, "i am a file").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let dir: mlua::Function = tbl.get("dir").unwrap();
 
         let (val, err): (mlua::Value, mlua::Value) =
@@ -1415,7 +1414,7 @@ mod tests {
             .unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -1444,7 +1443,7 @@ mod tests {
         std::fs::write(tmp.path().join("sub/ignored.log"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -1468,7 +1467,7 @@ mod tests {
         std::fs::write(tmp.path().join("outer.rs"), "").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let glob: mlua::Function = tbl.get("glob").unwrap();
 
         let opts = lua.create_table().unwrap();
@@ -1507,7 +1506,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         std::fs::write(tmp.path().join("data.txt"), "needle\n".repeat(1200)).unwrap();
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
         let opts = lua.create_table().unwrap();
         opts.set("path", tmp.path().to_str().unwrap()).unwrap();
         opts.set("max_line_bytes", line_bytes).unwrap();
@@ -1541,7 +1540,7 @@ mod tests {
         std::fs::write(tmp.path().join("other.txt"), "no hits here\n").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
 
         // basic match: hits data.txt, skips other.txt
         let opts = lua.create_table().unwrap();
@@ -1629,7 +1628,7 @@ mod tests {
         std::fs::write(tmp.path().join("x.txt"), "hello\n").unwrap();
 
         let lua = Lua::new();
-        let tbl = create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
+        let tbl = real_fs_table(&lua);
 
         let opts = lua.create_table().unwrap();
         opts.set("path", tmp.path().to_str().unwrap()).unwrap();

@@ -1,4 +1,5 @@
 use makima_agent::test_util::poll_until;
+use makima_lua::test_support::PluginHostTestExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;

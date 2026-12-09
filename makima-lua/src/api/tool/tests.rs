@@ -388,7 +388,7 @@ fn parsed_nested_tool_keeps_its_slot_after_execution_moves() {
         tx,
         ..make_lua_tool(None)
     };
-    let invocation = smol::block_on(crate::runtime::covered_for_test(async {
+    let invocation = smol::block_on(crate::runtime::test_util::covered_outside_gate(async {
         tool.parse(&json!({ "url": URL })).unwrap()
     }));
     assert!(!crate::runtime::under_inflight_slot());

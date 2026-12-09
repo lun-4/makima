@@ -2,6 +2,7 @@
 //! source, real `makima.json` / `makima.async`, with model I/O replaced by
 //! scriptable Lua stubs.
 
+use makima_lua::test_support::EventHandleTestExt;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

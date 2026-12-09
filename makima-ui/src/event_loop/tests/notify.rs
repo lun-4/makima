@@ -1,4 +1,5 @@
 use super::*;
+use makima_lua::test_support::PluginHostTestExt;
 use test_case::test_case;
 
 const SESSION_STATUS_CHANGED: &str = "SessionStatusChanged";

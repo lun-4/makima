@@ -1,3 +1,4 @@
+use makima_lua::test_support::PluginHostTestExt;
 use std::sync::Arc;
 
 use makima_agent::actor::{ConfigChange, ConfigPatch, PendingQueueEntry, PreparedModel};

@@ -1,3 +1,4 @@
+use makima_lua::test_support::EventHandleTestExt;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

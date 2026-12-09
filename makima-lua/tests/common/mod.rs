@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+use makima_lua::test_support::PluginHostTestExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};

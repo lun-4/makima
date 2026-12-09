@@ -1,4 +1,5 @@
 use super::*;
+use makima_lua::test_support::PluginHostTestExt;
 use test_case::test_case;
 
 const RECOVERY_ACTIVATION_FAILED: &str = "recovery activation failed";

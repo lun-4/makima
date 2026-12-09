@@ -8,6 +8,7 @@ use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
+use makima_lua::test_support::EventHandleTestExt;
 use ratatui::backend::TestBackend;
 use std::collections::HashSet;
 use std::time::Duration;

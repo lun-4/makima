@@ -1,6 +1,7 @@
 //! Tests the batch plugin's policy end-to-end: real plugin source, real
 //! `makima.async.gather`, with tool dispatch replaced by a scriptable Lua stub.
 
+use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

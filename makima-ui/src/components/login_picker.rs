@@ -476,6 +476,7 @@ pub enum LoginPickerAction {
 
 #[cfg(test)]
 mod tests {
+    use makima_lua::test_support::PluginHostTestExt;
     use std::time::Duration;
 
     use crossterm::event::KeyModifiers;

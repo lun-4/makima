@@ -1,4 +1,5 @@
 use super::*;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use test_case::test_case;
 
 fn spawn_root_workflow_toggle(

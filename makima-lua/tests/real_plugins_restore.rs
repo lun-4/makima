@@ -2,6 +2,7 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

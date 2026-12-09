@@ -1,0 +1,750 @@
+//! The test-only surface of the plugin host, behind the `test-support`
+//! feature: booting a disk-free host, fakes for what a host talks to, and the
+//! worker round-trips tests synchronise on instead of sleeping.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use makima_agent::ModeRegistry;
+use makima_agent::session::coordinator::SessionOptionCatalog;
+use makima_agent::tools::ToolRegistry;
+use makima_commands::{
+    CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
+    CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
+};
+use makima_config::PluginsConfig;
+use makima_domain::LockExt;
+use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
+use makima_providers::provider::{BoxFuture, unconfigured};
+use makima_providers::{
+    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider,
+};
+use serde_json::{Map, Value};
+
+use crate::api::agent::SessionProviderPreparer;
+use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
+use crate::api::keymap::{KeymapEntry, KeymapWriter};
+use crate::api::options::PluginOpts;
+use crate::api::util::command::{
+    HintEntries, HintReader, HintWriter, StatusContentEntries, StatusContentReader,
+    StatusContentSnapshot, StatusContentWriter,
+};
+use crate::coalesced_latest::CoalescedLatest;
+use crate::orchestration::TrustedTarget;
+use crate::plugin_permissions::PluginPermissions;
+use crate::runtime::{
+    CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request,
+    lifecycle_superseded,
+};
+use crate::ui_sink::{HostUi, UiSink};
+use crate::{
+    CommandArgumentItem, EventHandle, KeymapReader, PickerEvent, PluginError, PluginHost,
+    SplashFrame,
+};
+
+pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, RealFs};
+
+/// Synthetic state dir for hosts booted by [`spawn_host_for_tests`].
+/// Never created on the real disk; hosts run on the in-memory backend.
+pub const TEST_STATE_DIR: &str = "/makima-test-state";
+
+pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+
+type SharedModels = Arc<Mutex<Vec<ModelInfo>>>;
+
+struct OfflineBackend(SharedModels);
+
+impl ProviderBackend for OfflineBackend {
+    fn prepare(
+        &self,
+        model: Model,
+        _info: ModelInfo,
+    ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
+        Box::pin(async move {
+            Ok(PreparedProvider {
+                model,
+                provider: unconfigured(),
+            })
+        })
+    }
+
+    fn discover(
+        &self,
+        _refresh: bool,
+    ) -> Option<BoxFuture<'static, Result<Vec<ModelInfo>, AgentError>>> {
+        let models = self.0.lock().unwrap().clone();
+        Some(Box::pin(async move { Ok(models) }))
+    }
+
+    fn login(
+        &self,
+        _method: String,
+        _config: Value,
+        _ui: Arc<dyn InteractionService>,
+    ) -> BoxFuture<'static, Result<Option<String>, AgentError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn auth_status(
+        &self,
+        _config: Value,
+    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
+        None
+    }
+
+    fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
+        None
+    }
+}
+
+/// A registry with the one provider {id}, for tests that need a provider
+/// without the network. Every model id resolves, with the metadata
+/// {models} holds; `prepare` hands out a provider that fails each
+/// request; and discovery reports what {models} holds by then.
+pub fn offline_registry(id: &str, models: SharedModels) -> Arc<ProviderRegistry> {
+    let listed = models.lock().unwrap().clone();
+    Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
+        id: id.into(),
+        display_name: id.into(),
+        models: listed,
+        backend: Arc::new(OfflineBackend(models)),
+        auth: AuthSpec::default(),
+        docs: None,
+    }]))
+}
+
+struct DetachedCommandHost;
+
+impl CommandHost for DetachedCommandHost {
+    fn request(&self, _: HostRequest) -> CommandFuture<Result<HostResponse, CommandError>> {
+        Box::pin(async { Ok(HostResponse::Completed) })
+    }
+}
+
+/// Dispatches {cmdline} through {registry} at {depth}, the way a frontend
+/// runs a typed command, with {admission} as the agent the handler's `ctx`
+/// belongs to. The dispatch runs in the background so a test can drive
+/// whatever the handler waits on; the receiver yields the handler's result.
+pub fn run_command(
+    registry: &CommandRegistry,
+    cmdline: &str,
+    depth: usize,
+    admission: Option<TrustedTarget>,
+) -> flume::Receiver<Result<(), String>> {
+    let registry = registry.clone();
+    let target = registry.bind_target(TargetCapabilities::ALL, Arc::new(DetachedCommandHost));
+    let dispatch = registry
+        .resolve_input_for(&target, cmdline)
+        .map_err(|error| error.to_string())
+        .map(|resolved| match admission {
+            Some(admission) => registry.dispatch_command_with_admission(
+                &target,
+                resolved.command,
+                resolved.arguments,
+                CommandContent::default(),
+                depth,
+                Arc::new(admission),
+            ),
+            None => registry.dispatch_command_with_depth(
+                &target,
+                resolved.command,
+                resolved.arguments,
+                CommandContent::default(),
+                depth,
+            ),
+        });
+    let (result, finished) = flume::bounded(1);
+    smol::spawn(async move {
+        let _target = target;
+        let outcome = match dispatch {
+            Ok(dispatch) => match dispatch.await {
+                CommandOutcome::Completed => Ok(()),
+                CommandOutcome::Failed(error) => Err(error.to_string()),
+                outcome => Err(format!("unexpected Lua command outcome: {outcome:?}")),
+            },
+            Err(error) => Err(error),
+        };
+        let _ = result.send(outcome);
+    })
+    .detach();
+    finished
+}
+
+/// Stands in for the Lua thread publishing a plugin's status hints.
+pub struct HintWriterHandle(HintWriter);
+
+impl HintWriterHandle {
+    pub fn publish(&self, entries: HintEntries) {
+        self.0.publish(entries);
+    }
+}
+
+pub fn hint_writer_pair() -> (HintWriterHandle, HintReader) {
+    let (writer, reader) = HintWriter::new();
+    (HintWriterHandle(writer), reader)
+}
+
+pub struct StatusContentWriterHandle(StatusContentWriter);
+
+impl StatusContentWriterHandle {
+    pub fn publish(&self, entries: StatusContentEntries) -> bool {
+        self.0.publish(StatusContentSnapshot {
+            entries,
+            ..Default::default()
+        })
+    }
+}
+
+pub fn status_content_writer_pair() -> (StatusContentWriterHandle, StatusContentReader) {
+    let (writer, reader) = StatusContentWriter::new();
+    (StatusContentWriterHandle(writer), reader)
+}
+
+/// Observes which requests an [`EventHandle`] sends, without a
+/// running plugin host.
+pub struct RequestProbe(flume::Receiver<Request>);
+
+impl RequestProbe {
+    /// Next request as `(kind, clicks)`: `"click"` carries no clicks,
+    /// `"click_fallback"` and `"restore"` carry their restore item's.
+    pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
+        Some(match self.0.try_recv().ok()? {
+            Request::ClickRegion { .. } => ("status_click", Vec::new()),
+            Request::ClickTool { fallback: None, .. } => ("click", Vec::new()),
+            Request::ClickTool {
+                fallback: Some(fb), ..
+            } => ("click_fallback", fb.item.clicks),
+            Request::RestoreToolAsync { item, .. } => ("restore", item.clicks),
+            _ => ("other", Vec::new()),
+        })
+    }
+
+    /// Next Lua command the registry executed, as `(command, args, depth)`,
+    /// skipping other requests. The handler is reported as finished, so
+    /// the frontend sees the command complete. Frontends dispatch in the
+    /// background, so this waits up to `timeout`.
+    pub fn recv_command(&self, timeout: Duration) -> Option<(String, String, usize)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if let Request::ExecuteCommand {
+                command,
+                invocation,
+                completion,
+                ..
+            } = self.0.recv_timeout(remaining).ok()?
+            {
+                let _ = completion.send(Ok(()));
+                return Some((
+                    command.to_string(),
+                    invocation.arguments.to_string(),
+                    invocation.depth,
+                ));
+            }
+        }
+    }
+
+    /// Next fired autocmd as `(event, data)`, skipping other requests.
+    pub fn try_recv_autocmd(&self) -> Option<(String, serde_json::Value)> {
+        while let Ok(req) = self.0.try_recv() {
+            if let Request::FireAutocmd { event, data, .. } = req {
+                return Some((event, data));
+            }
+        }
+        None
+    }
+
+    /// Next picker dialog event as `(id, event)`, skipping other requests.
+    pub fn try_recv_picker_event(&self) -> Option<(u64, PickerEvent)> {
+        while let Ok(req) = self.0.try_recv() {
+            if let Request::PickerEvent { id, ev } = req {
+                return Some((id, ev));
+            }
+        }
+        None
+    }
+
+    pub fn try_finish_command_arguments(
+        &self,
+        items: Vec<CommandArgumentItem>,
+    ) -> Option<(u64, u64)> {
+        while let Ok(req) = self.0.try_recv() {
+            if let Request::CollectCommandArgumentItems(work) = req {
+                let stamp = (
+                    work.value().context.session,
+                    work.value().context.generation,
+                );
+                work.finish(|request| {
+                    let _ = request.reply.send(items);
+                });
+                return Some(stamp);
+            }
+        }
+        None
+    }
+
+    pub fn try_finish_command_argument_lifecycle(
+        &self,
+        timeout: Duration,
+    ) -> Option<(&'static str, Option<String>, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let req = self.0.recv_timeout(remaining).ok()?;
+            if let Request::CommandArgumentLifecycle(work) = req {
+                let latest = !work.is_superseded();
+                let event = match work.value().event {
+                    CommandArgumentLifecycle::Highlight => "highlight",
+                    CommandArgumentLifecycle::Accept => "accept",
+                    CommandArgumentLifecycle::Cancel => "cancel",
+                };
+                let insertion = work
+                    .value()
+                    .item
+                    .as_ref()
+                    .map(|item| item.insertion.clone());
+                work.finish(drop);
+                return Some((event, insertion, latest));
+            }
+        }
+    }
+
+    pub fn try_finish_splash_frame(&self, frame: Option<SplashFrame>) -> Option<(u16, u16)> {
+        while let Ok(req) = self.0.try_recv() {
+            if let Request::SplashFrame(work) = req {
+                let size = (work.value().width, work.value().height);
+                work.finish(|request| {
+                    let _ = request.reply.send(frame);
+                });
+                return Some(size);
+            }
+        }
+        None
+    }
+}
+
+pub fn probed_event_handle() -> (EventHandle, RequestProbe) {
+    let (tx, rx) = flume::unbounded();
+    (hostless_handle(tx.clone(), tx), RequestProbe(rx))
+}
+
+/// A headless sink that hands notifications to a channel, so a test can
+/// wait on them where a real frontend would write to stderr.
+pub struct RecordingUi(flume::Sender<String>);
+
+impl RecordingUi {
+    pub fn new() -> (Self, flume::Receiver<String>) {
+        let (tx, rx) = flume::unbounded();
+        (Self(tx), rx)
+    }
+}
+
+impl UiSink for RecordingUi {
+    fn notify(&mut self, text: String) {
+        let _ = self.0.send(text);
+    }
+}
+
+/// Resolves [`TEST_STATE_DIR`] against the current drive on Windows so test seeds match paths resolved by the fs API.
+pub fn test_state_path(rel: &str) -> PathBuf {
+    std::env::current_dir()
+        .expect("test process has a current directory")
+        .join(TEST_STATE_DIR)
+        .join(rel)
+}
+
+/// Boots a real `PluginHost` (background Lua thread) pre-loading the given
+/// builtins on an in-memory FS backend with a synthetic state dir, so the
+/// whole host runs disk-free. Returns a live `EventHandle` plus a guard
+/// that keeps the host alive until it drops.
+pub fn spawn_host_for_tests(plugins: &[&str]) -> (EventHandle, PluginHostGuard) {
+    spawn_host_with_fs_for_tests(plugins, Arc::new(InMemoryFs::new()), None)
+}
+
+/// Same as [`spawn_host_for_tests`], but on a caller-provided backend so
+/// tests can pre-seed state files, with `pre_init` loaded before the
+/// builtins, mirroring the real boot order where user `init.lua` runs
+/// first and its `set_slot` layers sit below the builtins'.
+pub fn spawn_host_with_fs_for_tests(
+    plugins: &[&str],
+    fs: Arc<InMemoryFs>,
+    pre_init: Option<&str>,
+) -> (EventHandle, PluginHostGuard) {
+    spawn_host_with_fs_and_opts_for_tests(plugins, fs, pre_init, HashMap::new())
+}
+
+/// Same as [`spawn_host_with_fs_for_tests`], with per-builtin options
+/// passed through to `makima.api.register_options`.
+pub fn spawn_host_with_fs_and_opts_for_tests(
+    plugins: &[&str],
+    fs: Arc<InMemoryFs>,
+    pre_init: Option<&str>,
+    opts: HashMap<String, Map<String, Value>>,
+) -> (EventHandle, PluginHostGuard) {
+    let mut host = host_on(Arc::new(ToolRegistry::new()), Arc::clone(&fs) as _).unwrap();
+    if let Some(source) = pre_init {
+        host.load_source("user_init", source).unwrap();
+    }
+    let config = PluginsConfig {
+        enabled: true,
+        names: plugins.iter().map(|s| s.to_string()).collect(),
+        opts,
+    };
+    host.load_builtins(&config).unwrap();
+    let handle = host.event_handle();
+    (handle, PluginHostGuard { host, backend: fs })
+}
+
+/// A host with no plugins loaded yet, on {fs} with [`TEST_STATE_DIR`].
+pub(crate) fn host_on(
+    registry: Arc<ToolRegistry>,
+    fs: Arc<dyn FsBackend>,
+) -> Result<PluginHost, PluginError> {
+    PluginHost::spawn(
+        registry,
+        CommandRegistry::new(),
+        true,
+        fs,
+        Some(PathBuf::from(TEST_STATE_DIR)),
+        None,
+        HostUi::Frontend,
+    )
+}
+
+/// Keeps a booted [`PluginHost`] alive (its `Drop` joins the Lua thread)
+/// and exposes the in-memory backend the host ran on.
+pub struct PluginHostGuard {
+    host: PluginHost,
+    backend: Arc<InMemoryFs>,
+}
+
+impl PluginHostGuard {
+    pub fn host(&self) -> &PluginHost {
+        &self.host
+    }
+
+    pub fn backend(&self) -> &Arc<InMemoryFs> {
+        &self.backend
+    }
+}
+
+pub fn keymap_reader_with(entries: Vec<KeymapEntry>) -> KeymapReader {
+    let (writer, reader) = KeymapWriter::new();
+    writer.publish(entries);
+    reader
+}
+
+/// In-memory completion sources and expanders, served to an [`EventHandle`]
+/// in place of the Lua-side stores.
+#[derive(Default)]
+pub struct TestCompletionBackend {
+    sources: Mutex<HashMap<String, Vec<ItemSpec>>>,
+    expanders: Mutex<HashMap<String, ExpanderFn>>,
+}
+
+type ExpanderFn = Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+impl TestCompletionBackend {
+    pub fn register_source(&self, prefix: &str, items: Vec<ItemSpec>) {
+        self.sources
+            .lock_unpoisoned()
+            .insert(prefix.to_string(), items);
+    }
+
+    pub fn register_expander<F>(&self, prefix: &str, f: F)
+    where
+        F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.expanders
+            .lock_unpoisoned()
+            .insert(prefix.to_string(), Box::new(f));
+    }
+
+    fn collect(&self, _ctx: &CompletionCtx) -> Vec<ItemSpec> {
+        self.sources
+            .lock_unpoisoned()
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn expand(&self, text: &str) -> Result<String, String> {
+        let expanders = self.expanders.lock_unpoisoned();
+        let mut out = String::with_capacity(text.len());
+        let mut last_end = 0;
+        for tok in parse_at_tokens(text) {
+            out.push_str(&text[last_end..tok.range.start]);
+            match expanders.get(&tok.prefix) {
+                Some(f) => out.push_str(&f(&tok.value)?),
+                None => out.push_str(&text[tok.range.clone()]),
+            }
+            last_end = tok.range.end;
+        }
+        out.push_str(&text[last_end..]);
+        Ok(out)
+    }
+}
+
+/// An `EventHandle` whose completion and expansion requests are answered from
+/// the returned store, and whose restore batches complete at once. Use this
+/// for `@`-completion and submit-expansion tests that run without a plugin
+/// host.
+pub fn event_handle_with_completion() -> (EventHandle, Arc<TestCompletionBackend>) {
+    let backend = Arc::new(TestCompletionBackend::default());
+    let (tx, rx) = flume::unbounded();
+    let served = Arc::clone(&backend);
+    std::thread::spawn(move || {
+        for request in rx.iter() {
+            match request {
+                Request::CollectCompletionItems { ctx, reply } => {
+                    let _ = reply.send(served.collect(&ctx));
+                }
+                Request::ExpandReferences { text, reply } => {
+                    let _ = reply.send(served.expand(&text));
+                }
+                Request::RestoreComplete { on_idle } => on_idle(),
+                _ => {}
+            }
+        }
+    });
+    (hostless_handle(tx, flume::unbounded().0), backend)
+}
+
+/// A handle with no host behind it that sends on {tx} and {prio_tx}.
+pub(crate) fn hostless_handle(
+    tx: flume::Sender<Request>,
+    prio_tx: flume::Sender<Request>,
+) -> EventHandle {
+    EventHandle {
+        shutdown: Arc::default(),
+        prio_tx,
+        modes: Arc::new(ModeRegistry::builtin()),
+        tools: Arc::new(ToolRegistry::new()),
+        session_options: SessionOptionCatalog::default(),
+        command_generations: Arc::default(),
+        command_arguments: CoalescedLatest::new({
+            let tx = tx.clone();
+            move |work| tx.send(Request::CollectCommandArgumentItems(work)).is_ok()
+        }),
+        command_argument_lifecycle: CoalescedLatest::with_supersede(
+            {
+                let tx = tx.clone();
+                move |work| tx.send(Request::CommandArgumentLifecycle(work)).is_ok()
+            },
+            lifecycle_superseded,
+        ),
+        splash_frames: CoalescedLatest::new({
+            let tx = tx.clone();
+            move |work| tx.send(Request::SplashFrame(work)).is_ok()
+        }),
+        tx,
+    }
+}
+
+/// Worker requests that exist only for tests. Each one is answered by the
+/// Lua worker itself, so a reply proves the worker got that far.
+pub(crate) enum TestRequest {
+    Pause {
+        ready: flume::Sender<()>,
+        release: flume::Receiver<()>,
+    },
+    Barrier {
+        reply: flume::Sender<()>,
+    },
+    DrainTasks {
+        reply: flume::Sender<()>,
+    },
+    CollectGarbage {
+        reply: flume::Sender<mlua::Result<()>>,
+    },
+}
+
+/// Test-only operations on a [`PluginHost`]. Each waits for the Lua worker's
+/// reply, so tests synchronise on the worker instead of sleeping.
+pub trait PluginHostTestExt: Sized {
+    /// A host whose Lua child agents prepare their models through
+    /// {session_provider_preparer} instead of the real providers.
+    fn with_session_provider_preparer(
+        registry: Arc<ToolRegistry>,
+        command_registry: CommandRegistry,
+        jit: bool,
+        fs: Arc<dyn FsBackend>,
+        state_dir: Option<PathBuf>,
+        session_provider_preparer: Option<SessionProviderPreparer>,
+        ui: HostUi,
+    ) -> Result<Self, PluginError>;
+
+    /// Parks the worker on its priority lane until the returned sender sends
+    /// or drops.
+    fn pause_worker_for_test(&self) -> flume::Sender<()>;
+
+    /// Queues a trusted plugin source on the priority lane, ahead of normal
+    /// work; the receiver yields its load result.
+    fn queue_load_source_for_test(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError>;
+
+    /// Runs two full Lua garbage collections.
+    fn collect_garbage_for_test(&self) -> Result<(), PluginError>;
+
+    /// Waits until every queued and running Lua task, event callbacks
+    /// included, has finished.
+    fn drain_tasks_for_test(&self);
+
+    /// Waits until the worker has taken every request queued before this one.
+    fn wait_for_worker_barrier_for_test(&self);
+}
+
+impl PluginHostTestExt for PluginHost {
+    fn with_session_provider_preparer(
+        registry: Arc<ToolRegistry>,
+        command_registry: CommandRegistry,
+        jit: bool,
+        fs: Arc<dyn FsBackend>,
+        state_dir: Option<PathBuf>,
+        session_provider_preparer: Option<SessionProviderPreparer>,
+        ui: HostUi,
+    ) -> Result<Self, PluginError> {
+        Self::spawn(
+            registry,
+            command_registry,
+            jit,
+            fs,
+            state_dir,
+            session_provider_preparer,
+            ui,
+        )
+    }
+
+    fn pause_worker_for_test(&self) -> flume::Sender<()> {
+        let (ready, ready_rx) = flume::bounded(1);
+        let (release_tx, release) = flume::bounded(1);
+        self.inner
+            .prio_tx
+            .send(Request::Test(TestRequest::Pause { ready, release }))
+            .expect("Lua worker is alive");
+        ready_rx.recv().expect("Lua worker reached test pause");
+        release_tx
+    }
+
+    fn queue_load_source_for_test(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError> {
+        let (reply, reply_rx) = flume::bounded(1);
+        self.inner
+            .prio_tx
+            .send(Request::LoadSource {
+                name: Arc::from(name),
+                source: source.to_owned(),
+                plugin_dir: None,
+                permissions: PluginPermissions::trusted(),
+                opts: PluginOpts::default(),
+                reply,
+            })
+            .map_err(|_| PluginError::HostDead)?;
+        Ok(reply_rx)
+    }
+
+    fn collect_garbage_for_test(&self) -> Result<(), PluginError> {
+        let (reply, reply_rx) = flume::bounded(1);
+        self.inner
+            .tx
+            .send(Request::Test(TestRequest::CollectGarbage { reply }))
+            .map_err(|_| PluginError::HostDead)?;
+        reply_rx
+            .recv()
+            .map_err(|_| PluginError::HostDead)?
+            .map_err(|source| PluginError::Lua {
+                plugin: "<test-gc>".to_owned(),
+                source,
+            })
+    }
+
+    fn drain_tasks_for_test(&self) {
+        let (reply, reply_rx) = flume::bounded(1);
+        self.inner
+            .tx
+            .send(Request::Test(TestRequest::DrainTasks { reply }))
+            .expect("Lua worker is alive");
+        reply_rx.recv().expect("Lua worker drained its tasks");
+    }
+
+    fn wait_for_worker_barrier_for_test(&self) {
+        let (reply, reply_rx) = flume::bounded(1);
+        self.inner
+            .tx
+            .send(Request::Test(TestRequest::Barrier { reply }))
+            .expect("Lua worker is alive");
+        reply_rx.recv().expect("Lua worker reached test barrier");
+    }
+}
+
+/// Test-only constructors and probes for [`EventHandle`].
+pub trait EventHandleTestExt {
+    /// A handle with no host behind it: every request is dropped.
+    fn disconnected_for_test() -> Self;
+
+    /// [`Self::disconnected_for_test`] carrying {modes}, for mode-gated
+    /// behaviour.
+    fn disconnected_for_test_with_modes(modes: Arc<ModeRegistry>) -> Self;
+
+    fn command_generation_for_test(&self, plugin: &str, command: &str) -> u64;
+
+    /// The behavior the registry runs for {plugin}'s {command}, sending its
+    /// `ExecuteCommand` request down this handle.
+    fn command_behavior_for_test(&self, plugin: &str, command: &str) -> Arc<dyn CommandBehavior>;
+
+    /// Blocks until every restore item queued so far has finished.
+    fn wait_restore_complete_for_test(&self);
+}
+
+impl EventHandleTestExt for EventHandle {
+    fn disconnected_for_test() -> Self {
+        hostless_handle(flume::unbounded().0, flume::unbounded().0)
+    }
+
+    fn disconnected_for_test_with_modes(modes: Arc<ModeRegistry>) -> Self {
+        Self {
+            modes,
+            ..Self::disconnected_for_test()
+        }
+    }
+
+    fn command_generation_for_test(&self, plugin: &str, command: &str) -> u64 {
+        self.command_generations
+            .lock_unpoisoned()
+            .get(&(Arc::from(plugin), Arc::from(command)))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn command_behavior_for_test(&self, plugin: &str, command: &str) -> Arc<dyn CommandBehavior> {
+        Arc::new(LuaCommandBehavior {
+            plugin: Arc::from(plugin),
+            command: Arc::from(command),
+            generation: self.command_generation_for_test(plugin, command),
+            tx: self.tx.clone(),
+        })
+    }
+
+    fn wait_restore_complete_for_test(&self) {
+        const DEADLINE: Duration = RESTORE_ITEM_TIMEOUT.saturating_mul(2);
+        let (idle_tx, idle_rx) = flume::bounded(1);
+        self.post(Request::RestoreComplete {
+            on_idle: Box::new(move || {
+                let _ = idle_tx.send(());
+            }),
+        });
+        idle_rx
+            .recv_timeout(DEADLINE)
+            .expect("restore batch never completed");
+    }
+}

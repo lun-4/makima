@@ -1,3 +1,4 @@
+use makima_lua::test_support::PluginHostTestExt;
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;

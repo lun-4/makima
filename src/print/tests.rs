@@ -17,6 +17,7 @@ use makima_commands::{
     CommandError, CommandFuture, FrontendFeedback, TargetCapabilities, TargetCapability,
 };
 use makima_config::{ModelPolicy, ProjectConfig};
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
 use makima_providers::{

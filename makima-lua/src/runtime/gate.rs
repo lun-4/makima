@@ -212,11 +212,6 @@ pub(crate) async fn drain_mutations(handle: &TaskHandle) {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn covered_for_test<F: Future>(inner: F) -> F::Output {
-    covered(None, inner).await
-}
-
 pub(super) fn covered<F: Future>(slot: Option<GateGuard>, inner: F) -> SlotCovered<F> {
     SlotCovered { _slot: slot, inner }
 }

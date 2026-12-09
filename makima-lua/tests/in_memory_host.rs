@@ -3,6 +3,7 @@
 //! assertions prove the whole host ran disk-free: nothing may create that
 //! path on the real filesystem.
 
+use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

@@ -1142,6 +1142,7 @@ mod tests {
         AgentEvent, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use makima_config::UiConfig;
+    use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 

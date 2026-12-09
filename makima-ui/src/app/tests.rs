@@ -41,6 +41,7 @@ use makima_agent::{
 };
 use makima_commands::ModelSelection;
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{BuiltinAction, CommandArgumentItem, HintReader, KeymapReader};
 use makima_providers::model::FastSupport;
@@ -11396,7 +11397,11 @@ fn run_builtin_file_picker_opens_modal() {
 /// deterministic no matter the machine. The `EventHandle` is backed by an
 /// in-memory completion store so `@` sources/expanders work without a plugin
 /// host; the store handle is returned so tests can seed it.
-fn completion_app() -> (TempDir, App, Arc<makima_lua::TestCompletionBackend>) {
+fn completion_app() -> (
+    TempDir,
+    App,
+    Arc<makima_lua::test_support::TestCompletionBackend>,
+) {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(env::temp_dir());
     let (handle, backend) = makima_lua::test_support::event_handle_with_completion();
@@ -11418,7 +11423,11 @@ fn set_completion_cwd(app: &mut App, cwd: &Path) {
     assert_eq!(app.focused_cwd(), cwd);
 }
 
-fn streaming_completion_app() -> (TempDir, App, Arc<makima_lua::TestCompletionBackend>) {
+fn streaming_completion_app() -> (
+    TempDir,
+    App,
+    Arc<makima_lua::test_support::TestCompletionBackend>,
+) {
     let (tmp, mut app, backend) = completion_app();
     app.status = Status::Streaming;
     assert!(app.focused_streaming());
@@ -11433,7 +11442,7 @@ fn write_completion_fixture(cwd: &Path, rel: &str, content: &str) {
 
 /// Seed a `skill` source + expander into the test backend (skills now come
 /// from a plugin completion source, not the filesystem).
-fn seed_skill(backend: &makima_lua::TestCompletionBackend, name: &str) {
+fn seed_skill(backend: &makima_lua::test_support::TestCompletionBackend, name: &str) {
     backend.register_source(
         "skill",
         vec![makima_lua::ItemSpec {
@@ -12329,7 +12338,7 @@ fn subagent_match_names(app: &App) -> Vec<String> {
 /// Seed the `subagent` source with the types valid for `mode` (the task
 /// plugin's mode filtering, mirrored here): `general` is plan-blocked,
 /// `plan_reviewer` is build-blocked.
-fn seed_subagents(backend: &makima_lua::TestCompletionBackend, mode: &str) {
+fn seed_subagents(backend: &makima_lua::test_support::TestCompletionBackend, mode: &str) {
     let all = [
         ("research", "Read-only search and summarize"),
         ("general", "Can modify files"),
@@ -12415,7 +12424,7 @@ fn at_a_prefix_in_plan_mode_hides_general() {
     assert!(names.contains(&"research".to_string()));
 }
 
-fn seed_models(backend: &makima_lua::TestCompletionBackend, models: &[&str]) {
+fn seed_models(backend: &makima_lua::test_support::TestCompletionBackend, models: &[&str]) {
     let items: Vec<_> = models
         .iter()
         .map(|spec| makima_lua::ItemSpec {

@@ -1,5 +1,6 @@
 use super::commands::LuaCommandCompletion;
 use super::restore::extract_restore_reply;
+use super::test_util::{block_on_or_fail, with_live_ctx};
 use super::watchdog::{store_interrupt, watchdog_interrupt};
 use super::*;
 use crate::api::autocmd::{AutocmdEntry, next_autocmd_id};
@@ -173,6 +174,9 @@ fn parked_read_worker_rejects_write_after_parent_returns() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("worker.txt");
     std::fs::write(&path, BEFORE).unwrap();
+    lua.set_app_data(crate::api::fs::FsBackendHandle(Arc::new(
+        crate::api::fs::RealFs,
+    )));
     let fs = crate::api::fs::create_fs_table(&lua, &PluginPermissions::trusted()).unwrap();
     let read: Function = fs.get("read").unwrap();
     let (entered, started) = flume::bounded(1);

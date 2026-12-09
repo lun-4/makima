@@ -68,23 +68,6 @@ impl BufferStore {
         handle
     }
 
-    #[cfg(test)]
-    pub fn append_line(&mut self, id: u32, line: SnapshotLine) {
-        if let Some(buf) = self.buffers.get(&id) {
-            buf.append(line);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn len(&self, id: u32) -> usize {
-        self.buffers.get(&id).map_or(0, |b| b.len())
-    }
-
-    #[cfg(test)]
-    pub fn take(&mut self, id: u32) -> Option<makima_agent::BufferSnapshot> {
-        self.buffers.remove(&id).map(|b| b.take())
-    }
-
     pub fn track(&mut self, slot: HandlerSlot) {
         self.slots.push(slot);
     }
@@ -510,47 +493,13 @@ mod tests {
     use test_case::test_case;
 
     #[test]
-    fn take_removes_buffer_from_store() {
-        let mut store = BufferStore::new();
-        let id = store.create().id;
-        store.append_line(
-            id,
-            SnapshotLine {
-                spans: vec![SnapshotSpan {
-                    text: "hello".into(),
-                    style: SpanStyle::Default,
-                }],
-            },
-        );
-        let snap = store.take(id);
-        assert!(snap.is_some());
-        assert_eq!(snap.unwrap().lines.len(), 1);
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
-    fn take_nonexistent_id_returns_none() {
-        let mut store = BufferStore::new();
-        assert!(store.take(999).is_none());
-    }
-
-    #[test]
-    fn append_to_nonexistent_id_is_noop() {
-        let mut store = BufferStore::new();
-        store.append_line(42, SnapshotLine { spans: vec![] });
-        assert_eq!(store.len(42), 0);
-    }
-
-    #[test]
     fn clear_frees_all_buffers() {
         let mut store = BufferStore::new();
         let a = store.create().id;
         let b = store.create().id;
-        store.append_line(a, SnapshotLine { spans: vec![] });
-        store.append_line(b, SnapshotLine { spans: vec![] });
         store.clear();
-        assert!(store.take(a).is_none());
-        assert!(store.take(b).is_none());
+        assert!(!store.buffers.contains_key(&a));
+        assert!(!store.buffers.contains_key(&b));
     }
 
     #[test]
@@ -705,7 +654,7 @@ mod tests {
         assert_eq!(len, 2);
 
         let store = lua.app_data_ref::<BufferStore>().unwrap();
-        assert_eq!(store.len(id), 2);
+        assert_eq!(store.buffers[&id].len(), 2);
     }
 
     #[test]
@@ -742,7 +691,7 @@ mod tests {
             .unwrap();
 
         let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-        let snap = store.take(id).unwrap();
+        let snap = store.buffers.remove(&id).unwrap().take();
         assert_eq!(snap.lines.len(), 1);
         assert_eq!(snap.lines[0].spans[0].text, "ERROR");
         match &snap.lines[0].spans[0].style {
@@ -752,16 +701,6 @@ mod tests {
             }
             other => panic!("expected inline style, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn create_live_and_take() {
-        let mut store = BufferStore::new();
-        let handle = store.create_live();
-        let id = handle.id;
-        store.append_line(id, SnapshotLine { spans: vec![] });
-        assert!(store.take(id).is_some());
-        assert!(store.take(id).is_none());
     }
 
     #[test]
@@ -794,7 +733,7 @@ mod tests {
                 style: SpanStyle::Default,
             }],
         });
-        assert_eq!(store.len(handle.id), 1);
+        assert_eq!(store.buffers[&handle.id].len(), 1);
         assert_eq!(store.live_buf().unwrap().len(), 1);
     }
 

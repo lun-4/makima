@@ -21,9 +21,9 @@ All `makima.fs` I/O dispatches through the `FsBackend` trait (`api/fs/mod.rs`), 
 
 - `RealFs` (`api/fs/real.rs`): production. The exact semantics `makima.fs` always had — symlinks, gitignore, permissions, real mtimes. Keep it behavior-preserving; the `api::fs::tests` suite in `mod.rs` is the regression proof.
 - `InMemoryFs` (`api/fs/in_memory.rs`): hermetic tests. Deliberately dumb — no symlinks, no gitignore, no permissions, file mtime is an insertion counter. Behavior tests must not rely on real-filesystem vagaries (project roots derived from `.git`, gitignore filtering); those belong in the real-backend suite.
-- The test-only surface (`InMemoryFs`, `test_support`, the `*_for_test` helpers) is behind the `test-support` cargo feature, so production builds drop it and its `globset` dependency. A self dev-dep in makima-lua and a dev-dep in makima-ui enable the feature for all test builds, so scoped `cargo nextest run -p makima-lua` needs no flags.
+- The test-only surface (`InMemoryFs` and the `test_support` module, whose `PluginHostTestExt`/`EventHandleTestExt` traits carry the `*_for_test` helpers) is behind the `test-support` cargo feature, so production builds drop it and its `globset` dependency. A self dev-dep in makima-lua and a dev-dep in makima-ui enable the feature for all test builds, so scoped `cargo nextest run -p makima-lua` needs no flags.
 
-The backend is resolved per Lua state via app_data (`FsBackendHandle`); a state that carries none falls back to a static `RealFs`, so bare `Lua::new()` unit tests still hit the disk. Test hosts boot disk-free: `test_support::spawn_host_for_tests` runs on `InMemoryFs` with the synthetic `TEST_STATE_DIR` (never created on the real disk), and `PluginHostGuard::backend()` exposes the backend for assertions (see `tests/in_memory_host.rs`).
+The backend is resolved per Lua state via app_data (`FsBackendHandle`); a state that carries none fails every `makima.fs` call, so bare `Lua::new()` unit tests install `RealFs` themselves. Test hosts boot disk-free: `test_support::spawn_host_for_tests` runs on `InMemoryFs` with the synthetic `TEST_STATE_DIR` (never created on the real disk), and `PluginHostGuard::backend()` exposes the backend for assertions (see `tests/in_memory_host.rs`).
 
 ## Click contract
 

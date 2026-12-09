@@ -542,7 +542,7 @@ mod tests {
     use super::*;
     use crate::api::util::command::UiAction;
     use crate::orchestration::OrchestrationServices;
-    use crate::runtime::block_on_or_fail;
+    use crate::runtime::test_util::block_on_or_fail;
     use crate::test_support::spawn_host_for_tests;
     use makima_agent::actor::EffectiveAgentConfig;
     use makima_agent::agent::RunSettings;

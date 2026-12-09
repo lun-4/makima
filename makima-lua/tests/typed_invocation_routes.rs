@@ -1,3 +1,4 @@
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::sync::Arc;
 use std::time::Duration;
 

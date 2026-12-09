@@ -97,7 +97,7 @@ use self::commands::{
     CommandPublisher, command_registrations, replace_command_producer, resolve_command_handler,
 };
 #[cfg(test)]
-pub(crate) use self::gate::covered_for_test;
+pub(crate) mod test_util;
 use self::gate::{
     ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered, retain_nested_slot,
 };
@@ -374,22 +374,7 @@ pub(crate) enum Request {
         completion: flume::Sender<Result<(), String>>,
     },
     #[cfg(feature = "test-support")]
-    TestPause {
-        ready: flume::Sender<()>,
-        release: flume::Receiver<()>,
-    },
-    #[cfg(feature = "test-support")]
-    TestBarrier {
-        reply: flume::Sender<()>,
-    },
-    #[cfg(feature = "test-support")]
-    TestDrainTasks {
-        reply: flume::Sender<()>,
-    },
-    #[cfg(feature = "test-support")]
-    TestCollectGarbage {
-        reply: flume::Sender<mlua::Result<()>>,
-    },
+    Test(crate::test_support::TestRequest),
     CollectPromptSlots {
         reply: flume::Sender<ResolvedSlots>,
     },
@@ -892,11 +877,6 @@ impl TaskScope {
         scope
     }
 
-    #[cfg(test)]
-    pub(crate) fn scope_cleanups(&self) -> usize {
-        lock_cell(&self.handle).defer_close.len()
-    }
-
     pub(crate) fn handle(&self) -> &TaskHandle {
         &self.handle
     }
@@ -1348,28 +1328,6 @@ pub(crate) fn with_task_bufs<R>(lua: &Lua, f: impl FnOnce(&mut BufferStore) -> R
             .expect("buffer store was just installed");
         f(&mut store)
     }
-}
-
-/// A working wake lands in microseconds, so this is only about failing in
-/// seconds instead of parking until nextest gives up on the suite.
-#[cfg(test)]
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TEST_WAKE_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const TEST_WAKE_TIMEOUT_MSG: &str = "timed out waiting for a cancelled task to wake";
-
-#[cfg(test)]
-pub(crate) fn block_on_or_fail<T>(fut: impl Future<Output = T>) -> T {
-    smol::block_on(futures_lite::future::or(fut, async {
-        smol::Timer::after(TEST_WAKE_TIMEOUT).await;
-        panic!("{TEST_WAKE_TIMEOUT_MSG}");
-    }))
-}
-
-#[cfg(test)]
-pub(crate) fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Option<R> {
-    let handle = lua.app_data_ref::<TaskHandle>()?;
-    lock_cell(&handle).live.as_ref().map(f)
 }
 
 pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), mlua::Error> {
@@ -4124,27 +4082,31 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             );
                         }
                         #[cfg(feature = "test-support")]
-                        Request::TestPause { ready, release } => {
-                            let _ = ready.send(());
-                            let _ = release.recv_async().await;
-                        }
-                        #[cfg(feature = "test-support")]
-                        Request::TestBarrier { reply } => {
-                            let _ = reply.send(());
-                        }
-                        #[cfg(feature = "test-support")]
-                        Request::TestDrainTasks { reply } => {
-                            mutable_gate.drain().await;
-                            while !spawn_rx.is_empty() || callbacks.count.get() > 0 {
-                                drain_barrier(&rt.lua, &ex, &gate, &callbacks, &spawn_rx).await;
-                                callbacks.drain().await;
+                        Request::Test(request) => {
+                            use crate::test_support::TestRequest;
+                            match request {
+                                TestRequest::Pause { ready, release } => {
+                                    let _ = ready.send(());
+                                    let _ = release.recv_async().await;
+                                }
+                                TestRequest::Barrier { reply } => {
+                                    let _ = reply.send(());
+                                }
+                                TestRequest::DrainTasks { reply } => {
+                                    mutable_gate.drain().await;
+                                    while !spawn_rx.is_empty() || callbacks.count.get() > 0 {
+                                        drain_barrier(&rt.lua, &ex, &gate, &callbacks, &spawn_rx)
+                                            .await;
+                                        callbacks.drain().await;
+                                    }
+                                    let _ = reply.send(());
+                                }
+                                TestRequest::CollectGarbage { reply } => {
+                                    let result =
+                                        rt.lua.gc_collect().and_then(|()| rt.lua.gc_collect());
+                                    let _ = reply.send(result);
+                                }
                             }
-                            let _ = reply.send(());
-                        }
-                        #[cfg(feature = "test-support")]
-                        Request::TestCollectGarbage { reply } => {
-                            let result = rt.lua.gc_collect().and_then(|()| rt.lua.gc_collect());
-                            let _ = reply.send(result);
                         }
                         Request::ExecuteCommand {
                             plugin,

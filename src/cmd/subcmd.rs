@@ -516,6 +516,7 @@ pub fn prompt(
 mod tests {
     use super::*;
     use makima_lua::test_support::InMemoryFs;
+    use makima_lua::test_support::PluginHostTestExt;
     use makima_providers::login::ChoiceOption;
     use makima_storage::auth::{load_credentials, save_credentials};
     use makima_storage::sessions::SessionSummary;

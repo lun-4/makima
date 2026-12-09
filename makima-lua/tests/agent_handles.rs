@@ -31,6 +31,7 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_lua::{
     PluginHost, UNKNOWN_STRATEGY_ERROR, UiAction,
     agent_errors::AgentApiError,
