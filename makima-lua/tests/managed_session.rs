@@ -21,7 +21,7 @@ use makima_agent::{
     Envelope, GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput,
     TurnCancellationReason, TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
 };
-use makima_lua::agent_errors::{INVOCATION_EXPIRED, TURN_WAIT_TIMEOUT};
+use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::{PluginHost, UiAction};
 use makima_providers::provider::{BoxFuture, Provider};
@@ -33,6 +33,8 @@ use makima_storage::checkpoint::accept_all;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::StoredAgentLifecycle;
 use serde_json::{Value, json};
+
+const INVOCATION_EXPIRED: &str = AgentApiError::InvocationExpired.message();
 
 mod common;
 
@@ -49,7 +51,7 @@ const RETAIN_NESTED_TOOL_NAME: &str = "managed_session_retain_nested";
 const RETRY_NESTED_TOOL_NAME: &str = "managed_session_retry_nested";
 const CAPTURE_UNMANAGED_CTX_TOOL_NAME: &str = "capture_unmanaged_ctx";
 const REJECT_FOREIGN_CTX_TOOL_NAME: &str = "reject_foreign_unmanaged_ctx";
-const TIMEOUT_ERROR: &str = TURN_WAIT_TIMEOUT;
+const TIMEOUT_ERROR: &str = AgentApiError::TurnWaitTimeout.message();
 const NESTED_RESULT: &str = "nested child result";
 const NESTED_ASYNC_TOOL_NAME: &str = "nested_async_task";
 const SELECTED_MODEL: &str = "anthropic/claude-opus-4-20250514";
@@ -489,7 +491,10 @@ makima.api.register_tool({
 
 fn session_plugin_source() -> String {
     PLUGIN_SRC
-        .replace("$EXPIRED_CONTEXT_ERROR", INVOCATION_EXPIRED)
+        .replace(
+            "$EXPIRED_CONTEXT_ERROR",
+            AgentApiError::InvocationExpired.message(),
+        )
         .replace("$TIMEOUT_ERROR", TIMEOUT_ERROR)
 }
 

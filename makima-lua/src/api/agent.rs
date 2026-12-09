@@ -82,19 +82,14 @@ use mlua::{Function, IntoLuaMulti, Lua, Result as LuaResult, Table, Value as Lua
 use serde_json::Value as JsonValue;
 use tracing::{info, warn};
 
-use crate::agent_errors::{
-    AGENT_CONFIG_UNAVAILABLE, BLANK_POST, INVOCATION_EXPIRED, MANAGED_AUTHORITY_INACTIVE,
-    NO_ORCHESTRATION_SERVICES, NO_TASK_AUTHORITY, POST_TARGET_NOT_STARTED, POST_TARGET_SILENT,
-    SHOW_SILENT_AGENT, SHOW_TEMPORARY_AGENT, SHOW_TOOL_AGENT, SHOW_UNTRUSTED_PARENT,
-    STRUCTURED_OUTPUT_CONFLICT,
-};
+use crate::agent_errors::AgentApiError;
 use crate::api::tool::{audiences_to_lua, parse_audience};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{OrchestrationServices, TrustedContext};
-use crate::runtime::{Request, TaskHandle, lock_cell};
+use crate::runtime::{Request, RequestTx, TaskHandle, lock_cell};
 
 const RECORDED_INSTRUCTIONS_UNAVAILABLE: &str =
     "recorded instructions are unavailable for this invocation";
@@ -208,6 +203,111 @@ struct LuaActorState {
     detached: AtomicBool,
     /// A fork's request inputs, sent verbatim instead of assembled.
     frozen: Option<Arc<RequestInputs>>,
+}
+
+/// What a fresh spawn, a fork and a reactivation all build a session's
+/// actor state from.
+struct SessionBlueprint {
+    options: SessionOptions,
+    tools: SessionTools,
+    opts: RequestOptions,
+    mcp: Option<McpSession>,
+    commit: Arc<Mutex<Option<JsonValue>>>,
+    frozen: Option<Arc<RequestInputs>>,
+    ui_id: String,
+    parent_event_tx: EventSender,
+    parent_agent_id: Option<AgentId>,
+}
+
+/// What a reactivated session already has when its state is built.
+struct RestoredSession {
+    template: ToolContext,
+    params: AgentParams,
+    history: HistorySnapshot,
+}
+
+/// The actor a session's `cancel` reaches, bound once the actor exists.
+#[derive(Clone, Default)]
+struct CancelSlot(Arc<Mutex<Option<AgentActorHandle>>>);
+
+impl CancelSlot {
+    fn bind(&self, actor: &AgentActorHandle) {
+        *self.0.lock().unwrap() = Some(actor.clone());
+    }
+
+    fn cancel(&self) -> SubagentCancel {
+        let slot = self.clone();
+        SubagentCancel::new(move || {
+            if let Some(actor) = slot.0.lock().unwrap().as_ref() {
+                actor.cancel_all();
+            }
+        })
+    }
+}
+
+/// Collects prompt slots on the Lua thread, where hint callbacks run.
+fn prompt_slot_source(lua: &Lua) -> PromptSlotSource {
+    lua.app_data_ref::<RequestTx>()
+        .map(|requests| {
+            let requests = requests.0.clone();
+            PromptSlotSource::new(move || {
+                let (reply, slots) = flume::bounded(1);
+                let _ = requests.send(Request::CollectPromptSlots { reply });
+                slots
+            })
+        })
+        .unwrap_or_default()
+}
+
+impl SessionBlueprint {
+    /// Also returns the slot `cancel` reaches and the receiver of the
+    /// session's chip events.
+    fn into_state(
+        mut self,
+        lua: &Lua,
+        restored: Option<RestoredSession>,
+    ) -> (Arc<LuaActorState>, CancelSlot, flume::Receiver<Envelope>) {
+        let (sub_tx, sub_rx) = flume::unbounded();
+        let cancel_slot = CancelSlot::default();
+        let (template, params, history) = match restored {
+            Some(restored) => (
+                OnceLock::from(restored.template),
+                OnceLock::from(restored.params),
+                Some(restored.history),
+            ),
+            None => (OnceLock::new(), OnceLock::new(), None),
+        };
+        let state = Arc::new(LuaActorState {
+            template,
+            params,
+            prompt_slots: prompt_slot_source(lua),
+            custom_system: self.options.system.take().unwrap_or_default(),
+            replace_system: self.options.replace_system,
+            tools: self.tools.request,
+            opts: self.opts,
+            mcp: self.mcp,
+            chip_event_tx: EventSender::with_identity(sub_tx, self.parent_event_tx.identity()),
+            ui_id: self.ui_id,
+            parent_event_tx: self.parent_event_tx,
+            cancel: cancel_slot.cancel(),
+            parent_agent_id: self.parent_agent_id,
+            auto_deliver: self.options.auto_deliver,
+            silent: self.options.silent,
+            subagent_info: Arc::default(),
+            local_tools: Arc::new(self.tools.local),
+            structured: self.tools.structured,
+            name: self.options.name,
+            commit: self.commit,
+            start: Instant::now(),
+            // The restored transcript was relayed by the session that wrote it.
+            history_relayed: AtomicBool::new(history.is_some()),
+            close_notified: AtomicBool::new(false),
+            relay_snapshot: Mutex::new(history.unwrap_or_default()),
+            detached: AtomicBool::new(false),
+            frozen: self.frozen,
+        });
+        (state, cancel_slot, sub_rx)
+    }
 }
 
 impl LuaActorState {
@@ -418,11 +518,15 @@ struct LuaActorBackend {
 }
 
 impl LuaActorBackend {
-    fn new(state: Arc<LuaActorState>) -> Self {
+    fn new(
+        state: Arc<LuaActorState>,
+        offload: Option<Arc<OffloadStore>>,
+        completion: Option<Arc<dyn OrchestrationServices>>,
+    ) -> Self {
         Self {
             state,
-            offload: None,
-            completion: None,
+            offload,
+            completion,
         }
     }
 }
@@ -1241,10 +1345,10 @@ impl SessionParent {
         ) {
             (Some(expected), Some(active)) if expected.same_authority(&active) => Some(active),
             (None, None) => None,
-            _ => return Err(MANAGED_AUTHORITY_INACTIVE.into()),
+            _ => return Err(AgentApiError::ManagedAuthorityInactive.into()),
         };
         if managed_turn.is_none() && trusted.is_none() {
-            return Err(MANAGED_AUTHORITY_INACTIVE.into());
+            return Err(AgentApiError::ManagedAuthorityInactive.into());
         }
         let agent_id = managed_turn
             .as_ref()
@@ -1417,7 +1521,7 @@ impl SessionOptions {
             if !known {
                 return Ok(Err(format!(
                     "{}: {}",
-                    crate::agent_errors::UNKNOWN_SPAWN_OPTION,
+                    crate::agent_errors::AgentApiError::UnknownSpawnOption.message(),
                     key.to_string()?
                 )));
             }
@@ -1474,13 +1578,13 @@ impl SessionOptions {
             return Ok(Err(error));
         }
         let showable = if temporary {
-            Err(SHOW_TEMPORARY_AGENT)
+            Err(AgentApiError::ShowTemporaryAgent.message())
         } else if silent {
-            Err(SHOW_SILENT_AGENT)
+            Err(AgentApiError::ShowSilentAgent.message())
         } else if parent.context.tool_use_id.is_some() {
-            Err(SHOW_TOOL_AGENT)
+            Err(AgentApiError::ShowToolAgent.message())
         } else if parent.trusted.is_none() {
-            Err(SHOW_UNTRUSTED_PARENT)
+            Err(AgentApiError::ShowUntrustedParent.message())
         } else {
             Ok(())
         };
@@ -1497,7 +1601,7 @@ impl SessionOptions {
                 }
                 let description = description.to_str()?.to_owned();
                 if description.trim().is_empty() {
-                    return Ok(Err(BLANK_POST.into()));
+                    return Ok(Err(AgentApiError::BlankPost.into()));
                 }
                 Some(Some(description))
             }
@@ -1593,7 +1697,7 @@ impl SessionTools {
             if local.contains_key(structured_output::TOOL_NAME)
                 || definition_names(&definitions).any(|name| name == structured_output::TOOL_NAME)
             {
-                return Ok(Err(STRUCTURED_OUTPUT_CONFLICT.into()));
+                return Ok(Err(AgentApiError::StructuredOutputConflict.into()));
             }
             definitions
                 .as_array_mut()
@@ -1719,7 +1823,7 @@ fn add_lua_local_tools(
             .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin));
         let handler = lua.create_function(move |_, input: LuaValue| {
             if owner.as_ref().is_some_and(|owner| !owner.is_alive()) {
-                return Err(mlua::Error::runtime(INVOCATION_EXPIRED));
+                return Err(mlua::Error::runtime(AgentApiError::InvocationExpired));
             }
             handler.call::<mlua::MultiValue>(input)
         })?;
@@ -1868,7 +1972,7 @@ fn agent_params(
     agent_id: AgentId,
     model: Model,
     provider: Arc<dyn provider::Provider>,
-    options: &SessionOptions,
+    audience: ToolAudience,
 ) -> AgentParams {
     AgentParams {
         agent_id,
@@ -1886,7 +1990,7 @@ fn agent_params(
         modes: Arc::clone(&context.modes),
         subagent_cancels: Arc::new(CancelMap::new()),
         registry: Arc::clone(&context.registry),
-        audience: options.audience,
+        audience,
         question_mode: context.question_mode,
         interactive_reauth: context.interactive_reauth,
         model_policy: Arc::clone(&context.model_policy),
@@ -1912,10 +2016,11 @@ async fn spawn_session_actor(
     let seed = lineage.map(branched_mirror);
     let temporary = matches!(publication, SpawnPublication::Temporary(_));
     let backend = || -> Box<dyn ActorBackend> {
-        let mut backend = LuaActorBackend::new(Arc::clone(state));
-        backend.offload = parent.context.offload.clone();
-        backend.completion = crate::orchestration::services(lua);
-        Box::new(backend)
+        Box::new(LuaActorBackend::new(
+            Arc::clone(state),
+            parent.context.offload.clone(),
+            crate::orchestration::services(lua),
+        ))
     };
     let init_params = |agent_id| {
         assert!(
@@ -2109,6 +2214,7 @@ async fn build_session(
     };
     let seed = SessionSeed {
         messages: mem::take(&mut options.messages),
+        commit,
         lineage: None,
         mcp: child_template.mcp.as_ref().map(McpSession::fresh),
         frozen: None,
@@ -2133,6 +2239,7 @@ async fn build_session(
 /// What a new session starts with besides its options.
 struct SessionSeed {
     messages: Vec<Message>,
+    commit: Arc<Mutex<Option<JsonValue>>>,
     lineage: Option<ConversationLink>,
     mcp: Option<McpSession>,
     frozen: Option<Arc<RequestInputs>>,
@@ -2152,8 +2259,10 @@ async fn open_session(
 ) -> Result<LuaSession, String> {
     let model_annotation = child.model.spec();
     let model_id = child.model.id.clone();
-    let (sub_tx, sub_rx) = flume::unbounded::<Envelope>();
-    let subagent_info: Arc<OnceLock<SubagentInfo>> = Arc::new(OnceLock::new());
+    let audience = options.audience;
+    let name = options.name.clone();
+    let silent = options.silent;
+    let show = options.show.take();
     let ui_id = parent
         .context
         .tool_use_id
@@ -2164,58 +2273,18 @@ async fn open_session(
                 .is_none_or(|manager| !manager.transcript_key_in_use(key))
         })
         .unwrap_or_else(|| format!("session-{}", MakimaId::generate()));
-    let cancel_actor = Arc::new(Mutex::new(None::<AgentActorHandle>));
-    let cancel = SubagentCancel::new({
-        let cancel_actor = Arc::clone(&cancel_actor);
-        move || {
-            if let Some(actor) = cancel_actor.lock().unwrap().as_ref() {
-                actor.cancel_all();
-            }
-        }
-    });
-    let state = Arc::new(LuaActorState {
-        template: OnceLock::new(),
-        params: OnceLock::new(),
-        prompt_slots: lua
-            .app_data_ref::<crate::runtime::RequestTx>()
-            .map(|requests| {
-                let requests = requests.0.clone();
-                PromptSlotSource::new(move || {
-                    let (reply, slots) = flume::bounded(1);
-                    let _ = requests.send(Request::CollectPromptSlots { reply });
-                    slots
-                })
-            })
-            .unwrap_or_default(),
-        custom_system: options.system.take().unwrap_or_default(),
-        replace_system: options.replace_system,
-        tools: tools.request,
+    let (state, cancel_slot, sub_rx) = SessionBlueprint {
+        options,
+        tools,
         opts: child.opts,
         mcp: seed.mcp,
-        chip_event_tx: EventSender::with_identity(sub_tx, parent.context.event_tx.identity()),
+        commit: seed.commit,
+        frozen: seed.frozen,
         ui_id,
         parent_event_tx: parent.context.event_tx.clone(),
-        cancel,
         parent_agent_id: parent.agent_id,
-        auto_deliver: options.auto_deliver,
-        silent: options.silent,
-        subagent_info: Arc::clone(&subagent_info),
-        local_tools: Arc::new(tools.local),
-        structured: tools.structured,
-        name: options.name.clone(),
-        commit: Arc::clone(
-            child_template
-                .local_tool_capture
-                .as_ref()
-                .expect("session templates capture local tool output"),
-        ),
-        start: Instant::now(),
-        history_relayed: std::sync::atomic::AtomicBool::new(false),
-        close_notified: std::sync::atomic::AtomicBool::new(false),
-        relay_snapshot: Mutex::default(),
-        detached: AtomicBool::new(false),
-        frozen: seed.frozen,
-    });
+    }
+    .into_state(lua, None);
     let (actor, agent) = spawn_session_actor(
         lua,
         parent,
@@ -2230,7 +2299,7 @@ async fn open_session(
                 agent_id,
                 child.model,
                 child.provider,
-                &options,
+                audience,
             )
         },
     )
@@ -2241,23 +2310,21 @@ async fn open_session(
         .map_err(|error| error.to_string())?;
     // A standalone task shows its model via SubagentInfo on the header;
     // a dispatching caller (batch) gets the same thing as a live annotation.
-    if !options.silent
-        && let Some(sink) = &parent.context.live_sink
-    {
+    if !silent && let Some(sink) = &parent.context.live_sink {
         let _ = sink.send(ToolLive::Annotation(model_annotation));
     }
-    info!(name = %options.name, model = %model_id, "subagent session opened");
+    info!(%name, model = %model_id, "subagent session opened");
     smol::spawn(relay_session_events_scoped(
         sub_rx,
         parent.context.event_tx.clone(),
-        subagent_info,
+        Arc::clone(&state.subagent_info),
         parent.context.live_sink.clone(),
-        options.silent,
+        silent,
         Some(Arc::downgrade(&state)),
     ))
     .detach();
 
-    *cancel_actor.lock().unwrap() = Some(actor.clone());
+    cancel_slot.bind(&actor);
 
     let sess = LuaSession {
         agent_id: actor.agent_id(),
@@ -2268,11 +2335,11 @@ async fn open_session(
         services: crate::orchestration::services(lua),
     };
     let session = register_session(lua, sess, child_template)?;
-    if let (Some(description), Some(trusted)) = (options.show, &parent.trusted) {
-        let label = if options.name.is_empty() {
+    if let (Some(description), Some(trusted)) = (show, &parent.trusted) {
+        let label = if name.is_empty() {
             UNNAMED_AGENT_LABEL
         } else {
-            &options.name
+            &name
         };
         let post = Post {
             text: description.map_or_else(|| label.to_owned(), |text| format!("{label}: {text}")),
@@ -2280,7 +2347,7 @@ async fn open_session(
             agent: Some(session.agent_id.to_string()),
         };
         if let Err(error) = send_post(lua, trusted, post) {
-            warn!(name = %options.name, %error, "could not show spawned agent");
+            warn!(%name, %error, "could not show spawned agent");
         }
     }
     Ok(session)
@@ -2308,7 +2375,7 @@ pub(in crate::api::agent) async fn build_fork(
         &*source
             .effective_config()
             .map_err(|error| error.to_string())?
-            .ok_or(AGENT_CONFIG_UNAVAILABLE)?,
+            .ok_or(AgentApiError::AgentConfigUnavailable)?,
     );
     // The fork sends the captured request, so it runs on what that request
     // was sent with, not on whatever the source has committed since.
@@ -2317,7 +2384,7 @@ pub(in crate::api::agent) async fn build_fork(
     policy.settings.thinking = inputs.options.thinking;
     policy.settings.fast = inputs.options.fast;
     let source_template = crate::orchestration::services(lua)
-        .ok_or(NO_ORCHESTRATION_SERVICES)?
+        .ok_or(AgentApiError::NoOrchestrationServices)?
         .template(source)?;
     let temporary = temporary || parent.is_temporary();
     let published: HashSet<&str> = definition_names(&inputs.schemas).collect();
@@ -2408,6 +2475,7 @@ pub(in crate::api::agent) async fn build_fork(
     };
     let seed = SessionSeed {
         messages,
+        commit,
         lineage,
         mcp: inputs.mcp.clone(),
         frozen: Some(inputs),
@@ -2433,9 +2501,12 @@ pub(crate) fn send_post(lua: &Lua, target: &TrustedContext, post: Post) -> Resul
     let journal = target.target.manager().journal();
     let (sender, subagent) = if let Some(state) = handles::session_state(lua, agent) {
         if state.silent {
-            return Err(POST_TARGET_SILENT.into());
+            return Err(AgentApiError::PostTargetSilent.into());
         }
-        let subagent = state.subagent_info.get().ok_or(POST_TARGET_NOT_STARTED)?;
+        let subagent = state
+            .subagent_info
+            .get()
+            .ok_or(AgentApiError::PostTargetNotStarted)?;
         (state.parent_event_tx.clone(), Some(subagent.clone()))
     } else {
         let record = journal.agent(agent);
@@ -2443,7 +2514,7 @@ pub(crate) fn send_post(lua: &Lua, target: &TrustedContext, post: Post) -> Resul
             .as_ref()
             .is_some_and(|record| record.spec.as_ref().is_some_and(|spec| spec.silent))
         {
-            return Err(POST_TARGET_SILENT.into());
+            return Err(AgentApiError::PostTargetSilent.into());
         }
         let subagent = record
             .filter(|record| record.parent.is_some())
@@ -2571,7 +2642,7 @@ impl InvocationGuard {
         let task = lua
             .app_data_ref::<crate::runtime::TaskHandle>()
             .map(|task| Arc::clone(&task))
-            .ok_or(NO_TASK_AUTHORITY)?;
+            .ok_or(AgentApiError::NoTaskAuthority)?;
         let plugin = crate::runtime::current_plugin(lua).map(|(plugin, _)| {
             let owner = crate::orchestration::plugin_authority(lua, plugin.clone());
             (plugin, owner)
@@ -2589,11 +2660,14 @@ impl InvocationGuard {
         owner: Option<&crate::orchestration::PluginAuthority>,
         effect: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        let task = self.task.upgrade().ok_or(INVOCATION_EXPIRED)?;
+        let task = self
+            .task
+            .upgrade()
+            .ok_or(AgentApiError::InvocationExpired)?;
         let effect = || {
             let cell = crate::runtime::lock_cell(&task);
             if !cell.is_live() {
-                return Err(INVOCATION_EXPIRED.into());
+                return Err(AgentApiError::InvocationExpired.into());
             }
             effect()
         };
@@ -2607,11 +2681,14 @@ impl InvocationGuard {
     }
 
     fn validate(&self, lua: &Lua) -> Result<(), String> {
-        let task = self.task.upgrade().ok_or(INVOCATION_EXPIRED)?;
+        let task = self
+            .task
+            .upgrade()
+            .ok_or(AgentApiError::InvocationExpired)?;
         {
             let cell = crate::runtime::lock_cell(&task);
             if !cell.is_live() {
-                return Err(INVOCATION_EXPIRED.into());
+                return Err(AgentApiError::InvocationExpired.into());
             }
         }
         if !crate::runtime::same_invocation(lua, &task) {
@@ -2726,10 +2803,12 @@ async fn activate_agent_with_guard(
                         &crate::orchestration::plugin_authority(&lua, plugin.clone()),
                     ))
             {
-                return Err(ReactivationError::Initialization(INVOCATION_EXPIRED.into()));
+                return Err(ReactivationError::Initialization(
+                    AgentApiError::InvocationExpired.message().into(),
+                ));
             }
             let reactivation::PreparedReactivation {
-                mut options,
+                options,
                 tools,
                 child,
                 config,
@@ -2737,56 +2816,39 @@ async fn activate_agent_with_guard(
                 context,
                 commit,
                 warning,
-                prompt_slots,
                 frozen,
             } = prepared;
-            let (sub_tx, sub_rx) = flume::unbounded();
-            let cancel_actor = Arc::new(Mutex::new(None::<AgentActorHandle>));
-            let cancel = SubagentCancel::new({
-                let actor = cancel_actor.clone();
-                move || {
-                    if let Some(actor) = actor.lock().unwrap().as_ref() {
-                        actor.cancel_all();
-                    }
-                }
-            });
-            let state = Arc::new(LuaActorState {
-                template: OnceLock::from(template.clone()),
-                params: OnceLock::from(agent_params(
-                    &context,
-                    input.record.id,
-                    child.model,
-                    child.provider,
-                    &options,
-                )),
-                prompt_slots,
-                custom_system: options.system.take().unwrap_or_default(),
-                replace_system: options.replace_system,
-                tools: tools.request,
+            let params = agent_params(
+                &context,
+                input.record.id,
+                child.model,
+                child.provider,
+                options.audience,
+            );
+            let (state, cancel_slot, sub_rx) = SessionBlueprint {
+                options,
+                tools,
                 opts: child.opts,
                 mcp: template.mcp.clone(),
-                chip_event_tx: EventSender::with_identity(sub_tx, context.event_tx.identity()),
+                commit,
+                frozen,
                 ui_id: input.record.transcript_key.clone(),
                 parent_event_tx: context.event_tx.clone(),
-                cancel,
                 parent_agent_id: input.record.parent,
-                auto_deliver: options.auto_deliver,
-                silent: options.silent,
-                subagent_info: Arc::new(OnceLock::new()),
-                local_tools: Arc::new(tools.local),
-                structured: tools.structured,
-                name: options.name,
-                commit,
-                start: Instant::now(),
-                history_relayed: AtomicBool::new(true),
-                close_notified: AtomicBool::new(false),
-                relay_snapshot: Mutex::new(input.history),
-                detached: AtomicBool::new(false),
-                frozen,
-            });
-            let mut backend = LuaActorBackend::new(state.clone());
-            backend.offload = context.offload.clone();
-            backend.completion = Some(services.clone());
+            }
+            .into_state(
+                &lua,
+                Some(RestoredSession {
+                    template: template.clone(),
+                    params,
+                    history: input.history,
+                }),
+            );
+            let backend = LuaActorBackend::new(
+                state.clone(),
+                context.offload.clone(),
+                Some(services.clone()),
+            );
             Ok(ResidentAgent {
                 backend: Box::new(backend),
                 config,
@@ -2854,7 +2916,7 @@ async fn activate_agent_with_guard(
                         let actor = session.actor.as_ref().clone();
                         let target = session.agent.clone();
                         let incarnation = session.incarnation.clone();
-                        *cancel_actor.lock().unwrap() = Some(actor.clone());
+                        cancel_slot.bind(&actor);
                         let retain = || Ok(handles::retain_session(&lua, session, owner));
                         let cleanup = match &guard {
                             Some(guard) => guard.claim(authority.as_deref(), retain),
@@ -3365,7 +3427,7 @@ mod tests {
                 },
             ]);
             let original = serde_json::to_value(history.as_slice()).unwrap();
-            let result = LuaActorBackend::new(Arc::clone(&state))
+            let result = LuaActorBackend::new(Arc::clone(&state), None, None)
                 .run_compact(ActorHistory::new(&mut history), context, None)
                 .await;
             let BackendResult::Compacted(report, Some(_)) = result else {
@@ -3643,7 +3705,7 @@ mod tests {
             agent_id,
             Vec::new(),
             None,
-            Box::new(LuaActorBackend::new(Arc::clone(&state))),
+            Box::new(LuaActorBackend::new(Arc::clone(&state), None, None)),
         );
         task.detach();
         actor
@@ -3733,6 +3795,8 @@ mod tests {
                 .create_root_with_config(Some(config), Vec::new(), None, |_| {
                     Ok::<_, String>(Box::new(MissingPolicyBackend(LuaActorBackend::new(
                         Arc::clone(&state),
+                        None,
+                        None,
                     ))) as Box<dyn ActorBackend>)
                 })
                 .await
@@ -3752,7 +3816,7 @@ mod tests {
     #[test]
     fn invocation_guard_rejects_transfer_and_retirement() {
         const WRONG_INVOCATION: &str = "context belongs to another invocation";
-        const EXPIRED_INVOCATION: &str = INVOCATION_EXPIRED;
+        const EXPIRED_INVOCATION: &str = AgentApiError::InvocationExpired.message();
         let lua = Lua::new();
         let scope = crate::runtime::TaskScope::detached(&lua);
         let guard = InvocationGuard::capture(&lua).unwrap();
@@ -4218,7 +4282,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let backend = LuaActorBackend::new(Arc::clone(&state));
+        let backend = LuaActorBackend::new(Arc::clone(&state), None, None);
         let prepare = backend.admission_preparation().unwrap();
         let input = AgentInput::new("queued".into(), Vec::new());
         let admitted = prepare(&input, None);
@@ -4280,7 +4344,7 @@ mod tests {
         )
         .with_context(AgentContextSnapshot::new(directory.path().into()));
         let input = AgentInput::new("queued".into(), Vec::new());
-        let prepare = LuaActorBackend::new(Arc::clone(&state))
+        let prepare = LuaActorBackend::new(Arc::clone(&state), None, None)
             .admission_preparation()
             .unwrap();
         let admitted = prepare(&input, Some(&config));

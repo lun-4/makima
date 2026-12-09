@@ -31,9 +31,7 @@ use makima_config::{
     AlwaysThinking, DEFAULT_AUTOCOMPLETE_HEIGHT, Effect, PermissionRule, PermissionsConfig,
     PluginsConfig, ProjectConfig, ToolKey, ToolOutputLines,
 };
-use makima_lua::agent_errors::{
-    DELEGATED_FOREIGN_SESSION, DELEGATED_SESSION_LIFECYCLE, SESSION_REQUIRED_ERR,
-};
+use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command};
 use makima_lua::{
     MAX_INFLIGHT_TOOLS, PluginError, PluginHost, RESERVED_STRATEGY_ERROR, SessionRequest, UiAction,
@@ -5491,7 +5489,7 @@ makima.api.register_tool({{
     handler = function() return makima.json.encode({{ called, rejected }}) end,
 }})
 "#,
-            expected = makima_lua::agent_errors::DELEGATED_REGISTRATION
+            expected = makima_lua::agent_errors::AgentApiError::DelegatedRegistration.message()
         ),
     )
     .unwrap();
@@ -7229,11 +7227,11 @@ makima.api.register_tool({
 })
 "#;
 
-#[test_case::test_case("set_title", DELEGATED_FOREIGN_SESSION ; "set_title")]
-#[test_case::test_case("new", DELEGATED_SESSION_LIFECYCLE ; "new")]
-#[test_case::test_case("focus", DELEGATED_SESSION_LIFECYCLE ; "focus")]
-#[test_case::test_case("delete", DELEGATED_SESSION_LIFECYCLE ; "delete")]
-#[test_case::test_case("read", SESSION_REQUIRED_ERR ; "read")]
+#[test_case::test_case("set_title", AgentApiError::DelegatedForeignSession.message() ; "set_title")]
+#[test_case::test_case("new", AgentApiError::DelegatedSessionLifecycle.message() ; "new")]
+#[test_case::test_case("focus", AgentApiError::DelegatedSessionLifecycle.message() ; "focus")]
+#[test_case::test_case("delete", AgentApiError::DelegatedSessionLifecycle.message() ; "delete")]
+#[test_case::test_case("read", AgentApiError::SessionRequired.message() ; "read")]
 fn tool_handlers_cannot_reach_other_sessions_or_focus(call: &str, expected: &str) {
     let (reg, host) = builtins_host();
     host.load_source("session_mutation", SESSION_MUTATION_PLUGIN)

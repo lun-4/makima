@@ -307,9 +307,7 @@ mod tests {
 
     use super::*;
     use crate::UiAction;
-    use crate::agent_errors::{
-        BLANK_POST, SHOW_SILENT_AGENT, SHOW_TOOL_AGENT, UNKNOWN_POST_LEVEL, UNKNOWN_POST_OPTION,
-    };
+    use crate::agent_errors::AgentApiError;
     use crate::api::agent::structured_output::{StructuredOutput, TOOL_NAME};
     use crate::api::agent::tests::{
         HangingProvider, StreamOnceProvider, canned_reply_with_usage, session_with_provider,
@@ -584,7 +582,7 @@ mod tests {
                             let (_, state, fixture, _) =
                                 session_with_provider_for_agent(Arc::clone(&context.provider), id);
                             fixtures.push(fixture);
-                            Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                            Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                         },
                     )
                     .await
@@ -658,7 +656,7 @@ mod tests {
                         let (_, state, session, _) =
                             session_with_provider_for_agent(Arc::clone(&context.provider), id);
                         fixtures.push(session);
-                        Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                        Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                     })
                     .await
                     .unwrap()
@@ -786,7 +784,7 @@ mod tests {
                 let (_, state, session, _) =
                     session_with_provider_for_agent(Arc::clone(&rooted.provider), id);
                 fixture = Some(session);
-                Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
             })
             .await
             .unwrap();
@@ -954,7 +952,7 @@ mod tests {
                     )
                     .with_mode_def(Some(context.modes.current(&AgentMode::Build)));
                     Ok(makima_agent::manager::ResidentAgent {
-                        backend: Box::new(LuaActorBackend::new(state)),
+                        backend: Box::new(LuaActorBackend::new(state, None, None)),
                         config,
                         shared_messages: None,
                         start: None,
@@ -1018,12 +1016,12 @@ mod tests {
             return err
         "#,
         );
-        assert_eq!(error, SHOW_SILENT_AGENT);
+        assert_eq!(error, AgentApiError::ShowSilentAgent.message());
         assert!(posts.is_empty());
     }
 
     #[test_case("nil", None ; "hidden_by_default")]
-    #[test_case("true", Some(SHOW_TOOL_AGENT) ; "explicit_show_refused")]
+    #[test_case("true", Some(AgentApiError::ShowToolAgent.message()) ; "explicit_show_refused")]
     fn tool_spawned_children_keep_their_tool_row(show: &str, expected: Option<&str>) {
         const TOOL_USE_ID: &str = "call_review";
         let (error, posts) = run_trusted_with(
@@ -1084,7 +1082,7 @@ mod tests {
                         let (_, state, _, _) =
                             session_with_provider(Arc::clone(&context.provider), None);
                         Ok(makima_agent::manager::ResidentAgent {
-                            backend: Box::new(LuaActorBackend::new(state)),
+                            backend: Box::new(LuaActorBackend::new(state, None, None)),
                             config: EffectiveAgentConfig::new(
                                 RunSettings {
                                     provider: Arc::clone(&context.provider),
@@ -1194,9 +1192,9 @@ mod tests {
         );
     }
 
-    #[test_case("'  '", "nil", BLANK_POST ; "blank_text")]
-    #[test_case("'text'", "{ level = 'fatal' }", UNKNOWN_POST_LEVEL ; "unknown_level")]
-    #[test_case("'text'", "{ colour = 'red' }", UNKNOWN_POST_OPTION ; "unknown_option")]
+    #[test_case("'  '", "nil", AgentApiError::BlankPost.message() ; "blank_text")]
+    #[test_case("'text'", "{ level = 'fatal' }", AgentApiError::UnknownPostLevel.message() ; "unknown_level")]
+    #[test_case("'text'", "{ colour = 'red' }", AgentApiError::UnknownPostOption.message() ; "unknown_option")]
     fn invalid_posts_return_errors(text: &str, opts: &str, expected: &str) {
         let (error, posts) = run_trusted(&format!(
             r#"
@@ -1233,7 +1231,7 @@ mod tests {
                     let (_, state, session, _) =
                         session_with_provider_for_agent(Arc::clone(&context.provider), id);
                     root_fixture = Some(session);
-                    Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                 })
                 .await
                 .unwrap();
@@ -1317,7 +1315,7 @@ mod tests {
                     let (_, state, session, _) =
                         session_with_provider_for_agent(Arc::clone(&context.provider), id);
                     root_fixture = Some(session);
-                    Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                 })
                 .await
                 .unwrap();
@@ -1437,7 +1435,7 @@ mod tests {
                         session_with_provider_for_agent(Arc::clone(&params.provider), agent_id);
                     assert_eq!(root_state.params.get().unwrap().agent_id, agent_id);
                     managed_fixture = Some((actor, Arc::clone(&root_state), session, events));
-                    Ok::<_, String>(Box::new(LuaActorBackend::new(root_state)))
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(root_state, None, None)))
                 })
                 .await
                 .unwrap();

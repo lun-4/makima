@@ -144,7 +144,7 @@ fn load_probe_host(ctx: &ToolContext) -> (Arc<ToolRegistry>, PluginHost) {
         "probe",
         &PROBE_SRC.replace(
             "@TURN_WAIT_TIMEOUT@",
-            makima_lua::agent_errors::TURN_WAIT_TIMEOUT,
+            makima_lua::agent_errors::AgentApiError::TurnWaitTimeout.message(),
         ),
     )
     .unwrap();
@@ -594,7 +594,10 @@ fn prompt_timeout_ticket_cancels_in_flight_provider_request() {
     )
     .expect("timed prompt did not resolve");
 
-    assert_eq!(result["error"], makima_lua::agent_errors::TURN_WAIT_TIMEOUT);
+    assert_eq!(
+        result["error"],
+        makima_lua::agent_errors::AgentApiError::TurnWaitTimeout.message()
+    );
     assert_eq!(result["timed_out"], true);
     assert_eq!(result["result"]["status"], "cancelled");
     dropped_rx

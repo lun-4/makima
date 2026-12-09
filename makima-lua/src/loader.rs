@@ -28,7 +28,7 @@ use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
-    CommandArgumentLifecycleRequest, CommandArgumentRequest, LuaCommandBehavior, LuaThread,
+    CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaCommandBehavior, LuaThread,
     Request, RestoreItem, SplashFrameRequest, lifecycle_superseded,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
@@ -1161,8 +1161,23 @@ impl EventHandle {
         }
     }
 
+    /// Queues {request} on its lane without waiting for it to run. Returns
+    /// false when the host has stopped, so the request never runs.
+    fn post(&self, request: Request) -> bool {
+        let name: &'static str = (&request).into();
+        let tx = match request.lane() {
+            Lane::Normal => &self.tx,
+            Lane::Priority => &self.prio_tx,
+        };
+        let sent = tx.send(request).is_ok();
+        if !sent {
+            tracing::debug!(request = name, "plugin host stopped; request dropped");
+        }
+        sent
+    }
+
     pub fn notify_state_restored(&self, target: makima_agent::AgentRef) {
-        let _ = self.tx.try_send(Request::NotifyStateRestored(target));
+        self.post(Request::NotifyStateRestored(target));
     }
 
     /// Install explicit agent target and discovery services supplied by the host.
@@ -1170,7 +1185,7 @@ impl EventHandle {
         &self,
         services: Arc<dyn crate::orchestration::OrchestrationServices>,
     ) {
-        let _ = self.tx.try_send(Request::InstallOrchestrationServices(
+        self.post(Request::InstallOrchestrationServices(
             crate::orchestration::OrchestrationServicesSlot(Some(services)),
         ));
     }
@@ -1178,22 +1193,20 @@ impl EventHandle {
     /// Makes `makima.session.set_default_thinking` refuse, for print, which
     /// saves nothing.
     pub fn save_no_preferences(&self) {
-        let _ = self.tx.try_send(Request::SaveNoPreferences);
+        self.post(Request::SaveNoPreferences);
     }
 
     /// Drop the services of a host whose session closed, so Lua stops
     /// resolving targets against it and its resources are released.
     pub fn clear_orchestration_services(&self) {
-        let _ = self.tx.try_send(Request::InstallOrchestrationServices(
+        self.post(Request::InstallOrchestrationServices(
             crate::orchestration::OrchestrationServicesSlot(None),
         ));
     }
 
     /// Supply session snapshots for hosts without an interactive event loop.
     pub fn install_session_snapshot(&self, provider: crate::api::session::SessionSnapshotFn) {
-        let _ = self
-            .tx
-            .try_send(Request::InstallSessionSnapshot { provider });
+        self.post(Request::InstallSessionSnapshot { provider });
     }
 
     pub fn collect_prompt_slots(&self) -> ResolvedSlots {
@@ -1279,7 +1292,7 @@ impl EventHandle {
     pub fn request_prompt_slots(&self) -> flume::Receiver<ResolvedSlots> {
         let (tx, rx) = flume::bounded(1);
         if !self.shutdown.load(Ordering::Acquire) {
-            let _ = self.tx.send(Request::CollectPromptSlots { reply: tx });
+            self.post(Request::CollectPromptSlots { reply: tx });
         }
         rx
     }
@@ -1290,19 +1303,19 @@ impl EventHandle {
     }
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: makima_agent::EventSender) {
-        let _ = self.tx.send(Request::RestoreToolAsync { item, event_tx });
+        self.post(Request::RestoreToolAsync { item, event_tx });
     }
 
     /// Runs the callback registered for a clickable `set_status_content`
     /// entry.
     pub fn click_region(&self, id: u32) {
-        let _ = self.tx.send(Request::ClickRegion { id });
+        self.post(Request::ClickRegion { id });
     }
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
     /// outside it (header line etc.).
     pub fn request_click(&self, tool_use_id: String, row: usize) {
-        let _ = self.tx.send(Request::ClickTool {
+        self.post(Request::ClickTool {
             tool_use_id,
             row,
             fallback: None,
@@ -1320,7 +1333,7 @@ impl EventHandle {
         item: RestoreItem,
         event_tx: makima_agent::EventSender,
     ) {
-        let _ = self.tx.send(Request::ClickTool {
+        self.post(Request::ClickTool {
             tool_use_id,
             row,
             fallback: Some(Box::new(ClickFallback { item, event_tx })),
@@ -1328,7 +1341,7 @@ impl EventHandle {
     }
 
     pub fn send_restore_complete(&self, flag: Arc<AtomicBool>) {
-        let _ = self.tx.send(Request::RestoreComplete { flag });
+        self.post(Request::RestoreComplete { flag });
     }
 
     /// Blocks until every restore item queued so far has finished; restores
@@ -1347,7 +1360,7 @@ impl EventHandle {
     }
 
     pub fn fire_autocmd(&self, event: &str, data: serde_json::Value) {
-        let _ = self.tx.try_send(Request::FireAutocmd {
+        self.post(Request::FireAutocmd {
             event: event.to_owned(),
             data,
             agent: None,
@@ -1356,7 +1369,7 @@ impl EventHandle {
 
     /// Fires {event} as {agent}'s, so callbacks get its handle and a ctx.
     pub fn fire_agent_autocmd(&self, event: &str, agent: AgentRef, data: serde_json::Value) {
-        let _ = self.tx.try_send(Request::FireAutocmd {
+        self.post(Request::FireAutocmd {
             event: event.to_owned(),
             data,
             agent: Some(agent),
@@ -1365,7 +1378,7 @@ impl EventHandle {
 
     /// Fires the lifecycle autocmds of every agent in {manager}'s graph.
     pub fn observe_agents(&self, manager: &AgentManagerHandle) {
-        let _ = self.tx.try_send(Request::ObserveAgents(manager.clone()));
+        self.post(Request::ObserveAgents(manager.clone()));
     }
 
     /// Queues one `splash.render` frame without waiting for the Lua host.
@@ -1420,14 +1433,14 @@ impl EventHandle {
     /// priority lane so a frame pull queued right after sees it in channel
     /// order. Only called when the reported version actually changes.
     pub fn set_version(&self, current: &str, latest: Option<&str>) {
-        let _ = self.prio_tx.try_send(Request::SetVersion {
+        self.post(Request::SetVersion {
             current: current.to_owned(),
             latest: latest.map(str::to_owned),
         });
     }
 
     pub fn set_clock_format(&self, format: makima_config::ClockFormat) {
-        let _ = self.prio_tx.try_send(Request::SetClockFormat(format));
+        self.post(Request::SetClockFormat(format));
     }
 
     pub fn provider_usage_changed(
@@ -1435,30 +1448,26 @@ impl EventHandle {
         snapshot: crate::ProviderUsageSnapshot,
         invalidation: Option<crate::ProviderUsageInvalidation>,
     ) -> bool {
-        self.prio_tx
-            .send(Request::ProviderUsageChanged {
-                snapshot,
-                invalidation,
-            })
-            .is_ok()
+        self.post(Request::ProviderUsageChanged {
+            snapshot,
+            invalidation,
+        })
     }
 
     /// Runs keymap callback {id} against the target the host captured when
     /// the key was pressed.
     pub fn run_keybind_callback(&self, id: u64, target: Option<TrustedTarget>) -> bool {
-        self.prio_tx
-            .try_send(Request::RunKeybindCallback {
-                id,
-                target: target.map(Box::new),
-            })
-            .is_ok()
+        self.post(Request::RunKeybindCallback {
+            id,
+            target: target.map(Box::new),
+        })
     }
 
     /// Reports a host list-picker dialog event (selection change, idle
     /// timeout, done) to the Lua thread so the callbacks stored with the
     /// dialog fire; `Done` drains the store entry.
     pub fn picker_event(&self, id: u64, ev: PickerEvent) {
-        let _ = self.prio_tx.try_send(Request::PickerEvent { id, ev });
+        self.post(Request::PickerEvent { id, ev });
     }
 }
 

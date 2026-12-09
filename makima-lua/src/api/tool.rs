@@ -39,12 +39,10 @@ use mlua::{
 };
 use serde_json::{Value, json};
 
-use crate::agent_errors::{
-    DELEGATED_REGISTRATION, NO_ORCHESTRATION_SERVICES, TRUSTED_RUN_COMMAND_REQUIRED,
-};
-use crate::api::PluginLoadContext;
+use crate::agent_errors::AgentApiError;
 use crate::api::completion::add_completion_fns;
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
+use crate::api::registry::{PluginRegistrations, release_keys};
 use crate::api::session_option::add_session_option_fn;
 use crate::api::ui::buf::{BufHandle, line_to_lua};
 use crate::api::util::command::{
@@ -233,6 +231,32 @@ pub(crate) struct PendingTool {
 }
 
 pub(crate) type PendingTools = Arc<Mutex<Vec<PendingTool>>>;
+
+impl PendingTool {
+    pub(crate) fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
+        let permission_scopes = match self.permission_scopes {
+            Some(PermissionScopeSpec::Callback(key)) => Some(key),
+            _ => None,
+        };
+        let mutable_path = match self.mutable_path {
+            Some(MutablePathSpec::Callback(key)) => Some(key),
+            _ => None,
+        };
+        std::iter::once(self.handler_key).chain(
+            [
+                self.header_key,
+                self.restore_key,
+                self.start_key,
+                permission_scopes,
+                mutable_path,
+                self.describe_key,
+                self.lifecycle_key,
+            ]
+            .into_iter()
+            .flatten(),
+        )
+    }
+}
 
 pub(crate) struct PendingRule {
     pub(crate) tool: Arc<str>,
@@ -1139,7 +1163,7 @@ fn register_command(
     spec: Table,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> { register_command_from_lua(lua, &spec, plugin, pending) };
@@ -1201,7 +1225,7 @@ async fn run_command(
     cmdline: String,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(TRUSTED_RUN_COMMAND_REQUIRED));
+        return Ok(err_pair(AgentApiError::TrustedRunCommandRequired));
     }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
     let depth = command_depth(&lua).saturating_add(1);
@@ -1221,9 +1245,12 @@ async fn run_command(
         return Ok((Some(true), None));
     }
     let Some(ctx) = ctx else {
-        return Ok(err_pair(TRUSTED_RUN_COMMAND_REQUIRED));
+        return Ok(err_pair(AgentApiError::TrustedRunCommandRequired));
     };
-    let trusted = try_pair!(ctx.trusted(&lua).map_err(|_| TRUSTED_RUN_COMMAND_REQUIRED));
+    let trusted = try_pair!(
+        ctx.trusted(&lua)
+            .map_err(|_| AgentApiError::TrustedRunCommandRequired.message())
+    );
     try_pair!(trusted.validate_incarnation());
     let target = TrustedTarget {
         target: trusted.target.clone(),
@@ -1232,7 +1259,7 @@ async fn run_command(
     let incarnation = try_pair!(trusted.target_incarnation(&trusted.target));
     let target = try_pair!(PinnedCommandTarget::pin_incarnation(target, incarnation));
     drop(ctx);
-    let services = try_pair!(services(&lua).ok_or(NO_ORCHESTRATION_SERVICES));
+    let services = try_pair!(services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     let run = try_pair!(services.command_runner(&target.target));
     try_pair!(run(cmdline, depth, target).await);
     Ok((Some(true), None))
@@ -1475,7 +1502,7 @@ lua_table! {
 
 pub(crate) fn create_api_table(
     lua: &Lua,
-    context: PluginLoadContext,
+    registrations: &PluginRegistrations,
     plugin: Arc<str>,
     opts: PluginOpts,
 ) -> LuaResult<Table> {
@@ -1483,11 +1510,11 @@ pub(crate) fn create_api_table(
     add_tool_fns(
         &t,
         lua,
-        context.pending.clone(),
-        context.pending_rules.clone(),
-        context.pending_commands.clone(),
-        context.pending_options.clone(),
-        context.pending_prompts.clone(),
+        registrations.tools.clone(),
+        registrations.rules.clone(),
+        registrations.commands.clone(),
+        registrations.options.clone(),
+        registrations.prompts.clone(),
         Arc::clone(&plugin),
         opts,
     )?;
@@ -1495,10 +1522,10 @@ pub(crate) fn create_api_table(
         &t,
         lua,
         Arc::clone(&plugin),
-        context.pending_sources.clone(),
-        context.pending_expanders.clone(),
+        registrations.sources.clone(),
+        registrations.expanders.clone(),
     )?;
-    add_session_option_fn(&t, lua, context.pending_session_options.clone())?;
+    add_session_option_fn(&t, lua, registrations.session_options.clone())?;
     run_command__register(&t, lua)?;
     Ok(t)
 }
@@ -1746,7 +1773,7 @@ fn register_tool_from_lua(lua: &Lua, spec: &Table, pending: PendingTools) -> Lua
     let schema_table: LuaValue = spec
         .get("schema")
         .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
-    let audiences: Option<mlua::Table> = spec.get("audiences").ok();
+    let audiences: Option<Table> = spec_opt(spec, "audiences", "a table of audience names")?;
 
     let schema_val: Value = lua.from_value(schema_table)?;
     let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
@@ -1810,13 +1837,11 @@ fn register_tool_from_lua(lua: &Lua, spec: &Table, pending: PendingTools) -> Lua
         }
     };
 
-    let header_fn: Option<Function> = spec.get("header").ok();
-    let restore_fn: Option<Function> = spec.get("restore").ok();
-    let start_fn: Option<Function> = spec.get("start").ok();
-    let kind: Option<Arc<str>> = spec
-        .get::<String>("kind")
-        .ok()
-        .map(|s| Arc::from(s.as_str()));
+    let header_fn: Option<Function> = spec_opt(spec, "header", "a function")?;
+    let restore_fn: Option<Function> = spec_opt(spec, "restore", "a function")?;
+    let start_fn: Option<Function> = spec_opt(spec, "start", "a function")?;
+    let kind: Option<Arc<str>> =
+        spec_opt::<String>(spec, "kind", "a string")?.map(|s| Arc::from(s.as_str()));
     let audience = parse_audience(audiences, ToolAudience::default())?;
     let enabled_by_default = match spec.get::<LuaValue>("enabled_by_default")? {
         LuaValue::Nil => true,
@@ -1852,7 +1877,7 @@ fn register_tool_from_lua(lua: &Lua, spec: &Table, pending: PendingTools) -> Lua
         .transpose()?;
     let start_key = start_fn.map(|f| lua.create_registry_value(f)).transpose()?;
 
-    let describe_fn: Option<Function> = spec.get("describe").ok();
+    let describe_fn: Option<Function> = spec_opt(spec, "describe", "a function")?;
     let describe_key = describe_fn
         .map(|f| lua.create_registry_value(f))
         .transpose()?;
@@ -1982,7 +2007,7 @@ fn parse_arguments(
     })();
     if let Err(error) = result {
         for completion in completions.into_iter().flatten() {
-            remove_argument_completion(lua, completion);
+            release_keys(lua, completion.into_keys());
         }
         return Err(error);
     }
@@ -2105,7 +2130,7 @@ fn parse_argument_completion(lua: &Lua, spec: &Table) -> LuaResult<ArgumentCompl
         Ok(())
     })();
     if let Err(error) = result {
-        remove_argument_completion(lua, staged);
+        release_keys(lua, staged.into_keys());
         return Err(error);
     }
     Ok(staged)
@@ -2129,32 +2154,6 @@ fn parse_completion_policy(value: LuaValue) -> LuaResult<CompletionPolicy> {
         _ => Err(mlua::Error::runtime(
             "register_command: argument completion policy must be false or a string",
         )),
-    }
-}
-
-fn remove_argument_completion(lua: &Lua, completion: ArgumentCompletion) {
-    for key in [
-        Some(completion.completion),
-        completion.on_highlight,
-        completion.on_accept,
-        completion.on_cancel,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = lua.remove_registry_value(key);
-    }
-}
-
-fn remove_command_registry_values(lua: &Lua, entry: CommandEntry) {
-    let CommandEntry {
-        handler,
-        argument_completions,
-        ..
-    } = entry;
-    let _ = lua.remove_registry_value(handler);
-    for completion in argument_completions.into_iter().flatten() {
-        remove_argument_completion(lua, completion);
     }
 }
 
@@ -2217,7 +2216,7 @@ fn register_command_from_lua(
         Ok(key) => key,
         Err(error) => {
             for completion in argument_completions.into_iter().flatten() {
-                remove_argument_completion(lua, completion);
+                release_keys(lua, completion.into_keys());
             }
             return Err(error);
         }
@@ -2238,7 +2237,7 @@ fn register_command_from_lua(
     if crate::runtime::loading_plugin_is(lua, &plugin) {
         let mut pending = pending.lock_unpoisoned();
         if let Some(previous) = pending.insert(Arc::clone(&name), entry) {
-            remove_command_registry_values(lua, previous);
+            release_keys(lua, previous.into_keys());
         }
         return Ok(());
     }
@@ -2270,12 +2269,12 @@ fn register_command_from_lua(
             None
         };
         if let Some(failed) = failed {
-            remove_command_registry_values(lua, failed);
+            release_keys(lua, failed.into_keys());
         }
         return Err(error);
     }
     if let Some(previous) = previous {
-        remove_command_registry_values(lua, previous);
+        release_keys(lua, previous.into_keys());
     }
     Ok(())
 }

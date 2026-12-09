@@ -13,8 +13,9 @@ use strum::VariantNames;
 
 use makima_agent::{AgentId, POST_LEVELS, Post, PostLevel};
 
-use crate::agent_errors::{BLANK_POST, UNKNOWN_POST_LEVEL, UNKNOWN_POST_OPTION};
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
+use crate::api::registry::{PluginRegistry, clear_plugin, release_keys};
 use crate::api::util::command::{
     Anchor, Border, BuiltinAction, Dimension, FloatConfig, HintEntries, HintWriter, Split,
     StatusContent, StatusContentEntries, StatusContentSnapshot, StatusContentWriter, StatusEntry,
@@ -79,12 +80,6 @@ impl StatusContentStore {
         self.roots.len() != len
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) -> bool {
-        let len = self.roots.len();
-        self.roots.retain(|(_, owner), _| owner.as_ref() != plugin);
-        self.content.remove(plugin).is_some() || self.roots.len() != len
-    }
-
     pub fn has_plugin_content(&self, plugin: &str) -> bool {
         self.content.contains_key(plugin)
     }
@@ -145,21 +140,6 @@ impl ClickRegions {
         Ok(())
     }
 
-    pub(crate) fn remove_plugin(&mut self, lua: &Lua, plugin: &str) {
-        let ids: Vec<u32> = self
-            .ids
-            .iter()
-            .filter(|((owner, _), _)| owner.as_ref() == plugin)
-            .map(|(_, id)| *id)
-            .collect();
-        for id in ids {
-            if let Some(key) = self.keys.remove(&id) {
-                let _ = lua.remove_registry_value(key);
-            }
-        }
-        self.ids.retain(|(owner, _), _| owner.as_ref() != plugin);
-    }
-
     pub(crate) fn function(&self, lua: &Lua, id: u32) -> Option<mlua::Function> {
         let key = self.keys.get(&id)?;
         lua.registry_value::<mlua::Function>(key).ok()
@@ -187,10 +167,6 @@ impl HintStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
-        self.hints.retain(|k, _| k.as_ref() != plugin);
-    }
-
     pub fn snapshot_entries(&self) -> HintEntries {
         self.hints
             .iter()
@@ -199,7 +175,54 @@ impl HintStore {
     }
 }
 
-fn publish_hint_snapshot(lua: &Lua) {
+impl PluginRegistry for StatusContentStore {
+    type Released = bool;
+
+    fn clear_plugin(&mut self, plugin: &str) -> bool {
+        let len = self.roots.len();
+        self.roots.retain(|(_, owner), _| owner.as_ref() != plugin);
+        self.content.remove(plugin).is_some() || self.roots.len() != len
+    }
+
+    fn settle(lua: &Lua, changed: bool) {
+        if changed {
+            publish_status_content_snapshot(lua);
+        }
+    }
+}
+
+impl PluginRegistry for ClickRegions {
+    type Released = Vec<RegistryKey>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
+        let keys = self
+            .ids
+            .iter()
+            .filter(|((owner, _), _)| owner.as_ref() == plugin)
+            .filter_map(|(_, id)| self.keys.remove(id))
+            .collect();
+        self.ids.retain(|(owner, _), _| owner.as_ref() != plugin);
+        keys
+    }
+
+    fn settle(lua: &Lua, keys: Vec<RegistryKey>) {
+        release_keys(lua, keys);
+    }
+}
+
+impl PluginRegistry for HintStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.hints.retain(|k, _| k.as_ref() != plugin);
+    }
+
+    fn settle(lua: &Lua, (): ()) {
+        publish_hint_snapshot(lua);
+    }
+}
+
+pub(crate) fn publish_hint_snapshot(lua: &Lua) {
     if let Some(store) = lua.app_data_ref::<HintStore>() {
         let entries = store.snapshot_entries();
         if let Some(writer) = lua.app_data_ref::<HintWriter>() {
@@ -913,7 +936,7 @@ fn post(
 ) -> LuaResult<Pair<bool>> {
     let target = try_pair!(ctx.trusted(lua));
     if text.trim().is_empty() {
-        return Ok(err_pair(BLANK_POST));
+        return Ok(err_pair(AgentApiError::BlankPost));
     }
     let mut post = Post {
         text,
@@ -926,14 +949,16 @@ fn post(
             let known = matches!(&key, mlua::Value::String(name) if POST_OPTIONS.contains(&&*name.to_str()?));
             if !known {
                 return Ok(err_pair(format!(
-                    "{UNKNOWN_POST_OPTION}: {}",
+                    "{}: {}",
+                    AgentApiError::UnknownPostOption,
                     key.to_string()?
                 )));
             }
         }
         if let Some(level) = opts.get::<Option<String>>("level")? {
             post.level = try_pair!(PostLevel::parse(&level).ok_or_else(|| format!(
-                "{UNKNOWN_POST_LEVEL} '{level}', expected one of: {}",
+                "{} '{level}', expected one of: {}",
+                AgentApiError::UnknownPostLevel,
                 POST_LEVELS.join(", ")
             )));
         }
@@ -988,9 +1013,7 @@ pub(crate) fn create_ui_table(
         "set_status_content",
         lua.create_function(move |lua, value: mlua::Value| {
             if matches!(value, mlua::Value::Nil) {
-                if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
-                    regions.remove_plugin(lua, &p);
-                }
+                clear_plugin::<ClickRegions>(lua, &p);
                 let changed = lua
                     .app_data_mut::<StatusContentStore>()
                     .is_some_and(|mut store| store.set(Arc::clone(&p), Vec::new()));
@@ -1043,10 +1066,8 @@ pub(crate) fn create_ui_table(
                 };
                 content.push(crate::api::util::command::StatusEntry { text, style, click });
             }
-            if content.is_empty()
-                && let Some(mut regions) = lua.app_data_mut::<ClickRegions>()
-            {
-                regions.remove_plugin(lua, &p);
+            if content.is_empty() {
+                clear_plugin::<ClickRegions>(lua, &p);
             }
             if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
                 let len = content.len();

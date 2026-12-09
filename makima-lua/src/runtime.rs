@@ -40,7 +40,7 @@ use mlua::{
     ffi,
 };
 
-use crate::agent_errors::INVOCATION_EXPIRED;
+use crate::agent_errors::AgentApiError;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
 use crate::splash::{SplashFrame, SplashPull};
 use serde_json::Value;
@@ -57,35 +57,36 @@ use makima_storage::id::{MakimaId, SessionRef};
 
 use crate::api::autocmd::{self, AutocmdStore};
 use crate::api::completion::{self, CompletionCtx, ItemSpec};
+use crate::api::create_makima_global;
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
 use crate::api::fs::FsBackend;
 use crate::api::keymap::KeymapReader;
-use crate::api::keymap::{KeymapStore, KeymapWriter, PendingKeymaps};
+use crate::api::keymap::{KeymapStore, KeymapWriter};
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
-use crate::api::provider::{PendingProviders, ProviderStore};
+use crate::api::provider::ProviderStore;
+use crate::api::registry::{PluginRegistrations, release_keys};
 use crate::api::session_option::{
-    PendingSessionOptions, SessionOptionStore, SessionOptionValidation, SessionOptionValidators,
+    SessionOptionStore, SessionOptionValidation, SessionOptionValidators,
     activate_pending as activate_session_options, commit_catalog as commit_session_option_catalog,
     restore as restore_session_options, unload as unload_session_options, validate_option_value,
 };
 use crate::api::slot::{LayeredTools, SlotStore, run_host_chain};
-use crate::api::store::{self, Store};
+use crate::api::store::Store;
 use crate::api::timer::{self, TimerStore};
 use crate::api::tool::{
-    LuaTool, MutablePathSpec, PendingRules, PendingTool, PendingTools, PermissionScopeSpec,
-    ToolCallReply, resolve_rules,
+    LuaTool, MutablePathSpec, PermissionScopeSpec, ToolCallReply, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::{ClickRegions, HintStore, StatusContentStore};
 use crate::api::util::command::{
-    ArgumentCompletion, CommandCompletionCallbacks, CommandGenerationMap, CommandHandlerMap,
-    HintWriter, StatusContentWriter, UiAction,
+    ArgumentCompletion, CommandCompletionCallbacks, CommandEntry, CommandGenerationMap,
+    CommandHandlerMap, HintWriter, PendingCommandMap, RetiredCommandHandlerMap,
+    StatusContentWriter, UiAction,
 };
 use crate::api::util::convert::{json_to_lua, lua_to_json_strict, lua_to_json_within};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
 use crate::api::util::setup::ConfigStore;
-use crate::api::{PluginLoadContext, create_makima_global};
 use crate::ctx::Ctx;
 use crate::docs_render;
 use crate::error::PluginError;
@@ -185,6 +186,15 @@ pub(crate) enum HintContent {
     Callback(RegistryKey),
 }
 
+impl HintContent {
+    pub(crate) fn into_key(self) -> Option<RegistryKey> {
+        match self {
+            Self::Callback(key) => Some(key),
+            Self::Static(_) => None,
+        }
+    }
+}
+
 pub(crate) struct PromptHintRegistration {
     pub(crate) prompts: Option<Vec<PromptId>>,
     pub(crate) slot: Slot,
@@ -226,7 +236,8 @@ pub(crate) struct HostId(pub(crate) u64);
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Load/clear drain in-flight tools before mutating plugin environments.
-pub enum Request {
+#[derive(strum::IntoStaticStr)]
+pub(crate) enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
@@ -459,6 +470,26 @@ pub enum Request {
             >,
         >,
     },
+}
+
+/// The queue a request waits in. The Lua thread serves the priority lane
+/// first, so what the user is waiting on skips queued bulk work.
+pub(crate) enum Lane {
+    Normal,
+    Priority,
+}
+
+impl Request {
+    pub(crate) fn lane(&self) -> Lane {
+        match self {
+            Self::SetVersion { .. }
+            | Self::SetClockFormat(_)
+            | Self::ProviderUsageChanged { .. }
+            | Self::RunKeybindCallback { .. }
+            | Self::PickerEvent { .. } => Lane::Priority,
+            _ => Lane::Normal,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -736,10 +767,10 @@ impl TaskCell {
             .as_ref()
             .is_some_and(|owner| !owner.is_alive())
         {
-            return Err(crate::agent_errors::ORCHESTRATION_CONTEXT_EXPIRED.into());
+            return Err(crate::agent_errors::AgentApiError::OrchestrationContextExpired.into());
         }
         if !self.is_live() {
-            return Err(crate::agent_errors::INVOCATION_EXPIRED.into());
+            return Err(crate::agent_errors::AgentApiError::InvocationExpired.into());
         }
         Ok(())
     }
@@ -1707,7 +1738,7 @@ pub(crate) fn in_delegated_tool(lua: &Lua) -> bool {
 pub(crate) fn deny_delegated_registration(lua: &Lua) -> mlua::Result<()> {
     if in_delegated_tool(lua) {
         return Err(mlua::Error::runtime(
-            crate::agent_errors::DELEGATED_REGISTRATION,
+            crate::agent_errors::AgentApiError::DelegatedRegistration.message(),
         ));
     }
     validate_plugin_effect(lua).map_err(mlua::Error::runtime)
@@ -2028,7 +2059,7 @@ fn validate_mutation_task(handle: Option<TaskHandle>) -> Result<(), String> {
         let cell = lock_cell(&handle);
         cell.validate_plugin_effect()?;
         if !cell.mutations_open {
-            return Err(INVOCATION_EXPIRED.into());
+            return Err(AgentApiError::InvocationExpired.into());
         }
         current = cell.mutation_owner.clone();
     }
@@ -2394,7 +2425,7 @@ async fn run_work_fn(
                     plugin.clone(),
                     incarnation
                         .clone()
-                        .unwrap_or_else(|| Err(INVOCATION_EXPIRED.into())),
+                        .unwrap_or_else(|| Err(AgentApiError::InvocationExpired.into())),
                 )
             });
             func.call_async::<LuaValue>(ctx)
@@ -2539,6 +2570,24 @@ struct ToolKeys {
     mutable_path: Option<RegistryKey>,
     describe: Option<RegistryKey>,
     lifecycle: Option<RegistryKey>,
+}
+
+impl ToolKeys {
+    fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
+        std::iter::once(self.handler).chain(
+            [
+                self.header,
+                self.restore,
+                self.start,
+                self.permission_scopes,
+                self.mutable_path,
+                self.describe,
+                self.lifecycle,
+            ]
+            .into_iter()
+            .flatten(),
+        )
+    }
 }
 
 struct PluginOwner {
@@ -2954,7 +3003,6 @@ struct LuaRuntime {
     /// matter: the thread keeps its own `Lua` clone alive.
     _watchdog: Watchdog,
     lua: Lua,
-    pending: PendingTools,
     plugin_rules: Arc<PluginRuleStore>,
     plugins: PluginMap,
     live_tasks: LiveTasks,
@@ -2969,18 +3017,6 @@ struct LuaRuntime {
     command_producers: Arc<Mutex<HashMap<Arc<str>, Producer>>>,
     command_arguments: CoalescedLatest<CommandArgumentRequest>,
     command_argument_lifecycle: CoalescedLatest<CommandArgumentLifecycleRequest>,
-}
-
-fn discard_pending_prompt_callbacks(lua: &Lua, pending: PendingPromptHintCallbacks) {
-    let map = std::mem::take(&mut *pending.lock_unpoisoned());
-    for regs in map.into_values() {
-        for reg in regs {
-            if let HintContent::Callback(key) = reg.content {
-                let _ = lua.remove_registry_value(key);
-            }
-        }
-    }
-    lua.remove_app_data::<PendingPromptHintCallbacks>();
 }
 
 impl LuaRuntime {
@@ -3012,7 +3048,6 @@ impl LuaRuntime {
                 plugin: "<init>".to_owned(),
                 source: e,
             })?;
-        let pending: PendingTools = Arc::new(Mutex::new(Vec::new()));
         let watchdog = Watchdog::spawn(&lua, Arc::clone(&shutdown));
 
         let globals = lua.globals();
@@ -3128,7 +3163,6 @@ impl LuaRuntime {
         Ok(Self {
             _watchdog: watchdog,
             lua,
-            pending,
             plugin_rules,
             plugins,
             live_tasks: Rc::new(RefCell::new(HashMap::new())),
@@ -3274,131 +3308,6 @@ impl LuaRuntime {
         }
     }
 
-    fn drop_plugin_keys(&mut self, name: &str) {
-        crate::orchestration::revoke_plugin(&self.lua, name);
-        crate::api::state::unload(&self.lua, name);
-        if let Some(producer) = self.command_producers.lock_unpoisoned().remove(name) {
-            producer.remove();
-        }
-        let retired = self
-            .lua
-            .app_data_mut::<CommandHandlerMap>()
-            .and_then(|mut commands| commands.remove(name));
-        if let Some(entries) = retired {
-            if let Some(mut retired) = self
-                .lua
-                .app_data_mut::<crate::api::util::command::RetiredCommandHandlerMap>()
-            {
-                retired.push((Arc::from(name), entries));
-            }
-            if let Some(generations) = self.lua.app_data_ref::<Arc<Mutex<CommandGenerationMap>>>() {
-                let mut generations = generations.lock_unpoisoned();
-                generations.retain(|(plugin, _), _| plugin.as_ref() != name);
-            }
-            let _ = self.tx.send(Request::DropCommandKeys {
-                plugin: Arc::from(name),
-            });
-        }
-        self.warm_tools.borrow_mut().clear();
-        with_jobs(&self.lua, |store| {
-            store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::from(name)));
-        });
-        if let Some(mut store) = self.lua.app_data_mut::<PluginOptionSpecs>() {
-            store.remove(name);
-        }
-        if let Some(mut store) = self.lua.app_data_mut::<ProviderStore>() {
-            store.clear_plugin(name);
-        }
-        if let Some(mut store) = self
-            .lua
-            .app_data_mut::<crate::api::compaction::StrategyStore>()
-        {
-            store.clear_plugin(name);
-        }
-        if let Some(mut store) = self.lua.app_data_mut::<AutocmdStore>() {
-            store.clear_plugin(name);
-        }
-        if let Some(mut mirror) = self.lua.app_data_mut::<crate::api::usage::UsageMirror>() {
-            mirror.clear_plugin(name);
-        }
-        if let Some(mut store) = self.lua.app_data_mut::<TimerStore>() {
-            for key in store.clear_plugin(name) {
-                let _ = self.lua.remove_registry_value(key);
-            }
-        }
-        let changed = if let Some(mut store) = self.lua.app_data_mut::<Store>() {
-            store.clear_plugin(name)
-        } else {
-            Vec::new()
-        };
-        for registry in changed {
-            let data = self
-                .lua
-                .create_table()
-                .and_then(|t| t.set("registry", registry.as_str()).map(|_| t));
-            match data {
-                Ok(data) => autocmd::dispatch(
-                    &self.lua,
-                    store::STORE_CHANGED,
-                    None,
-                    LuaValue::Table(data),
-                    None,
-                ),
-                Err(e) => {
-                    tracing::warn!(
-                        registry = %registry,
-                        error = %e,
-                        "failed to build StoreChanged data"
-                    )
-                }
-            }
-        }
-        if let Some(mut store) = self.lua.app_data_mut::<SlotStore>() {
-            store.clear_plugin(name);
-        }
-        if let Some(owner) = self.plugins.borrow_mut().remove(name) {
-            for (_, tk) in owner.tools {
-                if let Err(e) = self.lua.remove_registry_value(tk.handler) {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua handler key");
-                }
-                if let Some(sk) = tk.header
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua header key");
-                }
-                if let Some(sk) = tk.permission_scopes
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua permission_scopes key");
-                }
-                if let Some(sk) = tk.start
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua start key");
-                }
-                if let Some(key) = tk.lifecycle {
-                    let _ = self.lua.remove_registry_value(key);
-                }
-                if let Some(sk) = tk.describe
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua describe key");
-                }
-            }
-        }
-        if let Some(mut hints) = self.lua.app_data_mut::<PromptHintCallbacks>()
-            && let Some(regs) = hints.remove(name)
-        {
-            for reg in regs {
-                if let HintContent::Callback(key) = reg.content
-                    && let Err(e) = self.lua.remove_registry_value(key)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop prompt hint key");
-                }
-            }
-        }
-    }
-
     async fn run_hint_callback(&self, plugin: &str, func: Function) -> Option<String> {
         let result: mlua::Result<LuaValue> =
             run_detached(&self.lua, func.call_async::<LuaValue>(())).await;
@@ -3491,24 +3400,6 @@ impl LuaRuntime {
         slots
     }
 
-    fn drain_pending(&self) -> Vec<PendingTool> {
-        self.pending.lock_unpoisoned().drain(..).collect()
-    }
-
-    fn discard_pending_commands(&mut self, pending: crate::api::util::command::PendingCommandMap) {
-        let entries = std::mem::take(&mut *pending.lock_unpoisoned());
-        for entry in entries.into_values() {
-            crate::api::util::command::remove_command_entry(&self.lua, entry);
-        }
-    }
-
-    fn discard_pending_keymaps(&mut self, pending: crate::api::keymap::PendingKeymapStore) {
-        let (bindings, _) = pending.lock_unpoisoned().drain();
-        for binding in bindings {
-            let _ = self.lua.remove_registry_value(binding.callback);
-        }
-    }
-
     fn prepare_pending_commands(
         &self,
         plugin: &Arc<str>,
@@ -3552,20 +3443,12 @@ impl LuaRuntime {
         })
     }
 
-    fn commit_pending_registrations(
-        &mut self,
-        plugin: &Arc<str>,
-        pending_commands: crate::api::util::command::PendingCommandMap,
-        pending_keymaps: crate::api::keymap::PendingKeymapStore,
-    ) {
-        let mut pending_commands = pending_commands.lock_unpoisoned();
-        let candidate = std::mem::take(&mut *pending_commands);
-        drop(pending_commands);
-        let old = {
-            self.lua
-                .app_data_mut::<CommandHandlerMap>()
-                .and_then(|mut live| live.insert(Arc::clone(plugin), candidate))
-        };
+    fn commit_commands(&self, plugin: &Arc<str>, pending: &PendingCommandMap) {
+        let candidate = std::mem::take(&mut *pending.lock_unpoisoned());
+        let old = self
+            .lua
+            .app_data_mut::<CommandHandlerMap>()
+            .and_then(|mut live| live.insert(Arc::clone(plugin), candidate));
         if let Some(commands) = self.lua.app_data_ref::<CommandHandlerMap>() {
             let generations = self
                 .lua
@@ -3580,197 +3463,24 @@ impl LuaRuntime {
             }
         }
         if let Some(entries) = old {
-            if let Some(mut retired) = self
-                .lua
-                .app_data_mut::<crate::api::util::command::RetiredCommandHandlerMap>()
-            {
-                retired.push((Arc::clone(plugin), entries));
-            }
-            let _ = self.tx.send(Request::DropCommandKeys {
+            self.retire_commands(plugin, entries);
+        }
+    }
+
+    /// Retired handlers stay readable until requests queued before the
+    /// retirement have run; `DropCommandKeys` releases them after those.
+    fn retire_commands(&self, plugin: &Arc<str>, entries: HashMap<Arc<str>, CommandEntry>) {
+        if let Some(mut retired) = self.lua.app_data_mut::<RetiredCommandHandlerMap>() {
+            retired.push((Arc::clone(plugin), entries));
+        }
+        if self
+            .tx
+            .send(Request::DropCommandKeys {
                 plugin: Arc::clone(plugin),
-            });
-        }
-        let (candidate, deletions) = pending_keymaps.lock_unpoisoned().drain();
-        let mut old_callbacks = Vec::new();
-        if let Some(mut live) = self.lua.app_data_mut::<KeymapStore>() {
-            old_callbacks.extend(live.clear_plugin(plugin));
-            for (key, modifiers) in deletions {
-                old_callbacks.extend(live.del(key, modifiers));
-            }
-            for binding in candidate {
-                if let Some(old) = live.insert_stored(binding) {
-                    old_callbacks.push(old);
-                }
-            }
-            let entries = live.snapshot_entries();
-            drop(live);
-            if let Some(writer) = self.lua.app_data_ref::<KeymapWriter>() {
-                writer.publish(entries);
-            }
-        }
-        for key in old_callbacks {
-            let _ = self.lua.remove_registry_value(key);
-        }
-    }
-
-    fn commit_pending_completion(
-        &mut self,
-        plugin: &Arc<str>,
-        sources: Arc<Mutex<completion::PendingCompletionStore>>,
-        expanders: Arc<Mutex<completion::PendingExpanderStore>>,
-    ) {
-        let sources = std::mem::take(&mut sources.lock_unpoisoned().0);
-        let expanders = std::mem::take(&mut expanders.lock_unpoisoned().0);
-        if let Some(mut store) = self.lua.app_data_mut::<completion::CompletionStore>() {
-            store.0.insert(Arc::clone(plugin), sources);
-        }
-        if let Some(mut store) = self.lua.app_data_mut::<completion::ExpanderStore>() {
-            store.0.insert(Arc::clone(plugin), expanders);
-        }
-    }
-
-    fn commit_pending_options(
-        &mut self,
-        plugin: &Arc<str>,
-        pending: crate::api::options::PendingPluginOptionSpecs,
-    ) {
-        if let Some(specs) = pending.lock_unpoisoned().take()
-            && let Some(mut store) = self.lua.app_data_mut::<PluginOptionSpecs>()
+            })
+            .is_err()
         {
-            store.insert(Arc::clone(plugin), specs);
-        } else if let Some(mut store) = self.lua.app_data_mut::<PluginOptionSpecs>() {
-            store.remove(plugin);
-        }
-    }
-
-    fn discard_pending_autocmds(&mut self, pending: crate::api::autocmd::PendingAutocmdStore) {
-        drop(pending.lock_unpoisoned());
-    }
-
-    fn discard_pending_timers(&mut self, pending: crate::api::timer::PendingTimerStore) {
-        let keys = pending.lock_unpoisoned().discard_candidate();
-        for key in keys {
-            let _ = self.lua.remove_registry_value(key);
-        }
-    }
-
-    fn commit_pending_autocmds(
-        &mut self,
-        plugin: &str,
-        pending: crate::api::autocmd::PendingAutocmdStore,
-    ) {
-        let candidate = std::mem::take(&mut *pending.lock_unpoisoned());
-        if let Some(mut live) = self.lua.app_data_mut::<AutocmdStore>() {
-            live.replace_plugin(plugin, candidate);
-        }
-    }
-
-    fn commit_pending_timers(
-        &mut self,
-        plugin: &str,
-        pending: crate::api::timer::PendingTimerStore,
-    ) {
-        let candidate = std::mem::replace(&mut *pending.lock_unpoisoned(), TimerStore::new());
-        let old = self
-            .lua
-            .app_data_mut::<TimerStore>()
-            .map(|mut live| live.replace_plugin(plugin, candidate))
-            .unwrap_or_default();
-        for key in old {
-            let _ = self.lua.remove_registry_value(key);
-        }
-    }
-
-    fn discard_pending_plugin_slice(&mut self, pending: PendingPromptHintCallbacks) {
-        discard_pending_prompt_callbacks(&self.lua, pending);
-    }
-
-    fn discard_pending_completion(
-        &mut self,
-        sources: Arc<Mutex<completion::PendingCompletionStore>>,
-        expanders: Arc<Mutex<completion::PendingExpanderStore>>,
-    ) {
-        let _ = std::mem::take(&mut sources.lock_unpoisoned().0);
-        let _ = std::mem::take(&mut expanders.lock_unpoisoned().0);
-    }
-
-    fn commit_pending_store(&mut self, plugin: &str, pending: crate::api::store::PendingStore) {
-        let candidate = pending.lock_unpoisoned().drain();
-        let candidate_events: Vec<(String, String)> = candidate
-            .iter()
-            .map(|(registry, key, _, _)| (registry.clone(), key.clone()))
-            .collect();
-        let mut removed = if let Some(mut store) = self.lua.app_data_mut::<Store>() {
-            let removed = store.clear_plugin(plugin);
-            for (registry, key, owner, value) in candidate {
-                store
-                    .register(registry, key, owner, value)
-                    .expect("candidate store was validated during plugin load");
-            }
-            removed
-        } else {
-            Vec::new()
-        };
-        removed.sort_unstable();
-        removed.dedup();
-        for registry in removed {
-            if candidate_events.iter().any(|event| event.0 == registry) {
-                continue;
-            }
-            if let Ok(data) = self
-                .lua
-                .create_table()
-                .and_then(|table| table.set("registry", registry.as_str()).map(|_| table))
-            {
-                autocmd::dispatch(
-                    &self.lua,
-                    store::STORE_CHANGED,
-                    None,
-                    LuaValue::Table(data),
-                    None,
-                );
-            }
-        }
-        for (registry, key) in candidate_events {
-            if let Ok(data) = self.lua.create_table().and_then(|table| {
-                table.set("registry", registry)?;
-                table.set("key", key)?;
-                Ok(table)
-            }) {
-                autocmd::dispatch(
-                    &self.lua,
-                    store::STORE_CHANGED,
-                    None,
-                    LuaValue::Table(data),
-                    None,
-                );
-            }
-        }
-    }
-
-    fn discard_pending(&mut self, tools: Vec<PendingTool>) {
-        for t in tools {
-            if let Err(e) = self.lua.remove_registry_value(t.handler_key) {
-                tracing::warn!(error = %e, "failed to drop lua handler key on rollback");
-            }
-            if let Some(sk) = t.header_key
-                && let Err(e) = self.lua.remove_registry_value(sk)
-            {
-                tracing::warn!(error = %e, "failed to drop lua header key on rollback");
-            }
-            if let Some(PermissionScopeSpec::Callback(sk)) = t.permission_scopes
-                && let Err(e) = self.lua.remove_registry_value(sk)
-            {
-                tracing::warn!(error = %e, "failed to drop lua permission_scopes key on rollback");
-            }
-            if let Some(sk) = t.lifecycle_key {
-                let _ = self.lua.remove_registry_value(sk);
-            }
-            if let Some(sk) = t.describe_key
-                && let Err(e) = self.lua.remove_registry_value(sk)
-            {
-                tracing::warn!(error = %e, "failed to drop lua describe key on rollback");
-            }
+            tracing::warn!(%plugin, "lua thread queue closed; retired command keys stay until shutdown");
         }
     }
 
@@ -3852,341 +3562,66 @@ impl LuaRuntime {
             plugin: source_name.to_owned(),
             source: e,
         };
-
-        let stale = self.drain_pending();
-        debug_assert!(
-            stale.is_empty(),
-            "leftover pending tools from previous load"
-        );
-        self.discard_pending(stale);
-
-        // Scoped to this load so a failed load simply drops its rules; only a
-        // successful load commits them to the store.
-        let pending_rules: PendingRules = Arc::default();
-        let pending_commands = Arc::new(Mutex::new(HashMap::new()));
-        let pending_keymaps = Arc::new(Mutex::new(PendingKeymaps::new()));
-        let pending_store = Arc::new(Mutex::new(Store::default()));
-        let pending_state = crate::api::state::PendingState::default();
-        let pending_options = Arc::new(Mutex::new(None));
-        let pending_sources = Arc::new(Mutex::new(completion::PendingCompletionStore::default()));
-        let pending_expanders = Arc::new(Mutex::new(completion::PendingExpanderStore::default()));
-        let mut candidate_slots = self
-            .lua
-            .app_data_ref::<SlotStore>()
-            .map(|store| store.clone())
-            .unwrap_or_default();
-        candidate_slots.clear_plugin(&name);
-        let pending_slots = Arc::new(Mutex::new(candidate_slots));
-        let pending_prompts = Arc::new(Mutex::new(PromptHintCallbacks::default()));
-        let pending_hint = Arc::new(Mutex::new(None));
-        let pending_autocmds = Arc::new(Mutex::new({
-            let mut candidate = self
-                .lua
-                .app_data_ref::<AutocmdStore>()
-                .map(|store| store.clone())
-                .unwrap_or_default();
-            candidate.clear_plugin(&name);
-            candidate
-        }));
-        let pending_timers = Arc::new(Mutex::new(
-            TimerStore::candidate(&self.lua, &name).map_err(map_err)?,
-        ));
-
-        let require_root = plugin_dir.as_ref().map(|d| d.join("lua"));
         let generation = self
             .lua
             .app_data_ref::<SessionOptionStore>()
             .map_or(1, |store| store.next_generation(&name));
-        let pending_session_options = PendingSessionOptions::new(Arc::clone(&name), generation);
-        let pending_providers = PendingProviders::default();
-        let pending_strategies = crate::api::compaction::PendingStrategies::default();
-        let context = PluginLoadContext {
-            pending: Arc::clone(&self.pending),
-            pending_rules: Arc::clone(&pending_rules),
-            pending_autocmds: Arc::clone(&pending_autocmds),
-            pending_timers: Arc::clone(&pending_timers),
-            pending_session_options: pending_session_options.clone(),
-            pending_commands: Arc::clone(&pending_commands),
-            pending_keymaps: Arc::clone(&pending_keymaps),
-            pending_store: Arc::clone(&pending_store),
-            pending_state: pending_state.clone(),
-            pending_options: Arc::clone(&pending_options),
-            pending_sources: Arc::clone(&pending_sources),
-            pending_expanders: Arc::clone(&pending_expanders),
-            pending_slots: Arc::clone(&pending_slots),
-            pending_prompts: Arc::clone(&pending_prompts),
-            pending_hint: Arc::clone(&pending_hint),
-            pending_providers: Arc::clone(&pending_providers),
-            pending_strategies: Arc::clone(&pending_strategies),
-        };
-        // Global and project config share one root, so a plugin sees the
-        // same stores from either.
-        let root_name = if config_store.is_some() {
-            Arc::from(GLOBAL_INIT_OWNER)
-        } else {
-            Arc::clone(&name)
-        };
-        let (makima, root) = create_makima_global(
-            &self.lua,
-            context,
-            Arc::clone(&name),
-            root_name,
-            self.ui_action_tx.clone(),
-            permissions,
-            Arc::clone(&opts),
-        )
-        .map_err(map_err)?;
+        let registrations =
+            PluginRegistrations::begin(&self.lua, &name, generation).map_err(map_err)?;
+        let published = async {
+            let require_root = plugin_dir.as_ref().map(|d| d.join("lua"));
+            // Global and project config share one root, so a plugin sees the
+            // same stores from either.
+            let root_name = if config_store.is_some() {
+                Arc::from(GLOBAL_INIT_OWNER)
+            } else {
+                Arc::clone(&name)
+            };
+            let (makima, root) = create_makima_global(
+                &self.lua,
+                registrations.clone(),
+                Arc::clone(&name),
+                root_name,
+                self.ui_action_tx.clone(),
+                permissions,
+                Arc::clone(&opts),
+            )
+            .map_err(map_err)?;
+            if let Some(cs) = config_store {
+                let setup_fn = crate::api::util::setup::create_setup_fn(&self.lua, Arc::clone(cs))
+                    .map_err(map_err)?;
+                makima.set("setup", setup_fn).map_err(map_err)?;
+            }
+            let env = self.build_env(makima, require_root).map_err(map_err)?;
 
-        if let Some(cs) = config_store {
-            let setup_fn = crate::api::util::setup::create_setup_fn(&self.lua, Arc::clone(cs))
+            self.lua
+                .set_app_data(LoadingPlugin(Arc::clone(&name), generation));
+            let main_fn = self
+                .lua
+                .load(source)
+                .set_name(source_name)
+                .set_environment(env)
+                .into_function();
+            let exec_result = match main_fn {
+                Ok(func) => {
+                    queue_codegen(&self.codegen_queue, &func);
+                    func.call_async::<()>(Ctx::Plugin(root)).await
+                }
+                Err(e) => Err(e),
+            };
+            self.lua.remove_app_data::<LoadingPlugin>();
+            exec_result
+                .and_then(|()| self.check_opts_consumed(&name, &opts, &registrations.options))
                 .map_err(map_err)?;
-            makima.set("setup", setup_fn).map_err(map_err)?;
+            self.publish_load(&name, generation, &registrations).await
         }
-
-        let env = self.build_env(makima, require_root).map_err(map_err)?;
-
-        self.lua
-            .set_app_data(LoadingPlugin(Arc::clone(&name), generation));
-
-        let main_fn = self
-            .lua
-            .load(source)
-            .set_name(source_name)
-            .set_environment(env)
-            .into_function();
-        let exec_result = match main_fn {
-            Ok(func) => {
-                queue_codegen(&self.codegen_queue, &func);
-                func.call_async::<()>(Ctx::Plugin(root)).await
-            }
-            Err(e) => Err(e),
-        };
-
-        self.lua.remove_app_data::<LoadingPlugin>();
-        let exec_result =
-            exec_result.and_then(|()| self.check_opts_consumed(&name, &opts, &pending_options));
-        if let Err(e) = exec_result {
+        .await;
+        if let Err(error) = published {
             self.abort_candidate_jobs(&name, generation);
-            let stale = self.drain_pending();
-            self.discard_pending(stale);
-            self.discard_pending_commands(pending_commands);
-            self.discard_pending_keymaps(pending_keymaps);
-            self.discard_pending_completion(pending_sources, pending_expanders);
-            self.discard_pending_autocmds(pending_autocmds);
-            self.discard_pending_timers(pending_timers);
-            self.discard_pending_plugin_slice(pending_prompts);
-            self.lua
-                .remove_app_data::<crate::api::slot::PendingSlotStore>();
-            self.lua
-                .remove_app_data::<crate::api::ui::PendingHintStore>();
-            return Err(map_err(e));
+            registrations.discard(&self.lua);
+            return Err(error);
         }
 
-        let pending = self.drain_pending();
-
-        let registry_entries: Vec<(Arc<dyn Tool>, ToolSource)> = pending
-            .iter()
-            .map(|t| {
-                let tool: Arc<dyn Tool> = Arc::new(LuaTool {
-                    name: Arc::clone(&t.name),
-                    description: t.description.clone(),
-                    schema: t.schema,
-                    enabled_by_default: t.enabled_by_default,
-                    audience: t.audience,
-                    resumable: t.resumable,
-                    kind: t.kind.clone(),
-                    tx: self.tx.clone(),
-                    plugin: Arc::clone(&name),
-                    generation,
-                    has_header_fn: t.header_key.is_some(),
-                    has_start_fn: t.start_key.is_some(),
-                    permission_scope_kind: t
-                        .permission_scopes
-                        .as_ref()
-                        .map(PermissionScopeSpec::kind),
-                    permission: t.permission,
-                    mutable_path: t.mutable_path.as_ref().map(MutablePathSpec::kind),
-                    timeout: t.timeout,
-                    start_annotation: t.start_annotation.clone(),
-                    examples: t.examples.clone(),
-                    has_describe_fn: t.describe_key.is_some(),
-                    has_lifecycle_controller: t.lifecycle_key.is_some(),
-                });
-                (
-                    tool,
-                    ToolSource::Lua {
-                        plugin: Arc::clone(&name),
-                    },
-                )
-            })
-            .collect();
-
-        if let Err(error) = self
-            .registry
-            .validate_plugin_replacement(&name, &registry_entries)
-        {
-            self.abort_candidate_jobs(&name, generation);
-            self.discard_pending(pending);
-            self.discard_pending_commands(pending_commands);
-            self.discard_pending_keymaps(pending_keymaps);
-            self.discard_pending_completion(
-                Arc::clone(&pending_sources),
-                Arc::clone(&pending_expanders),
-            );
-            self.discard_pending_autocmds(Arc::clone(&pending_autocmds));
-            self.discard_pending_timers(Arc::clone(&pending_timers));
-            self.discard_pending_plugin_slice(Arc::clone(&pending_prompts));
-            self.lua
-                .remove_app_data::<crate::api::slot::PendingSlotStore>();
-            self.lua
-                .remove_app_data::<crate::api::ui::PendingHintStore>();
-            self.lua.remove_app_data::<PendingPromptHintCallbacks>();
-            return Err(match error {
-                RegistryError::NameConflict { name: tool, .. } => PluginError::NameConflict {
-                    plugin: name.to_string(),
-                    tool,
-                },
-            });
-        }
-
-        let command_registrations = match self.prepare_pending_commands(&name, &pending_commands) {
-            Ok(registrations) => registrations,
-            Err(error) => {
-                self.abort_candidate_jobs(&name, generation);
-                self.discard_pending(pending);
-                self.discard_pending_commands(pending_commands);
-                self.discard_pending_keymaps(pending_keymaps);
-                self.discard_pending_completion(
-                    Arc::clone(&pending_sources),
-                    Arc::clone(&pending_expanders),
-                );
-                self.discard_pending_autocmds(Arc::clone(&pending_autocmds));
-                self.discard_pending_timers(Arc::clone(&pending_timers));
-                self.discard_pending_plugin_slice(Arc::clone(&pending_prompts));
-                self.lua
-                    .remove_app_data::<crate::api::slot::PendingSlotStore>();
-                self.lua
-                    .remove_app_data::<crate::api::ui::PendingHintStore>();
-                self.lua.remove_app_data::<PendingPromptHintCallbacks>();
-                return Err(error);
-            }
-        };
-        let previous_command_registrations = match self.active_command_registrations(&name) {
-            Ok(registrations) => registrations,
-            Err(error) => {
-                self.abort_candidate_jobs(&name, generation);
-                self.discard_pending(pending);
-                self.discard_pending_commands(pending_commands);
-                self.discard_pending_keymaps(pending_keymaps);
-                self.discard_pending_completion(pending_sources, pending_expanders);
-                self.discard_pending_autocmds(pending_autocmds);
-                self.discard_pending_timers(pending_timers);
-                self.discard_pending_plugin_slice(pending_prompts);
-                self.lua
-                    .remove_app_data::<crate::api::slot::PendingSlotStore>();
-                self.lua
-                    .remove_app_data::<crate::api::ui::PendingHintStore>();
-                self.lua.remove_app_data::<PendingPromptHintCallbacks>();
-                return Err(error);
-            }
-        };
-        let session_options = self
-            .lua
-            .app_data_ref::<makima_agent::session_coordinator::SessionOptionCatalog>()
-            .expect("session option catalog installed")
-            .clone();
-        let previous_option_definitions = session_options.plugin_definitions(&name);
-        if let Err(error) =
-            commit_session_option_catalog(&self.lua, &session_options, &pending_session_options)
-                .await
-        {
-            self.abort_candidate_jobs(&name, generation);
-            self.discard_pending(pending);
-            self.discard_pending_commands(pending_commands);
-            self.discard_pending_keymaps(pending_keymaps);
-            self.discard_pending_completion(
-                Arc::clone(&pending_sources),
-                Arc::clone(&pending_expanders),
-            );
-            self.discard_pending_autocmds(Arc::clone(&pending_autocmds));
-            self.discard_pending_timers(Arc::clone(&pending_timers));
-            self.discard_pending_plugin_slice(Arc::clone(&pending_prompts));
-            self.lua
-                .remove_app_data::<crate::api::slot::PendingSlotStore>();
-            self.lua
-                .remove_app_data::<crate::api::ui::PendingHintStore>();
-            self.lua.remove_app_data::<PendingPromptHintCallbacks>();
-            return Err(PluginError::Lua {
-                plugin: name.to_string(),
-                source: mlua::Error::runtime(error),
-            });
-        }
-        if let Err(error) = replace_command_producer(
-            &self.command_registry,
-            &self.command_producers,
-            &name,
-            command_registrations,
-        ) {
-            self.abort_candidate_jobs(&name, generation);
-            if let Err(restore_error) =
-                restore_session_options(&session_options, &name, previous_option_definitions).await
-            {
-                tracing::error!(plugin = %name, error = %restore_error, "failed to restore session options after command publication");
-            }
-            self.discard_pending(pending);
-            self.discard_pending_commands(pending_commands);
-            self.discard_pending_keymaps(pending_keymaps);
-            self.discard_pending_completion(pending_sources, pending_expanders);
-            self.discard_pending_autocmds(pending_autocmds);
-            self.discard_pending_timers(pending_timers);
-            self.discard_pending_plugin_slice(pending_prompts);
-            self.lua
-                .remove_app_data::<crate::api::slot::PendingSlotStore>();
-            self.lua
-                .remove_app_data::<crate::api::ui::PendingHintStore>();
-            self.lua.remove_app_data::<PendingPromptHintCallbacks>();
-            return Err(PluginError::Lua {
-                plugin: name.to_string(),
-                source: mlua::Error::runtime(format!("invalid command registration: {error}")),
-            });
-        }
-        // Drain before swapping registries: the old writer still owns its
-        // request binding and session lease at this cutoff.
-        self.drain_tool_lifecycles(&name);
-        if let Err(error) = self.registry.replace_plugin(&name, registry_entries) {
-            self.abort_candidate_jobs(&name, generation);
-            if let Err(restore_error) = replace_command_producer(
-                &self.command_registry,
-                &self.command_producers,
-                &name,
-                previous_command_registrations,
-            ) {
-                tracing::error!(plugin = %name, %restore_error, "failed to restore plugin commands after tool publication");
-            }
-            if let Err(restore_error) =
-                restore_session_options(&session_options, &name, previous_option_definitions).await
-            {
-                tracing::error!(plugin = %name, error = %restore_error, "failed to restore session options after tool publication");
-            }
-            self.discard_pending(pending);
-            self.discard_pending_commands(pending_commands);
-            self.discard_pending_keymaps(pending_keymaps);
-            self.discard_pending_completion(pending_sources, pending_expanders);
-            self.discard_pending_autocmds(pending_autocmds);
-            self.discard_pending_timers(pending_timers);
-            self.discard_pending_plugin_slice(pending_prompts);
-            self.lua
-                .remove_app_data::<crate::api::slot::PendingSlotStore>();
-            self.lua
-                .remove_app_data::<crate::api::ui::PendingHintStore>();
-            self.lua.remove_app_data::<PendingPromptHintCallbacks>();
-            return Err(match error {
-                RegistryError::NameConflict { name: tool, .. } => PluginError::NameConflict {
-                    plugin: name.to_string(),
-                    tool,
-                },
-            });
-        }
         crate::orchestration::revoke_plugin(&self.lua, &name);
         crate::orchestration::install_plugin_authority(&self.lua, Arc::clone(&name));
         // Hooks of the replaced generation leave the dispatch index now, as
@@ -4194,68 +3629,20 @@ impl LuaRuntime {
         if let Some(mut hooks) = self.lua.app_data_mut::<crate::hook::AgentHooks>() {
             hooks.sweep(&self.lua);
         }
-        activate_session_options(&self.lua, &pending_session_options);
-        crate::api::state::activate(&self.lua, &name, &pending_state);
+        activate_session_options(&self.lua, &registrations.session_options);
         if let Some(mut store) = self.lua.app_data_mut::<SessionOptionStore>() {
             store.commit(Arc::clone(&name), generation);
         }
-        self.commit_pending_registrations(&name, pending_commands, pending_keymaps);
-        self.commit_pending_autocmds(&name, pending_autocmds);
-        self.commit_pending_timers(&name, pending_timers);
-        if let Some(candidate) = self
-            .lua
-            .remove_app_data::<crate::api::slot::PendingSlotStore>()
-        {
-            let candidate = candidate.lock_unpoisoned().clone();
-            if let Some(mut live) = self.lua.app_data_mut::<SlotStore>() {
-                live.replace_plugin(&name, candidate);
-            }
-        }
-        if let Some(candidate) = self.lua.remove_app_data::<PendingPromptHintCallbacks>()
-            && let Some(mut live) = self.lua.app_data_mut::<PromptHintCallbacks>()
-            && let Some(old) = live.insert(
-                Arc::clone(&name),
-                candidate
-                    .lock_unpoisoned()
-                    .remove(&name)
-                    .unwrap_or_default(),
-            )
-        {
-            for reg in old {
-                if let HintContent::Callback(key) = reg.content {
-                    let _ = self.lua.remove_registry_value(key);
-                }
-            }
-        }
-        if let Some(candidate) = self
-            .lua
-            .remove_app_data::<crate::api::ui::PendingHintStore>()
-        {
-            let value = candidate.lock_unpoisoned().take();
-            if let Some(mut live) = self.lua.app_data_mut::<HintStore>() {
-                live.clear_plugin(&name);
-                if let Some(spans) = value {
-                    live.set(Arc::clone(&name), spans);
-                }
-                let entries = live.snapshot_entries();
-                drop(live);
-                if let Some(writer) = self.lua.app_data_ref::<HintWriter>() {
-                    writer.publish(entries);
-                }
-            }
-        }
-        self.commit_pending_store(&name, pending_store);
-        crate::api::provider::commit_pending(&self.lua, &name, &pending_providers);
-        crate::api::compaction::commit_pending(&self.lua, &name, &pending_strategies);
-        self.commit_pending_options(&name, pending_options);
-        self.commit_pending_completion(&name, pending_sources, pending_expanders);
+        self.commit_commands(&name, &registrations.commands);
+        registrations.commit(&self.lua, &name);
         with_jobs(&self.lua, |store| {
             store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::clone(&name)));
         });
         self.promote_candidate_jobs(&name, generation);
         self.warm_tools.borrow_mut().clear();
 
-        let keys: HashMap<Arc<str>, ToolKeys> = pending
+        let tools = std::mem::take(&mut *registrations.tools.lock_unpoisoned());
+        let keys: HashMap<Arc<str>, ToolKeys> = tools
             .into_iter()
             .map(|t| {
                 (
@@ -4281,7 +3668,7 @@ impl LuaRuntime {
             })
             .collect();
 
-        let declared = std::mem::take(&mut *pending_rules.lock_unpoisoned());
+        let declared = std::mem::take(&mut *registrations.rules.lock_unpoisoned());
         let rules = resolve_rules(&self.registry, &name, permissions, declared);
         self.plugin_rules.replace(&name, rules);
         self.plugins.borrow_mut().insert(
@@ -4292,6 +3679,113 @@ impl LuaRuntime {
             },
         );
 
+        Ok(())
+    }
+
+    /// Publishes the load's tools, commands and session options. A failure
+    /// restores what this step already published; the caller discards the rest.
+    async fn publish_load(
+        &mut self,
+        name: &Arc<str>,
+        generation: u64,
+        registrations: &PluginRegistrations,
+    ) -> LoadResult {
+        let registry_entries: Vec<(Arc<dyn Tool>, ToolSource)> = registrations
+            .tools
+            .lock_unpoisoned()
+            .iter()
+            .map(|t| {
+                let tool: Arc<dyn Tool> = Arc::new(LuaTool {
+                    name: Arc::clone(&t.name),
+                    description: t.description.clone(),
+                    schema: t.schema,
+                    enabled_by_default: t.enabled_by_default,
+                    audience: t.audience,
+                    resumable: t.resumable,
+                    kind: t.kind.clone(),
+                    tx: self.tx.clone(),
+                    plugin: Arc::clone(name),
+                    generation,
+                    has_header_fn: t.header_key.is_some(),
+                    has_start_fn: t.start_key.is_some(),
+                    permission_scope_kind: t
+                        .permission_scopes
+                        .as_ref()
+                        .map(PermissionScopeSpec::kind),
+                    permission: t.permission,
+                    mutable_path: t.mutable_path.as_ref().map(MutablePathSpec::kind),
+                    timeout: t.timeout,
+                    start_annotation: t.start_annotation.clone(),
+                    examples: t.examples.clone(),
+                    has_describe_fn: t.describe_key.is_some(),
+                    has_lifecycle_controller: t.lifecycle_key.is_some(),
+                });
+                (
+                    tool,
+                    ToolSource::Lua {
+                        plugin: Arc::clone(name),
+                    },
+                )
+            })
+            .collect();
+        let name_conflict = |error: RegistryError| match error {
+            RegistryError::NameConflict { name: tool, .. } => PluginError::NameConflict {
+                plugin: name.to_string(),
+                tool,
+            },
+        };
+        self.registry
+            .validate_plugin_replacement(name, &registry_entries)
+            .map_err(name_conflict)?;
+        let command_registrations = self.prepare_pending_commands(name, &registrations.commands)?;
+        let previous_command_registrations = self.active_command_registrations(name)?;
+        let session_options = self
+            .lua
+            .app_data_ref::<makima_agent::session_coordinator::SessionOptionCatalog>()
+            .expect("session option catalog installed")
+            .clone();
+        let previous_option_definitions = session_options.plugin_definitions(name);
+        commit_session_option_catalog(&self.lua, &session_options, &registrations.session_options)
+            .await
+            .map_err(|error| PluginError::Lua {
+                plugin: name.to_string(),
+                source: mlua::Error::runtime(error),
+            })?;
+        if let Err(error) = replace_command_producer(
+            &self.command_registry,
+            &self.command_producers,
+            name,
+            command_registrations,
+        ) {
+            if let Err(restore_error) =
+                restore_session_options(&session_options, name, previous_option_definitions).await
+            {
+                tracing::error!(plugin = %name, error = %restore_error, "failed to restore session options after command publication");
+            }
+            return Err(PluginError::Lua {
+                plugin: name.to_string(),
+                source: mlua::Error::runtime(format!("invalid command registration: {error}")),
+            });
+        }
+        // Drain before swapping registries: the old writer still owns its
+        // request binding and session lease at this cutoff.
+        self.drain_tool_lifecycles(name);
+        if let Err(error) = self.registry.replace_plugin(name, registry_entries) {
+            if let Err(restore_error) = replace_command_producer(
+                &self.command_registry,
+                &self.command_producers,
+                name,
+                previous_command_registrations,
+            ) {
+                tracing::error!(plugin = %name, %restore_error, "failed to restore plugin commands after tool publication");
+            }
+            if let Err(restore_error) =
+                restore_session_options(&session_options, name, previous_option_definitions).await
+            {
+                tracing::error!(plugin = %name, error = %restore_error, "failed to restore session options after tool publication");
+            }
+            return Err(name_conflict(error));
+        }
         Ok(())
     }
 
@@ -4320,37 +3814,27 @@ impl LuaRuntime {
             queue.cancel_plugin(plugin);
         }
         crate::api::top::clear_notify_handler(&self.lua, plugin);
-        self.drop_plugin_keys(plugin);
-        if let Some(mut store) = self.lua.app_data_mut::<KeymapStore>() {
-            let keys = store.clear_plugin(plugin);
-            let entries = store.snapshot_entries();
-            drop(store);
-            for key in keys {
-                let _ = self.lua.remove_registry_value(key);
-            }
-            if let Some(writer) = self.lua.app_data_ref::<KeymapWriter>() {
-                writer.publish(entries);
-            }
+        crate::orchestration::revoke_plugin(&self.lua, plugin);
+        if let Some(producer) = self.command_producers.lock_unpoisoned().remove(plugin) {
+            producer.remove();
         }
-        if let Some(mut store) = self.lua.app_data_mut::<HintStore>() {
-            store.clear_plugin(plugin);
-            let entries = store.snapshot_entries();
-            drop(store);
-            if let Some(writer) = self.lua.app_data_ref::<HintWriter>() {
-                writer.publish(entries);
-            }
+        let retired = self
+            .lua
+            .app_data_mut::<CommandHandlerMap>()
+            .and_then(|mut commands| commands.remove(plugin));
+        if let Some(entries) = retired {
+            self.retire_commands(&Arc::from(plugin), entries);
         }
-        if let Some(mut regions) = self.lua.app_data_mut::<ClickRegions>() {
-            regions.remove_plugin(&self.lua, plugin);
-        }
-        if let Some(mut store) = self.lua.app_data_mut::<StatusContentStore>() {
-            let changed = store.clear_plugin(plugin);
-            drop(store);
-            if changed {
-                crate::api::ui::publish_status_content_snapshot(&self.lua);
+        self.warm_tools.borrow_mut().clear();
+        with_jobs(&self.lua, |store| {
+            store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::from(plugin)));
+        });
+        if let Some(owner) = self.plugins.borrow_mut().remove(plugin) {
+            for (_, tool) in owner.tools {
+                release_keys(&self.lua, tool.into_keys());
             }
         }
-        completion::clear_plugin(&self.lua, plugin);
+        crate::api::registry::unload_plugin(&self.lua, plugin);
         session_option_error.map_err(|error| PluginError::Unload {
             plugin: plugin.to_owned(),
             error: error.to_string(),
@@ -5867,30 +5351,10 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                         .map(|index| retired.remove(index).1)
                                 })
                                 .unwrap_or_default();
-                            for (_, entry) in entries {
-                                if let Err(error) = rt.lua.remove_registry_value(entry.handler) {
-                                    tracing::warn!(%plugin, %error, "failed to drop command handler key");
-                                }
-                                for key in entry
-                                    .argument_completions
-                                    .into_iter()
-                                    .flatten()
-                                    .flat_map(|completion| {
-                                        [
-                                            Some(completion.completion),
-                                            completion.on_highlight,
-                                            completion.on_accept,
-                                            completion.on_cancel,
-                                        ]
-                                        .into_iter()
-                                        .flatten()
-                                    })
-                                {
-                                    if let Err(error) = rt.lua.remove_registry_value(key) {
-                                        tracing::warn!(%plugin, %error, "failed to drop command completion key");
-                                    }
-                                }
-                            }
+                            release_keys(
+                                &rt.lua,
+                                entries.into_values().flat_map(CommandEntry::into_keys),
+                            );
                         }
                         #[cfg(feature = "test-support")]
                         Request::TestPause { ready, release } => {
@@ -5949,7 +5413,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                             .map_err(mlua::Error::runtime)?
                                             .map(|target| LuaCtx::trusted_context_with_incarnation(
                                                 &lua, target, plugin.clone(),
-                                                incarnation.unwrap_or_else(|| Err(INVOCATION_EXPIRED.into())),
+                                                incarnation.unwrap_or_else(|| Err(AgentApiError::InvocationExpired.into())),
                                             ));
                                         func.call_async::<()>((opts, ctx)).await
                                     };
@@ -6455,7 +5919,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                                 if cancel.claim_publication(publication) {
                                                     Ok(())
                                                 } else {
-                                                    Err(Arc::from(INVOCATION_EXPIRED))
+                                                    Err(Arc::from(AgentApiError::InvocationExpired.message()))
                                                 }
                                             }),
                                         )
@@ -6627,7 +6091,7 @@ mod tests {
             assert_eq!(
                 result.recv_async().await.unwrap(),
                 if delegated {
-                    Err(INVOCATION_EXPIRED.into())
+                    Err(AgentApiError::InvocationExpired.into())
                 } else {
                     Ok(())
                 }
@@ -6661,10 +6125,13 @@ mod tests {
         lock_cell(parent.handle()).delegated_tool = Some(DelegatedTool { session: None });
         let worker = lua
             .create_function(|lua, ()| {
-                assert_eq!(validate_fs_mutation(lua), Err(INVOCATION_EXPIRED.into()));
+                assert_eq!(
+                    validate_fs_mutation(lua),
+                    Err(AgentApiError::InvocationExpired.into())
+                );
                 assert_eq!(
                     MutationGuard::capture().err(),
-                    Some(INVOCATION_EXPIRED.into())
+                    Some(AgentApiError::InvocationExpired.message().into())
                 );
                 Ok(())
             })
@@ -6749,7 +6216,10 @@ mod tests {
             release.send(()).unwrap();
             let (ok, error, content) = results.recv_async().await.unwrap();
             assert_eq!(ok, None);
-            assert_eq!(error.as_deref(), Some(INVOCATION_EXPIRED));
+            assert_eq!(
+                error.as_deref(),
+                Some(AgentApiError::InvocationExpired.message())
+            );
             assert_eq!(content, BEFORE);
             gate.drain().await;
         }));
@@ -7246,27 +6716,6 @@ mod tests {
         change_identity(&mut pending);
 
         assert!(!lifecycle_superseded(&this, &pending));
-    }
-
-    #[test]
-    fn discarded_prompt_callbacks_leave_no_stale_candidate() {
-        let lua = test_lua();
-        let pending: PendingPromptHintCallbacks = Arc::default();
-        let callback = lua.create_function(|_, ()| Ok(())).unwrap();
-        let key = lua.create_registry_value(callback).unwrap();
-        pending.lock().unwrap().insert(
-            Arc::from("failed"),
-            vec![PromptHintRegistration {
-                prompts: None,
-                slot: Slot::ToolUsage,
-                name: "default".into(),
-                content: HintContent::Callback(key),
-            }],
-        );
-        lua.set_app_data(Arc::clone(&pending));
-        discard_pending_prompt_callbacks(&lua, pending);
-
-        assert!(lua.app_data_ref::<PendingPromptHintCallbacks>().is_none());
     }
 
     #[test]

@@ -17,10 +17,7 @@ use makima_agent::{
     ActorError, AgentEvent, AgentLimits, AgentMode, BufferSnapshot, Envelope, EventSender,
     Instructions, ModeDef, ModeId, SpanStyle, ToolOutput,
 };
-use makima_lua::{
-    PluginHost, RestoreItem,
-    agent_errors::{INVOCATION_EXPIRED, OUTPUT_SCHEMA_NOT_OBJECT},
-};
+use makima_lua::{PluginHost, RestoreItem, agent_errors::AgentApiError};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
@@ -2184,7 +2181,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
             release_tx.send(()).unwrap();
             assert_eq!(
                 common::bounded(wait).await.output.unwrap_err(),
-                INVOCATION_EXPIRED
+                AgentApiError::InvocationExpired.message()
             );
             host.load_source("barrier", "").unwrap();
             let completed = exec_tool_json_with_ctx(&reg, &ctx, TASK_WAIT_TOOL, wait_input);
@@ -2446,8 +2443,8 @@ fn plan_mode_task_supports_structured_output_real_driver() {
     assert_eq!(structured_output["input_schema"], answer_schema());
 }
 
-#[test_case::test_case(json!({"type": "array"}), OUTPUT_SCHEMA_NOT_OBJECT ; "non_object")]
-#[test_case::test_case(json!({"description": "missing type"}), OUTPUT_SCHEMA_NOT_OBJECT ; "missing_type")]
+#[test_case::test_case(json!({"type": "array"}), AgentApiError::OutputSchemaNotObject.message() ; "non_object")]
+#[test_case::test_case(json!({"description": "missing type"}), AgentApiError::OutputSchemaNotObject.message() ; "missing_type")]
 #[test_case::test_case(json!({"type": "object", "properties": {"x": {"type": 42}}}), "invalid output_schema" ; "invalid_schema")]
 fn real_schema_validation_rejects_before_provider_request(schema: Value, expected: &str) {
     let provider = Arc::new(common::CannedProvider::new(vec![]));

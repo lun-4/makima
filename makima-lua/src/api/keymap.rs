@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, RegistryKey, Result as LuaResult, Table};
 
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::{PluginRegistry, release_keys};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 
 static NEXT_KEYMAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -158,19 +159,6 @@ impl KeymapStore {
             .map(|pos| self.bindings.remove(pos).callback)
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
-        let mut keys = Vec::new();
-        let mut i = 0;
-        while i < self.bindings.len() {
-            if self.bindings[i].plugin.as_ref() == plugin {
-                keys.push(self.bindings.remove(i).callback);
-            } else {
-                i += 1;
-            }
-        }
-        keys
-    }
-
     pub fn snapshot_entries(&self) -> Vec<KeymapEntry> {
         self.bindings
             .iter()
@@ -203,6 +191,28 @@ impl KeymapStore {
             .map(|pos| self.bindings.remove(pos).callback);
         self.bindings.push(binding);
         old
+    }
+}
+
+impl PluginRegistry for KeymapStore {
+    type Released = Vec<RegistryKey>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
+        let mut keys = Vec::new();
+        let mut i = 0;
+        while i < self.bindings.len() {
+            if self.bindings[i].plugin.as_ref() == plugin {
+                keys.push(self.bindings.remove(i).callback);
+            } else {
+                i += 1;
+            }
+        }
+        keys
+    }
+
+    fn settle(lua: &Lua, keys: Vec<RegistryKey>) {
+        publish_keymap_snapshot(lua);
+        release_keys(lua, keys);
     }
 }
 
@@ -333,7 +343,7 @@ pub(crate) fn parse_event_key(input: &str) -> Result<KeyEvent, String> {
     Ok(KeyEvent::new(code, modifiers))
 }
 
-fn publish_keymap_snapshot(lua: &Lua) {
+pub(crate) fn publish_keymap_snapshot(lua: &Lua) {
     if let Some(store) = lua.app_data_ref::<KeymapStore>() {
         let entries = store.snapshot_entries();
         if let Some(writer) = lua.app_data_ref::<KeymapWriter>() {
@@ -375,7 +385,7 @@ fn set(
     opts: Option<Table>,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {
@@ -429,7 +439,7 @@ fn del(
     lhs: String,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {

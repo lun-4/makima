@@ -35,15 +35,7 @@ use makima_commands::CommandInvocation;
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_lua::{
     PluginHost, UNKNOWN_STRATEGY_ERROR, UiAction,
-    agent_errors::{
-        AGENT_BUSY, DELEGATED_FOCUS, DELEGATED_HOST_MUTATION, DELEGATED_REGISTRATION,
-        EMPTY_HISTORY, FOREIGN_AGENT_REFERENCE, INVOCATION_EXPIRED, NO_FOCUSED_AGENT,
-        NOT_DESCENDANT_OF_CALLER, ORCHESTRATION_CONTEXT_EXPIRED, OTHER_RUNTIME,
-        OUTPUT_SCHEMA_NOT_OBJECT, RESTRICTED_MODE_CHANGE, SELF_TURN_WAIT, SHOW_TEMPORARY_AGENT,
-        STALE_TURN, STRUCTURED_OUTPUT_CONFLICT, TRUSTED_RUN_COMMAND_REQUIRED,
-        TRUSTED_SUBSCRIPTION_REQUIRED, TRUSTED_TIMER_REQUIRED, TURN_WAIT_TIMEOUT,
-        UNKNOWN_FORK_OPTION, UNKNOWN_SPAWN_OPTION,
-    },
+    agent_errors::AgentApiError,
     orchestration::{
         AgentOrchestration, ConfigMutationReserver, OrchestrationServices, TrustedTarget,
         TurnCompletion, TurnCompletionFuture, nonpersistent_config_mutation,
@@ -1994,7 +1986,7 @@ fn trusted_config_callback_survives_subscription_gc_and_revocation(shutdown: boo
 #[test]
 fn public_agent_tickets_retain_exact_results_across_queued_turns() {
     smol::block_on(async {
-        let busy_error = AGENT_BUSY;
+        let busy_error = AgentApiError::AgentBusy.message();
         let fixture = Fixture::start(
             "pr5_ticket_roundtrip",
             &format!(
@@ -2068,7 +2060,7 @@ fn public_agent_tickets_retain_exact_results_across_queued_turns() {
 #[test]
 fn public_agent_model_change_controls_next_request_without_losing_history() {
     smol::block_on(async {
-        let stale_error = STALE_TURN;
+        let stale_error = AgentApiError::StaleTurn.message();
         let fixture = Fixture::start(
             "pr5_model_change",
             &format!(
@@ -7891,6 +7883,29 @@ const MEASURED_OVER_THRESHOLD: TokenUsage = TokenUsage {
     cache_creation: 0,
     cache_read: 0,
 };
+
+const AGENT_BUSY: &str = AgentApiError::AgentBusy.message();
+const EMPTY_HISTORY: &str = AgentApiError::EmptyHistory.message();
+const SHOW_TEMPORARY_AGENT: &str = AgentApiError::ShowTemporaryAgent.message();
+const UNKNOWN_FORK_OPTION: &str = AgentApiError::UnknownForkOption.message();
+const UNKNOWN_SPAWN_OPTION: &str = AgentApiError::UnknownSpawnOption.message();
+const DELEGATED_FOCUS: &str = AgentApiError::DelegatedFocus.message();
+const DELEGATED_HOST_MUTATION: &str = AgentApiError::DelegatedHostMutation.message();
+const DELEGATED_REGISTRATION: &str = AgentApiError::DelegatedRegistration.message();
+const FOREIGN_AGENT_REFERENCE: &str = AgentApiError::ForeignAgentReference.message();
+const INVOCATION_EXPIRED: &str = AgentApiError::InvocationExpired.message();
+const NO_FOCUSED_AGENT: &str = AgentApiError::NoFocusedAgent.message();
+const NOT_DESCENDANT_OF_CALLER: &str = AgentApiError::NotDescendantOfCaller.message();
+const ORCHESTRATION_CONTEXT_EXPIRED: &str = AgentApiError::OrchestrationContextExpired.message();
+const OTHER_RUNTIME: &str = AgentApiError::OtherRuntime.message();
+const OUTPUT_SCHEMA_NOT_OBJECT: &str = AgentApiError::OutputSchemaNotObject.message();
+const RESTRICTED_MODE_CHANGE: &str = AgentApiError::RestrictedModeChange.message();
+const SELF_TURN_WAIT: &str = AgentApiError::SelfTurnWait.message();
+const STRUCTURED_OUTPUT_CONFLICT: &str = AgentApiError::StructuredOutputConflict.message();
+const TRUSTED_RUN_COMMAND_REQUIRED: &str = AgentApiError::TrustedRunCommandRequired.message();
+const TRUSTED_SUBSCRIPTION_REQUIRED: &str = AgentApiError::TrustedSubscriptionRequired.message();
+const TRUSTED_TIMER_REQUIRED: &str = AgentApiError::TrustedTimerRequired.message();
+const TURN_WAIT_TIMEOUT: &str = AgentApiError::TurnWaitTimeout.message();
 const DEFERRED_CHECKPOINT: &str = "deferred checkpoint";
 const POST_COMPACTION: &str = "re-read the plan";
 const NEXT_PROMPT: &str = "next prompt";

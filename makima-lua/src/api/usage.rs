@@ -4,7 +4,8 @@ use std::sync::Arc;
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::PluginRegistry;
 use crate::api::util::command::{ProviderUsageSnapshot, UiAction, ui_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::dispatch::call_isolated;
@@ -19,9 +20,11 @@ pub(crate) struct UsageMirror {
     callbacks: HashMap<Arc<str>, Vec<Function>>,
 }
 
-impl UsageMirror {
-    pub(crate) fn clear_plugin(&mut self, plugin: &str) {
-        self.callbacks.remove(plugin);
+impl PluginRegistry for UsageMirror {
+    type Released = Option<Vec<Function>>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Option<Vec<Function>> {
+        self.callbacks.remove(plugin)
     }
 }
 
@@ -115,7 +118,7 @@ async fn fetch(
 #[lua_fn]
 fn on_change(lua: &Lua, #[ctx] plugin: Arc<str>, callback: Function) -> LuaResult<Pair<Function>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<Function> {
