@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{ModeRegistry, SharedBuf, SnapshotLine};
@@ -22,6 +23,7 @@ use makima_providers::{
     AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
+use mlua::Lua;
 use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
@@ -32,12 +34,10 @@ use crate::api::util::command::{
     HintEntries, HintReader, HintWriter, StatusContentEntries, StatusContentReader,
     StatusContentSnapshot, StatusContentWriter,
 };
-use crate::coalesced_latest::CoalescedLatest;
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
-    CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request,
-    lifecycle_superseded,
+    CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request, RequestLanes,
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
@@ -547,47 +547,30 @@ pub(crate) fn hostless_handle(
     prio_tx: flume::Sender<Request>,
 ) -> EventHandle {
     EventHandle {
+        lanes: RequestLanes::new(tx, prio_tx),
         shutdown: Arc::default(),
-        prio_tx,
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
         command_generations: Arc::default(),
-        command_arguments: CoalescedLatest::new({
-            let tx = tx.clone();
-            move |work| tx.send(Request::CollectCommandArgumentItems(work)).is_ok()
-        }),
-        command_argument_lifecycle: CoalescedLatest::with_supersede(
-            {
-                let tx = tx.clone();
-                move |work| tx.send(Request::CommandArgumentLifecycle(work)).is_ok()
-            },
-            lifecycle_superseded,
-        ),
-        splash_frames: CoalescedLatest::new({
-            let tx = tx.clone();
-            move |work| tx.send(Request::SplashFrame(work)).is_ok()
-        }),
-        tx,
     }
 }
 
-/// Worker requests that exist only for tests. Each one is answered by the
-/// Lua worker itself, so a reply proves the worker got that far.
-pub(crate) enum TestRequest {
-    Pause {
-        ready: flume::Sender<()>,
-        release: flume::Receiver<()>,
-    },
-    Barrier {
-        reply: flume::Sender<()>,
-    },
-    DrainTasks {
-        reply: flume::Sender<()>,
-    },
-    CollectGarbage {
-        reply: flume::Sender<mlua::Result<()>>,
-    },
+/// Runs {hook} on the Lua worker and waits for its result, so a reply
+/// proves the worker got that far.
+fn on_worker<T: Send + 'static>(
+    tx: &flume::Sender<Request>,
+    hook: impl for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, T> + Send + 'static,
+) -> Result<T, PluginError> {
+    let (reply, reply_rx) = flume::bounded(1);
+    tx.send(Request::Test(Box::new(move |lua, drained| {
+        let run = hook(lua, drained);
+        Box::pin(async move {
+            let _ = reply.send(run.await);
+        })
+    })))
+    .map_err(|_| PluginError::HostDead)?;
+    reply_rx.recv().map_err(|_| PluginError::HostDead)
 }
 
 /// Test-only operations on a [`PluginHost`]. Each waits for the Lua worker's
@@ -651,10 +634,16 @@ impl PluginHostTestExt for PluginHost {
 
     fn pause_worker_for_test(&self) -> flume::Sender<()> {
         let (ready, ready_rx) = flume::bounded(1);
-        let (release_tx, release) = flume::bounded(1);
+        let (release_tx, release) = flume::bounded::<()>(1);
         self.inner
+            .lanes
             .prio_tx
-            .send(Request::Test(TestRequest::Pause { ready, release }))
+            .send(Request::Test(Box::new(move |_, _| {
+                Box::pin(async move {
+                    let _ = ready.send(());
+                    let _ = release.recv_async().await;
+                })
+            })))
             .expect("Lua worker is alive");
         ready_rx.recv().expect("Lua worker reached test pause");
         release_tx
@@ -667,6 +656,7 @@ impl PluginHostTestExt for PluginHost {
     ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError> {
         let (reply, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .prio_tx
             .send(Request::LoadSource {
                 name: Arc::from(name),
@@ -681,36 +671,23 @@ impl PluginHostTestExt for PluginHost {
     }
 
     fn collect_garbage_for_test(&self) -> Result<(), PluginError> {
-        let (reply, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::Test(TestRequest::CollectGarbage { reply }))
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx
-            .recv()
-            .map_err(|_| PluginError::HostDead)?
-            .map_err(|source| PluginError::Lua {
-                plugin: "<test-gc>".to_owned(),
-                source,
-            })
+        on_worker(&self.inner.lanes.tx, |lua, _| {
+            Box::pin(async move { lua.gc_collect().and_then(|()| lua.gc_collect()) })
+        })?
+        .map_err(|source| PluginError::Lua {
+            plugin: "<test-gc>".to_owned(),
+            source,
+        })
     }
 
     fn drain_tasks_for_test(&self) {
-        let (reply, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::Test(TestRequest::DrainTasks { reply }))
-            .expect("Lua worker is alive");
-        reply_rx.recv().expect("Lua worker drained its tasks");
+        on_worker(&self.inner.lanes.tx, |_, drained| drained)
+            .expect("Lua worker drained its tasks");
     }
 
     fn wait_for_worker_barrier_for_test(&self) {
-        let (reply, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::Test(TestRequest::Barrier { reply }))
-            .expect("Lua worker is alive");
-        reply_rx.recv().expect("Lua worker reached test barrier");
+        on_worker(&self.inner.lanes.tx, |_, _| Box::pin(async {}))
+            .expect("Lua worker reached test barrier");
     }
 }
 
@@ -764,7 +741,7 @@ impl EventHandleTestExt for EventHandle {
             plugin: Arc::from(plugin),
             command: Arc::from(command),
             generation: self.command_generation_for_test(plugin, command),
-            tx: self.tx.clone(),
+            tx: self.lanes.tx.clone(),
         })
     }
 

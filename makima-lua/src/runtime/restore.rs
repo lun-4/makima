@@ -1,8 +1,9 @@
-use super::{
-    InflightGate, LiveCtx, LuaRuntime, PluginMap, RESTORE_ASYNC_DEADLINE, RESTORE_ITEM_TIMEOUT,
-    RESTORE_SPAWN_ROUNDS, TaskCell, TaskScope, compute_header, covered, lock_cell,
-    resolve_root_buf, run_work_fn,
-};
+use super::async_task::run_work_fn;
+use super::gate::{InflightGate, covered};
+use super::plugins::{LuaRuntime, PluginMap};
+use super::task::{TaskCell, TaskScope, lock_cell, resolve_root_buf};
+use super::tool_call::compute_header;
+use super::{LiveCtx, RESTORE_ITEM_TIMEOUT};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
@@ -14,7 +15,12 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Async tasks spawned during restore may spawn further tasks; cap the rounds.
+const RESTORE_SPAWN_ROUNDS: usize = 8;
+/// Keeps a buggy plugin's restore task from freezing the lua loop.
+const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
 
 pub struct RestoreItem {
     pub tool: Arc<str>,

@@ -1,10 +1,13 @@
-use super::{DEBUG_INFO_FULL, OPT_LEVEL_DEBUGGABLE, OPT_LEVEL_JIT};
 use crate::docs_render;
 use include_dir::Dir;
 use mlua::{Chunk, ChunkMode, Compiler, Function, Lua, Table, Value as LuaValue};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+const OPT_LEVEL_JIT: u8 = 2;
+const OPT_LEVEL_DEBUGGABLE: u8 = 1;
+const DEBUG_INFO_FULL: u8 = 2;
 
 /// Sole place the `--no-jit` flag touches VM state. Called once at VM
 /// creation, before any chunk (init.lua included) is compiled, and hands back

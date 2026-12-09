@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use include_dir::{Dir, include_dir};
@@ -19,21 +19,24 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
-use crate::api::util::command::{CommandGenerationMap, HintReader, StatusContentReader, UiAction};
+#[cfg(feature = "test-support")]
+use crate::api::util::command::CommandGenerationMap;
+use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
 use crate::api::util::picker::PickerEvent;
-use crate::coalesced_latest::CoalescedLatest;
 use crate::error::PluginError;
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
-    CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request, RestoreItem,
-    SplashFrameRequest,
+    CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request,
+    RequestLanes, RestoreItem, SplashFrameRequest,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::prompt::ResolvedSlots;
+#[cfg(feature = "test-support")]
+use std::sync::Mutex;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
@@ -346,9 +349,9 @@ impl PluginHost {
     /// and later host calls fail at the send. `Drop` still joins the thread.
     pub fn begin_shutdown(&mut self) {
         self.inner.shutdown.store(true, Ordering::Release);
-        let _ = self.inner.prio_tx.send(Request::Shutdown);
-        self.inner.tx = flume::unbounded().0;
-        self.inner.prio_tx = flume::unbounded().0;
+        let _ = self.inner.lanes.prio_tx.send(Request::Shutdown);
+        self.inner.lanes.tx = flume::unbounded().0;
+        self.inner.lanes.prio_tx = flume::unbounded().0;
     }
 
     /// Loads every default bundled plugin without a config, for tests and docgen.
@@ -419,7 +422,7 @@ impl PluginHost {
         warnings: &mut Vec<String>,
     ) -> Result<Option<RawConfig>, PluginError> {
         if project_config.is_ignored() {
-            let _ = self.inner.tx.send(Request::IgnoreProject);
+            let _ = self.inner.lanes.tx.send(Request::IgnoreProject);
         }
         self.load_init_files(InitFiles::resolve(project_config, no_plugins), warnings)
     }
@@ -460,6 +463,7 @@ impl PluginHost {
 
     pub fn load_configured_builtins(&mut self, config: &Config) -> Result<(), PluginError> {
         self.inner
+            .lanes
             .tx
             .send(Request::SetShell(config.agent.shell.into()))
             .map_err(|_| PluginError::HostDead)?;
@@ -470,7 +474,7 @@ impl PluginHost {
         let result = self.send_builtin_loads(config);
         // Armed even when a load failed, so a caller that only warns about the
         // error is not left interpreting for the rest of the session.
-        let _ = self.inner.tx.send(Request::WarmJit);
+        let _ = self.inner.lanes.tx.send(Request::WarmJit);
         result
     }
 
@@ -536,6 +540,7 @@ impl PluginHost {
     ) -> Result<(), PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .tx
             .send(Request::LoadSource {
                 name,
@@ -553,6 +558,7 @@ impl PluginHost {
     pub fn plugin_options(&self) -> Result<PluginOptionSpecs, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .tx
             .send(Request::CollectPluginOptions { reply: reply_tx })
             .map_err(|_| PluginError::HostDead)?;
@@ -568,6 +574,7 @@ impl PluginHost {
     ) -> Result<Arc<ProviderRegistry>, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .tx
             .send(Request::BuildProviderRegistry {
                 timeouts,
@@ -596,6 +603,7 @@ impl PluginHost {
     ) -> Result<Option<RawConfig>, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .tx
             .send(Request::RunInitLua {
                 source,
@@ -611,6 +619,7 @@ impl PluginHost {
     pub fn unload(&self, plugin: &str) -> Result<(), PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .tx
             .send(Request::ClearPlugin {
                 plugin: Arc::from(plugin),
@@ -691,16 +700,13 @@ impl PluginHost {
     }
     pub fn event_handle(&self) -> EventHandle {
         EventHandle {
-            tx: self.inner.tx.clone(),
+            lanes: self.inner.lanes.clone(),
             shutdown: Arc::clone(&self.inner.shutdown),
-            prio_tx: self.inner.prio_tx.clone(),
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
+            #[cfg(feature = "test-support")]
             command_generations: Arc::clone(&self.inner.command_generations),
-            command_arguments: self.inner.command_arguments.clone(),
-            command_argument_lifecycle: self.inner.command_argument_lifecycle.clone(),
-            splash_frames: self.inner.splash_frames.clone(),
         }
     }
 
@@ -732,20 +738,16 @@ impl PluginHost {
 
 #[derive(Clone)]
 pub struct EventHandle {
-    pub(crate) tx: flume::Sender<Request>,
+    pub(crate) lanes: RequestLanes,
     /// A handle holds its own sender clone and outlives `begin_shutdown`;
     /// without this flag it would race the dispatch loop.
     pub(crate) shutdown: Arc<AtomicBool>,
-    /// User-initiated requests bypass queued bulk work (session restores).
-    pub(crate) prio_tx: flume::Sender<Request>,
     /// Shared with plugins so they and the Rust agent see the same definitions.
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
+    #[cfg(feature = "test-support")]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
-    pub(crate) command_arguments: CoalescedLatest<CommandArgumentRequest>,
-    pub(crate) command_argument_lifecycle: CoalescedLatest<CommandArgumentLifecycleRequest>,
-    pub(crate) splash_frames: CoalescedLatest<SplashFrameRequest>,
 }
 
 impl EventHandle {
@@ -795,7 +797,8 @@ impl EventHandle {
         let (trigger, cancel) = CancelToken::new();
         let _caller = (trigger, cancel.register_publication(&publication));
         let (reply, response) = flume::bounded(1);
-        self.tx
+        self.lanes
+            .tx
             .send_async(Request::SetSessionOption {
                 coordinator,
                 id,
@@ -815,7 +818,7 @@ impl EventHandle {
     /// True when no runtime is draining requests (hostless test handle or a
     /// host whose thread has shut down).
     pub fn is_disconnected(&self) -> bool {
-        self.tx.is_disconnected() && self.prio_tx.is_disconnected()
+        self.lanes.tx.is_disconnected() && self.lanes.prio_tx.is_disconnected()
     }
 
     /// Queues {request} on its lane without waiting for it to run. Returns
@@ -823,8 +826,8 @@ impl EventHandle {
     pub(crate) fn post(&self, request: Request) -> bool {
         let name: &'static str = (&request).into();
         let tx = match request.lane() {
-            Lane::Normal => &self.tx,
-            Lane::Priority => &self.prio_tx,
+            Lane::Normal => &self.lanes.tx,
+            Lane::Priority => &self.lanes.prio_tx,
         };
         let sent = tx.send(request).is_ok();
         if !sent {
@@ -877,7 +880,8 @@ impl EventHandle {
         cancel: makima_agent::CancelToken,
     ) -> Option<flume::Receiver<Vec<crate::CommandArgumentItem>>> {
         let (reply, rx) = flume::bounded(1);
-        self.command_arguments
+        self.lanes
+            .command_arguments
             .submit(CommandArgumentRequest {
                 context,
                 callbacks: None,
@@ -894,7 +898,8 @@ impl EventHandle {
         item: Option<crate::CommandArgumentItem>,
         cancel: makima_agent::CancelToken,
     ) {
-        self.command_argument_lifecycle
+        self.lanes
+            .command_argument_lifecycle
             .submit(CommandArgumentLifecycleRequest {
                 context,
                 callbacks: None,
@@ -908,6 +913,7 @@ impl EventHandle {
     pub fn collect_completion_items(&self, ctx: &CompletionCtx) -> Vec<ItemSpec> {
         let (tx, rx) = flume::bounded(1);
         if self
+            .lanes
             .tx
             .send(Request::CollectCompletionItems {
                 ctx: ctx.clone(),
@@ -926,6 +932,7 @@ impl EventHandle {
     pub fn expand_references(&self, text: &str) -> Result<String, String> {
         let (tx, rx) = flume::bounded(1);
         if self
+            .lanes
             .tx
             .send(Request::ExpandReferences {
                 text: text.to_string(),
@@ -1028,11 +1035,12 @@ impl EventHandle {
         elapsed_secs: f32,
         fade: f32,
     ) -> Option<flume::Receiver<Option<SplashFrame>>> {
-        if self.tx.is_disconnected() && self.prio_tx.is_disconnected() {
+        if self.lanes.tx.is_disconnected() && self.lanes.prio_tx.is_disconnected() {
             return None;
         }
         let (reply_tx, reply_rx) = flume::bounded(1);
-        self.splash_frames
+        self.lanes
+            .splash_frames
             .submit(SplashFrameRequest {
                 width,
                 height,

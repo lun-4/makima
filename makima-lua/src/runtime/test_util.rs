@@ -5,8 +5,9 @@ use mlua::{Lua, Value};
 
 use crate::api::tool::ToolCallReply;
 
+use super::LiveCtx;
 use super::gate::covered;
-use super::{LiveCtx, TaskHandle, TaskScope, lock_cell};
+use super::task::{TaskHandle, TaskScope, lock_cell};
 
 /// A working wake lands in microseconds; this only turns a hang into a
 /// failure in seconds instead of parking until nextest gives up on the suite,

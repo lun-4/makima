@@ -1,21 +1,68 @@
-use super::commands::LuaCommandCompletion;
-use super::restore::extract_restore_reply;
-use super::test_util::{block_on_or_fail, reply_from_lua, with_live_ctx};
-use super::watchdog::{store_interrupt, watchdog_interrupt};
-use super::*;
-use crate::api::autocmd::{AutocmdEntry, next_autocmd_id};
-use crate::api::tool::ToolCallReply;
-use futures_lite::future::{pending, poll_once};
-use makima_agent::cancel::CancelTrigger;
-use makima_commands::CommandArguments;
-use makima_commands::{
-    CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture, CommandOutcome,
-    CommandSpec, CompletionContext, CompletionError, CompletionItem, ProducerPrecedence,
-    TargetCapabilities,
+use super::async_task::{
+    DeferQueue, DeferredCallback, PendingAsyncTask, SpawnQueue, TaskCall, spawn_async_task,
+    until_abandoned,
 };
-use mlua::Table;
+use super::commands::{
+    CommandArgumentContext, CommandArgumentLifecycle, CommandArgumentLifecycleRequest,
+    LUA_COMMAND_ATTACHMENTS, LuaCommandBehavior, LuaCommandCompletion, command_registrations,
+    lifecycle_superseded, resolve_command_handler,
+};
+use super::gate::{
+    GateGuard, InflightGate, MutationGuard, covered, drain_mutations, retain_nested_slot,
+    validate_fs_mutation,
+};
+use super::hooks::run_pre_tool_call_hook;
+use super::modules::install_compiler;
+use super::plugins::{PluginMap, PluginOwner, ToolKeys};
+use super::request::Request;
+use super::restore::extract_restore_reply;
+use super::task::{
+    CommandTaskInvocation, DelegatedTool, KillReason, SPAWN_QUEUE_NOT_INIT, TaskCell, TaskHandle,
+    TaskScope, active_task, active_task_id, current_managed_turn, dispatch_host_autocmd,
+    enqueue_async_task, job_task_id, lock_cell, register_cancel_hook, register_defer_close,
+    with_jobs, with_task_bufs,
+};
+use super::test_util::{block_on_or_fail, reply_from_lua, with_live_ctx};
+use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
+use super::watchdog::{
+    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
+};
+use super::worker::{SpawnConfig, spawn, splash_frame};
+use super::*;
+use crate::agent_errors::AgentApiError;
+use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
+use crate::api::r#fn::JobOwner;
+use crate::api::tool::ToolCallReply;
+use crate::api::ui::buf::{BufHandle, BufferStore};
+use crate::api::util::command::CommandHandlerMap;
+use crate::api::util::ctx::LuaCtx;
+use crate::coalesced_latest::CoalescedLatest;
+use crate::plugin_permissions::PluginPermissions;
+use crate::splash::SplashPull;
+use futures_lite::future::{pending, poll_once};
+use makima_agent::cancel::{CancelToken, CancelTrigger};
+use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
+use makima_agent::tools::{Deadline, ToolRegistry};
+use makima_agent::{AgentId, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_commands::{
+    CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
+    CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionContext,
+    CompletionError, CompletionItem, ProducerPrecedence, Registration, TargetCapabilities,
+};
+use makima_config::Shell;
+use makima_domain::LockExt;
+use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::poll_fn;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::thread;
+use std::time::{Duration, Instant};
 use test_case::test_case;
 
 /// A call the bridge sent because the agent had a hook is rejected, and
@@ -278,6 +325,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
     let (installed, ready) = flume::bounded(1);
     let destination = path.clone();
     runtime
+        .lanes
         .tx
         .send(Request::Provider {
             cancel: CancelToken::none(),
@@ -309,7 +357,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
         .unwrap();
     ready.recv().unwrap();
     let (loaded, load_result) = flume::bounded(1);
-    runtime.tx.send(Request::LoadSource {
+    runtime.lanes.tx.send(Request::LoadSource {
             name: Arc::from(PLUGIN),
             source: format!(r#"
                 makima.api.register_tool({{
@@ -345,7 +393,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
         .await;
         let handle = active.lock().unwrap().clone().unwrap();
         runtime.shutdown.store(true, Ordering::Release);
-        runtime.prio_tx.send(Request::Shutdown).unwrap();
+        runtime.lanes.prio_tx.send(Request::Shutdown).unwrap();
         futures_lite::future::or(
             async {
                 running.as_mut().await;

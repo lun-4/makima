@@ -19,7 +19,7 @@ use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
-use crate::api::registry::PluginRegistry;
+use crate::api::registry::{InUnloadOrder, PluginRegistry};
 use crate::api::util::command::{
     CommandArgumentItem, CommandCompletionCallbacks, CommandHandlerMap,
 };
@@ -83,7 +83,10 @@ impl<K> Default for PrefixFns<K> {
     }
 }
 
-impl<K: 'static> PluginRegistry for PrefixFns<K> {
+impl<K: 'static> PluginRegistry for PrefixFns<K>
+where
+    Self: InUnloadOrder,
+{
     type Released = Option<HashMap<String, Function>>;
 
     fn clear_plugin(&mut self, plugin: &str) -> Self::Released {

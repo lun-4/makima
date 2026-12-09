@@ -1,6 +1,5 @@
-use super::{
-    CANCELLED_MSG, GC_STEP_INTERVAL, HANDLER_TIMEOUT_MSG, MAX_INFLIGHT_TOOLS, TaskHandle, lock_cell,
-};
+use super::task::{TaskHandle, lock_cell};
+use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, MAX_INFLIGHT_TOOLS};
 use crate::agent_errors::AgentApiError;
 use event_listener::Event;
 use makima_agent::cancel::CancelToken;
@@ -10,6 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+
+const GC_STEP_INTERVAL: usize = 4;
 
 /// Caps concurrent coroutines to avoid blowing the Lua stack.
 /// Also serves as a drain barrier for load/clear ops.
