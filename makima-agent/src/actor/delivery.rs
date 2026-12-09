@@ -760,7 +760,7 @@ pub(super) fn schedule(inner: &Arc<ActorInner>, state: &mut super::ActorState) {
         input: Box::new(AgentInput::new(String::new(), Vec::new())),
         event_sender: None,
         correlation: "child-results".into(),
-        ticket,
+        ticket: Box::new(ticket),
         policy_constraint: None,
         identity,
     });

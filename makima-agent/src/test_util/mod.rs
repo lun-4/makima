@@ -6,7 +6,7 @@ pub use gate_io::{GateIo, GatedCall};
 
 use crate::CompactionOutcome;
 use crate::{
-    ActorBackend, AgentInput, BackendResult, ControlWork, TurnContext, WorkKind,
+    ActorBackend, AgentInput, BackendResult, TurnContext, WorkKind,
     actor::{ActorHistory, AdmissionPreparation, PreparedReadiness},
     agent::TurnSetup,
     session::writer::{OpenedSessionIo, SessionIo, SessionWriter},
@@ -98,14 +98,14 @@ type MockTurn = dyn for<'a> FnMut(
 pub struct MockBackend {
     turn: Option<Box<MockTurn>>,
     setup: Option<TurnSetup>,
-    noop_controls: bool,
+    noop_compact: bool,
 }
 
 impl MockBackend {
     pub const STRICT: Self = Self {
         turn: None,
         setup: None,
-        noop_controls: false,
+        noop_compact: false,
     };
 
     pub fn with_turn(
@@ -128,8 +128,8 @@ impl MockBackend {
         self
     }
 
-    pub fn with_noop_controls(mut self) -> Self {
-        self.noop_controls = true;
+    pub fn with_noop_compact(mut self) -> Self {
+        self.noop_compact = true;
         self
     }
 }
@@ -156,26 +156,13 @@ impl ActorBackend for MockBackend {
         }
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> BoxFuture<'a, BackendResult> {
-        let enabled = self.noop_controls;
-        Box::pin(async move {
-            assert!(enabled, "{UNEXPECTED_OPERATION}: control");
-            BackendResult::ControlDone
-        })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
         _: TurnContext,
         _: Option<&'a str>,
     ) -> BoxFuture<'a, BackendResult> {
-        let enabled = self.noop_controls;
+        let enabled = self.noop_compact;
         Box::pin(async move {
             assert!(enabled, "{UNEXPECTED_OPERATION}: compact");
             BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })

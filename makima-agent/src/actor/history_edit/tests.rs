@@ -23,8 +23,8 @@ use super::HistoryChange;
 use crate::actor::tests::{ScriptedBackend, input, policy};
 use crate::actor::{
     ActorBackend, ActorError, ActorHistory, AgentActorHandle, BackendResult, ChildDelivery,
-    ConfigChange, ConfigPatch, ControlWork, EffectiveAgentConfig, PreparedPublication,
-    PreparedTransaction, PreparedTurn, TurnContext, TurnResult, WorkKind,
+    ConfigChange, ConfigPatch, EffectiveAgentConfig, PreparedPublication, PreparedTransaction,
+    PreparedTurn, TurnContext, TurnResult, WorkKind,
 };
 use crate::{
     AgentId, AgentInput, AgentMode, DoneReason, TurnCancellationReason, TurnId, TurnOutcome,
@@ -689,15 +689,6 @@ impl ActorBackend for IdleBackend {
                 DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { unreachable!() })
     }
 
     fn run_compact<'a>(

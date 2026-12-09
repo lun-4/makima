@@ -56,15 +56,14 @@ use crate::actor::{
 use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
 use crate::{
     ActorBackend, ActorError, AgentEvent, AgentId, AgentInput, AgentMode, BackendResult, CancelMap,
-    CancelScope, CancelToken, ConfigChange, ConfigPatch, ControlWork, EventSender, History,
-    RunLedger, SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome, WorkKind,
+    CancelScope, CancelToken, ConfigChange, ConfigPatch, EventSender, History, RunLedger,
+    SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome, WorkKind,
 };
 
 const GRAPH_SUBSCRIBER: u64 = 1;
 const EXTRACTED_COMPACT_FAILURE: &str = "extracted compaction failed";
 const COMPACTED_CHECKPOINT: &str = "compacted checkpoint";
 const FLUSH_FAULT: &str = "injected flush fault";
-const HELD_CONTROL: &str = "held control";
 const COMPACTION_DONE_EVENT: &str = "compaction done";
 const IDLE_EVENT: &str = "idle";
 const CLOSE_EVENT: &str = "close";
@@ -247,18 +246,6 @@ impl ActorBackend for FailingExtractionBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async {
-            self.0.enter().await;
-            BackendResult::ControlDone
-        })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         mut history: ActorHistory<'a>,
@@ -429,13 +416,11 @@ fn cancelled_compaction_report_holds_idle_and_close() {
             .unwrap();
         let actor = root.actor().unwrap();
         let events = actor.subscribe_events();
-        actor
-            .push_control(HELD_CONTROL.into(), HELD_CONTROL.into(), None)
-            .unwrap();
+        let hold = actor.reserve_prepared_operation(None).unwrap();
         let compaction = actor.push_compact(1, None).unwrap();
         actor.cancel_compaction(&compaction);
         syncing.recv_async().await.unwrap();
-        gate.release(1);
+        drop(hold);
         let probe = actor.runtime_barrier().await.unwrap();
         assert_eq!(probe.pending_publications, 1);
         assert!(!actor.is_settled());
@@ -490,15 +475,6 @@ impl ActorBackend for RollingBackCompaction {
                 crate::DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -3190,15 +3166,6 @@ impl<F: FnMut(&TurnContext) + Send> ActorBackend for CancellableBackend<F> {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -3291,15 +3258,6 @@ impl ActorBackend for SuspendDuringPollBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -3351,15 +3309,6 @@ impl ActorBackend for TestBackend {
                 crate::DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -3596,15 +3545,6 @@ impl ActorBackend for NonpersistentHistoryFenceBackend {
                 crate::DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -7778,15 +7718,6 @@ impl ActorBackend for JoiningBackend {
                 crate::DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

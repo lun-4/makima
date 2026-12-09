@@ -186,15 +186,6 @@ mod tests {
                     ))
                 })
             }
-            fn run_control<'a>(
-                &'a mut self,
-                _history: ActorHistory<'a>,
-                _context: TurnContext,
-                _control: &'a makima_agent::actor::ControlWork,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
-            {
-                Box::pin(async { BackendResult::ControlDone })
-            }
             fn run_compact<'a>(
                 &'a mut self,
                 _history: ActorHistory<'a>,

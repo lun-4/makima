@@ -191,8 +191,8 @@ mod tests {
     use makima_agent::tools::test_support::stub_ctx;
     use makima_agent::{
         ActorBackend, ActorEvent, AgentId, AgentInput, AgentLimits, AgentManagerHandle, AgentMode,
-        BackendResult, ControlWork, HistorySnapshot, ManagerError, TurnCancellationReason,
-        TurnContext, TurnId, TurnOutcome, TurnProvenance, TurnResult, WorkKind,
+        BackendResult, HistorySnapshot, ManagerError, TurnCancellationReason, TurnContext, TurnId,
+        TurnOutcome, TurnProvenance, TurnResult, WorkKind,
     };
     use makima_commands::{
         CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture, CommandHost,
@@ -660,15 +660,6 @@ mod tests {
                 self.release.recv_async().await.unwrap();
                 result
             })
-        }
-
-        fn run_control<'a>(
-            &'a mut self,
-            history: ActorHistory<'a>,
-            context: TurnContext,
-            control: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            self.backend.run_control(history, context, control)
         }
 
         fn run_compact<'a>(

@@ -32,9 +32,7 @@ fn test_image() -> ImageSource {
 }
 
 use super::queue::QueueProjection;
-use super::types::{
-    ActorLifecycle, ActorStatus, BackendResult, ControlWork, TurnContext, WorkKind,
-};
+use super::types::{ActorLifecycle, ActorStatus, BackendResult, TurnContext, WorkKind};
 use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
     CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance, run_correlation,
@@ -113,7 +111,6 @@ pub(super) fn policy(fast: bool) -> crate::RunSettings {
 struct ScriptedState {
     runs: Mutex<Vec<(WorkKind, String)>>,
     folds: Mutex<Vec<String>>,
-    controls: Mutex<Vec<String>>,
     compacts: AtomicU32,
     compact_fails: std::sync::atomic::AtomicBool,
     compact_replaces: std::sync::atomic::AtomicBool,
@@ -505,12 +502,9 @@ fn work_admission_rejects_before_mutation_and_queued_turns_share_capacity(submit
     });
 }
 
-#[test_case::test_case(false, false; "compact_detached")]
-#[test_case::test_case(true, false; "control_detached")]
-#[test_case::test_case(false, true; "compact_replaced")]
-#[test_case::test_case(true, true; "control_replaced")]
-fn controls_reject_inactive_incarnations_before_mutation(control: bool, replaced: bool) {
-    const CORRELATION: &str = "inactive control";
+#[test_case::test_case(false; "detached")]
+#[test_case::test_case(true; "replaced")]
+fn compact_rejects_inactive_incarnations_before_mutation(replaced: bool) {
     const REPLACEMENT: u64 = 1;
     smol::block_on(async {
         let ledger = crate::manager::WorkLedger::new(Default::default());
@@ -533,12 +527,7 @@ fn controls_reject_inactive_incarnations_before_mutation(control: bool, replaced
             ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
         }
         let before = actor.presentation_id();
-        let error = if control {
-            actor.push_control(CORRELATION.into(), CORRELATION.into(), None)
-        } else {
-            actor.push_compact(before, None).map(drop)
-        }
-        .unwrap_err();
+        let error = actor.push_compact(before, None).map(drop).unwrap_err();
         assert!(matches!(error, ActorError::WorkAdmission(_)));
         assert_eq!(actor.presentation_id(), before);
         assert_eq!(actor.snapshot().queued, 0);
@@ -549,12 +538,9 @@ fn controls_reject_inactive_incarnations_before_mutation(control: bool, replaced
     });
 }
 
-#[test_case::test_case(false, false; "compact_detached")]
-#[test_case::test_case(true, false; "control_detached")]
-#[test_case::test_case(false, true; "compact_replaced")]
-#[test_case::test_case(true, true; "control_replaced")]
-fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, replaced: bool) {
-    const CORRELATION: &str = "queued inactive control";
+#[test_case::test_case(false; "detached")]
+#[test_case::test_case(true; "replaced")]
+fn queued_compact_rechecks_incarnation_before_backend_entry(replaced: bool) {
     const REPLACEMENT: u64 = 1;
     smol::block_on(async {
         let ledger = crate::manager::WorkLedger::new(Default::default());
@@ -573,16 +559,10 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
             None,
         );
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-        if control {
-            actor
-                .push_control(CORRELATION.into(), CORRELATION.into(), None)
-                .unwrap();
-        } else {
-            actor.push_compact(actor.presentation_id(), None).unwrap();
-        }
+        actor.push_compact(actor.presentation_id(), None).unwrap();
         futures_lite::future::or(async { popped.recv_async().await.unwrap() }, async {
             smol::Timer::after(HANG_GUARD).await;
-            panic!("queued control did not reach execution gate");
+            panic!("queued compact did not reach execution gate");
         })
         .await;
         if replaced {
@@ -594,10 +574,9 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
         release.send(()).unwrap();
         futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
             smol::Timer::after(HANG_GUARD).await;
-            panic!("inactive control did not settle");
+            panic!("inactive compact did not settle");
         })
         .await;
-        assert!(observations.controls.lock().unwrap().is_empty());
         assert_eq!(observations.compacts.load(Ordering::SeqCst), 0);
         assert!(actor.committed_history().is_empty());
         actor.shutdown();
@@ -989,26 +968,6 @@ impl ActorBackend for ScriptedBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        mut history: super::ActorHistory<'a>,
-        _context: TurnContext,
-        control: &'a ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            self.state
-                .controls
-                .lock()
-                .unwrap()
-                .push(control.name.clone());
-            history
-                .push(Message::user(format!("control:{}", control.name)))
-                .await
-                .unwrap();
-            BackendResult::ControlDone
-        })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         mut history: super::ActorHistory<'a>,
@@ -1046,7 +1005,7 @@ impl ActorBackend for ScriptedBackend {
             }
             if self.state.compact_rolls_back.load(Ordering::SeqCst) {
                 history.replace_snapshot(previous).await;
-                return BackendResult::ControlFailed;
+                return BackendResult::compacted(CompactionOutcome::failed(COMPACT_FAILURE));
             }
             if self.state.compact_fails.load(Ordering::SeqCst) {
                 let usage = Arc::new(RunLedger::default());
@@ -1138,21 +1097,6 @@ impl ActorBackend for CancellableBackend {
                 return BackendResult::EnteredRun(outcome);
             }
             default_completed(&context)
-        })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        mut history: super::ActorHistory<'a>,
-        _context: TurnContext,
-        control: &'a ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            history
-                .push(Message::user(format!("control:{}", control.name)))
-                .await
-                .unwrap();
-            BackendResult::ControlDone
         })
     }
 
@@ -2944,33 +2888,6 @@ fn cancel_existing_catches_turn_between_pop_and_active_install() {
 }
 
 #[test]
-fn cancel_existing_catches_control_between_pop_and_backend_entry() {
-    smol::block_on(async {
-        let backend = ScriptedBackend::new();
-        let state = Arc::clone(&backend.state);
-        let (handle, task) = spawn(backend);
-        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
-        handle
-            .push_control("cancelled".into(), "cancelled".into(), None)
-            .unwrap();
-
-        popped.recv_async().await.unwrap();
-        handle.cancel_existing();
-        release.send(()).unwrap();
-        until(|| handle.snapshot().queued == 0).await;
-        assert!(state.controls.lock().unwrap().is_empty());
-
-        handle
-            .push_control("surviving".into(), "surviving".into(), None)
-            .unwrap();
-        until(|| !state.controls.lock().unwrap().is_empty()).await;
-        assert_eq!(state.controls.lock().unwrap().as_slice(), ["surviving"]);
-        handle.close();
-        task.await;
-    });
-}
-
-#[test]
 fn compact_keeps_admitted_policy() {
     smol::block_on(async {
         let backend = ScriptedBackend::new();
@@ -2988,10 +2905,7 @@ fn compact_keeps_admitted_policy() {
             .commit_when_ready(Some(fast_change(true)))
             .await
             .unwrap();
-        handle
-            .push_control("fence".into(), "fence".into(), None)
-            .unwrap();
-        until(|| state.controls.lock().unwrap().len() == 1).await;
+        until(|| state.compact_policies.lock().unwrap().len() == 1).await;
         assert_eq!(
             state.compact_policies.lock().unwrap().as_slice(),
             &[(Some(false), 0)]
@@ -3164,11 +3078,7 @@ fn cancel_existing_catches_compact_between_pop_and_backend_entry() {
         assert_eq!(ended, CompactionStatus::Cancelled);
 
         handle.push_compact(2, None).unwrap();
-        handle
-            .push_control("fence".into(), "fence".into(), None)
-            .unwrap();
-        until(|| !state.controls.lock().unwrap().is_empty()).await;
-        assert_eq!(state.compacts.load(Ordering::SeqCst), 1);
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
         handle.close();
         task.await;
     });
@@ -3972,7 +3882,10 @@ fn permitted_idle_turn_folds_interrupts_like_any_turn() {
 fn permitted_idle_turn_with_invalid_backend_result_settles_and_releases_actor() {
     smol::block_on(async {
         let backend = ScriptedBackend::new();
-        *backend.outcomes.lock().unwrap() = vec![BackendResult::ControlDone];
+        *backend.outcomes.lock().unwrap() =
+            vec![BackendResult::compacted(CompactionOutcome::Completed {
+                context_size: 0,
+            })];
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
@@ -4055,59 +3968,16 @@ fn permitted_idle_turn_runs_ahead_of_earlier_queued_turn() {
 }
 
 #[test]
-fn snapshot_queued_excludes_controls_from_pending_work_count() {
-    smol::block_on(async {
-        let gate = Gate::new();
-        let (handle, task) = spawn(ScriptedBackend::gated(Arc::clone(&gate)));
-        let running = handle
-            .submit(
-                input("running"),
-                None,
-                "running".into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
-        until(|| handle.snapshot().status != ActorStatus::Idle).await;
-        handle
-            .push_control("pin".into(), "control".into(), None)
-            .unwrap();
-        handle
-            .submit(
-                input("queued"),
-                None,
-                "queued".into(),
-                super::TurnAdmissionOptions::default(),
-            )
-            .unwrap();
-
-        let snapshot = handle.snapshot();
-        assert_eq!(snapshot.queued, 1);
-        assert_eq!(snapshot.queue.len(), 2);
-
-        gate.open();
-        running.wait().await;
-        handle.close();
-        task.await;
-    });
-}
-
-#[test]
-fn control_produces_no_outcome() {
+fn compact_produces_no_outcome() {
     smol::block_on(async {
         let backend = ScriptedBackend::new();
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
-        handle
-            .push_control("pin".into(), "c1".into(), None)
-            .unwrap();
-        until(|| !state.controls.lock().unwrap().is_empty()).await;
-        assert_eq!(state.controls.lock().unwrap().as_slice(), ["pin"]);
+        handle.push_compact(1, None).unwrap();
+        until(|| state.compacts.load(Ordering::SeqCst) == 1).await;
         let snapshot = handle.snapshot();
-        assert_eq!(snapshot.latest, None, "control must not produce an outcome");
-        assert_eq!(snapshot.queued, 0);
-        // A control retires no turn, so its settlement identity is recorded
-        // when it finishes rather than when an outcome is finalized.
+        assert_eq!(snapshot.latest, None, "compact must not produce an outcome");
         loop {
             match events.recv_async().await.unwrap() {
                 super::ActorEvent::Idle {
@@ -4115,13 +3985,13 @@ fn control_produces_no_outcome() {
                     ..
                 } => {
                     assert!(
-                        matches!(settled.kind, super::ActorWorkKind::Control { .. }),
-                        "the control settlement names the control"
+                        matches!(settled.kind, super::ActorWorkKind::Compact { .. }),
+                        "the compact settlement names the compact"
                     );
                     break;
                 }
                 super::ActorEvent::Idle { settled: None, .. } => {
-                    panic!("the control settlement must carry its identity");
+                    panic!("the compact settlement must carry its identity");
                 }
                 _ => {}
             }
@@ -4132,14 +4002,12 @@ fn control_produces_no_outcome() {
 }
 
 #[test]
-fn control_settles_after_a_turn_cancelled_while_it_ran() {
+fn compact_settles_after_a_turn_cancelled_while_it_ran() {
     smol::block_on(async {
         let (handle, task) = spawn(ScriptedBackend::new());
         let events = handle.subscribe_events();
         let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
-        handle
-            .push_control("pin".into(), "c1".into(), None)
-            .unwrap();
+        handle.push_compact(1, None).unwrap();
         popped.recv_async().await.unwrap();
         let queued = handle
             .submit(input("queued"), None, "q".into(), SubmitWhen::Queue.into())
@@ -4155,9 +4023,9 @@ fn control_settles_after_a_turn_cancelled_while_it_ran() {
         assert!(
             settled.is_some_and(|settled| matches!(
                 settled.kind,
-                super::ActorWorkKind::Control { .. }
+                super::ActorWorkKind::Compact { .. }
             )),
-            "the last work to settle was the control: {settled:?}"
+            "the last work to settle was the compact: {settled:?}"
         );
         handle.close();
         task.await;
@@ -5673,15 +5541,6 @@ impl ActorBackend for BilledCompactionBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: super::ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: super::ActorHistory<'a>,
@@ -5760,15 +5619,6 @@ impl ActorBackend for CompactingTurn {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: super::ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: super::ActorHistory<'a>,
@@ -5833,15 +5683,6 @@ impl ActorBackend for PolicyProbe {
         _: WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(async move { default_completed(&context) })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: super::ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -6659,7 +6500,7 @@ fn stable_submission_removal_preserves_promoted_input_and_metadata() {
 }
 
 #[test]
-fn queued_submissions_do_not_cross_control_boundary() {
+fn queued_submissions_do_not_cross_compact_boundary() {
     smol::block_on(async {
         const TEXT: &str = "instruction";
         let (_start, rx) = flume::bounded(1);
@@ -6675,7 +6516,7 @@ fn queued_submissions_do_not_cross_control_boundary() {
         let first = actor
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
-        actor.push_control(TEXT.into(), TEXT.into(), None).unwrap();
+        actor.push_compact(1, None).unwrap();
         let next = actor
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
@@ -6805,15 +6646,6 @@ fn cancel_active_compact(reported: CompactionOutcome, settled: CompactionOutcome
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
             {
                 Box::pin(async move { default_completed(&context) })
-            }
-            fn run_control<'a>(
-                &'a mut self,
-                _history: super::ActorHistory<'a>,
-                _context: TurnContext,
-                _control: &'a ControlWork,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
-            {
-                Box::pin(async { BackendResult::ControlDone })
             }
             fn run_compact<'a>(
                 &'a mut self,

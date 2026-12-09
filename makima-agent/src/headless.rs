@@ -58,10 +58,10 @@ use crate::tools::{
 use crate::{
     ActorBackend, Agent, AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentLimits,
     AgentManagerHandle, AgentMode, AgentParams, AgentRef, AgentRunParams, BackendResult,
-    ControlWork, EffectiveAgentConfig, Envelope, EventSender, HistorySnapshot, McpHandle,
-    McpSession, PermissionsConfig, RunLedger, RunSettings, SessionMailbox, SharedMessages,
-    ToolOutputLines, TurnCancellationReason, TurnContext, TurnFailure, TurnFailureKind, TurnId,
-    TurnOutcome, TurnTicket, WorkKind,
+    EffectiveAgentConfig, Envelope, EventSender, HistorySnapshot, McpHandle, McpSession,
+    PermissionsConfig, RunLedger, RunSettings, SessionMailbox, SharedMessages, ToolOutputLines,
+    TurnCancellationReason, TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
+    TurnTicket, WorkKind,
 };
 
 /// How long a closing session waits for its agents before cancelling them.
@@ -1095,18 +1095,6 @@ impl ActorBackend for HeadlessBackend {
             let outcome = agent.run(turn_id, input).await;
             drop(agent);
             BackendResult::EnteredRun(outcome)
-        })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _history: ActorHistory<'a>,
-        _context: TurnContext,
-        control: &'a ControlWork,
-    ) -> BoxFuture<'a, BackendResult> {
-        Box::pin(async move {
-            warn!(control = %control.name, "unexpected control for headless backend");
-            BackendResult::ControlFailed
         })
     }
 

@@ -19,9 +19,9 @@ use makima_agent::tools::{
 };
 use makima_agent::{
     ActorBackend, ActorEvent, ActorLifecycle, AgentEvent, AgentId, AgentInput, AgentLimits,
-    AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult, ControlWork, DoneReason,
-    Envelope, GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput,
-    TurnCancellationReason, TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
+    AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult, DoneReason, Envelope,
+    GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput, TurnCancellationReason,
+    TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
 };
 use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::InMemoryFs;
@@ -580,15 +580,6 @@ impl ActorBackend for LuaToolBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -664,15 +655,6 @@ impl ActorBackend for NestedTaskBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -723,15 +705,6 @@ impl ActorBackend for SpawnManagedChildBackend {
                 DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

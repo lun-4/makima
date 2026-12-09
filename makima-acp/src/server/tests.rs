@@ -1339,13 +1339,10 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                 let restored = root.turn_ticket(turn).unwrap();
                 let request_id = RequestId::Number(PROMPT_ID);
                 let queued = scenario == RestoredRootScenario::AuthWithQueuedPrompt;
+                // Prevent the new prompt from joining the restored turn.
+                let boundary =
+                    queued.then(|| turns.actor.reserve_prepared_operation(None).unwrap());
                 if queued {
-                    const QUEUE_BOUNDARY: &str = "separate restored and new prompts";
-                    // Prevent the new prompt from joining the restored turn.
-                    turns
-                        .actor
-                        .push_control(QUEUE_BOUNDARY.into(), QUEUE_BOUNDARY.into(), None)
-                        .unwrap();
                     within(
                         dispatch_prompt(&mut server, NEW_PROMPT, false, &request_id),
                         "ACP did not admit a prompt behind the restored turn",
@@ -1358,6 +1355,9 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
 
                 turns.reject_auth();
                 assert_auth_failure(&restored).await;
+                if let Some(boundary) = boundary {
+                    boundary.commit_when_ready(None).await.unwrap();
+                }
 
                 if !queued {
                     within(

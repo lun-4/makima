@@ -16,9 +16,8 @@ use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::{
     ActorBackend, Agent, AgentId, AgentInput, AgentLimits, AgentManagerHandle, AgentMode,
-    AgentParams, AgentRunParams, BackendResult, ControlWork, DoneReason, GraphLifecycle,
-    ManagerError, ModeId, RunLedger, RunSettings, TurnCancellationReason, TurnContext, TurnId,
-    TurnOutcome, WorkKind,
+    AgentParams, AgentRunParams, BackendResult, DoneReason, GraphLifecycle, ManagerError, ModeId,
+    RunLedger, RunSettings, TurnCancellationReason, TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActorEvent, ActorHistory, AdmissionPreparation, AgentContextSnapshot, DeliveryStatus,
         EffectiveAgentConfig, PreparedReadiness, TurnOrigin, TurnProvenance,
@@ -579,15 +578,6 @@ impl ActorBackend for LuaInvocationBackend {
                 DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -1160,15 +1150,6 @@ impl ActorBackend for AttachmentBackend {
                     .await,
             )
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

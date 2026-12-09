@@ -594,19 +594,6 @@ impl ActorBackend for LuaActorBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _history: ActorHistory<'a>,
-        _context: TurnContext,
-        control: &'a makima_agent::ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        // Lua sessions admit turns only; standalone controls never reach here.
-        Box::pin(async move {
-            warn!(control = %control.name, "unexpected control for Lua session backend");
-            BackendResult::ControlFailed
-        })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         mut history: ActorHistory<'a>,

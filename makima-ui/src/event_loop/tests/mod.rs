@@ -73,7 +73,7 @@ use makima_agent::manager::{AgentMetadata, ResidentAgent};
 use makima_agent::plan_state::content_sha256;
 use makima_agent::{
     ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentInput, BackendResult, BufferSnapshot,
-    ControlWork, WorkKind,
+    WorkKind,
 };
 use makima_domain::{ModelSelection, StoredThinking, ThinkingConfig as DomainThinkingConfig};
 use makima_providers::provider::BoxFuture;
@@ -244,15 +244,6 @@ impl ActorBackend for ForwardedCommandBackend {
         _: WorkKind,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(std::future::pending())
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

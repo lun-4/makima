@@ -28,8 +28,8 @@ use makima_agent::tools::offload::{OffloadStore, is_offload_notice};
 use makima_agent::tools::{FILE_TRUNCATED_MARKER, ToolContext, ToolRegistry, TurnToolBindings};
 use makima_agent::{
     ActorBackend, ActorLifecycle, AgentEvent, AgentId, AgentInput, AgentLimits, AgentManagerHandle,
-    BackendResult, ControlWork, DoneReason, GraphLifecycle, ManagerError, SessionMailbox,
-    TurnContext, TurnOutcome, WorkKind,
+    BackendResult, DoneReason, GraphLifecycle, ManagerError, SessionMailbox, TurnContext,
+    TurnOutcome, WorkKind,
 };
 use makima_agent::{SnapshotLine, SpanStyle, ToolOutput};
 use makima_config::{
@@ -660,7 +660,7 @@ fn task_policy_size_rejection_never_admits_orphan_work() {
 
 fn retirement_backend() -> common::MockBackend {
     common::MockBackend::STRICT
-        .with_noop_controls()
+        .with_noop_compact()
         .with_turn(|_, context, _, _| {
             Box::pin(async move {
                 let reason = context.cancel_reason.cancelled().await;
@@ -2125,15 +2125,6 @@ impl ActorBackend for BashInvocationBackend {
                 DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

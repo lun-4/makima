@@ -64,7 +64,7 @@ fn delegated_editor_uses_only_its_active_turn(expired: bool) {
     }
     use makima_agent::{
         ActorBackend, AgentInput, AgentLimits, AgentManagerHandle, AgentRef, BackendResult,
-        ControlWork, CurrentManagedTurn, TurnContext, WorkKind, actor::ActorHistory,
+        CurrentManagedTurn, TurnContext, WorkKind, actor::ActorHistory,
     };
     use std::{future::Future, pin::Pin};
 
@@ -82,14 +82,6 @@ fn delegated_editor_uses_only_its_active_turn(expired: bool) {
                 self.1.recv_async().await.unwrap();
                 BackendResult::SetupFailed(None)
             })
-        }
-        fn run_control<'a>(
-            &'a mut self,
-            _: ActorHistory<'a>,
-            _: TurnContext,
-            _: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            unreachable!()
         }
         fn run_compact<'a>(
             &'a mut self,

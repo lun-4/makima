@@ -8,8 +8,8 @@
 //! [`TurnOutcome`] of every admitted turn for lookup and exact waiting.
 //!
 //! Ordinary submissions share an eligible open turn or reserve a successor.
-//! Exact admissions always reserve a separate turn. Controls and compaction
-//! have no turn identity. Removed queued turns receive a terminal outcome.
+//! Exact admissions always reserve a separate turn. Compaction and history
+//! edits have no turn identity. Removed queued turns receive a terminal outcome.
 
 mod actor_error;
 mod config;
@@ -54,8 +54,8 @@ use state::ActorOperation;
 pub(crate) use state::ActorState;
 pub use types::{
     ActorBackend, ActorIdentity, ActorLifecycle, ActorSnapshot, ActorStatus, AdmissionPreparation,
-    BackendResult, CompletionPolicy, ControlWork, EffectiveAgentConfig, PreparedReadiness,
-    TerminalCheckpoint, TerminalCheckpointSnapshot, TurnAdmission, TurnContext, WorkKind,
+    BackendResult, CompletionPolicy, EffectiveAgentConfig, PreparedReadiness, TerminalCheckpoint,
+    TerminalCheckpointSnapshot, TurnAdmission, TurnContext, WorkKind,
 };
 mod state;
 pub(crate) use cut::{ActiveCancel, ActorCloseCut};
@@ -187,7 +187,6 @@ pub use crate::agent::compaction::CompactionStatus;
 
 pub(crate) use types::ManagedTurnAdmission;
 
-use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -220,11 +219,10 @@ use makima_storage::session_state::{
 };
 
 /// One scheduler operation. Every admitted turn settles into one outcome;
-/// controls and compaction do not produce turn outcomes.
+/// history edits and compaction do not produce turn outcomes.
 pub enum ActorWork {
     Turn(Box<TurnAdmission>),
     HistoryEdit(HistoryEditWork),
-    Control(ControlWork),
     Compact {
         operation_id: u64,
         run_id: u64,
@@ -248,7 +246,6 @@ impl ActorWork {
     /// theirs when the outcome is finalized.
     pub(crate) fn identity(&self) -> Option<ActorWorkIdentity> {
         match self {
-            Self::Control(control) => Some(control.work),
             Self::Compact { work, .. } => Some(*work),
             Self::Turn(_) | Self::HistoryEdit(_) => None,
         }
@@ -261,7 +258,6 @@ impl ActorWork {
         match self {
             Self::Turn(admission) => vec![admission.correlation.clone()],
             Self::HistoryEdit(_) => Vec::new(),
-            Self::Control(control) => vec![control.correlation.clone()],
             Self::Compact { run_id, .. } => vec![run_correlation(*run_id)],
         }
     }
@@ -771,7 +767,7 @@ fn settle_deferred(
                 generation: 0,
                 policy: None,
                 admission: None,
-                ticket,
+                ticket: *ticket,
             };
             finalize_turn(inner, turn_id, outcome, &admission, true);
         }
@@ -1015,7 +1011,7 @@ fn fail_admission(
             event_sender,
             correlation,
             work: identity,
-            ticket,
+            ticket: *ticket,
             generation: 0,
             policy: None,
             admission: None,
@@ -1076,7 +1072,7 @@ fn materialize(
                     .instructions
                     .entry(ticket.turn_id())
                     .or_insert_with(|| {
-                        inbox::InstructionInbox::new(ticket.clone(), identity.presentation_id)
+                        inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
                     });
             }
             if state
@@ -1106,7 +1102,7 @@ fn materialize(
                 event_sender,
                 correlation,
                 work: identity,
-                ticket,
+                ticket: *ticket,
                 generation: state.policy_generation,
                 policy: state.policy.clone(),
                 admission: snapshot,
@@ -1131,7 +1127,6 @@ fn materialize(
             ),
             journal_id,
         }),
-        ActorOperation::Control { control, .. } => inner.queue.push(ActorWork::Control(control)),
         ActorOperation::Prepared(_) => unreachable!(),
     }
 }
@@ -1491,7 +1486,7 @@ impl AgentActorHandle {
                     input: Box::new(admission.input),
                     event_sender: None,
                     correlation: turn_id.to_string(),
-                    ticket,
+                    ticket: Box::new(ticket),
                     policy_constraint: None,
                     identity: ActorWorkIdentity::new(
                         agent_id,
@@ -2316,7 +2311,7 @@ impl AgentActorHandle {
                 input: Box::new(input),
                 event_sender,
                 correlation,
-                ticket: ticket.clone(),
+                ticket: Box::new(ticket.clone()),
                 policy_constraint: options.policy_constraint,
                 identity,
             };
@@ -2398,7 +2393,7 @@ impl AgentActorHandle {
             input: Box::new(input),
             event_sender,
             correlation,
-            ticket: ticket.clone(),
+            ticket: Box::new(ticket.clone()),
             policy_constraint: options.policy_constraint,
             identity,
         };
@@ -2545,39 +2540,6 @@ impl AgentActorHandle {
         }
         drive_operations(&self.inner, &mut state);
         Ok(handle)
-    }
-
-    /// Removes an admitted turn from the queue and terminalizes it instead
-    /// of stranding it.
-    pub fn push_control(
-        &self,
-        name: String,
-        correlation: String,
-        payload: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Result<(), ActorError> {
-        let mut state = self.inner.state.lock_unpoisoned();
-        if state.lifecycle != ActorLifecycle::Open {
-            return Err(lifecycle_error(state.lifecycle));
-        }
-        self.inner.validate_effect_admission()?;
-        state.next_operation_id = state.next_operation_id.wrapping_add(1);
-        let id = state.next_operation_id;
-        let presentation_id = state.reserve_presentation(0);
-        state.operations.push_back(ActorOperation::Control {
-            id,
-            control: ControlWork {
-                name,
-                correlation,
-                work: ActorWorkIdentity::new(
-                    self.inner.agent_id,
-                    ActorWorkKind::Control { operation_id: id },
-                    presentation_id,
-                ),
-                payload,
-            },
-        });
-        drive_operations(&self.inner, &mut state);
-        Ok(())
     }
 
     pub fn remove(&self, turn_id: TurnId) -> Result<TurnOutcome, ActorError> {

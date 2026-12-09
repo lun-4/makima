@@ -10,7 +10,7 @@ use makima_providers::TokenUsage;
 use tracing::{debug, info, warn};
 
 use super::queue::{ActorQueue, InterruptQueue};
-use super::types::{ActorStatus, BackendResult, ControlWork, TurnContext, WorkKind};
+use super::types::{ActorStatus, BackendResult, TurnContext, WorkKind};
 use super::{
     ActiveCancel, ActorHistory, ActorInner, ActorWork, CompactionStatus, ProcessingWork,
     TurnAdmission, cancelled_outcome, settle_and_finalize_turn,
@@ -162,7 +162,7 @@ impl Runner {
             let Some((work, cancellation_generation)) = popped else {
                 break;
             };
-            // Controls and compacts retire no turn, so they record their
+            // Compacts retire no turn, so they record their
             // settlement here once they finish; turns record theirs on retire.
             let settles = work.identity();
             #[cfg(any(test, feature = "test-util"))]
@@ -228,7 +228,6 @@ impl Runner {
         self.history.synchronize_prepared_mirror();
         match work {
             ActorWork::Turn(admission) => self.run_turn(*admission, cancellation_generation).await,
-            ActorWork::Control(control) => self.run_control(control).await,
             ActorWork::HistoryEdit(edit) => {
                 let actor = super::AgentActorHandle {
                     inner: Arc::clone(&self.inner),
@@ -506,65 +505,6 @@ impl Runner {
         };
         settle_and_finalize_turn(&self.inner, &admission, outcome, true, history_ready);
         self.wake.wake();
-    }
-
-    /// Runs a standalone control. Never carries a [`crate::TurnId`] and never
-    /// produces a [`TurnOutcome`].
-    async fn run_control(&mut self, control: ControlWork) {
-        let correlation = control.correlation.clone();
-        let (active, plain, reasoned) = ActiveCancel::new(Some(correlation.clone()));
-        let policy = {
-            let mut state = self.inner.state.lock_unpoisoned();
-            if state.lifecycle != ActorLifecycle::Open
-                || self.inner.validate_effect_admission().is_err()
-                || state
-                    .processing
-                    .as_ref()
-                    .is_some_and(|processing| processing.cancellation_reason.is_some())
-            {
-                return;
-            }
-            state.active = Some(active);
-            state.policy.clone()
-        };
-        if plain.is_cancelled() {
-            let mut state = self.inner.state.lock_unpoisoned();
-            state.active = None;
-            return;
-        }
-        let result = self
-            .backend
-            .run_control(
-                ActorHistory::new(&mut self.history),
-                TurnContext {
-                    agent_id: self.inner.agent_id,
-                    turn_id: None,
-                    work: control.work,
-                    output: super::TurnOutput::default(),
-                    provenance: super::TurnProvenance::default(),
-                    cancel: plain,
-                    cancel_reason: reasoned,
-                    generation: 0,
-                    policy,
-                    interrupt: None,
-                    inbox: None,
-                    managed_turn: None,
-                    admission: None,
-                    compactions: None,
-                    measurement: None,
-                    request_inputs: None,
-                },
-                &control,
-            )
-            .await;
-        self.inner.state.lock_unpoisoned().active = None;
-        match result {
-            BackendResult::ControlDone => {}
-            BackendResult::ControlFailed => {
-                warn!(control = %control.name, "control failed");
-            }
-            other => warn!(control = %control.name, ?other, "control returned unexpected result"),
-        }
     }
 
     /// Runs a standalone compaction and settles it; returns whether its

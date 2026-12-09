@@ -46,8 +46,8 @@ use crate::tools::{
 };
 use crate::{
     ActorBackend, AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, BackendResult,
-    ControlWork, CurrentManagedTurn, DoneReason, EffectiveAgentConfig, Envelope, RunSettings,
-    TurnContext, TurnOutcome, WorkKind,
+    CurrentManagedTurn, DoneReason, EffectiveAgentConfig, Envelope, RunSettings, TurnContext,
+    TurnOutcome, WorkKind,
 };
 use makima_storage::plans::PlanSlot;
 
@@ -3131,14 +3131,6 @@ impl ActorBackend for PlanWriteBackend {
                 DoneReason::EndTurn,
             ))
         })
-    }
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> BoxFuture<'a, BackendResult> {
-        Box::pin(async { BackendResult::ControlDone })
     }
     fn run_compact<'a>(
         &'a mut self,
