@@ -841,7 +841,9 @@ pub(super) fn register_session(
     mut child_template: ToolContext,
 ) -> Result<LuaSession, String> {
     child_template.execution_agent_id = Some(sess.agent_id);
-    let _ = sess.state.template.set(child_template.clone());
+    if sess.state.template.set(child_template.clone()).is_err() {
+        warn!(agent = %sess.agent_id, "spawned session already had a tool template");
+    }
     if let Some(service) = crate::orchestration::services(lua)
         && let Err(error) = service.register_child_target(
             crate::orchestration::TrustedTarget {

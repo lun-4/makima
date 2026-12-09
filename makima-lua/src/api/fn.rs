@@ -206,11 +206,10 @@ impl JobStore {
             .name("job-wait".into())
             .spawn(move || {
                 let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
+                for reader in [stdout_handle, stderr_handle].into_iter().flatten() {
+                    if reader.join().is_err() {
+                        tracing::warn!("plugin job output reader panicked");
+                    }
                 }
                 let _ = event_tx.send(JobEvent::Exit(code));
             })
@@ -408,23 +407,30 @@ fn kill_job(meta: &mut JobMeta) {
     let pid = meta.pid;
     #[cfg(unix)]
     {
+        use rustix::io::Errno;
         use rustix::process::{Pid, Signal, kill_process_group};
         let raw = match i32::try_from(pid) {
             Ok(raw) => raw,
             Err(_) => return,
         };
-        if let Some(pid) = Pid::from_raw(raw) {
-            let _ = kill_process_group(pid, Signal::KILL);
+        if let Some(group) = Pid::from_raw(raw)
+            && let Err(error) = kill_process_group(group, Signal::KILL)
+            && error != Errno::SRCH
+        {
+            tracing::warn!(pid, %error, "failed to kill plugin job process group");
         }
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        if let Err(error) = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            tracing::warn!(pid, %error, "failed to start taskkill for plugin job");
+        }
     }
 }
 

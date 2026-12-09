@@ -193,10 +193,16 @@ pub(super) async fn restore_item(
         && let Some(func) = crate::api::ui::buf::click_fn(&root)
     {
         for &row in &item.clicks {
-            let Ok(data) = lua.create_table() else {
-                break;
+            let data = match lua.create_table().and_then(|data| {
+                data.set("row", row)?;
+                Ok(data)
+            }) {
+                Ok(data) => data,
+                Err(e) => {
+                    tracing::warn!(tool = &*item.tool, error = %e, "click replay data failed");
+                    break;
+                }
             };
-            let _ = data.set("row", row);
             if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
                 tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
                 break;

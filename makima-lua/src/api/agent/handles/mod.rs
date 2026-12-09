@@ -27,12 +27,12 @@ use crate::api::util::pair::Pair;
 pub(crate) use agent_methods::{AGENT_DOCS, close_at_scope_end};
 pub(super) use authority::authorize as authorize_agent;
 pub(crate) use authority::lookup as lookup_agent;
-pub(super) use module_fns::retain_session;
 pub(crate) use module_fns::{current, focused_agent_ref};
 pub(super) use module_fns::{
     get__doc, get__register, list__doc, list__register, root__doc, root__register, spawn__doc,
     spawn__register,
 };
+pub(super) use module_fns::{retain_session, session_retirement};
 pub(crate) use projection::{origin_json, result_json, selection_json};
 pub(crate) use subscriptions::SUBSCRIPTION_DOCS;
 pub(crate) use tickets::{COMPACTION_DOCS, TURN_DOCS};
@@ -156,6 +156,15 @@ impl AgentOwner {
     }
 }
 impl AgentOwners {
+    fn of(lua: &Lua) -> Self {
+        if let Some(owners) = lua.app_data_ref::<AgentOwners>() {
+            return owners.clone();
+        }
+        let owners = AgentOwners::default();
+        lua.set_app_data(owners.clone());
+        owners
+    }
+
     /// Record a spawned child, keeping its session alive until it is retired.
     fn insert(&self, session: LuaSession, plugin: Option<Arc<str>>) {
         let id = session.agent_id;
