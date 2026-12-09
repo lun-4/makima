@@ -1,5 +1,6 @@
 local compat = require("providers.openai_compat")
 local thinking = require("providers.thinking")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -13,7 +14,7 @@ local INSUFFICIENT_FUNDS_MARKERS = { "1113", "nsufficien" }
 -- next GLM gets thinking without a release.
 local THINKING_SINCE = { 5, 2 }
 local WINDOWS = {
-  TOKENS_LIMIT = { [3] = { Hours = 5 }, [6] = { Weekly = {} } },
+  TOKENS_LIMIT = { [3] = usage.hours(5), [6] = usage.weekly() },
 }
 local TIME_LIMIT = "TIME_LIMIT"
 
@@ -51,9 +52,9 @@ end
 
 local function window(kind, unit)
   if kind == TIME_LIMIT then
-    return "Subscription"
+    return usage.SUBSCRIPTION
   end
-  return WINDOWS[kind] and WINDOWS[kind][unit] or { Other = tostring(kind) .. " #" .. tostring(unit) }
+  return WINDOWS[kind] and WINDOWS[kind][unit] or usage.other(tostring(kind) .. " #" .. tostring(unit))
 end
 
 function M.parse_quota(body)

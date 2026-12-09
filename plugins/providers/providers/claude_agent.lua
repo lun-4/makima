@@ -8,6 +8,7 @@
 local anthropic = require("providers.anthropic_provider")
 local http = require("providers.http")
 local sse = require("providers.sse")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -25,7 +26,6 @@ local MODELS_PATH = "/v1/models"
 local STEPS_PATH = "/v1/steps"
 local USAGE_PATH = "/v1/usage"
 local NOT_FOUND = 404
-local CREDITS = "Credits"
 local END_PATH = "/v1/conversations/%s/end"
 local CONTENT_TYPE = { ["Content-Type"] = "application/json" }
 local LONG_CONTEXT_SUFFIX = "[1m]"
@@ -155,20 +155,20 @@ end
 -- the anthropic provider already reads, plus per-model weekly windows, listed
 -- here before the extra-usage credits.
 function M.parse_usage(body)
-  local usage = type(body) == "table" and body.usage
-  if type(usage) ~= "table" or usage.available ~= true or type(usage.rate_limits) ~= "table" then
+  local login = type(body) == "table" and body.usage
+  if type(login) ~= "table" or login.available ~= true or type(login.rate_limits) ~= "table" then
     return nil
   end
-  local rate_limits = usage.rate_limits
+  local rate_limits = login.rate_limits
   local limits = anthropic.parse_usage(rate_limits).limits
-  local credits = #limits > 0 and limits[#limits].kind == CREDITS and table.remove(limits) or nil
+  local credits = #limits > 0 and limits[#limits].kind == usage.CREDITS and table.remove(limits) or nil
   for _, row in ipairs(type(rate_limits.model_scoped) == "table" and rate_limits.model_scoped or {}) do
     if type(row) == "table" and type(row.display_name) == "string" then
-      limits[#limits + 1] = anthropic.window_limit({ Weekly = { model = row.display_name } }, row)
+      limits[#limits + 1] = anthropic.window_limit(usage.weekly(row.display_name), row)
     end
   end
   limits[#limits + 1] = credits
-  return { plan = type(usage.plan) == "string" and usage.plan or nil, limits = limits }
+  return { plan = type(login.plan) == "string" and login.plan or nil, limits = limits }
 end
 
 -- Reads the step's event stream: events go to {emit}, and the one terminal

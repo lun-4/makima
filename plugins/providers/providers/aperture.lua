@@ -11,6 +11,7 @@
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
 local routes = require("providers.routes")
+local util = require("providers.util")
 
 local M = {}
 
@@ -40,7 +41,6 @@ Upstream fields apply to every model from that upstream; entries under `models` 
 
 Makima sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI) and Aperture appends it to the upstream's base URL. If an upstream base URL already carries its own path, set `path_prefix = ""` for it.]]
 local MODELS_PATH = "/v1/models"
-local GEMINI_PREFIX = "/v1beta"
 local BASE_URL_KEY = "base_url"
 local HOST_PROMPT = "Aperture host URL"
 local PER_MILLION = 1000000
@@ -48,39 +48,17 @@ local OVERRIDABLE = { "context_window", "max_output_tokens", "supports_thinking"
 -- The gateway serves a plain chat completions route for upstreams without one.
 local GENERIC = { id = M.ID, include_stream_usage = true }
 
--- The shared route to provider {id}, with the gateway's path {prefix}.
-local function gateway(id, prefix, bare_id)
-  local route = table.clone(routes.ROUTES[id])
-  route.prefix, route.bare_id = prefix, bare_id
-  return route
-end
-
--- Upstreams by provider id. Anthropic rebuilds `/v1/messages` from the bare
--- origin and Z.AI has no `/v1` segment, so neither gets a prefix; Gemini puts
--- the model in the path, where an encoded slash would not survive, so it
--- takes the bare id. OpenAI and Copilot stay on the generic route.
-M.ROUTES = {
-  anthropic = gateway("anthropic", ""),
-  google = gateway("google", GEMINI_PREFIX, true),
-  ollama = gateway("ollama"),
-  ["llama-cpp"] = gateway("llama-cpp"),
-  zai = gateway("zai", ""),
-}
-for _, id in ipairs({ "mistral", "deepseek", "openrouter", "requesty", "synthetic", "regolo", "tensorx" }) do
-  M.ROUTES[id] = gateway(id)
-end
-
-local function trim(text)
-  return type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
-end
+-- Upstreams by provider id; `upstreams.lua` holds each one's gateway path.
+-- OpenAI and Copilot stay on the generic route.
+M.ROUTES = routes.ROUTES
 
 -- `APERTURE_HOST`, then `base_url`, without a trailing slash.
 function M.host(config)
-  local host = trim(makima.uv.os_getenv(M.HOST_ENV))
+  local host = util.trim(makima.uv.os_getenv(M.HOST_ENV))
   if host == "" then
-    host = trim(config.base_url)
+    host = util.trim(config.base_url)
   end
-  return host ~= "" and (host:gsub("/+$", "")) or nil
+  return host ~= "" and util.strip_slash(host) or nil
 end
 
 -- The overrides for {model_id} of {upstream}: the model's fields over the
@@ -112,9 +90,9 @@ end
 function M.prefix(route, overrides)
   local configured = overrides.path_prefix
   if configured == nil then
-    return route and route.prefix or M.DEFAULT_PREFIX
+    return route and route.upstream.gateway_prefix or M.DEFAULT_PREFIX
   end
-  local path = trim(configured):gsub("^/+", ""):gsub("/+$", "")
+  local path = util.strip_slash((util.trim(configured):gsub("^/+", "")))
   return path == "" and "" or "/" .. path
 end
 
@@ -247,7 +225,7 @@ function M.instance(info, config, api_for)
       if not route then
         return compat.stream(GENERIC, api, model, call_ctx, request, emit)
       end
-      if route.bare_id then
+      if route.upstream.bare_id then
         request.model.id = model_id
       end
       return route.stream(api, routed, call_ctx, request, emit)
@@ -266,7 +244,7 @@ function M.provider()
   }
 
   function spec.auth_status(_, config)
-    if trim(makima.uv.os_getenv(M.HOST_ENV)) ~= "" then
+    if util.trim(makima.uv.os_getenv(M.HOST_ENV)) ~= "" then
       return { state = "env", detail = "via " .. M.HOST_ENV }
     end
     return { state = M.host(config) and "configured" or "missing" }

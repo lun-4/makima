@@ -1,6 +1,8 @@
 local clock = require("providers.clock")
 local compat = require("providers.openai_compat")
 local thinking = require("providers.thinking")
+local usage = require("providers.usage")
+local util = require("providers.util")
 
 local M = {}
 
@@ -23,7 +25,7 @@ end
 -- The management endpoints live at the host root, outside `/v1`. Deriving
 -- them from the base URL keeps a custom base or a gateway in the path.
 function M.root_url(base)
-  local trimmed = base:gsub("/+$", "")
+  local trimmed = util.strip_slash(base)
   if trimmed:sub(-#VERSION_SUFFIX) == VERSION_SUFFIX then
     return trimmed:sub(1, -#VERSION_SUFFIX - 1)
   end
@@ -73,14 +75,14 @@ function M.key_limit(info)
     end
   end
   local reset_at = clock.parse_rfc3339(info.budget_reset_at)
-  return { kind = "Credits", percentage = percentage, reset_at = reset_at and math.max(reset_at, 0), detail = detail }
+  return { kind = usage.CREDITS, percentage = percentage, reset_at = reset_at and math.max(reset_at, 0), detail = detail }
 end
 
 -- Regolo tracks a daily token cap but reports no endpoint for it, so there is
 -- no honest percentage.
 function M.activity_limit(activity, now_secs)
   return {
-    kind = { Days = 1 },
+    kind = usage.days(1),
     reset_at = clock.next_utc_midnight(now_secs),
     detail = string.format("%d requests · %d tokens", activity.sum_api_requests, activity.sum_total_tokens),
   }

@@ -8,6 +8,7 @@ local thinking = require("providers.thinking")
 local M = {}
 
 M.LONG_CONTEXT_BETA = "context-1m-2025-08-07"
+M.API_VERSION = "2023-06-01"
 
 local FALLBACK_MAX_TOKENS = 32000
 local EMPTY_TEXT = "(empty)"
