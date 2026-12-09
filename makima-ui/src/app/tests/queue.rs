@@ -1,0 +1,326 @@
+use super::*;
+use test_case::test_case;
+
+/// A host turn can start before the app hears of it. Typed input that folds
+/// into that turn must follow its presentation, not the one reserved for a
+/// fresh start, or the turn's output is fenced off as stale.
+#[test]
+fn starting_submit_follows_the_turn_it_folds_into() {
+    let (tx, rx) = flume::unbounded();
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(FocusedInputBackend(tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let mut app = app_with_root(root.clone());
+    let message = |text: &str| QueuedMessage {
+        text: text.into(),
+        images: Vec::new(),
+    };
+    let (_, host) = root
+        .actor()
+        .unwrap()
+        .submit_presented(
+            app.build_agent_input(&message(RUNNING_TURN_TEXT)),
+            None,
+            String::new(),
+            Default::default(),
+        )
+        .unwrap();
+    rx.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    assert_ne!(app.status, Status::Streaming);
+    let typed = app.build_agent_input(&message(FOLDED_TEXT));
+    assert!(
+        app.admit_user_turn(&root, typed, Some(FOLDED_TEXT.into()))
+            .unwrap()
+    );
+    assert_eq!(app.run_id, host);
+}
+
+/// A prompt submitted while a `/compact` waits waits behind it, so the
+/// compaction keeps the displayed presentation and its failure, which holds
+/// the prompt, is shown.
+#[test]
+fn prompt_queued_behind_compaction_keeps_its_failure_visible() {
+    const QUEUED_PROMPT: &str = "run the tests next";
+    let (started_tx, started) = flume::bounded(1);
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CompactingBackend(started_tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let agent_id = root.id();
+    let actor = root.actor().unwrap();
+    let mut app = app_with_root(root.clone());
+    app.root_agent = Some(root.clone());
+    let run_id = actor.reserve_presentation(app.run_id);
+    actor.push_compact(run_id, None).unwrap();
+    started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.admit_user_turn(
+        &root,
+        AgentInput::new(QUEUED_PROMPT.into(), Vec::new()),
+        Some(QUEUED_PROMPT.into()),
+    )
+    .unwrap();
+    let compact = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: None,
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                agent_id,
+                makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                run_id,
+            )),
+        }))
+    };
+    app.update(compact(compaction_started()));
+    app.update(compact(compaction_done(
+        CompactionStatus::Failed,
+        Some(STRATEGY_FAILURE),
+    )));
+    let (screen, _) = compaction_screen(&mut app);
+    assert!(screen.contains(STRATEGY_FAILED_ROW), "{screen}");
+}
+
+#[test]
+fn submit_during_streaming_queues_message() {
+    let mut app = test_app();
+    app.update(Msg::Key(key(KeyCode::Char('a'))));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.status, Status::Streaming);
+
+    app.update(Msg::Key(key(KeyCode::Char('b'))));
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(actions.is_empty());
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test]
+fn queue_item_consumed_pushes_deferred_user_message() {
+    let mut app = test_app();
+    type_and_submit(&mut app, "first");
+    assert_eq!(app.main_chat().message_count(), 1);
+
+    app.queue_and_notify(queued_msg("queued"));
+    assert_eq!(
+        app.main_chat().message_count(),
+        1,
+        "queueing while streaming must not render the bubble yet",
+    );
+
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemConsumed {
+            text: "queued".into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+        app.run_id,
+    ));
+
+    assert_eq!(app.main_chat().message_count(), 2);
+    assert_eq!(app.main_chat().last_message_text(), "queued");
+    assert_eq!(
+        app.main_chat().last_message_role(),
+        Some(&DisplayRole::User),
+    );
+}
+
+#[test]
+fn queue_item_consumed_shows_mcp_startup_notice() {
+    let mut app = test_app();
+    type_and_submit(&mut app, "first");
+
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemConsumed {
+            text: "queued".into(),
+            images: Vec::new(),
+            mcp_startup_notice: Some(2),
+            already_displayed: false,
+        },
+        app.run_id,
+    ));
+
+    assert_eq!(
+        app.main_chat().message_at(1).unwrap().annotation.as_deref(),
+        Some("2 MCP servers are not ready; no MCP tools exposed")
+    );
+}
+
+#[test]
+fn queue_item_consumed_marks_agent_streaming() {
+    let mut app = test_app();
+    assert_eq!(app.status, Status::Idle);
+
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemConsumed {
+            text: "restored".into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+        app.run_id,
+    ));
+
+    assert_eq!(app.status, Status::Streaming);
+}
+
+#[test]
+fn cancel_clears_queue() {
+    let mut app = app_with_queued_message();
+    cancel_app(&mut app);
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn submit_prompt_queues_while_streaming() {
+    let mut app = streaming_app();
+    assert!(matches!(
+        app.submit_prompt(queued_msg("hi")),
+        SubmitOutcome::Queued
+    ));
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test_case(true  ; "non_empty")]
+#[test_case(false ; "empty")]
+fn queue_command_sets_focus(has_queue: bool) {
+    let mut app = if has_queue {
+        app_with_queued_message()
+    } else {
+        test_app()
+    };
+    app.execute_command(cmd("/queue"), 0);
+    assert_eq!(app.queue.focus().is_some(), has_queue);
+}
+
+#[test]
+fn queue_boundary_clamps() {
+    let mut app = app_with_queued_message();
+    app.queue_and_notify(queued_msg("second"));
+    app.queue.set_focus_at(0);
+    app.update(Msg::Key(key(KeyCode::Up)));
+    assert_eq!(app.queue.focus(), Some(0), "up at top clamps");
+    app.queue.set_focus_at(1);
+    app.update(Msg::Key(key(KeyCode::Down)));
+    assert_eq!(app.queue.focus(), Some(1), "down at bottom clamps");
+}
+
+#[test]
+fn queue_enter_removes_selected() {
+    let mut app = app_with_queued_message();
+    app.queue_and_notify(queued_msg("second"));
+    app.queue.set_focus_at(0);
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.panel_entries()[0].text, "second");
+    assert_eq!(app.queue.focus(), Some(0));
+}
+
+#[test]
+fn queue_enter_deletes_last_unfocuses() {
+    let mut app = app_with_queued_message();
+    app.queue.set_focus_at(0);
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(app.queue.is_empty());
+    assert!(app.queue.focus().is_none());
+}
+
+#[test]
+fn queue_esc_unfocuses_without_removing() {
+    let mut app = app_with_queued_message();
+    app.queue.set_focus_at(0);
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(app.queue.focus().is_none());
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test]
+fn clears_queue_focus_on_terminate() {
+    let mut app = app_with_queued_message();
+    app.queue.set_focus_at(0);
+    cancel_app(&mut app);
+    assert!(app.queue.focus().is_none());
+}
+
+#[test]
+fn stale_done_does_not_drain_queue() {
+    let mut app = streaming_app();
+
+    cancel_app(&mut app);
+    app.queue_and_notify(queued_msg("next"));
+
+    app.update(agent_msg_with_run_id(done(), 1));
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.status, Status::Idle);
+}
+
+#[test]
+fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
+    const FIRST: &str = "first compact";
+    const SECOND: &str = "second compact";
+    let (mut app, rx) = app_with_subagent_actor(TASK_ID);
+    type_and_submit(&mut app, "active");
+    received_input(&rx);
+    let actor = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap()
+        .actor()
+        .unwrap();
+    actor.push_compact(app.run_id, Some(FIRST.into())).unwrap();
+    actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
+    app.sync_focused_queue();
+    app.queue.set_focus_at(1);
+    app.queue.remove_focused();
+    let entries = actor.pending_queue();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        matches!(&entries[0], makima_agent::actor::PendingQueueEntry::Compact { instructions: Some(text), .. } if text == FIRST)
+    );
+}
+
+#[test]
+fn focused_queue_preserves_compact_and_stale_removal_identity() {
+    let (mut app, rx) = app_with_subagent_actor(TASK_ID);
+    type_and_submit(&mut app, "active");
+    received_input(&rx);
+    type_and_submit(&mut app, "first queued");
+    let actor = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap()
+        .actor()
+        .unwrap();
+    actor
+        .push_compact(1, Some(COMPACT_GUIDANCE.into()))
+        .unwrap();
+    type_and_submit(&mut app, "after compact");
+    app.sync_focused_queue();
+    assert_eq!(app.queue.len(), 3);
+    assert_eq!(app.queue.panel_entries()[1].text, COMPACT_WITH_GUIDANCE);
+    app.queue.set_focus_at(0);
+    let first = actor
+        .pending_submissions()
+        .into_iter()
+        .find(|entry| entry.text == "first queued")
+        .unwrap();
+    actor.remove_submission(first.id).unwrap();
+    assert_eq!(app.queue.focus(), None);
+    app.queue.remove_focused();
+    assert_eq!(app.queue.len(), 2);
+    assert_eq!(app.queue.panel_entries()[0].text, COMPACT_WITH_GUIDANCE);
+    app.queue.set_focus_at(0);
+    app.queue.remove_focused();
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.panel_entries()[0].text, "after compact");
+}
