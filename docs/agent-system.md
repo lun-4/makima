@@ -391,7 +391,7 @@ Live execution resources, pending permission prompts, shell processes, and plugi
 | Publication state and session lock guard | `makima-storage/src/checkpoint.rs`, `makima-storage/src/session_lock.rs` |
 | Session coordinator | `makima-agent/src/session/coordinator.rs` |
 | Shared backend and frontend profiles | `makima-agent/src/headless.rs` |
-| Lua turn-scoped authority | `makima-lua/src/runtime.rs`, `makima-lua/src/api/util/ctx.rs` |
+| Lua turn-scoped authority | `makima-lua/src/runtime/task.rs`, `makima-lua/src/api/util/ctx.rs` |
 | Configured graph limits | `makima-config/src/lib.rs` |
 
 For the non-negotiable maintenance rules derived from this design, read [Agent invariants](agent-invariants.md).

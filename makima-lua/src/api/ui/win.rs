@@ -353,8 +353,8 @@ mod tests {
     use super::*;
     use crate::api::util::command::FloatConfig;
 
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
+    use crate::test_support::HANG_GUARD;
+
     const HANG_GUARD_MS: u128 = HANG_GUARD.as_millis();
 
     fn make_channels() -> (

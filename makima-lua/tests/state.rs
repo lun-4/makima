@@ -9,7 +9,9 @@ use makima_agent::{
     state::{StateScope, StateSlotSpec},
     tools::{ToolContext, ToolRegistry, TurnToolBindings},
 };
-use makima_lua::{PluginHost, test_support::InMemoryFs, ui_sink::HostUi};
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::spawn_host;
+use makima_lua::{PluginHost, test_support::InMemoryFs};
 use serde_json::{Value, json};
 use test_case::test_case;
 
@@ -145,16 +147,12 @@ fn source(version: u32, migrate: &str) -> String {
 #[test]
 fn state_fixture_copies_cas_tombstones_and_failed_reload() {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, &source(1, "nil")).unwrap();
     let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
@@ -206,16 +204,12 @@ fn state_fixture_copies_cas_tombstones_and_failed_reload() {
 #[test]
 fn state_fixture_migrates_once_and_preserves_failed_and_newer_values() {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, &source(1, "nil")).unwrap();
     let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
@@ -296,16 +290,12 @@ fn trusted_dormant_state_and_nonveto_install_notifications() {
     use makima_lua::{UiAction, test_support::run_command};
 
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, DORMANT_SOURCE).unwrap();
     let (template, _events, _cancel) = common::ctx_with_canned_provider();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
@@ -341,12 +331,12 @@ fn trusted_dormant_state_and_nonveto_install_notifications() {
     assert!(!manager.is_live(root.id()));
     let finished = run_command(&host.command_registry(), "/state_dormant", 0, Some(target));
     assert_eq!(
-        smol::block_on(common::bounded(finished.recv_async())).unwrap(),
+        smol::block_on(bounded(finished.recv_async())).unwrap(),
         Ok(())
     );
     let notices = host.ui_action_rx();
     let receive = || {
-        let notice = smol::block_on(common::bounded(notices.recv_async())).unwrap();
+        let notice = smol::block_on(bounded(notices.recv_async())).unwrap();
         assert!(matches!(notice, UiAction::Flash(ref text) if text == NOTICE));
     };
     receive();
@@ -398,16 +388,12 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
     use makima_lua::RestoreItem;
 
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, &READONLY_SOURCE.replace("VERSION", "1"))
         .unwrap();
     let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
@@ -494,7 +480,7 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
             .tool
             .parse(&input)
             .unwrap();
-        smol::block_on(common::bounded(invocation.start(&invocation_ctx)));
+        smol::block_on(bounded(invocation.start(&invocation_ctx)));
         assert!(
             rx.drain()
                 .any(|envelope| matches!(envelope.event, AgentEvent::LiveToolBuf { .. })),
@@ -573,16 +559,12 @@ const RETAINED_OK: &str = "retained verified";
 fn retained_fixture() -> (PluginHost, ToolContext, CancelTrigger, AgentRef, AgentRef) {
     use makima_agent::AgentMetadata;
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, &RETAINED_SOURCE.replace("VERSION", "1"))
         .unwrap();
     let (mut ctx, _events, cancel) = common::ctx_with_canned_provider();
@@ -697,7 +679,7 @@ fn retained_reads_reject_unrelated_agent_topology() {
             template: ctx.clone(),
         }),
     );
-    smol::block_on(common::bounded(completed.recv_async()))
+    smol::block_on(bounded(completed.recv_async()))
         .unwrap()
         .unwrap();
     let (entered, current) = flume::bounded(1);
@@ -726,7 +708,7 @@ fn retained_reads_reject_unrelated_agent_topology() {
             SubmitWhen::Queue.into(),
         )
         .unwrap();
-    ctx.managed_turn = Some(smol::block_on(common::bounded(current.recv_async())).unwrap());
+    ctx.managed_turn = Some(smol::block_on(bounded(current.recv_async())).unwrap());
     ctx.execution_agent_id = Some(caller.id());
     let before = manager.journal().snapshot();
     assert_eq!(
@@ -798,7 +780,7 @@ fn retained_reads_after_restart_leave_child_dormant() {
         0,
         Some(host.root.clone()),
     );
-    smol::block_on(common::bounded(completed.recv_async()))
+    smol::block_on(bounded(completed.recv_async()))
         .unwrap()
         .unwrap();
     assert!(!host.manager.is_live(id));
@@ -891,16 +873,12 @@ fn compaction_fences_old_context_but_new_invocation_captures_current_epoch() {
             },
         )
         .unwrap();
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, COMPACT_SOURCE).unwrap();
     let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
@@ -961,16 +939,12 @@ fn resume_callback_keeps_replayed_revision_and_host_notices_keep_commit_order() 
     use makima_lua::UiAction;
 
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_session_provider_preparer(
+    let host = spawn_host(
         Arc::clone(&registry),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         None,
         None,
-        HostUi::Frontend,
-    )
-    .unwrap();
+    );
     host.load_source(PLUGIN, RESUME_SOURCE).unwrap();
     let (template, _events, _cancel) = common::ctx_with_canned_provider();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
@@ -995,7 +969,7 @@ fn resume_callback_keeps_replayed_revision_and_host_notices_keep_commit_order() 
     common::install_root(&host, root.clone(), template);
     host.event_handle().notify_state_restored(root.clone());
     let actions = host.ui_action_rx();
-    let receive = || match smol::block_on(common::bounded(actions.recv_async())).unwrap() {
+    let receive = || match smol::block_on(bounded(actions.recv_async())).unwrap() {
         UiAction::Flash(text) => text,
         _ => panic!("unexpected notification"),
     };

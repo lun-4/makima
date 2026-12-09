@@ -1,7 +1,5 @@
-use super::{
-    INTERRUPT_CANCELLED_MSG, INTERRUPT_DEADLINE_MSG, INTERRUPT_SHUTDOWN_MSG, KillReason,
-    TaskHandle, WATCHDOG_POLL_INTERVAL, lock_cell,
-};
+use super::INTERRUPT_DEADLINE_MSG;
+use super::task::{KillReason, TaskHandle, lock_cell};
 use mlua::{Lua, ffi};
 use std::ffi::c_int;
 use std::panic::catch_unwind;
@@ -9,7 +7,14 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub(super) const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
+pub(super) const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
+/// Only sets how fast the one-shot interrupt is re-armed after it fires, so
+/// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
+/// when no Lua runs, so prefer the slowest interval the grace can hide.
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(super) type InterruptFn = unsafe extern "C-unwind" fn(*mut ffi::lua_State, c_int);
 

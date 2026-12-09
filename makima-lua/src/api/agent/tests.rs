@@ -51,8 +51,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+use crate::test_support::HANG_GUARD;
 /// Never reached in a test, so only `ctx:set_deadline` narrows it.
 const PROMPT_CALL_BUDGET: Duration = Duration::from_secs(600);
 const PROMPT_PROBE: &str = r#"

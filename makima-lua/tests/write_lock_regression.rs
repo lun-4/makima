@@ -8,8 +8,6 @@
 //! catch the old last-writer-wins interleaving: identical inputs, no lock,
 //! deterministic lost update.
 
-#![cfg(test)]
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,11 +22,15 @@ use makima_agent::{AgentMode, ToolDoneEvent};
 use makima_config::PluginsConfig;
 use serde_json::{Map, Value, json};
 
-use crate::api::fs::{FsBackend, InMemoryFs, InMemoryOffloadBackend};
-use crate::test_support::PluginHostTestExt;
+use futures::future::BoxFuture;
+use makima_lua::PluginHost;
+use makima_lua::test_support::{
+    FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, PluginHostTestExt, RealFs,
+    TEST_STATE_DIR, spawn_host,
+};
 
 const FILE: &str = "/tmp/writelock/file.txt";
-const STATE_DIR: &str = crate::test_support::TEST_STATE_DIR;
+const STATE_DIR: &str = TEST_STATE_DIR;
 const GUARDED_FILE: &str = "/tmp/writelock/guarded.txt";
 const INJECTED_FAILURE: &str = "injected failure";
 const LONG_LINE_CHANGED_FRAGMENT: &str = "longer than agent.max_line_bytes";
@@ -38,9 +40,14 @@ fn boot_with_backend(
     plugins: &[&str],
     backend: Arc<dyn FsBackend>,
     opts: HashMap<String, Map<String, Value>>,
-) -> (Arc<ToolRegistry>, crate::PluginHost) {
+) -> (Arc<ToolRegistry>, PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let mut host = crate::test_support::host_on(Arc::clone(&registry), backend).unwrap();
+    let mut host = spawn_host(
+        Arc::clone(&registry),
+        backend,
+        Some(PathBuf::from(TEST_STATE_DIR)),
+        None,
+    );
     let config = PluginsConfig {
         enabled: true,
         names: plugins.iter().map(|s| s.to_string()).collect(),
@@ -50,7 +57,7 @@ fn boot_with_backend(
     (registry, host)
 }
 
-fn boot(fs: Arc<InMemoryFs>, plugins: &[&str]) -> (Arc<ToolRegistry>, crate::PluginHost) {
+fn boot(fs: Arc<InMemoryFs>, plugins: &[&str]) -> (Arc<ToolRegistry>, PluginHost) {
     boot_with_backend(plugins, fs as _, HashMap::new())
 }
 
@@ -356,7 +363,7 @@ fn skill_handler_uses_atomic_write() {
     );
 }
 
-fn boot_with_watch(watch: &Watch, plugins: &[&str]) -> (Arc<ToolRegistry>, crate::PluginHost) {
+fn boot_with_watch(watch: &Watch, plugins: &[&str]) -> (Arc<ToolRegistry>, PluginHost) {
     boot_with_backend(plugins, Arc::new(watch.clone()) as _, HashMap::new())
 }
 
@@ -380,31 +387,20 @@ impl Watch {
 }
 
 impl FsBackend for Watch {
-    fn read(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
         self.fs.read(path)
     }
-    fn read_bytes(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
         self.fs.read_bytes(path)
     }
-    fn stat(
-        &self,
-        path: PathBuf,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<crate::api::fs::FsMeta>> {
+    fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         self.fs.stat(path)
     }
-    fn write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.plain.store(true, Ordering::SeqCst);
         self.fs.write(path, content)
     }
-    fn atomic_write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.atomic.store(true, Ordering::SeqCst);
         self.fs.atomic_write(path, content)
     }
@@ -413,22 +409,17 @@ impl FsBackend for Watch {
         path: PathBuf,
         recursive: bool,
         force: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.rm(path, recursive, force)
     }
-    fn mkdir(
-        &self,
-        path: PathBuf,
-        parents: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn mkdir(&self, path: PathBuf, parents: bool) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.mkdir(path, parents)
     }
     fn dir(
         &self,
         path: PathBuf,
         max_depth: u32,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<(String, &'static str)>, crate::api::fs::FsError>>
-    {
+    ) -> BoxFuture<'_, Result<Vec<(String, &'static str)>, FsError>> {
         self.fs.dir(path, max_depth)
     }
     fn glob(
@@ -438,16 +429,13 @@ impl FsBackend for Watch {
         limit: Option<usize>,
         gitignore: bool,
         sort_mtime: bool,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<String>, crate::api::fs::FsError>> {
+    ) -> BoxFuture<'_, Result<Vec<String>, FsError>> {
         self.fs.glob(patterns, path, limit, gitignore, sort_mtime)
     }
     fn grep(
         &self,
         params: makima_agent::tools::grep::GrepParams,
-    ) -> crate::api::fs::BoxFuture<
-        '_,
-        Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), crate::api::fs::FsError>,
-    > {
+    ) -> BoxFuture<'_, Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), FsError>> {
         self.fs.grep(params)
     }
 }
@@ -495,7 +483,7 @@ impl ReadBarrierFs {
 }
 
 impl FsBackend for ReadBarrierFs {
-    fn read(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
         let reads = Arc::clone(&self.reads);
         let both_tx = Arc::clone(&self.both_tx);
         let release_rx = Arc::clone(&self.release_rx);
@@ -519,27 +507,16 @@ impl FsBackend for ReadBarrierFs {
             fs.read(path).await
         })
     }
-    fn read_bytes(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
         self.fs.read_bytes(path)
     }
-    fn stat(
-        &self,
-        path: PathBuf,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<crate::api::fs::FsMeta>> {
+    fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         self.fs.stat(path)
     }
-    fn write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.write(path, content)
     }
-    fn atomic_write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.atomic_write(path, content)
     }
     fn rm(
@@ -547,22 +524,17 @@ impl FsBackend for ReadBarrierFs {
         path: PathBuf,
         recursive: bool,
         force: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.rm(path, recursive, force)
     }
-    fn mkdir(
-        &self,
-        path: PathBuf,
-        parents: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn mkdir(&self, path: PathBuf, parents: bool) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.mkdir(path, parents)
     }
     fn dir(
         &self,
         path: PathBuf,
         max_depth: u32,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<(String, &'static str)>, crate::api::fs::FsError>>
-    {
+    ) -> BoxFuture<'_, Result<Vec<(String, &'static str)>, FsError>> {
         self.fs.dir(path, max_depth)
     }
     fn glob(
@@ -572,16 +544,13 @@ impl FsBackend for ReadBarrierFs {
         limit: Option<usize>,
         gitignore: bool,
         sort_mtime: bool,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<String>, crate::api::fs::FsError>> {
+    ) -> BoxFuture<'_, Result<Vec<String>, FsError>> {
         self.fs.glob(patterns, path, limit, gitignore, sort_mtime)
     }
     fn grep(
         &self,
         params: makima_agent::tools::grep::GrepParams,
-    ) -> crate::api::fs::BoxFuture<
-        '_,
-        Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), crate::api::fs::FsError>,
-    > {
+    ) -> BoxFuture<'_, Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), FsError>> {
         self.fs.grep(params)
     }
 }
@@ -675,7 +644,7 @@ impl ProbeFs {
 }
 
 impl FsBackend for ProbeFs {
-    fn read(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
         let fs = &self.fs;
         let armed = Arc::clone(&self.read_armed);
         let arrival = self.read_arrival_tx.clone();
@@ -693,13 +662,10 @@ impl FsBackend for ProbeFs {
             fs.read(path).await
         })
     }
-    fn read_bytes(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
         self.fs.read_bytes(path)
     }
-    fn stat(
-        &self,
-        path: PathBuf,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<crate::api::fs::FsMeta>> {
+    fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         let fs = &self.fs;
         let stat_gate = &self.stat_gate;
         let arrival = self.stat_arrival_tx.clone();
@@ -722,11 +688,7 @@ impl FsBackend for ProbeFs {
             fs.stat(path).await
         })
     }
-    fn write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         let fs = &self.fs;
         let events = Arc::clone(&self.events);
         Box::pin(async move {
@@ -737,11 +699,7 @@ impl FsBackend for ProbeFs {
             fs.write(path, content).await
         })
     }
-    fn atomic_write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         let fs = &self.fs;
         let events = Arc::clone(&self.events);
         Box::pin(async move {
@@ -757,7 +715,7 @@ impl FsBackend for ProbeFs {
         path: PathBuf,
         recursive: bool,
         force: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         let fs = &self.fs;
         let events = Arc::clone(&self.events);
         Box::pin(async move {
@@ -768,11 +726,7 @@ impl FsBackend for ProbeFs {
             fs.rm(path, recursive, force).await
         })
     }
-    fn mkdir(
-        &self,
-        path: PathBuf,
-        parents: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn mkdir(&self, path: PathBuf, parents: bool) -> BoxFuture<'_, std::io::Result<()>> {
         let fs = &self.fs;
         let events = Arc::clone(&self.events);
         Box::pin(async move {
@@ -787,8 +741,7 @@ impl FsBackend for ProbeFs {
         &self,
         path: PathBuf,
         max_depth: u32,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<(String, &'static str)>, crate::api::fs::FsError>>
-    {
+    ) -> BoxFuture<'_, Result<Vec<(String, &'static str)>, FsError>> {
         self.fs.dir(path, max_depth)
     }
     fn glob(
@@ -798,16 +751,13 @@ impl FsBackend for ProbeFs {
         limit: Option<usize>,
         gitignore: bool,
         sort_mtime: bool,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<String>, crate::api::fs::FsError>> {
+    ) -> BoxFuture<'_, Result<Vec<String>, FsError>> {
         self.fs.glob(patterns, path, limit, gitignore, sort_mtime)
     }
     fn grep(
         &self,
         params: makima_agent::tools::grep::GrepParams,
-    ) -> crate::api::fs::BoxFuture<
-        '_,
-        Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), crate::api::fs::FsError>,
-    > {
+    ) -> BoxFuture<'_, Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), FsError>> {
         self.fs.grep(params)
     }
 }
@@ -1152,7 +1102,7 @@ fn memory_computed_mutable_path_locks_the_real_note() {
 /// until released and hands back that content. The file tracker stats the
 /// real disk, so a stat-versus-read race can only be staged on `RealFs`.
 struct RealReadBarrierFs {
-    fs: crate::api::fs::RealFs,
+    fs: RealFs,
     armed: AtomicBool,
     parked_tx: flume::Sender<()>,
     parked_rx: flume::Receiver<()>,
@@ -1165,7 +1115,7 @@ impl RealReadBarrierFs {
         let (parked_tx, parked_rx) = flume::unbounded();
         let (release_tx, release_rx) = flume::unbounded();
         Arc::new(Self {
-            fs: crate::api::fs::RealFs,
+            fs: RealFs,
             armed: AtomicBool::new(true),
             parked_tx,
             parked_rx,
@@ -1184,7 +1134,7 @@ impl RealReadBarrierFs {
 }
 
 impl FsBackend for RealReadBarrierFs {
-    fn read(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
         Box::pin(async move {
             let content = self.fs.read(path).await?;
             if self.armed.swap(false, Ordering::SeqCst) {
@@ -1194,27 +1144,16 @@ impl FsBackend for RealReadBarrierFs {
             Ok(content)
         })
     }
-    fn read_bytes(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
         self.fs.read_bytes(path)
     }
-    fn stat(
-        &self,
-        path: PathBuf,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<crate::api::fs::FsMeta>> {
+    fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         self.fs.stat(path)
     }
-    fn write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.write(path, content)
     }
-    fn atomic_write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.atomic_write(path, content)
     }
     fn rm(
@@ -1222,22 +1161,17 @@ impl FsBackend for RealReadBarrierFs {
         path: PathBuf,
         recursive: bool,
         force: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.rm(path, recursive, force)
     }
-    fn mkdir(
-        &self,
-        path: PathBuf,
-        parents: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn mkdir(&self, path: PathBuf, parents: bool) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.mkdir(path, parents)
     }
     fn dir(
         &self,
         path: PathBuf,
         max_depth: u32,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<(String, &'static str)>, crate::api::fs::FsError>>
-    {
+    ) -> BoxFuture<'_, Result<Vec<(String, &'static str)>, FsError>> {
         self.fs.dir(path, max_depth)
     }
     fn glob(
@@ -1247,16 +1181,13 @@ impl FsBackend for RealReadBarrierFs {
         limit: Option<usize>,
         gitignore: bool,
         sort_mtime: bool,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<String>, crate::api::fs::FsError>> {
+    ) -> BoxFuture<'_, Result<Vec<String>, FsError>> {
         self.fs.glob(patterns, path, limit, gitignore, sort_mtime)
     }
     fn grep(
         &self,
         params: makima_agent::tools::grep::GrepParams,
-    ) -> crate::api::fs::BoxFuture<
-        '_,
-        Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), crate::api::fs::FsError>,
-    > {
+    ) -> BoxFuture<'_, Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), FsError>> {
         self.fs.grep(params)
     }
 }
@@ -1343,7 +1274,7 @@ fn read_racing_modification_leaves_stale_mtime() {
 
 #[test]
 fn failed_reread_preserves_stale_write_protection() {
-    use crate::api::fs::RealFs;
+    use RealFs;
     use makima_agent::tools::STALE_READ_MSG;
     use std::fs::{File, read, write};
     use std::time::{Duration, SystemTime};
@@ -1428,36 +1359,25 @@ fn injected() -> std::io::Error {
 }
 
 impl FsBackend for FailingFs {
-    fn read(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
         self.fs.read(path)
     }
-    fn read_bytes(&self, path: PathBuf) -> crate::api::fs::BoxFuture<'_, std::io::Result<Vec<u8>>> {
+    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
         if self.fail_read_bytes {
             return Box::pin(async { Err(injected()) });
         }
         self.fs.read_bytes(path)
     }
-    fn stat(
-        &self,
-        path: PathBuf,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<crate::api::fs::FsMeta>> {
+    fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         if self.fail_stat {
             return Box::pin(async { Err(injected()) });
         }
         self.fs.stat(path)
     }
-    fn write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.write(path, content)
     }
-    fn atomic_write(
-        &self,
-        path: PathBuf,
-        content: Vec<u8>,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.atomic_write(path, content)
     }
     fn rm(
@@ -1465,22 +1385,17 @@ impl FsBackend for FailingFs {
         path: PathBuf,
         recursive: bool,
         force: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    ) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.rm(path, recursive, force)
     }
-    fn mkdir(
-        &self,
-        path: PathBuf,
-        parents: bool,
-    ) -> crate::api::fs::BoxFuture<'_, std::io::Result<()>> {
+    fn mkdir(&self, path: PathBuf, parents: bool) -> BoxFuture<'_, std::io::Result<()>> {
         self.fs.mkdir(path, parents)
     }
     fn dir(
         &self,
         path: PathBuf,
         max_depth: u32,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<(String, &'static str)>, crate::api::fs::FsError>>
-    {
+    ) -> BoxFuture<'_, Result<Vec<(String, &'static str)>, FsError>> {
         self.fs.dir(path, max_depth)
     }
     fn glob(
@@ -1490,16 +1405,13 @@ impl FsBackend for FailingFs {
         limit: Option<usize>,
         gitignore: bool,
         sort_mtime: bool,
-    ) -> crate::api::fs::BoxFuture<'_, Result<Vec<String>, crate::api::fs::FsError>> {
+    ) -> BoxFuture<'_, Result<Vec<String>, FsError>> {
         self.fs.glob(patterns, path, limit, gitignore, sort_mtime)
     }
     fn grep(
         &self,
         params: makima_agent::tools::grep::GrepParams,
-    ) -> crate::api::fs::BoxFuture<
-        '_,
-        Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), crate::api::fs::FsError>,
-    > {
+    ) -> BoxFuture<'_, Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), FsError>> {
         self.fs.grep(params)
     }
 }

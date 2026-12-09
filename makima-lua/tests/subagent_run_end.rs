@@ -13,9 +13,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use makima_agent::cancel::{CancelMap, CancelToken, CancelTrigger};
 use makima_agent::tools::ToolContext;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentEvent, AgentLimits, AgentManagerHandle, AgentRef};
+use makima_agent::tools::test_support::stub_ctx;
+use makima_agent::{AgentEvent, AgentLimits, AgentManagerHandle, AgentMode, AgentRef};
 use makima_commands::{CommandInvocation, CommandRegistry};
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{OrchestrationServices, TrustedTarget};
@@ -30,7 +32,7 @@ use serde_json::{Value, json};
 
 mod common;
 use common::{
-    ctx_with_canned_provider, ctx_with_provider, exec_tool, production_like_ctx, with_request_tools,
+    ctx_with_canned_provider, ctx_with_provider, exec_tool, test_providers, with_request_tools,
 };
 
 const PROVIDER_FAILURE: &str = "deterministic provider failure";
@@ -651,4 +653,16 @@ fn subagent_completion_surfaces_reply_to_parent() {
         found,
         "a completed subagent's reply must reach the parent as SubagentHistory"
     );
+}
+
+/// A real tool context that mimics production for no-run tests: a live parent
+/// cancel plus a real subagent-cancel map. Uses the stock stub provider (the
+/// subagent never runs, so no provider is needed).
+fn production_like_ctx() -> (ToolContext, CancelTrigger) {
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let (run_trigger, run_cancel) = CancelToken::new();
+    ctx.cancel = run_cancel;
+    ctx.subagent_cancels = Arc::new(CancelMap::new());
+    ctx.providers = test_providers();
+    (ctx, run_trigger)
 }

@@ -309,7 +309,11 @@ pub(super) async fn activate_agent_with_guard(
                         let target = session.agent.clone();
                         let incarnation = session.incarnation.clone();
                         cancel_slot.bind(&actor);
-                        let retain = || Ok(super::handles::retain_session(&lua, session, owner));
+                        let retirement = super::handles::session_retirement(&lua, &session);
+                        let retain = || {
+                            super::handles::retain_session(&lua, session, owner);
+                            Ok(retirement)
+                        };
                         let cleanup = match &guard {
                             Some(guard) => guard.claim(authority.as_deref(), retain),
                             None => match authority.as_deref() {

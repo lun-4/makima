@@ -5,10 +5,9 @@ use std::time::Duration;
 use makima_commands::{
     CommandError, CommandHost, CommandOutcome, CommandRegistry, HostResponse, InputDispatch,
 };
+use makima_lua::test_support::HANG_GUARD;
 use makima_lua::{EventHandle, PluginHost, UiAction};
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
 const COMMAND_PLUGIN: &str = r#"
     makima.api.register_command({
         name = "/typed",
@@ -173,7 +172,7 @@ fn queued_execute_command_rejects_retired_generation_before_worker_consumes_it()
     assert!(matches!(
         smol::block_on(old_outcome),
         InputDispatch::Dispatched(CommandOutcome::Failed(CommandError::Producer(error)))
-            if error.as_ref() == makima_lua::COMMAND_HANDLER_UNAVAILABLE
+            if error.as_ref() == makima_lua::test_support::COMMAND_HANDLER_UNAVAILABLE
     ));
 
     assert!(matches!(

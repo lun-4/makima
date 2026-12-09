@@ -1,4 +1,6 @@
-use super::{LUA_COMMAND_ATTACHMENTS, LUA_HOST_STOPPED, LoadingPlugin, Request};
+use super::plugins::LoadingPlugin;
+use super::request::Request;
+
 use crate::api::util::command::{
     ArgumentCompletion, CommandCompletionCallbacks, CommandGenerationMap, CommandHandlerMap,
 };
@@ -16,6 +18,9 @@ use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub(super) const LUA_COMMAND_ATTACHMENTS: &str = "Lua commands cannot include non-text content";
+const LUA_HOST_STOPPED: &str = "Lua host stopped";
 
 #[derive(Clone)]
 pub struct CommandArgumentContext {

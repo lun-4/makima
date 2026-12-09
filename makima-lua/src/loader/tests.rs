@@ -28,8 +28,7 @@ use std::future::Future;
 use std::thread;
 use test_case::test_case;
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+use crate::test_support::HANG_GUARD;
 const OPTION_OWNER: &str = "option_invocation";
 const OPTION_CHECKPOINT_TIMEOUT: &str = "session option checkpoint did not complete";
 const OPTION_SET_SOURCE: &str = r#"
@@ -643,6 +642,7 @@ fn agent_set_option_keeps_invocation_publication_owner(
         };
         let origin = invocation_target.target.clone();
         handle
+            .lanes
             .tx
             .send(Request::Provider {
                 cancel,
@@ -705,6 +705,7 @@ fn agent_set_option_keeps_invocation_publication_owner(
         } else if unload {
             let (reply, unloaded) = flume::bounded(1);
             handle
+                .lanes
                 .tx
                 .send(Request::ClearPlugin {
                     plugin: Arc::from(OPTION_OWNER),
@@ -1238,9 +1239,9 @@ fn splash_requests_coalesce_across_handle_clones() {
     let (stale, stale_wake) = request(20);
     let (latest, latest_wake) = request(30);
 
-    assert!(handle.splash_frames.submit(first));
-    assert!(clone.splash_frames.submit(stale));
-    assert!(handle.splash_frames.submit(latest));
+    assert!(handle.lanes.splash_frames.submit(first));
+    assert!(clone.lanes.splash_frames.submit(stale));
+    assert!(handle.lanes.splash_frames.submit(latest));
     let active = match rx.recv().unwrap() {
         Request::SplashFrame(work) => work,
         _ => panic!("expected splash frame"),

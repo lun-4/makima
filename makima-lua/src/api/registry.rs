@@ -21,7 +21,8 @@ use crate::api::util::command::{CommandEntry, PendingCommandMap};
 use crate::runtime::{PendingPromptHintCallbacks, PromptHintCallbacks};
 
 /// A host-wide store of what plugins registered, keyed by owning plugin.
-pub(crate) trait PluginRegistry: 'static {
+/// Every store must sit in [`unload_order!`], or it does not compile.
+pub(crate) trait PluginRegistry: InUnloadOrder + 'static {
     type Released;
 
     fn clear_plugin(&mut self, plugin: &str) -> Self::Released;
@@ -29,6 +30,10 @@ pub(crate) trait PluginRegistry: 'static {
     /// Runs once the store is no longer borrowed, so it may call back into Lua.
     fn settle(_lua: &Lua, _released: Self::Released) {}
 }
+
+/// Implemented only by [`unload_order!`], so a store left out of the order
+/// is a compile error rather than a leak on unload.
+pub(crate) trait InUnloadOrder {}
 
 pub(crate) fn clear_plugin<R: PluginRegistry>(lua: &Lua, plugin: &str) {
     let released = lua
@@ -39,26 +44,37 @@ pub(crate) fn clear_plugin<R: PluginRegistry>(lua: &Lua, plugin: &str) {
     }
 }
 
-/// Removes everything {plugin} left in the host-wide registries. Autocmds go
-/// before the store so the unloading plugin never hears its own removal.
-pub(crate) fn unload_plugin(lua: &Lua, plugin: &str) {
-    clear_plugin::<StateStore>(lua, plugin);
-    clear_plugin::<PluginOptionSpecs>(lua, plugin);
-    clear_plugin::<ProviderStore>(lua, plugin);
-    clear_plugin::<StrategyStore>(lua, plugin);
-    clear_plugin::<AutocmdStore>(lua, plugin);
-    clear_plugin::<UsageMirror>(lua, plugin);
-    clear_plugin::<TimerStore>(lua, plugin);
-    clear_plugin::<Store>(lua, plugin);
-    clear_plugin::<SlotStore>(lua, plugin);
-    clear_plugin::<PromptHintCallbacks>(lua, plugin);
-    clear_plugin::<KeymapStore>(lua, plugin);
-    clear_plugin::<HintStore>(lua, plugin);
-    clear_plugin::<ClickRegions>(lua, plugin);
-    clear_plugin::<StatusContentStore>(lua, plugin);
-    clear_plugin::<CompletionStore>(lua, plugin);
-    clear_plugin::<ExpanderStore>(lua, plugin);
+macro_rules! unload_order {
+    ($($store:ty),+ $(,)?) => {
+        $(impl InUnloadOrder for $store {})+
+
+        /// Removes everything {plugin} left in the host-wide registries.
+        pub(crate) fn unload_plugin(lua: &Lua, plugin: &str) {
+            $(clear_plugin::<$store>(lua, plugin);)+
+        }
+    };
 }
+
+// Autocmds go before the store so the unloading plugin never hears its own
+// removal.
+unload_order!(
+    StateStore,
+    PluginOptionSpecs,
+    ProviderStore,
+    StrategyStore,
+    AutocmdStore,
+    UsageMirror,
+    TimerStore,
+    Store,
+    SlotStore,
+    PromptHintCallbacks,
+    KeymapStore,
+    HintStore,
+    ClickRegions,
+    StatusContentStore,
+    CompletionStore,
+    ExpanderStore,
+);
 
 pub(crate) fn release_keys(lua: &Lua, keys: impl IntoIterator<Item = RegistryKey>) {
     for key in keys {

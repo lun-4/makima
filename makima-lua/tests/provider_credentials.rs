@@ -1,17 +1,16 @@
-use makima_lua::test_support::PluginHostTestExt;
-use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use futures_lite::future;
 use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
+use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
-use makima_lua::ui_sink::HostUi;
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::spawn_host;
 use makima_providers::{
     ContentBlock, Invocation, InvocationPurpose, PreparedProvider, RequestDelivery, RequestOptions,
 };
@@ -34,8 +33,6 @@ const NOT_A_CTX: &str = "userdata";
 const NET_TIMEOUT_ENV: &str = "MAKIMA_NET_TIMEOUT_SECS";
 const NET_TIMEOUT_SECS: &str = "1";
 const SPEC: &str = "fake/fake-1";
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const BOUND: Duration = Duration::from_secs(30);
 const API_KEY: &str = "sk-written-by-lua";
 const OTHER_API_KEY: &str = "sk-written-by-rust";
 const HOST: &str = "http://localhost:8080";
@@ -195,16 +192,12 @@ impl Fixture {
 }
 
 fn new_host(state: &Path) -> PluginHost {
-    PluginHost::with_session_provider_preparer(
+    spawn_host(
         Arc::new(ToolRegistry::new()),
-        Default::default(),
-        true,
         Arc::new(InMemoryFs::new()),
         Some(state.to_path_buf()),
         None,
-        HostUi::Frontend,
     )
-    .unwrap()
 }
 
 /// Loads {source} as plugin {PLUGIN} into a fresh host on its own thread,
@@ -216,7 +209,8 @@ fn load_bounded(state: &Path, source: String) -> Result<(), String> {
         let host = new_host(&state);
         let _ = done_tx.send(host.load_source(PLUGIN, &source).map_err(|e| e.to_string()));
     });
-    done.recv_timeout(BOUND).expect("plugin load timed out")
+    done.recv_timeout(HANG_GUARD)
+        .expect("plugin load timed out")
 }
 
 fn constants(server: &str) -> String {
@@ -256,14 +250,6 @@ fn source(server: &str) -> String {
         "#,
         constants = constants(server),
     )
-}
-
-async fn bounded<T>(fut: impl Future<Output = T>) -> T {
-    future::or(fut, async {
-        smol::Timer::after(BOUND).await;
-        panic!("timed out after {BOUND:?}");
-    })
-    .await
 }
 
 async fn run_script(prepared: &PreparedProvider, script: &str) -> String {
@@ -321,7 +307,7 @@ fn serve() -> Server {
             if request_tx.send(()).is_err() {
                 return;
             }
-            let Ok(body) = reply_rx.recv_timeout(BOUND) else {
+            let Ok(body) = reply_rx.recv_timeout(HANG_GUARD) else {
                 return;
             };
             let _ = write!(
@@ -387,7 +373,7 @@ fn refresh_skips_when_reread_under_lock_is_already_fresh() {
     let lock = lock_tokens(&dir, PROVIDER).unwrap();
     let result = thread::scope(|scope| {
         let refresh = scope.spawn(|| fixture.run("reread"));
-        server.requests.recv_timeout(BOUND).unwrap();
+        server.requests.recv_timeout(HANG_GUARD).unwrap();
         server.replies.send(String::new()).unwrap();
         save_credentials(&dir, PROVIDER, &tokens(FRESH)).unwrap();
         drop(lock);
@@ -406,7 +392,7 @@ fn lock_runs_its_function_after_another_holder_releases() {
     let lock = lock_tokens(&dir, PROVIDER).unwrap();
     let result = thread::scope(|scope| {
         let locked = scope.spawn(|| fixture.run("locked"));
-        server.requests.recv_timeout(BOUND).unwrap();
+        server.requests.recv_timeout(HANG_GUARD).unwrap();
         server.replies.send(String::new()).unwrap();
         save_credentials(&dir, PROVIDER, &tokens(FRESH)).unwrap();
         drop(lock);

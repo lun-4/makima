@@ -3,10 +3,12 @@
 //! worker round-trips tests synchronise on instead of sleeping.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{ModeRegistry, SharedBuf, SnapshotLine};
@@ -22,22 +24,22 @@ use makima_providers::{
     AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
+use mlua::Lua;
 use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
 use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
+use crate::api::timer::next_deadline;
 use crate::api::util::command::{
     HintEntries, HintReader, HintWriter, StatusContentEntries, StatusContentReader,
     StatusContentSnapshot, StatusContentWriter,
 };
-use crate::coalesced_latest::CoalescedLatest;
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
-    CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request,
-    lifecycle_superseded,
+    CommandArgumentLifecycle, LuaCommandBehavior, RESTORE_ITEM_TIMEOUT, Request, RequestLanes,
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
@@ -50,10 +52,55 @@ pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffload
 /// Synthetic state dir for hosts booted by [`spawn_host_for_tests`].
 /// Never created on the real disk; hosts run on the in-memory backend.
 pub const TEST_STATE_DIR: &str = "/makima-test-state";
-/// Only a host that never renders waits this long.
-const SPLASH_FRAME_DEADLINE: Duration = Duration::from_secs(30);
+/// Only turns a hang into a failure: a working wait settles long before it,
+/// and it is generous so a loaded runner cannot trip it.
+pub const HANG_GUARD: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
 pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+pub use crate::runtime::{COMMAND_HANDLER_UNAVAILABLE, MAX_INFLIGHT_TOOLS};
+
+/// Awaits {future}, failing the test if it outlives [`HANG_GUARD`].
+pub async fn bounded<T>(future: impl Future<Output = T>) -> T {
+    bounded_at("test operation", future).await
+}
+
+/// [`bounded`], naming {stage} in the failure.
+pub async fn bounded_at<T>(stage: &str, future: impl Future<Output = T>) -> T {
+    futures_lite::future::race(future, async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("{stage} did not finish within {HANG_GUARD:?}");
+    })
+    .await
+}
+
+/// Blocks the current thread on [`bounded`].
+pub fn block_on_bounded<T>(future: impl Future<Output = T>) -> T {
+    smol::block_on(bounded(future))
+}
+
+/// Re-checks {check} until it yields a value, failing as {what} once
+/// [`HANG_GUARD`] passes. Only for state that offers nothing to wait on.
+pub fn poll_until<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
+    poll_until_within(HANG_GUARD, what, check)
+}
+
+/// [`poll_until`] with its own {limit}.
+pub fn poll_until_within<T>(
+    limit: Duration,
+    what: &str,
+    mut check: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
 
 type SharedModels = Arc<Mutex<Vec<ModelInfo>>>;
 
@@ -411,7 +458,12 @@ pub fn spawn_host_with_fs_and_opts_for_tests(
     pre_init: Option<&str>,
     opts: HashMap<String, Map<String, Value>>,
 ) -> (EventHandle, PluginHostGuard) {
-    let mut host = host_on(Arc::new(ToolRegistry::new()), Arc::clone(&fs) as _).unwrap();
+    let mut host = spawn_host(
+        Arc::new(ToolRegistry::new()),
+        Arc::clone(&fs) as _,
+        Some(PathBuf::from(TEST_STATE_DIR)),
+        None,
+    );
     if let Some(source) = pre_init {
         host.load_source("user_init", source).unwrap();
     }
@@ -425,20 +477,25 @@ pub fn spawn_host_with_fs_and_opts_for_tests(
     (handle, PluginHostGuard { host, backend: fs })
 }
 
-/// A host with no plugins loaded yet, on {fs} with [`TEST_STATE_DIR`].
-pub(crate) fn host_on(
+/// A host with no plugins loaded yet, the way tests boot one: JIT on, its own
+/// command registry, frontend UI, Lua child agents preparing their models
+/// through {preparer} when given.
+pub fn spawn_host(
     registry: Arc<ToolRegistry>,
     fs: Arc<dyn FsBackend>,
-) -> Result<PluginHost, PluginError> {
+    state_dir: Option<PathBuf>,
+    preparer: Option<SessionProviderPreparer>,
+) -> PluginHost {
     PluginHost::spawn(
         registry,
         CommandRegistry::new(),
         true,
         fs,
-        Some(PathBuf::from(TEST_STATE_DIR)),
-        None,
+        state_dir,
+        preparer,
         HostUi::Frontend,
     )
+    .expect("test plugin host boots")
 }
 
 /// Keeps a booted [`PluginHost`] alive (its `Drop` joins the Lua thread)
@@ -547,54 +604,38 @@ pub(crate) fn hostless_handle(
     prio_tx: flume::Sender<Request>,
 ) -> EventHandle {
     EventHandle {
+        lanes: RequestLanes::new(tx, prio_tx),
         shutdown: Arc::default(),
-        prio_tx,
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
         command_generations: Arc::default(),
-        command_arguments: CoalescedLatest::new({
-            let tx = tx.clone();
-            move |work| tx.send(Request::CollectCommandArgumentItems(work)).is_ok()
-        }),
-        command_argument_lifecycle: CoalescedLatest::with_supersede(
-            {
-                let tx = tx.clone();
-                move |work| tx.send(Request::CommandArgumentLifecycle(work)).is_ok()
-            },
-            lifecycle_superseded,
-        ),
-        splash_frames: CoalescedLatest::new({
-            let tx = tx.clone();
-            move |work| tx.send(Request::SplashFrame(work)).is_ok()
-        }),
-        tx,
     }
 }
 
-/// Worker requests that exist only for tests. Each one is answered by the
-/// Lua worker itself, so a reply proves the worker got that far.
-pub(crate) enum TestRequest {
-    Pause {
-        ready: flume::Sender<()>,
-        release: flume::Receiver<()>,
-    },
-    Barrier {
-        reply: flume::Sender<()>,
-    },
-    DrainTasks {
-        reply: flume::Sender<()>,
-    },
-    CollectGarbage {
-        reply: flume::Sender<mlua::Result<()>>,
-    },
+/// Runs {hook} on the Lua worker and waits for its result, so a reply
+/// proves the worker got that far.
+fn on_worker<T: Send + 'static>(
+    tx: &flume::Sender<Request>,
+    hook: impl for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, T> + Send + 'static,
+) -> Result<T, PluginError> {
+    let (reply, reply_rx) = flume::bounded(1);
+    tx.send(Request::Test(Box::new(move |lua, drained| {
+        let run = hook(lua, drained);
+        Box::pin(async move {
+            let _ = reply.send(run.await);
+        })
+    })))
+    .map_err(|_| PluginError::HostDead)?;
+    reply_rx.recv().map_err(|_| PluginError::HostDead)
 }
 
 /// Test-only operations on a [`PluginHost`]. Each waits for the Lua worker's
 /// reply, so tests synchronise on the worker instead of sleeping.
 pub trait PluginHostTestExt: Sized {
-    /// A host whose Lua child agents prepare their models through
-    /// {session_provider_preparer} instead of the real providers.
+    /// The host with every boot choice open, for frontends' tests that need a
+    /// shared command registry, the interpreter or a sink UI; [`spawn_host`]
+    /// covers the usual case.
     fn with_session_provider_preparer(
         registry: Arc<ToolRegistry>,
         command_registry: CommandRegistry,
@@ -626,6 +667,10 @@ pub trait PluginHostTestExt: Sized {
 
     /// Waits until the worker has taken every request queued before this one.
     fn wait_for_worker_barrier_for_test(&self);
+
+    /// Whether any plugin timer is still scheduled once every queued and
+    /// running Lua task has finished.
+    fn timers_scheduled_for_test(&self) -> bool;
 }
 
 impl PluginHostTestExt for PluginHost {
@@ -651,10 +696,16 @@ impl PluginHostTestExt for PluginHost {
 
     fn pause_worker_for_test(&self) -> flume::Sender<()> {
         let (ready, ready_rx) = flume::bounded(1);
-        let (release_tx, release) = flume::bounded(1);
+        let (release_tx, release) = flume::bounded::<()>(1);
         self.inner
+            .lanes
             .prio_tx
-            .send(Request::Test(TestRequest::Pause { ready, release }))
+            .send(Request::Test(Box::new(move |_, _| {
+                Box::pin(async move {
+                    let _ = ready.send(());
+                    let _ = release.recv_async().await;
+                })
+            })))
             .expect("Lua worker is alive");
         ready_rx.recv().expect("Lua worker reached test pause");
         release_tx
@@ -667,6 +718,7 @@ impl PluginHostTestExt for PluginHost {
     ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError> {
         let (reply, reply_rx) = flume::bounded(1);
         self.inner
+            .lanes
             .prio_tx
             .send(Request::LoadSource {
                 name: Arc::from(name),
@@ -681,36 +733,33 @@ impl PluginHostTestExt for PluginHost {
     }
 
     fn collect_garbage_for_test(&self) -> Result<(), PluginError> {
-        let (reply, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::Test(TestRequest::CollectGarbage { reply }))
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx
-            .recv()
-            .map_err(|_| PluginError::HostDead)?
-            .map_err(|source| PluginError::Lua {
-                plugin: "<test-gc>".to_owned(),
-                source,
-            })
+        on_worker(&self.inner.lanes.tx, |lua, _| {
+            Box::pin(async move { lua.gc_collect().and_then(|()| lua.gc_collect()) })
+        })?
+        .map_err(|source| PluginError::Lua {
+            plugin: "<test-gc>".to_owned(),
+            source,
+        })
     }
 
     fn drain_tasks_for_test(&self) {
-        let (reply, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::Test(TestRequest::DrainTasks { reply }))
-            .expect("Lua worker is alive");
-        reply_rx.recv().expect("Lua worker drained its tasks");
+        on_worker(&self.inner.lanes.tx, |_, drained| drained)
+            .expect("Lua worker drained its tasks");
     }
 
     fn wait_for_worker_barrier_for_test(&self) {
-        let (reply, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::Test(TestRequest::Barrier { reply }))
-            .expect("Lua worker is alive");
-        reply_rx.recv().expect("Lua worker reached test barrier");
+        on_worker(&self.inner.lanes.tx, |_, _| Box::pin(async {}))
+            .expect("Lua worker reached test barrier");
+    }
+
+    fn timers_scheduled_for_test(&self) -> bool {
+        on_worker(&self.inner.lanes.tx, |lua, drained| {
+            Box::pin(async move {
+                drained.await;
+                next_deadline(lua).is_some()
+            })
+        })
+        .expect("Lua worker answered the timer probe")
     }
 }
 
@@ -764,7 +813,7 @@ impl EventHandleTestExt for EventHandle {
             plugin: Arc::from(plugin),
             command: Arc::from(command),
             generation: self.command_generation_for_test(plugin, command),
-            tx: self.tx.clone(),
+            tx: self.lanes.tx.clone(),
         })
     }
 
@@ -782,7 +831,7 @@ impl EventHandleTestExt for EventHandle {
     }
 
     fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
-        let deadline = Instant::now() + SPLASH_FRAME_DEADLINE;
+        let deadline = Instant::now() + HANG_GUARD;
         loop {
             let reply = self
                 .request_splash_frame(80, 20, 10.0, 1.0)

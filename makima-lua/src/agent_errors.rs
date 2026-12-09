@@ -7,6 +7,7 @@ pub enum AgentApiError {
     InvocationExpired,
     NoTaskAuthority,
     ManagedAuthorityInactive,
+    ManagedAuthorityExpired,
     SessionRequired,
     AgentConfigUnavailable,
     OtherRuntime,
@@ -56,6 +57,7 @@ impl AgentApiError {
             Self::ManagedAuthorityInactive => {
                 "managed agent authority is not active in this invocation"
             }
+            Self::ManagedAuthorityExpired => "managed authority expired",
             Self::SessionRequired => "session is required",
             Self::AgentConfigUnavailable => "agent configuration is unavailable",
             Self::OtherRuntime => "agent belongs to another runtime",

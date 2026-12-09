@@ -17,6 +17,7 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::ToolKey;
+use makima_lua::test_support::bounded;
 use makima_lua::{
     orchestration::{AgentOrchestration, OrchestrationServices, TrustedTarget},
     test_support::{InMemoryFs, run_command},
@@ -541,7 +542,7 @@ fn command(host: &RestartHost, input: Value) {
         Some(host.root.clone()),
     );
     assert_eq!(
-        smol::block_on(common::bounded(finished.recv_async())).unwrap(),
+        smol::block_on(bounded(finished.recv_async())).unwrap(),
         Ok(())
     );
 }
@@ -565,7 +566,7 @@ fn reject_without_mutation(
         .cwd
         .join(SESSIONS_DIR)
         .join(format!("{}.jsonl", host.session.id));
-    smol::block_on(common::bounded(host.manager.journal().flush())).unwrap();
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     let published = std::fs::read(&disk).unwrap();
     let ids = saved(host, path);
     let id = ids["agent_id"].as_str().unwrap().parse().unwrap();
@@ -577,7 +578,7 @@ fn reject_without_mutation(
         json!({ "action": "reject", "path": path, "error": error, "closed": closed }),
     );
     assert_eq!(provider.request_count(), requests);
-    smol::block_on(common::bounded(host.manager.journal().flush())).unwrap();
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     assert!(
         std::fs::read(disk).unwrap() == published,
         "rejected operation changed the durable session log"
@@ -701,7 +702,7 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
         .path()
         .join(SESSIONS_DIR)
         .join(format!("{}.jsonl", host.session.id));
-    smol::block_on(common::bounded(host.manager.journal().flush())).unwrap();
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     let before = std::fs::read(&disk).unwrap();
     let unavailable = if error == MODEL_UNAVAILABLE {
         format!("{error}: {model_spec}")
@@ -822,7 +823,7 @@ fn wake_restored_child_without_focus(register_first: bool) {
     events.clear_orchestration_services();
     host.host.wait_for_worker_barrier_for_test();
     assert_eq!(
-        smol::block_on(common::bounded(child.wake())),
+        smol::block_on(bounded(child.wake())),
         Err(WakeError::ReactivatorUnavailable(child_id)),
     );
 
@@ -837,7 +838,7 @@ fn wake_restored_child_without_focus(register_first: bool) {
     }
     assert!(services.resolve_target(None).unwrap().is_none());
 
-    smol::block_on(common::bounded(child.wake())).unwrap();
+    smol::block_on(bounded(child.wake())).unwrap();
     assert!(child.is_live());
     assert_eq!(provider.request_count(), 1);
     let view = host.manager.journal().snapshot().fold().unwrap();
@@ -1173,10 +1174,7 @@ fn post_spawn_options_and_root_cwd_survive_restart_without_retargeting_child() {
         json!({ "action": "check_config", "path": path, "transient": SAVED_OPTION_VALUE }),
     );
     let coordinator = SessionCoordinatorHandle::resolve(host.session.id).unwrap();
-    smol::block_on(common::bounded(
-        coordinator.change_directory(cwd.path().into()),
-    ))
-    .unwrap();
+    smol::block_on(bounded(coordinator.change_directory(cwd.path().into()))).unwrap();
     let child_id = saved(&host, &path)["agent_id"]
         .as_str()
         .unwrap()
@@ -1285,7 +1283,7 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     let session_id = host.session.id;
     let root_id = host.root.target.id();
     let coordinator = SessionCoordinatorHandle::resolve(session_id).unwrap();
-    smol::block_on(common::bounded(
+    smol::block_on(bounded(
         coordinator.persist_history(host.history.load_full().as_ref().clone()),
     ))
     .unwrap();
@@ -1693,13 +1691,13 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
         0,
         Some(host.root.clone()),
     );
-    smol::block_on(common::bounded(discovery.recv_async())).unwrap();
+    smol::block_on(bounded(discovery.recv_async())).unwrap();
     host.host.wait_for_worker_barrier_for_test();
     assert_eq!(*calls.lock().unwrap(), 1);
     assert_eq!(provider.request_count(), 1);
     release.send(()).unwrap();
     assert_eq!(
-        smol::block_on(common::bounded(finished.recv_async())).unwrap(),
+        smol::block_on(bounded(finished.recv_async())).unwrap(),
         Ok(())
     );
     assert_eq!(*calls.lock().unwrap(), 1);
@@ -1712,14 +1710,14 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
         .latest_ticket()
         .unwrap()
         .turn_id();
-    smol::block_on(common::bounded(
+    smol::block_on(bounded(
         host.manager
             .journal()
             .wait_terminal_conversion(child_id, latest_turn),
     ))
     .unwrap();
     let coordinator = SessionCoordinatorHandle::resolve(host.session.id).unwrap();
-    smol::block_on(common::bounded(
+    smol::block_on(bounded(
         coordinator.persist_history(host.history.load_full().as_ref().clone()),
     ))
     .unwrap();

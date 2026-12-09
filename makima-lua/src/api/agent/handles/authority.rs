@@ -119,7 +119,7 @@ pub(super) fn observe(
     if !manager.same_manager(&agent.manager) {
         return Err(AgentApiError::OtherRuntime.into());
     }
-    let current = current_managed_turn(lua).ok_or("managed authority expired")?;
+    let current = current_managed_turn(lua).ok_or(AgentApiError::ManagedAuthorityExpired)?;
     if !agent.ancestors.contains(&current.agent_id()) {
         return Err(AgentApiError::NotDescendantOfCaller.into());
     }

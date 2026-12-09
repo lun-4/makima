@@ -1,6 +1,5 @@
 use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
-use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::pin::Pin;
@@ -26,6 +25,8 @@ use makima_agent::{
 };
 use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::InMemoryFs;
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::spawn_host;
 use makima_lua::{PluginHost, UiAction};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -905,10 +906,8 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             Arc::new(RecordingProvider { requests: first_tx });
         let prepared_provider = Arc::clone(&selected_provider);
         let (prepared_tx, prepared_rx) = flume::unbounded();
-        let host = PluginHost::with_session_provider_preparer(
+        let host = spawn_host(
             Arc::clone(&registry),
-            Default::default(),
-            true,
             Arc::new(InMemoryFs::new()),
             None,
             Some(Arc::new(move |model| {
@@ -918,9 +917,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
                 }
                 Ok((model, Arc::clone(&prepared_provider)))
             })),
-            makima_lua::ui_sink::HostUi::Frontend,
-        )
-        .unwrap();
+        );
         host.load_source(
             "managed-config",
             &r#"
@@ -1254,9 +1251,7 @@ impl Provider for AutoDeliveryProvider {
                 .any(|message| has_text(message, AUTO_DELIVERY_PARENT_PROMPT))
             {
                 self.child_started.send(()).unwrap();
-                common::bounded(self.child_release.recv_async())
-                    .await
-                    .unwrap();
+                bounded(self.child_release.recv_async()).await.unwrap();
                 return Ok(common::canned_reply(AUTO_DELIVERY_CHILD_REPLY));
             }
             self.parent_requests.send(messages.to_vec()).unwrap();
@@ -1271,9 +1266,7 @@ impl Provider for AutoDeliveryProvider {
                 )),
                 1 => {
                     self.parent_paused.send(()).unwrap();
-                    common::bounded(self.parent_release.recv_async())
-                        .await
-                        .unwrap();
+                    bounded(self.parent_release.recv_async()).await.unwrap();
                     Ok(common::canned_tool_use(AUTO_DELIVERY_PROBE_TOOL, json!({})))
                 }
                 2 => Ok(common::canned_reply(AUTO_DELIVERY_PARENT_REPLY)),
@@ -1350,15 +1343,15 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         )
         .await;
 
-        common::bounded(parent_paused.recv_async()).await.unwrap();
-        common::bounded(child_started.recv_async()).await.unwrap();
+        bounded(parent_paused.recv_async()).await.unwrap();
+        bounded(child_started.recv_async()).await.unwrap();
         let parent_id = only_child(&manager, driver.id());
         let child_id = only_child(&manager, parent_id);
         let parent_events = manager.actor(parent_id).unwrap().subscribe_events();
 
         child_release.send(()).unwrap();
         let mut observed = Vec::new();
-        let child_turn = common::bounded(async {
+        let child_turn = bounded(async {
             loop {
                 let event = parent_events.recv_async().await.unwrap();
                 if let ActorEvent::Delivery(delivery) = &event
@@ -1372,7 +1365,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         .await;
 
         parent_release.send(()).unwrap();
-        let parent_result = common::bounded(async {
+        let parent_result = bounded(async {
             loop {
                 match parent_events.recv_async().await.unwrap() {
                     ActorEvent::End(result) => break result,
@@ -1437,7 +1430,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         );
         assert_eq!(parent_result.text, AUTO_DELIVERY_PARENT_REPLY);
 
-        let completed = common::bounded(completed.recv_async()).await.unwrap();
+        let completed = bounded(completed.recv_async()).await.unwrap();
         assert_eq!(completed, Ok(AUTO_DELIVERY_PARENT_REPLY.into()));
         driver_release.send(()).unwrap();
         assert!(matches!(
@@ -1520,9 +1513,7 @@ impl ScriptedTaskProvider {
                 .any(|prompt| has_text(last, prompt))
         }) {
             self.child_started.send(()).unwrap();
-            common::bounded(self.child_release.recv_async())
-                .await
-                .unwrap();
+            bounded(self.child_release.recv_async()).await.unwrap();
         }
         common::canned_reply(AUTO_DELIVERY_CHILD_REPLY)
     }
@@ -1555,9 +1546,7 @@ impl Provider for ScriptedTaskProvider {
                 .count();
             if self.pause_at == Some(step) {
                 self.parent_paused.send(()).unwrap();
-                common::bounded(self.parent_release.recv_async())
-                    .await
-                    .unwrap();
+                bounded(self.parent_release.recv_async()).await.unwrap();
             }
             let spawned = || tool_results(messages).remove(0);
             match self.script.get(step) {
@@ -1644,7 +1633,7 @@ async fn next_end(
     events: &flume::Receiver<ActorEvent>,
     observed: &mut Vec<ActorEvent>,
 ) -> TurnResult {
-    common::bounded(async {
+    bounded(async {
         loop {
             match events.recv_async().await.unwrap() {
                 ActorEvent::End(result) => break result,
@@ -1712,7 +1701,7 @@ impl AutoDeliveryRun {
     }
 
     async fn finish(self, expected: &str) {
-        let completed = common::bounded(self.completed.recv_async()).await.unwrap();
+        let completed = bounded(self.completed.recv_async()).await.unwrap();
         assert_eq!(completed, Ok(expected.into()));
         self.driver_release.send(()).unwrap();
         assert!(matches!(
@@ -1753,7 +1742,7 @@ impl Drop for MailboxSession {
 #[test_case::test_case(TASK_WAIT_TOOL ; "direct")]
 #[test_case::test_case(NESTED_WAIT_TOOL ; "via_call_tool")]
 fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static str) {
-    smol::block_on(common::bounded(async {
+    smol::block_on(bounded(async {
         let session = MailboxSession::new();
         let mailbox = session.0.mailbox().unwrap();
         let (provider, handles) = scripted_provider(
@@ -1863,9 +1852,7 @@ fn subagent_joins_unwaited_child_before_reporting() {
         )
         .await;
 
-        common::bounded(handles.child_started.recv_async())
-            .await
-            .unwrap();
+        bounded(handles.child_started.recv_async()).await.unwrap();
         let parent_id = only_child(&run.manager, run.driver.id());
         let child_id = only_child(&run.manager, parent_id);
         let parent = run.manager.actor(parent_id).unwrap();
@@ -1924,12 +1911,8 @@ fn incident_coordination_updates_do_not_trigger_post_answer_turns(late_update: b
         let (provider, handles) = scripted_provider(script, Some(1));
         let run = AutoDeliveryRun::start(Arc::new(provider), AgentLimits::default()).await;
 
-        common::bounded(handles.parent_paused.recv_async())
-            .await
-            .unwrap();
-        common::bounded(handles.child_started.recv_async())
-            .await
-            .unwrap();
+        bounded(handles.parent_paused.recv_async()).await.unwrap();
+        bounded(handles.child_started.recv_async()).await.unwrap();
         let parent_id = only_child(&run.manager, run.driver.id());
         let worker_id = only_child(&run.manager, parent_id);
         let parent_events = run.manager.actor(parent_id).unwrap().subscribe_events();
@@ -1939,19 +1922,13 @@ fn incident_coordination_updates_do_not_trigger_post_answer_turns(late_update: b
         let mut requests = Vec::new();
         let mut await_request = async |step: usize| {
             while requests.len() <= step {
-                requests.push(
-                    common::bounded(handles.parent_requests.recv_async())
-                        .await
-                        .unwrap(),
-                );
+                requests.push(bounded(handles.parent_requests.recv_async()).await.unwrap());
             }
         };
         await_request(wait_step).await;
         handles.child_release.send(()).unwrap();
         if late_update {
-            common::bounded(handles.child_started.recv_async())
-                .await
-                .unwrap();
+            bounded(handles.child_started.recv_async()).await.unwrap();
             await_request(wait_step + 2).await;
             handles.child_release.send(()).unwrap();
         }

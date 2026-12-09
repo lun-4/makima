@@ -18,6 +18,7 @@ use makima_agent::{
     ActorError, AgentEvent, AgentLimits, AgentMode, BufferSnapshot, Envelope, EventSender,
     Instructions, ModeDef, ModeId, SpanStyle, ToolOutput,
 };
+use makima_lua::test_support::bounded;
 use makima_lua::{PluginHost, RestoreItem, agent_errors::AgentApiError};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -1504,7 +1505,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
     assert!(saved.contains(RECORDED));
     assert!(!saved.contains(RELOADED));
     assert!(!saved.contains(DISK));
-    let initial_request = smol::block_on(common::bounded(captured.recv_async())).unwrap();
+    let initial_request = smol::block_on(bounded(captured.recv_async())).unwrap();
     assert!(initial_request.contains(&saved));
     ctx.root_context = Some(Arc::new(RootContext {
         instructions: Instructions {
@@ -1525,7 +1526,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         .system;
     assert!(second_system.contains(RELOADED));
     assert!(!second_system.contains(RECORDED));
-    let second_request = smol::block_on(common::bounded(captured.recv_async())).unwrap();
+    let second_request = smol::block_on(bounded(captured.recv_async())).unwrap();
     assert!(second_request.contains(&second_system));
     let sent = common::exec_tool(
         &reg,
@@ -1545,7 +1546,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         }),
     )
     .unwrap();
-    let original_request = smol::block_on(common::bounded(captured.recv_async())).unwrap();
+    let original_request = smol::block_on(bounded(captured.recv_async())).unwrap();
     assert!(original_request.contains(&saved));
     assert!(!original_request.contains(RELOADED));
     assert_eq!(
@@ -1689,9 +1690,7 @@ fn retired_task_policy_releases_space_for_later_spawns() {
                 template: ctx.clone(),
             }),
         );
-        smol::block_on(common::bounded(done.recv_async()))
-            .unwrap()
-            .unwrap();
+        smol::block_on(bounded(done.recv_async())).unwrap().unwrap();
         let snapshot = manager.journal().snapshot();
         let folded = snapshot.fold().unwrap();
         let stored = folded.scopes[&None].plugins["task_policy_real/policy"]
@@ -1791,7 +1790,7 @@ impl Provider for GatedProvider {
         Box::pin(async move {
             let message = messages.last().expect("provider request has input").clone();
             self.started_tx.send(message).unwrap();
-            common::bounded(self.release_rx.recv_async()).await.unwrap();
+            bounded(self.release_rx.recv_async()).await.unwrap();
             Ok(common::canned_reply("done"))
         })
     }
@@ -1825,7 +1824,7 @@ impl Provider for SteeringReportProvider {
                 )),
                 1 => {
                     self.started.send(()).unwrap();
-                    common::bounded(self.release.recv_async()).await.unwrap();
+                    bounded(self.release.recv_async()).await.unwrap();
                     Ok(common::canned_reply(PLAIN_TEXT))
                 }
                 2 => {
@@ -1871,7 +1870,7 @@ fn steering_requires_fresh_structured_report(fresh_report: bool) {
             TASK_SPAWN_TOOL,
             task_input(SCENARIO_HAPPY, Some(answer_schema())),
         );
-        common::bounded(started_rx.recv_async()).await.unwrap();
+        bounded(started_rx.recv_async()).await.unwrap();
         let sent = exec_tool_json_with_ctx(
             &reg,
             &ctx,
@@ -1993,7 +1992,7 @@ fn repeated_busy_sends_retain_one_ticket() {
             exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
         let task_id = spawned["task_id"].as_str().unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2016,7 +2015,7 @@ fn repeated_busy_sends_retain_one_ticket() {
         assert!(!error.is_empty());
         release_tx.send(()).unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             true,
         );
@@ -2037,7 +2036,7 @@ fn repeated_busy_sends_retain_one_ticket() {
         );
         assert_ne!(successor["turn_id"], spawned["turn_id"]);
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2069,7 +2068,7 @@ fn timed_out_task_wait_reports_running_and_preserves_child(timeout: u64) {
             exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
         let task_id = spawned["task_id"].as_str().unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2110,7 +2109,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         let task_id = first["task_id"].as_str().unwrap();
         assert!(first["turn_id"].is_string());
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2138,13 +2137,13 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         let wait = invocation.execute(&wait_ctx);
         futures_lite::pin!(wait);
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
-        common::bounded(async {
+        bounded(async {
             while probe_real(&reg, &ctx)["wait_entered"] != json!(true) {
                 smol::future::yield_now().await;
             }
         })
         .await;
-        let pending = common::bounded(async {
+        let pending = bounded(async {
             loop {
                 if let AgentEvent::LiveToolBuf { id, body } =
                     wait_rx.recv_async().await.unwrap().event
@@ -2165,7 +2164,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
         if cancel_wait {
             wait_trigger.cancel();
-            common::bounded(async {
+            bounded(async {
                 while pending.take().text() != WAIT_CANCELLED_PENDING {
                     smol::future::yield_now().await;
                 }
@@ -2181,7 +2180,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
             );
             release_tx.send(()).unwrap();
             assert_eq!(
-                common::bounded(wait).await.output.unwrap_err(),
+                bounded(wait).await.output.unwrap_err(),
                 AgentApiError::InvocationExpired.message()
             );
             host.load_source("barrier", "").unwrap();
@@ -2203,14 +2202,14 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         assert_eq!(first["turn_id"], second["turn_id"]);
         release_tx.send(()).unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             "second turn",
             true,
         );
 
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
         release_tx.send(()).unwrap();
-        let completed = common::bounded(wait).await.output.unwrap();
+        let completed = bounded(wait).await.output.unwrap();
         let (ToolOutput::Plain(completed) | ToolOutput::Markdown(completed)) = completed else {
             panic!("unexpected task_wait output");
         };
@@ -2239,7 +2238,7 @@ fn async_turns_acquire_capacity_only_when_the_driver_runs_them() {
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
         let first_id = first["task_id"].as_str().unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2265,7 +2264,7 @@ fn async_turns_acquire_capacity_only_when_the_driver_runs_them() {
         assert!(started_rx.try_recv().is_err());
 
         release_tx.send(()).unwrap();
-        let next = common::bounded(started_rx.recv_async()).await.unwrap();
+        let next = bounded(started_rx.recv_async()).await.unwrap();
         let next_original = next
             .display_text
             .as_deref()
@@ -2275,7 +2274,7 @@ fn async_turns_acquire_capacity_only_when_the_driver_runs_them() {
         assert!(started_rx.try_recv().is_err());
 
         release_tx.send(()).unwrap();
-        let last = common::bounded(started_rx.recv_async()).await.unwrap();
+        let last = bounded(started_rx.recv_async()).await.unwrap();
         let last_original = last
             .display_text
             .as_deref()
@@ -2308,7 +2307,7 @@ fn despawn_cancels_a_turn_waiting_for_capacity() {
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
         let first_id = first["task_id"].as_str().unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2328,7 +2327,7 @@ fn despawn_cancels_a_turn_waiting_for_capacity() {
         let third = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, third_input);
         let third_id = third["task_id"].as_str().unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             "third prompt",
             false,
         );
@@ -2357,7 +2356,7 @@ fn despawn_releases_capacity_from_an_active_turn() {
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
         let first_id = first["task_id"].as_str().unwrap();
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2377,7 +2376,7 @@ fn despawn_releases_capacity_from_an_active_turn() {
         assert_eq!(retained["result"]["turn_id"], first["turn_id"]);
         assert_eq!(retained["result"]["cancellation_reason"], "closed");
         assert_task_input(
-            &common::bounded(started_rx.recv_async()).await.unwrap(),
+            &bounded(started_rx.recv_async()).await.unwrap(),
             TASK_PROMPT,
             false,
         );
@@ -2730,12 +2729,12 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
             Some(host.root.clone()),
         );
         assert_eq!(
-            smol::block_on(common::bounded(finished.recv_async())).unwrap(),
+            smol::block_on(bounded(finished.recv_async())).unwrap(),
             Ok(())
         );
     };
     command(&host, "create");
-    let (is_grandchild, first) = smol::block_on(common::bounded(captured.recv_async())).unwrap();
+    let (is_grandchild, first) = smol::block_on(bounded(captured.recv_async())).unwrap();
     assert!(!is_grandchild);
     assert!(first.contains(RECORDED));
     assert!(!first.contains(RELOADED));
@@ -2761,8 +2760,7 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
     command(&host, START);
     let mut grandchild_requests = 0;
     for _ in 0..NESTED_REQUESTS {
-        let (is_grandchild, system) =
-            smol::block_on(common::bounded(captured.recv_async())).unwrap();
+        let (is_grandchild, system) = smol::block_on(bounded(captured.recv_async())).unwrap();
         grandchild_requests += usize::from(is_grandchild);
         let (expected, excluded) = if is_grandchild && reload {
             (RELOADED, RECORDED)
@@ -2879,7 +2877,7 @@ fn delegated_task_list_omits_self_and_running_sibling() {
         TASK_SPAWN_TOOL,
         task_input(RUNNING_SIBLING, None),
     );
-    let started = smol::block_on(common::bounded(started_rx.recv_async())).unwrap();
+    let started = smol::block_on(bounded(started_rx.recv_async())).unwrap();
     assert_task_input(&started, TASK_PROMPT, false);
 
     let listing = exec_tool_json_with_ctx(

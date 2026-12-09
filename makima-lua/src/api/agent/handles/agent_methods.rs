@@ -750,7 +750,7 @@ async fn agent_fork(
     let source = agent.manager.reference(agent.id);
     let session = try_pair!(build_fork(&lua, &context, &source, seed, temporary).await);
     let fork = try_pair!(lookup(session.agent.manager(), session.agent_id, &lua));
-    let _ = retain_session(&lua, session, owner);
+    retain_session(&lua, session, owner);
     Ok((Some(fork), None))
 }
 

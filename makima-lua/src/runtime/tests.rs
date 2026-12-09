@@ -1,21 +1,69 @@
-use super::commands::LuaCommandCompletion;
-use super::restore::extract_restore_reply;
-use super::test_util::{block_on_or_fail, reply_from_lua, with_live_ctx};
-use super::watchdog::{store_interrupt, watchdog_interrupt};
-use super::*;
-use crate::api::autocmd::{AutocmdEntry, next_autocmd_id};
-use crate::api::tool::ToolCallReply;
-use futures_lite::future::{pending, poll_once};
-use makima_agent::cancel::CancelTrigger;
-use makima_commands::CommandArguments;
-use makima_commands::{
-    CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture, CommandOutcome,
-    CommandSpec, CompletionContext, CompletionError, CompletionItem, ProducerPrecedence,
-    TargetCapabilities,
+use super::async_task::{
+    DeferQueue, DeferredCallback, PendingAsyncTask, SpawnQueue, TaskCall, spawn_async_task,
+    until_abandoned,
 };
-use mlua::Table;
+use super::commands::{
+    CommandArgumentContext, CommandArgumentLifecycle, CommandArgumentLifecycleRequest,
+    LUA_COMMAND_ATTACHMENTS, LuaCommandBehavior, LuaCommandCompletion, command_registrations,
+    lifecycle_superseded, resolve_command_handler,
+};
+use super::gate::{
+    GateGuard, InflightGate, MutationGuard, covered, drain_mutations, retain_nested_slot,
+    validate_fs_mutation,
+};
+use super::hooks::run_pre_tool_call_hook;
+use super::modules::install_compiler;
+use super::plugins::{PluginMap, PluginOwner, ToolKeys};
+use super::request::Request;
+use super::restore::extract_restore_reply;
+use super::task::{
+    CommandTaskInvocation, DelegatedTool, KillReason, SPAWN_QUEUE_NOT_INIT, TaskCell, TaskHandle,
+    TaskScope, active_task, active_task_id, current_managed_turn, dispatch_host_autocmd,
+    enqueue_async_task, job_task_id, lock_cell, register_cancel_hook, register_defer_close,
+    with_jobs, with_task_bufs,
+};
+use super::test_util::reply_from_lua;
+use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
+use super::watchdog::{
+    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
+};
+use super::worker::{SpawnConfig, spawn, splash_frame};
+use super::*;
+use crate::agent_errors::AgentApiError;
+use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
+use crate::api::r#fn::JobOwner;
+use crate::api::tool::ToolCallReply;
+use crate::api::ui::buf::{BufHandle, BufferStore};
+use crate::api::util::command::CommandHandlerMap;
+use crate::api::util::ctx::LuaCtx;
+use crate::coalesced_latest::CoalescedLatest;
+use crate::plugin_permissions::PluginPermissions;
+use crate::splash::SplashPull;
+use crate::test_support::block_on_bounded;
+use futures_lite::future::{pending, poll_once};
+use makima_agent::cancel::{CancelToken, CancelTrigger};
+use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
+use makima_agent::tools::{Deadline, ToolRegistry};
+use makima_agent::{AgentId, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_commands::{
+    CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
+    CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionContext,
+    CompletionError, CompletionItem, ProducerPrecedence, Registration, TargetCapabilities,
+};
+use makima_config::Shell;
+use makima_domain::LockExt;
+use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
+use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::poll_fn;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::thread;
+use std::time::{Duration, Instant};
 use test_case::test_case;
 
 /// A call the bridge sent because the agent had a hook is rejected, and
@@ -278,6 +326,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
     let (installed, ready) = flume::bounded(1);
     let destination = path.clone();
     runtime
+        .lanes
         .tx
         .send(Request::Provider {
             cancel: CancelToken::none(),
@@ -309,7 +358,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
         .unwrap();
     ready.recv().unwrap();
     let (loaded, load_result) = flume::bounded(1);
-    runtime.tx.send(Request::LoadSource {
+    runtime.lanes.tx.send(Request::LoadSource {
             name: Arc::from(PLUGIN),
             source: format!(r#"
                 makima.api.register_tool({{
@@ -345,7 +394,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
         .await;
         let handle = active.lock().unwrap().clone().unwrap();
         runtime.shutdown.store(true, Ordering::Release);
-        runtime.prio_tx.send(Request::Shutdown).unwrap();
+        runtime.lanes.prio_tx.send(Request::Shutdown).unwrap();
         futures_lite::future::or(
             async {
                 running.as_mut().await;
@@ -1167,9 +1216,6 @@ fn lua_command_handler_generation_rejects_stale_requests() {
     let lua = test_lua();
     let plugin: Arc<str> = Arc::from("plugin");
     let command: Arc<str> = Arc::from("/cmd");
-    let old = lua
-        .create_registry_value(lua.create_function(|_, ()| Ok(())).unwrap())
-        .unwrap();
     let new = lua
         .create_registry_value(lua.create_function(|_, ()| Ok(())).unwrap())
         .unwrap();
@@ -1189,7 +1235,6 @@ fn lua_command_handler_generation_rejects_stale_requests() {
     lua.set_app_data(CommandHandlerMap::from([(plugin.clone(), commands)]));
     assert!(resolve_command_handler(&lua, &plugin, &command, 1).is_none());
     assert!(resolve_command_handler(&lua, &plugin, &command, 2).is_some());
-    let _ = old;
 }
 
 #[test]
@@ -1813,7 +1858,7 @@ fn cancel_hook_fires_on_a_parked_task_and_leaves_it_wakeable() {
     recording_hook(&lua, &fired_tx, HOOK_GOOD_MARK);
     let (item_tx, item_rx) = flume::bounded(1);
 
-    let out = block_on_or_fail(futures_lite::future::or(
+    let out = block_on_bounded(futures_lite::future::or(
         scope.scope_future(async move { item_rx.recv_async().await.unwrap() }),
         async move {
             trigger.cancel();
@@ -1953,7 +1998,7 @@ fn cancel_hook_in_a_spawned_task_fires_on_the_inherited_cancel() {
         call: TaskCall::Plain,
     };
     let ex = Rc::new(smol::LocalExecutor::new());
-    block_on_or_fail(ex.run(async {
+    block_on_bounded(ex.run(async {
         spawn_async_task(&lua, &ex, &Rc::new(gate()), &Rc::new(gate()), task);
         armed_rx.recv_async().await.unwrap();
         trigger.cancel();
@@ -2370,4 +2415,9 @@ fn defer_queue_cancels_only_the_doomed_plugins_timers() {
         !bystander.load(Ordering::Acquire),
         "a timer past the gate is running, not pending"
     );
+}
+
+fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Option<R> {
+    let handle = lua.app_data_ref::<TaskHandle>()?;
+    lock_cell(&handle).live.as_ref().map(f)
 }

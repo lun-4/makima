@@ -5,12 +5,12 @@
 
 use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use makima_agent::AgentMode;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::tools::test_support::stub_ctx;
+use makima_lua::test_support::{HANG_GUARD, PluginHostTestExt, poll_until};
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::{CommandArgumentContext, CommandArgumentItem, CommandArgumentLifecycle};
 
@@ -18,8 +18,6 @@ const NOTE_PATH: &str = "note.md";
 const NOTE_BODY: &str = "hello-makima";
 const WROTE_PREFIX: &str = "wrote note.md";
 const PROJECTS_DIR: &str = "projects";
-const SPLASH_DEADLINE: Duration = Duration::from_secs(30);
-const SPLASH_BACKOFF: Duration = Duration::from_millis(100);
 
 fn exec(reg: &Arc<ToolRegistry>, tool: &str, input: serde_json::Value) -> String {
     let mut ctx = stub_ctx(&AgentMode::Build);
@@ -165,7 +163,7 @@ fn selection_content(guard: &makima_lua::test_support::PluginHostGuard) -> Optio
 fn wait_for_selection(guard: &makima_lua::test_support::PluginHostGuard, needle: &str) -> String {
     guard
         .backend()
-        .wait_for_file(&selection_path(), SPLASH_DEADLINE, |bytes| {
+        .wait_for_file(&selection_path(), HANG_GUARD, |bytes| {
             let content = String::from_utf8(bytes.to_vec()).unwrap();
             content.contains(needle).then_some(content)
         })
@@ -298,7 +296,7 @@ fn splash_picker_command_persists_selection() {
     let switched = run_command(&guard.host().command_registry(), "/splash matrix", 0, None);
     let content = wait_for_selection(&guard, SELECTION_MATRIX);
     assert!(content.contains("name"), "persisted file: {content}");
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     let frame = handle.wait_for_splash_frame(None);
     assert!(!frame.rows.is_empty(), "committed splash serves frames");
@@ -375,7 +373,7 @@ fn splash_picker_command_switches_to_default() {
     );
 
     let switched = run_command(&guard.host().command_registry(), "/splash default", 0, None);
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     // The fallback path must serve the starfield through the chain below the
     // picker; a failing delegation rolls the selection back to matrix.
@@ -442,12 +440,12 @@ makima.store.register("splash", "matrix", {
         makima_lua::test_support::spawn_host_with_fs_for_tests(&["splashes"], fs, Some(SOURCE));
     handle.wait_for_splash_frame(Some(SELECTION_MATRIX));
     let switched = run_command(&guard.host().command_registry(), "/splash default", 0, None);
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     let frame = handle
         .request_splash_frame(80, 20, 10.0, 1.0)
         .unwrap()
-        .recv_timeout(SPLASH_DEADLINE)
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert!(
         frame.is_none(),
@@ -522,7 +520,7 @@ fn splash_picker_rollback_serves_reloaded_contribution() {
     let switched = run_command(&guard.host().command_registry(), "/splash other", 0, None);
     let content = wait_for_selection(&guard, "other");
     assert!(content.contains("name"), "persisted file: {content}");
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     // Reload vortex with a fresh closure ("n") and drop the committed
     // splash: the rollback must re-resolve the previous selection, not serve
@@ -573,7 +571,7 @@ fn splash_picker_sees_contribution_loaded_after_picker() {
     let switched = run_command(&guard.host().command_registry(), "/splash late", 0, None);
     let content = wait_for_selection(&guard, "late");
     assert!(content.contains("name"), "persisted file: {content}");
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
     let frame = handle.wait_for_splash_frame(Some("lll"));
     assert!(
         !frame.rows.is_empty(),
@@ -731,9 +729,6 @@ fn splash_picker_splash_select_rejects_bad_data() {
 
 const TIMER_TICKS_REL: &str = "timer_ticks";
 const TIMER_FOREVER_REL: &str = "timer_forever";
-/// Timers fire on the wall clock, so "no fire after del/unload" can only be
-/// seen by letting several 50ms periods pass.
-const TIMER_QUIESCENCE: Duration = Duration::from_millis(300);
 
 const TIMER_SELF_STOP_SOURCE: &str = r##"
 local base = makima.env.state_dir()
@@ -792,7 +787,7 @@ fn wait_for_ticks(guard: &makima_lua::test_support::PluginHostGuard, rel: &str, 
     let path = makima_lua::test_support::test_state_path(rel);
     guard
         .backend()
-        .wait_for_file(&path, SPLASH_DEADLINE, |bytes| {
+        .wait_for_file(&path, HANG_GUARD, |bytes| {
             let ticks: u64 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
             (ticks >= n).then_some(())
         })
@@ -810,7 +805,10 @@ fn timer_fires_repeatedly_until_deleted() {
         .load_source("tick", TIMER_SELF_STOP_SOURCE)
         .unwrap();
     wait_for_ticks(&guard, TIMER_TICKS_REL, 3);
-    std::thread::sleep(TIMER_QUIESCENCE);
+    assert!(
+        !guard.host().timers_scheduled_for_test(),
+        "del must drop the schedule"
+    );
     assert_eq!(
         ticks_file(&guard, TIMER_TICKS_REL),
         Some(3),
@@ -831,8 +829,11 @@ fn timer_unload_drops_schedules() {
     wait_for_ticks(&guard, TIMER_FOREVER_REL, 2);
     guard.host().unload("tick").unwrap();
 
+    assert!(
+        !guard.host().timers_scheduled_for_test(),
+        "unload must drop the schedule"
+    );
     let frozen = ticks_file(&guard, TIMER_FOREVER_REL).unwrap();
-    std::thread::sleep(TIMER_QUIESCENCE);
     assert_eq!(
         ticks_file(&guard, TIMER_FOREVER_REL),
         Some(frozen),
@@ -870,19 +871,15 @@ fn hint_text(reader: &makima_lua::HintReader) -> Option<String> {
 /// The readout repaints on the perf plugin's wall-clock timer and the hint
 /// store has no change signal, so this polls.
 fn wait_for_hint(reader: &makima_lua::HintReader, want: bool) -> Option<String> {
-    let start = Instant::now();
-    loop {
+    let what = if want {
+        "fps readout to appear"
+    } else {
+        "fps readout to clear"
+    };
+    poll_until(what, || {
         let text = hint_text(reader);
-        if text.is_some() == want {
-            return text;
-        }
-        assert!(
-            start.elapsed() < SPLASH_DEADLINE,
-            "fps readout never {}",
-            if want { "appeared" } else { "cleared" }
-        );
-        std::thread::sleep(SPLASH_BACKOFF);
-    }
+        (text.is_some() == want).then_some(text)
+    })
 }
 
 #[test]
@@ -909,7 +906,7 @@ fn splash_fps_overlay_toggles_through_store_and_readout() {
 
     let toggle = || {
         let toggled = run_command(&guard.host().command_registry(), "/splash-fps", 0, None);
-        assert_eq!(toggled.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+        assert_eq!(toggled.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
     };
 
     toggle();

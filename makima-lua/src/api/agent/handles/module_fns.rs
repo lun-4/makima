@@ -212,7 +212,7 @@ async fn spawn(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> mlua::Result<
     };
     let id = session.agent_id;
     let agent = try_pair!(lookup(session.agent.manager(), id, &lua));
-    let _ = retain_session(&lua, session, owner);
+    retain_session(&lua, session, owner);
     Ok((Some(agent), None))
 }
 
@@ -220,28 +220,16 @@ pub(in crate::api::agent) fn retain_session(
     lua: &Lua,
     session: LuaSession,
     owner: Option<Arc<str>>,
-) -> impl FnOnce() + Send + 'static {
+) {
     let id = session.agent_id;
     let actor = Arc::clone(&session.actor);
     let events = actor.subscribe_events();
     let identity = actor.identity();
-    let existing = lua
-        .app_data_ref::<AgentOwners>()
-        .map(|owners| owners.clone());
-    let owners = existing.unwrap_or_else(|| {
-        let owners = AgentOwners::default();
-        lua.set_app_data(owners.clone());
-        owners
-    });
+    let owners = AgentOwners::of(lua);
     owners.insert(session, owner);
     if actor.close_emitted() {
         owners.retire_incarnation(id, &identity);
     }
-    let cleanup = {
-        let owners = owners.clone();
-        let identity = identity.clone();
-        move || owners.retire_incarnation(id, &identity)
-    };
     smol::spawn(async move {
         while let Ok(event) = events.recv_async().await {
             if matches!(event, ActorEvent::Close { .. }) {
@@ -251,5 +239,16 @@ pub(in crate::api::agent) fn retain_session(
         }
     })
     .detach();
-    cleanup
+}
+
+/// Retires {session}'s incarnation from the owners when called, for a
+/// caller that may abandon the session after [`retain_session`].
+pub(in crate::api::agent) fn session_retirement(
+    lua: &Lua,
+    session: &LuaSession,
+) -> impl FnOnce() + Send + 'static {
+    let owners = AgentOwners::of(lua);
+    let id = session.agent_id;
+    let identity = session.actor.identity();
+    move || owners.retire_incarnation(id, &identity)
 }

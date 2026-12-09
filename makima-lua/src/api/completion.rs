@@ -19,7 +19,7 @@ use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
-use crate::api::registry::PluginRegistry;
+use crate::api::registry::{InUnloadOrder, PluginRegistry};
 use crate::api::util::command::{
     CommandArgumentItem, CommandCompletionCallbacks, CommandHandlerMap,
 };
@@ -36,7 +36,7 @@ const TRAILING_PUNCTUATION: &[char] = &[
 /// An `@` at `at_byte` begins a token only if it starts the text or the byte
 /// immediately before it is whitespace. Shared by the popup (via `makima-ui`)
 /// and the expander parser so both agree on what counts as a reference.
-pub fn at_is_token_start(text: &str, at_byte: usize) -> bool {
+pub(crate) fn at_is_token_start(text: &str, at_byte: usize) -> bool {
     text[..at_byte]
         .chars()
         .next_back()
@@ -83,7 +83,10 @@ impl<K> Default for PrefixFns<K> {
     }
 }
 
-impl<K: 'static> PluginRegistry for PrefixFns<K> {
+impl<K: 'static> PluginRegistry for PrefixFns<K>
+where
+    Self: InUnloadOrder,
+{
     type Released = Option<HashMap<String, Function>>;
 
     fn clear_plugin(&mut self, plugin: &str) -> Self::Released {
