@@ -12,6 +12,10 @@ local usage = require("providers.usage")
 
 local M = {}
 
+local CONTRACT = makima.api.provider_contract()
+local NO_RETRY = CONTRACT.retry.none
+local MANUAL_DELIVERY = CONTRACT.delivery.manual
+
 M.ID = "claude-agent"
 M.PROTOCOL_VERSION = 1
 M.STATE_DIR = "claude-agent"
@@ -103,7 +107,7 @@ local function refused(response)
   if type(body) == "table" and type(body.message) == "string" then
     return body
   end
-  return { status = status, message = "HTTP " .. status, retry = "none" }
+  return { status = status, message = "HTTP " .. status, retry = NO_RETRY }
 end
 
 local function get_json(ctx, socket, path)
@@ -181,17 +185,17 @@ function M.read_step(response, emit)
     local event, read_err = next_event()
     if not event then
       response:close()
-      return nil, { message = read_err or NO_RESULT, retry = "none" }
+      return nil, { message = read_err or NO_RESULT, retry = NO_RETRY }
     end
     local data, decode_err = makima.json.decode(event.data)
     if decode_err then
       response:close()
-      return nil, { message = "invalid bridge frame: " .. decode_err, retry = "none" }
+      return nil, { message = "invalid bridge frame: " .. decode_err, retry = NO_RETRY }
     end
     if event.event == "event" then
       if not emit(data) then
         response:close()
-        return nil, { message = CANCELLED, retry = "none" }
+        return nil, { message = CANCELLED, retry = NO_RETRY }
       end
     elseif event.event == "done" then
       response:close()
@@ -280,11 +284,11 @@ function M.provider(cache)
     -- The bridge takes the conversation over, and may move its
     -- predecessor's Claude session to it, as soon as a step arrives: before
     -- it answers, and even for a step it then refuses.
-    local instance = { request_delivery_marker = "manual" }
+    local instance = { request_delivery_marker = MANUAL_DELIVERY }
 
     function instance.stream(ctx, request, emit)
       if not ctx.mark_request_delivery() then
-        return nil, { message = CANCELLED, retry = "none" }
+        return nil, { message = CANCELLED, retry = NO_RETRY }
       end
       local response, err =
         send(ctx, socket, "POST", STEPS_PATH, { protocol_version = M.PROTOCOL_VERSION, request = request })
