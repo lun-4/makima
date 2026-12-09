@@ -1921,23 +1921,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn discover_one_level_follows_symlinks() {
-        let unique = format!("makima-file-completion-{}", std::process::id());
-        let tmp = std::env::temp_dir().join(unique);
-        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmp = dir.path();
         std::fs::create_dir_all(tmp.join("real_dir")).unwrap();
         std::fs::write(tmp.join("real.txt"), "x").unwrap();
         std::os::unix::fs::symlink(tmp.join("real.txt"), tmp.join("link_file")).unwrap();
         std::os::unix::fs::symlink(tmp.join("real_dir"), tmp.join("link_dir")).unwrap();
         std::os::unix::fs::symlink(tmp.join("missing_target"), tmp.join("dangling")).unwrap();
 
-        let candidates = discover_one_level(&tmp).unwrap();
-
-        std::fs::remove_file(tmp.join("link_file")).unwrap();
-        std::fs::remove_file(tmp.join("link_dir")).unwrap();
-        std::fs::remove_file(tmp.join("dangling")).unwrap();
-        std::fs::remove_file(tmp.join("real.txt")).unwrap();
-        std::fs::remove_dir_all(tmp.join("real_dir")).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp);
+        let candidates = discover_one_level(tmp).unwrap();
 
         let by_name = |name: &str| {
             candidates

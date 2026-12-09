@@ -439,6 +439,9 @@ mod tests {
         m
     }
 
+    /// A hang detector, not a budget: the first frame waits on a cold Lua JIT.
+    const HOST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn is_text(glyph: char) -> bool {
         !" .:+*".contains(glyph)
     }
@@ -459,22 +462,16 @@ mod tests {
         let (handle, _guard) = spawn_host_for_tests(&["splashes_default"]);
         handle.set_version(CURRENT, None);
 
-        // Back off between pulls so the host's render queue (which every
-        // timed-out pull refills during JIT warmup) can drain under load.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let frame = loop {
-            if let Some(f) = handle.splash_frame(80, 20, 10.0, 1.0) {
-                let all: String = f.rows.iter().map(|r| r.glyphs.as_str()).collect();
-                if all.contains(CURRENT) {
-                    break f;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "splash never rendered the version"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
+        // The version rides the priority lane ahead of this request, so the
+        // one reply already carries it.
+        let frame = handle
+            .request_splash_frame(80, 20, 10.0, 1.0)
+            .expect("splash host is running")
+            .recv_timeout(HOST_REPLY_TIMEOUT)
+            .expect("splash host replied")
+            .expect("splash rendered a frame");
+        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+        assert!(all.contains(CURRENT), "splash never rendered the version");
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
         let splash = Splash::new(true);

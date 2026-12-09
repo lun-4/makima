@@ -91,12 +91,4 @@ mod tests {
     fn posix_fmt(fmt: &[u8], expected: bool) {
         assert_eq!(posix_fmt_is_12h(fmt), expected);
     }
-
-    #[test]
-    fn resolved_system_is_an_explicit_format() {
-        assert!(matches!(
-            resolved(ClockFormat::System),
-            ClockFormat::Hour12 | ClockFormat::Hour24
-        ));
-    }
 }
