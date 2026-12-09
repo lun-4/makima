@@ -42,12 +42,12 @@ use makima_agent::session_options::{
 };
 #[cfg(test)]
 use makima_agent::session_recovery::{OpenModel, SessionOpening, open_session};
-use makima_agent::session_recovery::{OpenSessionError, SessionSource};
+use makima_agent::session_recovery::{OpenSessionError, SessionSource, seed_fork};
 #[cfg(test)]
 use makima_agent::session_writer::SessionWriter;
 use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{
-    AgentConfig, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId,
+    AgentConfig, AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId,
     PermissionsConfig, ToolOutput, TurnId,
 };
 #[cfg(test)]
@@ -68,10 +68,8 @@ use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{ImageSource, Message, ProviderRegistry, Timeouts, TokenUsage};
 use makima_storage::StateDir;
-use makima_storage::conversation::{ConversationRelation, ConversationState};
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_lock;
-use makima_storage::session_state::{ParentLink, StateChange, StoredStateRecord};
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;
 use tracing::warn;
@@ -134,6 +132,29 @@ impl PermissionMode {
             ModeId::Plan
         } else {
             ModeId::Build
+        }
+    }
+
+    fn bypasses(self) -> bool {
+        self == Self::BypassPermissions
+    }
+
+    /// The YOLO session option value this mode sets.
+    fn yolo_value(self) -> &'static str {
+        if self.bypasses() {
+            ENABLED_VALUE
+        } else {
+            DISABLED_VALUE
+        }
+    }
+
+    /// This mode with the session's YOLO state: on means bypass, off drops a
+    /// bypass to the default.
+    fn with_yolo(self, yolo: bool) -> Self {
+        match (yolo, self) {
+            (true, _) => Self::BypassPermissions,
+            (false, Self::BypassPermissions) => Self::Default,
+            (false, mode) => mode,
         }
     }
 
@@ -417,8 +438,7 @@ impl FrontendServices for SdkServices<'_> {
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| "recovered root has no effective config".to_owned())?;
                 if config.mode.id() != self.permission_mode.agent_mode()
-                    || handle.permissions.is_yolo()
-                        != (self.permission_mode == PermissionMode::BypassPermissions)
+                    || handle.permissions.is_yolo() != self.permission_mode.bypasses()
                 {
                     return Err(CONTINUING_PERMISSION_MODE.into());
                 }
@@ -441,17 +461,9 @@ impl FrontendServices for SdkServices<'_> {
 impl SdkServices<'_> {
     async fn apply_startup_permission_mode(&self, handle: &SessionHandle) -> Result<(), String> {
         if self.params.cli.permission_mode.is_some() && handle.continuing_root().is_empty() {
-            let bypass = self.permission_mode == PermissionMode::BypassPermissions;
             handle
                 .coordinator
-                .set_option(
-                    YOLO_OPTION_ID,
-                    if bypass {
-                        ENABLED_VALUE
-                    } else {
-                        DISABLED_VALUE
-                    },
-                )
+                .set_option(YOLO_OPTION_ID, self.permission_mode.yolo_value())
                 .await
                 .map_err(|error| error.to_string())?;
             makima_lua::orchestration::set_mode(
@@ -465,7 +477,7 @@ impl SdkServices<'_> {
             .map_err(|error| format!("set startup permission mode: {error}"))?;
             handle
                 .permissions
-                .try_set_yolo(bypass)
+                .try_set_yolo(self.permission_mode.bypasses())
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
@@ -581,12 +593,8 @@ impl SdkRuntime {
         bound.bind_commands(&handle, &commands.registry, &commands.target);
         let permission_mode = if matches!(committed_config.mode, AgentMode::Plan(_)) {
             PermissionMode::Plan
-        } else if handle.permissions.is_yolo() {
-            PermissionMode::BypassPermissions
-        } else if permission_mode == PermissionMode::BypassPermissions {
-            PermissionMode::Default
         } else {
-            permission_mode
+            permission_mode.with_yolo(handle.permissions.is_yolo())
         };
         let writer = SdkWriter {
             session_id: handle.session_id.clone(),
@@ -1222,18 +1230,9 @@ fn restored_permission_mode(
     startup: PermissionMode,
     explicit: bool,
 ) -> PermissionMode {
-    if explicit {
-        startup
-    } else if let Some(yolo) = persisted_yolo {
-        if yolo {
-            PermissionMode::BypassPermissions
-        } else if startup == PermissionMode::BypassPermissions {
-            PermissionMode::Default
-        } else {
-            startup
-        }
-    } else {
-        startup
+    match persisted_yolo {
+        Some(yolo) if !explicit => startup.with_yolo(yolo),
+        _ => startup,
     }
 }
 
@@ -1244,12 +1243,7 @@ fn set_permission_mode(
     coordinator: &SessionCoordinatorHandle,
     set_mode: &ModeSetter<'_>,
 ) -> Result<(), ConfigChangeError> {
-    let value = if mode == PermissionMode::BypassPermissions {
-        ENABLED_VALUE
-    } else {
-        DISABLED_VALUE
-    };
-    smol::block_on(coordinator.set_option(YOLO_OPTION_ID, value))?;
+    smol::block_on(coordinator.set_option(YOLO_OPTION_ID, mode.yolo_value()))?;
     set_mode(mode.agent_mode().key())
 }
 
@@ -1383,7 +1377,7 @@ fn sdk_session_source(
         if let Some(id) = explicit {
             let source = StoredSession::load(id, storage)
                 .map_err(|error| eyre!("load session {id}: {error}"))?;
-            seed_sdk_fork(&mut seed, &source, cwd)?;
+            seed_fork(&mut seed, &source, cwd)?;
         } else if let Some(source) = latest {
             let sessions_dir = storage.ensure_subdir(SESSIONS_DIR)?;
             if let Some(block) = session_lock::resume_block(
@@ -1393,70 +1387,13 @@ fn sdk_session_source(
             ) {
                 return Err(eyre!("session {}: {block}", source.id));
             }
-            seed_sdk_fork(&mut seed, &source, cwd)?;
+            seed_fork(&mut seed, &source, cwd)?;
         }
     }
     if pinned.is_some() && !cli.fork_session {
         Ok(SessionSource::ExistingOrNew(seed))
     } else {
         Ok(SessionSource::New(seed))
-    }
-}
-
-fn seed_sdk_fork(seed: &mut StoredSession, source: &StoredSession, cwd: &str) -> Result<()> {
-    let mut history = source.history_snapshot();
-    history.conversation = history.conversation.take().map(|conversation| {
-        ConversationState::fresh(
-            conversation.link(ConversationRelation::Branches, history.messages.len()),
-        )
-    });
-    seed.set_model(source.model.clone());
-    seed.meta = source.meta.clone();
-    seed.adopt_history(&history);
-    seed.set_parent(Some(fork_parent(source)));
-    let root = AgentId::generate();
-    seed.bind_root_id(root)?;
-    for mut change in fork_config_and_rules(source)? {
-        let (agent, generation) = if let StateChange::Config(config) = &mut change {
-            config.cwd = cwd.to_owned();
-            (Some(root), history.epoch)
-        } else {
-            (None, 0)
-        };
-        seed.push_state(StoredStateRecord {
-            seq: seed.next_state_seq(),
-            agent,
-            generation,
-            change,
-        });
-    }
-    Ok(())
-}
-
-fn fork_config_and_rules(session: &StoredSession) -> Result<Vec<StateChange>> {
-    let mut state = session.latest_state()?;
-    let mut changes = Vec::new();
-    if let Some(root) = session.root_agent_id()
-        && let Some(config) = state
-            .scopes
-            .remove(&Some(root))
-            .and_then(|scope| scope.config)
-    {
-        changes.push(StateChange::Config(config));
-    }
-    if let Some(scope) = state.scopes.remove(&None) {
-        changes.push(StateChange::Rules {
-            rules: scope.rules,
-            yolo: scope.yolo,
-        });
-    }
-    Ok(changes)
-}
-
-fn fork_parent(session: &StoredSession) -> ParentLink {
-    ParentLink {
-        session: session.id,
-        message: session.last_message_id(),
     }
 }
 

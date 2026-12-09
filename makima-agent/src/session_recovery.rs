@@ -13,15 +13,16 @@ use makima_providers::{
 use makima_storage::{
     StateDir, StorageError,
     checkpoint::{CheckpointClaim, CheckpointError, CheckpointPublication},
+    conversation::{ConversationRelation, ConversationState},
     id::MakimaId,
     session_lock::{
         self, ClaimedSessionLock, LockHeartbeat, OPEN_ELSEWHERE_MSG, ResumeBlock,
         SessionPublicationGuard,
     },
     session_state::{
-        StateChange, StoredCancellationReason, StoredDelivery, StoredDeliveryOp, StoredPayload,
-        StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind, StoredTurnOutcome,
-        StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
+        ParentLink, StateChange, StoredCancellationReason, StoredDelivery, StoredDeliveryOp,
+        StoredPayload, StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind,
+        StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
     },
     sessions::{HistorySnapshot, SESSIONS_DIR, Session, SessionError, SessionRecord, next_epoch},
 };
@@ -248,6 +249,70 @@ pub fn continuation_notice(count: usize) -> Option<String> {
 
 pub(crate) fn continue_all_agents() -> bool {
     env::var(CONTINUE_ALL_AGENTS_ENV).as_deref() != Ok("0")
+}
+
+/// Seeds {seed} as a fork of {source} working in {cwd}: its history, a
+/// branched conversation, its root config and session rules, and a parent
+/// link to where {source} stood.
+pub fn seed_fork(
+    seed: &mut StoredSession,
+    source: &StoredSession,
+    cwd: &str,
+) -> Result<(), SessionError> {
+    let mut history = source.history_snapshot();
+    history.conversation = history.conversation.take().map(|conversation| {
+        ConversationState::fresh(
+            conversation.link(ConversationRelation::Branches, history.messages.len()),
+        )
+    });
+    seed.set_model(source.model.clone());
+    seed.meta = source.meta.clone();
+    seed.adopt_history(&history);
+    seed.set_parent(Some(fork_parent(source)));
+    let root = AgentId::generate();
+    seed.bind_root_id(root)?;
+    for mut change in fork_config_and_rules(source)? {
+        let (agent, generation) = if let StateChange::Config(config) = &mut change {
+            config.cwd = cwd.to_owned();
+            (Some(root), history.epoch)
+        } else {
+            (None, 0)
+        };
+        seed.push_state(StoredStateRecord {
+            seq: seed.next_state_seq(),
+            agent,
+            generation,
+            change,
+        });
+    }
+    Ok(())
+}
+
+fn fork_config_and_rules(session: &StoredSession) -> Result<Vec<StateChange>, SessionError> {
+    let mut state = session.latest_state()?;
+    let mut changes = Vec::new();
+    if let Some(root) = session.root_agent_id()
+        && let Some(config) = state
+            .scopes
+            .remove(&Some(root))
+            .and_then(|scope| scope.config)
+    {
+        changes.push(StateChange::Config(config));
+    }
+    if let Some(scope) = state.scopes.remove(&None) {
+        changes.push(StateChange::Rules {
+            rules: scope.rules,
+            yolo: scope.yolo,
+        });
+    }
+    Ok(changes)
+}
+
+fn fork_parent(session: &StoredSession) -> ParentLink {
+    ParentLink {
+        session: session.id,
+        message: session.last_message_id(),
+    }
 }
 
 pub struct RecoveryCandidate {
