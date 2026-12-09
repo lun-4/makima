@@ -2,6 +2,7 @@
 -- and at-rules. Declarations are the body of the rule that owns them and are
 -- never indexed on their own.
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local compact_ws = U.compact_ws
   local truncate = U.truncate
@@ -24,7 +25,7 @@ return function(U)
   }
 
   local function label(text)
-    return truncate((compact_ws(text):gsub("^%s+", ""):gsub("%s+$", "")), LABEL_TRUNCATE)
+    return truncate(trim(compact_ws(text)), LABEL_TRUNCATE)
   end
 
   local function rule_entry(node, source)

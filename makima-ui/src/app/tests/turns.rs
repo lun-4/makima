@@ -1,0 +1,810 @@
+use super::*;
+use test_case::test_case;
+
+#[test]
+fn typing_and_submit() {
+    let mut app = test_app();
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+    app.update(Msg::Key(key(KeyCode::Char('i'))));
+
+    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert_eq!(root_submissions(&app), ["hi"]);
+    assert_eq!(app.status, Status::Streaming);
+    // Regression check: the bubble has to be on screen the same frame we
+    // submit, otherwise it briefly sits one row too high before snapping down.
+    assert_eq!(
+        app.main_chat().last_message_role(),
+        Some(&DisplayRole::User),
+    );
+    assert_eq!(app.main_chat().last_message_text(), "hi");
+}
+
+#[test]
+fn mailbox_wake_starts_without_an_empty_user_bubble() {
+    let mut app = test_app();
+    let actions = app.start_mailbox_run(vec![Message::observation("failed".into())]);
+
+    assert!(matches!(
+        &actions[..],
+        [Action::SendMessage(input)]
+            if input.message.is_empty()
+                && input.preamble.len() == 1
+                && input.preamble[0].is_observation()
+    ));
+    assert_eq!(app.status, Status::Streaming);
+    assert!(app.main_chat().segment_search_texts().is_empty());
+}
+
+#[test_case(with_text as fn(&mut App)  ; "clears_text")]
+#[test_case(with_image as fn(&mut App) ; "clears_image")]
+fn ctrl_c_clears_nonempty_input(setup: fn(&mut App)) {
+    let mut app = test_app();
+    setup(&mut app);
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(actions.is_empty());
+    assert_eq!(app.exit_request, ExitRequest::None);
+    assert!(app.input_box.is_empty());
+}
+
+/// A selection makes `Ctrl+C` copy first, and copying drops it, so the presses
+/// after it clear and then quit or cancel just as they do without one.
+#[test_case(idle_app, quits ; "idle_quits")]
+#[test_case(streaming_app, cancels ; "streaming_cancels")]
+fn ctrl_c_copies_then_clears_then_quits_or_cancels(
+    setup: fn() -> App,
+    last_press: fn(&App, &[Action]) -> bool,
+) {
+    let mut app = setup();
+    with_text(&mut app);
+    select_input(&mut app);
+    assert_eq!(app.input_box.buffer.selected_text().as_deref(), Some("hi"));
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(actions.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "hi", "a copy leaves the text");
+    assert!(!app.input_box.buffer.has_selection());
+    assert_eq!(app.exit_request, ExitRequest::None);
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(actions.is_empty());
+    assert!(app.input_box.is_empty(), "the second press clears");
+    assert_eq!(app.exit_request, ExitRequest::None);
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(last_press(&app, &actions));
+}
+
+#[test]
+fn ctrl_c_quits_when_input_empty() {
+    let mut app = test_app();
+    app.status = Status::Idle;
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert_eq!(app.exit_request, ExitRequest::Success);
+    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
+}
+
+#[test_case(done(), ExitRequest::Success ; "done_exits_success")]
+#[test_case(AgentEvent::ControlError { message: "boom".into() }, ExitRequest::Error ; "error_exits_error")]
+fn exit_on_done_flag_triggers_exit(event: AgentEvent, expected: ExitRequest) {
+    let mut app = test_app();
+    app.exit_on_done = true;
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    app.update(agent_msg(event));
+    assert_eq!(app.exit_request, expected);
+}
+
+/// A standalone compaction ends its run on `CompactionDone`: completed and
+/// cancelled return to idle, a failure shows why; one inside a turn leaves
+/// the turn running.
+#[test_case(true, CompactionStatus::Completed, None ; "standalone_completed")]
+#[test_case(true, CompactionStatus::Cancelled, None ; "standalone_cancelled")]
+#[test_case(true, CompactionStatus::Failed, Some(STRATEGY_FAILURE) ; "compaction_failed_status_renders_error")]
+#[test_case(false, CompactionStatus::Failed, Some(STRATEGY_FAILURE) ; "in_turn_failure_waits_for_turn_outcome")]
+fn compaction_done_settles_standalone_runs(
+    standalone: bool,
+    status: CompactionStatus,
+    error: Option<&str>,
+) {
+    let mut app = test_app();
+    app.exit_on_done = true;
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let kind = if standalone {
+        makima_agent::ActorWorkKind::Compact { operation_id: 1 }
+    } else {
+        makima_agent::ActorWorkKind::Turn {
+            operation_id: 1,
+            turn_id: makima_agent::TurnId::generate(),
+        }
+    };
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::CompactionDone {
+            status,
+            context_size: None,
+            summary: None,
+            error: error.map(str::to_owned),
+            cost: None,
+            reported: false,
+        },
+        subagent: None,
+        identity: Some(makima_agent::ActorWorkIdentity::new(
+            AgentId::generate(),
+            kind,
+            1,
+        )),
+    })));
+    assert_eq!(app.exit_request, ExitRequest::None);
+    match (standalone, error) {
+        (false, _) => assert_eq!(app.status, Status::Streaming),
+        (true, None) => assert_eq!(app.status, Status::Idle),
+        (true, Some(error)) => assert!(
+            matches!(&app.status, Status::Error { message, .. } if message.contains(COMPACTION_FAILED) && message.contains(error)),
+            "{:?}",
+            app.status
+        ),
+    }
+}
+
+/// A completed standalone compaction moves the context gauge to the
+/// compacted size and adds its spend, which no `TurnComplete` reports. One
+/// whose run the user cancelled is stale for the screen, but its spend still
+/// counts.
+#[test_case(1, true ; "current_run")]
+#[test_case(2, false ; "cancelled_run")]
+fn standalone_compaction_updates_context_and_cost(run_id: u64, current: bool) {
+    const COMPACTED: u32 = 1_234;
+    const COST: f64 = 0.5;
+    let mut app = test_app();
+    app.run_id = run_id;
+    app.main_chat().context_size = COMPACTED * 10;
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::CompactionDone {
+            status: CompactionStatus::Completed,
+            context_size: Some(COMPACTED),
+            summary: None,
+            error: None,
+            cost: Some(COST),
+            reported: false,
+        },
+        subagent: None,
+        identity: Some(makima_agent::ActorWorkIdentity::new(
+            AgentId::generate(),
+            makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+            1,
+        )),
+    })));
+    assert_eq!(app.main_chat().context_size == COMPACTED, current);
+    assert_eq!(app.main_chat().cost, Some(COST));
+}
+
+/// A standalone `/compact` on an idle root shows a spinning row and spins
+/// the status bar while it runs, then the row says how it ended; the
+/// conversation before it stays on screen.
+#[test_case(CompactionStatus::Completed, None, COMPACTED_ROW ; "completed")]
+#[test_case(CompactionStatus::Cancelled, None, COMPACTION_CANCELLED ; "cancelled")]
+#[test_case(CompactionStatus::Failed, Some(STRATEGY_FAILURE), STRATEGY_FAILED_ROW ; "failed")]
+fn root_standalone_compaction_shows_its_row(
+    status: CompactionStatus,
+    error: Option<&str>,
+    settled: &str,
+) {
+    let (started_tx, started) = flume::bounded(1);
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CompactingBackend(started_tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let agent_id = root.id();
+    let actor = root.actor().unwrap();
+    let mut app = app_with_root(root.clone());
+    app.root_agent = Some(root);
+    show_old_conversation(app.main_chat());
+    let run_id = actor.reserve_presentation(app.run_id);
+    actor.push_compact(run_id, None).unwrap();
+    started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    let compact = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: None,
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                agent_id,
+                makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                run_id,
+            )),
+        }))
+    };
+
+    app.update(compact(compaction_started()));
+    let (screen, spinning) = compaction_screen(&mut app);
+    assert!(screen.contains(COMPACTING_ROW), "{screen}");
+    assert!(
+        !screen.contains(kb::BACKGROUND.label),
+        "a compaction is no call to background:\n{screen}"
+    );
+    assert!(spinning, "the status bar must spin while compacting");
+    assert!(screen.contains(OLD_QUESTION) && screen.contains(OLD_ANSWER));
+
+    app.update(compact(compaction_done(status, error)));
+    assert_settled_row(&compaction_screen(&mut app).0, status, settled);
+}
+
+/// Automatic compaction in a turn and deferred compaction before its first
+/// request show the same row, and the turn goes on.
+#[test_case(true ; "mid_turn")]
+#[test_case(false ; "before_turn")]
+fn in_turn_compaction_shows_its_row(streamed: bool) {
+    const STREAMED: &str = "reading the parser";
+    let mut app = streaming_app();
+    show_old_conversation(app.main_chat());
+    if streamed {
+        app.update(agent_msg(AgentEvent::TextDelta {
+            text: STREAMED.into(),
+        }));
+    }
+    app.update(agent_msg(compaction_started()));
+    let (screen, spinning) = compaction_screen(&mut app);
+    assert!(screen.contains(COMPACTING_ROW), "{screen}");
+    assert!(spinning);
+    assert_eq!(screen.contains(STREAMED), streamed);
+
+    app.update(agent_msg(compaction_done(
+        CompactionStatus::Completed,
+        None,
+    )));
+    let (screen, spinning) = compaction_screen(&mut app);
+    assert_settled_row(&screen, CompactionStatus::Completed, COMPACTED_ROW);
+    assert!(spinning, "the turn is still running");
+    assert_eq!(app.status, Status::Streaming);
+}
+
+#[test]
+fn altgr_chars_not_swallowed_by_ctrl_handler() {
+    let mut app = test_app();
+    let altgr_backslash = KeyEvent {
+        code: KeyCode::Char('\\'),
+        modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT,
+        kind: crossterm::event::KeyEventKind::Press,
+        state: crossterm::event::KeyEventState::NONE,
+    };
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+    app.update(Msg::Key(key(KeyCode::Char('i'))));
+    app.update(Msg::Key(altgr_backslash));
+    assert_eq!(app.input_box.buffer.value(), "hi\\");
+}
+
+/// Restored queue items start runs without `start_run`, so the consumed
+/// event is the only signal that the agent went busy: it must flip status
+/// or the busy-guard and esc-to-cancel stay off during the whole run.
+#[test_case(false; "backend_outruns_ui")]
+#[test_case(true; "cancel_fences_buffered_presentations")]
+fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(cancel: bool) {
+    const FIRST_RUN: u64 = 7;
+    const SECOND_RUN: u64 = 8;
+    let mut app = test_app();
+    app.run_id = FIRST_RUN - 1;
+    app.queue.set_run_id(SECOND_RUN);
+    let mut buffered = Vec::new();
+    for (run_id, input, response) in [
+        (FIRST_RUN, "input a", "response a"),
+        (SECOND_RUN, "input b", "response b"),
+    ] {
+        buffered.push(agent_msg_with_run_id(
+            AgentEvent::QueueItemConsumed {
+                text: input.into(),
+                images: Vec::new(),
+                mcp_startup_notice: None,
+                already_displayed: false,
+            },
+            run_id,
+        ));
+        buffered.push(agent_msg_with_run_id(
+            AgentEvent::TextDelta {
+                text: response.into(),
+            },
+            run_id,
+        ));
+        buffered.push(agent_msg_with_run_id(done(), run_id));
+        buffered.push(agent_msg_with_run_id(AgentEvent::QueueSettled, run_id));
+    }
+    buffered.insert(
+        4,
+        agent_msg_with_run_id(
+            AgentEvent::QueueItemConsumed {
+                text: "earlier deferred input".into(),
+                images: Vec::new(),
+                mcp_startup_notice: None,
+                already_displayed: false,
+            },
+            SECOND_RUN,
+        ),
+    );
+    let before = app.main_chat().message_count();
+    if cancel {
+        app.handle_cancel();
+    }
+    let after_cancel = app.main_chat().message_count();
+    let cancel_text = app.main_chat().last_message_text().to_owned();
+    for message in buffered {
+        app.update(message);
+    }
+    if cancel {
+        assert_eq!(app.main_chat().message_count(), after_cancel);
+        assert_eq!(app.main_chat().last_message_text(), cancel_text);
+        assert_eq!(app.status, Status::Idle);
+        assert_eq!(app.run_id, SECOND_RUN + 1);
+    } else {
+        assert_eq!(app.run_id, SECOND_RUN);
+        assert_eq!(app.main_chat().message_count(), before + 5);
+        assert_eq!(app.main_chat().last_message_text(), "response b");
+        assert_eq!(app.status, Status::Idle);
+    }
+}
+
+#[test_case(false; "complete")]
+#[test_case(true; "cancel")]
+fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
+    const RUN_ID: u64 = 7;
+    const RESPONSE: &str = "explicit response";
+    let mut app = test_app();
+    app.run_id = RUN_ID - 1;
+    app.queue.set_run_id(RUN_ID);
+    app.status = Status::Idle;
+    app.update(agent_msg_with_run_id(
+        AgentEvent::QueueItemConsumed {
+            text: "explicit input".into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+        RUN_ID,
+    ));
+    assert_eq!(app.status, Status::Streaming);
+    app.update(agent_msg_with_run_id(
+        AgentEvent::TextDelta {
+            text: RESPONSE.into(),
+        },
+        RUN_ID,
+    ));
+    if cancel {
+        let actions = app.handle_cancel();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::CancelAgent))
+        );
+        assert_eq!(app.queue.current_run_id(), Some(RUN_ID + 1));
+        app.queue.set_run_id(RUN_ID + 2);
+        app.update(agent_msg_with_run_id(
+            AgentEvent::QueueItemConsumed {
+                text: "after cancel".into(),
+                images: Vec::new(),
+                mcp_startup_notice: None,
+                already_displayed: false,
+            },
+            RUN_ID + 2,
+        ));
+        assert_eq!(app.run_id, RUN_ID + 2);
+        assert_eq!(app.status, Status::Streaming);
+        app.update(agent_msg_with_run_id(
+            AgentEvent::TextDelta {
+                text: RESPONSE.into(),
+            },
+            RUN_ID + 2,
+        ));
+        app.update(agent_msg_with_run_id(done(), RUN_ID + 2));
+        assert_eq!(app.status, Status::Idle);
+        assert_eq!(app.main_chat().last_message_text(), RESPONSE);
+    } else {
+        app.update(agent_msg_with_run_id(done(), RUN_ID));
+        assert_eq!(app.status, Status::Idle);
+        assert_eq!(app.main_chat().last_message_text(), RESPONSE);
+    }
+}
+
+#[test_case("/compact" ; "slash_command")]
+#[test_case("exit" ; "exit_keyword")]
+#[test_case("!ls" ; "shell_prefix")]
+fn submit_prompt_never_interprets_text(text: &str) {
+    let mut app = test_app();
+    assert!(
+        matches!(
+            app.submit_prompt(queued_msg(text)),
+            SubmitOutcome::Started(_)
+        ),
+        "raw prompt must start the agent"
+    );
+    assert_eq!(root_submissions(&app), [text]);
+}
+
+#[test_case(test_app as fn() -> App, "   ", crate::app::queue::EMPTY_PROMPT_ERR ; "blank_text")]
+fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
+    let mut app = mk();
+    match app.submit_prompt(queued_msg(text)) {
+        SubmitOutcome::Rejected(e) => assert_eq!(e, expected),
+        _ => panic!("expected rejection"),
+    }
+}
+
+#[test]
+fn tool_lifecycle_events_name_the_tool() {
+    let mut app = streaming_app();
+    let (handle, probe) = makima_lua::test_support::probed_event_handle();
+    app.lua_event_handle = handle;
+    let manager = AgentManagerHandle::new(makima_agent::AgentLimits::default()).unwrap();
+    app.root_agent = Some(manager.reference(AgentId::generate()));
+
+    app.update(agent_msg(tool_start("tool-1", "bash")));
+
+    let (event, data) = probe.try_recv_autocmd().expect("ToolStart fired");
+    assert_eq!(event, "ToolStart");
+    assert_eq!(data["tool_id"], "tool-1");
+    assert_eq!(data["tool"], "bash");
+
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        id: "tool-1".into(),
+        tool: "bash".into(),
+        output: ToolOutput::Plain("done".into()),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+    }))));
+
+    let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
+    assert_eq!(event, "ToolDone");
+    assert_eq!(data["tool_id"], "tool-1");
+    assert_eq!(data["tool"], "bash");
+
+    app.run_id += 1;
+    app.update(agent_msg_with_run_id(tool_start("stale", "read"), 1));
+    assert!(probe.try_recv_autocmd().is_none());
+}
+
+#[test_case(open_tasks_picker as fn(&mut App) ; "task_picker")]
+#[test_case(open_help                         ; "help_modal")]
+#[test_case(open_search                       ; "search_modal")]
+#[test_case(focus_queue                       ; "queue_focus")]
+fn overlay_blocks_ctrl_shortcuts(setup: fn(&mut App)) {
+    let mut app = app_with_subagent();
+    setup(&mut app);
+    let before = app.active_chat;
+    let scroll_before = app.chats[app.active_chat].scroll_top();
+
+    for k in OVERLAY_BLOCKED_KEYS {
+        app.update(Msg::Key(*k));
+    }
+
+    assert_eq!(
+        app.active_chat, before,
+        "active_chat changed through overlay"
+    );
+    assert_eq!(
+        app.chats[app.active_chat].scroll_top(),
+        scroll_before,
+        "scroll changed through overlay"
+    );
+}
+
+#[test]
+fn cancel_clears_pending_input() {
+    let mut app = streaming_app();
+    let answer = register_root_answer(&mut app);
+    app.update(agent_msg(AgentEvent::AuthRequired { ask: answer.key() }));
+    cancel_app(&mut app);
+    assert!(app.pending_auth.is_empty());
+    assert!(answer.is_empty());
+}
+
+#[test]
+fn ctrl_c_while_streaming_cancels_instead_of_quitting() {
+    let mut app = streaming_app();
+    let cancelled_run = app.run_id;
+
+    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert!(matches!(&actions[0], Action::CancelAgent));
+    assert!(app.run_id > cancelled_run);
+    assert_eq!(app.status, Status::Idle);
+    assert_ne!(app.exit_request, ExitRequest::Success);
+}
+
+#[test]
+fn ctrl_q_pops_newest_visible_item() {
+    let mut app = app_with_queued_message();
+    app.queue_and_notify(queued_msg("second"));
+    app.queue_and_notify(queued_msg("third"));
+    app.queue.set_focus_at(1);
+
+    app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+
+    assert_eq!(app.queue.len(), 2);
+    assert_eq!(
+        app.queue
+            .panel_entries()
+            .iter()
+            .map(|entry| entry.text.as_ref())
+            .collect::<Vec<_>>(),
+        ["queued", "second"]
+    );
+    assert_eq!(
+        app.queue.focus(),
+        Some(1),
+        "focus follows the retained newest item"
+    );
+}
+
+#[test]
+fn stale_events_ignored_after_run_id_increment() {
+    let mut app = streaming_app();
+
+    cancel_app(&mut app);
+    let current_run = app.run_id;
+    type_and_submit(&mut app, "new prompt");
+    let active_run = app.run_id;
+
+    app.update(agent_msg_with_run_id(
+        AgentEvent::TextDelta {
+            text: "stale text".into(),
+        },
+        current_run,
+    ));
+    assert_eq!(app.chats[0].last_message_text(), "new prompt");
+
+    app.update(agent_msg_with_run_id(
+        AgentEvent::TextDelta {
+            text: "new text".into(),
+        },
+        active_run,
+    ));
+    app.chats[0].flush();
+    assert_eq!(app.chats[0].last_message_text(), "new text");
+}
+
+#[test_case(
+    |_: &mut App| {},
+    &[KeybindContext::General, KeybindContext::Editing],
+    &[KeybindContext::Streaming]
+    ; "idle"
+)]
+#[test_case(
+    |app: &mut App| { *app = streaming_app(); },
+    &[KeybindContext::General, KeybindContext::Streaming, KeybindContext::Editing],
+    &[]
+    ; "streaming"
+)]
+#[test_case(
+    |app: &mut App| { set_root_mode(app, Mode::Plan); app.state.plan = PlanState::Drafting("test-plan.md".into()); app.plan_form.on_plan_ready(); },
+    &[KeybindContext::FormInput],
+    &[KeybindContext::Editing]
+    ; "plan_form"
+)]
+#[test_case(
+    |app: &mut App| { app.status = Status::Streaming; app.run_id = 1; app.queue_and_notify(queued_msg("q")); app.queue.set_focus_at(0); },
+    &[KeybindContext::QueueFocus],
+    &[KeybindContext::Editing]
+    ; "queue_focus"
+)]
+#[test_case(
+    |app: &mut App| { open_tasks_picker(app); },
+    &[KeybindContext::TaskPicker],
+    &[KeybindContext::Editing]
+    ; "task_picker"
+)]
+fn active_contexts(setup: fn(&mut App), expected: &[KeybindContext], absent: &[KeybindContext]) {
+    let mut app = test_app();
+    setup(&mut app);
+    let contexts = app.active_keybind_contexts();
+    for ctx in expected {
+        assert!(contexts.contains(ctx), "{ctx:?} should be present");
+    }
+    for ctx in absent {
+        assert!(!contexts.contains(ctx), "{ctx:?} should be absent");
+    }
+}
+
+#[test]
+fn submit_exit_quits() {
+    let mut app = test_app();
+    let actions = app.handle_submit(Submission {
+        text: "exit".into(),
+        images: vec![],
+    });
+    assert_eq!(app.exit_request, ExitRequest::Success);
+    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
+}
+
+#[test_case(false ; "main")]
+#[test_case(true ; "child")]
+fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
+    let mut app = streaming_app();
+    let target = if child {
+        let (target, _) = spawn_input_child(&mut app, TASK_ID, "research");
+        app.active_chat = 1;
+        bind_actor_target(&app, target.clone());
+        Some(target)
+    } else {
+        None
+    };
+    let info = target
+        .as_ref()
+        .map(|target| subagent_info_for_agent(target.id(), TASK_ID, "research"));
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::Retry {
+            attempt: 1,
+            message: RETRY_MESSAGE.into(),
+            delay_ms: RETRY_DELAY.as_millis() as u64,
+        },
+        subagent: info.clone(),
+        identity: Some(work_identity(app.run_id)),
+    })));
+    assert_eq!(app.focused_retry().unwrap().message, RETRY_MESSAGE);
+    if child {
+        assert!(app.chats[0].retry_info.is_none());
+    }
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::TextDelta {
+            text: "request resumed".into(),
+        },
+        subagent: info,
+        identity: Some(work_identity(app.run_id)),
+    })));
+    assert!(app.focused_retry().is_none());
+}
+
+#[test]
+fn retry_clears_in_progress_tools() {
+    let mut app = streaming_app();
+    app.update(agent_msg(AgentEvent::ToolPending {
+        id: "t1".into(),
+        name: "bash".into(),
+    }));
+    assert_eq!(app.chats[0].in_progress_count(), 1);
+
+    app.update(agent_msg(AgentEvent::Retry {
+        attempt: 1,
+        message: "overloaded".into(),
+        delay_ms: 1000,
+    }));
+    assert_eq!(app.chats[0].in_progress_count(), 0);
+    assert!(app.chats[0].retry_info.is_some());
+}
+
+#[test_case(auth_retry_enter          ; "bare_enter")]
+#[test_case(auth_retry_type_then_enter ; "typed_text_then_enter")]
+fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
+    let mut app = streaming_app();
+    let answer = register_root_answer(&mut app);
+    app.update(agent_msg(AgentEvent::AuthRequired { ask: answer.key() }));
+    assert_eq!(app.pending_auth.front(), Some(&answer.key()));
+
+    let actions = submit(&mut app);
+    assert!(actions.is_empty());
+    assert!(app.pending_auth.is_empty());
+    assert_eq!(answer.try_recv().unwrap(), "");
+}
+
+#[test]
+fn concurrent_auth_retries_route_distinct_keys_in_order() {
+    let mut app = app_with_subagent_id("sub1");
+    let root = register_root_answer(&mut app);
+    let router = app.answers.as_ref().unwrap();
+    let child_id = app.chats[1].agent_id.unwrap();
+    let child = router.register(child_id);
+    let other_child_ask = router.register(child_id);
+    app.update(subagent_msg(
+        AgentEvent::AuthRequired { ask: child.key() },
+        "sub1",
+        Some("research"),
+    ));
+
+    assert_eq!(app.chats[1].last_message_text(), AUTH_EXPIRED_MSG);
+    assert_eq!(app.chats[0].last_message_text(), AUTH_EXPIRED_MSG);
+    app.update(agent_msg(AgentEvent::AuthRequired { ask: root.key() }));
+    for ask in [child.key(), other_child_ask.key()] {
+        app.update(subagent_msg(
+            AgentEvent::AuthRequired { ask },
+            "sub1",
+            Some("research"),
+        ));
+    }
+
+    for answer in [&child, &root, &other_child_ask] {
+        assert!(app.awaiting_input());
+        assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        assert_eq!(answer.try_recv().unwrap(), "");
+    }
+    assert!(!app.awaiting_input());
+}
+
+#[test]
+fn stale_auth_required_after_cancel_is_dropped() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 2;
+    let answer = register_root_answer(&mut app);
+    let count_before = app.chats[0].message_count();
+    app.update(agent_msg_with_run_id(
+        AgentEvent::AuthRequired { ask: answer.key() },
+        1,
+    ));
+    assert!(app.pending_auth.is_empty());
+    assert_eq!(app.chats[0].message_count(), count_before);
+    assert!(answer.is_empty());
+}
+
+/// Output that mutates a segment already on screen, rather than appending a
+/// new one, still has to be searchable. A `!` shell command does exactly this
+/// and never sets `Status::Streaming`, so the status is no guide to staleness.
+#[test]
+fn search_reaches_output_that_lands_in_an_existing_segment() {
+    const LATE_TEXT: &str = "zzarrived";
+
+    let mut app = test_app();
+    app.run_id = 1;
+    app.update(agent_msg(tool_start("tool-1", "bash")));
+    rendered(&mut app);
+    app.update(Msg::Key(kb::SEARCH.to_key_event()));
+
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        id: "tool-1".into(),
+        tool: "bash".into(),
+        output: ToolOutput::Plain(LATE_TEXT.into()),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+    }))));
+    rendered(&mut app);
+    for c in LATE_TEXT.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+
+    assert!(
+        app.search_modal.current_segment_index().is_some(),
+        "search must see output that landed in a segment opened before it"
+    );
+}
+
+/// The messages that close a turn out land after the status has already left
+/// `Streaming`, so both statuses have to reach a freshly appended segment.
+#[test_case(Status::Streaming ; "mid_turn")]
+#[test_case(Status::Idle      ; "after_the_turn_ended")]
+fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
+    // Nothing else in the transcript holds this string, so a hit can only come
+    // from a corpus rebuilt after the modal opened.
+    const LATE_TEXT: &str = "zzarrived";
+
+    let mut app = test_app();
+    app.status = status;
+    app.update(Msg::Key(kb::SEARCH.to_key_event()));
+
+    app.active_chat().push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        LATE_TEXT.into(),
+    ));
+    rendered(&mut app);
+    for c in LATE_TEXT.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+
+    assert!(
+        app.search_modal.current_segment_index().is_some(),
+        "search must see the message that arrived after the modal opened"
+    );
+}
+
+#[test_case(done(); "stale_done")]
+#[test_case(AgentEvent::ControlError { message: "timeout".into() }; "stale_error")]
+fn stale_terminal_does_not_change_cancelled_turn_projection(event: AgentEvent) {
+    let mut app = streaming_app_with_history();
+    let before = app.session_projection();
+    let old_run_id = app.run_id;
+    cancel_app(&mut app);
+    assert_ne!(app.run_id, old_run_id);
+
+    app.update(agent_msg_with_run_id(event, old_run_id));
+    app.refresh_session_projection();
+    assert!(Arc::ptr_eq(&before, &app.session_projection()));
+    assert_eq!(before.root_history().unwrap().messages.len(), 2);
+}

@@ -1,3 +1,7 @@
+local ToolView = require("makima.tool_view")
+local output_limits = require("makima.output_limits")
+local trim = require("makima.lines").trim
+
 local VALID_FORMATS = { markdown = true, text = true, html = true }
 local DEFAULT_FORMAT = "markdown"
 local SKIP_TAGS = { script = true, style = true, noscript = true }
@@ -57,11 +61,8 @@ local function strip_html(html)
   end
 
   local result = table.concat(out)
-  return result:match("^%s*(.-)%s*$")
+  return trim(result)
 end
-
-local ToolView = require("makima.tool_view")
-local output_limits = require("makima.output_limits")
 
 local opts = makima.api.register_options(output_limits.extend({
   max_response_bytes = {

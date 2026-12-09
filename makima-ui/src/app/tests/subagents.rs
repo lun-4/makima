@@ -1,0 +1,1700 @@
+use super::*;
+use test_case::test_case;
+
+#[test]
+fn main_chat_post_ignores_the_stale_run_filter() {
+    let mut app = test_app();
+    app.update(post_msg(None));
+    assert_last_is_post(&app.chats[0]);
+    assert!(app.session_projection().posts.as_slice().is_empty());
+}
+
+#[test_case(false, false, false, false ; "live_link")]
+#[test_case(true, false, false, false ; "restored_link")]
+#[test_case(false, true, false, false ; "missing_target")]
+#[test_case(false, false, true, false ; "drag_selects_text")]
+#[test_case(false, false, false, true ; "shared_transcript_key")]
+#[test_case(true, true, false, false ; "restored_missing_target")]
+fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared_key: bool) {
+    let mut app = test_app();
+    const LABEL: &str = "reviewer";
+    let info = subagent_info(TASK_ID, LABEL);
+    let agent_id = info.agent_id;
+    if restored {
+        let root = bind_test_session_root(&mut app);
+        register_restored_child(&mut app, agent_id, root, TASK_ID, LABEL);
+    }
+    app.resolve_or_create_chat(&info);
+    if shared_key {
+        app.resolve_or_create_chat(&subagent_info_for_agent(
+            AgentId::generate(),
+            TASK_ID,
+            "other reviewer",
+        ));
+    }
+    let post = Post {
+        text: POST_TEXT.into(),
+        level: PostLevel::Warn,
+        agent: Some(
+            if missing {
+                AgentId::generate()
+            } else {
+                agent_id
+            }
+            .to_string(),
+        ),
+    };
+    if restored {
+        let journal = app.journal().unwrap();
+        journal.record_post(app.session_projection().root_agent_id().unwrap(), post);
+        app.refresh_session_projection();
+        app.reset_ui_chrome();
+        app.restore_display();
+    } else {
+        app.display_post(None, &post);
+    }
+    render_app(&mut app, 100, 40);
+    let area = app.msg_area();
+    let row = (area.y..area.bottom())
+        .find(|&row| app.chats[0].post_agent_at(row, area).is_some())
+        .expect("linked post is visible");
+    let column = area.x;
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+    ));
+    let end_column = if drag { column + 5 } else { column };
+    if drag {
+        app.update(mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            end_column,
+            row,
+        ));
+    }
+    app.update(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        end_column,
+        row,
+    ));
+    assert_eq!(app.active_chat, usize::from(!missing && !drag));
+    if missing {
+        assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_AGENT_CHAT));
+    }
+    if drag {
+        assert!(matches!(
+            app.selection_state,
+            Some(SelectionState::PendingCopy { .. })
+        ));
+    }
+}
+
+#[test]
+fn subagent_post_lands_in_the_child_chat() {
+    let mut app = test_app();
+    app.update(post_msg(Some(subagent_info(TASK_ID, "reviewer"))));
+    let chat_idx = app.chat_index[TASK_ID];
+    assert_ne!(chat_idx, 0);
+    assert_last_is_post(&app.chats[chat_idx]);
+    assert!(app.session_projection().posts.as_slice().is_empty());
+}
+
+/// A visible child's compaction shows the row in the child's chat, as the
+/// root's does.
+#[test]
+fn child_compaction_shows_its_row() {
+    let mut app = test_app();
+    let info = subagent_info(TASK_ID, "reviewer");
+    let compact = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(info.clone()),
+            identity: Some(makima_agent::ActorWorkIdentity::new(
+                info.agent_id,
+                makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                1,
+            )),
+        }))
+    };
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: String::new(),
+        },
+        TASK_ID,
+        Some("reviewer"),
+    ));
+    app.active_chat = app.chat_index[TASK_ID];
+    show_old_conversation(&mut app.chats[app.active_chat]);
+    app.update(compact(compaction_started()));
+    let screen = compaction_screen(&mut app).0;
+    assert!(screen.contains(COMPACTING_ROW), "{screen}");
+
+    app.update(compact(compaction_done(
+        CompactionStatus::Failed,
+        Some(STRATEGY_FAILURE),
+    )));
+    assert_settled_row(
+        &compaction_screen(&mut app).0,
+        CompactionStatus::Failed,
+        STRATEGY_FAILED_ROW,
+    );
+}
+
+#[test]
+fn chat_navigation_actions() {
+    let mut app = streaming_app();
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "sub".into() },
+        TASK_ID,
+        Some("research"),
+    ));
+    assert_eq!(app.chats.len(), 2);
+    assert_eq!(app.active_chat, 0);
+
+    app.run_builtin(BuiltinAction::NextChat);
+    assert_eq!(app.active_chat, 1);
+
+    app.run_builtin(BuiltinAction::NextChat);
+    assert_eq!(app.active_chat, 1);
+
+    app.run_builtin(BuiltinAction::PrevChat);
+    assert_eq!(app.active_chat, 0);
+
+    app.run_builtin(BuiltinAction::PrevChat);
+    assert_eq!(app.active_chat, 0);
+}
+
+#[test]
+fn subagents_get_descriptive_names() {
+    let mut app = streaming_app();
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "a".into() },
+        TASK_ID,
+        Some("first"),
+    ));
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "b".into() },
+        "task2",
+        Some("second"),
+    ));
+    assert_eq!(app.chats.len(), 3);
+    assert_eq!(app.chats[1].name, "first");
+    assert_eq!(app.chats[2].name, "second");
+}
+
+#[test]
+fn spawned_child_first_prompt_is_shown_once() {
+    let mut app = streaming_app();
+    app.update(subagent_msg_with_prompt(
+        AgentEvent::QueueItemConsumed {
+            text: CHILD_PROMPT.into(),
+            images: Vec::new(),
+            mcp_startup_notice: None,
+            already_displayed: false,
+        },
+        TASK_ID,
+        Some("research"),
+        Some(CHILD_PROMPT),
+    ));
+    assert_eq!(app.chats[1].message_count(), 1);
+    assert_eq!(app.chats[1].last_message_role(), Some(&DisplayRole::User));
+    assert_eq!(app.chats[1].last_message_text(), CHILD_PROMPT);
+
+    app.update(subagent_msg_with_prompt(
+        AgentEvent::TextDelta {
+            text: CHILD_REPLY.into(),
+        },
+        TASK_ID,
+        Some("research"),
+        Some(CHILD_PROMPT),
+    ));
+    app.chats[1].flush();
+    assert_eq!(app.chats[1].message_count(), 2);
+    assert_eq!(app.chats[1].last_message_text(), CHILD_REPLY);
+}
+
+#[test]
+fn turn_complete_tracks_cost_and_context_per_chat() {
+    let mut app = app_with_subagent();
+
+    let main_usage = TokenUsage {
+        input: 100,
+        output: 50,
+        ..Default::default()
+    };
+    app.update(agent_msg(turn_complete(main_usage, "test", MAIN_COST)));
+
+    let sub_usage = TokenUsage {
+        input: 200,
+        output: 75,
+        ..Default::default()
+    };
+    app.update(subagent_msg(
+        turn_complete(sub_usage, "test", SUB_COST),
+        TASK_ID,
+        None,
+    ));
+
+    assert_eq!(app.chats[0].cost, MAIN_COST);
+    assert_eq!(app.chats[1].cost, SUB_COST);
+    assert_eq!(app.chats[0].context_size, main_usage.context_tokens());
+    assert_eq!(app.chats[1].context_size, sub_usage.context_tokens());
+}
+
+#[test]
+fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start(TASK_ID, TASK_SPAWN_TOOL_NAME)));
+    app.update(agent_msg(tool_start("task2", TASK_SPAWN_TOOL_NAME)));
+
+    app.update(sub_turn_complete());
+    // The second turn's tokens differ, so a sum or a stale first turn would fail.
+    let last = TokenUsage {
+        input: 42,
+        ..SUB_TOKENS
+    };
+    app.update(subagent_msg(
+        turn_complete(last, "child-model", SUB_COST),
+        TASK_ID,
+        Some(SUBAGENT_NAME),
+    ));
+
+    let expected = last.format_sum_cost(SUB_COST.map(|cost| cost * 2.0));
+    assert_eq!(
+        app.chats[0].tool_turn_usage(TASK_ID),
+        Some(expected.as_str())
+    );
+    assert_eq!(app.chats[0].tool_turn_usage("task2"), None);
+}
+
+#[test_case(false ; "plain_tool_takes_the_parent_turn")]
+#[test_case(true  ; "subagent_stamp_is_not_overwritten")]
+fn parent_turn_flush_stamps_the_last_unstamped_tool(subagent_ran: bool) {
+    let mut app = streaming_app();
+    app.update(agent_msg(turn_complete(
+        MAIN_TOKENS,
+        "main-model",
+        MAIN_COST,
+    )));
+    app.update(agent_msg(tool_start(TASK_ID, TASK_SPAWN_TOOL_NAME)));
+    if subagent_ran {
+        app.update(sub_turn_complete());
+    }
+
+    app.update(agent_msg(tool_results_submitted()));
+
+    let expected = if subagent_ran {
+        sub_usage_text()
+    } else {
+        MAIN_TOKENS.format(MAIN_COST)
+    };
+    assert_eq!(
+        app.chats[0].tool_turn_usage(TASK_ID),
+        Some(expected.as_str())
+    );
+}
+
+#[test]
+fn tool_inside_subagent_chat_gets_its_turn_usage() {
+    const TOOL_ID: &str = "sub_bash";
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start(TASK_ID, TASK_SPAWN_TOOL_NAME)));
+    app.update(subagent_msg(
+        tool_start(TOOL_ID, "bash"),
+        TASK_ID,
+        Some(SUBAGENT_NAME),
+    ));
+    app.update(sub_turn_complete());
+
+    app.update(subagent_msg(
+        tool_results_submitted(),
+        TASK_ID,
+        Some(SUBAGENT_NAME),
+    ));
+
+    assert_eq!(
+        app.chats[1].tool_turn_usage(TOOL_ID),
+        Some(SUB_TOKENS.format(SUB_COST).as_str())
+    );
+}
+
+#[test]
+fn cancel_preserves_descendant_chats_and_indices() {
+    let mut app = app_with_subagent();
+    open_tasks_picker(&mut app);
+    app.update(subagent_msg(
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: "sub_t1".into(),
+            tool: "bash".into(),
+            summary: "running".into(),
+            annotation: None,
+            input: None,
+            raw_input: None,
+            output: None,
+            render_header: None,
+        })),
+        TASK_ID,
+        None,
+    ));
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    app.update(subagent_msg(
+        AgentEvent::LiveToolBuf {
+            id: "sub_t1".into(),
+            body: buf,
+        },
+        "task1",
+        None,
+    ));
+
+    let actions = app.handle_cancel();
+    assert!(matches!(actions.as_slice(), [Action::CancelAgent]));
+    assert!(!app.task_picker.is_open());
+    assert_eq!(app.chats[0].in_progress_count(), 0);
+    assert_eq!(app.chats[1].in_progress_count(), 1);
+    assert!(!app.chats[1].is_finished());
+    assert_eq!(app.chat_index.get(TASK_ID), Some(&1));
+    app.update(subagent_msg(
+        AgentEvent::TextDelta {
+            text: "still running".into(),
+        },
+        TASK_ID,
+        None,
+    ));
+    assert!(!app.chats[1].streaming_text_is_empty());
+}
+
+#[test]
+fn subagent_done_only_in_subagent_chat() {
+    let mut app = app_with_subagent();
+    finish_subagent_task(&mut app, false);
+    assert_ne!(app.chats[0].last_message_role(), Some(&DisplayRole::Done));
+}
+
+#[test_case(|app: &mut App| finish_subagent_task(app, false), DONE_TEXT,      &DisplayRole::Done  ; "task_success")]
+#[test_case(|app: &mut App| finish_subagent_task(app, true),  "result",       &DisplayRole::Error ; "task_failure")]
+fn subagent_terminal_marker(
+    terminate: fn(&mut App),
+    expected_text: &str,
+    expected_role: &DisplayRole,
+) {
+    let mut app = app_with_subagent();
+    terminate(&mut app);
+    assert_eq!(app.chats[1].last_message_text(), expected_text);
+    assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
+}
+
+#[test_case(error_app  as fn(&mut App) ; "error")]
+#[test_case(cancel_app as fn(&mut App) ; "cancel")]
+fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
+    let mut app = app_with_subagent();
+    finish_subagent_task(&mut app, false);
+    let count_before = app.chats[1].message_count();
+    terminate(&mut app);
+    assert_eq!(app.chats[1].message_count(), count_before);
+    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+}
+
+#[test_case(false, DONE_TEXT,  &DisplayRole::Done  ; "batch_subagent_success")]
+#[test_case(true,  "result",   &DisplayRole::Error ; "batch_subagent_failure")]
+fn batch_subagent_done_marker(is_error: bool, expected_text: &str, expected_role: &DisplayRole) {
+    let mut app = app_with_subagent_id("batch1__0");
+    finish_subagent(&mut app, "batch1__0", is_error);
+    assert_eq!(app.chats[1].last_message_text(), expected_text);
+    assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
+}
+
+#[test]
+fn ctrl_x_toggles_tasks_picker() {
+    let mut app = test_app();
+    app.update(Msg::Key(kb::TASKS.to_key_event()));
+    assert!(app.task_picker.is_open());
+    app.update(Msg::Key(kb::TASKS.to_key_event()));
+    assert!(!app.task_picker.is_open());
+}
+
+#[test]
+fn task_age_uses_wall_clock_start() {
+    let now = SystemTime::now();
+    let clock = clock_at(now);
+    let entry = |started_at| TaskEntry {
+        name: "task".into(),
+        finished: Some(true),
+        chat_index: 1,
+        identity: TaskIdentity::Unidentified(1),
+        parent_chat_index: None,
+        depth: 0,
+        snippet: String::new(),
+        context: String::new(),
+        started_at,
+    };
+
+    assert_eq!(
+        entry(Some(now)).age(&clock).map(makima_lua::format_ago),
+        Some("0s".into())
+    );
+    assert_eq!(
+        entry(Some(now - Duration::from_secs(5 * 60)))
+            .age(&clock)
+            .map(makima_lua::format_ago),
+        Some("5m 0s".into())
+    );
+    assert_eq!(
+        entry(Some(now - Duration::from_secs(2 * 60 * 60)))
+            .age(&clock)
+            .map(makima_lua::format_ago),
+        Some("2h 0s".into())
+    );
+    assert_eq!(
+        entry(Some(now - Duration::from_secs(3 * 24 * 60 * 60)))
+            .age(&clock)
+            .map(makima_lua::format_ago),
+        Some("3d 0s".into())
+    );
+    assert_eq!(entry(None).age(&clock), None);
+}
+
+#[test]
+fn task_age_counts_from_turn_admission_across_events() {
+    const OLD_TURN: &str = "CNK1hV6GWoysH3KQMm5wu";
+    let mut app = streaming_app();
+    let agent = AgentId::generate();
+    let old_turn: TurnId = OLD_TURN.parse().unwrap();
+    app.update(turn_delta(agent, old_turn));
+    let chat = app.agent_chat_index[&agent];
+    assert_eq!(app.chats[chat].started_at(), old_turn.created_at());
+
+    app.update(turn_delta(agent, old_turn));
+    assert_eq!(
+        app.chats[chat].started_at(),
+        old_turn.created_at(),
+        "later events of the same turn keep its age"
+    );
+
+    let next_turn = TurnId::generate();
+    app.update(turn_delta(agent, next_turn));
+    assert_eq!(app.chats[chat].started_at(), next_turn.created_at());
+}
+
+#[test]
+fn task_entries_sorted_running_first() {
+    let mut app = app_with_subagent_id("task1");
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "y".into() },
+        "task2",
+        Some("build"),
+    ));
+    finish_subagent(&mut app, "task1", false);
+
+    let entries = app.task_entries();
+    assert_eq!(entries[0].chat_index, 0, "main chat stays first");
+    assert!(
+        !entries[1].is_finished(),
+        "running subagent before finished"
+    );
+    assert!(entries[1].is_spinning());
+    assert!(entries[2].is_finished(), "finished subagent last");
+}
+
+#[test]
+fn task_entries_sort_alive_then_most_recent() {
+    let mut app = app_with_subagent_id("task1");
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "y".into() },
+        "task2",
+        Some("build"),
+    ));
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "z".into() },
+        "task3",
+        Some("test"),
+    ));
+
+    finish_subagent(&mut app, "task3", false);
+
+    let entries = app.task_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.chat_index)
+            .collect::<Vec<_>>(),
+        vec![0, 2, 1, 3]
+    );
+}
+
+#[test]
+fn task_entry_shows_context_and_age() {
+    let mut app = app_with_subagent();
+    app.chats[1].context_size = 5000;
+    let entries = app.task_entries();
+
+    let clock = clock_at(SystemTime::now());
+    let sub = entries.iter().find(|e| e.chat_index == 1).unwrap();
+    assert_eq!(sub.context_str(), Some("5.0k"));
+    assert!(sub.age(&clock).is_some());
+
+    let main = &entries[0];
+    assert_eq!(main.context_str(), None);
+    assert_eq!(main.age(&clock), None);
+}
+
+#[test]
+fn finished_subagent_entry_is_finished_flag() {
+    let mut app = app_with_subagent();
+    let entries = app.task_entries();
+    assert!(!entries[0].is_finished(), "main chat is not finished");
+    assert!(
+        !entries[1].is_finished(),
+        "running subagent is not finished"
+    );
+
+    finish_subagent_task(&mut app, false);
+    let done_entries = app.task_entries();
+    let done = done_entries.iter().find(|e| e.chat_index == 1).unwrap();
+    assert!(done.is_finished());
+}
+
+#[test]
+fn focused_running_subagent_draws_status_bar_spinner_while_main_is_idle() {
+    let mut app = app_with_subagent();
+    app.status = Status::Idle;
+    app.active_chat = 1;
+    assert!(!app.chats[1].is_finished());
+    assert!(
+        app.cadence().moves(),
+        "the footer spinner must keep repainting"
+    );
+
+    let rows = rendered_rows(&mut app, 80, 24);
+    let status = rows.last().expect("status row");
+    assert!(
+        status.chars().any(|ch| SPINNER_GLYPHS.contains(ch)),
+        "focused running subagent must animate the status bar: {status}"
+    );
+}
+
+#[test]
+fn top_bar_shows_active_chat_running_count_and_cwd() {
+    let mut app = app_with_subagent_id("task1");
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "y".into() },
+        "task2",
+        Some("build"),
+    ));
+    finish_subagent(&mut app, "task2", false);
+
+    let bar_h = app.top_bar_rect(Rect::new(0, 0, 120, 24)).height;
+    let rows = rendered_rows(&mut app, 120, 24);
+    let bar: String = rows
+        .iter()
+        .take(bar_h as usize)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Active chat badge for the main chat.
+    assert!(bar.contains("[Main]"), "active badge: {bar}");
+    // One running subagent besides the main chat.
+    assert!(bar.contains("1 tasks"), "running count: {bar}");
+    assert!(bar.contains(kb::TASKS.label), "ctrl-x hint: {bar}");
+    // The right side may truncate the cwd, but the branch should remain visible.
+    let branch = app
+        .status_bar
+        .cwd_branch()
+        .rsplit_once(':')
+        .map_or_else(|| app.status_bar.cwd_branch(), |(_, branch)| branch);
+    assert!(bar.contains(branch), "branch shown: {bar}");
+    // No per-subagent rows in the bar.
+    assert!(!bar.contains("research"), "no name rows: {bar}");
+
+    // A second running subagent bumps the count.
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "z".into() },
+        "task3",
+        Some("third"),
+    ));
+    let rows = rendered_area(&mut app);
+    let bar: String = rows
+        .iter()
+        .take(bar_h as usize)
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(bar.contains("2 tasks"), "two running: {bar}");
+}
+
+#[test]
+fn top_bar_shows_task_hint_when_no_subagents_are_running() {
+    let mut app = test_app();
+    let rows = rendered_area(&mut app);
+    let bar: String = rows.first().map(|s| s.as_str()).unwrap_or("").to_string();
+    assert!(bar.contains("[Main]"), "badge always present: {bar}");
+    assert!(
+        bar.contains("to see tasks"),
+        "task hint always present: {bar}"
+    );
+    assert!(bar.contains(kb::TASKS.label), "ctrl-x hint: {bar}");
+}
+
+#[test]
+fn top_bar_shows_subagent_badge_when_tabbed_into_subagent() {
+    let mut app = app_with_subagent();
+    app.active_chat = 1;
+    let rows = rendered_area(&mut app);
+    let bar: String = rows.first().map(|s| s.as_str()).unwrap_or("").to_string();
+    assert!(bar.contains("↳"), "subagent badge: {bar}");
+    assert!(bar.contains("research"), "subagent name: {bar}");
+    // The task hint includes all non-main subagents, including the active one.
+    assert!(bar.contains("1 tasks"), "running count: {bar}");
+}
+
+#[test]
+fn top_bar_hint_excludes_finished_subagents() {
+    let mut app = app_with_subagent_id("task1");
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: "y".into() },
+        "task2",
+        Some("build"),
+    ));
+    finish_subagent(&mut app, "task1", false);
+    // task2 still running, task1 finished: from Main, one more running.
+    let rows = rendered_area(&mut app);
+    let bar: String = rows.first().map(|s| s.as_str()).unwrap_or("").to_string();
+    assert!(bar.contains("1 tasks"), "only running counted: {bar}");
+}
+
+#[test_case(false, false; "parent_first")]
+#[test_case(true, false; "parent_arrives_late")]
+#[test_case(true, true; "parent_arrives_late_filtered")]
+fn task_entries_preserve_hierarchy_with_unknown_ancestry(
+    parent_arrives_late: bool,
+    filtered: bool,
+) {
+    let mut app = app_with_subagent_id("unknown");
+    let root = app.chats[0].agent_id.unwrap();
+    let child = AgentId::generate();
+    let grandchild = AgentId::generate();
+    if parent_arrives_late {
+        add_picker_agent(&mut app, grandchild, child, "grandchild");
+        let entries = app.task_entries();
+        let orphan = entries
+            .iter()
+            .find(|entry| entry.name == "grandchild")
+            .unwrap();
+        assert_eq!(orphan.depth(), 0);
+        app.open_tasks();
+        if filtered {
+            app.task_picker.handle_paste("grandchild");
+        }
+        app.task_picker
+            .select_item_by(|entry| entry.name == "grandchild");
+    }
+    add_picker_agent(&mut app, child, root, "child");
+    if !parent_arrives_late {
+        add_picker_agent(&mut app, grandchild, child, "grandchild");
+    }
+    let child_index = app.agent_chat_index[&child];
+    app.chats[child_index].mark_finished(DisplayRole::Assistant, DONE_TEXT);
+    add_picker_agent(&mut app, AgentId::generate(), root, "sibling");
+
+    let entries = app.task_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.depth()))
+            .collect::<Vec<_>>(),
+        [
+            ("Main", 0),
+            ("sibling", 1),
+            ("child", 1),
+            ("grandchild", 2),
+            ("research", 0)
+        ]
+    );
+    assert_eq!(app.chats[child_index].parent_agent_id, Some(root));
+    if parent_arrives_late {
+        let selected = app.task_picker.selected_item().unwrap();
+        assert_eq!(selected.name, "grandchild");
+        assert_eq!(selected.depth(), 2);
+    }
+}
+
+/// Tool output streams into a subagent's chat while the parent chat is the one
+/// on screen. Draining only the active chat would lose it, and the task picker
+/// and a later switch would show nothing.
+#[test]
+fn tick_drains_live_bufs_of_background_chats() {
+    let mut app = test_app();
+    app.run_id = 1;
+    app.update(agent_msg(tool_start(TASK_ID, TASK_SPAWN_TOOL_NAME)));
+    app.update(subagent_msg(tool_start(SUB_TOOL_ID, "bash"), TASK_ID, None));
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    app.update(subagent_msg(
+        AgentEvent::LiveToolBuf {
+            id: SUB_TOOL_ID.into(),
+            body: Arc::clone(&buf),
+        },
+        TASK_ID,
+        None,
+    ));
+    assert_eq!(app.active_chat, 0, "the subagent's chat is the hidden one");
+
+    assert_owes_one_frame(&mut app, || {
+        buf.append(makima_agent::SnapshotLine::plain(TOOL_OUTPUT_LINE.into()));
+    });
+}
+
+#[test]
+fn retry_clears_subagent_in_progress_tools() {
+    let mut app = streaming_app();
+    app.update(subagent_msg(
+        AgentEvent::ToolPending {
+            id: "st1".into(),
+            name: "bash".into(),
+        },
+        TASK_ID,
+        Some("research"),
+    ));
+    assert_eq!(app.chats.len(), 2);
+    assert_eq!(app.chats[1].in_progress_count(), 1);
+
+    app.update(subagent_msg(
+        AgentEvent::Retry {
+            attempt: 1,
+            message: "overloaded".into(),
+            delay_ms: 1000,
+        },
+        TASK_ID,
+        Some("research"),
+    ));
+    assert_eq!(app.chats[1].in_progress_count(), 0);
+    assert!(app.chats[0].retry_info.is_none());
+}
+
+#[test]
+fn root_cancel_preserves_subagent_auth_retry() {
+    let mut app = app_with_subagent_id("sub1");
+    let root = register_root_answer(&mut app);
+    let answer = app
+        .answers
+        .as_ref()
+        .unwrap()
+        .register(app.chats[1].agent_id.unwrap());
+    app.update(agent_msg(AgentEvent::AuthRequired { ask: root.key() }));
+    app.update(subagent_msg(
+        AgentEvent::AuthRequired { ask: answer.key() },
+        "sub1",
+        Some("research"),
+    ));
+    assert_eq!(app.pending_auth.len(), 2);
+
+    cancel_app(&mut app);
+
+    assert_eq!(app.pending_auth.front(), Some(&answer.key()));
+    auth_retry_enter(&mut app);
+    assert_eq!(answer.try_recv().unwrap(), "");
+    assert!(root.is_empty());
+    assert!(app.pending_auth.is_empty());
+}
+
+#[test]
+fn expired_subagent_auth_retry_does_not_fall_back() {
+    let mut app = app_with_subagent_id("sub1");
+    let root = register_root_answer(&mut app);
+    let router = app.answers.as_ref().unwrap();
+    let child_id = app.chats[1].agent_id.unwrap();
+    let expired = router.register(child_id);
+    let next = router.register(child_id);
+    app.update(subagent_msg(
+        AgentEvent::AuthRequired { ask: expired.key() },
+        "sub1",
+        Some("research"),
+    ));
+    assert_eq!(app.pending_auth.front(), Some(&expired.key()));
+    drop(expired);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.pending_auth.is_empty());
+    assert!(root.is_empty());
+    assert!(next.is_empty());
+}
+
+#[test]
+fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
+    let mut app = streaming_app_with_history();
+    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+        id: "task1".into(),
+        tool: TASK_SPAWN_TOOL_NAME.into(),
+        summary: "research".into(),
+        annotation: None,
+        input: None,
+        raw_input: None,
+        output: None,
+        render_header: None,
+    }))));
+    app.update(subagent_msg(
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: "child-tool".into(),
+            tool: "read".into(),
+            summary: "reading".into(),
+            annotation: None,
+            input: None,
+            raw_input: None,
+            output: None,
+            render_header: None,
+        })),
+        "task1",
+        Some("research"),
+    ));
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    app.update(subagent_msg(
+        AgentEvent::LiveToolBuf {
+            id: "child-tool".into(),
+            body: buf,
+        },
+        "task1",
+        None,
+    ));
+
+    app.update(done_event());
+
+    assert!(!app.chats[1].is_finished());
+    assert_eq!(app.chats[0].in_progress_count(), 0);
+    assert_eq!(app.chats[1].in_progress_count(), 1);
+    assert!(
+        app.chats[0]
+            .last_message_text()
+            .contains(MISSING_TOOL_COMPLETION)
+    );
+    assert_eq!(
+        app.session_projection()
+            .root_history()
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
+    assert!(app.session_projection().tool_outputs.is_empty());
+    assert_eq!(app.chat_index.get("task1"), Some(&1));
+}
+
+#[test]
+fn parent_error_preserves_running_and_completed_children() {
+    let mut app = streaming_app_with_history();
+    app.update(subagent_msg_with_model(
+        AgentEvent::TextDelta { text: "one".into() },
+        "task1",
+        "first",
+        "model-a",
+    ));
+    finish_subagent(&mut app, "task1", false);
+    app.update(subagent_msg_with_model(
+        AgentEvent::TextDelta { text: "two".into() },
+        "task2",
+        "second",
+        "model-b",
+    ));
+    app.update(subagent_msg_with_model(
+        AgentEvent::TextDelta {
+            text: "three".into(),
+        },
+        "task3",
+        "third",
+        "model-c",
+    ));
+    finish_subagent(&mut app, "task3", false);
+    open_tasks_picker(&mut app);
+
+    app.update(agent_msg(AgentEvent::ControlError {
+        message: "boom".into(),
+    }));
+
+    assert!(app.task_picker.is_open());
+    let running = app
+        .task_picker
+        .items()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.chat_index == 2)
+        .unwrap();
+    assert_eq!(running.finished, Some(false));
+    for (index, (id, model, finished)) in [
+        ("task1", "model-a", true),
+        ("task2", "model-b", false),
+        ("task3", "model-c", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chat_index = index + 1;
+        assert_eq!(app.chat_index.get(id), Some(&chat_index));
+        assert_eq!(app.chats[chat_index].model_id.as_deref(), Some(model));
+        assert_eq!(app.chats[chat_index].is_finished(), finished);
+    }
+}
+
+#[test]
+fn child_mcp_command_preserves_full_input_while_root_busy() {
+    let (mut app, rx) = app_with_subagent_actor(TASK_ID);
+    let child = app.selected_agent_id().unwrap();
+    app.queue_and_notify(queued_msg("root pending"));
+    let producer = app
+        .command_runtime
+        .registry
+        .create_producer(makima_commands::ProducerPrecedence::Plugin);
+    producer
+        .replace(vec![makima_commands::Registration {
+            spec: makima_commands::CommandSpec {
+                name: Arc::from("/fixture-review"),
+                aliases: Arc::from([]),
+                arguments: test_command_arguments(Some(1), false),
+                docs: makima_commands::CommandDocs {
+                    summary: Arc::from("MCP prompt fixture"),
+                    argument_hint: None,
+                },
+                required_capabilities: Default::default(),
+            },
+            behavior: Arc::new(PromptTurnBehavior),
+            argument_completions: vec![None],
+        }])
+        .unwrap();
+    app.handle_submit(Submission {
+        text: "/fixture-review subject".into(),
+        images: vec![ImageSource::new(
+            ImageMediaType::Png,
+            Arc::from(TEST_IMAGE_DATA),
+        )],
+    });
+    assert!(app.execute_pending_commands().is_empty());
+    let input = received_input(&rx);
+    assert_eq!(input.images.len(), 1);
+    assert_eq!(input.images[0].data.as_ref(), TEST_IMAGE_DATA);
+    assert_eq!(
+        input.prompt.as_ref().unwrap().qualified_name,
+        "fixture/review"
+    );
+    assert_eq!(
+        input
+            .prompt
+            .as_ref()
+            .unwrap()
+            .arguments
+            .get("subject")
+            .map(String::as_str),
+        Some("subject")
+    );
+    assert_eq!(app.selected_agent_id(), Some(child));
+    assert_eq!(app.status, Status::Streaming);
+    assert_eq!(app.queue.root_text_messages(), ["root pending"]);
+}
+
+/// A double Escape stops a standalone `/compact` running in an idle chat.
+#[test]
+fn escape_cancels_standalone_compaction() {
+    let (started_tx, started) = flume::bounded(1);
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CompactingBackend(started_tx)) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    let actor = root.actor().unwrap();
+    let mut app = app_with_root(root);
+    let compaction = actor
+        .push_compact(actor.reserve_presentation(app.run_id), None)
+        .unwrap();
+    started.recv_timeout(SETTLE_TIMEOUT).unwrap();
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let (settled_tx, settled) = flume::bounded(1);
+    smol::spawn(async move { settled_tx.send(compaction.wait().await) }).detach();
+    assert_eq!(
+        settled.recv_timeout(SETTLE_TIMEOUT).unwrap(),
+        CompactionOutcome::Cancelled
+    );
+}
+
+#[test]
+fn duplicate_child_labels_route_by_agent_id() {
+    let mut app = streaming_app();
+    let (first, first_rx) = spawn_input_child(&mut app, "duplicate", "first");
+    let (second, second_rx) = spawn_input_child(&mut app, "duplicate", "second");
+    let first_index = app.agent_chat_index[&first.id()];
+    let second_index = app.agent_chat_index[&second.id()];
+    assert_ne!(first_index, second_index);
+    app.active_chat = second_index;
+    bind_actor_target(&app, second.clone());
+    assert!(matches!(
+        app.submit_prompt(queued_msg("continue")),
+        SubmitOutcome::Queued
+    ));
+    assert_eq!(received_input(&second_rx).message, "continue");
+    assert!(first_rx.try_recv().is_err());
+    app.handle_cancel();
+    assert!(first.validate_live().is_ok());
+    assert!(second.validate_live().is_ok());
+}
+
+#[test]
+fn tasks_selection_routes_keyboard_submission_to_child() {
+    const INPUT: &str = "continue child work";
+    let mut app = streaming_app();
+    let (target, input_rx) = spawn_input_child(&mut app, TASK_ID, "research");
+    app.update(Msg::Key(kb::TASKS.to_key_event()));
+    app.update(Msg::Key(key(KeyCode::Down)));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.selected_agent_id(), Some(target.id()));
+    bind_actor_target(&app, target);
+    for character in INPUT.chars() {
+        assert!(
+            app.update(Msg::Key(key(KeyCode::Char(character))))
+                .is_empty()
+        );
+    }
+    assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+    assert_eq!(received_input(&input_rx).message, INPUT);
+    assert!(app.queue.root_text_messages().is_empty());
+}
+
+#[test]
+fn submit_in_subagent_chat_routes_to_subagent_queue() {
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    let outcome = app.submit_prompt(queued_msg("do more"));
+    assert!(matches!(outcome, SubmitOutcome::Queued));
+    assert_eq!(
+        received_input(&input_rx).message,
+        "do more",
+        "message must go to the subagent queue"
+    );
+    assert_ne!(app.chats[1].last_message_text(), "do more");
+    assert!(app.queue.text_messages().is_empty());
+}
+
+#[test_case(false; "main")]
+#[test_case(true; "child")]
+fn shared_submission_preserves_images(child: bool) {
+    const IMAGE_BYTES: usize = 300 * 1024;
+    let (mut app, input_rx) = if child {
+        app_with_subagent_actor(TASK_ID)
+    } else {
+        let (tx, rx) = flume::unbounded();
+        let root = smol::block_on(
+            AgentManagerHandle::new(Default::default())
+                .unwrap()
+                .create_root_with_config(None, Vec::new(), None, |_| {
+                    Ok::<_, String>(
+                        Box::new(FocusedInputBackend(tx)) as Box<dyn makima_agent::ActorBackend>
+                    )
+                }),
+        )
+        .unwrap();
+        (app_with_root(root), rx)
+    };
+    let data: Arc<str> = Arc::from("A".repeat(IMAGE_BYTES));
+    let mut msg = queued_msg("hi");
+    msg.images
+        .push(ImageSource::new(ImageMediaType::Png, Arc::clone(&data)));
+    let outcome = app.submit_prompt(msg);
+    if child {
+        assert!(matches!(outcome, SubmitOutcome::Queued));
+    } else {
+        assert!(matches!(outcome, SubmitOutcome::Started(_)));
+    }
+    let input = received_input(&input_rx);
+    assert_eq!(input.images.len(), 1);
+    assert_eq!(input.images[0].data, data);
+}
+
+#[test]
+fn submit_after_subagent_completion_routes_to_reusable_child() {
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    let agent_id = app.chats[app.active_chat].agent_id.unwrap();
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::TurnOutcome(TurnOutcome::completed(
+            agent_id,
+            TurnId::generate(),
+            TokenUsage::default(),
+            1,
+            DoneReason::EndTurn,
+        )),
+        subagent: Some(subagent_info_for_agent(agent_id, TASK_ID, "research")),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert!(app.chats[app.active_chat].is_finished());
+    assert!(matches!(
+        app.submit_prompt(queued_msg("continue")),
+        SubmitOutcome::Queued
+    ));
+    assert_eq!(received_input(&input_rx).message, "continue");
+}
+
+#[test]
+fn dormant_child_submission_requests_wake() {
+    const INPUT: &str = "wake child";
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let target = app.focused_input_target().unwrap();
+    let manager = target.manager();
+    app.root_agent = Some(manager.root().unwrap());
+    manager
+        .detach_incarnation(&target.incarnation().unwrap())
+        .unwrap();
+
+    let actions = app.handle_submit(Submission {
+        text: INPUT.into(),
+        images: Vec::new(),
+    });
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::WakeForInput { target: waking, submission }]
+            if waking.id() == target.id() && submission.text == INPUT
+    ));
+}
+
+#[test]
+fn subagent_closed_marks_despawned_and_rejects_input() {
+    const LATE_FAILURE: &str = "late failure";
+
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let chat_idx = app.active_chat;
+    let agent_id = app.chats[chat_idx].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    app.open_tasks();
+    assert!(!app.active_subagent_closed());
+    assert!(app.task_picker.item(chat_idx).unwrap().is_spinning());
+    close_input_child(&mut app, &info);
+    assert!(app.active_subagent_closed());
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info.clone()),
+        identity: Some(work_identity(1)),
+    })));
+    assert!(app.active_subagent_closed());
+    assert!(app.chats[chat_idx].is_finished());
+    assert!(app.task_picker.item(chat_idx).unwrap().is_finished());
+    assert!(!app.task_picker.item(chat_idx).unwrap().is_spinning());
+    assert_eq!(app.chats[chat_idx].last_message_text(), CANCELLED_TEXT);
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::TurnOutcome(TurnOutcome::failed(
+            agent_id,
+            TurnId::generate(),
+            TokenUsage::default(),
+            1,
+            TurnFailure {
+                kind: TurnFailureKind::Provider,
+                diagnostic: LATE_FAILURE.into(),
+                user_message: LATE_FAILURE.into(),
+                retryable: false,
+            },
+        )),
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+    assert!(app.chats[chat_idx].is_finished());
+    assert_eq!(app.chats[chat_idx].last_message_text(), CANCELLED_TEXT);
+
+    match app.submit_prompt(queued_msg("poke")) {
+        SubmitOutcome::Rejected(e) => assert_eq!(e, crate::app::queue::NO_SUBAGENT_ERR),
+        _ => panic!("closed subagent must reject, not start a main turn"),
+    }
+    assert!(
+        app.queue.text_messages().is_empty(),
+        "nothing may reach the main queue"
+    );
+}
+
+#[test_case(false; "active_child_permission")]
+#[test_case(true; "deferred_child_permission")]
+fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let child_id = app.chats[app.active_chat].agent_id.unwrap();
+    let info = subagent_info_for_agent(child_id, TASK_ID, "research");
+    let root = register_root_answer(&mut app);
+    let router = app.answers.as_ref().unwrap();
+    let child = router.register(child_id);
+    let auth = router.register(child_id);
+
+    if deferred {
+        app.last_input = Some(Instant::now());
+    }
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: permission_request_event(child.key()),
+        subagent: Some(info.clone()),
+        identity: Some(work_identity(1)),
+    })));
+    app.pending_auth.push_back(auth.key());
+    app.update(agent_msg(permission_request_event(root.key())));
+    if deferred {
+        assert_eq!(app.input_queue.len(), 2);
+        assert!(!app.permission_prompt.is_open());
+        app.last_input = None;
+    } else {
+        assert_eq!(app.permission_prompt.answer_key(), Some(&child.key()));
+        assert_eq!(app.input_queue.len(), 1);
+    }
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert!(app.permission_active());
+    assert_eq!(app.permission_prompt.answer_key(), Some(&root.key()));
+    assert!(app.input_queue.is_empty());
+    assert!(app.pending_auth.is_empty());
+
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert!(!app.permission_active());
+    assert_eq!(
+        root.try_recv().unwrap(),
+        PermissionAnswer::AllowOnce.encode()
+    );
+    assert!(child.is_empty());
+    assert!(auth.is_empty());
+}
+
+#[test_case(false, DONE_TEXT, &DisplayRole::Done ; "completed")]
+#[test_case(true, "failed", &DisplayRole::Error ; "failed")]
+fn subagent_closed_preserves_terminal_status(
+    failed: bool,
+    expected_text: &str,
+    expected_role: &DisplayRole,
+) {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let chat_idx = app.active_chat;
+    let agent_id = app.chats[chat_idx].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    if failed {
+        app.chats[chat_idx].mark_failed(expected_text);
+    } else {
+        app.chats[chat_idx].mark_finished(DisplayRole::Done, expected_text);
+    }
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert!(app.chats[chat_idx].is_finished());
+    assert_eq!(app.chats[chat_idx].last_message_text(), expected_text);
+    assert_eq!(app.chats[chat_idx].last_message_role(), Some(expected_role));
+}
+
+#[test]
+fn final_history_after_subagent_closed_leaves_chat_closed() {
+    const FINAL_REPLY: &str = "final reply";
+
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let chat_idx = app.active_chat;
+    let chat_count = app.chats.len();
+    let agent_id = app.chats[chat_idx].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    let messages = vec![Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: FINAL_REPLY.into(),
+        }],
+        ..Default::default()
+    }];
+    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+
+    close_input_child(&mut app, &info);
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info.clone()),
+        identity: Some(work_identity(1)),
+    })));
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentHistory {
+            history_epoch: 0,
+            conversation_id: None,
+            tool_use_id: TASK_ID.into(),
+            messages,
+        },
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert!(
+        !app.session_fixture()
+            .subagent_messages()
+            .contains_key(TASK_ID)
+    );
+    assert_eq!(app.chats.len(), chat_count);
+    assert_eq!(app.agent_chat_index.get(&agent_id), Some(&chat_idx));
+    assert!(app.chats[chat_idx].is_finished());
+    assert!(app.active_subagent_closed());
+    assert!(app.queue.text_messages().is_empty());
+}
+
+#[test]
+fn turn_complete_after_subagent_closed_only_updates_chat_cost() {
+    const MODEL: &str = "delayed-model";
+    const COST: f64 = 0.125;
+
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let chat_idx = app.active_chat;
+    let chat_count = app.chats.len();
+    let agent_id = app.chats[chat_idx].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    let usage = TokenUsage {
+        input: 100,
+        output: 25,
+        cache_creation: 10,
+        cache_read: 5,
+    };
+    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+
+    close_input_child(&mut app, &info);
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info.clone()),
+        identity: Some(work_identity(1)),
+    })));
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: turn_complete(usage, MODEL, Some(COST)),
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert_eq!(app.chats[chat_idx].cost, Some(COST));
+    assert_eq!(app.chats[chat_idx].context_size, 0);
+    assert_eq!(app.chats.len(), chat_count);
+    assert!(app.chats[chat_idx].is_finished());
+    assert!(app.active_subagent_closed());
+    assert!(app.queue.text_messages().is_empty());
+}
+
+#[test]
+fn turn_complete_after_root_cancel_preserves_child() {
+    const MODEL: &str = "cancelled-child-model";
+    const COST: f64 = 0.25;
+
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let chat_idx = app.active_chat;
+    let agent_id = app.chats[chat_idx].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    let usage = TokenUsage {
+        input: 80,
+        output: 20,
+        cache_creation: 4,
+        cache_read: 2,
+    };
+
+    app.active_chat = 0;
+    app.handle_cancel();
+    assert!(app.agent_chat_index.contains_key(&agent_id));
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: turn_complete(usage, MODEL, Some(COST)),
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert_eq!(app.chats[chat_idx].cost, Some(COST));
+    assert!(app.agent_chat_index.contains_key(&agent_id));
+    assert!(!app.chats[chat_idx].is_finished());
+    assert!(app.queue.text_messages().is_empty());
+}
+
+#[test_case(false; "root_history_change")]
+#[test_case(true; "child_history_change")]
+fn history_change_does_not_rewrite_stored_child_history(child: bool) {
+    const REPLACEMENT: &str = "replacement prompt";
+    let mut app = test_app();
+    let root = bind_test_session_root(&mut app);
+    if !child {
+        app.restore_display();
+    }
+    let child_id = AgentId::generate();
+    register_restored_child(&mut app, child_id, root, TASK_ID, "research");
+    let original = HistorySnapshot::new(vec![Message::user(TASK_ID.into())]);
+    commit_fixture_history(&mut app, child_id, original.clone());
+    if child {
+        app.restore_display();
+    }
+    let change = HistorySnapshot::new(vec![Message::user(REPLACEMENT.into())]);
+    app.apply_history_change(HistoryChange {
+        agent_id: if child { child_id } else { root },
+        epoch: change.epoch,
+        messages: change.messages,
+        draft: Message::user(String::new()),
+    });
+
+    assert_eq!(
+        app.chats[usize::from(child)].last_message_text(),
+        REPLACEMENT
+    );
+    let projection = app.session_projection();
+    let stored = projection.histories.get(&child_id).unwrap();
+    assert_eq!(stored.epoch, original.epoch);
+    assert_eq!(stored.ids, original.ids);
+    assert_eq!(stored.messages, original.messages);
+}
+
+#[test]
+fn progress_after_subagent_closed_does_not_reopen_chat() {
+    const LATE_PROGRESS: &str = "late progress";
+
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let chat_idx = app.active_chat;
+    let agent_id = app.chats[chat_idx].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+
+    close_input_child(&mut app, &info);
+    for event in [
+        AgentEvent::SubagentClosed,
+        AgentEvent::TextDelta {
+            text: LATE_PROGRESS.into(),
+        },
+    ] {
+        app.update(Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(info.clone()),
+            identity: Some(work_identity(1)),
+        })));
+    }
+
+    app.chats[chat_idx].flush();
+    assert!(app.chats[chat_idx].is_finished());
+    assert_eq!(app.chats[chat_idx].last_message_text(), DONE_TEXT);
+
+    app.update(post_msg(Some(info)));
+    assert_last_is_post(&app.chats[chat_idx]);
+    assert!(app.chats[chat_idx].is_finished());
+}
+
+#[test]
+fn delayed_subagent_closed_after_root_cancel_does_not_recreate_chat() {
+    const IN_PROGRESS: &str = "in progress";
+
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let agent_id = app.chats[app.active_chat].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::TextDelta {
+            text: IN_PROGRESS.into(),
+        },
+        subagent: Some(info.clone()),
+        identity: Some(work_identity(1)),
+    })));
+    assert!(!app.chats[app.active_chat].is_finished());
+
+    close_input_child(&mut app, &info);
+    let child_index = app.active_chat;
+    app.active_chat = 0;
+    app.handle_cancel();
+    assert!(!app.chats[child_index].is_finished());
+    assert_eq!(app.agent_chat_index.get(&agent_id), Some(&child_index));
+    let chat_count = app.chats.len();
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert_eq!(app.chats.len(), chat_count);
+    assert_eq!(app.agent_chat_index.get(&agent_id), Some(&child_index));
+    assert!(app.chats[child_index].is_finished());
+    assert!(app.agent_closed(agent_id));
+}
+
+#[test]
+fn subagent_closed_prunes_only_its_presentation_state() {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let agent_id = app.chats[app.active_chat].agent_id.unwrap();
+    let other_agent_id = AgentId::generate();
+    let turn_id = TurnId::generate();
+    let other_turn_id = TurnId::generate();
+    app.stamped_subagent_outcomes.insert((agent_id, turn_id));
+    app.stamped_subagent_outcomes
+        .insert((other_agent_id, other_turn_id));
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentClosed,
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert!(
+        !app.stamped_subagent_outcomes
+            .iter()
+            .any(|(stamped_agent_id, _)| *stamped_agent_id == agent_id)
+    );
+    assert!(
+        app.stamped_subagent_outcomes
+            .contains(&(other_agent_id, other_turn_id))
+    );
+}
+
+#[test]
+fn typing_in_subagent_chat_edits_input_and_submits_to_subagent() {
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    // Typing reaches the shared input box on a focused subagent tab.
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+    app.update(Msg::Key(key(KeyCode::Char('i'))));
+    assert_eq!(app.input_box.buffer.value(), "hi");
+    // Enter submits to the subagent's driver queue, not the main agent.
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(received_input(&input_rx).message, "hi");
+}
+
+#[test]
+fn paste_in_subagent_chat_edits_input_and_submits_to_subagent() {
+    const PASTED: &str = "first\nsecond";
+
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    app.update(Msg::Paste("first\r\nsecond".into()));
+    assert_eq!(app.input_box.buffer.value(), PASTED);
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(received_input(&input_rx).message, PASTED);
+    assert!(app.chats[0].message_count() == 0);
+}
+
+#[test]
+fn grandchild_history_is_visible_but_not_promoted_to_root() {
+    let mut app = streaming_app();
+    let parent_id = AgentId::generate();
+    let grandchild_id = AgentId::generate();
+    let mut grandchild = subagent_info_for_agent(grandchild_id, "grandchild-task", "grandchild");
+    grandchild.parent_agent_id = Some(parent_id);
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::SubagentHistory {
+            history_epoch: 0,
+            conversation_id: None,
+            tool_use_id: "grandchild-task".into(),
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "nested answer".into(),
+                }],
+                ..Default::default()
+            }],
+        },
+        subagent: Some(grandchild),
+        identity: Some(work_identity(1)),
+    })));
+
+    assert_eq!(
+        app.chats.len(),
+        2,
+        "grandchild remains visible as a flat row"
+    );
+    assert!(app.queue.text_messages().is_empty());
+}
+
+#[test]
+fn task_picker_rows_show_snippet() {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let info = subagent_info_for_agent(app.selected_agent_id().unwrap(), TASK_ID, "research");
+    app.update(Msg::Agent(Box::new(Envelope {
+        event: AgentEvent::TextDelta {
+            text: "progress line".into(),
+        },
+        subagent: Some(info),
+        identity: Some(work_identity(1)),
+    })));
+    app.chats[1].flush();
+    app.open_tasks();
+    let entry = app.task_picker.item(1).expect("subagent row");
+    assert!(
+        entry.snippet.contains("progress line"),
+        "snippet: {}",
+        entry.snippet
+    );
+}
+
+#[test]
+fn turn_complete_emits_bell() {
+    let mut app = streaming_app();
+    let actions = app.update(done_event());
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::Bell)),
+        "default config should bell on turn complete"
+    );
+}
+
+#[test]
+fn turn_complete_bell_disabled() {
+    let mut app = test_app();
+    app.ui_config.bell.turn_complete = false;
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let actions = app.update(done_event());
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Bell)),
+        "disabled turn_complete should not bell"
+    );
+}
+
+#[test]
+fn permission_request_emits_bell() {
+    let mut app = streaming_app();
+    let answer = register_root_answer(&mut app);
+    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    assert!(
+        actions.iter().all(|a| !matches!(a, Action::Bell)),
+        "bell is routed via pending_bell, not Action::Bell"
+    );
+    assert!(
+        app.take_pending_bell(),
+        "default config should bell on permission request"
+    );
+}
+
+#[test]
+fn permission_request_bell_disabled() {
+    let mut app = test_app();
+    app.ui_config.bell.permission = false;
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let answer = register_root_answer(&mut app);
+    let actions = app.update(agent_msg(permission_request_event(answer.key())));
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Bell)),
+        "disabled permission should not bell"
+    );
+    assert!(
+        !app.take_pending_bell(),
+        "disabled permission sets no pending bell"
+    );
+}
+
+#[test]
+fn test_idle_splash_pulls_lua_frame() {
+    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let dir = StateDir::from_path(env::temp_dir());
+    let mut app = build_app_with_handle(dir, None, handle);
+    rendered(&mut app); // assigns the splash area in view
+    // Cadence is SMOOTH at startup so ticks keep pulling; the first frame or
+    // two can miss the pull timeout while the Lua JIT warms up, so loop.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let all = loop {
+        let _ = app.tick();
+        let Some(frame) = app.main_chat().splash_frame() else {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no splash frame pulled"
+            );
+            continue;
+        };
+        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+        if all.contains("makima") {
+            break all;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "idle splash missed the logo"
+        );
+    };
+    assert!(
+        all.contains("makima"),
+        "idle splash renders the bundled logo"
+    );
+}

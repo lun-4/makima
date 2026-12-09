@@ -5,6 +5,7 @@ local parse_sse_response = require("parse_sse")
 local providers = require("providers")
 local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
+local trim = require("makima.lines").trim
 
 local opts = makima.api.register_options(output_limits.extend({
   provider = {
@@ -27,7 +28,7 @@ end
 -- An exported but blank variable is still truthy in lua, and a blank key
 -- means an empty auth header instead of the keyless path that would work.
 local function api_key()
-  local key = (makima.uv.os_getenv(provider.env) or ""):match("^%s*(.-)%s*$")
+  local key = trim(makima.uv.os_getenv(provider.env) or "")
   return key ~= "" and key or nil
 end
 

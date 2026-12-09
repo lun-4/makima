@@ -1,3 +1,8 @@
+local text_lines = require("makima.lines")
+
+local split_lines = text_lines.split
+local trim = text_lines.trim
+
 local M = {}
 
 M.NO_MATCH = "old_string not found in file"
@@ -10,21 +15,6 @@ local CONTEXT_AWARE_LINE_MIN = 3
 local CONTEXT_AWARE_MATCH_RATIO = 0.5
 local INDENT_PATTERN = "^[ \t]*"
 local NEWLINE_BYTE = string.byte("\n")
-
-local function split_lines(s)
-  local lines = {}
-  local pos = 1
-  while true do
-    local nl = s:find("\n", pos, true)
-    if not nl then
-      lines[#lines + 1] = s:sub(pos)
-      break
-    end
-    lines[#lines + 1] = s:sub(pos, nl - 1)
-    pos = nl + 1
-  end
-  return lines
-end
 
 local function join_slice(lines, start, count)
   local block = {}
@@ -40,10 +30,6 @@ local function table_slice(lines, start, count)
     block[#block + 1] = lines[start + j]
   end
   return block
-end
-
-local function trim(s)
-  return s:match("^%s*(.-)%s*$")
 end
 
 local function indent_of(line)

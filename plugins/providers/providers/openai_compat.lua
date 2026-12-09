@@ -290,7 +290,7 @@ local function login(def)
     if not key then
       return nil, err
     end
-    key = key:match("^%s*(.-)%s*$")
+    key = util.trim(key)
     if key ~= "" then
       local _, write_err = ctx.credentials:write({ api_key = key })
       if write_err then

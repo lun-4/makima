@@ -8,6 +8,25 @@ use crate::terminal;
 
 use super::EventLoop;
 
+pub(super) fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next: usize) {
+    if *focused != next {
+        let dirty = outgoing.cancel_middle_scroll();
+        outgoing.pending_dirty |= dirty;
+        *focused = next;
+    }
+}
+
+pub(super) fn prepare_terminal_handoff<'a>(
+    apps: impl IntoIterator<Item = &'a mut App>,
+    terminal_focused: &mut bool,
+) {
+    for app in apps {
+        let dirty = app.cancel_middle_scroll();
+        app.pending_dirty |= dirty;
+    }
+    *terminal_focused = false;
+}
+
 #[cfg(not(windows))]
 pub(super) fn terminal_focus_event(event: &Event) -> Option<bool> {
     match event {

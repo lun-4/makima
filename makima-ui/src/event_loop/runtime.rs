@@ -4,7 +4,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -29,12 +29,15 @@ use crate::app::EMPTY_PROMPT_ERR;
 use crate::app::shell::ShellEvent;
 use crate::app::{App, Msg, PreparedApp, SubmitOutcome};
 use crate::components::{Action, SessionReplacementKind};
+use crate::repaint::Dirty;
 
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
     NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SESSION_OP_TIMEOUT, SessionLockState,
-    SessionStatus, bounded_session_op, release_lock_state, stop_runtime_after_recovery_failure,
+    SessionStatus, release_lock_state, stop_runtime_after_recovery_failure,
 };
+
+pub(super) const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
 
 pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
     for runtime in &mut runtimes {
@@ -502,4 +505,31 @@ pub(super) fn drain_session_tool_lifecycles<'a>(
             warn!(tool = entry.name(), %error, "conditional tool drain failed");
         }
     }
+}
+
+pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty, Vec<Action>) {
+    let (mut dirty, actions) = app.poll_login_picker();
+    if focused {
+        dirty |= app.tick_at(now);
+    } else {
+        dirty |= app.float_mgr.tick();
+        dirty |= app.tick_edge_scroll();
+        dirty |= app.tick_error_expiry();
+        dirty |= app.poll_image_paste();
+        dirty |= app.btw_modal.poll();
+        dirty |= app.status_bar.poll_branch_update();
+        dirty |= app.mcp_picker.refresh();
+    }
+    (dirty, actions)
+}
+
+pub(super) async fn bounded_session_op<T, F>(op: F, timeout: Duration) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    futures_lite::future::or(op, async move {
+        smol::Timer::after(timeout).await;
+        Err(SESSION_OP_TIMEOUT_ERR.to_owned())
+    })
+    .await
 }

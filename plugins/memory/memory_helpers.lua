@@ -1,3 +1,5 @@
+local trim = require("makima.lines").trim
+
 local M = {}
 
 M.MAX_TAGS = 50
@@ -216,7 +218,7 @@ function M.parse_frontmatter(content)
     return {}, content
   end
   local yaml_str = rest:sub(1, end_pos)
-  local body = rest:sub(end_pos + 4):match("^%s*(.-)%s*$")
+  local body = trim(rest:sub(end_pos + 4))
   local fm = makima.yaml.decode(yaml_str) or {}
   return fm, body
 end

@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -13,24 +12,23 @@ use makima_match::{
     CompletionMatch, CompletionMatchOptions, CompletionRanking, compare_completion_matches,
     completion_match,
 };
-use nucleo::Nucleo;
 use nucleo::pattern::{CaseMatching, Normalization};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use tracing::warn;
 
 use crate::click::{ClickTarget, CompletionGrid, HitTarget, Surface};
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
-use crate::components::file_picker::normalize_file_query;
+use crate::components::file_walker::{
+    FileWalker, WALKER_CRASHED_MSG, WalkStatus, normalize_file_query,
+};
 use crate::components::list_view::{ListViewport, highlighted_spans};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
-const WALKER_CRASHED_MSG: &str = "File scanner crashed";
 const COL_GAP: usize = 2;
 const PENDING_DEBOUNCE_MS: u128 = 100;
 const MAX_MATERIALIZED: u32 = 640;
@@ -305,14 +303,8 @@ pub enum CompletionAction {
 }
 
 enum Discovery {
-    Project {
-        nucleo: Nucleo<()>,
-        done_rx: flume::Receiver<()>,
-        cancel: Arc<AtomicBool>,
-    },
-    Explicit {
-        candidates: Vec<FileCandidate>,
-    },
+    Project(FileWalker),
+    Explicit { candidates: Vec<FileCandidate> },
 }
 
 struct Session {
@@ -343,14 +335,6 @@ struct Session {
     visible: bool,
 
     token_byte_range: (usize, usize),
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Discovery::Project { cancel, .. } = &self.discovery {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 pub(crate) trait FileResolver: Send + Sync {
@@ -582,8 +566,7 @@ fn visit_one_level(path: &Path, visitor: &mut dyn FnMut(FileCandidate) -> bool) 
     Ok(())
 }
 
-type Walker = (Nucleo<()>, flume::Receiver<()>, Arc<AtomicBool>);
-type WalkerSpawner = Arc<dyn Fn(&str) -> Option<Walker> + Send + Sync>;
+type WalkerSpawner = Arc<dyn Fn(&str) -> Option<FileWalker> + Send + Sync>;
 
 pub struct FileCompletionMenu {
     session: Option<Session>,
@@ -596,7 +579,7 @@ impl FileCompletionMenu {
     pub fn new() -> Self {
         Self::with_dependencies(
             PathDiscovery::new(makima_storage::paths::home()),
-            Arc::new(super::file_picker::spawn_file_walker),
+            Arc::new(FileWalker::spawn),
         )
     }
 
@@ -604,7 +587,7 @@ impl FileCompletionMenu {
     fn with_resolver(resolver: Arc<dyn FileResolver>, home: Option<PathBuf>) -> Self {
         Self::with_dependencies(
             PathDiscovery::with_resolver(resolver, home),
-            Arc::new(super::file_picker::spawn_file_walker),
+            Arc::new(FileWalker::spawn),
         )
     }
 
@@ -637,17 +620,10 @@ impl FileCompletionMenu {
                 false,
             )
         } else {
-            let Some((nucleo, done_rx, cancel)) = (self.walker_spawner)(cwd) else {
+            let Some(walker) = (self.walker_spawner)(cwd) else {
                 return;
             };
-            (
-                Discovery::Project {
-                    nucleo,
-                    done_rx,
-                    cancel,
-                },
-                true,
-            )
+            (Discovery::Project(walker), true)
         };
 
         let ref_items = items
@@ -748,9 +724,6 @@ impl FileCompletionMenu {
         session.intent = parse_query(query);
         let was_explicit = matches!(session.discovery, Discovery::Explicit { .. });
         if explicit {
-            if let Discovery::Project { cancel, .. } = &session.discovery {
-                cancel.store(true, Ordering::Relaxed);
-            }
             session.discovery = Discovery::Explicit {
                 candidates: self.discovery.explicit_candidates(&session.root, query),
             };
@@ -762,17 +735,11 @@ impl FileCompletionMenu {
             session.file_matches.clear();
         } else {
             if was_explicit {
-                let Some((nucleo, done_rx, cancel)) =
-                    (self.walker_spawner)(&session.root.to_string_lossy())
-                else {
+                let Some(walker) = (self.walker_spawner)(&session.root.to_string_lossy()) else {
                     self.session = None;
                     return;
                 };
-                session.discovery = Discovery::Project {
-                    nucleo,
-                    done_rx,
-                    cancel,
-                };
+                session.discovery = Discovery::Project(walker);
                 session.walking = true;
                 session.started_at = Instant::now();
                 session.file_matches.clear();
@@ -788,10 +755,10 @@ impl FileCompletionMenu {
             );
             let query_changed = session.query != query || was_explicit;
             if query_changed {
-                session.query_refresh_pending = matches!(&session.discovery, Discovery::Project { nucleo, .. } if nucleo.injector().injected_items() > 0);
+                session.query_refresh_pending = matches!(&session.discovery, Discovery::Project(walker) if walker.nucleo.injector().injected_items() > 0);
             }
-            if let Discovery::Project { nucleo, .. } = &mut session.discovery {
-                nucleo.pattern.reparse(
+            if let Discovery::Project(walker) = &mut session.discovery {
+                walker.nucleo.pattern.reparse(
                     0,
                     &normalize_file_query(query).to_lowercase(),
                     CaseMatching::Smart,
@@ -800,8 +767,8 @@ impl FileCompletionMenu {
                 );
                 if query_changed {
                     session.publication.query_reparsed(
-                        nucleo.pattern.column_pattern(0),
-                        nucleo.injector().injected_items() > 0,
+                        walker.nucleo.pattern.column_pattern(0),
+                        walker.nucleo.injector().injected_items() > 0,
                     );
                 }
             }
@@ -876,27 +843,23 @@ impl FileCompletionMenu {
 
         let mut dirty = Dirty::NO;
         let mut publication = Publication::Wait;
-        if let Discovery::Project {
-            nucleo, done_rx, ..
-        } = &mut s.discovery
-        {
-            let status = nucleo.tick(0);
+        if let Discovery::Project(walker) = &mut s.discovery {
+            let status = walker.nucleo.tick(0);
             s.matching = status.running;
             publication = s
                 .publication
-                .observe(status, nucleo.snapshot().pattern().column_pattern(0));
+                .observe(status, walker.nucleo.snapshot().pattern().column_pattern(0));
             if s.walking {
-                match done_rx.try_recv() {
-                    Ok(()) => {
+                match walker.status() {
+                    WalkStatus::Done => {
                         s.walking = false;
                         dirty = Dirty::YES;
                     }
-                    Err(flume::TryRecvError::Disconnected) => {
-                        warn!("{WALKER_CRASHED_MSG}: walker channel disconnected");
+                    WalkStatus::Crashed => {
                         self.session = None;
                         return (Dirty::YES, Some(WALKER_CRASHED_MSG.into()));
                     }
-                    Err(flume::TryRecvError::Empty) => {}
+                    WalkStatus::Walking => {}
                 }
             }
         }
@@ -907,7 +870,7 @@ impl FileCompletionMenu {
 
         if !s.visible {
             let has_files = match &s.discovery {
-                Discovery::Project { nucleo, .. } => nucleo.injector().injected_items() > 0,
+                Discovery::Project(walker) => walker.nucleo.injector().injected_items() > 0,
                 Discovery::Explicit { candidates } => !candidates.is_empty(),
             };
             let has_refs = !s.ref_matches.is_empty();
@@ -1124,7 +1087,7 @@ fn fuzzy_match(
 }
 
 fn refresh_file_matches(s: &mut Session) {
-    let Discovery::Project { nucleo, .. } = &s.discovery else {
+    let Discovery::Project(FileWalker { nucleo, .. }) = &s.discovery else {
         return;
     };
     let snapshot = nucleo.snapshot();
@@ -1378,7 +1341,7 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use crate::theme::ThemesProvider;
@@ -1441,7 +1404,7 @@ mod tests {
     }
 
     fn project_nucleo_mut(session: &mut Session) -> &mut Nucleo<()> {
-        let Discovery::Project { nucleo, .. } = &mut session.discovery else {
+        let Discovery::Project(FileWalker { nucleo, .. }) = &mut session.discovery else {
             panic!("test session must use project discovery");
         };
         nucleo
@@ -1465,11 +1428,7 @@ mod tests {
             })
             .collect();
         menu.session = Some(Session {
-            discovery: Discovery::Project {
-                nucleo,
-                done_rx,
-                cancel: Arc::new(AtomicBool::new(false)),
-            },
+            discovery: Discovery::Project(FileWalker::new(nucleo, done_rx)),
             query: String::new(),
             query_refresh_pending: false,
             publication: CoherentCompletion::default(),
@@ -1551,11 +1510,11 @@ mod tests {
         }
     }
 
-    fn test_walker() -> Walker {
+    fn test_walker() -> FileWalker {
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
         std::mem::forget(done_tx);
-        (nucleo, done_rx, Arc::new(AtomicBool::new(false)))
+        FileWalker::new(nucleo, done_rx)
     }
 
     #[test]
@@ -1568,7 +1527,7 @@ mod tests {
             Arc::new(move |cwd| {
                 spawns.lock().unwrap().push(cwd.to_string());
                 let walker = test_walker();
-                cancellations.lock().unwrap().push(walker.2.clone());
+                cancellations.lock().unwrap().push(walker.cancel.clone());
                 Some(walker)
             })
         };
@@ -1620,10 +1579,9 @@ mod tests {
             let receiver = receiver.clone();
             Arc::new(move |_| {
                 let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), Arc::new(|| {}), None, 1);
-                Some((
+                Some(FileWalker::new(
                     nucleo,
                     receiver.lock().unwrap().take().unwrap(),
-                    Arc::new(AtomicBool::new(false)),
                 ))
             })
         };
@@ -1682,7 +1640,7 @@ mod tests {
         let walker = Arc::new(std::sync::Mutex::new(Some((nucleo, done_rx))));
         let spawner: WalkerSpawner = Arc::new(move |_| {
             let (nucleo, done_rx) = walker.lock().unwrap().take().unwrap();
-            Some((nucleo, done_rx, Arc::new(AtomicBool::new(false))))
+            Some(FileWalker::new(nucleo, done_rx))
         });
         let mut menu = FileCompletionMenu::with_dependencies(
             PathDiscovery::with_resolver(
@@ -3113,7 +3071,7 @@ mod tests {
                 &mut menu,
                 |menu| {
                     let session = menu.session.as_ref().unwrap();
-                    let Discovery::Project { nucleo, .. } = &session.discovery else {
+                    let Discovery::Project(FileWalker { nucleo, .. }) = &session.discovery else {
                         return false;
                     };
                     !session.walking

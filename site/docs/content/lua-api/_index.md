@@ -8505,6 +8505,28 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
 ```
 
+### `require("makima.lines")`
+
+```lua
+-- Line and whitespace helpers the plugins share. Lines split on "\n" only, so
+-- `read`, `edit` and the matchers number line N the same way.
+
+-- {text} cut at every "\n": n newlines give n + 1 pieces, so "a\n" is
+-- { "a", "" } and "" is { "" }.
+function M.split(text)
+
+-- The lines of file {content}: a final "\n" ends the last line instead of
+-- starting an empty one, so "a\n" is { "a" } and "" is {}.
+-- Options:
+-- - `strip_cr`: drop one "\r" at the end of each line, for CRLF files.
+-- - `empty_line`: "" is { "" }, one empty line an edit can replace or
+--   insert, as a text without a final newline would be.
+function M.of(content, opts)
+
+-- {text} without surrounding whitespace.
+function M.trim(text)
+```
+
 ### `require("makima.list_picker")`
 
 ```lua

@@ -1,5 +1,6 @@
 local TextInput = require("makima.text_input")
 local tool_text = require("makima.tool_text")
+local trim = require("makima.lines").trim
 
 local QuestionForm = {}
 
@@ -285,7 +286,7 @@ local function handle_editing_custom(state, key)
       state.custom_input:handle_key("newline")
     else
       local text = state.custom_input:value()
-      text = text:match("^%s*(.-)%s*$")
+      text = trim(text)
       local q = state.questions[state.tab]
       if text == "" then
         local ans = state.answers[state.tab]

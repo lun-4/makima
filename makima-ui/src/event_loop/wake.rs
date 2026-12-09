@@ -65,7 +65,7 @@ pub(super) enum InternalEvent {
         request: Arc<()>,
         result: Result<ApprovalStep, String>,
     },
-    /// A startup prepare finished; see [`StartupPrepare`].
+    /// A startup prepare finished; see [`StartupPrepare`](super::models::StartupPrepare).
     StartupPrepared {
         spec: Arc<str>,
         root: bool,

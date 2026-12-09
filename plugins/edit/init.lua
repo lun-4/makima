@@ -3,6 +3,7 @@ local ToolView = require("makima.tool_view")
 local fuzzy_replace = require("makima.fuzzy_replace")
 local output_limits = require("makima.output_limits")
 local long_lines = require("makima.long_lines")
+local text_lines = require("makima.lines")
 local replace_lines = require("edit_helpers").replace_lines
 local insert_after = require("edit_helpers").insert_after
 local preserve_line_endings = require("edit_helpers").preserve_line_endings
@@ -41,14 +42,6 @@ local function edit_header(input)
   return buf
 end
 
-local function split_lines(text)
-  local lines = makima.split(text, "\n")
-  if lines[#lines] == "" then
-    lines[#lines] = nil
-  end
-  return lines
-end
-
 -- Line number of `needle` in `content` (plain find, first match).
 local function line_of(content, needle)
   local pos = content:find(needle, 1, true)
@@ -82,9 +75,9 @@ local function gutter_width(blocks)
   local max_nr = 0
   for _, b in ipairs(blocks) do
     if b.nr then
-      local n = #split_lines(b.old or "")
+      local n = #text_lines.of(b.old or "")
       if n == 0 then
-        n = #split_lines(b.new or "")
+        n = #text_lines.of(b.new or "")
       end
       max_nr = math.max(max_nr, b.nr + n - 1)
     end
@@ -100,7 +93,7 @@ local function nr_span(fmt, start_nr, i)
 end
 
 local function append_diff_lines(view, text, style, prefix, nr_fmt, start_nr, jobs)
-  local lines = split_lines(text or "")
+  local lines = text_lines.of(text or "")
   if #lines == 0 then
     return
   end

@@ -276,10 +276,10 @@ impl RuntimeChannels {
     }
 
     pub(crate) fn cancel_root(&self) {
-        let _ = self
-            .session
-            .cancellation
-            .cancel(CancelScope::Subtree(self.session.root().id()));
+        let root = self.session.root().id();
+        if let Err(error) = self.session.cancellation.cancel(CancelScope::Subtree(root)) {
+            warn!(%root, %error, "cancelling the root agent failed");
+        }
     }
 
     #[cfg(test)]
@@ -354,7 +354,14 @@ impl RuntimeChannels {
 
     pub(crate) fn suspend(self) -> smol::Task<()> {
         smol::spawn(async move {
-            let _ = self.session.manager.suspend(AGENT_SHUTDOWN_TIMEOUT).await;
+            let report = self.session.manager.suspend(AGENT_SHUTDOWN_TIMEOUT).await;
+            if !report.timed_out.is_empty() {
+                warn!(
+                    joined = report.joined.len(),
+                    timed_out = ?report.timed_out,
+                    "agents did not suspend in time"
+                );
+            }
         })
     }
 }

@@ -1,10 +1,12 @@
 -- String, URL and environment helpers the provider modules share.
 
+local lines = require("makima.lines")
+
 local M = {}
 
 -- {text} without surrounding whitespace; "" for anything but a string.
 function M.trim(text)
-  return type(text) == "string" and text:match("^%s*(.-)%s*$") or ""
+  return type(text) == "string" and lines.trim(text) or ""
 end
 
 -- {url} without trailing slashes, so a path join gives no double slash.

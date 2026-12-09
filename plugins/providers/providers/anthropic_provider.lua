@@ -12,8 +12,6 @@ local util = require("providers.util")
 
 local M = {}
 
-M.LONG_CONTEXT_WINDOW = 1000000
-
 local MESSAGES_PATH = "/v1/messages"
 local MODELS_PATH = "/v1/models?limit=1000"
 local USAGE_PATH = "/api/oauth/usage"
@@ -62,8 +60,8 @@ M.def = {
   model = "claude-sonnet-4-6",
   notes = NOTES,
   defaults = {
-    context_window = 200000,
-    max_output_tokens = 128000,
+    context_window = codec.CONTEXT_WINDOW,
+    max_output_tokens = codec.MAX_OUTPUT_TOKENS,
     supports_thinking = true,
     supports_vision = true,
     supports_tool_examples = true,
@@ -95,7 +93,7 @@ M.def = {
   -- A `-1m` id is its base row with the long context window.
   adjust = function(model)
     if select(2, codec.strip_long_context(model.id)) then
-      model.context_window = M.LONG_CONTEXT_WINDOW
+      model.context_window = codec.LONG_CONTEXT_WINDOW
     end
     return model
   end,
@@ -132,9 +130,7 @@ local function client(ctx, config)
     return headers
   end
   function api.get_json(call_ctx, url, extra)
-    local headers = table.clone(extra or {})
-    headers["anthropic-version"] = codec.API_VERSION
-    local response, send_err = http.send(call_ctx, { url = url, headers = api.headers(headers) })
+    local response, send_err = http.send(call_ctx, { url = url, headers = api.headers(codec.headers(extra)) })
     if not response then
       return nil, send_err
     end
@@ -156,7 +152,7 @@ function M.list_models(ctx, api)
     page = type(page) == "table" and page or {}
     for _, model in ipairs(type(page.data) == "table" and page.data or {}) do
       if type(model) == "table" and type(model.id) == "string" then
-        if type(model.max_input_tokens) == "number" and model.max_input_tokens >= M.LONG_CONTEXT_WINDOW then
+        if type(model.max_input_tokens) == "number" and model.max_input_tokens >= codec.LONG_CONTEXT_WINDOW then
           rows[#rows + 1] = { id = model.id .. LONG_CONTEXT_SUFFIX }
         end
         rows[#rows + 1] = { id = model.id }
@@ -290,11 +286,10 @@ function M.stream(api, model, ctx, request, emit)
   local response, err = http.send(ctx, {
     url = api.base .. MESSAGES_PATH,
     method = "POST",
-    headers = api.headers({
+    headers = api.headers(codec.headers({
       ["Content-Type"] = JSON_TYPE,
       ["anthropic-beta"] = codec.beta_header(request),
-      ["anthropic-version"] = codec.API_VERSION,
-    }),
+    })),
     body = assert(makima.json.encode(codec.build_request(request))),
   })
   if not response then
@@ -304,6 +299,29 @@ function M.stream(api, model, ctx, request, emit)
   response:close()
   return result, stream_err
 end
+
+-- The Messages API over a gateway or custom {client}, which wants the bare
+-- origin.
+local function messages_api(client)
+  return {
+    base = M.origin(client.base),
+    headers = client.headers,
+    get_json = function(ctx, url, extra)
+      return client.get_json(ctx, url, codec.headers(extra))
+    end,
+  }
+end
+
+-- How a gateway or custom section reaches this provider (see `routes.lua`).
+M.ROUTE = {
+  def = M.def,
+  stream = function(client, model, ctx, request, emit)
+    return M.stream(messages_api(client), model, ctx, request, emit)
+  end,
+  list_models = function(ctx, client)
+    return M.list_models(ctx, messages_api(client))
+  end,
+}
 
 local function api_instance(ctx, model, config)
   local api, err = client(ctx, config)

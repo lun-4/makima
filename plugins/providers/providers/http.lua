@@ -2,6 +2,7 @@
 -- error responses and buffered bodies.
 
 local codec = require("providers.codec")
+local util = require("providers.util")
 
 local M = {}
 
@@ -15,10 +16,6 @@ local CONTRACT = makima.api.provider_contract()
 local RETRY = CONTRACT.retry
 
 M.CONFIG_KIND = CONTRACT.config_kind
-
-local function trim(text)
-  return text:match("^%s*(.-)%s*$")
-end
 
 -- A failure the host does not retry, for missing keys, settings or
 -- credentials that only the user can fix.
@@ -77,7 +74,7 @@ end
 local function env_keys(env_var)
   local keys = {}
   for part in (makima.uv.os_getenv(env_var) or ""):gmatch("[^,]+") do
-    local key = trim(part)
+    local key = util.trim(part)
     if key ~= "" then
       keys[#keys + 1] = key
     end
@@ -243,7 +240,7 @@ function M.error(response)
   if truncated then
     message = message:sub(1, MAX_ERROR_BYTES - #ERROR_BODY_TRUNCATED) .. ERROR_BODY_TRUNCATED
   end
-  if trim(message) == "" then
+  if util.trim(message) == "" then
     message = "HTTP " .. response.status
   end
   return codec.api_error(response.status, message, M.retry_after(response))

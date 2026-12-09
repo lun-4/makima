@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local find_child = U.find_child
   local compact_ws = U.compact_ws
@@ -187,7 +188,7 @@ return function(U)
     elseif kind == "using_declaration" then
       local text = get_text(node, source)
       local cleaned = text:match("^using namespace (.+)") or text:match("^using (.+)") or text
-      cleaned = cleaned:gsub(";%s*$", ""):match("^%s*(.-)%s*$")
+      cleaned = trim((cleaned:gsub(";%s*$", "")))
       local parts = {}
       for seg in (cleaned .. "::"):gmatch("(.-)::") do
         parts[#parts + 1] = seg
