@@ -1,0 +1,1117 @@
+use super::*;
+use test_case::test_case;
+
+struct GoalRequest {
+    messages: Vec<Message>,
+    tools: serde_json::Value,
+    finish: flume::Sender<()>,
+}
+
+struct GoalProvider(flume::Sender<GoalRequest>);
+
+impl Provider for GoalProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _model: &'a Model,
+        messages: &'a [Message],
+        _system: &'a str,
+        tools: &'a serde_json::Value,
+        _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
+        _opts: makima_providers::RequestOptions,
+        _session_id: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> makima_providers::provider::BoxFuture<
+        'a,
+        Result<makima_providers::StreamResponse, makima_providers::AgentError>,
+    > {
+        Box::pin(async move {
+            let (finish, wait) = flume::bounded(1);
+            self.0
+                .send(GoalRequest {
+                    messages: messages.to_vec(),
+                    tools: tools.clone(),
+                    finish,
+                })
+                .unwrap();
+            wait.recv_async().await.unwrap();
+            Ok(makima_providers::StreamResponse {
+                message: Message {
+                    role: makima_providers::Role::Assistant,
+                    content: vec![makima_providers::ContentBlock::Text {
+                        text: "working toward the objective".into(),
+                    }],
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(makima_providers::StopReason::EndTurn),
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GoalCompetingWork {
+    Input,
+    ChildDelivery,
+}
+
+#[test_case(GoalCompetingWork::Input; "pending_user_input_wins")]
+#[test_case(GoalCompetingWork::ChildDelivery; "child_delivery_wins")]
+fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
+    const OBJECTIVE: &str = "Run the regression suite";
+    const USER_TEXT: &str = "prioritize this first";
+    let (requests_tx, requests) = flume::unbounded();
+    let mut host = PluginHost::with_command_registry(
+        Arc::new(ToolRegistry::new()),
+        makima_commands::CommandRegistry::new(),
+        false,
+        makima_lua::ui_sink::HostUi::Frontend,
+    )
+    .unwrap();
+    host.load_builtins(&makima_config::PluginsConfig {
+        enabled: true,
+        names: vec!["goal".into()],
+        opts: Default::default(),
+    })
+    .unwrap();
+    host.load_source(
+        "goal_test_status",
+        r#"
+            makima.ui.set_status_content({{"OTHER", "accent"}})
+            makima.api.register_command({
+                name = "/goal-test-child", tui_only = true,
+                handler = function(_, ctx)
+                    local child = assert(makima.agent.spawn(ctx, {
+                        inherit_provider = true, tools = {}, show = false,
+                    }))
+                    assert(child:send(ctx, "child prompt", { when = "idle" }))
+                end,
+            })
+            "#,
+    )
+    .unwrap();
+    let actions = host.ui_action_rx();
+    let registry = host.command_registry();
+    let status = host.status_content_reader();
+    let request = || {
+        requests
+            .recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT)
+            .expect("provider request")
+    };
+    with_event_loop_runtime(
+        |harness| {
+            let session = harness.session();
+            let ctx = harness.ctx.as_mut().unwrap();
+            ctx.lua_event_handle = host.event_handle();
+            ctx.status_content_reader = status.clone();
+            ctx.command_runtime = Arc::new(CommandRuntime::new_for_test(
+                &[],
+                registry.clone(),
+                Arc::new(ModelArgSource::new(
+                    ctx.catalog.specs(),
+                    crate::model_capabilities::test_support::seeded(&[], &[]),
+                )),
+                Arc::new(ThemeArgSource::new(
+                    crate::theme::default_provider().clone(),
+                )),
+            ));
+            ctx.spawn_runtime_with_provider(
+                session,
+                Some(PreparedProvider {
+                    model: crate::components::test_model(),
+                    provider: Arc::new(GoalProvider(requests_tx)),
+                }),
+            )
+            .unwrap()
+        },
+        |event_loop| {
+            host.event_handle()
+                .install_orchestration_services(event_loop.orchestration.clone());
+            event_loop.sync_orchestration();
+            let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
+            let root = manager.lookup(root_id).unwrap();
+            let actor = root.actor().unwrap();
+            let command = |event_loop: &mut EventLoop<'_>, text: String| {
+                let result = smol::block_on(registry.dispatch_input(
+                    &event_loop.sessions[0].app.command_target,
+                    text.as_str().into(),
+                ));
+                assert!(
+                    matches!(
+                        result,
+                        makima_commands::InputDispatch::Dispatched(
+                            makima_commands::CommandOutcome::Completed
+                        )
+                    ),
+                    "{result:?}"
+                );
+            };
+            let badge = |event_loop: &mut EventLoop<'_>, expected: &str| {
+                let app = &mut event_loop.sessions[0].app;
+                let _ = app.reconcile_status_content();
+                let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+                terminal.draw(|frame| app.view(frame)).unwrap();
+                let buf = terminal.backend().buffer();
+                let text = crate::components::buffer_text(buf);
+                assert!(text.contains("OTHER"), "{text}");
+                assert!(text.contains(expected), "{text}");
+                if !expected.is_empty() {
+                    let gold = buf
+                        .content()
+                        .iter()
+                        .filter(|cell| cell.fg == ratatui::style::Color::Rgb(255, 215, 0))
+                        .map(|cell| cell.symbol())
+                        .collect::<String>();
+                    assert!(gold.contains(expected), "{gold}");
+                } else {
+                    assert!(!text.contains("goal:"), "{text}");
+                }
+            };
+            let settle = |event_loop: &mut EventLoop<'_>, turn: TurnId| {
+                let drained =
+                    smol::block_on(futures_lite::future::or(actor.runtime_barrier(), async {
+                        smol::Timer::after(RUNTIME_SHUTDOWN_TIMEOUT).await;
+                        panic!("root did not settle");
+                    }))
+                    .unwrap();
+                assert!(!drained.processing);
+                let deadline = Instant::now() + RUNTIME_SHUTDOWN_TIMEOUT;
+                loop {
+                    let handles = &event_loop.sessions[0].handles;
+                    let wake = smol::block_on(or(
+                        async {
+                            match handles.events.next().await {
+                                Some(SessionEvent::Agent(envelope)) => {
+                                    Wake::Agent(0, Box::new(envelope))
+                                }
+                                None => pending().await,
+                            }
+                        },
+                        or(
+                            async { Wake::Actor(0, handles.actor_rx.recv_async().await.unwrap()) },
+                            async {
+                                smol::Timer::at(deadline).await;
+                                panic!("root did not settle");
+                            },
+                        ),
+                    ));
+                    event_loop.handle_wake(wake).unwrap();
+                    if actor.snapshot().active_turn.is_none()
+                        && event_loop.sessions[0].quiescent()
+                        && actor.latest_ticket().is_some_and(|ticket| {
+                            ticket.turn_id() == turn && ticket.peek_result().is_some()
+                        })
+                    {
+                        break;
+                    }
+                }
+                // Journal publications finish after the turn is visible and
+                // hold back the idle wake until they land.
+                while smol::block_on(actor.runtime_barrier())
+                    .unwrap()
+                    .pending_publications
+                    != 0
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "root publications did not settle"
+                    );
+                }
+            };
+            let reconcile = |trigger| {
+                let notifications = manager.tool_lifecycle_notifications(root_id, true);
+                assert_eq!(notifications.len(), 1);
+                let (entry, got) = notifications.into_iter().next().unwrap();
+                assert_eq!(got.as_str(), trigger);
+                smol::block_on(entry.tool.reconcile(root.clone(), got)).unwrap();
+            };
+
+            // Hold admission before the first provider request to observe zero.
+            let gate = actor.prepare_idle().unwrap();
+            command(event_loop, format!("/goal {OBJECTIVE}"));
+            badge(event_loop, "goal:0/10");
+            drop(gate);
+            let initial = request();
+            assert!(
+                initial
+                    .tools
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "goal")
+            );
+            assert!(
+                initial
+                    .messages
+                    .last()
+                    .unwrap()
+                    .first_text_content()
+                    .unwrap()
+                    .contains(OBJECTIVE)
+            );
+            let turn = actor.snapshot().active_turn.unwrap();
+            reconcile("facts");
+            badge(event_loop, "goal:1/10");
+            let app = &mut event_loop.sessions[0].app;
+            app.chats[0].agent_id = Some(AgentId::generate());
+            badge(event_loop, "");
+            event_loop.sessions[0].app.chats[0].agent_id = Some(root_id);
+            initial.finish.send(()).unwrap();
+            settle(event_loop, turn);
+            reconcile("facts");
+            reconcile("idle");
+            assert!(
+                manager
+                    .tool_lifecycle_notifications(root_id, true)
+                    .is_empty()
+            );
+            let wake = actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+            assert!(matches!(wake, UiAction::ToolWake { after, .. } if after == turn));
+            let child = if matches!(work, GoalCompetingWork::ChildDelivery) {
+                command(event_loop, "/goal-test-child".into());
+                let child = request();
+                assert_eq!(
+                    child.messages.last().unwrap().first_text_content(),
+                    Some("child prompt")
+                );
+                assert!(
+                    !child
+                        .tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "goal")
+                );
+                let child_id = manager
+                    .snapshot()
+                    .into_iter()
+                    .find(|node| node.parent_id == Some(root_id))
+                    .unwrap()
+                    .agent_id;
+                select_child_chat(event_loop, child_id, "Goal test child");
+                badge(event_loop, "");
+                command(event_loop, "/goal".into());
+                assert!(
+                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Flash(text) if text.contains("pinned session root"))
+                );
+                event_loop.sessions[0].app.active_chat = 0;
+                event_loop.sync_orchestration();
+                badge(event_loop, "goal:1/10");
+                Some(child)
+            } else {
+                None
+            };
+            event_loop.render(wake);
+            let continuation = request();
+            assert!(
+                continuation
+                    .messages
+                    .last()
+                    .unwrap()
+                    .first_text_content()
+                    .unwrap()
+                    .contains("continue toward")
+            );
+            let next = actor.snapshot().active_turn.unwrap();
+            assert_ne!(turn, next);
+            continuation.finish.send(()).unwrap();
+            settle(event_loop, next);
+            reconcile("facts");
+            reconcile("idle");
+            let stale_wake = actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+
+            if let Some(child) = child {
+                child.finish.send(()).unwrap();
+                let delivery = request();
+                assert!(delivery.messages.iter().any(|message| {
+                    message
+                        .first_text_content()
+                        .is_some_and(|text| text.contains("internal child-result data"))
+                }));
+                assert!(
+                    delivery
+                        .tools
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "goal")
+                );
+                event_loop.render(stale_wake);
+                let delivery_turn = actor.snapshot().active_turn.unwrap();
+                delivery.finish.send(()).unwrap();
+                settle(event_loop, delivery_turn);
+                assert_eq!(actor.latest_ticket().unwrap().turn_id(), delivery_turn);
+                command(event_loop, "/goal".into());
+                assert!(
+                    matches!(actions.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(), UiAction::Flash(text) if text.contains("3/10, 3 lifetime"))
+                );
+            } else {
+                assert_eq!(
+                    event_loop.submit_text(0, USER_TEXT.into()).unwrap(),
+                    "started"
+                );
+                let ordinary = request();
+                event_loop.render(stale_wake);
+                assert_eq!(
+                    ordinary
+                        .messages
+                        .last()
+                        .unwrap()
+                        .first_text_content()
+                        .unwrap(),
+                    USER_TEXT
+                );
+                let user_turn = actor.snapshot().active_turn.unwrap();
+                ordinary.finish.send(()).unwrap();
+                settle(event_loop, user_turn);
+                assert_eq!(actor.latest_ticket().unwrap().turn_id(), user_turn);
+            }
+            command(event_loop, "/goal pause".into());
+            badge(event_loop, "");
+            assert!(requests.is_empty());
+            host.unload("goal").unwrap();
+        },
+    );
+}
+
+#[test_case(false; "queued_actor_wake")]
+#[test_case(true; "waiting_for_actor_wake")]
+fn actor_queue_settlement_flows_through_the_session_pump(waiting: bool) {
+    with_event_loop(|event_loop| {
+        let (_input_tx, input_rx) = flume::unbounded();
+        event_loop.input = InputReader::from_receiver(input_rx);
+        let (actor_tx, actor_rx) = flume::unbounded();
+        let runtime = &mut event_loop.sessions[0];
+        runtime.handles.actor_rx = actor_rx;
+        while runtime.handles.events.try_next().is_some() {}
+        let observer = runtime.handles.session.events.subscribe();
+        let (_, root) = runtime.handles.manager_and_root();
+        let identity = ActorWorkIdentity::new(
+            root,
+            ActorWorkKind::Control { operation_id: 0 },
+            runtime.app.run_id,
+        );
+        runtime.notifications.pending_completion = Some(PendingCompletion::WaitingForQueueDrain(
+            Notification::error_completion(),
+        ));
+        let settled = ActorEvent::Idle {
+            agent_id: root,
+            settled: Some(identity),
+        };
+        let wake = if waiting {
+            smol::block_on(async {
+                let sources = event_loop.wake_sources();
+                let mut wake = Box::pin(event_loop.wait_for_wake(&sources));
+                assert!(poll_once(&mut wake).await.is_none());
+                actor_tx.send(settled).unwrap();
+                bounded_session_op(async { Ok(wake.await.1) }, PUMP_TIMEOUT)
+                    .await
+                    .unwrap()
+            })
+        } else {
+            actor_tx.send(settled).unwrap();
+            event_loop.next_wake(Duration::ZERO).unwrap()
+        };
+        assert!(matches!(wake, Wake::Actor(0, ActorEvent::Idle { .. })));
+        event_loop.handle_wake(wake).unwrap();
+        assert!(!event_loop.sessions[0].handles.events.is_empty());
+
+        let wake = event_loop.next_wake(Duration::ZERO).unwrap();
+        assert!(
+            matches!(&wake, Wake::Agent(0, event) if event.identity == Some(identity)
+                && matches!(event.event, AgentEvent::QueueSettled))
+        );
+        event_loop.handle_wake(wake).unwrap();
+        assert!(!event_loop.sessions[0].notifications.waiting_for_drain());
+        assert!(
+            matches!(observer.try_next(), Some(SessionEvent::Agent(event))
+                if event.identity == Some(identity) && matches!(event.event, AgentEvent::QueueSettled))
+        );
+    });
+}
+
+const REWIND_TARGET: &str = "rewind target";
+
+const REWIND_DRAFT: &str = "unfinished draft";
+
+const REWIND_QUEUED: &str = "queued user turn";
+
+const REWIND_IO_ERROR: &str = "injected fork I/O failure";
+
+const REWIND_NOTE: &str = "This conversation was rewound.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkFailure {
+    Write,
+    Sync,
+    Rollback,
+}
+
+struct FailingForkIo {
+    log: fs::File,
+    failure: ForkFailure,
+    writing_fork: bool,
+}
+
+impl SessionIo for FailingForkIo {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.writing_fork && self.failure == ForkFailure::Write {
+            return Err(io::Error::other(REWIND_IO_ERROR));
+        }
+        self.log.write(bytes)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        if self.writing_fork && self.failure != ForkFailure::Write {
+            return Err(io::Error::other(REWIND_IO_ERROR));
+        }
+        self.log.sync_all()
+    }
+
+    fn position(&mut self) -> io::Result<u64> {
+        self.writing_fork = true;
+        self.log.seek(SeekFrom::End(0))
+    }
+
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        if self.failure == ForkFailure::Rollback {
+            return Err(io::Error::other(REWIND_IO_ERROR));
+        }
+        self.writing_fork = false;
+        self.log.set_len(len)
+    }
+}
+
+fn rewind_runtime(harness: &mut RuntimeHarness, failure: Option<ForkFailure>) -> SessionRuntime {
+    let mut session = harness.session();
+    session.push_message(Message::user(REWIND_TARGET.into()));
+    let ctx = harness.ctx();
+    let prepared = ctx.prepare_runtime(session).unwrap();
+    let mut runtime = prepared.activate(&ctx.model_slot, None).unwrap();
+    if let Some(failure) = failure {
+        let id = runtime.id();
+        let log = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(ctx.sessions_dir.join(format!("{id}.jsonl")))
+            .unwrap();
+        let next_seq = AppSession::load(id, &ctx.storage).unwrap().next_state_seq();
+        let writer = SessionWriter::with_io(
+            id,
+            FailingForkIo {
+                log,
+                failure,
+                writing_fork: false,
+            },
+            next_seq,
+        );
+        let guard = runtime.session_lock.as_ref().unwrap().publication_guard();
+        writer.bind_publication_guard(guard);
+        runtime.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
+        runtime
+            .handles
+            .session
+            .manager
+            .journal()
+            .replace_writer_for_test(writer);
+    }
+    runtime.app.restore_display();
+    runtime
+}
+
+fn select_rewind(event_loop: &mut EventLoop<'_>) -> InternalEvent {
+    let app = &mut event_loop.sessions[0].app;
+    let actions = app.update(Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    assert!(matches!(actions.as_slice(), [Action::CommitRewind(_)]));
+    assert!(!app.has_modal_overlay());
+    event_loop.dispatch(0, actions);
+    loop {
+        let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+        if matches!(completion, InternalEvent::RewindCommitted { .. }) {
+            return completion;
+        }
+    }
+}
+
+#[test_case(false; "child_stays_focused")]
+#[test_case(true; "root_focused_before_commit")]
+fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
+    const CHILD_NAME: &str = "rewind child";
+    const CHILD_KEY: &str = "rewind-child";
+    const CHILD_PROMPT: &str = "child rewind target";
+    const CHILD_QUEUED: &str = "queued child turn";
+    const EDITED_PROMPT: &str = "edited child draft";
+
+    with_event_loop_runtime(
+        |harness| rewind_runtime(harness, None),
+        |event_loop| {
+            let (manager, root_id) = event_loop.sessions[0].handles.manager_and_root();
+            let root = manager.lookup(root_id).unwrap();
+            let root_actor = root.actor().unwrap();
+            let config = (*root_actor.effective_config().unwrap()).clone();
+            let child = smol::block_on(manager.spawn_child_trusted_with_config(
+                &root,
+                config,
+                AgentMetadata {
+                    transcript_key: Some(CHILD_KEY.into()),
+                    ..Default::default()
+                },
+                vec![Message::user(CHILD_PROMPT.into())],
+                None,
+                |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
+            ))
+            .unwrap();
+            let root_idle = root_actor.prepare_idle().unwrap();
+            let ticket = root_actor
+                .admit_turn(
+                    AgentInput::new(REWIND_QUEUED.into(), vec![]),
+                    None,
+                    String::new(),
+                )
+                .unwrap();
+            let app = &mut event_loop.sessions[0].app;
+            app.input_box.set_input(REWIND_DRAFT.into());
+            app.persist_input();
+            event_loop.sync_orchestration();
+            select_child_chat(event_loop, child.id(), CHILD_NAME);
+            let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+            event_loop.handle_input(Event::Key(escape));
+            event_loop.handle_input(Event::Key(escape));
+            let app = &mut event_loop.sessions[0].app;
+            let [entry] = app.rewind_picker.items().unwrap() else {
+                panic!("expected only the child prompt");
+            };
+            assert_eq!(entry.label, CHILD_PROMPT);
+            assert_eq!(app.rewind_guard.as_ref().unwrap().agent_id(), child.id());
+            let child_actor = child.actor().unwrap();
+            let child_ticket = child_actor
+                .admit_turn(
+                    AgentInput::new(CHILD_QUEUED.into(), vec![]),
+                    None,
+                    String::new(),
+                )
+                .unwrap();
+            if navigate {
+                app.active_chat = 0;
+            }
+            let completion = select_rewind(event_loop);
+            assert!(
+                matches!(&completion, InternalEvent::RewindCommitted { agent, result: Ok(_), .. } if *agent == child.id())
+            );
+            event_loop.handle_internal(completion);
+
+            let rt = &mut event_loop.sessions[0];
+            let app = &mut rt.app;
+            assert_eq!(app.main_chat().last_message_text(), REWIND_TARGET);
+            assert_eq!(app.state.projection.draft(), Some(CHILD_PROMPT));
+            assert!(ticket.peek_result().is_none());
+            assert!(child_ticket.peek_result().is_some());
+            assert!(child_actor.pending_queue().is_empty());
+            assert_eq!(app.input_box.buffer.value(), CHILD_PROMPT);
+            assert!(
+                app.chats[app.agent_chat_index[&child.id()]]
+                    .last_message_text()
+                    .contains(REWIND_NOTE)
+            );
+            app.input_box.set_input(EDITED_PROMPT.into());
+            app.persist_input();
+            app.active_chat = 0;
+            assert_eq!(app.input_box.buffer.value(), EDITED_PROMPT);
+            smol::block_on(rt.checkpoint.drain()).unwrap();
+            let reopened = AppSession::load_from(rt.id(), &event_loop.sessions_dir).unwrap();
+            assert_eq!(reopened.meta.input_draft.as_deref(), Some(EDITED_PROMPT));
+            drop(root_idle);
+        },
+    );
+}
+
+#[test_case(ForkFailure::Write; "write")]
+#[test_case(ForkFailure::Sync; "fsync")]
+fn rewind_persistence_failure_preserves_chat_draft_and_queue(failure: ForkFailure) {
+    with_event_loop_runtime(
+        |harness| rewind_runtime(harness, Some(failure)),
+        |event_loop| {
+            event_loop.dispatch(0, vec![Action::BeginRewind]);
+            let rt = &mut event_loop.sessions[0];
+            assert!(rt.app.has_modal_overlay());
+            let root = rt.app.root_agent.as_ref().unwrap().clone();
+            let journal = root.manager().journal();
+            let actor = root.actor().unwrap();
+            let ticket = actor
+                .admit_turn(
+                    AgentInput::new(REWIND_QUEUED.into(), vec![]),
+                    None,
+                    String::new(),
+                )
+                .unwrap();
+            rt.app.input_box.set_input(REWIND_DRAFT.into());
+            rt.app.persist_input();
+            rt.app.refresh_session_projection();
+            rt.app.sync_focused_queue();
+            rt.app.queue.set_focus();
+            let events = journal.context_events();
+            let saved = journal.snapshot().histories[&root.id()].clone();
+            let history = rt.handles.history.load_full();
+            assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
+            assert_eq!(rt.app.queue.focus(), Some(0));
+            let completion = select_rewind(event_loop);
+            event_loop.handle_internal(completion);
+            let rt = &mut event_loop.sessions[0];
+            assert!(!rt.app.rewind_pending);
+            assert!(
+                rt.app
+                    .flash_text()
+                    .is_some_and(|text| text.contains(REWIND_IO_ERROR))
+            );
+            assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
+            assert_eq!(rt.app.input_box.buffer.value(), REWIND_DRAFT);
+            assert_eq!(rt.app.state.projection.draft(), Some(REWIND_DRAFT));
+            assert_eq!(rt.app.queue.focus(), Some(0));
+            assert_eq!(rt.app.queue.text_messages(), [REWIND_QUEUED]);
+            assert_eq!(actor.snapshot().queued, 1);
+            assert!(ticket.peek_result().is_none());
+            assert!(Arc::ptr_eq(&history, &rt.handles.history.load_full()));
+            let snapshot = journal.snapshot();
+            let current = &snapshot.histories[&root.id()];
+            assert_eq!(current.epoch, saved.epoch);
+            assert_eq!(current.ids, saved.ids);
+            assert_eq!(current.messages, saved.messages);
+            assert_eq!(current.conversation, saved.conversation);
+            assert_eq!(journal.context_events(), events);
+            assert!(!rt.app.has_modal_overlay());
+            smol::block_on(rt.checkpoint.close()).unwrap();
+            let reopened = AppSession::load_from(rt.id(), &event_loop.sessions_dir).unwrap();
+            assert_eq!(reopened.history_snapshot().messages, history.messages);
+            assert_eq!(reopened.history_snapshot().ids, history.ids);
+            assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
+            assert!(
+                !reopened
+                    .context_events()
+                    .iter()
+                    .any(|event| event["t"] == "fork")
+            );
+        },
+    );
+}
+
+#[test_case(None; "durable")]
+#[test_case(Some(ForkFailure::Rollback); "sync_and_rollback_fail")]
+fn applied_rewind_matches_reopened_session(failure: Option<ForkFailure>) {
+    with_event_loop_runtime(
+        |harness| rewind_runtime(harness, failure),
+        |event_loop| {
+            event_loop.dispatch(0, vec![Action::BeginRewind]);
+            let rt = &mut event_loop.sessions[0];
+            let root = rt.app.root_agent.as_ref().unwrap().clone();
+            let actor = root.actor().unwrap();
+            let ticket = actor
+                .admit_turn(
+                    AgentInput::new(REWIND_QUEUED.into(), vec![]),
+                    None,
+                    String::new(),
+                )
+                .unwrap();
+            rt.app.input_box.set_input(REWIND_DRAFT.into());
+            rt.app.persist_input();
+            let completion = select_rewind(event_loop);
+            assert!(matches!(
+                &completion,
+                InternalEvent::RewindCommitted { result: Ok(RewindOutcome::Fork { warning, .. }), .. }
+                    if warning.is_some() == failure.is_some()
+            ));
+            assert_eq!(actor.snapshot().queued, 0);
+            assert!(ticket.peek_result().is_some());
+            event_loop.handle_internal(completion);
+            let app = &mut event_loop.sessions[0].app;
+            assert_eq!(app.input_box.buffer.value(), REWIND_TARGET);
+            assert!(app.main_chat().last_message_text().contains(REWIND_NOTE));
+            assert!(app.queue.is_empty());
+            if failure.is_some() {
+                assert!(app.flash_text().is_some_and(
+                    |text| text.starts_with(REWIND_UNCERTAIN) && text.contains(REWIND_IO_ERROR)
+                ));
+            }
+            let rt = &event_loop.sessions[0];
+            let reopened = AppSession::load_from(rt.id(), &event_loop.sessions_dir).unwrap();
+            assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_TARGET));
+            let reopened_view = reopened.latest_state().unwrap();
+            assert!(
+                !reopened_view.scopes[&Some(root.id())]
+                    .admitted
+                    .contains_key(&ticket.turn_id())
+            );
+            let history = rt.handles.history.load_full();
+            assert_eq!(reopened.history_snapshot().messages, history.messages);
+            assert_eq!(reopened.history_snapshot().ids, history.ids);
+            let view = root.manager().journal().snapshot().fold().unwrap();
+            assert!(
+                view.scopes[&Some(root.id())]
+                    .results
+                    .iter()
+                    .any(|(turn, _)| *turn == ticket.turn_id())
+            );
+        },
+    );
+}
+
+#[test_case(false; "submit_releases_held_input")]
+#[test_case(true; "escape_discards_held_input")]
+fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
+    const FIRST: &str = "failing request";
+    const HELD: &str = "held request";
+    const NEXT: &str = "new request";
+    const FAILURE: &str = "fixture request failed";
+
+    struct FailingProvider {
+        entered: flume::Sender<()>,
+        fail: flume::Receiver<()>,
+    }
+
+    impl Provider for FailingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _model: &'a Model,
+            _messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a serde_json::Value,
+            _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
+            _opts: RequestOptions,
+            _session_id: Option<&'a SessionRef>,
+            _invocation: &'a Invocation,
+            _delivery: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                self.entered.send(()).unwrap();
+                self.fail.recv_async().await.unwrap();
+                Err(AgentError::Config {
+                    message: FAILURE.into(),
+                })
+            })
+        }
+    }
+
+    let (entered, requests) = flume::unbounded();
+    let (fail, gate) = flume::bounded(1);
+    with_event_loop_runtime(
+        |harness| {
+            harness
+                .ctx()
+                .spawn_runtime_with_provider(
+                    harness.session(),
+                    Some(PreparedProvider {
+                        model: crate::components::test_model(),
+                        provider: Arc::new(FailingProvider {
+                            entered,
+                            fail: gate,
+                        }),
+                    }),
+                )
+                .unwrap()
+        },
+        |event_loop| {
+            let submit = |event_loop: &mut EventLoop<'_>, text: &str| {
+                event_loop.handle_input(Event::Paste(text.into()));
+                event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Enter)));
+            };
+            let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+            let actor = manager.actor(root).unwrap();
+            submit(event_loop, FIRST);
+            requests.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+            actor
+                .admit_turn_with_options(
+                    AgentInput::new(HELD.into(), vec![]),
+                    None,
+                    String::new(),
+                    TurnAdmissionOptions {
+                        provenance: TurnProvenance {
+                            origin: TurnOrigin::User,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            fail.send(()).unwrap();
+            pump_until(event_loop, |event_loop| {
+                actor.input_held()
+                    && matches!(&event_loop.sessions[0].app.status, Status::Error { message, .. } if message == FAILURE)
+            });
+            let runtime = &event_loop.sessions[0];
+            assert_eq!(runtime.app.queue.text_messages(), [HELD]);
+            assert!(!runtime.quiescent());
+            assert!(requests.is_empty());
+
+            if cancel {
+                for _ in 0..2 {
+                    event_loop.handle_input(Event::Key(crate::components::key(KeyCode::Esc)));
+                }
+                let app = &event_loop.sessions[0].app;
+                assert!(!actor.input_held());
+                assert!(app.queue.is_empty());
+                assert_eq!(app.status, Status::Idle);
+                assert!(requests.is_empty());
+            } else {
+                let presentation = runtime.app.run_id;
+                submit(event_loop, NEXT);
+                let app = &event_loop.sessions[0].app;
+                assert_eq!(app.run_id, presentation);
+                assert_ne!(app.chats[0].last_message_text(), NEXT);
+                requests.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+                pump_until(event_loop, |event_loop| {
+                    let chat = &event_loop.sessions[0].app.chats[0];
+                    (0..chat.message_count()).any(|i| {
+                        chat.message_at(i)
+                            .is_some_and(|message| message.text == HELD)
+                    })
+                });
+                assert!(!actor.input_held());
+            }
+        },
+    );
+}
+
+#[test]
+fn turn_submitted_at_startup_completes_on_prepared_provider() {
+    with_event_loop(|event_loop| {
+        let pending = Arc::new(PendingProvider::default());
+        let runtime = event_loop
+            .ctx
+            .spawn_runtime_with_provider(
+                AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd),
+                Some(PreparedProvider {
+                    model: Model::from_spec(PREPARED_MODEL).unwrap(),
+                    provider: Arc::clone(&pending) as Arc<dyn Provider>,
+                }),
+            )
+            .unwrap();
+        let index = event_loop.push_runtime(runtime);
+        let seeded = {
+            let current = event_loop.sessions[index].model_slot.load();
+            PreparedModel {
+                model: current.model.clone(),
+                provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
+            }
+        };
+        event_loop
+            .submit_text(index, STARTUP_PROMPT.into())
+            .unwrap();
+
+        let (requests_tx, requests_rx) = flume::unbounded();
+        let (prepare, started, release) = gated_preparer(Arc::new(AnsweringProvider {
+            requests: requests_tx,
+            usage: TokenUsage::default(),
+        }));
+        StartupPrepare {
+            spec: Arc::from(PREPARED_MODEL),
+            pending,
+            root: false,
+            targets: vec![(event_loop.sessions[index].id(), seeded)],
+        }
+        .spawn(prepare, event_loop.internal_tx.clone())
+        .detach();
+        started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+        assert!(requests_rx.is_empty());
+
+        release.send(()).unwrap();
+        assert_eq!(
+            requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
+            PREPARED_MODEL
+        );
+        let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
+        let actor = manager.actor(root).unwrap();
+        let before = event_loop.sessions[index]
+            .model_slot
+            .load()
+            .provider
+            .identity();
+        pump_until(event_loop, |event_loop| {
+            matches!(actor.snapshot().latest, Some(TurnOutcome::Completed { .. }))
+                && event_loop.sessions[index]
+                    .model_slot
+                    .load()
+                    .provider
+                    .identity()
+                    != before
+        });
+        shutdown_manager(&manager);
+    });
+}
+
+#[test_case(false; "startup_model_ready")]
+#[test_case(true; "startup_model_still_preparing")]
+fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bool) {
+    const RESTORE_FAILURE: &str = "saved model credentials unavailable";
+    const PREPARED_WINDOW: u32 = 123_456;
+    const SAVED_INPUT_PRICE: f64 = 2.0;
+    const FALLBACK_INPUT_PRICE: f64 = 4.0;
+    const USAGE: TokenUsage = TokenUsage {
+        input: 1_000,
+        output: 0,
+        cache_creation: 0,
+        cache_read: 0,
+    };
+    const FALLBACK_COST: f64 = 0.004;
+    let (waiting_tx, waiting_rx) = flume::bounded(1);
+    let waiter = Arc::new(PendingProvider::with_request_probe(waiting_tx));
+    let runtime_waiter = Arc::clone(&waiter);
+    let (requests_tx, requests_rx) = flume::unbounded();
+    let fallback: Arc<dyn Provider> = Arc::new(AnsweringProvider {
+        requests: requests_tx,
+        usage: USAGE,
+    });
+    let startup = Arc::new(PendingProvider::default());
+    let root = AgentId::generate();
+    let turn = TurnId::generate();
+    with_event_loop_runtime(
+        |harness| {
+            if startup_pending {
+                let ctx = harness.ctx.as_mut().unwrap();
+                let model = ctx.model_slot.load().model.clone();
+                ctx.model_slot = ProviderSlot::new(model, startup.clone()).0;
+            }
+            let ctx = harness.ctx();
+            let mut session = harness.session();
+            session.model = PREPARED_MODEL.into();
+            session.bind_root_id(root).unwrap();
+            session.push_message(Message::user(STARTUP_PROMPT.into()));
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(root),
+                generation: 0,
+                change: StateChange::Admitted {
+                    turn,
+                    origin: StoredTurnOrigin::User,
+                },
+            });
+            session.save(&ctx.storage).unwrap();
+            let mut saved_model = Model::from_spec(PREPARED_MODEL).unwrap();
+            saved_model.pricing.input = SAVED_INPUT_PRICE;
+            let mut runtime = ctx
+                .prepare_runtime_with_options(
+                    session,
+                    Some(PreparedProvider {
+                        model: saved_model,
+                        provider: runtime_waiter.clone(),
+                    }),
+                    PrepareOptions::default(),
+                    Some(runtime_waiter),
+                )
+                .unwrap()
+                .activate(&ctx.model_slot, None)
+                .unwrap();
+            runtime.activate_deferred();
+            runtime
+        },
+        |event_loop| {
+            waiting_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+            let runtime = &event_loop.sessions[0];
+            let session = runtime.id();
+            let actor = runtime.handles.manager_and_root().0.actor(root).unwrap();
+            let ticket = actor.turn_ticket(turn).unwrap();
+            let config = actor.effective_config().unwrap();
+            assert_eq!(config.model.spec(), PREPARED_MODEL);
+            assert_eq!(config.model.pricing.input, SAVED_INPUT_PRICE);
+            let mut startup_model = event_loop.ctx.model_slot.load().model.clone();
+            startup_model.context_window = PREPARED_WINDOW;
+            startup_model.pricing.input = FALLBACK_INPUT_PRICE;
+            let startup_spec = startup_model.spec();
+            let startup_id = startup_model.id.clone();
+            let prepared_startup = PreparedModel {
+                model: startup_model,
+                provider: fallback,
+            };
+            if !startup_pending {
+                event_loop.ctx.model_slot.install(
+                    prepared_startup.model.clone(),
+                    prepared_startup.provider.clone(),
+                );
+            }
+            StartupPrepare {
+                spec: Arc::from(PREPARED_MODEL),
+                pending: waiter,
+                root: false,
+                targets: vec![(
+                    session,
+                    PreparedModel {
+                        model: config.model.clone(),
+                        provider: config.provider.clone(),
+                    },
+                )],
+            }
+            .spawn(
+                sync_preparer(|_| Err(Arc::from(RESTORE_FAILURE))),
+                event_loop.internal_tx.clone(),
+            )
+            .detach();
+            let event = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+            assert!(matches!(event, InternalEvent::StartupPrepared { .. }));
+            event_loop.handle_internal(event);
+            assert_eq!(
+                event_loop.sessions[0].app.flash_text(),
+                Some(
+                    restore_warning(
+                        PREPARED_MODEL,
+                        &ConfigChangeError::ModelPreparation(RESTORE_FAILURE.into()).to_string(),
+                        &prepared_startup.model,
+                    )
+                    .as_str()
+                ),
+            );
+            if startup_pending {
+                assert_eq!(
+                    actor.effective_config().unwrap().model.spec(),
+                    PREPARED_MODEL
+                );
+                assert!(requests_rx.is_empty());
+                smol::block_on(startup.fill(Ok(prepared_startup)));
+            }
+            assert_eq!(
+                requests_rx.recv_timeout(PUMP_TIMEOUT).unwrap(),
+                startup_spec
+            );
+            let outcome = smol::block_on(bounded_session_op(
+                async { Ok(ticket.wait().await) },
+                PUMP_TIMEOUT,
+            ))
+            .unwrap();
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(outcome.turn_id(), turn);
+            assert_eq!(
+                actor.effective_config().unwrap().model.context_window,
+                PREPARED_WINDOW
+            );
+            let saved = AppSession::load(session, &event_loop.ctx.storage).unwrap();
+            let state = saved.latest_state().unwrap();
+            assert_eq!(
+                state.scopes[&Some(root)].config.as_ref().unwrap().model,
+                startup_spec
+            );
+            assert_eq!(saved.usage_by_model().len(), 1);
+            assert_eq!(
+                saved.usage_by_model()[&startup_id],
+                USAGE.billed(Some(FALLBACK_COST))
+            );
+
+            let mut switched = None;
+            let mut completed = None;
+            let events = &event_loop.sessions[0].handles.events;
+            while let Some(SessionEvent::Agent(envelope)) = events.try_next() {
+                match envelope.event {
+                    AgentEvent::ModelSwitched {
+                        spec,
+                        context_window,
+                    } => {
+                        switched = Some((spec, context_window));
+                    }
+                    AgentEvent::TurnComplete(event) => completed = Some(event),
+                    _ => {}
+                }
+            }
+            assert_eq!(switched, Some((startup_spec, PREPARED_WINDOW)));
+            let completed = completed.unwrap();
+            assert_eq!(completed.model, startup_id);
+            assert_eq!(completed.cost, Some(FALLBACK_COST));
+        },
+    );
+}
