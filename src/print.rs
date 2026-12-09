@@ -29,7 +29,7 @@ use makima_agent::session::{
     Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
 };
 use makima_agent::tools::offload::OffloadCleanup;
-use makima_agent::turn_result::{TurnResult, add_event_cost};
+use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};
 use makima_commands::{
     CommandContent, CommandOutcome, CommandRegistry, InputDispatch, IsolatedTurn, TargetHandle,
@@ -113,10 +113,13 @@ impl PrintTurnState {
         };
         self.num_turns = result.num_turns;
         self.usage = result.usage;
-        self.stop_reason = result.stop_reason.or(self.stop_reason);
-        self.is_error |= result.is_error;
-        if let Some(failure) = result.failure {
-            self.result_text = failure;
+        match result.end {
+            TurnEnd::Completed(reason) => self.stop_reason = Some(reason),
+            TurnEnd::Cancelled => self.is_error = true,
+            TurnEnd::Failed(failure) => {
+                self.is_error = true;
+                self.result_text = failure;
+            }
         }
         true
     }

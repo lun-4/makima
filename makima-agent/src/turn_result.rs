@@ -17,16 +17,21 @@ pub fn add_event_cost(total: &mut Option<f64>, event: &AgentEvent) {
     }
 }
 
+/// How a turn ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnEnd {
+    Completed(DoneReason),
+    Cancelled,
+    /// Carries the failure's user-facing message.
+    Failed(String),
+}
+
 /// How a turn ended, as the headless frontends report it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnResult {
     pub num_turns: u32,
     pub usage: TokenUsage,
-    /// Set when the turn completed.
-    pub stop_reason: Option<DoneReason>,
-    pub is_error: bool,
-    /// The failure's message, when the turn failed.
-    pub failure: Option<String>,
+    pub end: TurnEnd,
 }
 
 impl TurnResult {
@@ -43,17 +48,100 @@ impl TurnResult {
 
 impl From<&TurnOutcome> for TurnResult {
     fn from(outcome: &TurnOutcome) -> Self {
-        let (stop_reason, failure) = match outcome {
-            TurnOutcome::Completed { reason, .. } => (Some(*reason), None),
-            TurnOutcome::Failed { failure, .. } => (None, Some(failure.user_message.clone())),
-            TurnOutcome::Cancelled { .. } => (None, None),
-        };
         Self {
             num_turns: outcome.num_turns(),
             usage: outcome.usage(),
-            is_error: stop_reason.is_none(),
-            stop_reason,
-            failure,
+            end: match outcome {
+                TurnOutcome::Completed { reason, .. } => TurnEnd::Completed(*reason),
+                TurnOutcome::Failed { failure, .. } => {
+                    TurnEnd::Failed(failure.user_message.clone())
+                }
+                TurnOutcome::Cancelled { .. } => TurnEnd::Cancelled,
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_providers::{Message, TokenUsage};
+    use test_case::test_case;
+
+    use super::{TurnEnd, TurnResult, add_event_cost};
+    use crate::actor::CompactionStatus;
+    use crate::{
+        AgentEvent, AgentId, DoneReason, TurnCancellationReason, TurnCompleteEvent, TurnFailure,
+        TurnFailureKind, TurnId, TurnOutcome,
+    };
+
+    const COST: f64 = 0.25;
+    const FAILURE: &str = "provider is down";
+    const NUM_TURNS: u32 = 3;
+
+    fn usage() -> TokenUsage {
+        TokenUsage {
+            input: 7,
+            ..Default::default()
+        }
+    }
+
+    fn compaction(reported: bool) -> AgentEvent {
+        AgentEvent::CompactionDone {
+            status: CompactionStatus::Completed,
+            context_size: None,
+            summary: None,
+            error: None,
+            cost: Some(COST),
+            reported,
+        }
+    }
+
+    fn response() -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message::user(String::new()),
+            usage: usage(),
+            model: String::new(),
+            cost: Some(COST),
+            context_size: None,
+            context_window: 0,
+        }))
+    }
+
+    #[test_case(response(), Some(COST) ; "response_cost_counts")]
+    #[test_case(compaction(false), Some(COST) ; "unreported_compaction_cost_counts")]
+    #[test_case(compaction(true), None ; "reported_compaction_cost_is_left_to_its_result")]
+    fn add_event_cost_charges_each_cost_once(event: AgentEvent, expected: Option<f64>) {
+        let mut total = None;
+        add_event_cost(&mut total, &event);
+        assert_eq!(total, expected);
+    }
+
+    fn failure() -> TurnFailure {
+        TurnFailure {
+            kind: TurnFailureKind::Provider,
+            diagnostic: String::new(),
+            user_message: FAILURE.into(),
+            retryable: false,
+        }
+    }
+
+    #[test_case(
+        TurnOutcome::completed(AgentId::generate(), TurnId::generate(), usage(), NUM_TURNS, DoneReason::MaxTurns),
+        TurnEnd::Completed(DoneReason::MaxTurns) ; "completed")]
+    #[test_case(
+        TurnOutcome::cancelled(AgentId::generate(), TurnId::generate(), usage(), NUM_TURNS, TurnCancellationReason::User),
+        TurnEnd::Cancelled ; "cancelled")]
+    #[test_case(
+        TurnOutcome::failed(AgentId::generate(), TurnId::generate(), usage(), NUM_TURNS, failure()),
+        TurnEnd::Failed(FAILURE.into()) ; "failed")]
+    fn outcome_reduces_to_its_end(outcome: TurnOutcome, end: TurnEnd) {
+        assert_eq!(
+            TurnResult::from(&outcome),
+            TurnResult {
+                num_turns: NUM_TURNS,
+                usage: usage(),
+                end,
+            }
+        );
     }
 }
