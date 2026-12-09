@@ -1,5 +1,6 @@
 use std::mem;
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -7,6 +8,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthChar;
 
+use crate::components::keybindings::key;
+use crate::components::scrollbar::saturating_u16;
 use crate::text_buffer::TextBuffer;
 use crate::theme::{self, Theme};
 
@@ -90,18 +93,119 @@ impl ListViewport {
         self.offset = self.offset.min(self.max_offset(content_rows));
     }
 
-    /// Positive `delta` scrolls toward the top, like a mouse wheel.
     pub fn scroll(&mut self, delta: i32, content_rows: usize) {
-        self.offset = if delta > 0 {
-            self.offset.saturating_sub(delta as usize)
-        } else {
-            self.offset.saturating_add(delta.unsigned_abs() as usize)
-        };
+        self.offset = scroll_by(self.offset, delta);
         self.clamp_scroll(content_rows);
     }
 
     pub fn scroll_to(&mut self, line: u16, content_rows: usize) {
         self.offset = usize::from(line).min(self.max_offset(content_rows));
+    }
+}
+
+/// Positive `delta` scrolls toward the top, like a mouse wheel.
+fn scroll_by(offset: usize, delta: i32) -> usize {
+    let distance = delta.unsigned_abs() as usize;
+    if delta > 0 {
+        offset.saturating_sub(distance)
+    } else {
+        offset.saturating_add(distance)
+    }
+}
+
+pub(crate) fn apply_scroll_delta(offset: u16, delta: i32) -> u16 {
+    saturating_u16(scroll_by(offset.into(), delta))
+}
+
+pub(crate) struct ModalScroll {
+    offset: u16,
+    max_offset: u16,
+    viewport_h: u16,
+    auto_scroll: bool,
+}
+
+impl ModalScroll {
+    pub fn new() -> Self {
+        Self {
+            offset: 0,
+            max_offset: 0,
+            viewport_h: 0,
+            auto_scroll: true,
+        }
+    }
+
+    pub fn new_top() -> Self {
+        Self {
+            auto_scroll: false,
+            ..Self::new()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let auto_scroll = self.auto_scroll;
+        *self = Self::new();
+        self.auto_scroll = auto_scroll;
+    }
+
+    pub fn offset(&self) -> u16 {
+        self.offset
+    }
+
+    pub fn update_dimensions(&mut self, total: u16, viewport_h: u16) {
+        self.viewport_h = viewport_h;
+        self.max_offset = total.saturating_sub(viewport_h);
+        if self.auto_scroll {
+            self.offset = self.max_offset;
+        } else {
+            self.clamp();
+            if self.offset >= self.max_offset {
+                self.auto_scroll = true;
+            }
+        }
+    }
+
+    pub fn scroll(&mut self, delta: i32) {
+        self.offset = apply_scroll_delta(self.offset, delta);
+        self.clamp();
+        self.auto_scroll = self.offset >= self.max_offset;
+    }
+
+    pub fn scroll_to(&mut self, offset: u16) {
+        self.offset = offset.min(self.max_offset);
+        self.auto_scroll = self.offset >= self.max_offset;
+    }
+
+    pub fn content_len(&self) -> u16 {
+        self.max_offset.saturating_add(self.viewport_h)
+    }
+
+    pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
+        match key_event.code {
+            KeyCode::Up => self.scroll(1),
+            KeyCode::Down => self.scroll(-1),
+            _ if key::SCROLL_HALF_UP.matches(key_event) => self.scroll(self.half_page()),
+            _ if key::SCROLL_HALF_DOWN.matches(key_event) => self.scroll(-self.half_page()),
+            _ if key::SCROLL_LINE_UP.matches(key_event) => self.scroll(1),
+            _ if key::SCROLL_LINE_DOWN.matches(key_event) => self.scroll(-1),
+            _ if key::SCROLL_TOP.matches(key_event) => {
+                self.offset = 0;
+                self.auto_scroll = false;
+            }
+            _ if key::SCROLL_BOTTOM.matches(key_event) => {
+                self.auto_scroll = true;
+                self.offset = self.max_offset;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn half_page(&self) -> i32 {
+        (self.viewport_h / 2).max(1) as i32
+    }
+
+    fn clamp(&mut self) {
+        self.offset = self.offset.min(self.max_offset);
     }
 }
 
