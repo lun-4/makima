@@ -30,10 +30,10 @@ use crate::session_state::{
     StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredModeSnapshot,
     StoredStateRecord, StoredTurnResult,
 };
+use makima_domain::StoredTokenUsage;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
-use makima_domain::{StoredTokenUsage, TokenUsage};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -875,7 +875,7 @@ fn root_record(id: AgentId, seq: u64) -> StoredAgentRecord {
         spawned_by_tool_use_id: None,
         spec: None,
         restorable: Ok(()),
-        usage: TokenUsage::default(),
+        usage: StoredTokenUsage::default(),
         created_seq: seq,
         updated_seq: seq,
         legacy: false,
@@ -2004,7 +2004,7 @@ impl<M, U, T> Session<M, U, T> {
                     spawned_by_tool_use_id: child.map(|child| child.tool_use_id.clone()),
                     spec: None,
                     restorable: Err(LEGACY_CHILD_UNRESTORABLE.to_owned()),
-                    usage: TokenUsage::default(),
+                    usage: StoredTokenUsage::default(),
                     created_seq: seq,
                     updated_seq: seq,
                     legacy: true,

@@ -17,8 +17,9 @@ pub mod title;
 pub use model_policy::{ModelPatternError, ModelPolicy};
 pub use post::{POST_LEVELS, Post, PostLevel};
 pub use provider_tuning::{
-    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
-    RetryPolicy, Timeouts,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_LOW_SPEED_TIMEOUT_SECS, DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
+    DEFAULT_STREAM_TIMEOUT_SECS, RetryPolicy, Timeouts,
 };
 
 pub use selection::{
@@ -56,43 +57,8 @@ impl<T: ?Sized> RwLockExt<T> for RwLock<T> {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    #[serde(default)]
-    pub input: u32,
-    #[serde(default)]
-    pub output: u32,
-    #[serde(default)]
-    pub cache_creation: u32,
-    #[serde(default)]
-    pub cache_read: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<f64>,
-}
-
-impl TokenUsage {
-    pub fn total_input(&self) -> u32 {
-        self.input
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_creation)
-    }
-
-    pub fn total(&self) -> u32 {
-        self.total_input().saturating_add(self.output)
-    }
-}
-
-impl std::ops::AddAssign for TokenUsage {
-    fn add_assign(&mut self, rhs: Self) {
-        self.input = self.input.saturating_add(rhs.input);
-        self.output = self.output.saturating_add(rhs.output);
-        self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
-        self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
-        add_cost(&mut self.cost, rhs.cost);
-    }
-}
-
-/// Per-model token breakdown entry stored with a session.
+/// Token counts and what they billed, as sessions persist them: per turn
+/// record and per model.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StoredTokenUsage {
     #[serde(default)]

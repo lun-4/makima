@@ -199,7 +199,7 @@ mod tests {
         CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, HostRequest, HostResponse,
         ProducerPrecedence, Registration, TargetCapabilities,
     };
-    use makima_domain::TokenUsage as StoredTokenUsage;
+    use makima_domain::StoredTokenUsage;
     use makima_domain::id::MakimaId;
     use makima_providers::provider::Provider;
     use makima_providers::{Message, TokenUsage};

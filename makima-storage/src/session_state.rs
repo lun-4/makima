@@ -1,7 +1,7 @@
 use crate::sessions::StoredRule;
 use imbl::{OrdMap, OrdSet};
 use makima_domain::id::{AgentId, MakimaId, TurnId};
-use makima_domain::{ModelSelection, StoredThinking, TokenUsage};
+use makima_domain::{ModelSelection, StoredThinking, StoredTokenUsage};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
@@ -147,7 +147,7 @@ pub struct StoredAgentRecord {
     pub spawned_by_tool_use_id: Option<String>,
     pub spec: Option<StoredAgentSpec>,
     pub restorable: Result<(), String>,
-    pub usage: TokenUsage,
+    pub usage: StoredTokenUsage,
     pub created_seq: u64,
     pub updated_seq: u64,
     pub legacy: bool,
@@ -266,7 +266,7 @@ pub struct StoredTurnResult {
 pub struct StoredTurnOutcome {
     pub agent_id: AgentId,
     pub turn_id: TurnId,
-    pub usage: TokenUsage,
+    pub usage: StoredTokenUsage,
     pub num_turns: u32,
     pub cost: Option<f64>,
     pub list_cost: Option<f64>,

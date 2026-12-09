@@ -13,7 +13,7 @@ use crate::journal::SessionJournalSnapshot;
 use crate::{ActorError, ActorLifecycle, AgentActorHandle, AgentId};
 use futures_lite::FutureExt;
 use makima_domain::LockExt;
-use makima_domain::TokenUsage as RecordUsage;
+use makima_domain::StoredTokenUsage;
 use makima_providers::TokenUsage;
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp,
@@ -605,7 +605,7 @@ impl AgentManagerHandle {
         snapshot: &SessionJournalSnapshot,
         record: &StoredAgentRecord,
     ) -> TokenUsage {
-        let usage = |stored: &RecordUsage| TokenUsage {
+        let usage = |stored: &StoredTokenUsage| TokenUsage {
             input: stored.input,
             output: stored.output,
             cache_creation: stored.cache_creation,

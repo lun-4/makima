@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, string::FromUtf8Error};
 
-use makima_domain::TokenUsage as StoredTokenUsage;
+use makima_domain::StoredTokenUsage;
 use makima_providers::TokenUsage;
 
 use makima_domain::id::MakimaId;

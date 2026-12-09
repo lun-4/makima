@@ -407,18 +407,6 @@ pub struct TokenUsage {
     pub cache_read: u32,
 }
 
-impl From<TokenUsage> for StoredTokenUsage {
-    fn from(s: TokenUsage) -> Self {
-        Self {
-            input: s.input,
-            output: s.output,
-            cache_creation: s.cache_creation,
-            cache_read: s.cache_read,
-            cost: None,
-        }
-    }
-}
-
 impl From<StoredTokenUsage> for TokenUsage {
     fn from(s: StoredTokenUsage) -> Self {
         Self {

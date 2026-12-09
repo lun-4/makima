@@ -5,8 +5,10 @@ use std::time::Duration;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use makima_config_macro::ConfigSection;
 use makima_domain::{
-    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
-    ModelPatternError, ModelPolicy, RetryPolicy, StoredThinking, ThinkingParseError, Timeouts,
+    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_LOW_SPEED_TIMEOUT_SECS, DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
+    DEFAULT_STREAM_TIMEOUT_SECS, ModelPatternError, ModelPolicy, RetryPolicy, StoredThinking,
+    ThinkingParseError, Timeouts,
 };
 use makima_storage::paths;
 use serde::{Deserialize, Serialize};
@@ -65,10 +67,6 @@ const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
 /// An answer allowance, not a ceiling on the request: a turn asks for more
 /// where an effort level needs the room.
 pub const DEFAULT_MAX_TURN_OUTPUT: u32 = 32_768;
-
-pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
-pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
-pub const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 300;
 
 pub const DEFAULT_MAX_LOG_BYTES_MB: u64 = 200;
 pub const DEFAULT_MAX_LOG_FILES: u32 = 10;

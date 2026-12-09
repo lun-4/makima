@@ -1,4 +1,4 @@
-use makima_domain::{LockExt, TokenUsage as RecordUsage};
+use makima_domain::LockExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::take;
@@ -1466,7 +1466,7 @@ impl SessionJournal {
                 agents: snapshot
                     .latest_agent(agent)
                     .map(|mut record| {
-                        record.usage += RecordUsage {
+                        record.usage += StoredTokenUsage {
                             input: usage.input,
                             output: usage.output,
                             cache_creation: usage.cache_creation,

@@ -3,6 +3,9 @@
 
 use std::time::Duration;
 
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_RETRY_BASE_MS: u64 = 2_000;
 /// Server errors are retried for as long as they last, so this cap sets the
 /// pace of a long outage: a minute between tries is around 180 requests over
@@ -50,9 +53,9 @@ pub struct Timeouts {
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
-            connect: Duration::from_secs(10),
-            low_speed: Duration::from_secs(30),
-            stream: Duration::from_secs(300),
+            connect: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            low_speed: Duration::from_secs(DEFAULT_LOW_SPEED_TIMEOUT_SECS),
+            stream: Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS),
             retry: RetryPolicy::default(),
         }
     }
