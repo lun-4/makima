@@ -13,12 +13,15 @@ use crate::components::Action;
 use crate::components::input::Submission;
 
 use crate::terminal;
+use ratatui::DefaultTerminal;
 
 use super::{
-    ConfigTarget, EventLoop, InternalEvent, MOVED_BACKGROUND_PREFIX, NO_MAILBOX_ERR, NOT_LIVE_ERR,
-    SessionStatus, dispatch_mode_commit, dispatch_option_change, prepare_terminal_handoff,
-    ring_bell,
+    ConfigTarget, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus, dispatch_mode_commit,
+    dispatch_option_change, prepare_terminal_handoff,
 };
+
+const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
+const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
     Input(Submission),
@@ -26,11 +29,19 @@ pub(super) enum WakeOperation {
 }
 
 impl EventLoop<'_> {
-    pub(super) fn prepare_terminal_handoff(&mut self) {
+    /// Lends the terminal to {run} (an editor, a suspend) with input paused;
+    /// the terminal's focus is unknown until the next event proves it.
+    fn hand_off_terminal<T>(&mut self, run: impl FnOnce(&mut DefaultTerminal) -> T) -> T {
         prepare_terminal_handoff(
             self.sessions.iter_mut().map(|rt| &mut rt.app),
             &mut self.terminal_focused,
         );
+        let result = {
+            let _pause = self.input.pause();
+            run(self.terminal)
+        };
+        self.terminal_focused = false;
+        result
     }
 
     pub(super) fn target_runtime_index(&self, target: &AgentRef) -> Result<usize, String> {
@@ -59,13 +70,7 @@ impl EventLoop<'_> {
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
     pub(super) fn open_editor(&mut self, idx: usize, path: &Path) -> i32 {
-        self.prepare_terminal_handoff();
-        let result = {
-            let _pause = self.input.pause();
-            terminal::open_in_editor(path, self.terminal)
-        };
-        self.terminal_focused = false;
-        match result {
+        match self.hand_off_terminal(|terminal| terminal::open_in_editor(path, terminal)) {
             Ok(code) => code,
             Err(e) => {
                 self.sessions[idx].app.flash(e);
@@ -269,14 +274,10 @@ impl EventLoop<'_> {
                 self.open_editor(idx, &path);
             }
             Action::EditInputInEditor => {
-                self.prepare_terminal_handoff();
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
-                let result = {
-                    let _pause = self.input.pause();
-                    terminal::edit_temp_content(&current_text, self.terminal)
-                };
-                self.terminal_focused = false;
-                match result {
+                match self.hand_off_terminal(|terminal| {
+                    terminal::edit_temp_content(&current_text, terminal)
+                }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);
                         self.sessions[idx].app.input_box.set_input(edited);
@@ -287,13 +288,8 @@ impl EventLoop<'_> {
             Action::Btw(question, images) => {
                 self.sessions[idx].app.start_btw(question, images);
             }
-            Action::Suspend => {
-                self.prepare_terminal_handoff();
-                let _pause = self.input.pause();
-                terminal::suspend(self.terminal);
-                self.terminal_focused = false;
-            }
-            Action::Bell => ring_bell(),
+            Action::Suspend => self.hand_off_terminal(terminal::suspend),
+            Action::Bell => terminal::ring_bell(),
             Action::RefreshModels => self.refresh_models(),
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
         }

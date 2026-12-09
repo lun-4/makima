@@ -95,8 +95,9 @@ use config::{
 use deletion::{delete_session, discard_session};
 use lifecycle::NewTab;
 use lock::{
-    LockSettlement, SessionLockState, complete_runtime_heartbeat, release_lock_state,
-    settle_lock_state, start_runtime_heartbeat, stop_runtime_after_recovery_failure,
+    LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement,
+    SessionLockState, complete_runtime_heartbeat, release_lock_state, settle_lock_state,
+    start_runtime_heartbeat, stop_runtime_after_recovery_failure,
 };
 use models::{StartupPrepare, discover_models};
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
@@ -114,18 +115,7 @@ const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
 const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
-const CONFIG_EXPIRED_ERR: &str = "configuration preparation expired";
-const UNSUPPORTED_AGENT_OPTION_PREFIX: &str = "unsupported agent option";
 const NOT_LIVE_ERR: &str = "session not live";
-const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
-const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
-const STARTUP_FALLBACK_NOT_ADOPTED: &str =
-    "startup model fallback did not replace the pending provider";
-const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
-const LOCK_LOST_MSG: &str = "Session lock lost to another process; stopping without saving";
-const LOCK_LOST_REPLACEMENT_ERR: &str = "session lock was lost; replacement is disabled";
-const LOCK_UNAVAILABLE_REPLACEMENT_ERR: &str =
-    "session lock ownership is unavailable; replacement is disabled";
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
@@ -553,7 +543,7 @@ impl<'t> EventLoop<'t> {
             self.sync_orchestration();
             dirty |= self.tick();
             if self.sessions[self.focused].app.take_pending_bell() {
-                ring_bell();
+                terminal::ring_bell();
             }
             match self.drain_channels() {
                 Ok(d) => dirty |= d,
@@ -888,7 +878,7 @@ impl<'t> EventLoop<'t> {
         let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
         self.dispatch(idx, actions);
         if self.sessions[idx].app.take_pending_bell() {
-            ring_bell();
+            terminal::ring_bell();
         }
     }
 
@@ -1095,11 +1085,4 @@ where
         Err(SESSION_OP_TIMEOUT_ERR.to_owned())
     })
     .await
-}
-
-fn ring_bell() {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(b"\x07");
-    let _ = out.flush();
 }

@@ -225,6 +225,12 @@ pub(crate) fn set_window_title(title: &str) -> std::io::Result<()> {
     write_sequence(&window_title_sequence(TerminalMux::detect(), title))
 }
 
+pub(crate) fn ring_bell() {
+    if let Err(error) = write_sequence(BELL_SEQUENCE) {
+        tracing::warn!(%error, "terminal bell failed");
+    }
+}
+
 fn write_mux_sequence(sequence: &str) {
     let _ = write_sequence(&TerminalMux::detect().wrap_for_mux(sequence.into()));
 }

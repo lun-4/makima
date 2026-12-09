@@ -17,9 +17,12 @@ use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::provider_usage::ProviderIdentity;
 
 use super::{
-    ConfigTarget, EventLoop, InternalEvent, SESSION_OP_TIMEOUT, STARTUP_FALLBACK_NOT_ADOPTED,
-    SessionOpKind, prepare_config_change, reserve_config_change,
+    ConfigTarget, EventLoop, InternalEvent, SESSION_OP_TIMEOUT, SessionOpKind,
+    prepare_config_change, reserve_config_change,
 };
+
+const STARTUP_FALLBACK_NOT_ADOPTED: &str =
+    "startup model fallback did not replace the pending provider";
 
 /// A model startup seeded with a [`PendingProvider`] instead of waiting for
 /// its prepare. `targets` are the runtimes seeded on it, with the model and

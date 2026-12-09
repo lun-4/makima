@@ -6,7 +6,7 @@ use crate::app::{App, Msg};
 
 use crate::terminal;
 
-use super::{EventLoop, ring_bell};
+use super::EventLoop;
 
 #[cfg(not(windows))]
 pub(super) fn terminal_focus_event(event: &Event) -> Option<bool> {
@@ -63,7 +63,7 @@ impl EventLoop<'_> {
                 let actions = self.sessions[self.focused].update(msg);
                 self.dispatch(self.focused, actions);
                 if self.sessions[self.focused].app.take_pending_bell() {
-                    ring_bell();
+                    terminal::ring_bell();
                 }
             }
             pending = leftover;

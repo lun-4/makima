@@ -28,10 +28,12 @@ use makima_storage::id::MakimaId;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 
 use super::{
-    CONFIG_EXPIRED_ERR, CommandReply, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR,
-    NOT_LIVE_ERR, SESSION_OP_TIMEOUT, SessionRuntime, UNSUPPORTED_AGENT_OPTION_PREFIX, approval,
-    completed,
+    CommandReply, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR,
+    SESSION_OP_TIMEOUT, SessionRuntime, approval, completed,
 };
+
+pub(super) const CONFIG_EXPIRED_ERR: &str = "configuration preparation expired";
+const UNSUPPORTED_AGENT_OPTION_PREFIX: &str = "unsupported agent option";
 
 /// Commits mode `id` on `target` and reports it as one session op.
 pub(super) fn dispatch_mode_commit(

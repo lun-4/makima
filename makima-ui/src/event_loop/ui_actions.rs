@@ -8,7 +8,7 @@ use crate::components::ExitRequest;
 
 use crate::terminal;
 
-use super::{EventLoop, ring_bell};
+use super::EventLoop;
 
 impl UiSink for EventLoop<'_> {
     fn notify(&mut self, text: String) {
@@ -105,7 +105,7 @@ impl UiSink for EventLoop<'_> {
                 // An active (non-deferred) ask rings now; a deferred one rings
                 // on promotion. Draining here keeps the active path immediate.
                 if app.take_pending_bell() {
-                    ring_bell();
+                    terminal::ring_bell();
                 }
             }
             UiAction::Session { req, reply_tx } => {

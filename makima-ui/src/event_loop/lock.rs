@@ -6,7 +6,13 @@ use tracing::warn;
 
 use crate::components::ExitRequest;
 
-use super::{AGENT_SHUTDOWN_TIMEOUT, InternalEvent, LOCK_LOST_MSG, SessionRuntime};
+use super::{AGENT_SHUTDOWN_TIMEOUT, InternalEvent, SessionRuntime};
+
+pub(super) const LOCK_LOST_MSG: &str =
+    "Session lock lost to another process; stopping without saving";
+pub(super) const LOCK_LOST_REPLACEMENT_ERR: &str = "session lock was lost; replacement is disabled";
+pub(super) const LOCK_UNAVAILABLE_REPLACEMENT_ERR: &str =
+    "session lock ownership is unavailable; replacement is disabled";
 
 pub(super) enum SessionLockState {
     Held(ClaimedSessionLock),

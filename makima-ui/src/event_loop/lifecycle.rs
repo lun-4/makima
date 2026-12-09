@@ -25,11 +25,12 @@ use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR,
-    PreparedSessionRuntime, RUNTIME_GONE_ERR, RuntimeTarget, SessionRuntime, SpawnCtx,
-    assign_session_focus, bounded_session_op, close_coordinator, discard_session,
-    drain_session_tool_lifecycles, ensure_replacement_lock_available, release_lock_state,
-    replace_session_runtime,
+    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, SpawnCtx, assign_session_focus,
+    bounded_session_op, close_coordinator, discard_session, drain_session_tool_lifecycles,
+    ensure_replacement_lock_available, release_lock_state, replace_session_runtime,
 };
+
+const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
 
 /// Why a blank tab is being opened, settled once its provider is prepared.
 pub(super) enum NewTab {

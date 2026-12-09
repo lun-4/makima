@@ -1,4 +1,5 @@
 use super::commands::{command_target_index, live_session_row};
+use super::config::CONFIG_EXPIRED_ERR;
 use super::config::{ConfigTarget, reserve_config_change};
 use super::input::{route_terminal_lifecycle, terminal_focus_event, terminal_input_proves_focus};
 use super::lifecycle::new_session_from_slot;
