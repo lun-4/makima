@@ -88,15 +88,6 @@ impl ActiveCancel {
 }
 
 impl AgentActorHandle {
-    pub fn cancel_local(&self, displayed: u64) -> (Option<TurnId>, u64) {
-        let mut state = self.inner.state.lock_unpoisoned();
-        let cut = self.capture_local_cancel(&mut state, displayed);
-        drop(state);
-        let captured = (cut.turn_id, cut.fence);
-        self.settle_local_cancel(cut);
-        captured
-    }
-
     pub(crate) fn capture_local_cancel(
         &self,
         state: &mut ActorState,
@@ -606,10 +597,7 @@ impl AgentActorHandle {
             }
         }
         #[cfg(any(test, feature = "test-util"))]
-        self.inner
-            .hooks
-            .checkpoints
-            .hit(ActorCheckpoint::AfterCloseCut);
+        self.inner.checkpoints.hit(ActorCheckpoint::AfterCloseCut);
         if let Some(edit) = edit {
             edit.fail(lifecycle_error(lifecycle));
         }

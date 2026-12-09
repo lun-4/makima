@@ -72,7 +72,6 @@ const CONDITION_TIMEOUT: &str = "condition never became true";
 const SMALL_RETAINED_QUOTA: usize = 4;
 const SUSPEND_PUBLICATION_SLOT: &str = "fixture/suspend-publication";
 const SUSPEND_PUBLICATION_VERSION: u32 = 1;
-const RECEIPT_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 const RECEIPT_TEST_TIMED_OUT: &str = "receipt test did not finish";
 const RECEIPT_GATE_TIMED_OUT: &str = "receipt gate was not released";
 const EXPECTED_PERSISTENCE_ERROR: &str = "expected persistence error";
@@ -158,7 +157,7 @@ impl SessionIo for ReceiptGateIo {
             && let Some(release) = self.release.take()
         {
             let _ = self.entered.try_send(());
-            match release.recv_timeout(RECEIPT_TEST_TIMEOUT) {
+            match release.recv_timeout(HANG_GUARD) {
                 Ok(true) => return Err(io::Error::other(RECEIPT_SYNC_FAILED)),
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(io::Error::new(
@@ -175,7 +174,7 @@ impl SessionIo for ReceiptGateIo {
 
 fn receipt_test(test: impl Future<Output = ()>) {
     smol::block_on(or(test, async {
-        smol::Timer::after(RECEIPT_TEST_TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("{RECEIPT_TEST_TIMED_OUT}");
     }));
 }
@@ -202,7 +201,7 @@ fn root_spawn_waits_for_writer_receipt_before_opening_admission() {
         drop(release);
         let root = spawned.recv_async().await.unwrap().unwrap();
         assert!(root.actor().is_ok());
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -404,7 +403,7 @@ fn compaction_result_waits_for_its_settlement_on_disk(settlement: Settlement) {
         if let Some(running) = running {
             running.wait().await;
         }
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -465,7 +464,7 @@ fn cancelled_compaction_report_holds_idle_and_close() {
         assert_eq!(order.first(), Some(&COMPACTION_DONE_EVENT));
         assert_eq!(order.last(), Some(&CLOSE_EVENT));
         assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -541,7 +540,7 @@ fn rolled_back_compaction_requeues_only_for_suspension(interrupted: bool) {
             .unwrap();
         let actor = root.actor().unwrap();
         let compaction = actor.push_compact(1, None).unwrap();
-        poll_until(RECEIPT_TEST_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             matches!(actor.snapshot().status, ActorStatus::Compacting(_)).then_some(())
         })
         .await
@@ -555,7 +554,7 @@ fn rolled_back_compaction_requeues_only_for_suspension(interrupted: bool) {
         assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
         // The runner queues the request again after it reports; shutdown
         // waits for it.
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         let queued = manager
             .journal()
             .snapshot()
@@ -587,7 +586,7 @@ fn claimed_compaction_replays_only_when_suspension_interrupted_it(interrupted: b
             .unwrap();
         let actor = root.actor().unwrap();
         let compaction = actor.push_compact(1, None).unwrap();
-        poll_until(RECEIPT_TEST_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             matches!(actor.snapshot().status, ActorStatus::Compacting(_)).then_some(())
         })
         .await
@@ -608,7 +607,7 @@ fn claimed_compaction_replays_only_when_suspension_interrupted_it(interrupted: b
             .get(&Some(root.id()))
             .map_or(0, |scope| scope.compacts.len());
         assert_eq!(queued, usize::from(interrupted));
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -666,7 +665,7 @@ fn spawn_waits_for_staged_journal_change(cancelled: bool) {
                     .is_ok()
             );
         }
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         writer.close().await.unwrap();
     });
 }
@@ -773,7 +772,7 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
         );
         assert_eq!(child.id, handle.id());
         assert!(handle.actor().is_ok());
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -916,7 +915,7 @@ fn lifecycle_revision_waits_for_earlier_receipt(
                 .await
                 .unwrap();
         }
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         writer.close().await.unwrap();
     });
 }
@@ -1097,7 +1096,7 @@ fn generic_terminal_waits_for_writer_receipt_before_end() {
             events.recv_async().await.unwrap(),
             crate::ActorEvent::End(_)
         ) {}
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -1157,7 +1156,7 @@ fn closed_resident_transcript_uses_journal_before_writer_receipt() {
         drop(release);
         manager.journal().flush().await.unwrap();
         root_gate.release(1);
-        manager.shutdown(RECEIPT_TEST_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -5033,7 +5032,7 @@ fn transcript_key_query_includes_reservations_and_hidden_logical_agents() {
     assert!(hidden.transcript_key_in_use(KEY));
     assert!(!hidden.transcript_key_in_use(AVAILABLE));
     assert_eq!(journal.pending_revision(), pending_revision);
-    let reserved_child = smol::block_on(manager.spawn_child_with(
+    let _reserved_child = smol::block_on(manager.spawn_child_with(
         &current,
         AgentMetadata {
             transcript_key: Some(RESERVED.into()),
@@ -5050,7 +5049,18 @@ fn transcript_key_query_includes_reservations_and_hidden_logical_agents() {
     .unwrap();
     assert!(hidden.transcript_key_in_use(RESERVED));
     assert!(matches!(
-        manager.set_agent_transcript_key(reserved_child.id(), KEY.into()),
+        smol::block_on(manager.spawn_child_with(
+            &current,
+            AgentMetadata {
+                transcript_key: Some(KEY.into()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            |_| -> Result<Box<dyn ActorBackend>, String> {
+                panic!("duplicate transcript key reached the actor factory")
+            },
+        )),
         Err(ManagerError::Policy(_))
     ));
     journal
@@ -5137,15 +5147,22 @@ fn child_graph_metadata_is_persisted_and_explicit_close_is_durable() {
     let snapshot = journal.snapshot();
     assert_eq!(journal.agent(child.id()).unwrap().transcript_key, TOOL);
     let created = journal.agent(child.id()).unwrap().created_seq;
-    manager
-        .set_agent_transcript_key(child.id(), TOOL.into())
-        .unwrap();
+    assert!(matches!(
+        smol::block_on(manager.spawn_child_with(
+            &current,
+            AgentMetadata {
+                transcript_key: Some(String::new()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            |_| -> Result<Box<dyn ActorBackend>, String> {
+                panic!("empty transcript key reached the actor factory")
+            },
+        )),
+        Err(ManagerError::Policy(_))
+    ));
     assert_eq!(journal.snapshot().revision, snapshot.revision);
-    assert!(
-        manager
-            .set_agent_transcript_key(child.id(), String::new())
-            .is_err()
-    );
     assert_eq!(journal.agent(child.id()).unwrap().created_seq, created);
     let mut session = Session::new("test/model", ".");
     snapshot.apply_to(&mut session).unwrap();
@@ -6014,8 +6031,8 @@ fn closing_idle_child_retains_identity_quota_until_retired() {
 }
 
 #[test]
-fn closing_descendants_does_not_resurrect_closed_tombstones() {
-    let (manager, root, current, gate) = active_root(AgentLimits::default());
+fn closing_closed_child_does_not_resurrect_its_tombstone() {
+    let (manager, _root, current, gate) = active_root(AgentLimits::default());
     let child = smol::block_on(manager.spawn_child(
         &current,
         AgentMetadata::default(),
@@ -6032,7 +6049,7 @@ fn closing_descendants_does_not_resurrect_closed_tombstones() {
     );
     let revision = manager.lock_graph().revision;
 
-    manager.close_descendants(root.id()).unwrap();
+    manager.close_subtree(child.id()).unwrap();
 
     assert_eq!(
         child.snapshot().unwrap().graph_lifecycle,
@@ -6524,7 +6541,7 @@ fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
 }
 
 #[test]
-fn close_descendants_rejects_reserved_child_and_preserves_root() {
+fn closing_reserved_child_rejects_its_creation_and_preserves_root() {
     let (manager, root, current, root_gate) = active_root(AgentLimits::default());
     let creating = manager.clone();
     let child_current = current.clone();
@@ -6545,7 +6562,7 @@ fn close_descendants_rejects_reserved_child_and_preserves_root() {
     });
     let child_id = reserved_rx.recv().unwrap();
 
-    manager.close_descendants(root.id()).unwrap();
+    manager.close_subtree(child_id).unwrap();
     assert_eq!(
         manager.node(root.id()).unwrap().graph_lifecycle,
         GraphLifecycle::Live

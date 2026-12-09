@@ -315,6 +315,7 @@ pub struct SessionReuse {
 pub struct SessionPersistence(Arc<SessionWriter>);
 
 impl SessionPersistence {
+    #[cfg(any(test, feature = "test-util"))]
     pub fn from_writer(writer: Arc<SessionWriter>) -> Self {
         Self(writer)
     }

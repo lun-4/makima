@@ -42,7 +42,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed,
     SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
-use makima_agent::turn_result::{TurnResult, add_event_cost};
+use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{
     AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
 };
@@ -2011,11 +2011,13 @@ impl EventPump {
                 self.terminal_run_id = envelope.presentation();
                 let text = mem::take(&mut self.result_text);
                 let result = TurnResult::from(outcome);
-                let text = match result.failure {
-                    Some(failure) if text.is_empty() => failure,
-                    _ => text,
+                let (is_error, text) = match result.end {
+                    TurnEnd::Completed(_) => (false, text),
+                    TurnEnd::Cancelled => (true, text),
+                    TurnEnd::Failed(failure) if text.is_empty() => (true, failure),
+                    TurnEnd::Failed(_) => (true, text),
                 };
-                self.emit_turn_result(hold, result.is_error, text, result.num_turns, result.usage)?;
+                self.emit_turn_result(hold, is_error, text, result.num_turns, result.usage)?;
             }
             AgentEvent::ControlError { message } if envelope.subagent.is_none() => {
                 end_sdk_work(&self.shared);

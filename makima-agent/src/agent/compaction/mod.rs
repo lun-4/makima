@@ -757,7 +757,9 @@ mod tests {
     use crate::agent::test_support::{MockProvider, dyn_provider};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::journal::{JournalChange, JournalCommit, JournalError, SessionJournal};
+    use crate::journal::{
+        JournalChange, JournalCheckpoint, JournalCommit, JournalError, SessionJournal,
+    };
     use makima_providers::{ContentBlock, Role};
     use makima_storage::id::MakimaId;
     use makima_storage::session_state::StateChange;
@@ -1226,21 +1228,23 @@ mod tests {
             let landed_during_commit = Arc::new(AtomicBool::new(false));
             let landed = Arc::clone(&landed_during_commit);
             let (canceller_tx, canceller) = flume::bounded(1);
-            journal.probe_next_commit(Box::new(move || {
-                let (started_tx, started) = flume::bounded(1);
-                canceller_tx
-                    .send(std::thread::spawn(move || {
-                        started_tx.send(()).unwrap();
-                        trigger.cancel();
-                        let _ = fired_tx.send(());
-                    }))
-                    .unwrap();
-                started.recv().unwrap();
-                landed.store(
-                    fired.recv_timeout(CANCEL_PROBE_WAIT).is_ok(),
-                    Ordering::SeqCst,
-                );
-            }));
+            journal
+                .checkpoints
+                .probe(JournalCheckpoint::Commit, move || {
+                    let (started_tx, started) = flume::bounded(1);
+                    canceller_tx
+                        .send(std::thread::spawn(move || {
+                            started_tx.send(()).unwrap();
+                            trigger.cancel();
+                            let _ = fired_tx.send(());
+                        }))
+                        .unwrap();
+                    started.recv().unwrap();
+                    landed.store(
+                        fired.recv_timeout(CANCEL_PROBE_WAIT).is_ok(),
+                        Ordering::SeqCst,
+                    );
+                });
             let config = AgentConfig::default();
             let report = run_compaction(
                 ActorHistory::new(&mut history),

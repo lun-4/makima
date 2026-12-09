@@ -1371,7 +1371,7 @@ fn failed_work_rebind_preserves_dormant_incarnation() {
         let manager = restore(&journal, AgentLimits::default()).unwrap();
         let binding = journal.incarnation(id);
         let reservation = manager.incarnation(id).unwrap().reservation;
-        manager.0.work.remove(id).unwrap();
+        manager.0.work.remove(id);
         let error = manager
             .ensure_resident_with(id, |_| async {
                 panic!("failed work rebind must not invoke the factory")

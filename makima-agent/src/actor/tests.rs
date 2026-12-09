@@ -41,7 +41,7 @@ use super::{
 };
 use crate::actor::ActorCheckpoint;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
-use crate::journal::{JournalError, SessionJournal};
+use crate::journal::{JournalCheckpoint, JournalError, SessionJournal};
 use crate::test_util::poll_until;
 use crate::tools::DescriptionContext;
 use crate::tools::{
@@ -590,7 +590,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
         } else {
             ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
         }
-        let settled = actor.inner.hooks.next_drain();
+        let settled = actor.next_drain();
         release.send(()).unwrap();
         futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
             smol::Timer::after(HANG_GUARD).await;
@@ -820,7 +820,7 @@ fn terminal_checkpoint_holds_exact_wait_settlement_and_runner_exit(fail: bool, s
         assert!(!actor.is_settled());
         let mut exact = Box::pin(actor.wait_outcome(ticket.turn_id()));
         assert!(futures_lite::future::poll_once(&mut exact).await.is_none());
-        let probe_receiver = actor.inner.hooks.next_drain();
+        let probe_receiver = actor.next_drain();
         if shutdown {
             actor.shutdown();
         }
@@ -1701,18 +1701,12 @@ fn transcript_releases_locks_before_encoding_while_turn_settles() {
                 last_messages: LAST_MESSAGES,
                 max_bytes: MAX_BYTES,
             };
-            let (captured_tx, captured_rx) = flume::bounded(1);
-            let (release_tx, release_rx) = flume::bounded(1);
+            let (captured_rx, release_tx) = actor
+                .checkpoints()
+                .pause(ActorCheckpoint::AfterTranscriptSnapshot);
             let reader = actor.clone();
             let reader_request = request.clone();
-            let transcript = scope.spawn(move || {
-                reader
-                    .transcript_inner(reader_request, || {
-                        captured_tx.send(()).unwrap();
-                        release_rx.recv().unwrap();
-                    })
-                    .unwrap()
-            });
+            let transcript = scope.spawn(move || reader.transcript(reader_request).unwrap());
             captured_rx.recv().unwrap();
             gate.open();
             second.wait().await;
@@ -7323,9 +7317,11 @@ fn cancelled_standalone_compaction_journals_before_it_resolves() {
         actor.cancel_existing();
         let (resolved_tx, resolved) = flume::bounded(1);
         let probed = compaction.clone();
-        journal.probe_next_commit(Box::new(move || {
-            resolved_tx.send(probed.peek().is_some()).unwrap();
-        }));
+        journal
+            .checkpoints
+            .probe(JournalCheckpoint::Commit, move || {
+                resolved_tx.send(probed.peek().is_some()).unwrap();
+            });
         release.send(()).unwrap();
         assert_eq!(
             compaction.wait().await.status(),

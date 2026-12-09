@@ -1,13 +1,14 @@
 use makima_domain::LockExt;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use event_listener::{Event, EventListener};
 use makima_providers::ThinkingConfig;
 use thiserror::Error;
+
+#[cfg(test)]
+use crate::test_util::Checkpoints;
 
 pub const MODEL_OPTION_ID: &str = "model";
 pub const YOLO_OPTION_ID: &str = "yolo";
@@ -207,13 +208,17 @@ impl Deref for OptionsState {
 }
 
 #[cfg(test)]
-type OptionsProjector = Box<dyn Fn(&SessionOptionsSnapshot) + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OptionsCheckpoint {
+    /// A committed snapshot is published, before subscribers wake.
+    Published,
+}
 
 pub struct SessionOptions {
     state: Mutex<OptionsState>,
     changed: Event,
     #[cfg(test)]
-    projector: OnceLock<OptionsProjector>,
+    pub(crate) checkpoints: Checkpoints<OptionsCheckpoint>,
 }
 
 pub(crate) struct SessionOptionsReservation {
@@ -232,7 +237,7 @@ impl SessionOptionsReservation {
         state.committed = candidate.state;
         let snapshot = snapshot(&state);
         drop(state);
-        self.options.published(&snapshot);
+        self.options.published();
         snapshot
     }
 }
@@ -286,20 +291,9 @@ impl SessionOptionDefinition {
 }
 
 impl SessionOptions {
-    /// Applies {project} to the current snapshot and then to every committed
-    /// one, synchronously and before subscribers wake. One projector per
-    /// store; a second is ignored.
-    #[cfg(test)]
-    pub fn project(&self, project: impl Fn(&SessionOptionsSnapshot) + Send + Sync + 'static) {
-        project(&self.snapshot());
-        let _ = self.projector.set(Box::new(project));
-    }
-
-    fn published(&self, _snapshot: &SessionOptionsSnapshot) {
+    fn published(&self) {
         #[cfg(test)]
-        if let Some(project) = self.projector.get() {
-            project(_snapshot);
-        }
+        self.checkpoints.hit(OptionsCheckpoint::Published);
         self.changed.notify(usize::MAX);
     }
 
@@ -343,7 +337,7 @@ impl SessionOptions {
             }),
             changed: Event::new(),
             #[cfg(test)]
-            projector: OnceLock::new(),
+            checkpoints: Checkpoints::default(),
         }))
     }
 
@@ -571,32 +565,11 @@ impl SessionOptions {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn commit_batch(
-        candidates: Vec<(&SessionOptionsReservation, SessionOptionsCandidate)>,
-    ) -> Result<Vec<SessionOptionsSnapshot>, SessionOptionError> {
-        Self::commit_batch_with(candidates, || Ok(()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn commit_batch_with(
-        candidates: Vec<(&SessionOptionsReservation, SessionOptionsCandidate)>,
-        before_commit: impl FnOnce() -> Result<(), SessionOptionError>,
-    ) -> Result<Vec<SessionOptionsSnapshot>, SessionOptionError> {
-        let reservations = candidates
-            .iter()
-            .map(|(reservation, _)| *reservation)
-            .collect::<Vec<_>>();
-        let snapshots = Self::commit_batch_unpublished(candidates, before_commit)?;
-        Self::publish_batch(reservations.into_iter().zip(&snapshots));
-        Ok(snapshots)
-    }
-
     pub(crate) fn publish_batch<'a>(
-        snapshots: impl IntoIterator<Item = (&'a SessionOptionsReservation, &'a SessionOptionsSnapshot)>,
+        reservations: impl IntoIterator<Item = &'a SessionOptionsReservation>,
     ) {
-        for (reservation, snapshot) in snapshots {
-            reservation.options.published(snapshot);
+        for reservation in reservations {
+            reservation.options.published();
         }
     }
 
@@ -635,64 +608,6 @@ impl SessionOptions {
             snapshots.push(snapshot(guard));
         }
         Ok(snapshots)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn restore_reserved_batch_if_versions(
-        snapshots: Vec<(&SessionOptionsReservation, u64, SessionOptionsSnapshot)>,
-    ) -> bool {
-        if snapshots
-            .iter()
-            .enumerate()
-            .any(|(index, (reservation, _, _))| {
-                snapshots[..index]
-                    .iter()
-                    .any(|(previous, _, _)| Arc::ptr_eq(&reservation.options, &previous.options))
-            })
-        {
-            return false;
-        }
-        let changed = snapshots
-            .iter()
-            .map(|(reservation, _, _)| Arc::clone(&reservation.options))
-            .collect::<Vec<_>>();
-        let mut guards = changed
-            .iter()
-            .map(|options| options.state.lock_unpoisoned())
-            .collect::<Vec<_>>();
-        if guards
-            .iter()
-            .zip(&snapshots)
-            .any(|(guard, (_, expected_version, _))| guard.version != *expected_version)
-        {
-            return false;
-        }
-        for (guard, (_, _, snapshot)) in guards.iter_mut().zip(snapshots) {
-            guard.committed = State {
-                version: snapshot.version,
-                pending_fast_model: snapshot.pending_fast_model,
-                definitions: snapshot
-                    .options
-                    .iter()
-                    .map(|option| option.definition.clone())
-                    .collect(),
-                values: snapshot
-                    .options
-                    .iter()
-                    .map(|option| {
-                        (
-                            Arc::clone(&option.definition.id),
-                            Arc::clone(&option.current_value),
-                        )
-                    })
-                    .collect(),
-            };
-        }
-        drop(guards);
-        for options in changed {
-            options.published(&options.snapshot());
-        }
-        true
     }
 
     pub(crate) fn prepare_replace_definition(
@@ -825,452 +740,4 @@ fn valid_id(id: &str, owner: &SessionOptionOwner) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use test_case::test_case;
-
-    fn definition(id: &str, initial: &str) -> SessionOptionDefinition {
-        SessionOptionDefinition {
-            id: Arc::from(id),
-            owner: SessionOptionOwner::Builtin,
-            name: Arc::from(id),
-            description: Arc::from("test option"),
-            category: SessionOptionCategory::Mode,
-            values: Arc::from([
-                SessionOptionValue {
-                    value: Arc::from(DISABLED_VALUE),
-                    name: Arc::from("Disabled"),
-                },
-                SessionOptionValue {
-                    value: Arc::from(ENABLED_VALUE),
-                    name: Arc::from("Enabled"),
-                },
-            ]),
-            free_value: None,
-            initial_value: Arc::from(initial),
-            persistent: true,
-        }
-    }
-
-    fn set(
-        options: &Arc<SessionOptions>,
-        id: &str,
-        value: &str,
-    ) -> Result<SessionOptionsSnapshot, SessionOptionError> {
-        let reservation = options.try_reserve(None)?;
-        Ok(match options.prepare_set(id, value)? {
-            Some(candidate) => reservation.commit(candidate),
-            None => options.snapshot(),
-        })
-    }
-
-    #[test]
-    fn plugin_values_include_transient_candidate_values_without_builtins() {
-        const PLUGIN: &str = "plugin";
-        const PERSISTENT: &str = "plugin.persistent";
-        const TRANSIENT: &str = "plugin.transient";
-        let mut persistent = definition(PERSISTENT, DISABLED_VALUE);
-        persistent.owner = SessionOptionOwner::Plugin {
-            plugin: Arc::from(PLUGIN),
-            generation: 1,
-        };
-        let mut transient = persistent.clone();
-        transient.id = Arc::from(TRANSIENT);
-        transient.persistent = false;
-        let options = SessionOptions::new(
-            vec![
-                definition(YOLO_OPTION_ID, ENABLED_VALUE),
-                transient,
-                persistent,
-            ],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let before = options.snapshot().values();
-        assert_eq!(
-            before,
-            BTreeMap::from([
-                (PERSISTENT.into(), DISABLED_VALUE.into()),
-                (TRANSIENT.into(), DISABLED_VALUE.into()),
-                (YOLO_OPTION_ID.into(), ENABLED_VALUE.into()),
-            ])
-        );
-        let candidate = options
-            .prepare_set_values(&[(PERSISTENT, ENABLED_VALUE), (TRANSIENT, ENABLED_VALUE)])
-            .unwrap()
-            .unwrap();
-        let values = SessionOptions::candidate_snapshot(&candidate).values();
-        assert_eq!(
-            values,
-            BTreeMap::from([
-                (PERSISTENT.into(), ENABLED_VALUE.into()),
-                (TRANSIENT.into(), ENABLED_VALUE.into()),
-                (YOLO_OPTION_ID.into(), ENABLED_VALUE.into()),
-            ])
-        );
-        assert_eq!(options.snapshot().values(), before);
-        assert_eq!(
-            options
-                .reserve(&candidate)
-                .unwrap()
-                .commit(candidate)
-                .values(),
-            values
-        );
-    }
-
-    #[test_case(true; "persistent")]
-    #[test_case(false; "transient")]
-    fn catalog_generation_change_preserves_complete_values(persistent: bool) {
-        const PLUGIN: &str = "plugin";
-        const OPTION: &str = "plugin.choice";
-        let mut original = definition(OPTION, DISABLED_VALUE);
-        original.owner = SessionOptionOwner::Plugin {
-            plugin: Arc::from(PLUGIN),
-            generation: 1,
-        };
-        original.persistent = persistent;
-        let options = SessionOptions::new(vec![original.clone()], &BTreeMap::new()).unwrap();
-        set(&options, OPTION, ENABLED_VALUE).unwrap();
-        let before = options.snapshot();
-        let mut replacement = original;
-        replacement.owner = SessionOptionOwner::Plugin {
-            plugin: Arc::from(PLUGIN),
-            generation: 2,
-        };
-        let candidate = options
-            .prepare_replace_plugin(PLUGIN, vec![replacement])
-            .unwrap()
-            .unwrap();
-        let staged = SessionOptions::candidate_snapshot(&candidate);
-        assert!(staged.version > before.version);
-        assert_ne!(staged.options, before.options);
-        assert_eq!(staged.values(), before.values());
-        assert_eq!(options.snapshot(), before);
-        options.reserve(&candidate).unwrap().commit(candidate);
-        let removed = options
-            .prepare_replace_plugin(PLUGIN, Vec::new())
-            .unwrap()
-            .unwrap();
-        assert!(
-            SessionOptions::candidate_snapshot(&removed)
-                .values()
-                .is_empty()
-        );
-        drop(removed);
-        assert_eq!(options.snapshot().values(), before.values());
-        drop(options.try_reserve(None).unwrap());
-    }
-
-    #[test_case(true, ENABLED_VALUE; "persistent_restored")]
-    #[test_case(false, DISABLED_VALUE; "transient_reset")]
-    fn resume_filters_transient_values_from_complete_config(persistent: bool, expected: &str) {
-        const PLUGIN: &str = "plugin";
-        const OPTION: &str = "plugin.choice";
-        let mut option = definition(OPTION, DISABLED_VALUE);
-        option.owner = SessionOptionOwner::Plugin {
-            plugin: Arc::from(PLUGIN),
-            generation: 1,
-        };
-        option.persistent = persistent;
-        let options = SessionOptions::new(vec![option.clone()], &BTreeMap::new()).unwrap();
-        set(&options, OPTION, ENABLED_VALUE).unwrap();
-        let saved = options.snapshot().values();
-        assert_eq!(saved[OPTION], ENABLED_VALUE);
-        let resumed = SessionOptions::new(vec![option], &saved).unwrap();
-        assert_eq!(resumed.snapshot().values()[OPTION], expected);
-    }
-
-    #[test]
-    fn pending_fast_is_internal_persistent_and_survives_complete_candidates() {
-        const MODEL: &str = "provider/model";
-        let mut model = definition(MODEL_OPTION_ID, MODEL);
-        model.values = Arc::from([SessionOptionValue {
-            value: Arc::from(MODEL),
-            name: Arc::from(MODEL),
-        }]);
-        let options = SessionOptions::new(
-            vec![
-                model,
-                definition(FAST_OPTION_ID, DISABLED_VALUE),
-                definition(THINKING_OPTION_ID, DISABLED_VALUE),
-                definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
-            ],
-            &BTreeMap::from([(FAST_PENDING_MODEL_OPTION_ID.into(), MODEL.into())]),
-        )
-        .unwrap();
-        let before = options.snapshot();
-        assert_eq!(before.pending_fast_model.as_deref(), Some(MODEL));
-        assert_eq!(before.values()[FAST_PENDING_MODEL_OPTION_ID], MODEL);
-        assert!(
-            before
-                .options
-                .iter()
-                .all(|option| matches!(option.definition.owner, SessionOptionOwner::Builtin))
-        );
-        assert!(matches!(
-            options.prepare_set(FAST_PENDING_MODEL_OPTION_ID, "other"),
-            Err(SessionOptionError::UnknownId(_))
-        ));
-        let candidate = options
-            .prepare_actor_config(MODEL, DISABLED_VALUE, DISABLED_VALUE, ENABLED_VALUE)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            SessionOptions::candidate_snapshot(&candidate)
-                .pending_fast_model
-                .as_deref(),
-            Some(MODEL)
-        );
-        options.reserve(&candidate).unwrap().commit(candidate);
-        let mut candidate = options.unchanged_candidate();
-        candidate.clear_pending_fast();
-        assert!(
-            SessionOptions::candidate_snapshot(&candidate)
-                .pending_fast_model
-                .as_deref()
-                .is_none()
-        );
-        assert_eq!(
-            options.snapshot().pending_fast_model.as_deref(),
-            Some(MODEL)
-        );
-        options.reserve(&candidate).unwrap().commit(candidate);
-        assert!(
-            !options
-                .snapshot()
-                .values()
-                .contains_key(FAST_PENDING_MODEL_OPTION_ID)
-        );
-    }
-
-    #[test_case(true; "enabled")]
-    #[test_case(false; "changed_model")]
-    fn actor_config_clears_pending_fast_intent(enabled: bool) {
-        const MODEL: &str = "provider/model";
-        let mut model = definition(MODEL_OPTION_ID, MODEL);
-        model.values = Arc::from([SessionOptionValue {
-            value: Arc::from(MODEL),
-            name: Arc::from(MODEL),
-        }]);
-        let options = SessionOptions::new(
-            vec![
-                model,
-                definition(FAST_OPTION_ID, DISABLED_VALUE),
-                definition(THINKING_OPTION_ID, DISABLED_VALUE),
-                definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
-            ],
-            &BTreeMap::from([(FAST_PENDING_MODEL_OPTION_ID.into(), MODEL.into())]),
-        )
-        .unwrap();
-        let candidate = options
-            .prepare_actor_config(
-                if enabled { MODEL } else { "provider/other" },
-                if enabled {
-                    ENABLED_VALUE
-                } else {
-                    DISABLED_VALUE
-                },
-                DISABLED_VALUE,
-                DISABLED_VALUE,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(
-            SessionOptions::candidate_snapshot(&candidate)
-                .pending_fast_model
-                .as_deref()
-                .is_none()
-        );
-        assert_eq!(
-            options.snapshot().pending_fast_model.as_deref(),
-            Some(MODEL)
-        );
-        options.reserve(&candidate).unwrap().commit(candidate);
-        assert!(options.snapshot().pending_fast_model.as_deref().is_none());
-    }
-
-    #[test]
-    fn session_option_values_are_isolated_per_session() {
-        let definitions = vec![definition(YOLO_OPTION_ID, DISABLED_VALUE)];
-        let first = SessionOptions::new(definitions.clone(), &BTreeMap::new()).unwrap();
-        let second = SessionOptions::new(definitions, &BTreeMap::new()).unwrap();
-
-        set(&first, YOLO_OPTION_ID, ENABLED_VALUE).unwrap();
-
-        assert_eq!(
-            first.snapshot().options[0].current_value.as_ref(),
-            ENABLED_VALUE
-        );
-        assert_eq!(
-            second.snapshot().options[0].current_value.as_ref(),
-            DISABLED_VALUE
-        );
-    }
-
-    #[test]
-    fn snapshot_order_is_stable() {
-        let definitions = vec![
-            definition(MODEL_OPTION_ID, DISABLED_VALUE),
-            definition(YOLO_OPTION_ID, DISABLED_VALUE),
-            definition(FAST_OPTION_ID, DISABLED_VALUE),
-            definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
-        ];
-        let options = SessionOptions::new(definitions, &BTreeMap::new()).unwrap();
-
-        assert_eq!(
-            options
-                .snapshot()
-                .options
-                .iter()
-                .map(|option| option.definition.id.as_ref())
-                .collect::<Vec<_>>(),
-            [
-                MODEL_OPTION_ID,
-                YOLO_OPTION_ID,
-                FAST_OPTION_ID,
-                WORKFLOW_OPTION_ID,
-            ]
-        );
-    }
-
-    #[test]
-    fn model_definition_and_settings_are_staged_in_one_candidate() {
-        let mut model = definition(MODEL_OPTION_ID, "old/model");
-        model.values = Arc::from([SessionOptionValue {
-            value: Arc::from("old/model"),
-            name: Arc::from("old/model"),
-        }]);
-        let options = SessionOptions::new(
-            vec![
-                model,
-                definition(FAST_OPTION_ID, DISABLED_VALUE),
-                definition(THINKING_OPTION_ID, DISABLED_VALUE),
-                definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
-            ],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let before = options.snapshot();
-
-        let candidate = options
-            .prepare_actor_config("new/model", ENABLED_VALUE, ENABLED_VALUE, DISABLED_VALUE)
-            .unwrap()
-            .unwrap();
-        let staged = SessionOptions::candidate_snapshot(&candidate);
-
-        assert_eq!(options.snapshot(), before);
-        assert_eq!(staged.version, before.version + 1);
-        assert_eq!(staged.options[0].current_value.as_ref(), "new/model");
-        assert!(staged.options[0].definition.accepts("new/model"));
-        assert_eq!(staged.options[1].current_value.as_ref(), ENABLED_VALUE);
-        assert_eq!(staged.options[2].current_value.as_ref(), ENABLED_VALUE);
-        assert_eq!(
-            options.reserve(&candidate).unwrap().commit(candidate),
-            staged
-        );
-    }
-
-    #[test]
-    fn failed_option_set_is_atomic() {
-        let options = SessionOptions::new(
-            vec![definition(FAST_OPTION_ID, DISABLED_VALUE)],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let before = options.snapshot();
-
-        assert!(matches!(
-            set(&options, FAST_OPTION_ID, "maybe"),
-            Err(SessionOptionError::InvalidValue { .. })
-        ));
-        assert_eq!(options.snapshot(), before);
-        let candidate = options
-            .prepare_set(FAST_OPTION_ID, ENABLED_VALUE)
-            .unwrap()
-            .unwrap();
-        let reservation = options.reserve(&candidate).unwrap();
-        let concurrent = Arc::clone(&options);
-        std::thread::spawn(move || {
-            for value in [ENABLED_VALUE, DISABLED_VALUE] {
-                assert!(matches!(
-                    set(&concurrent, FAST_OPTION_ID, value),
-                    Err(SessionOptionError::Busy)
-                ));
-            }
-        })
-        .join()
-        .unwrap();
-        assert_eq!(options.snapshot(), before);
-        drop(reservation);
-        let reservation = options.reserve(&candidate).unwrap();
-        let committed = reservation.commit(candidate.clone());
-        assert_eq!(committed.version, before.version + 1);
-        assert!(matches!(
-            options.reserve(&candidate),
-            Err(SessionOptionError::StaleHandle(_))
-        ));
-        set(&options, FAST_OPTION_ID, DISABLED_VALUE).unwrap();
-    }
-
-    #[test]
-    fn rollback_does_not_overwrite_a_newer_option_update() {
-        let options = SessionOptions::new(
-            vec![definition(YOLO_OPTION_ID, DISABLED_VALUE)],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let previous = options.snapshot();
-        let candidate = options
-            .prepare_set(YOLO_OPTION_ID, ENABLED_VALUE)
-            .unwrap()
-            .unwrap();
-        let reservation = options.reserve(&candidate).unwrap();
-        let committed = SessionOptions::commit_batch(vec![(&reservation, candidate)]).unwrap();
-        drop(reservation);
-        let newer = set(&options, YOLO_OPTION_ID, DISABLED_VALUE).unwrap();
-        let reservation = options.try_reserve(None).unwrap();
-
-        assert!(!SessionOptions::restore_reserved_batch_if_versions(vec![(
-            &reservation,
-            committed[0].version,
-            previous,
-        )]));
-        assert_eq!(options.snapshot(), newer);
-    }
-
-    #[test]
-    fn duplicate_restore_target_is_rejected() {
-        let options = SessionOptions::new(
-            vec![definition(YOLO_OPTION_ID, DISABLED_VALUE)],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let snapshot = options.snapshot();
-        let reservation = options.try_reserve(None).unwrap();
-
-        assert!(!SessionOptions::restore_reserved_batch_if_versions(vec![
-            (&reservation, snapshot.version, snapshot.clone()),
-            (&reservation, snapshot.version, snapshot),
-        ]));
-    }
-
-    #[test]
-    fn persisted_value_is_used_only_when_still_selectable() {
-        let mut persisted = BTreeMap::new();
-        persisted.insert(YOLO_OPTION_ID.into(), ENABLED_VALUE.into());
-        persisted.insert(FAST_OPTION_ID.into(), "removed".into());
-        let options = SessionOptions::new(
-            vec![
-                definition(YOLO_OPTION_ID, DISABLED_VALUE),
-                definition(FAST_OPTION_ID, DISABLED_VALUE),
-            ],
-            &persisted,
-        )
-        .unwrap();
-        let snapshot = options.snapshot();
-
-        assert_eq!(snapshot.options[0].current_value.as_ref(), ENABLED_VALUE);
-        assert_eq!(snapshot.options[1].current_value.as_ref(), DISABLED_VALUE);
-    }
-}
+mod tests;

@@ -8,6 +8,7 @@ use crate::context::root_context;
 use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
 use crate::modes::{ModeDef, ModeId};
 use crate::session::defaults::{follow_root, saved_prefs};
+use crate::session::options::OptionsCheckpoint;
 use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
@@ -1097,20 +1098,28 @@ fn catalog_projector_can_reenter_directory_catalog_and_options() {
         let id = MakimaId::generate();
         let coordinator = register_with_catalog(id, writer(false), &catalog);
         let (projected, observed) = flume::bounded(1);
-        coordinator.read().project_options({
-            let catalog = catalog.clone();
-            move |snapshot| {
-                if snapshot.values().contains_key("test.choice") {
+        coordinator
+            .read
+            .options
+            .checkpoints
+            .probe(OptionsCheckpoint::Published, {
+                let catalog = catalog.clone();
+                move || {
                     let resolved = SessionCoordinatorHandle::resolve(id).unwrap();
-                    assert_eq!(resolved.read().options(), *snapshot);
+                    assert!(
+                        resolved
+                            .read()
+                            .options()
+                            .values()
+                            .contains_key("test.choice")
+                    );
                     assert_eq!(
                         catalog.plugin_definitions("test"),
                         vec![plugin_option(1, &["a"], "a")]
                     );
                     projected.send(()).unwrap();
                 }
-            }
-        });
+            });
         catalog
             .replace_plugin_options("test", vec![plugin_option(1, &["a"], "a")])
             .await

@@ -273,6 +273,43 @@ struct Node {
     last_request: Option<Arc<RequestBaseline>>,
 }
 
+impl Node {
+    /// A node with no actor, task or children yet; a `Reserved` node starts
+    /// with its reservation pending.
+    fn new(
+        parent_id: Option<AgentId>,
+        root_id: AgentId,
+        depth: usize,
+        lifecycle: GraphLifecycle,
+        residency: AgentResidency,
+        metadata: AgentMetadata,
+        reservation: u64,
+    ) -> Self {
+        Self {
+            parent_id,
+            root_id,
+            depth,
+            children: Vec::new(),
+            lifecycle,
+            residency,
+            activation: None,
+            activation_finishing: false,
+            revision_pending: false,
+            actor: None,
+            task: None,
+            metadata,
+            reservation,
+            reservation_pending: lifecycle == GraphLifecycle::Reserved,
+            detach_pending: false,
+            cancel_on_commit: false,
+            turn_owner: None,
+            terminal: Arc::new(Mutex::new(None)),
+            temporary: None,
+            last_request: None,
+        }
+    }
+}
+
 /// A temporary agent's spend sink. Each response is charged once to every
 /// creating ledger up to the first durable ancestor, and once to the
 /// session's per-model spend.
@@ -974,50 +1011,6 @@ impl AgentManagerHandle {
                 }
             }
         }
-    }
-
-    /// Read the latest admitted ticket even while its actor is closing or closed.
-    /// Nonresident agents fall back to their latest stored terminal result.
-    pub fn latest_retained_turn_ticket(
-        &self,
-        agent: &AgentRef,
-    ) -> Result<Option<TurnTicket>, ManagerError> {
-        if !self.same_manager(&agent.manager) {
-            return Err(ManagerError::WrongManager);
-        }
-        let actor = {
-            let graph = self.lock_graph();
-            let node = graph
-                .nodes
-                .get(&agent.agent_id)
-                .ok_or(ManagerError::UnknownAgent(agent.agent_id))?;
-            node.actor.clone()
-        };
-        if let Some(actor) = actor {
-            return Ok(actor.latest_ticket());
-        }
-        let snapshot = self
-            .0
-            .journal
-            .checkpoint_snapshot()
-            .map_err(ManagerError::InvalidGraph)?;
-        let view = snapshot
-            .fold()
-            .map_err(|error| ManagerError::InvalidGraph(error.to_string()))?;
-        view.scopes
-            .get(&Some(agent.agent_id))
-            .and_then(|scope| scope.results.back())
-            .map(|(turn, _)| self.retained_turn_ticket(agent, *turn))
-            .transpose()
-    }
-
-    pub fn retained_turn_ticket_with(
-        &self,
-        agent: &AgentRef,
-        turn_id: TurnId,
-        resolve: impl FnMut(&StoredOffloadRef) -> io::Result<Vec<u8>>,
-    ) -> Result<crate::TurnTicket, ManagerError> {
-        self.retained_turn_ticket_inner(agent, turn_id, resolve)
     }
 
     pub fn retained_turn_ticket(

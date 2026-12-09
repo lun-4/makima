@@ -1,7 +1,9 @@
+#[cfg(test)]
+use crate::journal::SessionJournalSnapshot;
 use crate::{
     AgentId, AgentMode, ModeId, ModeRegistry, ToolOutput,
     agent::UNAVAILABLE_RESULT,
-    journal::{DeliveryInboxUsage, SessionJournal, SessionJournalSnapshot, restored_preview_bytes},
+    journal::{DeliveryInboxUsage, SessionJournal, restored_preview_bytes},
     modes, plan_state,
     session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle},
     session::writer::{SessionWriter, WriterError},
@@ -375,6 +377,7 @@ pub fn resolve_legacy_mode(
 }
 
 impl RecoveryCandidate {
+    #[cfg(test)]
     pub fn from_exact(
         session: StoredSession,
         snapshot: SessionJournalSnapshot,
@@ -708,6 +711,7 @@ impl RecoveryCandidate {
         &self.session
     }
 
+    #[cfg(test)]
     pub fn finalize_after_publication(self) -> RecoveredSession {
         RecoveredSession {
             session: self.session,

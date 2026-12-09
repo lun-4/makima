@@ -13,9 +13,10 @@ enum Hook {
 }
 
 /// Named points where production code lets a test pause or observe it. Each
-/// armed hook fires once, at the next hit of its checkpoint.
+/// armed hook fires once, at the next hit of its checkpoint; hooks armed on
+/// the same checkpoint fire in arming order.
 pub struct Checkpoints<K> {
-    armed: Mutex<HashMap<K, Hook>>,
+    armed: Mutex<HashMap<K, Vec<Hook>>>,
 }
 
 impl<K> Default for Checkpoints<K> {
@@ -55,32 +56,38 @@ impl<K: Eq + Hash> Checkpoints<K> {
     }
 
     pub fn hit(&self, at: K) {
-        match self.take(&at) {
-            Some(Hook::Pause { entered, release }) => {
-                let _ = entered.send(());
-                let _ = release.recv();
+        for hook in self.take(&at) {
+            match hook {
+                Hook::Pause { entered, release } => {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                Hook::Probe(probe) => probe(),
             }
-            Some(Hook::Probe(probe)) => probe(),
-            None => {}
         }
     }
 
     pub async fn hit_async(&self, at: K) {
-        match self.take(&at) {
-            Some(Hook::Pause { entered, release }) => {
-                let _ = entered.send_async(()).await;
-                let _ = release.recv_async().await;
+        for hook in self.take(&at) {
+            match hook {
+                Hook::Pause { entered, release } => {
+                    let _ = entered.send_async(()).await;
+                    let _ = release.recv_async().await;
+                }
+                Hook::Probe(probe) => probe(),
             }
-            Some(Hook::Probe(probe)) => probe(),
-            None => {}
         }
     }
 
     fn arm(&self, at: K, hook: Hook) {
-        self.armed.lock_unpoisoned().insert(at, hook);
+        self.armed
+            .lock_unpoisoned()
+            .entry(at)
+            .or_default()
+            .push(hook);
     }
 
-    fn take(&self, at: &K) -> Option<Hook> {
-        self.armed.lock_unpoisoned().remove(at)
+    fn take(&self, at: &K) -> Vec<Hook> {
+        self.armed.lock_unpoisoned().remove(at).unwrap_or_default()
     }
 }
