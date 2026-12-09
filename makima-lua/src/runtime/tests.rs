@@ -22,7 +22,7 @@ use super::task::{
     enqueue_async_task, job_task_id, lock_cell, register_cancel_hook, register_defer_close,
     with_jobs, with_task_bufs,
 };
-use super::test_util::{block_on_or_fail, reply_from_lua, with_live_ctx};
+use super::test_util::reply_from_lua;
 use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
 use super::watchdog::{
     INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
@@ -39,6 +39,7 @@ use crate::api::util::ctx::LuaCtx;
 use crate::coalesced_latest::CoalescedLatest;
 use crate::plugin_permissions::PluginPermissions;
 use crate::splash::SplashPull;
+use crate::test_support::block_on_bounded;
 use futures_lite::future::{pending, poll_once};
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
@@ -1215,9 +1216,6 @@ fn lua_command_handler_generation_rejects_stale_requests() {
     let lua = test_lua();
     let plugin: Arc<str> = Arc::from("plugin");
     let command: Arc<str> = Arc::from("/cmd");
-    let old = lua
-        .create_registry_value(lua.create_function(|_, ()| Ok(())).unwrap())
-        .unwrap();
     let new = lua
         .create_registry_value(lua.create_function(|_, ()| Ok(())).unwrap())
         .unwrap();
@@ -1237,7 +1235,6 @@ fn lua_command_handler_generation_rejects_stale_requests() {
     lua.set_app_data(CommandHandlerMap::from([(plugin.clone(), commands)]));
     assert!(resolve_command_handler(&lua, &plugin, &command, 1).is_none());
     assert!(resolve_command_handler(&lua, &plugin, &command, 2).is_some());
-    let _ = old;
 }
 
 #[test]
@@ -1861,7 +1858,7 @@ fn cancel_hook_fires_on_a_parked_task_and_leaves_it_wakeable() {
     recording_hook(&lua, &fired_tx, HOOK_GOOD_MARK);
     let (item_tx, item_rx) = flume::bounded(1);
 
-    let out = block_on_or_fail(futures_lite::future::or(
+    let out = block_on_bounded(futures_lite::future::or(
         scope.scope_future(async move { item_rx.recv_async().await.unwrap() }),
         async move {
             trigger.cancel();
@@ -2001,7 +1998,7 @@ fn cancel_hook_in_a_spawned_task_fires_on_the_inherited_cancel() {
         call: TaskCall::Plain,
     };
     let ex = Rc::new(smol::LocalExecutor::new());
-    block_on_or_fail(ex.run(async {
+    block_on_bounded(ex.run(async {
         spawn_async_task(&lua, &ex, &Rc::new(gate()), &Rc::new(gate()), task);
         armed_rx.recv_async().await.unwrap();
         trigger.cancel();
@@ -2418,4 +2415,9 @@ fn defer_queue_cancels_only_the_doomed_plugins_timers() {
         !bystander.load(Ordering::Acquire),
         "a timer past the gate is running, not pending"
     );
+}
+
+fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Option<R> {
+    let handle = lua.app_data_ref::<TaskHandle>()?;
+    lock_cell(&handle).live.as_ref().map(f)
 }

@@ -32,7 +32,8 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::{PermissionsConfig, ProjectConfig};
-use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
+use makima_lua::test_support::spawn_host;
+use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD, PluginHostTestExt, bounded_at};
 use makima_lua::{
     PluginHost, UNKNOWN_STRATEGY_ERROR, UiAction,
     agent_errors::AgentApiError,
@@ -74,10 +75,6 @@ use std::{
 
 mod common;
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SYSTEM: &str = "deterministic child system";
 const FIRST_REPLY: &str = "first gated reply";
 const SECOND_REPLY: &str = "second gated reply";
@@ -92,14 +89,6 @@ const ADMITTED_STRATEGY: &str = "pr_admitted";
 const COMMITTED_STRATEGY: &str = "pr_committed";
 const SPAWNED_STRATEGY: &str = "pr_spawned";
 const MISSING_STRATEGY: &str = "pr_missing";
-
-async fn bounded<T>(future: impl Future<Output = T>, operation: &str) -> T {
-    futures_lite::future::race(future, async {
-        smol::Timer::after(TEST_TIMEOUT).await;
-        panic!("{operation} did not complete within {TEST_TIMEOUT:?}")
-    })
-    .await
-}
 
 struct CapturedRequest {
     model: String,
@@ -137,7 +126,7 @@ async fn request_with_command_diagnostics(
                 .expect("provider request channel closed")
         },
         async {
-            smol::Timer::after(TEST_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!(
                 "{operation} did not arrive; command: {:?}",
                 command.try_recv()
@@ -149,13 +138,10 @@ async fn request_with_command_diagnostics(
 
 async fn wait_for_gate_drop(request: &CapturedRequest, operation: &str) {
     assert!(
-        poll_until(TEST_TIMEOUT, || request
-            .reply
-            .is_disconnected()
-            .then_some(()))
-        .await
-        .is_some(),
-        "{operation} did not complete within {TEST_TIMEOUT:?}"
+        poll_until(HANG_GUARD, || request.reply.is_disconnected().then_some(()))
+            .await
+            .is_some(),
+        "{operation} did not complete within {HANG_GUARD:?}"
     );
 }
 
@@ -667,7 +653,7 @@ async fn wait_for_retained_children(
     stored_lifecycle: StoredAgentLifecycle,
     operation: &str,
 ) {
-    let settled = poll_until(TEST_TIMEOUT, || {
+    let settled = poll_until(HANG_GUARD, || {
         children
             .iter()
             .all(|&id| {
@@ -717,7 +703,7 @@ async fn wait_for_retained_children(
 }
 
 async fn shutdown_manager(manager: &AgentManagerHandle) {
-    let report = manager.shutdown(SHUTDOWN_TIMEOUT).await;
+    let report = manager.shutdown(HANG_GUARD).await;
     assert!(report.timed_out.is_empty(), "{report:?}");
 }
 
@@ -784,19 +770,15 @@ impl Fixture {
             Arc::new(Mutex::new(provider.clone()));
         let state_dir = tempfile::tempdir().unwrap();
         let fs = Arc::new(InMemoryFs::new());
-        let host = PluginHost::with_session_provider_preparer(
+        let host = spawn_host(
             Arc::clone(&registry),
-            Default::default(),
-            true,
             fs.clone(),
             Some(state_dir.path().to_path_buf()),
             Some(Arc::new({
                 let prepared_provider = Arc::clone(&prepared_provider);
                 move |model| Ok((model, Arc::clone(&prepared_provider.lock().unwrap())))
             })),
-            makima_lua::ui_sink::HostUi::Frontend,
-        )
-        .unwrap();
+        );
         if bundled_compaction {
             host.load_source(
                 "compaction",
@@ -1077,7 +1059,7 @@ impl Fixture {
                     panic!("Lua handler finished before expected provider request: {completed:?}")
                 },
                 async {
-                    smol::Timer::after(TEST_TIMEOUT).await;
+                    smol::Timer::after(HANG_GUARD).await;
                     panic!("provider request never arrived")
                 },
             ),
@@ -1090,15 +1072,15 @@ impl Fixture {
         let result = futures_lite::future::race(
             async { self.completed.recv_async().await.unwrap() },
             async {
-                smol::Timer::after(TEST_TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("Lua handler never completed")
             },
         )
         .await;
         assert_eq!(result, Ok(()));
-        let outcome = bounded(self.root_ticket.wait(), "root turn settlement").await;
+        let outcome = bounded_at("root turn settlement", self.root_ticket.wait()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
-        let drained = bounded(self.manager.drain_graph_for_test(), "graph quiescence")
+        let drained = bounded_at("graph quiescence", self.manager.drain_graph_for_test())
             .await
             .unwrap();
         assert!(drained.iter().all(|(_, probe)| probe.is_quiescent()));
@@ -1147,13 +1129,13 @@ fn orchestration_completion_awaits_host_callback_and_returns_checkpoint_error() 
             Arc::new(services.with_completion(completion));
         let history = HistorySnapshot::new(vec![Message::user("terminal history".into())]);
         let task = smol::spawn(services.complete_turn(&target, history));
-        bounded(entries.recv_async(), "completion checkpoint entry")
+        bounded_at("completion checkpoint entry", entries.recv_async())
             .await
             .unwrap();
         assert!(!task.is_finished());
         release.send(()).unwrap();
         assert_eq!(
-            bounded(task, "completion checkpoint acknowledgement").await,
+            bounded_at("completion checkpoint acknowledgement", task).await,
             Err(CHECKPOINT_ERROR.into())
         );
         fixture.finish().await;
@@ -1322,7 +1304,7 @@ fn temporary_child_is_hidden_charged_once_and_closed_with_its_ctx() {
         reply.usage = MEASURED_OVER_THRESHOLD;
         request.reply.send(reply).unwrap();
         let manager = fixture.manager.clone();
-        poll_until(TEST_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             matches!(manager.node(child_id), Err(ManagerError::UnknownAgent(_))).then_some(())
         })
         .await
@@ -1804,13 +1786,13 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
     smol::block_on(async {
         let fixture = Fixture::start("pr7_catalog_root", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root setup")
+            bounded_at("root setup", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert!(matches!(
-            bounded(fixture.root_ticket.wait(), "root settlement").await,
+            bounded_at("root settlement", fixture.root_ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         let handle = fixture._host.event_handle();
@@ -1842,7 +1824,7 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
@@ -1869,7 +1851,7 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
@@ -1890,13 +1872,13 @@ fn trusted_config_callback_survives_subscription_gc_and_revocation(shutdown: boo
             "",
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root setup")
+            bounded_at("root setup", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert!(matches!(
-            bounded(fixture.root_ticket.wait(), "root settlement").await,
+            bounded_at("root settlement", fixture.root_ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         fixture._host.load_source("pr7_gc_config", &format!(r#"
@@ -1951,7 +1933,7 @@ fn trusted_config_callback_survives_subscription_gc_and_revocation(shutdown: boo
             }})
         "#)).unwrap();
         let setup = run_command(&fixture._host.command_registry(), "/pr7_gc_config", 0, None);
-        assert_eq!(setup.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(setup.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         fixture._host.collect_garbage_for_test().unwrap();
         let command = run_command(
             &fixture._host.command_registry(),
@@ -1966,7 +1948,7 @@ fn trusted_config_callback_survives_subscription_gc_and_revocation(shutdown: boo
         )
         .await;
         assert!(callback.mentions("callback delivered after GC"));
-        assert_eq!(command.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         if shutdown {
             shutdown_manager(&fixture.manager).await;
         } else {
@@ -2134,12 +2116,12 @@ fn public_child_mode_changes_provider_system_after_queued_turns(custom: Option<&
             "",
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "mode setup")
+            bounded_at("mode setup", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "mode root settlement").await;
+        bounded_at("mode root settlement", fixture.root_ticket.wait()).await;
         let system_option = custom
             .map(|system| format!("system = {system:?},"))
             .unwrap_or_default();
@@ -2177,7 +2159,7 @@ fn public_child_mode_changes_provider_system_after_queued_turns(custom: Option<&
             request.reply.send(common::canned_reply(reply)).unwrap();
         }
         assert_eq!(
-            bounded(command.recv_async(), "mode command completion")
+            bounded_at("mode command completion", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2217,12 +2199,12 @@ fn required_output_schema_rejects_excluded_mode_without_allocating_and_preserves
             "",
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "schema setup")
+            bounded_at("schema setup", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "schema root settlement").await;
+        bounded_at("schema root settlement", fixture.root_ticket.wait()).await;
         fixture._host.load_source(OWNER, &format!(r#"
             makima.api.register_command({{
                 name = "{COMMAND}", tui_only = false,
@@ -2277,7 +2259,7 @@ fn required_output_schema_rejects_excluded_mode_without_allocating_and_preserves
             .send(common::canned_reply(CAPTURE_REPLY))
             .unwrap();
         assert_eq!(
-            bounded(command.recv_async(), "schema command completion")
+            bounded_at("schema command completion", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2418,16 +2400,16 @@ fn trusted_command_controls_real_root_and_rejects_foreign_task_context() {
     smol::block_on(async {
         let fixture = Fixture::start("pr5_trusted_root_setup", "");
         assert_eq!(
-            bounded(
-                fixture.completed.recv_async(),
-                "integration channel receive"
+            bounded_at(
+                "integration channel receive",
+                fixture.completed.recv_async()
             )
             .await
             .unwrap(),
             Ok(())
         );
         assert!(matches!(
-            bounded(fixture.root_ticket.wait(), "fixture root settlement").await,
+            bounded_at("fixture root settlement", fixture.root_ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         let provider = Arc::new(ScriptedProvider {
@@ -2470,7 +2452,7 @@ fn trusted_command_controls_real_root_and_rejects_foreign_task_context() {
             let result = futures_lite::future::race(
                 async { completion.recv_async().await.unwrap() },
                 async {
-                    smol::Timer::after(TEST_TIMEOUT).await;
+                    smol::Timer::after(HANG_GUARD).await;
                     panic!("trusted command never completed")
                 },
             )
@@ -2508,7 +2490,7 @@ fn trusted_command_handler_resolves_weaker_model_tier() {
     smol::block_on(async {
         let fixture = Fixture::start("resolve_model_tier", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "fixture setup completion")
+            bounded_at("fixture setup completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2535,7 +2517,7 @@ fn trusted_command_handler_resolves_weaker_model_tier() {
             0,
             None,
         )
-        .recv_timeout(TEST_TIMEOUT)
+        .recv_timeout(HANG_GUARD)
         .expect("trusted command never completed");
         assert_eq!(result, Ok(()));
         shutdown_manager(&fixture.manager).await;
@@ -2578,7 +2560,7 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
         "#
             ),
         );
-        bounded(entries.recv_async(), "model checkpoint stage")
+        bounded_at("model checkpoint stage", entries.recv_async())
             .await
             .unwrap();
         assert!(fixture.root_ticket.peek_result().is_none());
@@ -2588,7 +2570,7 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
             common::default_model().spec()
         );
         release.send(()).unwrap();
-        bounded(entries.recv_async(), "mode checkpoint stage")
+        bounded_at("mode checkpoint stage", entries.recv_async())
             .await
             .unwrap();
         assert!(fixture.root_ticket.peek_result().is_none());
@@ -2672,12 +2654,12 @@ fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
     smol::block_on(async {
         let fixture = Fixture::start("pr5_spawn_config_setup", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root completion")
+            bounded_at("root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "root settlement").await;
+        bounded_at("root settlement", fixture.root_ticket.wait()).await;
         fixture._host.load_source("pr5_spawn_config", &format!(r#"
             makima.api.register_command({{
                 name = "/pr5_spawn_config", tui_only = false,
@@ -2738,7 +2720,7 @@ fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
             .send(common::canned_reply(FIRST_REPLY))
             .unwrap();
         assert_eq!(
-            bounded(command.recv_async(), "trusted command completion")
+            bounded_at("trusted command completion", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2788,12 +2770,12 @@ fn compaction_option_is_validated_and_inherited() {
             ),
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root completion")
+            bounded_at("root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "root settlement").await;
+        bounded_at("root settlement", fixture.root_ticket.wait()).await;
         fixture
             ._host
             .load_source(
@@ -2820,7 +2802,7 @@ fn compaction_option_is_validated_and_inherited() {
             None,
         );
         assert_eq!(
-            bounded(command.recv_async(), "trusted command completion")
+            bounded_at("trusted command completion", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2836,13 +2818,13 @@ fn trusted_context_controls_another_registered_graph_with_fresh_authority() {
         let first = Fixture::start("pr5_registered_first", "");
         let second = Fixture::start("pr5_registered_second", "");
         assert_eq!(
-            bounded(first.completed.recv_async(), "integration channel receive")
+            bounded_at("integration channel receive", first.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert_eq!(
-            bounded(second.completed.recv_async(), "integration channel receive")
+            bounded_at("integration channel receive", second.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2892,7 +2874,7 @@ fn trusted_context_controls_another_registered_graph_with_fresh_authority() {
                 .store(usize::from(index == 0), Ordering::SeqCst);
             assert_eq!(
                 run_command(&first._host.command_registry(), command, 0, None)
-                    .recv_timeout(TEST_TIMEOUT)
+                    .recv_timeout(HANG_GUARD)
                     .unwrap(),
                 Ok(())
             );
@@ -2932,14 +2914,14 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
     smol::block_on(async {
         let owner = Fixture::start("pr5_foreign_owner", "");
         assert_eq!(
-            bounded(owner.completed.recv_async(), "integration channel receive")
+            bounded_at("integration channel receive", owner.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         let other = Fixture::start("pr5_foreign_other", "");
         assert_eq!(
-            bounded(other.completed.recv_async(), "integration channel receive")
+            bounded_at("integration channel receive", other.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -2990,7 +2972,7 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
@@ -3053,13 +3035,13 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
             )
             .unwrap();
         assert_eq!(
-            bounded(completed.recv_async(), "integration channel receive")
+            bounded_at("integration channel receive", completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert!(matches!(
-            bounded(ticket.wait(), "child turn settlement").await,
+            bounded_at("child turn settlement", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         assert!(matches!(
@@ -3089,15 +3071,15 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
             AgentMode::Plan("/test/destination-plan.md".into()),
         );
         assert_eq!(
-            bounded(owner.completed.recv_async(), "integration channel receive")
+            bounded_at("integration channel receive", owner.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert_eq!(
-            bounded(
-                restricted.completed.recv_async(),
-                "integration channel receive"
+            bounded_at(
+                "integration channel receive",
+                restricted.completed.recv_async()
             )
             .await
             .unwrap(),
@@ -3158,7 +3140,7 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
             services.selected.store(selected, Ordering::SeqCst);
             assert_eq!(
                 run_command(&owner._host.command_registry(), command, 0, None)
-                    .recv_timeout(TEST_TIMEOUT)
+                    .recv_timeout(HANG_GUARD)
                     .unwrap(),
                 Ok(())
             );
@@ -3188,9 +3170,9 @@ fn focus_reads_and_keybind_targets_ignore_later_focus_changes() {
         let pinned = Fixture::start("pr5_focus_second", "");
         for fixture in [&focused, &pinned] {
             assert_eq!(
-                bounded(
-                    fixture.completed.recv_async(),
-                    "integration channel receive"
+                bounded_at(
+                    "integration channel receive",
+                    fixture.completed.recv_async()
                 )
                 .await
                 .unwrap(),
@@ -3240,7 +3222,7 @@ fn focus_reads_and_keybind_targets_ignore_later_focus_changes() {
             services.selected.store(selected, Ordering::SeqCst);
             assert_eq!(
                 run_command(&focused._host.command_registry(), command, 0, None)
-                    .recv_timeout(TEST_TIMEOUT)
+                    .recv_timeout(HANG_GUARD)
                     .unwrap(),
                 Ok(())
             );
@@ -3258,7 +3240,7 @@ fn focus_reads_and_keybind_targets_ignore_later_focus_changes() {
                 .unwrap()
                 .thinking
         };
-        poll_until(TEST_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             (thinking(&pinned) == ThinkingConfig::Effort(Effort::Low)).then_some(())
         })
         .await
@@ -3326,7 +3308,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
                 keep_authority = revoke_plugin.is_none(),
             ),
         );
-        bounded(entries.recv_async(), "admitted model checkpoint claim gate")
+        bounded_at("admitted model checkpoint claim gate", entries.recv_async())
             .await
             .unwrap();
         assert!(fixture.root_ticket.peek_result().is_none());
@@ -3372,7 +3354,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
                     let unloaded = host.unload(TOOL);
                     finished.send((host, unloaded)).unwrap();
                 });
-                poll_until(TEST_TIMEOUT, || {
+                poll_until(HANG_GUARD, || {
                     (!fixture.manager.is_live(child.agent_id)).then_some(())
                 })
                 .await
@@ -3380,9 +3362,9 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
                 Some((result, child.agent_id))
             } else {
                 cancel.cancel();
-                let result = bounded(
-                    fixture.completed.recv_async(),
+                let result = bounded_at(
                     "cancelled Lua invocation before storage release",
+                    fixture.completed.recv_async(),
                 )
                 .await
                 .unwrap();
@@ -3396,7 +3378,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
             None
         };
         release.send(()).unwrap();
-        bounded(barrier.wait_predecessor(), "durable mutation finalization")
+        bounded_at("durable mutation finalization", barrier.wait_predecessor())
             .await
             .unwrap();
         drop(barrier);
@@ -3437,7 +3419,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
         }
         assert!(!path.with_extension("pending").exists());
         if revoke_plugin != Some(false) {
-            let result = bounded(fixture.completed.recv_async(), "admitted model reads")
+            let result = bounded_at("admitted model reads", fixture.completed.recv_async())
                 .await
                 .unwrap();
             if revoke_plugin.is_none() || after_claim {
@@ -3450,7 +3432,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
             }
         }
         if let Some((unloading, child)) = unloading {
-            let (_host, result) = bounded(unloading.recv_async(), "plugin unload completion")
+            let (_host, result) = bounded_at("plugin unload completion", unloading.recv_async())
                 .await
                 .unwrap();
             result.unwrap();
@@ -3463,7 +3445,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
             )
             .await;
         }
-        bounded(fixture.root_ticket.wait(), "root turn settlement").await;
+        bounded_at("root turn settlement", fixture.root_ticket.wait()).await;
         shutdown_manager(&fixture.manager).await;
     });
 }
@@ -3485,7 +3467,7 @@ fn turn_waits_and_focus_reads_refuse_without_a_valid_subject() {
             ),
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "self wait refusal")
+            bounded_at("self wait refusal", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -3515,7 +3497,7 @@ fn turn_waits_and_focus_reads_refuse_without_a_valid_subject() {
             .unwrap();
         assert_eq!(
             run_command(&fixture._host.command_registry(), "/pr5_no_focus", 0, None)
-                .recv_timeout(TEST_TIMEOUT)
+                .recv_timeout(HANG_GUARD)
                 .unwrap(),
             Ok(())
         );
@@ -3530,9 +3512,9 @@ fn trusted_ctx_keeps_authority_after_its_pinned_target_closes() {
         const KEY: &str = "<C-k>";
         let fixture = Fixture::start("pr5_closed_pin_root", "");
         assert_eq!(
-            bounded(
-                fixture.completed.recv_async(),
-                "integration channel receive"
+            bounded_at(
+                "integration channel receive",
+                fixture.completed.recv_async()
             )
             .await
             .unwrap(),
@@ -3586,7 +3568,7 @@ fn trusted_ctx_keeps_authority_after_its_pinned_target_closes() {
             .unwrap();
         let run = |command: &str| {
             run_command(&fixture._host.command_registry(), command, 0, None)
-                .recv_timeout(TEST_TIMEOUT)
+                .recv_timeout(HANG_GUARD)
                 .unwrap()
         };
         assert_eq!(run("/pr5_closed_pin_spawn"), Ok(()));
@@ -3617,9 +3599,9 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
         let other = Fixture::start("pr5_thinking_other", "");
         for fixture in [&target, &other] {
             assert_eq!(
-                bounded(
-                    fixture.completed.recv_async(),
-                    "integration channel receive"
+                bounded_at(
+                    "integration channel receive",
+                    fixture.completed.recv_async()
                 )
                 .await
                 .unwrap(),
@@ -3650,7 +3632,7 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             .record(None, Some(ThinkingConfig::Effort(Effort::Low).into()));
         assert_eq!(
             run_command(&target._host.command_registry(), "/thinking low", 0, None)
-                .recv_timeout(TEST_TIMEOUT)
+                .recv_timeout(HANG_GUARD)
                 .unwrap(),
             Ok(())
         );
@@ -3664,7 +3646,7 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
             "Thinking: low (default for new sessions)",
         ] {
             assert!(matches!(
-                flashes.recv_timeout(TEST_TIMEOUT).unwrap(),
+                flashes.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == expected
             ));
         }
@@ -3691,9 +3673,9 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
     smol::block_on(async {
         let fixture = Fixture::start("pr5_retained_root", "");
         assert_eq!(
-            bounded(
-                fixture.completed.recv_async(),
-                "integration channel receive"
+            bounded_at(
+                "integration channel receive",
+                fixture.completed.recv_async()
             )
             .await
             .unwrap(),
@@ -3756,7 +3738,7 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
             .send(common::canned_reply("terminal reply"))
             .unwrap();
         let active = request_with_command_diagnostics(&rx, &begin, "active request").await;
-        assert_eq!(begin.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(begin.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         let inspect = run_command(
             &fixture._host.command_registry(),
             "/pr5_retained_inspect",
@@ -3774,7 +3756,7 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
             .reply
             .send(common::canned_reply("active reply"))
             .unwrap();
-        assert_eq!(inspect.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(inspect.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         assert_eq!(
             run_command(
                 &fixture._host.command_registry(),
@@ -3782,7 +3764,7 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
@@ -3797,12 +3779,12 @@ fn closed_child_callback_posts_stay_in_the_child_chat() {
     smol::block_on(async {
         let fixture = Fixture::start("post_callback_root", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root setup")
+            bounded_at("root setup", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "root settlement").await;
+        bounded_at("root settlement", fixture.root_ticket.wait()).await;
         let (template, events, _cancel) = common::ctx_with_canned_provider();
         fixture
             ._host
@@ -3834,20 +3816,17 @@ fn closed_child_callback_posts_stay_in_the_child_chat() {
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
-        let ack = bounded(
-            async {
-                loop {
-                    if let UiAction::Flash(message) = flashes.recv_async().await.unwrap() {
-                        break message;
-                    }
+        let ack = bounded_at("closed callback acknowledgement", async {
+            loop {
+                if let UiAction::Flash(message) = flashes.recv_async().await.unwrap() {
+                    break message;
                 }
-            },
-            "closed callback acknowledgement",
-        )
+            }
+        })
         .await;
         assert_eq!(ack, ACK);
         let posts: Vec<_> = events
@@ -3872,9 +3851,9 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
     smol::block_on(async {
         let fixture = Fixture::start("pr5_event_root", "");
         assert_eq!(
-            bounded(
-                fixture.completed.recv_async(),
-                "integration channel receive"
+            bounded_at(
+                "integration channel receive",
+                fixture.completed.recv_async()
             )
             .await
             .unwrap(),
@@ -3954,14 +3933,14 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
         );
         let receive = || {
             futures_lite::future::race(async { requests.recv_async().await.unwrap() }, async {
-                smol::Timer::after(TEST_TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 let diagnostics = run_command(
                     &fixture._host.command_registry(),
                     "/pr5_event_diagnostics",
                     0,
                     None,
                 )
-                .recv_timeout(SHUTDOWN_TIMEOUT);
+                .recv_timeout(HANG_GUARD);
                 panic!(
                     "event callback request never arrived; callbacks: {diagnostics:?}; command: {:?}",
                     command.try_recv()
@@ -3986,7 +3965,7 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
             !start.reply.is_disconnected(),
             "end callback did not overlap suspended start callback"
         );
-        assert_eq!(command.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         assert_eq!(
             run_command(
                 &fixture._host.command_registry(),
@@ -3994,7 +3973,7 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
@@ -4008,7 +3987,7 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
             let _ = unloaded_tx.send(result);
         });
         unloaded
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .expect("plugin unload deadlocked while callback provider futures were gated")
             .unwrap();
         wait_for_gate_drop(&end, "plugin unload end callback cancellation").await;
@@ -4111,12 +4090,12 @@ fn delegated_tools_cannot_reach_trusted_entry_points() {
             ),
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "delegated timer denial")
+            bounded_at("delegated timer denial", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "delegated turn settlement").await;
+        bounded_at("delegated turn settlement", fixture.root_ticket.wait()).await;
         fixture._host.drain_tasks_for_test();
         let check = run_command(
             &fixture._host.command_registry(),
@@ -4125,7 +4104,7 @@ fn delegated_tools_cannot_reach_trusted_entry_points() {
             None,
         );
         assert_eq!(
-            bounded(check.recv_async(), "timer effects and registration check")
+            bounded_at("timer effects and registration check", check.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -4161,12 +4140,12 @@ fn trusted_spawn_restores_host_bindings_without_expanding_capabilities(explicit:
             "",
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root completion")
+            bounded_at("root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "root settlement").await;
+        bounded_at("root settlement", fixture.root_ticket.wait()).await;
         let (mut template, _events, _cancel) = common::ctx_with_canned_provider();
         template.registry = Arc::clone(&fixture.registry);
         template.turn_bindings = Arc::new(makima_agent::tools::TurnToolBindings::default());
@@ -4229,7 +4208,7 @@ fn trusted_spawn_restores_host_bindings_without_expanding_capabilities(explicit:
             .send(common::canned_reply(SECOND_REPLY))
             .unwrap();
         assert_eq!(
-            bounded(command.recv_async(), "trusted command completion")
+            bounded_at("trusted command completion", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -4715,7 +4694,7 @@ fn managed_sibling_tool_call_cannot_use_another_calls_ctx() {
             ),
         );
         assert_eq!(
-            bounded(sibling_result.recv_async(), "sibling invocation")
+            bounded_at("sibling invocation", sibling_result.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -4754,13 +4733,13 @@ fn retained_tool_context_cannot_authorize_another_invocation() {
             ),
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "context capture")
+            bounded_at("context capture", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert!(matches!(
-            bounded(fixture.root_ticket.wait(), "context capture settlement").await,
+            bounded_at("context capture settlement", fixture.root_ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         assert!(fixture.requests.is_empty());
@@ -4787,7 +4766,7 @@ fn retained_tool_context_cannot_authorize_another_invocation() {
         assert!(request.mentions(PROMPT));
         request.reply.send(common::canned_reply(REPLY)).unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "fresh context settlement").await,
+            bounded_at("fresh context settlement", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         fixture.finish().await;
@@ -4810,7 +4789,7 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
         const AGENTS_PER_BEGIN: usize = 2;
         let fixture = Fixture::start("pr5_reload_root", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "reload root completion")
+            bounded_at("reload root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -4840,11 +4819,11 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
             })
         "#).unwrap();
         let run = |command: &str| run_command(&fixture._host.command_registry(), command, 0, None);
-        assert_eq!(run(BEGIN).recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
-        let first = bounded(fixture.requests.recv_async(), "persistent reload request")
+        assert_eq!(run(BEGIN).recv_timeout(HANG_GUARD).unwrap(), Ok(()));
+        let first = bounded_at("persistent reload request", fixture.requests.recv_async())
             .await
             .unwrap();
-        let second = bounded(fixture.requests.recv_async(), "parked callback request")
+        let second = bounded_at("parked callback request", fixture.requests.recv_async())
             .await
             .unwrap();
         let (active, callback_work) = if first.mentions("work across rejected reload") {
@@ -4856,7 +4835,7 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
             ._host
             .queue_load_source_for_test(OWNER, candidate)
             .unwrap();
-        assert!(rejected.recv_timeout(TEST_TIMEOUT).unwrap().is_err());
+        assert!(rejected.recv_timeout(HANG_GUARD).unwrap().is_err());
         assert!(
             !callback_work.reply.is_disconnected(),
             "rejected reload cancelled callback work"
@@ -4897,16 +4876,16 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
         );
         first.reply.send(common::canned_reply(REPLY)).unwrap();
         second.reply.send(common::canned_reply(REPLY)).unwrap();
-        assert_eq!(command.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
-        assert_eq!(run(BEGIN).recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(run(BEGIN).recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         let replacement_work =
-            bounded(fixture.requests.recv_async(), "work before accepted reload")
+            bounded_at("work before accepted reload", fixture.requests.recv_async())
                 .await
                 .unwrap();
-        let replacement_callback = bounded(
-            fixture.requests.recv_async(),
+        let replacement_callback = bounded_at(
             "parked callback before accepted reload",
+            fixture.requests.recv_async(),
         )
         .await
         .unwrap();
@@ -4922,7 +4901,7 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
             ._host
             .queue_load_source_for_test(OWNER, "")
             .unwrap()
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap()
             .unwrap();
         wait_for_gate_drop(&replacement_work, "accepted reload cancellation").await;
@@ -4959,7 +4938,7 @@ fn reload_settles_running_child_once_before_wake() {
             "",
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "root completion")
+            bounded_at("root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -4981,7 +4960,7 @@ fn reload_settles_running_child_once_before_wake() {
                 Some(fixture.root_target.clone()),
             )
         };
-        assert_eq!(run(START).recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(run(START).recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         let active_request = fixture.request().await;
         let child_id = fixture
             .manager
@@ -5006,9 +4985,9 @@ fn reload_settles_running_child_once_before_wake() {
                     assert(child:send(ctx, "{NEXT_PROMPT}", {{ when = "idle", after_turn = "{turn}" }}))
                 end,
             }})
-        "#)).unwrap().recv_timeout(TEST_TIMEOUT).unwrap().unwrap();
+        "#)).unwrap().recv_timeout(HANG_GUARD).unwrap().unwrap();
         wait_for_gate_drop(&active_request, "reload cancellation").await;
-        let result = bounded(ticket.wait_result(), "retained child ticket").await;
+        let result = bounded_at("retained child ticket", ticket.wait_result()).await;
         assert!(matches!(
             result.outcome,
             TurnOutcome::Cancelled {
@@ -5041,11 +5020,11 @@ fn reload_settles_running_child_once_before_wake() {
             Some(NEXT_PROMPT)
         );
         fresh.reply.send(common::canned_reply(FIRST_REPLY)).unwrap();
-        assert_eq!(command.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+        assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         let next = child.actor().unwrap().latest_ticket().unwrap();
         assert_ne!(next.turn_id(), turn);
         assert!(matches!(
-            bounded(next.wait(), "fresh turn settlement").await,
+            bounded_at("fresh turn settlement", next.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         assert_eq!(child.turn_ticket(turn).unwrap().peek_result(), Some(result));
@@ -5061,7 +5040,7 @@ fn repeated_deferred_subtrees_close_and_release_provider_gates() {
     smol::block_on(async {
         let fixture = Fixture::start("pr5_resource_root", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "resource root completion")
+            bounded_at("resource root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -5123,7 +5102,7 @@ fn repeated_deferred_subtrees_close_and_release_provider_gates() {
                 .reply
                 .send(common::canned_reply("cycle finished"))
                 .unwrap();
-            assert_eq!(command.recv_timeout(TEST_TIMEOUT).unwrap(), Ok(()));
+            assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
             wait_for_gate_drop(&descendant, "deferred descendant provider cancellation").await;
             wait_for_retained_children(
                 &fixture.manager,
@@ -5207,7 +5186,7 @@ fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
         const TOOL: &str = "pr5_saturation_child_tool";
         let fixture = Fixture::start("pr5_saturation_root", "");
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "saturation root completion")
+            bounded_at("saturation root completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -5338,14 +5317,14 @@ fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
                     request
                 },
                 async {
-                    smol::Timer::after(TEST_TIMEOUT).await;
+                    smol::Timer::after(HANG_GUARD).await;
                     let diagnostic = run_command(
                         &fixture._host.command_registry(),
                         "/pr5_saturation_diagnostic",
                         0,
                         None,
                     )
-                    .recv_timeout(TEST_TIMEOUT);
+                    .recv_timeout(HANG_GUARD);
                     panic!(
                         "saturated callback timeout: command={:?}, diagnostic={diagnostic:?}, received={:?}",
                         command.try_recv(),
@@ -5399,7 +5378,7 @@ fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
             .unwrap();
         release.send(()).unwrap();
         reloaded
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .expect("unrelated plugin reload waited on callback child tool")
             .unwrap();
         let after_tool = receive().await;
@@ -5420,7 +5399,7 @@ fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
                 0,
                 None
             )
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(HANG_GUARD)
             .unwrap(),
             Ok(())
         );
@@ -5594,7 +5573,7 @@ fn bundled_task_gates_new_work_on_admitted_mode_across_configuration_changes() {
         "#,
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "admitted mode send gate")
+            bounded_at("admitted mode send gate", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -5633,7 +5612,7 @@ fn spawn_takes_the_shared_selection_and_rejects_other_options() {
             ),
         );
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "spawn selection")
+            bounded_at("spawn selection", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -5705,7 +5684,7 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
         );
         let root = fixture.manager.root().unwrap().actor().unwrap();
         let events = root.subscribe_events();
-        let request = bounded(fixture.requests.recv_async(), "capacity-one child request")
+        let request = bounded_at("capacity-one child request", fixture.requests.recv_async())
             .await
             .unwrap();
         if bundled_tasks {
@@ -5715,7 +5694,7 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
             assert!(fixture.root_ticket.peek().is_none());
             assert!(fixture.completed.is_empty());
         } else {
-            bounded(fixture.root_ticket.wait(), "nonwaiting spawn settlement").await;
+            bounded_at("nonwaiting spawn settlement", fixture.root_ticket.wait()).await;
         }
         let child = fixture
             .manager
@@ -5732,9 +5711,9 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
                 json!({ "answer": 42 }),
             ))
             .unwrap();
-        let final_request = bounded(
-            fixture.requests.recv_async(),
+        let final_request = bounded_at(
             "structured child continuation",
+            fixture.requests.recv_async(),
         )
         .await
         .unwrap();
@@ -5744,21 +5723,18 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
             .send(common::canned_reply(FIRST_REPLY))
             .unwrap();
         if wait {
-            bounded(fixture.root_ticket.wait(), "waiting root settlement").await;
-            let statuses = bounded(
-                async {
-                    let mut statuses = Vec::new();
-                    while !statuses.contains(&DeliveryStatus::Discarded(
-                        TurnCancellationReason::Withdrawn,
-                    )) {
-                        if let ActorEvent::Delivery(event) = events.recv_async().await.unwrap() {
-                            statuses.push(event.status);
-                        }
+            bounded_at("waiting root settlement", fixture.root_ticket.wait()).await;
+            let statuses = bounded_at("waited delivery withdrawal", async {
+                let mut statuses = Vec::new();
+                while !statuses.contains(&DeliveryStatus::Discarded(
+                    TurnCancellationReason::Withdrawn,
+                )) {
+                    if let ActorEvent::Delivery(event) = events.recv_async().await.unwrap() {
+                        statuses.push(event.status);
                     }
-                    statuses
-                },
-                "waited delivery withdrawal",
-            )
+                }
+                statuses
+            })
             .await;
             assert!(matches!(
                 statuses[..],
@@ -5771,14 +5747,14 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
             fixture.finish().await;
             return;
         }
-        let (parent_turn_id, provenance, messages) = bounded(
-            fixture.observations.recv_async(),
+        let (parent_turn_id, provenance, messages) = bounded_at(
             "parent lifecycle observation execution",
+            fixture.observations.recv_async(),
         )
         .await
         .unwrap();
         assert!(fixture.root_ticket.peek().is_some());
-        let lifecycle = bounded(async {
+        let lifecycle = bounded_at("parent delivery settlement", async {
             let mut lifecycle = Vec::new();
             loop {
                 let event = events.recv_async().await.unwrap();
@@ -5790,7 +5766,7 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
                     return lifecycle;
                 }
             }
-        }, "parent delivery settlement").await;
+        }).await;
         let deliveries: Vec<_> = lifecycle
             .iter()
             .filter_map(|event| match event {
@@ -5852,7 +5828,7 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
         assert_ne!(parent_turn_id, fixture.root_ticket.turn_id());
         let continuation = root.turn_ticket(parent_turn_id).unwrap();
         let continuation_result =
-            bounded(continuation.wait_result(), "root continuation result").await;
+            bounded_at("root continuation result", continuation.wait_result()).await;
         let original_result = fixture.root_ticket.wait_result().await;
         assert_eq!(continuation_result.outcome.turn_id(), parent_turn_id);
         assert_eq!(
@@ -5903,12 +5879,12 @@ fn managed_task_spawn_survives_origin_invocation_completion() {
             assert(text ~= nil and err == nil, err)
         "#,
         );
-        let gate = bounded(fixture.requests.recv_async(), "persistent child request")
+        let gate = bounded_at("persistent child request", fixture.requests.recv_async())
             .await
             .unwrap();
         assert!(gate.system.contains(BUNDLED_TASK_INSTRUCTIONS));
         assert_eq!(
-            bounded(fixture.completed.recv_async(), "spawn caller completion")
+            bounded_at("spawn caller completion", fixture.completed.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -5985,16 +5961,13 @@ async fn collect_deliveries(
     done: impl Fn(&[(String, DeliveryStatus)]) -> bool,
     operation: &str,
 ) {
-    bounded(
-        async {
-            while !done(statuses) {
-                if let ActorEvent::Delivery(event) = events.recv_async().await.unwrap() {
-                    statuses.push((event.delivery.result.text.clone(), event.status));
-                }
+    bounded_at(operation, async {
+        while !done(statuses) {
+            if let ActorEvent::Delivery(event) = events.recv_async().await.unwrap() {
+                statuses.push((event.delivery.result.text.clone(), event.status));
             }
-        },
-        operation,
-    )
+        }
+    })
     .await
 }
 
@@ -6088,9 +6061,9 @@ fn settled_turn_withdraws_delivery_only_when_waited(wait_settled: bool) {
             assert!(is_withdrawn(&first_statuses), "{first_statuses:?}");
             assert!(fixture.observations.is_empty());
         } else {
-            let (parent_turn_id, _, _) = bounded(
-                fixture.observations.recv_async(),
+            let (parent_turn_id, _, _) = bounded_at(
                 "first delivery execution",
+                fixture.observations.recv_async(),
             )
             .await
             .unwrap();
@@ -6113,15 +6086,15 @@ fn trusted_command_wait_keeps_child_delivery() {
         const COMMAND: &str = "/pr5_trusted_wait";
         let fixture = Fixture::start("pr5_trusted_wait_root", "");
         assert_eq!(
-            bounded(
-                fixture.completed.recv_async(),
-                "integration channel receive"
+            bounded_at(
+                "integration channel receive",
+                fixture.completed.recv_async()
             )
             .await
             .unwrap(),
             Ok(())
         );
-        bounded(fixture.root_ticket.wait(), "root turn settlement").await;
+        bounded_at("root turn settlement", fixture.root_ticket.wait()).await;
         let root = fixture.manager.root().unwrap();
         let events = root.actor().unwrap().subscribe_events();
         let (template, _events, _cancel) = common::ctx_with_canned_provider();
@@ -6151,21 +6124,21 @@ fn trusted_command_wait_keeps_child_delivery() {
             )
             .unwrap();
         let command = run_command(&fixture._host.command_registry(), COMMAND, 0, None);
-        bounded(fixture.requests.recv_async(), "trusted child request")
+        bounded_at("trusted child request", fixture.requests.recv_async())
             .await
             .unwrap()
             .reply
             .send(common::canned_reply(FIRST_REPLY))
             .unwrap();
         assert_eq!(
-            bounded(command.recv_async(), "trusted command wait")
+            bounded_at("trusted command wait", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        let (parent_turn_id, _, _) = bounded(
-            fixture.observations.recv_async(),
+        let (parent_turn_id, _, _) = bounded_at(
             "trusted delivery execution",
+            fixture.observations.recv_async(),
         )
         .await
         .unwrap();
@@ -6421,7 +6394,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
             .unwrap();
         let target = common::install_root(&host, root.clone(), context);
         let attach = run_command(&host.command_registry(), "/attachment", 0, Some(target));
-        let result = bounded(attach.recv_async(), "try attachment")
+        let result = bounded_at("try attachment", attach.recv_async())
             .await
             .unwrap();
         if tui {
@@ -6439,7 +6412,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
                 SubmitWhen::Queue.into(),
             )
             .unwrap();
-        let first = bounded(requests.recv_async(), "initial request")
+        let first = bounded_at("initial request", requests.recv_async())
             .await
             .unwrap();
         assert!(
@@ -6451,7 +6424,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
             .reply
             .send(common::canned_tool_use(ATTACHED_TOOL, json!({})))
             .unwrap();
-        let next = bounded(requests.recv_async(), "request after rejected tool")
+        let next = bounded_at("request after rejected tool", requests.recv_async())
             .await
             .unwrap();
         assert_eq!(next.tools, first.tools);
@@ -6459,7 +6432,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
         assert!(error && output.contains(ATTACHMENT_DENIED), "{output}");
         next.reply.send(common::canned_reply("done")).unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "settle attachment test").await,
+            bounded_at("settle attachment test", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         shutdown_manager(&manager).await;
@@ -6518,19 +6491,19 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
                 SubmitWhen::Queue.into(),
             )
             .unwrap();
-        let request = || bounded(requests.recv_async(), "attachment provider request");
+        let request = || bounded_at("attachment provider request", requests.recv_async());
         let first = request().await.unwrap();
         assert_eq!(common::tool_names(&first.tools), [NESTING_TOOL]);
         assert_eq!(
-            bounded(command("/attachment").recv_async(), "attach")
+            bounded_at("attach", command("/attachment").recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert_eq!(
-            bounded(
-                command("/attachment_foreign").recv_async(),
-                "foreign remove"
+            bounded_at(
+                "foreign remove",
+                command("/attachment_foreign").recv_async()
             )
             .await
             .unwrap(),
@@ -6576,7 +6549,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         assert_eq!(first_claim["turn_id"], ticket.turn_id().to_string());
         assert_eq!(first_claim["current"], true);
         assert_eq!(
-            bounded(command("/attachment").recv_async(), "idempotent attach")
+            bounded_at("idempotent attach", command("/attachment").recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -6591,13 +6564,13 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
             first_claim
         );
         assert_eq!(
-            bounded(command("/attachment remove").recv_async(), "detach")
+            bounded_at("detach", command("/attachment remove").recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
         assert_eq!(
-            bounded(command("/attachment").recv_async(), "reattach")
+            bounded_at("reattach", command("/attachment").recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -6629,7 +6602,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         assert!(last_attachment_output(&hidden).1);
         hidden.reply.send(common::canned_reply("done")).unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "settle attachment test").await,
+            bounded_at("settle attachment test", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         shutdown_manager(&manager).await;
@@ -6737,15 +6710,15 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
         let (host, dir, lease, sidecar, manager, _, target, requests, _) = goal_fixture();
         let registry = host.command_registry();
         assert_eq!(
-            bounded(
-                run_command(&registry, "/goal Verify release", 0, Some(target)).recv_async(),
-                "set goal"
+            bounded_at(
+                "set goal",
+                run_command(&registry, "/goal Verify release", 0, Some(target)).recv_async()
             )
             .await
             .unwrap(),
             Ok(())
         );
-        let old_request = bounded(requests.recv_async(), "original announcement")
+        let old_request = bounded_at("original announcement", requests.recv_async())
             .await
             .unwrap();
         assert_eq!(common::tool_names(&old_request.tools), ["goal"]);
@@ -6769,9 +6742,9 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
         let actor = root.actor().unwrap();
         assert!(actor.latest_ticket().is_none());
         assert_eq!(
-            bounded(
-                run_command(&registry, "/goal", 0, Some(target)).recv_async(),
-                "inspect reopened goal"
+            bounded_at(
+                "inspect reopened goal",
+                run_command(&registry, "/goal", 0, Some(target)).recv_async()
             )
             .await
             .unwrap(),
@@ -6790,7 +6763,7 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
                 SubmitWhen::Queue.into(),
             )
             .unwrap();
-        let request = bounded(requests.recv_async(), "ordinary input after reopen")
+        let request = bounded_at("ordinary input after reopen", requests.recv_async())
             .await
             .unwrap();
         assert!(common::tool_names(&request.tools).is_empty());
@@ -6799,7 +6772,7 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
             Some("ordinary input")
         );
         request.reply.send(common::canned_reply("done")).unwrap();
-        bounded(user.wait(), "settle ordinary input").await;
+        bounded_at("settle ordinary input", user.wait()).await;
         shutdown_manager(&manager).await;
     });
 }
@@ -6813,12 +6786,12 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
         let command = |cmd| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
         let actor = root.actor().unwrap();
         assert_eq!(
-            bounded(command("/goal Run tests").recv_async(), "set goal")
+            bounded_at("set goal", command("/goal Run tests").recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        let request = || bounded(requests.recv_async(), "goal provider request");
+        let request = || bounded_at("goal provider request", requests.recv_async());
         let mut current = request().await.unwrap();
         for i in 1..=10 {
             assert_eq!(common::tool_names(&current.tools), ["goal"], "turn {i}");
@@ -6898,21 +6871,21 @@ fn goal_completion_survives_in_turn_instruct_compaction() {
         let (host, _dir, _lease, sidecar, manager, root, target, requests, _events) =
             goal_fixture_with(Some("instruct"), EXPOSURE_PROBE);
         assert_eq!(
-            bounded(
+            bounded_at(
+                "set goal",
                 run_command(
                     &host.command_registry(),
                     "/goal Run tests",
                     0,
                     Some(target.clone())
                 )
-                .recv_async(),
-                "set goal"
+                .recv_async()
             )
             .await
             .unwrap(),
             Ok(())
         );
-        let request = || bounded(requests.recv_async(), "goal provider request");
+        let request = || bounded_at("goal provider request", requests.recv_async());
         let first = request().await.unwrap();
         assert_eq!(common::tool_names(&first.tools), ["goal"]);
         let ticket = root.actor().unwrap().latest_ticket().unwrap();
@@ -6928,14 +6901,14 @@ fn goal_completion_survives_in_turn_instruct_compaction() {
         assert_eq!(texts(&next)[..2], [CHECKPOINT_QUESTION, HANDOFF]);
         next.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "goal turn").await,
+            bounded_at("goal turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         assert_eq!(
-            bounded(
+            bounded_at(
+                "inspect goal",
                 run_command(&host.command_registry(), "/goal", 0, Some(target.clone()))
-                    .recv_async(),
-                "inspect goal"
+                    .recv_async()
             )
             .await
             .unwrap(),
@@ -6944,15 +6917,15 @@ fn goal_completion_survives_in_turn_instruct_compaction() {
         let saved = sidecar.read("goal", "goal").unwrap().unwrap();
         assert_eq!(saved["state"], "complete", "{saved:?}");
         assert_eq!(
-            bounded(
+            bounded_at(
+                "exposures",
                 run_command(
                     &host.command_registry(),
                     &format!("/pr_exposed {}", ticket.turn_id()),
                     0,
                     Some(target.clone())
                 )
-                .recv_async(),
-                "exposures"
+                .recv_async()
             )
             .await
             .unwrap(),
@@ -6991,12 +6964,12 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
         let command =
             |cmd: &str| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
         assert_eq!(
-            bounded(command("/goal Run tests").recv_async(), "set goal")
+            bounded_at("set goal", command("/goal Run tests").recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        let request = || bounded(requests.recv_async(), "goal provider request");
+        let request = || bounded_at("goal provider request", requests.recv_async());
         let first = request().await.unwrap();
         let ticket = root.actor().unwrap().latest_ticket().unwrap();
         first
@@ -7014,12 +6987,14 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
         assert_eq!(fork.tools, last.tools);
         last.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "goal turn").await,
+            bounded_at("goal turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         fork.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
         assert_eq!(
-            bounded(forked.recv_async(), "fork command").await.unwrap(),
+            bounded_at("fork command", forked.recv_async())
+                .await
+                .unwrap(),
             Ok(())
         );
         let report = request().await.unwrap();
@@ -7029,7 +7004,7 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
             .send(common::canned_reply(FINAL_REPLY))
             .unwrap();
         assert_eq!(
-            bounded(command("/goal").recv_async(), "inspect goal")
+            bounded_at("inspect goal", command("/goal").recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -7037,9 +7012,9 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
         let saved = sidecar.read("goal", "goal").unwrap().unwrap();
         assert_eq!(saved["state"], "complete", "{saved:?}");
         assert_eq!(
-            bounded(
-                command(&format!("/pr_exposed {}", ticket.turn_id())).recv_async(),
-                "exposures"
+            bounded_at(
+                "exposures",
+                command(&format!("/pr_exposed {}", ticket.turn_id())).recv_async()
             )
             .await
             .unwrap(),
@@ -7057,18 +7032,18 @@ fn goal_replacement_rejects_same_turn_old_request_and_unload_drains_new_claim() 
             goal_fixture();
         let command = |cmd| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
         assert_eq!(
-            bounded(command("/goal First objective").recv_async(), "set goal")
+            bounded_at("set goal", command("/goal First objective").recv_async())
                 .await
                 .unwrap(),
             Ok(())
         );
-        let request = || bounded(requests.recv_async(), "goal provider request");
+        let request = || bounded_at("goal provider request", requests.recv_async());
         let old_request = request().await.unwrap();
         let ticket = root.actor().unwrap().latest_ticket().unwrap();
         assert_eq!(
-            bounded(
-                command("/goal Second objective").recv_async(),
-                "replace goal"
+            bounded_at(
+                "replace goal",
+                command("/goal Second objective").recv_async()
             )
             .await
             .unwrap(),
@@ -7095,13 +7070,13 @@ fn goal_replacement_rejects_same_turn_old_request_and_unload_drains_new_claim() 
             .await;
         assert!(next.messages.iter().flat_map(|msg| &msg.content).any(|block| matches!(block, ContentBlock::ToolResult { content, is_error: true, .. } if content.contains("not offered the current goal"))));
         next.reply.send(report("new_goal", "Passed")).unwrap();
-        let finish = bounded(requests.recv_async(), "final request after new report")
+        let finish = bounded_at("final request after new report", requests.recv_async())
             .await
             .unwrap();
         assert!(last_attachment_output(&finish).0.contains("Provisional"));
         finish.reply.send(common::canned_reply("done")).unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "settle revised goal").await,
+            bounded_at("settle revised goal", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         assert_eq!(sidecar.read("goal", "goal").unwrap().unwrap()["count"], 0);
@@ -7225,7 +7200,7 @@ fn contract_strategies() -> String {
 
 async fn command_result(fixture: &Fixture, command: &flume::Receiver<Result<(), String>>) {
     assert_eq!(
-        bounded(command.recv_async(), "command completion")
+        bounded_at("command completion", command.recv_async())
             .await
             .unwrap(),
         Ok(())
@@ -7235,12 +7210,12 @@ async fn command_result(fixture: &Fixture, command: &flume::Receiver<Result<(), 
 
 async fn root_settled(fixture: &Fixture) {
     assert_eq!(
-        bounded(fixture.completed.recv_async(), "root completion")
+        bounded_at("root completion", fixture.completed.recv_async())
             .await
             .unwrap(),
         Ok(())
     );
-    bounded(fixture.root_ticket.wait(), "root settlement").await;
+    bounded_at("root settlement", fixture.root_ticket.wait()).await;
 }
 
 /// `Agent:compact` resolves its handle idle, from a busy turn that extracts
@@ -7286,7 +7261,7 @@ fn compaction_strategy_contract_and_handles() {
         assert!(held.mentions(HELD_PROMPT));
         let release = run_command(&registry, "/pr_release", 0, None);
         assert_eq!(
-            bounded(release.recv_async(), "release").await.unwrap(),
+            bounded_at("release", release.recv_async()).await.unwrap(),
             Ok(())
         );
         wait_for_gate_drop(&held, "cancelled held turn").await;
@@ -7607,7 +7582,10 @@ fn cancel_under_pcall_keeps_history_and_closes_temporaries() {
             .reply
             .send(common::canned_reply(FIRST_REPLY))
             .unwrap();
-        assert_eq!(bounded(start.recv_async(), "start").await.unwrap(), Ok(()));
+        assert_eq!(
+            bounded_at("start", start.recv_async()).await.unwrap(),
+            Ok(())
+        );
         let helper = fixture.request().await;
         assert!(helper.mentions(HELPER_PROMPT) && helper.mentions(FIRST_REPLY));
         let cancel = run_command(&registry, "/pr_cancel", 0, None);
@@ -7701,7 +7679,7 @@ fn retained_ticket_raises_cancelled_on_fresh_host() {
             .reply
             .send(common::canned_reply(FIRST_REPLY))
             .unwrap();
-        bounded(first.wait(), "first turn").await;
+        bounded_at("first turn", first.wait()).await;
         let (invocations, captured) = flume::unbounded();
         fixture.registry.set_compaction_strategy(CaptureInvocation {
             inner: fixture.registry.compaction_strategy().unwrap(),
@@ -7709,7 +7687,7 @@ fn retained_ticket_raises_cancelled_on_fresh_host() {
         });
         let registry = fixture._host.command_registry();
         let compact = run_command(&registry, "/pr_compact", 0, None);
-        let invocation = bounded(captured.recv_async(), "captured invocation")
+        let invocation = bounded_at("captured invocation", captured.recv_async())
             .await
             .unwrap();
         let ready = run_command(&registry, "/pr_wait_ready", 0, None);
@@ -7821,7 +7799,7 @@ fn invalidated_compaction_ctx_calls_raise_cancelled() {
             .unwrap();
         let helper = request_with_command_diagnostics(&fixture.requests, &command, "helper").await;
         assert!(helper.mentions(HELPER_PROMPT));
-        bounded(captured.recv_async(), "captured invocation")
+        bounded_at("captured invocation", captured.recv_async())
             .await
             .unwrap()
             .invalidate_for_test();
@@ -8129,16 +8107,16 @@ fn fork_calls_parent_attachment() {
             .unwrap();
         let target = common::install_root(&host, root.clone(), context);
         assert_eq!(
-            bounded(
-                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async(),
-                "attach"
+            bounded_at(
+                "attach",
+                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async()
             )
             .await
             .unwrap(),
             Ok(())
         );
         let compacted = root.actor().unwrap().push_compact(1, None).unwrap();
-        let request = || bounded(requests.recv_async(), "fork provider request");
+        let request = || bounded_at("fork provider request", requests.recv_async());
         let first = request().await.unwrap();
         assert!(first.mentions(FORK_PROMPT));
         assert!(common::tool_names(&first.tools).contains(&ATTACHED_TOOL.to_owned()));
@@ -8154,7 +8132,7 @@ fn fork_calls_parent_attachment() {
             .send(common::canned_reply(FORK_HANDOFF))
             .unwrap();
         assert_eq!(
-            bounded(compacted.wait(), "attachment fork compaction")
+            bounded_at("attachment fork compaction", compacted.wait())
                 .await
                 .status(),
             CompactionStatus::Completed
@@ -8222,9 +8200,9 @@ fn btw_sends_the_next_request_with_attachments() {
             .unwrap();
         let target = common::install_root(&host, root.clone(), context);
         assert_eq!(
-            bounded(
-                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async(),
-                "attach"
+            bounded_at(
+                "attach",
+                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async()
             )
             .await
             .unwrap(),
@@ -8240,7 +8218,7 @@ fn btw_sends_the_next_request_with_attachments() {
                 SubmitWhen::Queue.into(),
             )
             .unwrap();
-        let normal = bounded(requests.recv_async(), "normal request")
+        let normal = bounded_at("normal request", requests.recv_async())
             .await
             .unwrap();
         assert!(common::tool_names(&normal.tools).contains(&ATTACHED_TOOL.to_owned()));
@@ -8249,13 +8227,15 @@ fn btw_sends_the_next_request_with_attachments() {
             .send(common::canned_reply(FINAL_REPLY))
             .unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "normal turn").await,
+            bounded_at("normal turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         let answer = root
             .ask_isolated(BTW_QUESTION.into(), Vec::new(), CancelToken::none())
             .unwrap();
-        let btw = bounded(requests.recv_async(), "btw request").await.unwrap();
+        let btw = bounded_at("btw request", requests.recv_async())
+            .await
+            .unwrap();
         assert_eq!(btw.tools, normal.tools);
         assert_eq!(btw.system, normal.system);
         assert_eq!(btw.options, normal.options);
@@ -8263,9 +8243,9 @@ fn btw_sends_the_next_request_with_attachments() {
         assert_eq!(btw.previous.as_ref().unwrap().shared, normal.messages.len());
         btw.reply.send(common::canned_reply(BTW_ANSWER)).unwrap();
         assert!(
-            bounded(
-                makima_agent::agent::isolated_turn::collect_answer(answer),
-                "btw answer"
+            bounded_at(
+                "btw answer",
+                makima_agent::agent::isolated_turn::collect_answer(answer)
             )
             .await
             .is_ok()
@@ -8321,9 +8301,9 @@ fn fork_from_running_turn_carries_attachment() {
             .unwrap();
         let target = common::install_root(&host, root.clone(), context);
         assert_eq!(
-            bounded(
-                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async(),
-                "attach"
+            bounded_at(
+                "attach",
+                run_command(&host.command_registry(), "/attachment", 0, Some(target)).recv_async()
             )
             .await
             .unwrap(),
@@ -8339,7 +8319,7 @@ fn fork_from_running_turn_carries_attachment() {
                 SubmitWhen::Queue.into(),
             )
             .unwrap();
-        let request = || bounded(requests.recv_async(), "live fork request");
+        let request = || bounded_at("live fork request", requests.recv_async());
         let first = request().await.unwrap();
         assert!(common::tool_names(&first.tools).contains(&ATTACHED_TOOL.to_owned()));
         first
@@ -8359,7 +8339,7 @@ fn fork_from_running_turn_carries_attachment() {
             .send(common::canned_reply(FORK_HANDOFF))
             .unwrap();
         assert!(matches!(
-            bounded(ticket.wait(), "live fork turn").await,
+            bounded_at("live fork turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         shutdown_manager(&manager).await;
@@ -8543,7 +8523,7 @@ fn run_cache_fixture(source: String) -> Vec<(String, Value)> {
         root_settled(&fixture).await;
         let command = run_command(&fixture._host.command_registry(), CACHE_COMMAND, 0, None);
         assert_eq!(
-            bounded(command.recv_async(), "cache fixture command")
+            bounded_at("cache fixture command", command.recv_async())
                 .await
                 .unwrap(),
             Ok(())
@@ -9082,7 +9062,10 @@ fn auto_cancel_never_starts_summary() {
             .reply
             .send(common::canned_reply(FIRST_REPLY))
             .unwrap();
-        assert_eq!(bounded(start.recv_async(), "start").await.unwrap(), Ok(()));
+        assert_eq!(
+            bounded_at("start", start.recv_async()).await.unwrap(),
+            Ok(())
+        );
         let fork = fixture.request().await;
         assert!(texts(&fork).last().unwrap().starts_with(INSTRUCT_PREFIX));
         let cancel = run_command(&registry, "/pr_cancel", 0, None);

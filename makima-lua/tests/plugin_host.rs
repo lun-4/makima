@@ -34,6 +34,8 @@ use makima_config::{
     PluginsConfig, ProjectConfig, ToolKey, ToolOutputLines,
 };
 use makima_lua::agent_errors::AgentApiError;
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::{HANG_GUARD, poll_until_within};
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
 use makima_lua::{
     MAX_INFLIGHT_TOOLS, PluginError, PluginHost, RESERVED_STRATEGY_ERROR, SessionRequest, UiAction,
@@ -78,8 +80,6 @@ const BASH_PROBE_COMMAND: &str = "printf '%s%s\\n' X Y";
 const ZERO_BASH_TIMEOUT_SECS: u64 = 10;
 const SHELL_PROBE_OUTPUT: &str = "Ready";
 const SHELL_PROBE_ID: &str = "headless-shell-probe";
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
 
 struct FakeCommandHost;
 
@@ -2492,20 +2492,26 @@ fn unloading_plugin_kills_its_jobs() {
 /// these poll what only the OS can tell.
 #[cfg(unix)]
 fn process_group_pid(path: &Path) -> Pid {
-    poll_until("job did not publish its process id", || {
-        std::fs::read_to_string(path)
-            .ok()?
-            .parse::<i32>()
-            .ok()
-            .and_then(Pid::from_raw)
-    })
+    poll_until_within(
+        CANCEL_TEST_TIMEOUT,
+        "job did not publish its process id",
+        || {
+            std::fs::read_to_string(path)
+                .ok()?
+                .parse::<i32>()
+                .ok()
+                .and_then(Pid::from_raw)
+        },
+    )
 }
 
 #[cfg(unix)]
 fn wait_for_process_group_exit(pid: Pid) {
-    poll_until("process group survived cleanup", || {
-        test_kill_process_group(pid).is_err().then_some(())
-    });
+    poll_until_within(
+        CANCEL_TEST_TIMEOUT,
+        "process group survived cleanup",
+        || test_kill_process_group(pid).is_err().then_some(()),
+    );
 }
 
 #[cfg(unix)]
@@ -4425,18 +4431,6 @@ fn ctx_set_deadline_twice_errors() {
 /// an already failing test pays this. Some waits also cover booting a host
 /// with every builtin loaded, which a starved CI box can stretch past 30s.
 const CANCEL_TEST_TIMEOUT: Duration = Duration::from_secs(120);
-const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-fn poll_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = std::time::Instant::now() + CANCEL_TEST_TIMEOUT;
-    loop {
-        if let Some(got) = check() {
-            return got;
-        }
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        std::thread::sleep(CANCEL_POLL_INTERVAL);
-    }
-}
 
 const PARKED_DEADLINE_REPLY: &str = "partial: timeout";
 const PARKED_DEADLINE_PLUGIN: &str = r#"
@@ -4642,7 +4636,7 @@ fn bash_background_on_timeout_moves_the_call_instead_of_killing_it() {
         let _ = tx.send(exec_with_ctx(&reg, "bash", input, &ctx));
     });
 
-    poll_until("the timed-out call must move", || {
+    poll_until_within(CANCEL_TEST_TIMEOUT, "the timed-out call must move", || {
         mailbox
             .background_calls()
             .iter()
@@ -5411,7 +5405,7 @@ makima.api.register_tool({{
         ctx.mcp.as_ref(),
     ));
     let name = if nested { WRAPPER } else { TOOL };
-    let result = smol::block_on(common::bounded(tool_dispatch::run(
+    let result = smol::block_on(bounded(tool_dispatch::run(
         name.into(),
         name,
         &json!({ "path": PATH }),
@@ -5487,7 +5481,7 @@ makima.api.register_tool({{
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let done = smol::block_on(common::bounded(tool_dispatch::run(
+    let done = smol::block_on(bounded(tool_dispatch::run(
         TOOL.into(),
         TOOL,
         &json!({}),

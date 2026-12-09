@@ -15,10 +15,8 @@ use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use makima_agent::actor::{AgentContextSnapshot, EffectiveAgentConfig};
 use makima_agent::agent::{RunSettings, TurnSetup};
@@ -47,7 +45,8 @@ use makima_lua::orchestration::{
     AgentOrchestration, CommandRunner, TrustedTarget, child_persistence,
 };
 use makima_lua::test_support::InMemoryFs;
-use makima_lua::ui_sink::HostUi;
+use makima_lua::test_support::spawn_host;
+use makima_lua::test_support::{HANG_GUARD, bounded, bounded_at};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_registry;
 use makima_providers::{
@@ -62,8 +61,6 @@ use makima_storage::session_state::{StateChange, StoredStateRecord};
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
 /// Request fields a provider cache never keys on: the conversation ids.
 pub const ALLOWED_REQUEST_DIFFERENCES: &[&str] = &[INVOCATION_FIELD];
@@ -75,18 +72,6 @@ const MESSAGES_FIELD: &str = "messages";
 /// The fixed fields in the order a provider caches them; every other field
 /// but the messages follows them as one object.
 const CACHE_HEADER_FIELDS: [&str; 3] = ["tools", "system", "model"];
-
-pub async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    bounded_at("test operation", future).await
-}
-
-pub async fn bounded_at<T>(stage: &str, future: impl Future<Output = T>) -> T {
-    futures_lite::future::race(future, async {
-        smol::Timer::after(TEST_OPERATION_TIMEOUT).await;
-        panic!("{stage} did not finish within {TEST_OPERATION_TIMEOUT:?}");
-    })
-    .await
-}
 
 /// A provider that hands back canned single-turn responses so a run completes
 /// deterministically without any network or credentials. It records the
@@ -393,7 +378,7 @@ impl Drop for RestartShutdown {
         }
         let report = smol::block_on(bounded_at(
             "restart host manager shutdown",
-            self.manager.shutdown(TEST_OPERATION_TIMEOUT),
+            self.manager.shutdown(HANG_GUARD),
         ));
         assert!(report.timed_out.is_empty());
     }
@@ -409,16 +394,12 @@ impl RestartHost {
         let session = TestSession::load(session_id, &StateDir::from_path(state_dir.into()))
             .expect("load restart session from disk");
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_session_provider_preparer(
+        let host = spawn_host(
             Arc::clone(&registry),
-            Default::default(),
-            true,
             fs.clone(),
             Some(state_dir.into()),
             None,
-            HostUi::Frontend,
-        )
-        .unwrap();
+        );
         let files = fs.files();
         for name in &plugins {
             let path = state_dir.join("plugins").join(format!("{name}.lua"));
@@ -509,18 +490,14 @@ impl RestartHost {
         let mut session = TestSession::load(session_id, &state).unwrap();
         let registry = Arc::new(ToolRegistry::new());
         let prepared_provider = Arc::clone(&provider);
-        let host = PluginHost::with_session_provider_preparer(
+        let host = spawn_host(
             Arc::clone(&registry),
-            Default::default(),
-            true,
             fs.clone(),
             Some(state_dir.into()),
             Some(Arc::new(move |model| {
                 Ok((model, Arc::clone(&prepared_provider)))
             })),
-            HostUi::Frontend,
-        )
-        .unwrap();
+        );
         let files = fs.files();
         for name in &plugins {
             let path = state_dir.join("plugins").join(format!("{name}.lua"));
@@ -789,7 +766,7 @@ impl RestartHost {
         let providers = self.providers.clone().unwrap();
         let report = smol::block_on(bounded_at(
             "crash restart manager suspend",
-            self.manager.suspend(TEST_OPERATION_TIMEOUT),
+            self.manager.suspend(HANG_GUARD),
         ));
         assert!(report.timed_out.is_empty(), "{report:?}");
         drop(self);

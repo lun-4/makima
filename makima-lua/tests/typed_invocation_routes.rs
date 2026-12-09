@@ -5,10 +5,9 @@ use std::time::Duration;
 use makima_commands::{
     CommandError, CommandHost, CommandOutcome, CommandRegistry, HostResponse, InputDispatch,
 };
+use makima_lua::test_support::HANG_GUARD;
 use makima_lua::{EventHandle, PluginHost, UiAction};
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
 const COMMAND_PLUGIN: &str = r#"
     makima.api.register_command({
         name = "/typed",

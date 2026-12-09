@@ -28,8 +28,7 @@ use std::future::Future;
 use std::thread;
 use test_case::test_case;
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+use crate::test_support::HANG_GUARD;
 const OPTION_OWNER: &str = "option_invocation";
 const OPTION_CHECKPOINT_TIMEOUT: &str = "session option checkpoint did not complete";
 const OPTION_SET_SOURCE: &str = r#"

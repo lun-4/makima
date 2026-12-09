@@ -733,8 +733,8 @@ mod tests {
     use super::*;
     use crate::api::util::command::{NO_UI_ERR, WinView};
 
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
+    use crate::test_support::{HANG_GUARD, poll_until};
+
     const TEST_PLUGIN: &str = "test-plugin";
 
     fn make_store() -> JobStore {
@@ -774,11 +774,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_group_exit(pid: u32) -> bool {
-        (0..500).any(|_| {
-            thread::sleep(Duration::from_millis(10));
-            !group_alive(pid)
-        })
+    fn wait_for_group_exit(pid: u32) {
+        poll_until("process group exit", || (!group_alive(pid)).then_some(()));
     }
 
     #[cfg(unix)]
@@ -802,10 +799,7 @@ mod tests {
 
         drop(store);
 
-        assert!(
-            wait_for_group_exit(pid),
-            "dropping the store must not orphan the process group"
-        );
+        wait_for_group_exit(pid);
     }
 
     #[test]
@@ -923,7 +917,7 @@ mod tests {
         assert!(group_alive(pid));
 
         store.kill(id, Some(1), TEST_PLUGIN);
-        assert!(wait_for_group_exit(pid));
+        wait_for_group_exit(pid);
         store.finish(&lua, id);
     }
 
@@ -965,10 +959,10 @@ mod tests {
 
         assert!(store.is_empty(&task));
         assert!(!store.is_empty(&plugin));
-        assert!(wait_for_group_exit(task_pid));
+        wait_for_group_exit(task_pid);
         assert!(group_alive(plugin_pid));
         store.kill_owner(&lua, &plugin);
-        assert!(wait_for_group_exit(plugin_pid));
+        wait_for_group_exit(plugin_pid);
     }
 
     #[test]
@@ -994,19 +988,8 @@ mod tests {
         let id = start_echo(&mut store);
         let rx = store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap();
 
-        let mut got_exit = false;
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        while std::time::Instant::now() < deadline {
-            match rx.get().recv_timeout(Duration::from_millis(200)) {
-                Ok(JobEvent::Exit(_)) => {
-                    got_exit = true;
-                    break;
-                }
-                Ok(_) => continue,
-                Err(flume::RecvTimeoutError::Timeout) => continue,
-                Err(flume::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        let got_exit = std::iter::from_fn(|| rx.get().recv_timeout(HANG_GUARD).ok())
+            .any(|event| matches!(event, JobEvent::Exit(_)));
         assert!(got_exit, "should receive exit event for completed job");
     }
 
@@ -1028,36 +1011,20 @@ mod tests {
             .unwrap();
 
         let mut buf = Vec::new();
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        loop {
+        poll_until("exit event for completed job", || {
             store.drain_events(&task_owner(1), &mut buf);
-            if buf
-                .iter()
+            buf.iter()
                 .any(|(jid, e)| *jid == id && matches!(e, JobEvent::Exit(_)))
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("should receive exit event for completed job");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+                .then_some(())
+        });
         assert!(buf.iter().all(|(job_id, _)| *job_id != plugin_id));
 
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        loop {
+        poll_until("plugin job exit event", || {
             store.drain_plugin_events(&mut buf);
-            if buf
-                .iter()
+            buf.iter()
                 .any(|(job_id, event)| *job_id == plugin_id && matches!(event, JobEvent::Exit(_)))
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("should receive plugin job exit event");
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+                .then_some(())
+        });
         assert!(buf.iter().all(|(job_id, _)| *job_id != id));
     }
 

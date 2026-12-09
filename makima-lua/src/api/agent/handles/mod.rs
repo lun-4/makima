@@ -322,12 +322,10 @@ mod tests {
         OrchestrationServices, OrchestrationServicesSlot, TrustedTarget, revoke_plugin,
     };
     use crate::runtime::{TaskScope, lock_cell};
-    use crate::test_support::spawn_host_for_tests;
+    use crate::test_support::{HANG_GUARD, spawn_host_for_tests};
 
     pub(super) const REPLY: &str = "retained reply";
     pub(super) const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
     const PLUGIN: &str = "agent-test";
     const EDITOR_PATH: &str = "plan.md";
 

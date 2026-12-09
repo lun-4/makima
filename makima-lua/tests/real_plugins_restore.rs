@@ -38,6 +38,7 @@ use makima_config::{
 };
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget};
+use makima_lua::test_support::bounded;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -302,7 +303,7 @@ fn task_retire_command(
     target: Option<TrustedTarget>,
 ) -> Result<(), String> {
     let completed = run_command(&host.command_registry(), command, 0, target);
-    smol::block_on(common::bounded(completed.recv_async())).unwrap()
+    smol::block_on(bounded(completed.recv_async())).unwrap()
 }
 
 #[test_case::test_case(false, false; "resident")]
@@ -325,10 +326,10 @@ fn task_retire_command_preserves_tombstones_across_restart(dormant: bool, closed
         .unwrap();
     };
     fixture(&host, "create");
-    smol::block_on(common::bounded(host.manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
     if closed {
         fixture(&host, "close");
-        smol::block_on(common::bounded(host.manager.drain_graph_for_test())).unwrap();
+        smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
     }
     let files = host.fs.files();
     let ids: Value =
@@ -441,7 +442,7 @@ fn task_restart_run(host: &common::RestartHost, input: Value) {
             panic!("task restart fixture timed out");
         },
     ));
-    smol::block_on(common::bounded(host.manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
 }
 
 fn task_restart_ids(host: &common::RestartHost, path: &Path) -> Value {
@@ -615,7 +616,7 @@ makima.api.register_command({
         Some(mismatched),
     );
     assert_eq!(
-        smol::block_on(common::bounded(completed.recv_async())).unwrap(),
+        smol::block_on(bounded(completed.recv_async())).unwrap(),
         Ok(())
     );
     for (host, before) in [(&target, target_before), (&foreign, foreign_before)] {
@@ -742,10 +743,10 @@ fn task_retire_command_rejects_busy_nonleaf_and_recovers_retained_quota() {
     );
     assert_eq!(spawn(&root).unwrap_err(), quota_error);
     leaf.cancel().unwrap();
-    smol::block_on(common::bounded(ticket.wait()));
-    smol::block_on(common::bounded(manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(ticket.wait()));
+    smol::block_on(bounded(manager.drain_graph_for_test())).unwrap();
     manager.close_subtree(leaf.id()).unwrap();
-    smol::block_on(common::bounded(manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(manager.drain_graph_for_test())).unwrap();
     assert_eq!(spawn(&root).unwrap_err(), quota_error);
     retire(leaf.id()).unwrap();
     assert!(ticket.peek().is_some());

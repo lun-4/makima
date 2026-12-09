@@ -40,7 +40,12 @@ fn boot_with_backend(
     opts: HashMap<String, Map<String, Value>>,
 ) -> (Arc<ToolRegistry>, crate::PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let mut host = crate::test_support::host_on(Arc::clone(&registry), backend).unwrap();
+    let mut host = crate::test_support::spawn_host(
+        Arc::clone(&registry),
+        backend,
+        Some(PathBuf::from(crate::test_support::TEST_STATE_DIR)),
+        None,
+    );
     let config = PluginsConfig {
         enabled: true,
         names: plugins.iter().map(|s| s.to_string()).collect(),

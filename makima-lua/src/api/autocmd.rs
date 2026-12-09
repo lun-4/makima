@@ -542,8 +542,7 @@ mod tests {
     use super::*;
     use crate::api::util::command::UiAction;
     use crate::orchestration::OrchestrationServices;
-    use crate::runtime::test_util::block_on_or_fail;
-    use crate::test_support::spawn_host_for_tests;
+    use crate::test_support::{HANG_GUARD, block_on_bounded, spawn_host_for_tests};
     use makima_agent::actor::EffectiveAgentConfig;
     use makima_agent::agent::RunSettings;
     use makima_agent::manager::ResidentAgent;
@@ -552,7 +551,7 @@ mod tests {
     use makima_agent::tools::test_support::stub_ctx;
     use makima_agent::{ActorBackend, AgentMode, ManagerError};
     use makima_commands::CommandInvocation;
-    use std::{path::PathBuf, time::Duration};
+    use std::path::PathBuf;
     use test_case::test_case;
 
     const PLUGIN: &str = "owner";
@@ -561,8 +560,6 @@ mod tests {
     const CALLBACK_GATE: &str = "/callback-gate";
     const STALE_REJECTED: &str = "stale callback rejected";
     const FRESH_CLOSED: &str = "fresh callback closed replacement";
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct CallbackTarget(TrustedTarget);
 
@@ -583,7 +580,7 @@ mod tests {
 
     #[test_case(EVENT; "turn_end")]
     fn queued_callback_cannot_close_replacement_but_fresh_invocation_can(event: &str) {
-        block_on_or_fail(async {
+        block_on_bounded(async {
             let template = stub_ctx(&AgentMode::Build);
             let config = EffectiveAgentConfig::new(
                 RunSettings {
@@ -649,7 +646,7 @@ mod tests {
                 target,
                 path,
                 reply_tx: release,
-            } = actions.recv_timeout(CALLBACK_TIMEOUT).unwrap()
+            } = actions.recv_timeout(HANG_GUARD).unwrap()
             else {
                 panic!("callback did not reach its suspension gate");
             };
@@ -672,7 +669,7 @@ mod tests {
             let before = manager.journal().checkpoint_snapshot().unwrap();
             release.send(0).unwrap();
             assert!(matches!(
-                actions.recv_timeout(CALLBACK_TIMEOUT).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == STALE_REJECTED
             ));
             replacement.validate_live().unwrap();
@@ -684,17 +681,11 @@ mod tests {
 
             events.fire_agent_autocmd(event, agent.clone(), serde_json::json!({ "fresh": true }));
             assert!(matches!(
-                actions.recv_timeout(CALLBACK_TIMEOUT).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == FRESH_CLOSED
             ));
             assert!(!manager.is_live(agent.id()));
-            assert!(
-                manager
-                    .shutdown(CALLBACK_TIMEOUT)
-                    .await
-                    .timed_out
-                    .is_empty()
-            );
+            assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         });
     }
 
