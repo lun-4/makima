@@ -170,9 +170,6 @@ Checklist (using `mysplash` as the example):
      bundled renderers, checks the slot default, overrides, and error paths).
    `just ci` covers all of it on a full run.
 
-Build-env gotcha: if the vendored OpenSSL build fails and the host has system
-`libssl-dev`, export `OPENSSL_NO_VENDOR=1`.
-
 ## Making frame tests non-flaky
 
 Frame-asserting tests (the splash tests in `makima-lua/tests/plugin_host.rs`)
