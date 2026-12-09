@@ -2,6 +2,8 @@ use std::borrow::Cow;
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub(crate) const ELLIPSIS: &str = "…";
+
 /// Longest prefix of `s` that fits in `max_width` display columns.
 pub(crate) fn head(s: &str, max_width: usize) -> &str {
     let mut width = 0;
@@ -56,8 +58,6 @@ pub(crate) fn ellipsize_start<'a>(s: &'a str, max_width: usize, ellipsis: &str) 
 mod tests {
     use super::*;
     use test_case::test_case;
-
-    const ELLIPSIS: &str = "…";
 
     #[test_case("hello", 10, "hello" ; "fits")]
     #[test_case("hello", 3, "hel" ; "cut")]

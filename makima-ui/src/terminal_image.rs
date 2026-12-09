@@ -349,8 +349,9 @@ fn create_picker(
     let (protocol, is_tmux) = if let Some(detected) = detected {
         (detected.protocol, detected.is_tmux)
     } else {
-        let is_tmux = env_fallback("TMUX").is_some()
-            || env_fallback("TERM").is_some_and(|t| t.starts_with("tmux"))
+        // `protocol_from_env` gives up under a `TMUX` variable, so tmux shows
+        // here only through names forwarded from an outer session (ssh).
+        let is_tmux = env_fallback("TERM").is_some_and(|t| t.starts_with("tmux"))
             || env_fallback("TERM_PROGRAM").is_some_and(|p| p == "tmux");
         (protocol_from_env(inline_images, env_fallback)?, is_tmux)
     };

@@ -1,28 +1,22 @@
-use std::borrow::Cow;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use ignore::WalkBuilder;
-use ignore::overrides::OverrideBuilder;
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, compare_completion_matches, completion_match,
 };
-use nucleo::{Config, Nucleo, Utf32String};
 use nucleo_matcher::pattern::{CaseMatching, Normalization};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use tracing::warn;
 
 use crate::animation::spinner_frame;
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
+use crate::components::file_walker::{
+    FileWalker, WALKER_CRASHED_MSG, WalkStatus, normalize_file_query,
+};
 use crate::components::keybindings::key;
 use crate::components::list_view::{
     ListViewport, SearchLine, indented, match_row, no_matches_line,
@@ -37,7 +31,6 @@ const TITLE: &str = " Files ";
 const TITLE_WALKING: &str = " Files (scanning…) ";
 const SEARCH_ROW: u16 = 1;
 pub(crate) const EMPTY_DIR_MSG: &str = "Current directory is empty";
-const WALKER_CRASHED_MSG: &str = "File scanner crashed";
 const PENDING_DEBOUNCE_MS: u128 = 100;
 const MAX_MATERIALIZED: u32 = 640;
 
@@ -53,7 +46,7 @@ struct Match {
 }
 
 struct Session {
-    nucleo: Nucleo<()>,
+    walker: FileWalker,
     publication: CoherentCompletion,
     matches: Vec<Match>,
     coarse_match_count: u32,
@@ -66,8 +59,6 @@ struct Session {
     inner_area: Rect,
     input_area: Rect,
 
-    cancel: Arc<AtomicBool>,
-    done_rx: flume::Receiver<()>,
     started_at: Instant,
 
     walking: bool,
@@ -76,96 +67,10 @@ struct Session {
     visible: bool,
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
 pub struct FilePickerModal {
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     session: Option<Session>,
-}
-
-pub(super) fn normalize_file_query(query: &str) -> Cow<'_, str> {
-    if cfg!(windows) && query.contains('\\') {
-        Cow::Owned(query.replace('\\', "/"))
-    } else {
-        Cow::Borrowed(query)
-    }
-}
-
-/// Spawns the async file walker for a cwd, shared by the file picker and the
-/// `@` completion menu. Returns the nucleo, a done signal, and the cancel flag.
-pub(super) fn spawn_file_walker(
-    cwd: &str,
-) -> Option<(Nucleo<()>, flume::Receiver<()>, Arc<AtomicBool>)> {
-    let notify = Arc::new(|| {});
-    let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
-    let injector = nucleo.injector();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_clone = cancel.clone();
-    let (done_tx, done_rx) = flume::bounded(1);
-
-    let root = PathBuf::from(cwd);
-    if let Err(e) = thread::Builder::new()
-        .name("file-walker".into())
-        .spawn(move || {
-            let overrides = OverrideBuilder::new(&root)
-                .add("!.git")
-                .unwrap()
-                .build()
-                .unwrap();
-            WalkBuilder::new(&root)
-                .hidden(false)
-                .overrides(overrides)
-                .build_parallel()
-                .run(|| {
-                    let injector = injector.clone();
-                    let cancel = cancel.clone();
-                    let root = root.clone();
-                    Box::new(move |entry| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return ignore::WalkState::Quit;
-                        }
-                        let Ok(entry) = entry else {
-                            return ignore::WalkState::Continue;
-                        };
-                        if !entry
-                            .file_type()
-                            .is_some_and(|ft| ft.is_file() || ft.is_dir() || ft.is_symlink())
-                        {
-                            return ignore::WalkState::Continue;
-                        }
-                        let path = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-                        // A walker path becomes prompt text: `/` on every
-                        // platform. Windows names cannot contain a backslash.
-                        let mut name = path
-                            .to_string_lossy()
-                            .replace(std::path::MAIN_SEPARATOR, "/");
-                        // `file_type` is an lstat, so follow the symlink to learn
-                        // whether it points at a directory.
-                        let is_directory = entry.file_type().is_some_and(|ft| ft.is_dir())
-                            || entry.file_type().is_some_and(|ft| ft.is_symlink())
-                                && entry.path().metadata().is_ok_and(|m| m.is_dir());
-                        if is_directory {
-                            name.push('/');
-                        }
-                        injector.push((), |_, cols| {
-                            cols[0] = Utf32String::from(name.as_str());
-                        });
-                        ignore::WalkState::Continue
-                    })
-                });
-            let _ = done_tx.send(());
-        })
-    {
-        warn!("{WALKER_CRASHED_MSG}: failed to spawn thread: {e}");
-        return None;
-    }
-
-    Some((nucleo, done_rx, cancel_clone))
 }
 
 impl FilePickerModal {
@@ -180,12 +85,12 @@ impl FilePickerModal {
     pub fn open(&mut self, cwd: &str) {
         self.close();
 
-        let Some((nucleo, done_rx, cancel_clone)) = spawn_file_walker(cwd) else {
+        let Some(walker) = FileWalker::spawn(cwd) else {
             return;
         };
 
         self.session = Some(Session {
-            nucleo,
+            walker,
             publication: CoherentCompletion::default(),
             matches: Vec::new(),
             coarse_match_count: 0,
@@ -196,8 +101,6 @@ impl FilePickerModal {
             viewport: ListViewport::default(),
             inner_area: Rect::default(),
             input_area: Rect::default(),
-            cancel: cancel_clone,
-            done_rx,
             started_at: Instant::now(),
             walking: true,
             matching: false,
@@ -294,38 +197,38 @@ impl FilePickerModal {
             return (Dirty::NO, None);
         };
 
-        let status = s.nucleo.tick(0);
+        let status = s.walker.nucleo.tick(0);
         s.matching = status.running;
-        let publication = s
-            .publication
-            .observe(status, s.nucleo.snapshot().pattern().column_pattern(0));
+        let publication = s.publication.observe(
+            status,
+            s.walker.nucleo.snapshot().pattern().column_pattern(0),
+        );
         // The title says "scanning…" while walking, so finishing redraws too.
         let mut dirty = Dirty::NO;
 
         if s.walking {
-            match s.done_rx.try_recv() {
-                Ok(()) => {
+            match s.walker.status() {
+                WalkStatus::Done => {
                     s.walking = false;
                     dirty = Dirty::YES;
                 }
-                Err(flume::TryRecvError::Disconnected) => {
-                    warn!("{WALKER_CRASHED_MSG}: walker thread panicked");
+                WalkStatus::Crashed => {
                     self.session = None;
                     return (Dirty::YES, Some(WALKER_CRASHED_MSG.into()));
                 }
-                Err(flume::TryRecvError::Empty) => {}
+                WalkStatus::Walking => {}
             }
         }
 
         // An empty walk has nothing to pick. Flash and close no matter how the
         // picker got here, even if the debounce already flipped it visible.
-        if !s.walking && s.nucleo.injector().injected_items() == 0 {
+        if !s.walking && s.walker.nucleo.injector().injected_items() == 0 {
             self.session = None;
             return (Dirty::YES, Some(EMPTY_DIR_MSG.into()));
         }
 
         if !s.visible {
-            let has_files = s.nucleo.injector().injected_items() > 0;
+            let has_files = s.walker.nucleo.injector().injected_items() > 0;
             let debounce_elapsed = s.started_at.elapsed().as_millis() >= PENDING_DEBOUNCE_MS;
 
             if has_files || (s.walking && debounce_elapsed) {
@@ -499,7 +402,7 @@ fn edit_query(s: &mut Session, edit: impl FnOnce(&mut TextBuffer)) {
 
 fn reparse_pattern(s: &mut Session) {
     let query = s.search.value();
-    s.nucleo.pattern.reparse(
+    s.walker.nucleo.pattern.reparse(
         0,
         &normalize_file_query(&query),
         CaseMatching::Smart,
@@ -507,13 +410,13 @@ fn reparse_pattern(s: &mut Session) {
         false,
     );
     s.publication.query_reparsed(
-        s.nucleo.pattern.column_pattern(0),
-        s.nucleo.injector().injected_items() > 0,
+        s.walker.nucleo.pattern.column_pattern(0),
+        s.walker.nucleo.injector().injected_items() > 0,
     );
 }
 
 fn refresh_matches(s: &mut Session) {
-    let snapshot = s.nucleo.snapshot();
+    let snapshot = s.walker.nucleo.snapshot();
     let coarse_match_count = snapshot.matched_item_count();
     let materialized_count = coarse_match_count.min(MAX_MATERIALIZED);
     let query = s.search.value();
@@ -621,8 +524,10 @@ mod tests {
     use super::*;
     use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
+    use nucleo::{Config, Nucleo, Utf32String};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::sync::Arc;
     use std::time::Duration;
     use test_case::test_case;
 
@@ -751,7 +656,7 @@ mod tests {
         let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
         let (done_tx, done_rx) = flume::bounded(1);
         picker.session = Some(Session {
-            nucleo,
+            walker: FileWalker::new(nucleo, done_rx),
             publication: CoherentCompletion::default(),
             matches: Vec::new(),
             coarse_match_count: 0,
@@ -762,8 +667,6 @@ mod tests {
             viewport: ListViewport::default(),
             inner_area: Rect::default(),
             input_area: Rect::default(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            done_rx,
             started_at: Instant::now(),
             walking: true,
             matching: false,
@@ -774,7 +677,7 @@ mod tests {
 
     fn inject_file(picker: &FilePickerModal, path: &str) {
         let s = picker.session.as_ref().unwrap();
-        s.nucleo.injector().push((), |_, cols| {
+        s.walker.nucleo.injector().push((), |_, cols| {
             cols[0] = Utf32String::from(path);
         });
     }
@@ -1009,7 +912,7 @@ mod tests {
         let (mut picker, _done_tx) = pending_picker();
         inject_file(&picker, "needle-first");
         let _ = tick_until(&mut picker, |s| s.matches.len() == 1).expect(NEVER_CONVERGED);
-        let injector = picker.session.as_ref().unwrap().nucleo.injector();
+        let injector = picker.session.as_ref().unwrap().walker.nucleo.injector();
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         let producer = std::thread::spawn(move || {
@@ -1093,7 +996,7 @@ mod tests {
         }
         let session = picker.session.as_mut().unwrap();
         session.walking = false;
-        while session.nucleo.tick(0).running {}
+        while session.walker.nucleo.tick(0).running {}
         refresh_matches(session);
 
         assert_eq!(session.coarse_match_count, MAX_MATERIALIZED + 1);
@@ -1137,7 +1040,7 @@ mod tests {
         inject_file(&picker, "alpha-file");
         let session = picker.session.as_mut().unwrap();
         session.walking = false;
-        while session.nucleo.tick(0).running {}
+        while session.walker.nucleo.tick(0).running {}
         refresh_matches(session);
 
         let labels: Vec<_> = session
@@ -1158,14 +1061,14 @@ mod tests {
         inject_file(&picker, "needle-file");
         let session = picker.session.as_mut().unwrap();
         session.walking = false;
-        session.nucleo.pattern.reparse(
+        session.walker.nucleo.pattern.reparse(
             0,
             "needle",
             CaseMatching::Smart,
             Normalization::Smart,
             false,
         );
-        while session.nucleo.tick(0).running {}
+        while session.walker.nucleo.tick(0).running {}
         refresh_matches(session);
 
         assert_eq!(session.coarse_match_count, 1);

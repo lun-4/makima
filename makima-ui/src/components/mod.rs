@@ -5,6 +5,7 @@ mod coherent_completion;
 pub mod command;
 pub(crate) mod file_completion;
 pub(crate) mod file_picker;
+mod file_walker;
 pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;

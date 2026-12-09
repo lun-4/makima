@@ -16,7 +16,7 @@ use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
 use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
-use crate::components::truncate;
+use crate::components::truncate::{self, ELLIPSIS};
 use crate::repaint::Cadence;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -35,7 +35,6 @@ const LABEL_PREFIX_WIDTH: usize = 2;
 const DEPTH_INDENT_WIDTH: usize = 2;
 const AGE_TITLE_MIN_WIDTH: usize = 4;
 const AGE_ELLIPSIS_MIN_WIDTH: usize = 6;
-const ELLIPSIS: &str = "\u{2026}";
 
 /// The wall clock sampled once per picker draw, so every row ages from the
 /// same instant.
@@ -1149,10 +1148,6 @@ fn elide_left(text: &str, max_width: usize) -> String {
     truncate::ellipsize_start(text, max_width, ELLIPSIS).into_owned()
 }
 
-fn truncate_label(label: &str, max_width: usize) -> String {
-    truncate::ellipsize_end(label, max_width, ELLIPSIS).into_owned()
-}
-
 fn label_spans(
     label: &str,
     indices: Option<&[u32]>,
@@ -1162,7 +1157,7 @@ fn label_spans(
     prefix_width: usize,
 ) -> (Vec<Span<'static>>, usize) {
     let prefix = " ".repeat(prefix_width);
-    let truncated = truncate_label(label, max_width);
+    let truncated = truncate::ellipsize_end(label, max_width, ELLIPSIS);
     let Some(indices) = indices.filter(|i| !i.is_empty()) else {
         return (
             vec![Span::styled(format!("{prefix}{truncated}"), base)],
@@ -1330,7 +1325,7 @@ fn render_list<T: PickerItem>(
         let line = if !right.is_empty() {
             let right_budget = (area.width as usize)
                 .saturating_sub(trailing_gap + 1 + DETAIL_RIGHT_PAD as usize + checkbox_w);
-            let right = truncate_label(&right, right_budget);
+            let right = truncate::ellipsize_end(&right, right_budget, ELLIPSIS).into_owned();
             let right_w = right.width();
             let max_label = (area.width as usize).saturating_sub(
                 right_w + trailing_gap + 1 + DETAIL_RIGHT_PAD as usize + checkbox_w,
@@ -2496,7 +2491,7 @@ mod tests {
             let max_label = width
                 .saturating_sub(detail.width() as u16 + trailing as u16 + 1 + DETAIL_RIGHT_PAD)
                 as usize;
-            let t = truncate_label(label, max_label);
+            let t = truncate::ellipsize_end(label, max_label, ELLIPSIS);
             let pad = (width as usize).saturating_sub(
                 t.width() + trailing + detail.width() + DETAIL_RIGHT_PAD as usize + 1,
             );
