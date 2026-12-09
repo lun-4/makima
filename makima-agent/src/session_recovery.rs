@@ -368,6 +368,7 @@ impl RecoveryCandidate {
                 messages: history.messages.as_ref().clone(),
                 ids: history.ids.as_ref().clone(),
                 covered,
+                retained: Vec::new(),
             };
             seq = seq
                 .checked_add(1)
@@ -381,6 +382,7 @@ impl RecoveryCandidate {
                     .map_or(0, |scope| scope.generation),
                 change: StateChange::Compaction {
                     epoch: history.epoch,
+                    reason: None,
                 },
             };
             session.push_state(record.clone());
@@ -420,6 +422,7 @@ impl RecoveryCandidate {
                     messages: history.messages.as_ref().clone(),
                     ids: history.ids.as_ref().clone(),
                     covered,
+                    retained: Vec::new(),
                 };
                 seq = seq
                     .checked_add(1)
@@ -433,6 +436,7 @@ impl RecoveryCandidate {
                         .map_or(0, |scope| scope.generation),
                     change: StateChange::Compaction {
                         epoch: history.epoch,
+                        reason: None,
                     },
                 };
                 session.push_state(record.clone());
@@ -476,6 +480,7 @@ impl RecoveryCandidate {
                         list_cost: None,
                         context_size: 0,
                         context_window: 0,
+                        measured_tip: None,
                         status,
                     },
                     text: StoredPayload::Inline(String::new()),

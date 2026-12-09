@@ -14,6 +14,7 @@ pub const YOLO_OPTION_ID: &str = "yolo";
 pub const FAST_OPTION_ID: &str = "fast";
 pub const FAST_PENDING_MODEL_OPTION_ID: &str = "fast_pending_model";
 pub const WORKFLOW_OPTION_ID: &str = "workflow";
+pub const COMPACTION_OPTION_ID: &str = "compaction";
 pub const THINKING_OPTION_ID: &str = "thinking";
 pub const ENABLED_VALUE: &str = "enabled";
 pub const DISABLED_VALUE: &str = "disabled";

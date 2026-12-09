@@ -532,7 +532,10 @@ fn failed_subagent_turn_resolves_and_same_session_recovers() {
     .expect("failed turn did not resolve");
     assert!(failed["error"].is_null(), "got: {failed}");
     assert_eq!(failed["result"]["status"], "failed");
-    assert_eq!(failed["result"]["error"], json!(PROVIDER_FAILURE));
+    assert_eq!(
+        failed["result"]["error"],
+        json!({ "kind": "internal", "message": PROVIDER_FAILURE })
+    );
     // `prompt` resolves its ticket inside `finalize_turn`, which runs before
     // the actor flips to idle, so a status read straight afterwards can still
     // see the turn running and carry no error. `status` is a polling API, so

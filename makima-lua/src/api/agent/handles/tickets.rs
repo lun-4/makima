@@ -6,6 +6,7 @@ use std::{
 
 use futures::future::BoxFuture;
 use futures_lite::future::race;
+use makima_agent::CompactionOutcome;
 use makima_agent::manager::{ManagerError, RetainedTurn};
 use makima_agent::{
     CurrentManagedTurn, PromptWaitError, TurnCancellationReason, TurnId, TurnTicket,
@@ -17,7 +18,7 @@ use smol::Timer;
 
 use super::authority::{authorize, observe};
 use super::projection::result_table;
-use super::{LuaAgent, LuaAgentTurn};
+use super::{LuaAgent, LuaAgentCompaction, LuaAgentTurn, compaction_guard};
 use crate::agent_errors::{SELF_TURN_WAIT, TURN_WAIT_TIMEOUT};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -105,6 +106,7 @@ fn ticket_result(
     this: &LuaAgentTurn,
     ctx: UserDataRef<LuaCtx>,
 ) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, &this.agent));
     match try_pair!(this.current_ticket(lua)) {
         Some(ticket) if ticket.peek().is_some() => turn_result(lua, &ticket),
@@ -154,7 +156,19 @@ async fn wait_for_ticket_inner(
     ctx: UserDataRef<LuaCtx>,
     opts: Option<Table>,
 ) -> mlua::Result<Pair<Table>> {
-    let active = try_pair!(observe(&lua, &ctx, &this.agent));
+    compaction_guard(&ctx, None)?;
+    let result = wait_for_ticket_unguarded(lua, this, &ctx, opts).await;
+    compaction_guard(&ctx, None)?;
+    result
+}
+
+async fn wait_for_ticket_unguarded(
+    lua: Lua,
+    this: UserDataRef<LuaAgentTurn>,
+    ctx: &LuaCtx,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<Table>> {
+    let active = try_pair!(observe(&lua, ctx, &this.agent));
     let agent = this.agent.clone();
     let turn_id = this.turn.turn_id();
     let timeout = opts
@@ -246,6 +260,7 @@ fn ticket_cancel(
     this: &LuaAgentTurn,
     ctx: UserDataRef<LuaCtx>,
 ) -> mlua::Result<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     try_pair!(authorize(lua, &ctx, &this.agent));
     try_pair!(this.agent.manager.cancel_turn(
         this.agent.id,
@@ -253,6 +268,97 @@ fn ticket_cancel(
         TurnCancellationReason::User
     ));
     Ok((Some(true), None))
+}
+
+fn compaction_result(lua: &Lua, outcome: &CompactionOutcome) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("status", outcome.status().as_str())?;
+    table.set("context_size", outcome.context_size())?;
+    table.set("error", outcome.error())?;
+    Ok(table)
+}
+
+/// Read how the compaction settled without waiting.
+/// @return (table?, string?) `{ status, context_size?, error? }`, or nil without an error while it has not settled.
+#[lua_fn(name = "result")]
+fn compaction_peek(lua: &Lua, this: &LuaAgentCompaction) -> mlua::Result<Pair<Table>> {
+    match this.handle.peek() {
+        Some(outcome) => Ok((Some(compaction_result(lua, &outcome)?), None)),
+        None => Ok((None, None)),
+    }
+}
+
+/// Wait until the compaction settles. Timeout stops waiting, not the
+/// compaction.
+/// @param ctx LuaCtx Invocation context.
+/// @param opts table? timeout is a nonnegative integer number of seconds. Zero returns nil, nil while pending; a positive timeout returns nil and "agent turn wait timed out".
+/// @return (table?, string?) `{ status, context_size?, error? }`: status is "completed", "failed" or "cancelled"; context_size estimates the installed history of a completed one; error says why it failed.
+#[lua_fn(name = "wait")]
+async fn compaction_wait(
+    lua: Lua,
+    this: UserDataRef<LuaAgentCompaction>,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Option<Table>,
+) -> mlua::Result<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
+    let active = try_pair!(observe(&lua, &ctx, &this.agent));
+    let timeout = opts
+        .map(|opts| opts.get::<Option<u64>>("timeout"))
+        .transpose()?
+        .flatten()
+        .map(Duration::from_secs);
+    let handle = this.handle.clone();
+    let agent_id = this.agent.id;
+    drop(this);
+    if handle.peek().is_none() && timeout == Some(Duration::ZERO) {
+        return Ok((None, None));
+    }
+    // A managed waiter lends its permit, so the compaction it waits on can
+    // take it under a saturated agent limit.
+    let lent = match active.as_ref().filter(|_| handle.peek().is_none()) {
+        Some(active) => Some((
+            active,
+            try_pair!(
+                active
+                    .lease()
+                    .observe_compaction(active, agent_id, handle.clone(), timeout)
+            ),
+        )),
+        None => None,
+    };
+    let cancel = ctx.cancel.clone();
+    let waited = race(
+        async {
+            Some(match lent {
+                Some((active, wait)) => match active.tool_call() {
+                    Some(call) => wait.wait_for_call(call).await,
+                    None => wait.wait().await,
+                }
+                .map_err(|error| match error {
+                    PromptWaitError::Timeout => TURN_WAIT_TIMEOUT,
+                    PromptWaitError::Cancelled => CANCELLED_MSG,
+                }),
+                None => with_timeout(handle.wait(), timeout).await,
+            })
+        },
+        async {
+            cancel.cancelled().await;
+            None
+        },
+    )
+    .await;
+    compaction_guard(&ctx, None)?;
+    let outcome = try_pair!(try_pair!(waited.ok_or(CANCELLED_MSG)));
+    try_pair!(ctx.validate_origin(&lua));
+    Ok((Some(compaction_result(&lua, &outcome)?), None))
+}
+
+lua_class! {
+    /// A queued compaction from `Agent:compact`. Dropping it does not cancel
+    /// the compaction. Results are `{ status, context_size?, error? }`.
+    "makima.agent.AgentCompaction" => LuaAgentCompaction, COMPACTION_DOCS [
+        compaction_peek, compaction_wait,
+    ]
 }
 
 lua_class! {
@@ -264,8 +370,13 @@ lua_class! {
     /// input_tokens, output_tokens (per-turn counters), output (captured array),
     /// origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
     /// and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-    /// captured is the last output when present. Failed results include error,
-    /// user_message and retryable; cancelled results include cancellation_reason.
+    /// captured is the last output when present. Completed results include reason
+    /// ("end_turn", "max_tokens" when the last reply stopped at the token limit,
+    /// "max_turns" or "compact"). Failed results include error
+    /// ({ kind, message }), user_message and retryable; cancelled results include
+    /// error ({ kind = "cancelled" }) and cancellation_reason. error.kind is one of
+    /// "context_overflow", "aborted", "cancelled", "provider", "tool", "compaction"
+    /// or "internal".
     /// origin contains kind ("user", "plugin", or "internal"), plugin?,
     /// plugin_generation?, source_agent?, source_turn?. It conveys provenance only.
     "makima.agent.AgentTurn" => LuaAgentTurn, TURN_DOCS [

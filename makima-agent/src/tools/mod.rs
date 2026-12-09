@@ -19,7 +19,7 @@ pub(crate) use deadline::DEADLINE_EXCEEDED;
 pub use deadline::Deadline;
 pub use file_locks::FileWriteLocks;
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
-pub use hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
+pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes,
     RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult, ToolInvocation,
@@ -616,6 +616,8 @@ pub struct ToolContext {
     pub managed_turn: Option<CurrentManagedTurn>,
     pub(crate) advertised_attachments: Option<Arc<HashMap<String, ToolActivation>>>,
     pub(crate) tool_claim: Option<ToolClaim>,
+    pub pre_tool_call: Option<hook::InstalledPreToolCallHook>,
+    pub tool_abort: ToolAbort,
 }
 
 impl ToolContext {
@@ -1044,6 +1046,8 @@ pub fn interpreter_ctx(
         managed_turn: None,
         advertised_attachments: None,
         tool_claim: None,
+        pre_tool_call: None,
+        tool_abort: ToolAbort::default(),
     }
 }
 
@@ -1248,6 +1252,51 @@ pub mod test_support {
         ctx.tool_use_id = None;
         ctx.output_mode = ToolOutputMode::Compact;
         ctx
+    }
+
+    /// Stands in for a plugin's per-agent hook: records each call it judges
+    /// as `(tool, input)` and answers with what the test scripted.
+    #[cfg(test)]
+    #[derive(Clone)]
+    pub struct ScriptedPreToolHook {
+        pub seen: Arc<Mutex<Vec<(String, Value)>>>,
+        answer: fn(&Value) -> hook::PreToolVerdict,
+    }
+
+    #[cfg(test)]
+    impl ScriptedPreToolHook {
+        /// Installs the hook on {ctx} for a fresh executing agent.
+        pub fn install(ctx: &mut ToolContext, answer: fn(&Value) -> hook::PreToolVerdict) -> Self {
+            let hook = Self::new(answer);
+            ctx.execution_agent_id = Some(AgentId::generate());
+            ctx.pre_tool_call = Some(Arc::new(Box::new(hook.clone())));
+            hook
+        }
+
+        pub fn new(answer: fn(&Value) -> hook::PreToolVerdict) -> Self {
+            Self {
+                seen: Arc::default(),
+                answer,
+            }
+        }
+
+        pub fn seen(&self) -> Vec<(String, Value)> {
+            self.seen.lock_unpoisoned().clone()
+        }
+    }
+
+    #[cfg(test)]
+    impl hook::PreToolCallHook for ScriptedPreToolHook {
+        fn hooks(&self, _agent: AgentId) -> bool {
+            true
+        }
+
+        fn run<'a>(&'a self, call: hook::PreToolCall<'a>) -> BoxFuture<'a, hook::PreToolVerdict> {
+            self.seen
+                .lock_unpoisoned()
+                .push((call.tool.to_owned(), call.input.clone()));
+            Box::pin(std::future::ready((self.answer)(call.input)))
+        }
     }
 }
 

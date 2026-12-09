@@ -7,12 +7,13 @@ group = "Reference"
 
 # Hooks
 
-Makima has two ways for Lua to react to what the agent does.
+Makima has a few ways for Lua to react to what the agent does.
 
 | You want to | Use |
 | --- | --- |
 | Know that something happened | [Autocmds](/docs/lua-api/#makima-api-create_autocmd) |
 | Change what happens, or stop it | Slots |
+| Guard the tool calls of one agent | [A per-agent hook](#per-agent-pre-tool-call-hook) |
 
 Autocmds are notifications. Many plugins can listen to one event, each callback
 runs as its own task in no particular order, and what it returns is ignored. An
@@ -215,6 +216,61 @@ This sees the tools registered so far, so run it from `init.lua`, which loads
 after the builtin plugins. It also misses MCP tools, which arrive when their
 server connects. Naming one slot directly has no such ordering rule: `set_slot`
 accepts a name before anything registers it.
+
+## Per-agent pre-tool-call hook
+
+Tool slots watch every agent at once. Sometimes you want to judge the calls of
+one agent only, for example a helper you spawned that should write text and
+never touch files. For that, set a hook on its handle with
+[`agent:set_pre_tool_call_hook`](/docs/lua-api/#Agent-set_pre_tool_call_hook):
+
+```lua
+local helper = assert(makima.agent.spawn(ctx, { silent = true }))
+assert(helper:set_pre_tool_call_hook(ctx, function(call, hook_ctx)
+  if call.tool == "bash" then
+    return { reject = "Do not run commands. Answer from what you know." }
+  end
+end))
+```
+
+The hook gets `call = { tool, tool_id, input, origin }` and a tool handler ctx,
+and answers in one of four ways:
+
+| Answer | What happens |
+| --- | --- |
+| `nil` | the call runs |
+| `{ reject = text }` | the call does not run, the model reads `text` as the tool's error |
+| `{ input = table }` | the call runs with `table` as its input |
+| `{ abort = reason }` | the call is rejected, every call of this turn that has not started yet is rejected too, and the turn fails with `error.kind = "aborted"` |
+
+It runs at one point in the path every call takes, so calls made by `batch`,
+`code_execution`, the interpreter and MCP tools pass it too:
+
+```
+resolve -> mode check -> agent hook -> tool.<name>.input -> mode check -> permission -> run
+```
+
+The agent hook sees the call first. Global input layers and your permission
+rules then judge whatever it left, so a rewrite never skips a rule.
+
+The two differ in what happens when something breaks:
+
+| | Tool slots | Agent hook |
+| --- | --- | --- |
+| Scope | every agent | one agent |
+| How many | a chain of layers | one; setting again replaces it, `nil` removes it |
+| A layer or hook throws | skipped, the call goes on (fail open) | the call is rejected (fail closed) |
+| Bad answer, timeout, plugin host gone | the value is left alone | the call is rejected |
+
+Slots are opinions about a call, so a broken one should not stop your work. An
+agent hook is a guard you put on purpose, so a broken one must not let calls
+through. A rejection the host makes for a broken hook reads
+`tool call rejected: the agent's pre-tool-call hook failed`.
+
+The hook lives in memory only. It is cleared when the plugin that set it
+unloads or reloads, and when the agent closes or is reactivated from a saved
+session. A fork of the agent does not copy it. Setting it needs the same
+authority as `agent:set_option`.
 
 ## Plugin slots
 

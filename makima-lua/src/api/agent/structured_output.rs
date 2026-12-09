@@ -157,6 +157,7 @@ mod tests {
 
     #[test]
     fn accepted_reports_are_captured_before_settlement_and_cannot_change_frozen_results() {
+        use makima_agent::CompactionOutcome;
         use makima_agent::{
             AgentActorHandle, AgentId, AgentInput, TurnCancellationReason, TurnOutcome,
             actor::ActorHistory,
@@ -200,7 +201,9 @@ mod tests {
                 _instructions: Option<&'a str>,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
             {
-                Box::pin(async { BackendResult::CompactDone })
+                Box::pin(async {
+                    BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+                })
             }
         }
         // The actor exposes ticket settlement without making the helper depend on ticket internals.

@@ -10,7 +10,7 @@ use makima_storage::{
     conversation::ConversationState,
     id::{AgentId, MakimaId},
     session_state::ParentLink,
-    sessions::{ContextEntry, SessionRecord, context_entries, next_epoch},
+    sessions::{ContextEntry, RetainedMessage, SessionRecord, context_entries, next_epoch},
 };
 use std::{collections::HashSet, sync::Arc};
 use thiserror::Error;
@@ -82,24 +82,56 @@ impl AgentRef {
         let active: HashSet<_> = active.iter().map(ContextEntry::id).collect();
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
+        // Each prompt's message and every copy compactions made of it, in
+        // journal order.
+        let mut copies: Vec<Vec<MakimaId>> = Vec::new();
         for event in events {
-            if event["t"] != "msg" || event["agent"] != serde_json::json!(self.id()) {
+            if event["agent"] != serde_json::json!(self.id()) {
                 continue;
             }
-            let Ok(prompt) = serde_json::from_value::<Message>(event["d"].clone()) else {
-                continue;
-            };
-            if !History::is_user_input_message(&prompt) {
-                continue;
+            match event["t"].as_str() {
+                Some("msg") => {
+                    let Ok(prompt) = serde_json::from_value::<Message>(event["d"].clone()) else {
+                        continue;
+                    };
+                    if !History::is_user_input_message(&prompt) {
+                        continue;
+                    }
+                    let id = serde_json::from_value(event["id"].clone())
+                        .map_err(|error| RewindError::Context(error.to_string()))?;
+                    if seen.insert(id) {
+                        targets.push(RewindTarget {
+                            id: RewindTargetId::Message(id),
+                            prompt: Some(prompt),
+                            cut_off: !active.contains(&id),
+                        });
+                        copies.push(vec![id]);
+                    }
+                }
+                Some("compaction") => {
+                    let retained: Vec<RetainedMessage> =
+                        serde_json::from_value(event["retained"].clone()).unwrap_or_default();
+                    for RetainedMessage { id, origin } in retained {
+                        if let Some(ids) = copies.iter_mut().find(|ids| ids.contains(&origin)) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                _ => {}
             }
-            let id = serde_json::from_value(event["id"].clone())
-                .map_err(|error| RewindError::Context(error.to_string()))?;
-            if seen.insert(id) {
-                targets.push(RewindTarget {
-                    id: RewindTargetId::Message(id),
-                    prompt: Some(prompt),
-                    cut_off: !active.contains(&id),
-                });
+        }
+        // A prompt targets its copy on the active branch, so a rewind cuts the
+        // branch the user is on; one cut off everywhere targets its latest.
+        for (target, ids) in targets.iter_mut().zip(&copies) {
+            let id = ids
+                .iter()
+                .rev()
+                .find(|id| active.contains(id))
+                .or(ids.last())
+                .copied();
+            if let Some(id) = id {
+                target.id = RewindTargetId::Message(id);
+                target.cut_off = !active.contains(&id);
             }
         }
         let parent = (projection.root_agent_id() == Some(self.id()))
@@ -155,17 +187,24 @@ impl RewindGuard {
         let agent = self.agent.id();
         let agent_value = serde_json::json!(agent);
         let events = self.projection.context_events();
+        let prompt_value = serde_json::json!(prompt_id);
         let position = events
             .iter()
             .position(|event| {
-                event["t"] == "msg"
-                    && event["agent"] == agent_value
-                    && event["id"] == serde_json::json!(prompt_id)
+                event["agent"] == agent_value
+                    && (event["id"] == prompt_value
+                        || event["ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&prompt_value)))
             })
             .ok_or(RewindError::InvalidTarget)?;
-        let before = context_entries(&events[..position], agent)
+        let through = context_entries(&events[..=position], agent)
             .map_err(|error| RewindError::Context(error.to_string()))?;
-        let predecessor = before.last().map(ContextEntry::id);
+        let at = through
+            .iter()
+            .position(|entry| entry.id() == prompt_id)
+            .ok_or(RewindError::InvalidTarget)?;
+        let predecessor = at.checked_sub(1).map(|index| through[index].id());
         let actor = self
             .agent
             .actor()
@@ -211,6 +250,7 @@ impl RewindGuard {
         history.ids = Arc::new(ids);
         history.compacted = false;
         history.covered = None;
+        history.retained = Arc::default();
         history.conversation = Some(conversation);
         let prepared = self
             .journal
@@ -261,11 +301,11 @@ mod tests {
         tools::NullProvider,
     };
     use futures_lite::future::poll_once;
-    use makima_providers::{Message, Model, TokenUsage};
+    use makima_providers::{ContentBlock, Message, Model, Role, TokenUsage};
     use makima_storage::{
         id::{AgentId, MakimaId, TurnId},
         session_state::{ParentLink, StateChange, StoredDeliveryOp},
-        sessions::{ContextEntry, initialize_session_log},
+        sessions::{ContextEntry, RetainedMessage, initialize_session_log, next_epoch},
     };
     use std::{
         fs::{File, OpenOptions, read_to_string},
@@ -297,6 +337,8 @@ mod tests {
     const RUNNING: &str = "running";
     const DONE: &str = "done";
     const NO_SUBAGENTS: &str = "No subagents.";
+    const CHECKPOINT_QUESTION: &str = "What did we do so far?";
+    const CHECKPOINT: &str = "the checkpoint";
 
     struct ForkGateIo {
         file: File,
@@ -768,6 +810,237 @@ mod tests {
                 .unwrap();
             assert!(matches!(outcome, RewindOutcome::PlanningSession(link) if link == parent));
             assert_eq!(manager.journal().snapshot().revision, before.revision);
+            root.actor().unwrap().close();
+        });
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            ..Default::default()
+        }
+    }
+
+    fn root_history(manager: &AgentManagerHandle, root: &AgentRef) -> HistorySnapshot {
+        manager.journal().projection().histories[&root.id()].clone()
+    }
+
+    fn commit_history(manager: &AgentManagerHandle, root: &AgentRef, history: HistorySnapshot) {
+        let journal = manager.journal();
+        journal
+            .commit(JournalCommit {
+                incarnations: vec![journal.incarnation(root.id())],
+                histories: [(root.id(), history)].into(),
+                managed_histories: [root.id()].into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn append(
+        manager: &AgentManagerHandle,
+        root: &AgentRef,
+        messages: Vec<Message>,
+    ) -> Vec<MakimaId> {
+        let mut history = root_history(manager, root);
+        let ids: Vec<_> = messages.iter().map(|_| MakimaId::generate()).collect();
+        Arc::make_mut(&mut history.messages).extend(messages);
+        Arc::make_mut(&mut history.ids).extend(ids.iter().copied());
+        commit_history(manager, root, history);
+        ids
+    }
+
+    /// Installs a checkpoint followed by copies of {origins}, recording their
+    /// provenance when {provenance} is set, and returns the copies' ids.
+    fn compact(
+        manager: &AgentManagerHandle,
+        root: &AgentRef,
+        origins: &[MakimaId],
+        provenance: bool,
+    ) -> Vec<MakimaId> {
+        let mut history = root_history(manager, root);
+        let mut messages = vec![
+            Message::user(CHECKPOINT_QUESTION.into()),
+            assistant(CHECKPOINT),
+        ];
+        messages.extend(origins.iter().map(|origin| {
+            let index = history.ids.iter().position(|id| id == origin).unwrap();
+            history.messages[index].clone()
+        }));
+        let ids: Vec<_> = messages.iter().map(|_| MakimaId::generate()).collect();
+        let copies = ids[2..].to_vec();
+        if provenance {
+            history.retained = Arc::new(
+                copies
+                    .iter()
+                    .zip(origins)
+                    .map(|(&id, &origin)| RetainedMessage { id, origin })
+                    .collect(),
+            );
+        }
+        history.epoch = next_epoch();
+        history.covered = history.ids.last().copied();
+        history.messages = Arc::new(messages);
+        history.ids = Arc::new(ids);
+        history.compacted = true;
+        commit_history(manager, root, history);
+        copies
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Retained {
+        /// The user asked the checkpoint's own opening question earlier.
+        CheckpointOpener,
+        /// Two identical prompts were carried over.
+        RepeatedPrompts,
+        /// An identical prompt was abandoned by a rewind after the kept one.
+        AbandonedBranch,
+        /// A record written before compactions kept provenance.
+        Legacy,
+        /// The second of two carried prompts was rewound, the first carried
+        /// again, then the second redone: the first copy is active again.
+        RedoAfterRecompaction,
+    }
+
+    /// A prompt a compaction carried over unanswered rewinds to its own copy
+    /// after the checkpoint, found by the recorded provenance and never by
+    /// content, so the checkpoint stays in the active branch.
+    #[test_case(Retained::CheckpointOpener ; "checkpoint_opener_keeps_its_own_target")]
+    #[test_case(Retained::RepeatedPrompts ; "repeated_prompts_keep_one_target_each")]
+    #[test_case(Retained::AbandonedBranch ; "abandoned_branch_prompt_stays_cut_off")]
+    #[test_case(Retained::Legacy ; "legacy_record_keeps_original_targets")]
+    #[test_case(Retained::RedoAfterRecompaction ; "redo_targets_the_active_copy")]
+    fn rewind_to_prompt_retained_by_compaction(case: Retained) {
+        smol::block_on(async {
+            let (manager, root, _) = fixture(None).await;
+            let target = |id| RewindTargetId::Message(id);
+            let find = |id: MakimaId| {
+                let guard = root.begin_rewind().unwrap();
+                let found = guard
+                    .targets()
+                    .iter()
+                    .find(|entry| entry.id == target(id))
+                    .map(|entry| entry.cut_off);
+                drop(guard);
+                found
+            };
+            let (selected, copies_before) = match case {
+                Retained::CheckpointOpener => {
+                    let ids = append(
+                        &manager,
+                        &root,
+                        vec![
+                            assistant(REPORT),
+                            Message::user(CHECKPOINT_QUESTION.into()),
+                            assistant(REPORT),
+                            Message::user(REPLACEMENT.into()),
+                        ],
+                    );
+                    let copies = compact(&manager, &root, &ids[3..], true);
+                    assert_eq!(find(ids[1]), Some(true));
+                    (copies[0], 0)
+                }
+                Retained::RepeatedPrompts => {
+                    let ids = append(
+                        &manager,
+                        &root,
+                        vec![
+                            assistant(REPORT),
+                            Message::user(REPLACEMENT.into()),
+                            Message::user(REPLACEMENT.into()),
+                        ],
+                    );
+                    let copies = compact(&manager, &root, &ids[1..], true);
+                    assert_eq!(find(copies[0]), Some(false));
+                    assert_eq!(find(copies[1]), Some(false));
+                    (copies[1], 1)
+                }
+                Retained::AbandonedBranch => {
+                    let ids = append(
+                        &manager,
+                        &root,
+                        vec![
+                            assistant(REPORT),
+                            Message::user(REPLACEMENT.into()),
+                            Message::user(REPLACEMENT.into()),
+                        ],
+                    );
+                    root.begin_rewind()
+                        .unwrap()
+                        .commit(target(ids[2]))
+                        .await
+                        .unwrap();
+                    let tail = root_history(&manager, &root).ids[4..].to_vec();
+                    let copies = compact(&manager, &root, &tail, true);
+                    assert_eq!(find(ids[2]), Some(true));
+                    (copies[0], 0)
+                }
+                Retained::RedoAfterRecompaction => {
+                    let ids = append(
+                        &manager,
+                        &root,
+                        vec![
+                            assistant(REPORT),
+                            Message::user(REPLACEMENT.into()),
+                            Message::user(OLD_DRAFT.into()),
+                        ],
+                    );
+                    let first = compact(&manager, &root, &ids[1..], true);
+                    root.begin_rewind()
+                        .unwrap()
+                        .commit(target(first[1]))
+                        .await
+                        .unwrap();
+                    let tail = root_history(&manager, &root).ids[2..].to_vec();
+                    let second = compact(&manager, &root, &tail, true);
+                    assert_eq!(find(second[0]), Some(false));
+                    root.begin_rewind()
+                        .unwrap()
+                        .commit(target(first[1]))
+                        .await
+                        .unwrap();
+                    assert_eq!(find(second[0]), None);
+                    assert_eq!(find(first[0]), Some(false));
+                    (first[0], 0)
+                }
+                Retained::Legacy => {
+                    let ids = append(
+                        &manager,
+                        &root,
+                        vec![assistant(REPORT), Message::user(REPLACEMENT.into())],
+                    );
+                    let copies = compact(&manager, &root, &ids[1..], false);
+                    let events = manager.journal().context_events();
+                    let record = events.iter().rev().find(|event| event["t"] == "compaction");
+                    assert!(record.unwrap().get("retained").is_none());
+                    assert_eq!(find(copies[0]), None);
+                    assert_eq!(find(ids[1]), Some(true));
+                    root.actor().unwrap().close();
+                    return;
+                }
+            };
+            let guard = root.begin_rewind().unwrap();
+            let checkpoint_ids = root_history(&manager, &root).ids[..2].to_vec();
+            assert!(
+                guard
+                    .targets()
+                    .iter()
+                    .all(|entry| checkpoint_ids.iter().all(|id| entry.id != target(*id)))
+            );
+            let RewindOutcome::Fork { history, draft, .. } =
+                guard.commit(target(selected)).await.unwrap()
+            else {
+                panic!("expected fork")
+            };
+            let texts: Vec<_> = history
+                .messages
+                .iter()
+                .map(|message| message.first_text_content().unwrap())
+                .collect();
+            assert_eq!(texts[..2], [CHECKPOINT_QUESTION, CHECKPOINT]);
+            assert_eq!(texts.len(), 2 + copies_before + 1);
+            assert_eq!(draft, REPLACEMENT);
             root.actor().unwrap().close();
         });
     }

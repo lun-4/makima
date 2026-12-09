@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::agent::LoadedInstructions;
+use makima_agent::agent::compaction::CompactionInvocation;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::state::StateAccess;
@@ -101,6 +102,8 @@ pub(crate) struct LuaCtx {
     pub(crate) cancel: CancelToken,
     tool_output_lines: ToolOutputLines,
     pub(crate) finish_tx: Option<flume::Sender<ToolCallReply>>,
+    /// Set on the ctx a compaction strategy runs with.
+    compaction: Option<Arc<CompactionInvocation>>,
 }
 
 #[derive(Clone)]
@@ -144,7 +147,21 @@ impl LuaCtx {
             cancel: ctx.cancel.clone(),
             tool_output_lines: ctx.tool_output_lines,
             finish_tx: None,
+            compaction: None,
         }
+    }
+
+    /// The delegated ctx a compaction strategy runs with: {ctx} carries the
+    /// compaction's lease, and the ctx reads and records through {invocation}.
+    pub(crate) fn compaction(ctx: &ToolContext, invocation: Arc<CompactionInvocation>) -> Self {
+        Self {
+            compaction: Some(invocation),
+            ..Self::handler(ctx)
+        }
+    }
+
+    pub(crate) fn compaction_invocation(&self) -> Option<&Arc<CompactionInvocation>> {
+        self.compaction.as_ref()
     }
 
     pub(crate) fn bind_origin(&mut self, task: &crate::runtime::TaskHandle) {
@@ -206,6 +223,7 @@ impl LuaCtx {
             cancel: CancelToken::none(),
             tool_output_lines,
             finish_tx: None,
+            compaction: None,
         }
     }
 
@@ -255,6 +273,7 @@ impl LuaCtx {
             cancel,
             tool_output_lines: ToolOutputLines::default(),
             finish_tx: None,
+            compaction: None,
         }
     }
 
@@ -599,7 +618,6 @@ impl UserData for LuaCtx {
         });
 
         methods.add_function("agent", |lua, ctx: mlua::UserDataRef<LuaCtx>| {
-            try_pair!(ctx.validate_origin(lua));
             crate::api::agent::current(lua, ctx)
         });
 

@@ -2,6 +2,7 @@ pub(crate) mod agent;
 pub(crate) mod r#async;
 pub(crate) mod autocmd;
 pub(crate) mod base64;
+pub(crate) mod compaction;
 pub(crate) mod completion;
 pub(crate) mod crypto;
 pub(crate) mod env;
@@ -42,6 +43,7 @@ use std::sync::{Arc, Mutex};
 
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
+use crate::api::compaction::PendingStrategies;
 use crate::api::keymap::PendingKeymapStore;
 use crate::api::options::PluginOpts;
 use crate::api::provider::PendingProviders;
@@ -52,6 +54,21 @@ use crate::api::util::command::{PendingCommandMap, UiAction};
 use crate::credentials::create_credentials_table;
 use crate::ctx::PluginCtx;
 use crate::plugin_permissions::PluginPermissions;
+
+/// The `makima.agent` functions a cancelled compaction ctx makes raise:
+/// every one that takes a ctx.
+const CANCELLABLE_FUNCTIONS: [&str; 10] = [
+    "resolve_model",
+    "system_prompt",
+    "tools",
+    "callable_tools",
+    "call_tool",
+    "permission_prompt",
+    "root",
+    "list",
+    "get",
+    "spawn",
+];
 
 #[derive(Clone)]
 pub(crate) struct PluginLoadContext {
@@ -71,6 +88,7 @@ pub(crate) struct PluginLoadContext {
     pub(crate) pending_prompts: crate::runtime::PendingPromptHintCallbacks,
     pub(crate) pending_hint: crate::api::ui::PendingHintStore,
     pub(crate) pending_providers: PendingProviders,
+    pub(crate) pending_strategies: PendingStrategies,
 }
 
 /// The plugin's `makima` table and its root ctx, whose stores live under
@@ -160,7 +178,17 @@ pub(crate) fn create_makima_global(
         "interpreter",
         interpreter::create_interpreter_table(lua, permissions)?,
     )?;
-    makima.set("agent", agent::create_agent_table(lua)?)?;
+    let agent_table = agent::create_agent_table(lua)?;
+    compaction::wrap_cancelled_functions(lua, &agent_table, &CANCELLABLE_FUNCTIONS)?;
+    makima.set("agent", agent_table)?;
+    makima.set(
+        "compaction",
+        compaction::create_compaction_table(
+            lua,
+            context.pending_strategies.clone(),
+            Arc::clone(&plugin),
+        )?,
+    )?;
     makima.set(
         "keymap",
         keymap::create_keymap_table(lua, context.pending_keymaps.clone(), Arc::clone(&plugin))?,

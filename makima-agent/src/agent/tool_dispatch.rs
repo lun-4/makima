@@ -16,7 +16,8 @@ use crate::actor::ActorHistory;
 use crate::call_scope::{CallGuard, CallScope, MovedBy};
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
 use crate::tools::hook::{
-    Authority, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, OUTPUT_TRAILER, Verdict,
+    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
+    OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
 };
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
@@ -101,23 +102,78 @@ pub async fn run(
     ctx: &ToolContext,
     origin: CallOrigin,
 ) -> ToolDoneEvent {
+    run_call(id, name, input, ctx, origin, false).await
+}
+
+/// The agent's pre-tool-call hook on {input}: the input to go on with, or
+/// why the call is rejected. An abort also stops the calls that follow.
+async fn judge<'a>(
+    ctx: &ToolContext,
+    id: &str,
+    name: &str,
+    input: &'a Value,
+    origin: CallOrigin,
+) -> Result<Cow<'a, Value>, String> {
+    match pre_tool_call(ctx, id, name, input, origin).await {
+        PreToolVerdict::Run => Ok(Cow::Borrowed(input)),
+        PreToolVerdict::Replace(value) => Ok(Cow::Owned(value)),
+        PreToolVerdict::Reject(reason) => {
+            debug!(tool = %name, %reason, "pre-tool-call hook rejected the call");
+            Err(reason)
+        }
+        PreToolVerdict::Abort(reason) => {
+            warn!(tool = %name, %reason, "pre-tool-call hook aborted the turn");
+            Err(ctx.tool_abort.get_or_init(|| reason).clone())
+        }
+    }
+}
+
+/// A doom-loop repeat still reaches the agent's own hook, which has to see
+/// every call the agent makes; only a call it lets through is then stopped.
+async fn run_call(
+    id: String,
+    name: &str,
+    input: &Value,
+    ctx: &ToolContext,
+    origin: CallOrigin,
+    repeated: bool,
+) -> ToolDoneEvent {
     let resolved = resolve(ctx, name);
     let name = resolved.name;
-    if matches!(resolved.route, Route::Unknown) {
-        return run_inner(resolved, id, input, ctx, origin).await;
+    if let Some(reason) = ctx.tool_abort.get() {
+        return rejected(id, name, reason.clone());
     }
-    if let Err(reason) = authorize_mode(&resolved, ctx) {
+    let unavailable = matches!(resolved.route, Route::Unknown);
+    let denied = if unavailable {
+        None
+    } else {
+        authorize_mode(&resolved, ctx).err()
+    };
+    let input = match judge(ctx, &id, name, input, origin).await {
+        Ok(input) => input,
+        Err(reason) => return rejected(id, name, reason),
+    };
+    // The agent's hook judges every call it makes, so a budget it keeps
+    // holds for calls that cannot run too; the gate still stops them.
+    if unavailable {
+        return run_inner(resolved, id, &input, ctx, origin).await;
+    }
+    if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
-        return mode_denied(id, name, reason);
+        return rejected(id, name, reason);
+    }
+    if repeated {
+        warn!(tool = %name, "doom loop detected, skipping execution");
+        return rejected(id, name, DOOM_LOOP_MESSAGE.to_owned());
     }
     let hook = Hook::of(ctx, &resolved, origin);
 
     let verdict = match &hook {
-        Some(hook) => hook.filter_input(&id, input).await,
+        Some(hook) => hook.filter_input(&id, &input).await,
         None => Verdict::Unchanged,
     };
     let input = match verdict {
-        Verdict::Unchanged => Cow::Borrowed(input),
+        Verdict::Unchanged => input,
         Verdict::Replaced(value) => {
             debug!(tool = %name, "input hook rewrote the call");
             Cow::Owned(value)
@@ -136,7 +192,10 @@ pub async fn run(
     };
 
     if let Err(reason) = authorize_mode(&resolved, ctx) {
-        return mode_denied(id, name, reason);
+        return rejected(id, name, reason);
+    }
+    if let Some(reason) = ctx.tool_abort.get() {
+        return rejected(id, name, reason.clone());
     }
     let is_mcp = matches!(resolved.route, Route::Mcp(..));
     let mut execution_ctx = ctx.clone();
@@ -255,6 +314,45 @@ pub async fn run(
         }
     }
     done
+}
+
+/// The executing agent's own hook. Fails closed: no answer in time rejects.
+async fn pre_tool_call(
+    ctx: &ToolContext,
+    tool_id: &str,
+    tool: &str,
+    input: &Value,
+    origin: CallOrigin,
+) -> PreToolVerdict {
+    let (Some(hook), Some(agent_id)) = (ctx.pre_tool_call.as_ref(), ctx.execution_agent_id) else {
+        return PreToolVerdict::Run;
+    };
+    if !hook.hooks(agent_id) {
+        return PreToolVerdict::Run;
+    }
+    let cap = Instant::now() + HOOK_CHAIN_MAX;
+    let deadline = ctx.deadline.instant().map_or(cap, |at| at.min(cap));
+    let run = hook.run(PreToolCall {
+        agent_id,
+        tool,
+        tool_id,
+        input,
+        origin,
+        ctx,
+        deadline,
+    });
+    let verdict = ctx
+        .cancel
+        .race(futures_lite::future::race(run, async {
+            smol::Timer::at(deadline).await;
+            warn!(tool, %agent_id, "pre-tool-call hook timed out");
+            PreToolVerdict::Reject(HOOK_FAILED_REJECTION.to_owned())
+        }))
+        .await;
+    match verdict {
+        Ok(verdict) if !ctx.cancel.is_cancelled() => verdict,
+        _ => PreToolVerdict::Reject(ERROR_CANCELLED.to_owned()),
+    }
 }
 
 async fn finalize_output(
@@ -521,7 +619,7 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
 #[cfg(test)]
 const STRUCTURED_OUTPUT_TOOL_NAME: &str = "structured_output";
 
-fn mode_denied(id: String, name: &str, reason: String) -> ToolDoneEvent {
+fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
     ToolDoneEvent {
         id,
         tool: Arc::from(name),
@@ -887,6 +985,11 @@ async fn run_native_tool(
     {
         return done_error(format!("{UNAVAILABLE_TOOL_PREFIX}: {name}"));
     }
+    // A sibling may have aborted the turn while this call waited for its
+    // permission or lock: nothing starts once the latch is set.
+    if let Some(reason) = ctx.tool_abort.get() {
+        return done_error(reason.clone());
+    }
     if origin.is_model() {
         let _ = ctx
             .event_tx
@@ -1183,6 +1286,9 @@ async fn execute_mcp_tool(
     if let Err(e) = futures_lite::future::or(decision, withdrawn).await {
         return done(e, true);
     }
+    if let Some(reason) = ctx.tool_abort.get() {
+        return done(reason.clone(), true);
+    }
 
     if origin.is_model() {
         let _ = ctx
@@ -1202,7 +1308,7 @@ async fn execute_mcp_tool(
     }
 }
 
-/// Deduplicates doom-loop repeats, then runs remaining calls in parallel.
+/// Flags doom-loop repeats, then runs the calls in parallel.
 pub(super) async fn process_tool_calls(
     response: StreamResponse,
     recent_calls: &mut RecentCalls,
@@ -1271,7 +1377,7 @@ async fn execute_tool_calls(
     cancel_reason: Option<&ReasonedCancelToken>,
 ) -> Result<(), AgentError> {
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
-    let mut runnable: Vec<(String, String, Value)> = Vec::new();
+    let mut runnable: Vec<(String, String, Value, bool)> = Vec::new();
 
     for (id, name, input) in tool_uses {
         debug!(
@@ -1287,11 +1393,9 @@ async fn execute_tool_calls(
                 id.clone(),
                 super::history::RESTART_TOOL_INTERRUPTION,
             ));
-        } else if recent_calls.is_doom_loop(&name, &input) {
-            warn!(tool = %name, "doom loop detected, skipping execution");
-            immediate_errors.push(ToolDoneEvent::error(id.clone(), DOOM_LOOP_MESSAGE));
         } else {
-            runnable.push((id, name.clone(), input.clone()));
+            let repeated = recent_calls.is_doom_loop(&name, &input);
+            runnable.push((id, name.clone(), input.clone(), repeated));
         }
         recent_calls.record(name, &input);
     }
@@ -1313,7 +1417,7 @@ async fn execute_tool_calls(
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
     let mut scopes: HashMap<String, Arc<CallScope>> = HashMap::new();
 
-    for (id, name, input) in runnable {
+    for (id, name, input, repeated) in runnable {
         let tool_name: Arc<str> = Arc::from(name.as_str());
         let scope = Arc::new(CallScope::new(
             id.clone(),
@@ -1347,7 +1451,15 @@ async fn execute_tool_calls(
             let _guard = guard;
             let run_id = task_scope.id().to_owned();
             let outcome = AssertUnwindSafe(async {
-                run(run_id, &name, &input, &tool_ctx, CallOrigin::Model).await
+                run_call(
+                    run_id,
+                    &name,
+                    &input,
+                    &tool_ctx,
+                    CallOrigin::Model,
+                    repeated,
+                )
+                .await
             })
             .catch_unwind()
             .await;
@@ -1597,7 +1709,8 @@ mod tests {
     use crate::tools::registry::{ToolRegistry, ToolSource};
     use crate::tools::schema::{JsonPath, ToolInputErrorKind};
     use crate::tools::test_support::{
-        GUARDED_TOOL_NAME, GuardedMock, mock_tool, stub_ctx, stub_ctx_with_permissions,
+        GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, stub_ctx,
+        stub_ctx_with_permissions,
     };
     use crate::tools::{
         BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
@@ -1635,6 +1748,8 @@ mod tests {
     const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
     const HOOK_DIFF_SUMMARY: &str = "1 file changed";
     const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
+    const PRE_HOOK_REJECTION: &str = "not during a handoff";
+    const PRE_HOOK_ABORT: &str = "handoff only";
     const TEST_PLUGIN_SOURCE: &str = "lua:test";
     const START_PROBE_NAME: &str = "start_probe";
     /// Allowed by the shared stub permissions; nothing is ever written here.
@@ -2273,6 +2388,147 @@ mod tests {
             assert!(done.is_error);
             assert!(done.output.as_text().contains(UNKNOWN_TOOL_PREFIX));
             assert!(hook.stages().is_empty());
+        });
+    }
+
+    fn pre_hook_rewrites_plain(input: &Value) -> PreToolVerdict {
+        match input[HOOK_FIELD].as_str() {
+            Some(HOOK_PLAIN) => PreToolVerdict::Replace(call_input(HOOK_REWRITTEN_FROM)),
+            _ => PreToolVerdict::Run,
+        }
+    }
+
+    fn pre_hook_rejects(_: &Value) -> PreToolVerdict {
+        PreToolVerdict::Reject(PRE_HOOK_REJECTION.into())
+    }
+
+    fn pre_hook_aborts(_: &Value) -> PreToolVerdict {
+        PreToolVerdict::Abort(PRE_HOOK_ABORT.into())
+    }
+
+    fn denying_hook_tool_ctx() -> ToolContext {
+        denying_ctx(ToolKey::native(HOOK_TOOL_NAME))
+    }
+
+    /// The agent's own hook judges the call the model made; the global slot
+    /// and then the permission rules judge whatever it left. MCP calls pass
+    /// the same point.
+    #[test_case(denying_hook_tool_ctx, HOOK_TOOL_NAME, pre_hook_rewrites_plain, Some(HOOK_REWRITTEN_FROM), PERMISSION_DENIED_PREFIX ; "rewrite_is_what_slot_and_permission_judge")]
+    #[test_case(build_ctx,             HOOK_TOOL_NAME, pre_hook_rejects,        None,                      PRE_HOOK_REJECTION       ; "reject_stops_before_slot")]
+    #[test_case(mcp_route_ctx,         PROBE_WIRE,     pre_hook_rejects,        None,                      PRE_HOOK_REJECTION       ; "mcp_call_is_judged")]
+    fn pre_tool_hook_runs_before_input_slot_and_permission(
+        build: fn() -> ToolContext,
+        tool: &str,
+        answer: fn(&Value) -> PreToolVerdict,
+        slot_input: Option<&str>,
+        expected: &str,
+    ) {
+        smol::block_on(async {
+            let (mut ctx, slot) = hooked_ctx(build());
+            let pre = ScriptedPreToolHook::install(&mut ctx, answer);
+            let done = dispatch(&ctx, tool, &call_input(HOOK_PLAIN)).await;
+
+            let text = done.output.as_text();
+            assert!(done.is_error);
+            assert!(text.contains(expected), "got: {text}");
+            assert_eq!(pre.seen(), vec![(tool.to_owned(), call_input(HOOK_PLAIN))]);
+            assert_eq!(
+                slot.at(HookStage::Input).map(|seen| seen.value),
+                slot_input.map(call_input)
+            );
+            if slot_input.is_some() {
+                assert!(
+                    text.contains(HOOK_REWRITTEN_TO),
+                    "permission judged the slot's rewrite: {text}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn pre_tool_hook_abort_rejects_unstarted_siblings() {
+        smol::block_on(async {
+            let (mut ctx, slot) = hooked_ctx(build_ctx());
+            let pre = ScriptedPreToolHook::install(&mut ctx, pre_hook_aborts);
+            let aborted = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
+            let sibling = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
+            let nested = dispatch_nested(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
+
+            for done in [aborted, sibling, nested] {
+                assert!(done.is_error);
+                assert_eq!(done.output.as_text(), PRE_HOOK_ABORT);
+            }
+            assert_eq!(
+                ctx.tool_abort.get().map(String::as_str),
+                Some(PRE_HOOK_ABORT)
+            );
+            assert_eq!(pre.seen().len(), 1, "later calls never reach the hook");
+            assert!(slot.stages().is_empty());
+        });
+    }
+
+    fn pre_hook_allows(_: &Value) -> PreToolVerdict {
+        PreToolVerdict::Run
+    }
+
+    /// The agent's hook sees every call, a doom-loop repeat included, and its
+    /// verdict wins over the doom-loop stop.
+    #[test_case(pre_hook_allows,  DOOM_LOOP_MESSAGE  ; "allowed_repeat_is_stopped_after_the_hook")]
+    #[test_case(pre_hook_rejects, PRE_HOOK_REJECTION ; "rejected_repeat_keeps_the_hook_reason")]
+    fn pre_tool_hook_sees_doom_loop_repeats(answer: fn(&Value) -> PreToolVerdict, expected: &str) {
+        const CALL_IDS: [&str; DOOM_LOOP_THRESHOLD] = ["call_1", "call_2", "call_3"];
+        use makima_providers::{
+            ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage,
+        };
+
+        smol::block_on(async {
+            let (mut ctx, _slot) = hooked_ctx(build_ctx());
+            let pre = ScriptedPreToolHook::install(&mut ctx, answer);
+            let (event_tx, _events) = flume::unbounded();
+            let event_tx = crate::EventSender::new(event_tx);
+            let response = StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: CALL_IDS
+                        .iter()
+                        .map(|id| {
+                            ContentBlock::tool_use(*id, HOOK_TOOL_NAME, call_input(HOOK_PLAIN))
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(StopReason::ToolUse),
+            };
+            let mut history = History::new(Vec::new());
+
+            process_tool_calls(
+                response,
+                &mut RecentCalls::new(),
+                ActorHistory::new(&mut history),
+                &event_tx,
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(pre.seen().len(), CALL_IDS.len());
+            let last = history
+                .as_slice()
+                .last()
+                .unwrap()
+                .content
+                .iter()
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } if tool_use_id == CALL_IDS[2] => Some((content.clone(), *is_error)),
+                    _ => None,
+                });
+            assert_eq!(last, Some((expected.to_owned(), true)));
         });
     }
 
@@ -4133,6 +4389,49 @@ mod tests {
         (ctx, answers, events)
     }
 
+    const ABORT_FIELD: &str = "abort";
+
+    fn pre_hook_aborts_marked(input: &Value) -> PreToolVerdict {
+        if input.get(ABORT_FIELD).is_some() {
+            PreToolVerdict::Abort(PRE_HOOK_ABORT.into())
+        } else {
+            PreToolVerdict::Run
+        }
+    }
+
+    /// In a parallel round a call waits at its permission prompt while a
+    /// sibling's hook aborts the turn: approving the prompt afterwards starts
+    /// nothing, and the call ends with the abort.
+    #[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME ; "native")]
+    #[test_case(
+        with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
+        PROBE_WIRE
+        ; "mcp"
+    )]
+    fn sibling_abort_stops_a_call_waiting_for_approval(ctx: ToolContext, tool: &str) {
+        smol::block_on(async {
+            let (mut ctx, answers, events) = prompt_answering_ctx(ctx);
+            ScriptedPreToolHook::install(&mut ctx, pre_hook_aborts_marked);
+            let input = json!({});
+            let mut waiting = Box::pin(dispatch(&ctx, tool, &input));
+            let ask = open_prompt(&mut waiting, &events).await;
+            let sibling = dispatch(&ctx, tool, &json!({ ABORT_FIELD: true })).await;
+            assert_eq!(sibling.output.as_text(), PRE_HOOK_ABORT);
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .unwrap();
+            let done = waiting.await;
+            assert!(done.is_error);
+            assert_eq!(done.output.as_text(), PRE_HOOK_ABORT);
+            assert!(
+                !events.try_iter().any(|envelope| matches!(
+                    envelope.event,
+                    AgentEvent::ToolExecutionStart { .. }
+                ))
+            );
+        });
+    }
+
     #[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME ; "native")]
     #[test_case(
         with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
@@ -4289,6 +4588,7 @@ mod tests {
 
     use std::time::Duration;
 
+    use crate::CompactionOutcome;
     use crate::tools::file_locks::SAME_PATH_MUTATION_IN_PROGRESS;
     use crate::tools::{DEADLINE_EXCEEDED, Deadline};
 
@@ -4537,7 +4837,9 @@ mod tests {
             _: TurnContext,
             _: Option<&'a str>,
         ) -> BoxFuture<'a, BackendResult> {
-            Box::pin(async { BackendResult::CompactDone })
+            Box::pin(async {
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+            })
         }
     }
 

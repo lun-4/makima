@@ -254,6 +254,19 @@ impl McpToolBinding {
     pub fn qualified_name(&self) -> &Arc<str> {
         &self.qualified_name
     }
+
+    /// The server half of `server.tool`.
+    pub fn server(&self) -> &str {
+        self.qualified_name
+            .split_once(SEPARATOR)
+            .map_or(&*self.qualified_name, |(server, _)| server)
+    }
+
+    /// The same tool on the same connection.
+    pub fn same_binding(&self, other: &Self) -> bool {
+        self.qualified_name == other.qualified_name
+            && Arc::ptr_eq(&self.transport, &other.transport)
+    }
 }
 
 struct PromptRef {

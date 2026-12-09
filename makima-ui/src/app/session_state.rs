@@ -311,6 +311,7 @@ mod tests {
             thinking: Some(StoredThinking::Off),
             fast: false,
             workflow: false,
+            compaction: None,
             mode: ModeDef::default_for(makima_agent::ModeId::Build)
                 .stored_snapshot(&AgentMode::Build),
             options: Default::default(),

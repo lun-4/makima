@@ -1,6 +1,7 @@
 use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, ManagerError, ReactivationError, ResidentAgent,
 };
+use crate::CompactionOutcome;
 use crate::{
     ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, ControlWork,
     DoneReason, History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId,
@@ -153,7 +154,7 @@ impl ActorBackend for ReportBackend {
                 .await
                 .unwrap();
             self.progress.send(Progress::Compacted).unwrap();
-            BackendResult::CompactDone
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
         })
     }
 }
@@ -181,6 +182,7 @@ fn seed() -> (StoredSession, Arc<SessionJournal>, Arc<ChildDelivery>) {
         thinking: None,
         fast: true,
         workflow: false,
+        compaction: None,
         mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
         options: BTreeMap::new(),
     };
@@ -699,6 +701,7 @@ async fn seed_recovery_failure(directory: &Path) -> (StoredSession, AgentId, Tur
     record.spec = Some(StoredAgentSpec {
         model: Default::default(),
         system: String::new(),
+        replace_system: false,
         tools: Vec::new(),
         audience: "general_sub".into(),
         mcp: false,
@@ -712,6 +715,7 @@ async fn seed_recovery_failure(directory: &Path) -> (StoredSession, AgentId, Tur
             tools: None,
         },
         plugin: None,
+        fork: None,
     });
     journal
         .commit(JournalCommit {

@@ -7,12 +7,14 @@
 
 use makima_domain::LockExt;
 use std::mem::take;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::compaction::CompactionOutcome;
 use crate::types::{TurnId, TurnOutcome};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +236,115 @@ impl TurnTicket {
 
     pub fn peek(&self) -> Option<TurnOutcome> {
         self.shared.outcome.lock_unpoisoned().clone()
+    }
+}
+
+/// Resolves once with how one queued compaction settled.
+#[derive(Clone)]
+pub struct CompactionHandle {
+    operation_id: u64,
+    run_id: u64,
+    shared: Arc<CompactionShared>,
+}
+
+struct CompactionShared {
+    outcome: Mutex<Option<CompactionOutcome>>,
+    cost: Mutex<Option<f64>>,
+    reported: AtomicBool,
+    started: AtomicBool,
+    event: Event,
+}
+
+impl CompactionHandle {
+    pub(crate) fn new(operation_id: u64, run_id: u64) -> Self {
+        Self {
+            operation_id,
+            run_id,
+            shared: Arc::new(CompactionShared {
+                outcome: Mutex::new(None),
+                cost: Mutex::new(None),
+                reported: AtomicBool::new(false),
+                started: AtomicBool::new(false),
+                event: Event::new(),
+            }),
+        }
+    }
+
+    /// The queue operation id `push_compact` allocated.
+    pub fn operation_id(&self) -> u64 {
+        self.operation_id
+    }
+
+    pub(crate) fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    pub(crate) fn resolve(&self, outcome: CompactionOutcome, cost: Option<f64>) {
+        let mut slot = self.shared.outcome.lock_unpoisoned();
+        if slot.is_none() {
+            *self.shared.cost.lock_unpoisoned() = cost;
+            *slot = Some(outcome);
+            self.shared.event.notify(usize::MAX);
+        }
+    }
+
+    /// Marks that the caller's own result reports what this compaction
+    /// spends, so turn results leave it out.
+    pub(crate) fn mark_reported(&self) {
+        self.shared.reported.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_reported(&self) -> bool {
+        self.shared.reported.load(Ordering::Acquire)
+    }
+
+    /// What the compaction spent, failed or not, once it settled.
+    pub fn cost(&self) -> Option<f64> {
+        *self.shared.cost.lock_unpoisoned()
+    }
+
+    pub fn peek(&self) -> Option<CompactionOutcome> {
+        self.shared.outcome.lock_unpoisoned().clone()
+    }
+
+    /// The actor holds what the compaction needs and runs it.
+    pub(crate) fn mark_started(&self) {
+        self.shared.started.store(true, Ordering::Release);
+        self.shared.event.notify(usize::MAX);
+    }
+
+    /// Waits until the actor starts running this compaction: true once it
+    /// does, false when it settles without ever running.
+    pub async fn started(&self) -> bool {
+        loop {
+            if self.shared.started.load(Ordering::Acquire) {
+                return true;
+            }
+            if self.peek().is_some() {
+                return false;
+            }
+            let listener = self.shared.event.listen();
+            if self.shared.started.load(Ordering::Acquire) {
+                return true;
+            }
+            if self.peek().is_some() {
+                return false;
+            }
+            listener.await;
+        }
+    }
+
+    pub async fn wait(&self) -> CompactionOutcome {
+        loop {
+            if let Some(outcome) = self.peek() {
+                return outcome;
+            }
+            let listener = self.shared.event.listen();
+            if let Some(outcome) = self.peek() {
+                return outcome;
+            }
+            listener.await;
+        }
     }
 }
 

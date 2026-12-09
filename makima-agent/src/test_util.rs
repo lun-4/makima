@@ -1,3 +1,4 @@
+use crate::CompactionOutcome;
 use crate::{
     ActorBackend, AgentInput, BackendResult, ControlWork, TurnContext, WorkKind,
     actor::{ActorHistory, AdmissionPreparation, PreparedReadiness},
@@ -168,7 +169,7 @@ impl ActorBackend for MockBackend {
         let enabled = self.noop_controls;
         Box::pin(async move {
             assert!(enabled, "{UNEXPECTED_OPERATION}: compact");
-            BackendResult::CompactDone
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
         })
     }
 }

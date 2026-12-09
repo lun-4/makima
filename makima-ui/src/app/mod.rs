@@ -75,9 +75,10 @@ use makima_agent::rewind::RewindGuard;
 use makima_agent::session::{AnswerKey, AnswerRouter};
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
-    AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef, Envelope, GraphLifecycle,
-    ImageMediaType, ImageSource, McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf,
-    SharedMessages, SubagentInfo, ToolDoneEvent, ToolOutput,
+    ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
+    CompactionStatus, Envelope, GraphLifecycle, ImageMediaType, ImageSource, McpConfigErrors,
+    McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
+    ToolOutput,
 };
 use makima_commands::{
     AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
@@ -126,6 +127,7 @@ pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
+pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
 const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
 /// the staleness filter skips them outright.
@@ -853,6 +855,7 @@ impl App {
             return matches!(
                 actor.snapshot().status,
                 makima_agent::actor::ActorStatus::Running(_)
+                    | makima_agent::actor::ActorStatus::Compacting(_)
             );
         }
         *self.status_for_chat(self.active_chat) == Status::Streaming
@@ -860,9 +863,21 @@ impl App {
 
     fn focused_can_cancel(&self) -> bool {
         self.focused_streaming()
+            || self.focused_compacting()
             || self
                 .focused_input_target()
                 .is_some_and(|target| target.input_held())
+    }
+
+    fn focused_compacting(&self) -> bool {
+        self.focused_input_target()
+            .and_then(|target| target.actor().ok())
+            .is_some_and(|actor| {
+                matches!(
+                    actor.snapshot().status,
+                    makima_agent::actor::ActorStatus::Compacting(_)
+                )
+            })
     }
 
     fn status_for_chat(&self, chat_idx: usize) -> &Status {
@@ -2846,7 +2861,10 @@ impl App {
         if envelope.subagent.is_none()
             && matches!(
                 envelope.event,
-                AgentEvent::QueueItemConsumed { .. } | AgentEvent::ModelSwitched { .. }
+                AgentEvent::QueueItemConsumed { .. }
+                    | AgentEvent::ModelSwitched { .. }
+                    | AgentEvent::CompactionStarted { .. }
+                    | AgentEvent::CompactionDone { .. }
             )
             && presentation > self.run_id
             && self.queue.accepts_actor_presentation(presentation)
@@ -2936,6 +2954,11 @@ impl App {
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
         if envelope.subagent.is_none() && presentation != Some(self.run_id) {
+            // A cancelled run's compaction still spent: only its presentation
+            // is stale, so its cost is counted.
+            if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
+                add_cost(&mut self.chats[0].cost, *cost);
+            }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
             | AgentEvent::ToolHeaderSnapshot { id, .. }
@@ -3145,11 +3168,24 @@ impl App {
             }
         }
 
+        if let AgentEvent::CompactionDone {
+            context_size, cost, ..
+        } = &envelope.event
+        {
+            add_cost(&mut self.chats[chat_idx].cost, *cost);
+            if let Some(context_size) = context_size {
+                self.chats[chat_idx].context_size = *context_size;
+            }
+        }
+
         let plan_path = if self.root_mode() == Mode::Plan && !self.plan_submit_active() {
             self.state.plan.path()
         } else {
             None
         };
+        let standalone = envelope
+            .identity
+            .is_some_and(|work| matches!(work.kind, ActorWorkKind::Compact { .. }));
         let result = self.chats[chat_idx].handle_event(envelope.event, plan_path);
 
         if let ChatEventResult::QueueItemConsumed {
@@ -3237,6 +3273,16 @@ impl App {
                 ChatEventResult::ControlComplete => {
                     self.status = Status::Idle;
                 }
+                ChatEventResult::CompactionDone { status, error } if standalone => {
+                    self.status = match status {
+                        CompactionStatus::Failed => Status::error(format!(
+                            "{COMPACTION_FAILED}: {}",
+                            error.unwrap_or_default()
+                        )),
+                        CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
+                    };
+                }
+                ChatEventResult::CompactionDone { .. } => {}
                 ChatEventResult::Continue => {}
             }
         }

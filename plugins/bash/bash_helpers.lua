@@ -148,7 +148,10 @@ function M.classify_verdict(command, cwd, opts, ctx, spawn)
     return "error", nil, prompt_err
   end
   if not result or result.status ~= "completed" then
-    return "error", nil, result and (result.error or result.cancellation_reason) or "classifier returned no result"
+    return "error",
+      nil,
+      result and (result.cancellation_reason or (result.error and result.error.message))
+        or "classifier returned no result"
   end
   local encoded
   if result and result.captured then

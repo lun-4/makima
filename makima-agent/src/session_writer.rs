@@ -1373,6 +1373,7 @@ mod tests {
                     messages: vec![Message::user("summary".into())],
                     ids: vec![summary],
                     covered: Some(original),
+                    retained: Vec::new(),
                 },
                 Record::Post {
                     d: StoredPost {

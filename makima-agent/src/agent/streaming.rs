@@ -159,7 +159,7 @@ fn has_tool_results(message: &Message) -> bool {
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
-fn coalesce_tool_results<'a>(
+pub(crate) fn coalesce_tool_results<'a>(
     messages: &'a [Message],
     previous: Option<&mut ConversationLink>,
 ) -> Cow<'a, [Message]> {
@@ -211,6 +211,25 @@ fn coalesce_tool_results<'a>(
     Cow::Owned(request)
 }
 
+/// {messages} as the provider receives them: tool results coalesced and
+/// images adapted to {model}. {previous} learns how many it shares.
+pub(crate) async fn provider_messages<'a>(
+    model: &Model,
+    messages: &'a [Message],
+    previous: Option<&mut ConversationLink>,
+) -> Cow<'a, [Message]> {
+    match coalesce_tool_results(messages, previous) {
+        Cow::Borrowed(messages) => makima_providers::adapt_images_for_model(model, messages).await,
+        Cow::Owned(coalesced) => {
+            let adapted = match makima_providers::adapt_images_for_model(model, &coalesced).await {
+                Cow::Owned(adapted) => Some(adapted),
+                Cow::Borrowed(_) => None,
+            };
+            Cow::Owned(adapted.unwrap_or(coalesced))
+        }
+    }
+}
+
 /// {delivery} learns, while the stream still runs, the first time any
 /// attempt reaches the provider's server.
 #[allow(clippy::too_many_arguments)]
@@ -229,8 +248,7 @@ pub(crate) async fn stream_with_retry<'a>(
     delivery: &RequestDeliveryTracker,
 ) -> Result<StreamResponse, StreamError> {
     let opts = opts.clamped(model);
-    let messages = coalesce_tool_results(messages, conversation.previous.as_mut());
-    let messages = makima_providers::adapt_images_for_model(model, &messages).await;
+    let messages = provider_messages(model, messages, conversation.previous.as_mut()).await;
     let messages = &*messages;
     if cancel.is_cancelled() {
         return Err(StreamError::Cancelled {

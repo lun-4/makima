@@ -18,9 +18,10 @@ use makima_storage::id::SessionRef;
 use crate::template::Vars;
 use crate::{BufferSnapshot, ToolOutput};
 
-use super::hook::ToolHook;
+use super::hook::{InstalledPreToolCallHook, PreToolCallHook, ToolHook};
 use super::schema::sanitize_tool_input_schema;
 use super::{DescriptionContext, ToolContext};
+use crate::agent::compaction::{CompactionStrategy, InstalledCompactionStrategy};
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +315,8 @@ pub struct ToolRegistry {
     /// registry rather than one per tool, so a tool arriving from a new place
     /// is hookable the day it lands.
     hook: ArcSwapOption<Box<dyn ToolHook>>,
+    pre_tool_call: ArcSwapOption<Box<dyn PreToolCallHook>>,
+    compaction: ArcSwapOption<Box<dyn CompactionStrategy>>,
 }
 
 /// `ArcSwapOption` needs a sized payload, hence the `Box`. Auto-deref hides
@@ -337,6 +340,8 @@ impl ToolRegistry {
         Self {
             tools: ArcSwap::from_pointee(Vec::new()),
             hook: ArcSwapOption::empty(),
+            pre_tool_call: ArcSwapOption::empty(),
+            compaction: ArcSwapOption::empty(),
         }
     }
 
@@ -350,6 +355,28 @@ impl ToolRegistry {
 
     pub fn hook(&self) -> Option<InstalledHook> {
         self.hook.load_full()
+    }
+
+    /// Installed like [`Self::set_hook`]; agents copy it onto their
+    /// [`ToolContext`](super::ToolContext).
+    pub fn set_pre_tool_call_hook(&self, hook: impl PreToolCallHook) {
+        let boxed: Box<dyn PreToolCallHook> = Box::new(hook);
+        self.pre_tool_call.store(Some(Arc::new(boxed)));
+    }
+
+    pub fn pre_tool_call_hook(&self) -> Option<InstalledPreToolCallHook> {
+        self.pre_tool_call.load_full()
+    }
+
+    /// Installed like [`Self::set_hook`]; every backend's compaction runs
+    /// through it.
+    pub fn set_compaction_strategy(&self, strategy: impl CompactionStrategy) {
+        let boxed: Box<dyn CompactionStrategy> = Box::new(strategy);
+        self.compaction.store(Some(Arc::new(boxed)));
+    }
+
+    pub fn compaction_strategy(&self) -> Option<InstalledCompactionStrategy> {
+        self.compaction.load_full()
     }
 
     /// The process-wide registry. Every tool in it comes from a Lua plugin

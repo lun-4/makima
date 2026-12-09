@@ -4,9 +4,10 @@ use std::any::Any;
 use std::fmt;
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use event_listener::Event;
 use flume::{Receiver, Sender};
 use makima_config::ToolKey;
 use makima_domain::Post;
@@ -15,6 +16,7 @@ use makima_providers::{
     add_cost,
 };
 pub use makima_storage::id::{AgentId, TurnId};
+use makima_storage::session_state::MeasuredTip;
 use serde::{Deserialize, Serialize};
 use strum::Display;
 
@@ -531,6 +533,8 @@ pub enum TurnFailureKind {
     InvalidResponse,
     Internal,
     Compaction,
+    ContextOverflow,
+    Aborted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -547,6 +551,7 @@ impl TurnFailure {
     /// [`TurnOutcome::Cancelled`] instead.
     pub fn from_agent_error(error: &AgentError) -> Self {
         let kind = match error {
+            AgentError::Api { overflow: true, .. } => TurnFailureKind::ContextOverflow,
             AgentError::Api { status: 401, .. } => TurnFailureKind::Authentication,
             AgentError::Api { .. } => TurnFailureKind::Provider,
             AgentError::Transport {
@@ -557,7 +562,8 @@ impl TurnFailure {
             AgentError::Transport { .. } | AgentError::Io(_) => TurnFailureKind::Transport,
             AgentError::Json(_) | AgentError::Config { .. } => TurnFailureKind::InvalidResponse,
             AgentError::Channel => TurnFailureKind::Internal,
-            AgentError::EmptySummary => TurnFailureKind::Compaction,
+            AgentError::Compaction { .. } => TurnFailureKind::Compaction,
+            AgentError::Aborted { .. } => TurnFailureKind::Aborted,
             AgentError::Cancelled => unreachable!("cancellation is not a turn failure"),
         };
         Self {
@@ -603,6 +609,10 @@ pub enum TurnOutcome {
         context_size: u32,
         #[serde(default)]
         context_window: u32,
+        /// The request the provider measured as `context_size`, when it
+        /// carried the final reply's history and that history still stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measured_tip: Option<MeasuredTip>,
     },
     Failed {
         agent_id: AgentId,
@@ -654,6 +664,7 @@ impl TurnOutcome {
             list_cost: None,
             context_size: 0,
             context_window: 0,
+            measured_tip: None,
         }
     }
 
@@ -776,6 +787,13 @@ impl TurnOutcome {
         }
     }
 
+    pub fn measured_tip(&self) -> Option<MeasuredTip> {
+        match self {
+            Self::Completed { measured_tip, .. } => *measured_tip,
+            Self::Failed { .. } | Self::Cancelled { .. } => None,
+        }
+    }
+
     pub fn context_window(&self) -> u32 {
         match self {
             Self::Completed { context_window, .. }
@@ -851,14 +869,32 @@ pub enum AgentEvent {
     },
     /// The sole terminal event for an accepted agent turn.
     TurnOutcome(TurnOutcome),
-    AutoCompacting {
+    /// A compaction began: manual, automatic or before a turn. Its
+    /// `CompactionDone` follows; one cancelled or failed before it began
+    /// reports only that.
+    CompactionStarted {
+        strategy: String,
         context_size: u32,
         context_window: u32,
     },
+    /// A compaction settled. `context_size` estimates the installed history
+    /// of a completed one, `summary` is the assistant text of its checkpoint;
+    /// `error` says why one failed. `cost` is what the compaction itself
+    /// spent, inside a turn or not: its requests and its helpers' reach no
+    /// `TurnComplete` a frontend sees. A `reported` one answers a `/compact`
+    /// whose own result reports that cost, so no turn's result counts it.
     CompactionDone {
-        context_size_before: u32,
-        context_size_after: u32,
-        context_window: u32,
+        status: crate::actor::CompactionStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context_size: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<f64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        reported: bool,
     },
     Retry {
         attempt: u32,
@@ -1163,9 +1199,44 @@ pub struct RunTotals {
 #[derive(Debug, Default)]
 pub struct RunLedger {
     totals: Mutex<RunTotals>,
+    /// Responses a temporary agent got and has not charged here yet.
+    owed: AtomicUsize,
+    charged: Event,
+}
+
+/// Holds a ledger's settlement until the charge it covers lands or the
+/// response it waits for is abandoned.
+pub struct OwedCharge(Arc<RunLedger>);
+
+impl Drop for OwedCharge {
+    fn drop(&mut self) {
+        if self.0.owed.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.charged.notify(usize::MAX);
+        }
+    }
 }
 
 impl RunLedger {
+    pub(crate) fn owe(self: &Arc<Self>) -> OwedCharge {
+        self.owed.fetch_add(1, Ordering::AcqRel);
+        OwedCharge(Arc::clone(self))
+    }
+
+    /// Resolves once no temporary agent still owes this ledger a charge, so
+    /// totals read after it include everything this run paid for.
+    pub async fn settled(&self) {
+        loop {
+            if self.owed.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let listener = self.charged.listen();
+            if self.owed.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            listener.await;
+        }
+    }
+
     pub fn add(&self, usage: TokenUsage, cost: Option<f64>, list_cost: Option<f64>) {
         let mut totals = self.locked();
         totals.usage += usage;
@@ -1327,6 +1398,14 @@ impl EventSender {
 
     pub fn without_output(&self) -> Self {
         self.clone_outputless()
+    }
+
+    /// This stream, stamped as {identity}'s events.
+    pub(crate) fn for_work(&self, identity: ActorWorkIdentity) -> Self {
+        Self {
+            identity: Some(identity),
+            ..self.clone_outputless()
+        }
     }
 
     fn clone_outputless(&self) -> Self {
@@ -1718,7 +1797,9 @@ mod tests {
     #[test_case(AgentError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err()), TurnFailureKind::InvalidResponse ; "json")]
     #[test_case(AgentError::Config { message: "bad config".into() }, TurnFailureKind::InvalidResponse ; "config")]
     #[test_case(AgentError::Channel, TurnFailureKind::Internal ; "channel")]
-    #[test_case(AgentError::EmptySummary, TurnFailureKind::Compaction ; "compaction")]
+    #[test_case(AgentError::Compaction { message: "no strategy".into() }, TurnFailureKind::Compaction ; "compaction")]
+    #[test_case(AgentError::Aborted { reason: "stop".into() }, TurnFailureKind::Aborted ; "aborted")]
+    #[test_case(AgentError::Api { status: 400, message: String::new(), retry_after: None, overflow: true, retry: None }, TurnFailureKind::ContextOverflow ; "overflow_maps_to_context_overflow_kind")]
     fn agent_error_snapshots_to_stable_failure_kind(
         error: AgentError,
         expected_kind: TurnFailureKind,

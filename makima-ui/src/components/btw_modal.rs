@@ -20,6 +20,7 @@ const MAX_HEIGHT_PERCENT: u16 = 80;
 
 pub enum BtwEvent {
     TextDelta(String),
+    Discard,
     Done,
     Error(String),
 }
@@ -86,6 +87,7 @@ impl BtwModal {
             dirty = Dirty::YES;
             match event {
                 BtwEvent::TextDelta(text) => self.answer.push(&text),
+                BtwEvent::Discard => self.answer.clear(),
                 BtwEvent::Done => {
                     self.rx = None;
                     break;
@@ -272,6 +274,17 @@ mod tests {
         let _ = m.poll();
         assert!(m.answer_eq("oops"));
         assert!(!m.is_streaming());
+    }
+
+    #[test]
+    fn poll_discard_drops_the_rejected_attempt() {
+        let mut m = BtwModal::new(0);
+        let tx = open_modal(&mut m, "q");
+        tx.send(BtwEvent::TextDelta("let me check".into())).unwrap();
+        tx.send(BtwEvent::Discard).unwrap();
+        tx.send(BtwEvent::TextDelta("answer".into())).unwrap();
+        let _ = m.poll();
+        assert!(m.answer_eq("answer"));
     }
 
     #[test_case(KeyCode::Esc   ; "esc_closes")]

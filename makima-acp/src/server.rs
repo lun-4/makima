@@ -40,8 +40,9 @@ use makima_agent::session_recovery::continue_all_agents;
 use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::types::AgentEvent;
 use makima_agent::{
-    AgentInput, AgentManagerHandle, AgentRef, CancelScope, Envelope, ImageMediaType, ImageSource,
-    ModeError, TurnFailureKind, TurnId, TurnOutcome, TurnTicket,
+    ActorWorkKind, AgentInput, AgentManagerHandle, AgentRef, CancelScope, CompactionStatus,
+    Envelope, ImageMediaType, ImageSource, ModeError, TurnFailureKind, TurnId, TurnOutcome,
+    TurnTicket,
 };
 use makima_commands::{
     AgentTurn, CommandAttachment, CommandContent, CommandFuture, CommandOutcome, CommandRegistry,
@@ -1381,25 +1382,25 @@ async fn send_manual_compaction(
         translate::local_operation_pending(&tool_id, "Compact context"),
     );
     let (output, events) = flume::unbounded();
-    if session
-        .handle
-        .control_tx
-        .send_to(
-            actor,
-            makima_agent::headless::InteractiveControl::ManualCompaction {
-                instructions,
-                output,
-                cancel,
-            },
-        )
-        .is_err()
-    {
+    if let Err(error) = session.handle.control_tx.send_to(
+        actor,
+        makima_agent::headless::InteractiveControl::ManualCompaction {
+            instructions,
+            output,
+            cancel,
+        },
+    ) {
         release_operation(
             &session.pending,
             operation_id,
             OperationKind::ManualCompaction,
         );
-        return Err(AcpError::new(-32603, SESSION_ENDED_MESSAGE));
+        session_update(
+            out_tx,
+            &sid,
+            translate::local_operation_terminal(&tool_id, Some(&error)),
+        );
+        return Err(AcpError::internal_error().data(Value::String(error)));
     }
     let pending = Arc::clone(&session.pending);
     let out_tx = out_tx.clone();
@@ -1569,6 +1570,7 @@ async fn project_isolated_turn(
         match events.recv_async().await {
             Ok(IsolatedTurnEvent::TextDelta(text)) => answer.push_str(&text),
             Ok(IsolatedTurnEvent::ThinkingDelta(_)) => {}
+            Ok(IsolatedTurnEvent::Discard) => answer.clear(),
             Ok(IsolatedTurnEvent::Done) => break Ok(StopReason::EndTurn),
             Ok(IsolatedTurnEvent::Cancelled) => break Ok(StopReason::Cancelled),
             Ok(IsolatedTurnEvent::Error(message)) => break Err(message),
@@ -2077,6 +2079,8 @@ fn start_event_pump(
     let task = smol::spawn(async move {
         let sid = SessionId::from(session_id.to_string());
         let mut cost_total = initial_cost;
+        let mut context_window = None;
+        let mut context_used = None;
         let mut tool_inputs: HashMap<String, Value> = HashMap::new();
         let mut stopping = false;
         loop {
@@ -2105,9 +2109,25 @@ fn start_event_pump(
             // same identity the rest of the frontend uses.
             let run_id = envelope.presentation().unwrap_or_default();
             let turn_id = envelope.identity.and_then(|identity| identity.turn_id());
+            let standalone_compaction = envelope
+                .identity
+                .is_some_and(|identity| matches!(identity.kind, ActorWorkKind::Compact { .. }));
             let (event, subagent) = (envelope.event, envelope.subagent);
-            if let AgentEvent::TurnComplete(tc) = &event {
-                add_cost(&mut cost_total, tc.cost);
+            match &event {
+                AgentEvent::TurnComplete(tc) => {
+                    add_cost(&mut cost_total, tc.cost);
+                    if subagent.is_none() {
+                        context_window = Some(tc.context_window);
+                        context_used =
+                            Some(tc.context_size.unwrap_or_else(|| tc.usage.context_tokens()));
+                    }
+                }
+                AgentEvent::CompactionDone { cost, .. } => add_cost(&mut cost_total, *cost),
+                AgentEvent::ModelSwitched {
+                    context_window: window,
+                    ..
+                } if subagent.is_none() => context_window = Some(*window),
+                _ => {}
             }
             let is_root = subagent.is_none();
             if !is_root && !matches!(&event, AgentEvent::PermissionRequest { .. }) {
@@ -2278,6 +2298,47 @@ fn start_event_pump(
                     });
                     continue;
                 }
+                AgentEvent::CompactionDone {
+                    status,
+                    error,
+                    context_size,
+                    cost,
+                    ..
+                } if standalone_compaction => {
+                    tool_inputs.clear();
+                    // A completed compaction moves the gauge; a paid one that
+                    // did not still shows its charge at the size it left.
+                    if context_size.is_some() {
+                        context_used = context_size;
+                    }
+                    if (context_size.is_some() || cost.is_some())
+                        && let Some(used) = context_used
+                        && let Some(window) = session.context_window().or(context_window)
+                    {
+                        session_update(
+                            &out_tx,
+                            &sid,
+                            translate::context_update(used, window, cost_total),
+                        );
+                    }
+                    finish_primary_run(&pending, run_id, None, |request_id| match status {
+                        CompactionStatus::Completed => {
+                            respond_prompt(&out_tx, request_id, StopReason::EndTurn)
+                        }
+                        CompactionStatus::Cancelled => {
+                            respond_prompt(&out_tx, request_id, StopReason::Cancelled)
+                        }
+                        CompactionStatus::Failed => {
+                            let error = AcpError::internal_error()
+                                .data(Value::String(error.clone().unwrap_or_default()));
+                            send(
+                                &out_tx,
+                                Response::<AgentResponse>::new(request_id, Err(error)),
+                            );
+                        }
+                    });
+                    continue;
+                }
                 _ => continue,
             };
             session_update(&out_tx, &sid, update);
@@ -2402,6 +2463,10 @@ mod tests {
     use flume::Receiver;
     use makima_agent::actor::{ActorLifecycle, ActorStatus, TurnResult};
     use makima_agent::agent::PromptSlotSource;
+    use makima_agent::agent::compaction::{
+        CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy,
+        ContinueMessage, DEFAULT_REPLACE_REASON,
+    };
     use makima_agent::journal::{JournalChange, JournalCommit};
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::session::{PendingAnswer, open};
@@ -2444,6 +2509,10 @@ mod tests {
     use super::*;
 
     const QUESTION_TOOL: &str = "acp_ask_probe";
+    const SEEDED_QUESTION: &str = "question before compaction";
+    const COMPACTED: u32 = 120;
+    const LAST_USED: u32 = 500;
+    const SEEDED_ANSWER: &str = "answer before compaction";
     const LATE_ANSWER: &str = "expired ask's answer";
     const CURRENT_ANSWER: &str = "current ask's answer";
     const PERMISSION_METHOD: &str = "session/request_permission";
@@ -2505,6 +2574,8 @@ mod tests {
     const TEST_AUTH_ERROR: &str = "test provider rejected credentials";
     const TEST_AUTH_STATUS: u16 = 401;
     const SAVE_FAILED: &str = "save failed";
+    const COMPACTED_HISTORY: &str = "compacted history";
+    const STANDALONE_FAILURE: &str = "standalone compaction failed";
     const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYIIA";
 
     /// A prompt from start to its dispatched command's outcome, the way the
@@ -3092,6 +3163,52 @@ mod tests {
         actor: makima_agent::AgentActorHandle,
         requests: Receiver<Message>,
         release: Sender<Result<(), AgentError>>,
+        /// Present on fixtures whose registry runs [`GatedStrategy`].
+        compaction: Option<CompactionGate>,
+    }
+
+    /// Ends the root's compactions when released: the strategy replaces the
+    /// history with one message.
+    struct GatedStrategy {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    struct CompactionGate {
+        entered: Receiver<()>,
+        release: Sender<()>,
+    }
+
+    impl CompactionGate {
+        async fn entered(&self) {
+            within(
+                self.entered.recv_async(),
+                "no compaction reached the strategy",
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    impl CompactionStrategy for GatedStrategy {
+        fn run<'a>(
+            &'a self,
+            call: CompactionCall,
+        ) -> makima_agent::tools::registry::BoxFuture<
+            'a,
+            Result<CompactionReplacement, CompactionError>,
+        > {
+            Box::pin(async move {
+                self.entered.send_async(()).await.unwrap();
+                self.release.recv_async().await.unwrap();
+                call.invocation.record(CompactionReplacement {
+                    messages: vec![Message::user(COMPACTED_HISTORY.into())],
+                    reason: DEFAULT_REPLACE_REASON.into(),
+                    continue_message: ContinueMessage::Default,
+                })?;
+                call.invocation.take_replacement()
+            })
+        }
     }
 
     impl RootTurns {
@@ -3548,6 +3665,7 @@ mod tests {
                         actor: root.actor().unwrap(),
                         requests: received,
                         release,
+                        compaction: None,
                     };
                     let parked_slots = if scenario == RestoredRootScenario::CancelWhileQueued {
                         let reply = within(
@@ -3680,6 +3798,7 @@ mod tests {
                         actor: root.actor().unwrap(),
                         requests: received,
                         release,
+                        compaction: None,
                     };
                     assert_eq!(turns.next_text().await, RESTORED_PROMPT);
                     let restored = root.turn_ticket(turn).unwrap();
@@ -4132,7 +4251,30 @@ mod tests {
                 >,
         >,
     ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
-        server_with_parked_provider(checkpoint, None)
+        server_with_parked_provider(checkpoint, None, Vec::new())
+    }
+
+    /// [`server_awaiting_answer_with_checkpoint`] over a history that holds
+    /// an answered exchange, so a compaction has something to compact.
+    fn server_with_answered_history(
+        checkpoint: Arc<
+            dyn makima_storage::checkpoint::CheckpointWriter<
+                    makima_agent::session_coordinator::SessionCheckpoint,
+                >,
+        >,
+    ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
+        let answer = Message {
+            role: Role::Assistant,
+            content: vec![MsgBlock::Text {
+                text: SEEDED_ANSWER.into(),
+            }],
+            ..Default::default()
+        };
+        server_with_parked_provider(
+            checkpoint,
+            None,
+            vec![Message::user(SEEDED_QUESTION.into()), answer],
+        )
     }
 
     fn server_with_parked_provider(
@@ -4142,6 +4284,7 @@ mod tests {
                 >,
         >,
         isolated_release: Option<Receiver<Result<(), AgentError>>>,
+        history: Vec<Message>,
     ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
         let (out_tx, out_rx) = flume::unbounded();
         let (requests, requests_rx) = flume::unbounded();
@@ -4163,16 +4306,23 @@ mod tests {
         interactive.project_config = ProjectConfig::for_project(&params.initial_wd);
         interactive.providers = spec_providers();
         interactive.state_dir = None;
+        let (compaction_entered, entered) = flume::unbounded();
+        let (compaction_release, release_compaction) = flume::unbounded();
+        let registry = Arc::new(ToolRegistry::new());
+        registry.set_compaction_strategy(GatedStrategy {
+            entered: compaction_entered,
+            release: release_compaction,
+        });
+        interactive.registry = registry;
         let directory = TempDir::new().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
+        let mut seed = StoredSession::new(OFFLINE_SPEC, "/project");
+        seed.replace_messages(history);
         let handle = smol::block_on(open(OpenRequest {
             params: interactive,
             durability: Durability::Persistent {
                 storage: &storage,
-                source: Box::new(SessionSource::New(StoredSession::new(
-                    OFFLINE_SPEC,
-                    "/project",
-                ))),
+                source: Box::new(SessionSource::New(seed)),
                 explicit_model: false,
                 require_matching_cwd: false,
                 skip_startup_if_children_continue: true,
@@ -4199,6 +4349,10 @@ mod tests {
             actor: root.actor().unwrap(),
             requests: requests_rx,
             release,
+            compaction: Some(CompactionGate {
+                entered,
+                release: compaction_release,
+            }),
         };
         let coordinator = test_coordinator_with(
             handle.session_id.id(),
@@ -6446,6 +6600,98 @@ mod tests {
         });
     }
 
+    /// A standalone compaction settling ends the prompt waiting on its run
+    /// with its status; an in-turn compaction settling leaves the prompt to
+    /// its turn.
+    #[test_case(CompactionStatus::Completed, Some("end_turn"), None ; "completed")]
+    #[test_case(CompactionStatus::Cancelled, Some("cancelled"), None ; "cancelled")]
+    #[test_case(CompactionStatus::Failed, None, Some(STANDALONE_FAILURE) ; "failed")]
+    fn standalone_compaction_settlement_ends_waiting_prompt(
+        status: CompactionStatus,
+        stop_reason: Option<&str>,
+        failure: Option<&str>,
+    ) {
+        const IN_TURN_FAILURE: &str = "in-turn compaction failed";
+        const RUN_ID: u64 = 9;
+        const REQUEST_ID: i64 = 43;
+        smol::block_on(async {
+            let (event_tx, event_rx) = flume::unbounded::<Envelope>();
+            let (out_tx, out_rx) = flume::unbounded::<Value>();
+            let pending = Arc::new(Mutex::new(Pending {
+                operation: Some(PendingOperation {
+                    id: 1,
+                    request_id: RequestId::Number(REQUEST_ID),
+                    kind: OperationKind::PrimaryTurn,
+                    run_id: Some(RUN_ID),
+                    cancelling: false,
+                    cancel: None,
+                    joined: Vec::new(),
+                }),
+                ..Default::default()
+            }));
+            let session_id = SessionRef::from(MakimaId::generate());
+            let coordinator = test_coordinator(session_id.id(), OFFLINE_SPEC);
+            start_event_pump(
+                &test_event_source(event_rx),
+                session_id,
+                out_tx,
+                Arc::clone(&pending),
+                true,
+                AnswerRouter::default(),
+                coordinator.read(),
+                makima_storage::paths::home(),
+                PUMP_TRUSTED,
+                None,
+            )
+            .detach();
+            let settled = |kind, status, error: Option<&str>| Envelope {
+                event: AgentEvent::CompactionDone {
+                    status,
+                    context_size: None,
+                    summary: None,
+                    error: error.map(str::to_owned),
+                    cost: None,
+                    reported: false,
+                },
+                subagent: None,
+                identity: Some(makima_agent::ActorWorkIdentity::new(
+                    makima_agent::AgentId::generate(),
+                    kind,
+                    RUN_ID,
+                )),
+            };
+            event_tx
+                .send_async(settled(
+                    makima_agent::ActorWorkKind::Turn {
+                        operation_id: RUN_ID,
+                        turn_id: TurnId::generate(),
+                    },
+                    CompactionStatus::Failed,
+                    Some(IN_TURN_FAILURE),
+                ))
+                .await
+                .unwrap();
+            event_tx
+                .send_async(settled(
+                    makima_agent::ActorWorkKind::Compact {
+                        operation_id: RUN_ID,
+                    },
+                    status,
+                    failure,
+                ))
+                .await
+                .unwrap();
+
+            let response = out_rx.recv_async().await.unwrap();
+            assert_eq!(response["id"], REQUEST_ID);
+            assert_eq!(response["result"]["stopReason"].as_str(), stop_reason);
+            assert_eq!(response["error"]["data"].as_str(), failure);
+            assert!(pending.lock().unwrap().operation.is_none());
+            assert!(out_rx.is_empty());
+            coordinator.close().await.unwrap();
+        });
+    }
+
     /// A second prompt sent while a turn runs joins it, as typing does in
     /// the TUI, and both prompts resolve when the turn ends.
     #[test]
@@ -6712,6 +6958,142 @@ mod tests {
             assert!(out_rx.is_empty());
         });
         smol::block_on(coordinator.close()).unwrap();
+    }
+
+    /// A standalone compaction reports its spend, which no `TurnComplete`
+    /// carries, at once: a completed one at the compacted size, a paid one
+    /// that failed at the size the last turn left.
+    #[test_case(CompactionStatus::Completed, Some(COMPACTED), COMPACTED ; "completed")]
+    #[test_case(CompactionStatus::Failed, None, LAST_USED ; "failed")]
+    fn event_pump_reports_standalone_compaction_usage(
+        status: CompactionStatus,
+        context_size: Option<u32>,
+        used: u32,
+    ) {
+        const ROOT_COST: f64 = 1.0;
+        const COMPACTION_COST: f64 = 0.5;
+        const WINDOW: u32 = 1_000;
+
+        let (event_tx, event_rx) = flume::unbounded::<Envelope>();
+        let (out_tx, out_rx) = flume::unbounded::<Value>();
+        let session_id = SessionRef::from(MakimaId::generate());
+        let coordinator = test_coordinator(session_id.id(), OFFLINE_SPEC);
+        start_event_pump(
+            &test_event_source(event_rx),
+            session_id,
+            out_tx,
+            PendingState::default(),
+            false,
+            AnswerRouter::default(),
+            coordinator.read(),
+            None,
+            PUMP_TRUSTED,
+            None,
+        )
+        .detach();
+        event_tx
+            .send(Envelope {
+                event: AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
+                    message: Message::default(),
+                    usage: TokenUsage::default(),
+                    model: OFFLINE_SPEC.to_owned(),
+                    cost: Some(ROOT_COST),
+                    context_size: Some(LAST_USED),
+                    context_window: WINDOW,
+                })),
+                subagent: None,
+                identity: None,
+            })
+            .unwrap();
+        event_tx
+            .send(Envelope {
+                event: AgentEvent::CompactionDone {
+                    status,
+                    context_size,
+                    summary: None,
+                    error: None,
+                    cost: Some(COMPACTION_COST),
+                    reported: false,
+                },
+                subagent: None,
+                identity: Some(makima_agent::ActorWorkIdentity::new(
+                    makima_agent::AgentId::generate(),
+                    makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                    1,
+                )),
+            })
+            .unwrap();
+
+        let _turn = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+        let update = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+        assert_eq!(update["params"]["update"]["sessionUpdate"], "usage_update");
+        assert_eq!(update["params"]["update"]["used"], used);
+        assert_eq!(update["params"]["update"]["size"], WINDOW);
+        assert_eq!(
+            update["params"]["update"]["cost"]["amount"],
+            ROOT_COST + COMPACTION_COST
+        );
+        smol::block_on(coordinator.close()).unwrap();
+    }
+
+    /// The gauge after a standalone compaction uses the session's current
+    /// model window, not the one of the last turn, which may have used
+    /// another model.
+    #[test]
+    fn standalone_compaction_usage_uses_the_current_model_window() {
+        let (srv, _, _, _turns) = server_awaiting_answer();
+        let session = srv.session.as_ref().unwrap();
+        let window = session.coordinator().read().context_window().unwrap();
+        let (event_tx, event_rx) = flume::unbounded::<Envelope>();
+        let (out_tx, out_rx) = flume::unbounded::<Value>();
+        start_event_pump(
+            &test_event_source(event_rx),
+            session.handle.session_id.clone(),
+            out_tx,
+            PendingState::default(),
+            false,
+            AnswerRouter::default(),
+            session.coordinator().read(),
+            None,
+            PUMP_TRUSTED,
+            None,
+        )
+        .detach();
+        event_tx
+            .send(Envelope {
+                event: AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
+                    message: Message::default(),
+                    usage: TokenUsage::default(),
+                    model: OFFLINE_SPEC.to_owned(),
+                    cost: None,
+                    context_size: Some(COMPACTED),
+                    context_window: window * 2,
+                })),
+                subagent: None,
+                identity: None,
+            })
+            .unwrap();
+        event_tx
+            .send(Envelope {
+                event: AgentEvent::CompactionDone {
+                    status: CompactionStatus::Completed,
+                    context_size: Some(COMPACTED),
+                    summary: None,
+                    error: None,
+                    cost: None,
+                    reported: false,
+                },
+                subagent: None,
+                identity: Some(makima_agent::ActorWorkIdentity::new(
+                    makima_agent::AgentId::generate(),
+                    makima_agent::ActorWorkKind::Compact { operation_id: 1 },
+                    1,
+                )),
+            })
+            .unwrap();
+        let _turn = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+        let update = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+        assert_eq!(update["params"]["update"]["size"], window);
     }
 
     #[test]
@@ -7067,7 +7449,7 @@ mod tests {
     #[test]
     fn compact_tool_progress_success_sequence() {
         smol::block_on(async {
-            let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+            let (mut srv, _, out_rx, turns) = server_with_answered_history(successful_checkpoint());
             install_registry(&mut srv, test_registry(&[]));
 
             dispatch_prompt(&mut srv, "/compact", false, &RequestId::Number(30))
@@ -7076,8 +7458,8 @@ mod tests {
             let pending = out_rx.recv_async().await.unwrap();
             assert_eq!(pending["params"]["update"]["sessionUpdate"], "tool_call");
             assert_eq!(pending["params"]["update"]["title"], "Compact context");
-            turns.next().await;
-            turns.release();
+            turns.compaction.as_ref().unwrap().entered().await;
+            turns.compaction.as_ref().unwrap().release.send(()).unwrap();
 
             let started = out_rx.recv_async().await.unwrap();
             let completed = out_rx.recv_async().await.unwrap();
@@ -7091,13 +7473,14 @@ mod tests {
                 turns.actor.latest_ticket().is_none(),
                 "compaction bypasses primary input"
             );
+            assert!(turns.requests.is_empty(), "compaction runs the strategy");
         });
     }
 
     #[test]
     fn compact_prompt_cancellation_completes_once() {
         smol::block_on(async {
-            let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+            let (mut srv, _, out_rx, turns) = server_with_answered_history(successful_checkpoint());
             install_registry(&mut srv, test_registry(&[]));
             let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
 
@@ -7106,7 +7489,7 @@ mod tests {
                 .unwrap();
             let _pending = out_rx.recv_async().await.unwrap();
             let _started = out_rx.recv_async().await.unwrap();
-            turns.next().await;
+            turns.compaction.as_ref().unwrap().entered().await;
             handle_notification(
                 &srv,
                 "session/cancel",
@@ -7118,12 +7501,127 @@ mod tests {
             assert_eq!(failed["params"]["update"]["status"], "failed");
             assert_eq!(terminal["id"], 33);
             assert_eq!(terminal["result"]["stopReason"], "cancelled");
-            turns.release();
+            let _ = turns.compaction.as_ref().unwrap().release.send(());
             within(turns.actor.runtime_barrier(), "the actor never settled")
                 .await
                 .unwrap();
             assert!(turns.requests.is_empty(), "cancelled compaction retried");
             assert!(out_rx.is_empty(), "cancelled compaction terminated twice");
+        });
+    }
+
+    /// `session/cancel` during a prompt's pre-turn compaction cancels only
+    /// that turn, and a follow-up that joined it meanwhile is not lost: the
+    /// turn writes the prompt and the follow-up to its history, once each,
+    /// and a reopen restores them.
+    #[test]
+    fn cancel_during_pre_turn_compaction_keeps_joined_prompt() {
+        const OVER_THRESHOLD_CHARS: usize = 4_000_000;
+        const PROMPT: &str = "prompt accepted before the compaction";
+        const FOLLOW_UP: &str = "follow-up joined during the compaction";
+        const PROMPT_ID: i64 = 41;
+        const FOLLOW_UP_ID: i64 = 42;
+        smol::block_on(async {
+            let oversized = Message {
+                role: Role::Assistant,
+                content: vec![MsgBlock::Text {
+                    text: "x".repeat(OVER_THRESHOLD_CHARS),
+                }],
+                ..Default::default()
+            };
+            let (mut srv, _, _out_rx, turns) = server_with_parked_provider(
+                successful_checkpoint(),
+                None,
+                vec![Message::user(SEEDED_QUESTION.into()), oversized],
+            );
+            let session = srv.session.as_ref().unwrap();
+            let session_id = session.handle.session_id.to_string();
+            let stored_id = session.handle.session_id.id();
+            let journal = session.manager().journal();
+            let gate = turns.compaction.as_ref().unwrap();
+
+            dispatch_prompt(&mut srv, PROMPT, false, &RequestId::Number(PROMPT_ID))
+                .await
+                .unwrap();
+            gate.entered().await;
+            let ticket = turns.latest();
+            dispatch_prompt(&mut srv, FOLLOW_UP, false, &RequestId::Number(FOLLOW_UP_ID))
+                .await
+                .unwrap();
+            assert_eq!(turns.latest().turn_id(), ticket.turn_id());
+            handle_notification(
+                &srv,
+                "session/cancel",
+                &serde_json::json!({ "params": { "sessionId": session_id } }),
+            );
+            let _ = gate.release.send(());
+            turns.assert_cancelled(&ticket).await;
+            within(turns.actor.runtime_barrier(), "the actor never settled")
+                .await
+                .unwrap();
+            assert!(turns.requests.is_empty(), "the cancelled turn was sent");
+
+            let count = |messages: &[Message], text: &str| {
+                messages
+                    .iter()
+                    .filter(|message| text_of(message).contains(text))
+                    .count()
+            };
+            let history = turns.actor.committed_history();
+            assert_eq!(count(&history, PROMPT), 1);
+            assert_eq!(count(&history, FOLLOW_UP), 1);
+            within(journal.flush(), "the journal never flushed")
+                .await
+                .unwrap();
+            let directory = srv.session.as_mut().unwrap()._test_storage.take().unwrap();
+            close_session(&mut srv).await;
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let reopened = open_stored_session_for_test(&storage, stored_id).unwrap();
+            let restored = reopened.history_snapshot();
+            assert_eq!(count(&restored.messages, PROMPT), 1);
+            assert_eq!(count(&restored.messages, FOLLOW_UP), 1);
+        });
+    }
+
+    /// A `/compact` the actor cannot admit ends its tool row as failed and
+    /// answers with the actor's reason, not a generic one.
+    #[test]
+    fn rejected_compact_admission_fails_its_tool_row() {
+        smol::block_on(async {
+            let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+            install_registry(&mut srv, test_registry(&[]));
+            let journal = srv.session.as_ref().unwrap().manager().journal();
+            let agent = turns.actor.agent_id();
+            let incarnation = journal.incarnation(agent);
+            journal.set_incarnation(agent, incarnation.reservation.wrapping_add(1));
+            let reason = makima_agent::ActorError::WorkAdmission(
+                makima_agent::journal::JournalError::StaleIncarnation(agent).to_string(),
+            )
+            .to_string();
+
+            let error = dispatch_prompt(&mut srv, "/compact", false, &RequestId::Number(34))
+                .await
+                .unwrap_err();
+            assert_eq!(error.data, Some(Value::String(reason.clone())));
+            let pending = out_rx.recv_async().await.unwrap();
+            assert_eq!(pending["params"]["update"]["sessionUpdate"], "tool_call");
+            let failed = out_rx.recv_async().await.unwrap();
+            assert_eq!(failed["params"]["update"]["status"], "failed");
+            assert_eq!(
+                failed["params"]["update"]["content"][0]["content"]["text"],
+                reason.as_str()
+            );
+            assert!(out_rx.is_empty(), "rejected compaction reported twice");
+            assert!(
+                srv.session
+                    .as_ref()
+                    .unwrap()
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .operation
+                    .is_none()
+            );
         });
     }
 
@@ -7144,7 +7642,7 @@ mod tests {
                     }) as makima_storage::checkpoint::CheckpointFuture
                 },
             );
-            let (mut srv, _, out_rx, turns) = server_awaiting_answer_with_checkpoint(checkpoint);
+            let (mut srv, _, out_rx, turns) = server_with_answered_history(checkpoint);
             install_registry(&mut srv, test_registry(&[]));
 
             dispatch_prompt(&mut srv, "/compact", false, &RequestId::Number(32))
@@ -7152,7 +7650,8 @@ mod tests {
                 .unwrap();
             let _pending = out_rx.recv_async().await.unwrap();
             let _started = out_rx.recv_async().await.unwrap();
-            turns.release();
+            turns.compaction.as_ref().unwrap().entered().await;
+            turns.compaction.as_ref().unwrap().release.send(()).unwrap();
 
             let failed = out_rx.recv_async().await.unwrap();
             let terminal = out_rx.recv_async().await.unwrap();
@@ -7202,7 +7701,7 @@ mod tests {
         smol::block_on(async {
             let (release, released) = flume::bounded(1);
             let (mut srv, _, out, turns) =
-                server_with_parked_provider(successful_checkpoint(), Some(released));
+                server_with_parked_provider(successful_checkpoint(), Some(released), Vec::new());
             attach_parked_event_pump(&mut srv);
             park_elicitation_turn(&mut srv, &turns, PRIMARY_ID).await;
             let send = |srv: &Server, event| {
@@ -7300,7 +7799,7 @@ mod tests {
         smol::block_on(async {
             let (release, released) = flume::bounded(1);
             let (mut srv, _, out, turns) =
-                server_with_parked_provider(successful_checkpoint(), Some(released));
+                server_with_parked_provider(successful_checkpoint(), Some(released), Vec::new());
             attach_parked_event_pump(&mut srv);
             dispatch_prompt(
                 &mut srv,
@@ -9036,6 +9535,7 @@ mod tests {
                 actor: root.actor().unwrap(),
                 requests: received,
                 release,
+                compaction: None,
             };
             within(
                 dispatch_prompt(&mut server, PROMPT, false, &RequestId::Number(PROMPT_ID)),

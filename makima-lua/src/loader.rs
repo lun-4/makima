@@ -113,6 +113,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/batch"),
     },
     BundledPlugin {
+        name: "compaction",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/compaction"),
+    },
+    BundledPlugin {
         name: "grep",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/grep"),
     },
@@ -207,6 +211,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes"),
     },
 ];
+
+pub(crate) fn is_bundled(plugin: &str) -> bool {
+    BUNDLED_PLUGINS.iter().any(|bundled| bundled.name == plugin)
+}
 
 pub(crate) fn lib_dir() -> &'static Dir<'static> {
     &BUNDLED_PLUGINS

@@ -1019,7 +1019,10 @@ mod tests {
                 vec![JournalChange {
                     agent: Some(agent),
                     generation: 0,
-                    change: StateChange::Compaction { epoch: 1 },
+                    change: StateChange::Compaction {
+                        epoch: 1,
+                        reason: None,
+                    },
                 }],
             )
             .unwrap();

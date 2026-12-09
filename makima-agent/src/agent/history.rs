@@ -12,8 +12,8 @@ use makima_providers::{
 };
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::MakimaId;
-use makima_storage::session_state::{StateChange, StoredDeliveryOp};
-use makima_storage::sessions::next_epoch;
+use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
+use makima_storage::sessions::{RetainedMessage, next_epoch};
 use serde_json::Value;
 use tracing::warn;
 
@@ -26,6 +26,8 @@ use crate::{AgentId, TurnId};
 
 const CANCEL_MARKER: &str = "[Cancelled by user]";
 pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
+/// The display text `Message::synthetic` gives a note the user never typed.
+const SYNTHETIC_DISPLAY: &str = "";
 pub const USER_TOOL_INTERRUPTION: &str =
     "This tool call was interrupted by the user before it finished. It may have partly run.";
 pub const RESTART_TOOL_INTERRUPTION: &str = "This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.";
@@ -210,6 +212,11 @@ impl History {
 
     pub fn conversation(&self) -> &ConversationState {
         &self.conversation
+    }
+
+    /// Where the history ends now; `None` while it is empty.
+    pub fn tip(&self) -> Option<HistoryTip> {
+        HistoryTip::of(&self.snapshot.ids)
     }
 
     pub fn conversation_id(&self) -> &Arc<str> {
@@ -447,6 +454,21 @@ impl History {
         self.publish_replacement();
     }
 
+    /// Undoes a compaction whose checkpoint failed. The conversation it
+    /// replaced was never ended, so it carries on.
+    pub(crate) fn restore_compacted(
+        &mut self,
+        snapshot: HistorySnapshot,
+        conversation: ConversationState,
+    ) {
+        self.conversation = conversation;
+        self.snapshot = HistorySnapshot {
+            conversation: Some(self.conversation.clone()),
+            ..snapshot
+        };
+        self.publish_replacement();
+    }
+
     pub(crate) fn synchronize_prepared_mirror(&mut self) {
         let Some(mirror) = &self.mirror else {
             return;
@@ -477,11 +499,30 @@ impl History {
         &mut self,
         messages: Vec<Message>,
     ) -> Result<Option<Arc<str>>, HistoryMutationError> {
+        self.replace_compacted_with_reason(messages, &[], None)
+    }
+
+    /// [`Self::replace_compacted`] that journals why the history was replaced.
+    /// The last messages are copies of {origins}, in order.
+    pub fn replace_compacted_with_reason(
+        &mut self,
+        messages: Vec<Message>,
+        origins: &[MakimaId],
+        reason: Option<String>,
+    ) -> Result<Option<Arc<str>>, HistoryMutationError> {
         let previous_snapshot = self.snapshot.clone();
         let previous_conversation = self.conversation.clone();
         self.snapshot.epoch = next_epoch();
         self.snapshot.covered = self.snapshot.ids.last().copied();
-        self.snapshot.ids = Arc::new(messages.iter().map(|_| MakimaId::generate()).collect());
+        let ids: Vec<_> = messages.iter().map(|_| MakimaId::generate()).collect();
+        self.snapshot.retained = Arc::new(
+            ids[ids.len().saturating_sub(origins.len())..]
+                .iter()
+                .zip(origins)
+                .map(|(&id, &origin)| RetainedMessage { id, origin })
+                .collect(),
+        );
+        self.snapshot.ids = Arc::new(ids);
         self.snapshot.messages = Arc::new(messages);
         self.snapshot.compacted = true;
         let ended = self.set_conversation(ConversationState::fresh(None));
@@ -495,6 +536,7 @@ impl History {
                     generation: self.snapshot.epoch,
                     change: StateChange::Compaction {
                         epoch: self.snapshot.epoch,
+                        reason,
                     },
                 };
                 let settlements = settled.iter().map(|&(id, generation)| JournalChange {
@@ -550,6 +592,7 @@ impl History {
     fn rewrite(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
         self.snapshot.epoch = next_epoch();
         self.snapshot.covered = self.snapshot.ids.last().copied();
+        self.snapshot.retained = Arc::default();
         let previous = Arc::clone(&self.snapshot.messages);
         f(Arc::make_mut(&mut self.snapshot.messages));
         let mut remaining = previous.iter().zip(self.snapshot.ids.iter());
@@ -632,7 +675,7 @@ impl History {
     }
 }
 
-pub(super) fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
+pub fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
     let mut changed = false;
     let mut valid_ids = Vec::new();
     let mut i = 0;
@@ -734,6 +777,52 @@ pub(crate) fn pending_tool_calls(messages: &[Message]) -> Vec<(String, String, V
         .collect()
 }
 
+/// Splits off what the model has not answered yet: everything from the
+/// first user input or observation after the last assistant message (from
+/// the first at all when the model never replied) to the end of the
+/// history, verbatim and in order, notes in between included. An
+/// observation there never reached the model either. Tool results
+/// answering the last reply's calls, and host notes before the first
+/// input, stay with the reply. A last reply with a call still unanswered
+/// is part of the tail, with everything after it, so the call reaches
+/// [`pending_tool_calls`] after the compaction and the turn resumes it. A
+/// compaction never summarizes this tail away.
+pub(crate) fn split_unanswered_tail(
+    mut snapshot: HistorySnapshot,
+) -> (HistorySnapshot, Vec<Message>, Vec<MakimaId>) {
+    let messages = &snapshot.messages;
+    let last_reply = messages
+        .iter()
+        .rposition(|message| matches!(message.role, Role::Assistant));
+    let pending_reply = last_reply.filter(|_| !pending_tool_calls(messages).is_empty());
+    let after_reply = last_reply.map_or(0, |reply| reply + 1);
+    let Some(unanswered) = pending_reply.or_else(|| {
+        messages[after_reply..]
+            .iter()
+            .position(|message| {
+                message.is_observation()
+                    || History::is_user_input_message(message)
+                        && message.display_text.as_deref() != Some(SYNTHETIC_DISPLAY)
+            })
+            .map(|offset| after_reply + offset)
+    }) else {
+        return (snapshot, Vec::new(), Vec::new());
+    };
+    let tail = messages[unanswered..].to_vec();
+    let tail_ids = snapshot.ids[unanswered..].to_vec();
+    snapshot.messages = Arc::new(messages[..unanswered].to_vec());
+    snapshot.ids = Arc::new(snapshot.ids[..unanswered].to_vec());
+    (snapshot, tail, tail_ids)
+}
+
+/// A mirror that seeds a spawned history with a conversation branching off
+/// {lineage}, so the copy is linked to the conversation it came from.
+pub fn branched_mirror(lineage: ConversationLink) -> SharedMessages {
+    let mut seed = HistorySnapshot::new(Vec::new());
+    seed.conversation = Some(ConversationState::fresh(Some(lineage)));
+    Arc::new(ArcSwap::from_pointee(seed))
+}
+
 pub fn close_dangling_tool_calls(messages: &mut Vec<Message>, note: &str) {
     let pending = pending_tool_calls(messages);
     if pending.is_empty() {
@@ -773,6 +862,75 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    const ANSWERED: &str = "answered";
+    const UNANSWERED: &str = "unanswered";
+    const CALLED_TOOL: &str = "question";
+    const ANSWERED_CALL: &str = "t1";
+    const PENDING_CALL: &str = "t2";
+
+    fn reply() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: ANSWERED.into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A reply calling a tool once per id in {ids}.
+    fn calling(ids: &[&str]) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::tool_use(*id, CALLED_TOOL, Value::Null))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn tool_result() -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: ANSWERED_CALL.into(),
+                content: ANSWERED.into(),
+                is_error: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The unanswered tail runs from the first user input or observation
+    /// after the last reply to the end, notes in between included; tool
+    /// results answering the reply and notes before the input stay with it;
+    /// with no reply at all it starts at the first input or observation. A
+    /// reply with a call still unanswered is carried with all that follows.
+    #[test_case(vec![Message::user(ANSWERED.into()), reply(), Message::user(UNANSWERED.into()), Message::user(UNANSWERED.into())], 2 ; "inputs_after_the_last_reply")]
+    #[test_case(vec![reply(), tool_result(), Message::user(UNANSWERED.into())], 1 ; "tool_result_stays")]
+    #[test_case(vec![Message::user(ANSWERED.into()), calling(&[ANSWERED_CALL]), tool_result(), Message::user(UNANSWERED.into())], 1 ; "answered_call_stays")]
+    #[test_case(vec![Message::user(ANSWERED.into()), calling(&[ANSWERED_CALL]), Message::user(UNANSWERED.into())], 2 ; "pending_call_is_carried_with_its_reply")]
+    #[test_case(vec![Message::user(ANSWERED.into()), calling(&[ANSWERED_CALL, PENDING_CALL]), tool_result()], 2 ; "partly_answered_calls_are_carried")]
+    #[test_case(vec![reply(), Message::synthetic(ANSWERED.into()), Message::user(UNANSWERED.into())], 1 ; "note_before_the_input_stays")]
+    #[test_case(vec![reply(), Message::user(UNANSWERED.into()), Message::synthetic(UNANSWERED.into()), Message::user(UNANSWERED.into())], 3 ; "note_between_inputs_is_carried")]
+    #[test_case(vec![reply(), Message::user(UNANSWERED.into()), Message::observation(UNANSWERED.into())], 2 ; "observation_after_input_is_carried")]
+    #[test_case(vec![Message::user(ANSWERED.into()), reply()], 0 ; "answered_history_has_none")]
+    #[test_case(vec![Message::user(UNANSWERED.into()), Message::user(UNANSWERED.into())], 2 ; "no_reply_carries_every_input")]
+    #[test_case(vec![reply(), Message::observation(UNANSWERED.into()), Message::user(UNANSWERED.into())], 2 ; "observation_before_the_input_is_carried")]
+    #[test_case(vec![reply(), tool_result(), Message::observation(UNANSWERED.into())], 1 ; "observation_without_input_is_carried")]
+    #[test_case(vec![Message::synthetic(ANSWERED.into()), Message::observation(UNANSWERED.into()), Message::user(UNANSWERED.into())], 2 ; "no_reply_keeps_notes_before_input")]
+    fn unanswered_tail_runs_from_first_input_after_last_reply(
+        messages: Vec<Message>,
+        unanswered: usize,
+    ) {
+        let history = History::new(messages.clone());
+        let (kept, tail, _) = split_unanswered_tail(history.snapshot().clone());
+        assert_eq!(tail[..], messages[messages.len() - unanswered..]);
+        assert_eq!(kept.messages[..], messages[..messages.len() - unanswered]);
+        assert_eq!(kept.ids.len(), kept.messages.len());
+    }
 
     const FIRST: &str = "first";
     const SECOND: &str = "second";

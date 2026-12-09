@@ -52,6 +52,9 @@ use tracing::warn;
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 /// How far outside the drawn range an image keeps its encoded protocol.
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
+/// Names the row of a running compaction: the agent runs it, not a call
+/// Ctrl+B could move to the background.
+pub(crate) const COMPACTION_TOOL: &str = "compact";
 
 #[derive(Clone, Copy)]
 pub struct PromptProgress {
@@ -1539,6 +1542,7 @@ impl MessagesPanel {
         if let DisplayRole::Tool(tool) = &msg.role
             && status == ToolStatus::InProgress
             && !msg.text.is_empty()
+            && &*tool.name != COMPACTION_TOOL
             && !self.backgrounded_tools.contains(&tool.id)
         {
             append_background_hint(&mut tl.lines[0]);

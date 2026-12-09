@@ -79,9 +79,65 @@ Rule of thumb: when `AGENTS.md` grows past a screen, the new material probably w
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Makima reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers what the summary keeps.
+Long sessions eventually approach the model's context limit. Makima reserves a slice of the window (`agent.compaction_buffer`, default 20%). When a response shows the context has grown into that slice, Makima compacts: it swaps the older turns for a short checkpoint and the work goes on from there. `/compact` does it early, `/usage` shows where the tokens went.
 
-Compaction replaces older turns in the model's context with a summary. The original messages stay in [session storage](/docs/agent-work/#session-storage).
+Compaction replaces older turns in the model's context only. The original messages stay in [session storage](/docs/agent-work/#session-storage).
+
+In the TUI, every compaction gets a row in the agent's chat: `Compacting context (summary)…` with a spinner, and the status bar spins too, so Esc cancels it like a turn. When it ends, the row reads `Context compacted (summary, 120.0k → 8.0k tokens)` with the new checkpoint below it (click to expand a long one), or `Compaction cancelled`, or `Compaction failed: <why>`. The messages above stay on screen. A resumed session (`-c`) shows the conversation from the last checkpoint on.
+
+### Who decides what
+
+The host decides *when* to compact. A strategy, written in Lua, decides *how*:
+
+```
+response crosses the threshold, /compact, or Agent:compact
+        │
+        ▼
+host picks the agent's strategy ──► strategy(agent, ctx, opts)
+        │                             reads agent:history(ctx)
+        │                             runs helpers, forks, ...
+        │                             agent:replace_history(ctx, checkpoint)
+        ▼
+host installs the checkpoint, then the turn goes on
+(or the history stays as it was, if the strategy failed)
+```
+
+The bundled `compaction` plugin ships three strategies:
+
+| Strategy | What it does |
+|---|---|
+| `summary` | A fresh helper agent with no tools reads the history (images, thinking and old tool results trimmed) and writes a summary. If the history is too long even for that, it drops the oldest round and tries again, up to three times. This is the default. |
+| `instruct` | The agent itself writes a handoff note on a fork of its own conversation: same system prompt, tools and history, so the provider can reuse its prompt cache. Tool calls are refused, and a reply without the required sections gets up to two reminders. |
+| `auto` | `instruct` first, `summary` if `instruct` fails. Cancelling the compaction stops both. |
+
+`instruct` and `auto` keep 16384 tokens free, room for the handoff and the tool round that crosses the line, so on a small window they compact earlier than the buffer alone would. When that round leaves less than 8192 tokens for the handoff anyway, `instruct` steps aside and runs `summary` itself; `auto` is the better choice there, and a larger `compaction_buffer` gives handoffs more room.
+
+`agent.compaction_strategy` picks the strategy for new agents, and the `compaction` option changes it for one agent (`Agent:set_option`, or `compaction` when a plugin spawns a child). A child starts with its parent's choice, and a resumed session keeps what each agent had. An agent whose strategy is gone, for example because its plugin was removed, falls back to `summary` with one warning. If no strategy is loaded at all, compaction fails and the history stays.
+
+`agent.compaction_instructions` steers every compaction, and `/compact <text>` adds text for that one. After a compaction inside a turn, the agent gets a message telling it to carry on. `agent.post_compaction_instructions` follows every compaction, for example "re-read plan.md".
+
+### A reply is never lost to compaction
+
+When the final reply of a turn is the response that crosses the threshold, the reply stays as it is: a parent waiting on a subagent gets the answer it asked for. The compaction runs at the start of the agent's next turn, before the new message reaches the model. The same check runs after a resume, so a session saved near the limit compacts before its first request. If that compaction fails, the turn fails, and the message it accepted joins the history, so the next turn tries again with it.
+
+Input the model has not answered yet, like that message, is never summarized. A compaction hands the strategy the history up to that input and puts the input back after the checkpoint, so the model answers it next. The same goes for a reply whose tool call has no result yet, like a question still waiting for you: the reply stays whole after the checkpoint, and the turn picks the call up again. When the model has answered nothing yet, there is nothing to compact and the history stays. Unanswered input stays whole even when it, with the system prompt and tools, is larger than the window. Then no compaction can make it fit, so the compaction fails and asks you to shorten that input (edit or rewind the message) or to switch to a model with a larger window.
+
+### Writing your own
+
+A strategy is a function registered by name. It succeeds by calling `agent:replace_history(ctx, messages)` once; raising, or returning without that call, keeps the history.
+
+```lua
+makima.compaction.register("keep_recent", function(agent, ctx, opts)
+  local history = assert(agent:history(ctx))
+  local recent = {}
+  for i = math.max(1, #history - 9), #history do
+    table.insert(recent, history[i])
+  end
+  assert(agent:replace_history(ctx, recent))
+end)
+```
+
+A third argument, `{ reserve = tokens }`, asks the host to compact while that much of the window is still free, for a strategy that needs room of its own. Select it with `agent.compaction_strategy = "keep_recent"`. The names `summary`, `instruct` and `auto` are reserved for the bundled plugin. Helpers and forks the strategy creates with `temporary = true` leave nothing in the session and close when the compaction ends. See [`makima.compaction`](/docs/lua-api/#makima-compaction) for the full contract.
 
 `MAKIMA_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
 

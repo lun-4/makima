@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,6 +62,16 @@ use serde_json::Value;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TEST_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
+/// Request fields a provider cache never keys on: the conversation ids.
+pub const ALLOWED_REQUEST_DIFFERENCES: &[&str] = &[INVOCATION_FIELD];
+pub const MIN_CACHED_PREFIX_RATIO: f64 = 0.90;
+pub const CACHE_FIXTURE_HISTORY_TOKENS: u32 = 20_000;
+pub const CACHE_FIXTURE_TOLERANCE: f64 = 0.10;
+const INVOCATION_FIELD: &str = "invocation";
+const MESSAGES_FIELD: &str = "messages";
+/// The fixed fields in the order a provider caches them; every other field
+/// but the messages follows them as one object.
+const CACHE_HEADER_FIELDS: [&str; 3] = ["tools", "system", "model"];
 
 pub async fn bounded<T>(future: impl Future<Output = T>) -> T {
     bounded_at("test operation", future).await
@@ -138,7 +148,7 @@ const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 pub fn normalized_history_epoch_state(state: &[StoredStateRecord]) -> Vec<StoredStateRecord> {
     let mut epochs = BTreeSet::new();
     for record in state {
-        if let StateChange::Compaction { epoch } = &record.change {
+        if let StateChange::Compaction { epoch, .. } = &record.change {
             epochs.insert(*epoch);
         }
     }
@@ -149,7 +159,7 @@ pub fn normalized_history_epoch_state(state: &[StoredStateRecord]) -> Vec<Stored
         .collect();
     let mut state = state.to_vec();
     for record in &mut state {
-        if let StateChange::Compaction { epoch } = &mut record.change {
+        if let StateChange::Compaction { epoch, .. } = &mut record.change {
             *epoch = epochs[epoch];
         }
     }
@@ -746,15 +756,29 @@ impl RestartHost {
     }
 
     pub fn crash_restart_host(self, state_dir: &Path) -> Self {
+        let published = self.capture_journal(state_dir);
+        self.restart_from(state_dir, published)
+    }
+
+    fn journal_path(&self, state_dir: &Path) -> PathBuf {
+        state_dir
+            .join(SESSIONS_DIR)
+            .join(format!("{}.jsonl", self.session.id))
+    }
+
+    pub fn capture_journal(&self, state_dir: &Path) -> Vec<u8> {
         smol::block_on(bounded_at(
             "crash restart capture durable prefix",
             self.manager.journal().flush(),
         ))
         .unwrap();
-        let path = state_dir
-            .join(SESSIONS_DIR)
-            .join(format!("{}.jsonl", self.session.id));
-        let published = std::fs::read(&path).unwrap();
+        std::fs::read(self.journal_path(state_dir)).unwrap()
+    }
+
+    /// Suspends this host and restarts from `published`, the journal bytes a
+    /// crash would have left on disk.
+    pub fn restart_from(self, state_dir: &Path, published: Vec<u8>) -> Self {
+        let path = self.journal_path(state_dir);
         let files = self.fs.files();
         let plugins = self.plugins.clone();
         let session_id = self.session.id;
@@ -926,4 +950,73 @@ pub fn install_command_root(host: &PluginHost, runner: CommandRunner) -> AgentMa
         .install_orchestration_services(Arc::new(services));
     host.wait_for_worker_barrier_for_test();
     manager
+}
+
+/// A raw request a Lua provider's `stream` received, as the provider cache
+/// sees it: a fixed header, then one `<length>:<json>\n` frame per message
+/// and nothing after the last one, so appending a message only appends bytes.
+pub fn cache_view(request: &Value) -> Vec<u8> {
+    let mut fields = request.as_object().expect("request is an object").clone();
+    for allowed in ALLOWED_REQUEST_DIFFERENCES {
+        fields.remove(*allowed);
+    }
+    let messages = fields
+        .remove(MESSAGES_FIELD)
+        .expect("request carries messages");
+    let mut header: Vec<Value> = CACHE_HEADER_FIELDS
+        .iter()
+        .map(|field| fields.remove(*field).unwrap_or(Value::Null))
+        .collect();
+    header.push(Value::Object(fields));
+    let mut view = serde_json::to_vec(&header).unwrap();
+    for message in messages.as_array().expect("messages are an array") {
+        let frame = serde_json::to_vec(message).unwrap();
+        view.extend_from_slice(format!("{}:", frame.len()).as_bytes());
+        view.extend_from_slice(&frame);
+        view.push(b'\n');
+    }
+    view
+}
+
+pub fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+/// The share of {request}'s view that {baseline}'s view already sent.
+pub fn cached_prefix_ratio(baseline: &[u8], request: &[u8]) -> f64 {
+    common_prefix_len(baseline, request) as f64 / request.len() as f64
+}
+
+/// Who sent a captured request: `(agent_id, operation_id)`.
+pub fn capture_identity(request: &Value) -> (String, String) {
+    let invocation = &request[INVOCATION_FIELD];
+    (
+        invocation["agent_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        invocation["operation_id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// The final attempt of each operation in {captures}, in the order the
+/// operations started. Transport retries of one operation share its id.
+pub fn final_attempts(captures: Vec<Value>) -> Vec<Value> {
+    let mut finals: Vec<Value> = Vec::new();
+    for capture in captures {
+        let identity = capture_identity(&capture);
+        let attempt = capture[INVOCATION_FIELD]["attempt"].as_u64();
+        match finals
+            .iter_mut()
+            .find(|kept| capture_identity(kept) == identity)
+        {
+            Some(kept) if kept[INVOCATION_FIELD]["attempt"].as_u64() < attempt => *kept = capture,
+            Some(_) => {}
+            None => finals.push(capture),
+        }
+    }
+    finals
 }

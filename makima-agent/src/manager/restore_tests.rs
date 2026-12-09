@@ -37,6 +37,7 @@ use super::{
     ReactivationError, ResidentAgent, ResidentInitialization, RetainedTurn, SubmitError,
     SubmitOptions, SubmitWhen, WakeError,
 };
+use crate::CompactionOutcome;
 use crate::{
     ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, ControlWork, History,
     HistorySnapshot, ModeDef, ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId,
@@ -762,7 +763,9 @@ impl ActorBackend for GatedCleanupBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -831,6 +834,7 @@ fn journal(records: &[StoredAgentRecord]) -> Arc<SessionJournal> {
         thinking: None,
         fast: true,
         workflow: false,
+        compaction: None,
         mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
         options: BTreeMap::new(),
     };
@@ -1124,7 +1128,9 @@ impl ActorBackend for ReportObservationBackend {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 
@@ -1735,6 +1741,7 @@ fn widened_restored_ceiling_fails_before_actor_or_journal_mutation(write: bool) 
         records[1].spec = Some(StoredAgentSpec {
             model: Default::default(),
             system: String::new(),
+            replace_system: false,
             tools: Vec::new(),
             audience: String::new(),
             mcp: false,
@@ -1744,6 +1751,7 @@ fn widened_restored_ceiling_fails_before_actor_or_journal_mutation(write: bool) 
             auto_deliver: false,
             inherit_provider: true,
             plugin: None,
+            fork: None,
             mode_ceiling: StoredModeCeiling {
                 restrict_write_to: write.then(|| "allowed".into()),
                 tools: (!write).then(|| vec!["read".into()]),

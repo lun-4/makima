@@ -126,7 +126,7 @@ pub(super) fn observe(
     Ok(Some(current))
 }
 
-pub(super) fn destination_template(lua: &Lua, agent: &LuaAgent) -> Result<AgentContext, String> {
+pub(crate) fn destination_template(lua: &Lua, agent: &LuaAgent) -> Result<AgentContext, String> {
     if let Some(template) =
         session_state(lua, agent.id).and_then(|state| state.template.get().cloned())
     {
@@ -330,6 +330,7 @@ mod tests {
                         let run_id = actor.reserve_presentation(actor.presentation_id());
                         actor
                             .push_compact(run_id, instructions)
+                            .map(drop)
                             .map_err(|error| error.to_string())
                     })
                 }),

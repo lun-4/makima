@@ -451,7 +451,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         Btw,
         "/btw",
         &[],
-        "Ask a quick question (no tools, no history pollution)",
+        "Ask a quick question (tools are never run, no history pollution)",
         raw true,
         Some("<question>"),
         AGENT,

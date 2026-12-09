@@ -22,6 +22,7 @@ pub mod ui_sink;
 #[cfg(test)]
 mod write_lock_regression;
 
+pub use api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
 pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
 pub use api::time::format_ago;

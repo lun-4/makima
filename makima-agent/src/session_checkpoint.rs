@@ -169,6 +169,7 @@ pub fn stored_agent_config(
         thinking: Some(config.thinking.into()),
         fast: config.fast,
         workflow: config.workflow,
+        compaction: config.compaction.clone(),
         mode: definition.stored_snapshot(&config.mode),
         options,
     })

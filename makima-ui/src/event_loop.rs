@@ -2646,6 +2646,7 @@ impl<'t> EventLoop<'t> {
                                 let run_id = actor.reserve_presentation(actor.presentation_id());
                                 actor
                                     .push_compact(run_id, instructions.clone())
+                                    .map(drop)
                                     .map_err(|error| {
                                         CommandError::Producer(Arc::from(error.to_string()))
                                     })
@@ -4390,6 +4391,7 @@ impl<'t> EventLoop<'t> {
                         let run_id = actor.reserve_presentation(actor.presentation_id());
                         actor
                             .push_compact(run_id, instructions)
+                            .map(drop)
                             .map_err(|error| error.to_string())
                     });
                 if let Err(error) = result {
@@ -5824,6 +5826,7 @@ mod tests {
     }
     use crate::selection::SelectionZone;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use makima_agent::CompactionOutcome;
     use makima_agent::session_options::{
         SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner, SessionOptionValue,
         SessionOptionsSnapshot, YOLO_OPTION_ID,
@@ -5980,7 +5983,9 @@ end })
             _: TurnContext,
             _: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::CompactDone })
+            Box::pin(async {
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+            })
         }
     }
 
@@ -6173,6 +6178,7 @@ end })
                         StoredAgentSpec {
                             model: Default::default(),
                             system: String::new(),
+                            replace_system: false,
                             tools: Vec::new(),
                             audience: ToolAudience::MAIN.name().unwrap().into(),
                             mcp: false,
@@ -6186,6 +6192,7 @@ end })
                                 tools: None,
                             },
                             plugin: None,
+                            fork: None,
                         },
                         Ok(()),
                     )
@@ -11738,6 +11745,7 @@ end })
         assert_eq!(runtime.app.state.projection.cwd(), stored.cwd);
         let loaded = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
         stored.options = runtime.coordinator.read().options().config_values();
+        stored.compaction = Some(makima_config::DEFAULT_COMPACTION_STRATEGY.into());
         assert_eq!(
             loaded.latest_state().unwrap().scopes[&Some(root)]
                 .config
@@ -12481,6 +12489,7 @@ end })
                 record.spec = Some(StoredAgentSpec {
                     model: Default::default(),
                     system: String::new(),
+                    replace_system: false,
                     tools: Vec::new(),
                     audience: ToolAudience::MAIN.name().unwrap().into(),
                     mcp: false,
@@ -12494,6 +12503,7 @@ end })
                         tools: None,
                     },
                     plugin: Some(PLUGIN.into()),
+                    fork: None,
                 });
                 session.push_agent_revision(seq, record);
                 session.push_state(StoredStateRecord {
@@ -13245,6 +13255,126 @@ end })
             assert!(focused_items.iter().any(|spec| spec == ALLOWED));
             assert!(!focused_items.iter().any(|spec| spec == EXCLUDED));
         });
+    }
+
+    struct ReplyProvider;
+
+    impl Provider for ReplyProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _model: &'a Model,
+            _messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a serde_json::Value,
+            _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
+            _opts: makima_providers::RequestOptions,
+            _session_id: Option<&'a SessionRef>,
+            _invocation: &'a Invocation,
+            _delivery: RequestDelivery,
+        ) -> makima_providers::provider::BoxFuture<
+            'a,
+            Result<makima_providers::StreamResponse, makima_providers::AgentError>,
+        > {
+            Box::pin(async {
+                Ok(makima_providers::StreamResponse {
+                    message: Message {
+                        role: makima_providers::Role::Assistant,
+                        content: vec![makima_providers::ContentBlock::Text {
+                            text: "child reply".into(),
+                        }],
+                        ..Default::default()
+                    },
+                    usage: TokenUsage::default(),
+                    stop_reason: Some(makima_providers::StopReason::EndTurn),
+                })
+            })
+        }
+    }
+
+    /// Both children run a turn; the durable one, started after the temporary
+    /// one settled, gets its chat through the same event stream, so the
+    /// temporary child had its chance to create one.
+    #[test]
+    fn temporary_child_creates_no_chat() {
+        with_event_loop_runtime(
+            |harness| {
+                let session = harness.session();
+                harness
+                    .ctx
+                    .as_mut()
+                    .unwrap()
+                    .spawn_runtime_with_provider(
+                        session,
+                        Some(PreparedProvider {
+                            model: crate::components::test_model(),
+                            provider: Arc::new(ReplyProvider),
+                        }),
+                    )
+                    .unwrap()
+            },
+            |event_loop| {
+                let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
+                let app = &mut event_loop.sessions[0].app;
+                app.command_target = command_runtime.bind_target();
+                app.command_runtime = Arc::clone(&command_runtime);
+                let host = makima_lua::PluginHost::with_command_registry(
+                    Arc::clone(makima_agent::tools::ToolRegistry::global_arc()),
+                    command_runtime.registry.clone(),
+                    false,
+                    makima_lua::ui_sink::HostUi::Frontend,
+                )
+                .unwrap();
+                host.event_handle()
+                    .install_orchestration_services(event_loop.orchestration.clone());
+                host.load_source(
+                    "temporary_child_chat",
+                    r#"
+                makima.api.register_command({
+                    name = "/spawn-temporary-child", tui_only = false,
+                    handler = function(_, ctx)
+                        local temporary = assert(makima.agent.spawn(ctx, {
+                            inherit_provider = true, tools = {}, temporary = true,
+                        }))
+                        assert(assert(temporary:send(ctx, "run", { when = "idle" })):wait(ctx))
+                        local shown = assert(makima.agent.spawn(ctx, {
+                            inherit_provider = true, tools = {}, show = false,
+                        }))
+                        assert(shown:send(ctx, "run", { when = "idle" }))
+                        makima.ui.flash(temporary:id() .. " " .. shown:id())
+                    end,
+                })
+                "#,
+                )
+                .unwrap();
+                event_loop.sync_orchestration();
+                let chats = event_loop.sessions[0].app.chats.len();
+                smol::block_on(command_runtime.registry.dispatch_input(
+                    &event_loop.sessions[0].app.command_target,
+                    "/spawn-temporary-child".into(),
+                ));
+                let UiAction::Flash(ids) = host
+                    .ui_action_rx()
+                    .recv_timeout(SESSION_OP_TIMEOUT)
+                    .unwrap()
+                else {
+                    panic!("expected the spawned ids");
+                };
+                let (temporary, shown) = ids.split_once(' ').unwrap();
+                let (temporary, shown) = (
+                    temporary.parse::<AgentId>().unwrap(),
+                    shown.parse::<AgentId>().unwrap(),
+                );
+                pump_until(event_loop, |event_loop| {
+                    event_loop.sessions[0]
+                        .app
+                        .agent_chat_index
+                        .contains_key(&shown)
+                });
+                let app = &event_loop.sessions[0].app;
+                assert!(!app.agent_chat_index.contains_key(&temporary));
+                assert_eq!(app.chats.len(), chats + 1);
+            },
+        );
     }
 
     #[test]

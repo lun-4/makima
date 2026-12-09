@@ -1,4 +1,6 @@
-use makima_agent::{EffectiveAgentConfig, TurnOrigin, TurnOutcome, TurnProvenance, TurnResult};
+use makima_agent::{
+    EffectiveAgentConfig, TurnFailureKind, TurnOrigin, TurnOutcome, TurnProvenance, TurnResult,
+};
 use makima_providers::{CompleteModelSelection, RequestOptions};
 use mlua::{Lua, Table, Value as LuaValue};
 use serde_json::{Value as JsonValue, json};
@@ -7,6 +9,7 @@ use crate::api::util::convert::json_to_lua;
 
 const SELECTION_NOT_TABLE: &str = "selection projection is not a table";
 const TURN_RESULT_NOT_TABLE: &str = "turn result projection is not a table";
+const CANCELLED_ERROR_KIND: &str = "cancelled";
 
 fn expect_table(value: LuaValue, error: &'static str) -> mlua::Result<Table> {
     match value {
@@ -52,6 +55,21 @@ pub(crate) fn origin_json(origin: &TurnProvenance) -> JsonValue {
     })
 }
 
+fn error_kind(kind: TurnFailureKind) -> &'static str {
+    match kind {
+        TurnFailureKind::ContextOverflow => "context_overflow",
+        TurnFailureKind::Aborted => "aborted",
+        TurnFailureKind::Provider | TurnFailureKind::Authentication | TurnFailureKind::Timeout => {
+            "provider"
+        }
+        TurnFailureKind::Tool => "tool",
+        TurnFailureKind::Compaction => "compaction",
+        TurnFailureKind::Transport
+        | TurnFailureKind::InvalidResponse
+        | TurnFailureKind::Internal => "internal",
+    }
+}
+
 pub(crate) fn result_json(result: &TurnResult) -> JsonValue {
     let outcome = &result.outcome;
     let usage = outcome.usage();
@@ -67,14 +85,21 @@ pub(crate) fn result_json(result: &TurnResult) -> JsonValue {
         "output_tokens": usage.output,
     });
     let status = match outcome {
-        TurnOutcome::Completed { .. } => "completed",
+        TurnOutcome::Completed { reason, .. } => {
+            value["reason"] = reason.to_string().into();
+            "completed"
+        }
         TurnOutcome::Failed { failure, .. } => {
-            value["error"] = failure.diagnostic.clone().into();
+            value["error"] = json!({
+                "kind": error_kind(failure.kind),
+                "message": failure.diagnostic,
+            });
             value["user_message"] = failure.user_message.clone().into();
             value["retryable"] = failure.retryable.into();
             "failed"
         }
         TurnOutcome::Cancelled { reason, .. } => {
+            value["error"] = json!({ "kind": CANCELLED_ERROR_KIND });
             value["cancellation_reason"] = reason.to_string().into();
             "cancelled"
         }

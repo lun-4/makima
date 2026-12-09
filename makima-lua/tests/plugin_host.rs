@@ -36,8 +36,8 @@ use makima_lua::agent_errors::{
 };
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command};
 use makima_lua::{
-    MAX_INFLIGHT_TOOLS, PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP,
-    WinCommand, WinEvent,
+    MAX_INFLIGHT_TOOLS, PluginError, PluginHost, RESERVED_STRATEGY_ERROR, SessionRequest, UiAction,
+    WARM_TOOL_CAP, WinCommand, WinEvent,
 };
 use makima_providers::Model;
 use makima_storage::id::{MakimaId, SessionRef};
@@ -50,6 +50,10 @@ use smol::future::{block_on, or, zip};
 mod common;
 
 const USAGE_TOOL_NAME: &str = "usage_child";
+const STRATEGY_PLUGIN: &str = "pr_strategies";
+const STRATEGY_PROBE: &str = "pr_strategy_probe";
+const BUNDLED_STRATEGY_PLUGIN: &str = "lib";
+const STRATEGY_OWNED_ERROR: &str = "already registered by plugin";
 const USAGE_VALUE: &str = "12.3k↑ 456↓ $0.123";
 const USAGE_OUTPUT: &str = "usage_done";
 const QUESTION_ANSWERS: &str = r#"{"answers":[["a"],["x","y"]]}"#;
@@ -2835,6 +2839,7 @@ fn setup_all_sections_at_once() {
                     max_output_lines = 9000,
                     compaction_instructions = "Note plan.md",
                     post_compaction_instructions = "Re-read plan.md",
+                    compaction_strategy = "instruct",
                 },
                 provider = { default_model = "anthropic/claude-opus-4-6" },
                 storage = { max_log_files = 3 },
@@ -2863,6 +2868,7 @@ fn setup_all_sections_at_once() {
         raw.agent.post_compaction_instructions.as_deref(),
         Some("Re-read plan.md")
     );
+    assert_eq!(raw.agent.compaction_strategy.as_deref(), Some("instruct"));
     assert_eq!(
         raw.provider.default_model.as_deref(),
         Some("anthropic/claude-opus-4-6")
@@ -8316,4 +8322,51 @@ fn bash_large_output_offloads_into_in_memory_store() {
         String::from_utf8(files[0].1.clone()).unwrap(),
         expected.trim_end()
     );
+}
+
+#[test]
+fn compaction_strategies_reserve_names_and_follow_plugin_generations() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let probe = |check: &str| host.load_source(STRATEGY_PROBE, check);
+    let reserved = host
+        .load_source(
+            STRATEGY_PLUGIN,
+            r#"makima.compaction.register("summary", function() end)"#,
+        )
+        .unwrap_err();
+    assert!(
+        reserved.to_string().contains(RESERVED_STRATEGY_ERROR),
+        "{reserved}"
+    );
+    host.load_source(
+        BUNDLED_STRATEGY_PLUGIN,
+        r#"makima.compaction.register("summary", function() return "bundled" end)"#,
+    )
+    .unwrap();
+    host.load_source(
+        STRATEGY_PLUGIN,
+        r#"makima.compaction.register("pr_first", function() end)"#,
+    )
+    .unwrap();
+    probe(
+        r#"
+        assert(makima.compaction.get("summary")() == "bundled")
+        assert(makima.compaction.get("pr_first") and not makima.compaction.get("pr_second"))
+    "#,
+    )
+    .unwrap();
+    let owned = probe(r#"makima.compaction.register("pr_first", function() end)"#).unwrap_err();
+    assert!(owned.to_string().contains(STRATEGY_OWNED_ERROR), "{owned}");
+    host.load_source(
+        STRATEGY_PLUGIN,
+        r#"makima.compaction.register("pr_second", function() end)"#,
+    )
+    .unwrap();
+    probe(
+        r#"assert(not makima.compaction.get("pr_first") and makima.compaction.get("pr_second"))"#,
+    )
+    .unwrap();
+    host.unload(STRATEGY_PLUGIN).unwrap();
+    probe(r#"assert(not makima.compaction.get("pr_second") and makima.compaction.get("summary"))"#)
+        .unwrap();
 }

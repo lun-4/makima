@@ -50,7 +50,8 @@ impl EffectiveAgentConfig {
             mode,
         )
         .with_mode_def(Some(definition))
-        .with_context(AgentContextSnapshot::new(cwd)))
+        .with_context(AgentContextSnapshot::new(cwd))
+        .with_compaction(stored.compaction.clone()))
     }
 }
 
@@ -126,6 +127,8 @@ pub struct ConfigPatch {
     pub toggle_thinking: bool,
     pub fast: Option<bool>,
     pub workflow: Option<bool>,
+    /// `None` keeps the strategy, `Some(None)` clears it to the configured default.
+    pub compaction: Option<Option<String>>,
 }
 
 impl ConfigPatch {
@@ -318,6 +321,9 @@ impl ConfigChange {
         if let Some(workflow) = patch.workflow {
             config.settings.workflow = workflow;
         }
+        if let Some(compaction) = patch.compaction {
+            config.compaction = compaction;
+        }
         Ok(config)
     }
 }
@@ -353,6 +359,7 @@ pub(super) fn equivalent(left: &EffectiveAgentConfig, right: &EffectiveAgentConf
         && same_model(&left.model, &right.model)
         && left.fast == right.fast
         && left.workflow == right.workflow
+        && left.compaction == right.compaction
         && left.thinking == right.thinking
         && left.mode == right.mode
         && left.mode_def == right.mode_def
@@ -369,6 +376,8 @@ mod context_tests {
     use crate::modes::{ModeDef, ModeId};
     use makima_storage::session_state::StoredModeCeiling;
     use test_case::test_case;
+
+    const SAVED_STRATEGY: &str = "instruct";
 
     #[test_case(None; "unrestricted_tools")]
     #[test_case(Some(Vec::new()); "no_tools")]
@@ -584,8 +593,21 @@ mod context_tests {
         let cwd = std::env::temp_dir().join("saved");
         let original = EffectiveAgentConfig::new(policy(true), mode.clone())
             .with_context(AgentContextSnapshot::new(cwd.clone()))
-            .with_mode_def(Some(definition.clone()));
+            .with_mode_def(Some(definition.clone()))
+            .with_compaction(Some(SAVED_STRATEGY.into()));
         let mut stored = stored_agent_config(&original, BTreeMap::new()).unwrap();
+        let mut legacy = serde_json::to_value(&stored).unwrap();
+        assert_eq!(legacy["compaction"], SAVED_STRATEGY);
+        legacy.as_object_mut().unwrap().remove("compaction");
+        let legacy: makima_storage::session_state::StoredAgentConfig =
+            serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.compaction, None);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("compaction")
+                .is_none()
+        );
         stored.thinking = Some(ThinkingConfig::Effort(Effort::High).into());
         stored.workflow = true;
         let mut model = original.model.clone();
@@ -620,8 +642,28 @@ mod context_tests {
             }
         );
         assert!(restored.workflow);
+        assert_eq!(restored.compaction.as_deref(), Some(SAVED_STRATEGY));
         assert_eq!(restored.mode, mode);
         assert_eq!(restored.mode_def, Some(definition));
+    }
+
+    #[test_case(None, Some(SAVED_STRATEGY); "unchanged")]
+    #[test_case(Some(None), None; "cleared")]
+    #[test_case(Some(Some("auto")), Some("auto"); "replaced")]
+    fn compaction_strategy_patch_is_tri_state(patch: Option<Option<&str>>, expected: Option<&str>) {
+        use super::{ConfigPatch, equivalent};
+
+        let current =
+            EffectiveAgentConfig::new(crate::actor::tests::policy(false), AgentMode::Build)
+                .with_compaction(Some(SAVED_STRATEGY.into()));
+        let next = ConfigChange::Patch(ConfigPatch {
+            compaction: patch.map(|name| name.map(str::to_owned)),
+            ..Default::default()
+        })
+        .apply(&current)
+        .unwrap();
+        assert_eq!(next.compaction.as_deref(), expected);
+        assert_eq!(equivalent(&current, &next), patch.is_none());
     }
 
     #[test]

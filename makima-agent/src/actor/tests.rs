@@ -34,8 +34,9 @@ use super::types::{
 };
 use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
-    CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance,
+    CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance, run_correlation,
 };
+use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::journal::{JournalError, SessionJournal};
 use crate::test_util::poll_until;
 use crate::tools::DescriptionContext;
@@ -47,7 +48,7 @@ use crate::types::{
     AgentId, DoneReason, Envelope, EventSender, TurnCancellationReason, TurnFailure,
     TurnFailureKind, TurnId, TurnOutcome,
 };
-use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, SharedMessages};
+use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, RunLedger, SharedMessages};
 use std::borrow::Cow;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -55,6 +56,15 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
 const COMPACTED: &str = "compacted summary";
+const COMPACT_FAILURE: &str = "scripted compaction failure";
+const BILLED_COMPACTION_COST: f64 = 0.25;
+const COMPACTED_CONTEXT: u32 = 42;
+const COMPACT_USAGE: TokenUsage = TokenUsage {
+    input: 11,
+    output: 5,
+    cache_read: 0,
+    cache_creation: 0,
+};
 const SETUP_ERROR: &str = "configuration unavailable";
 const BILLED_COST: f64 = 0.007;
 const BILLED_LIST_COST: f64 = 0.009;
@@ -110,6 +120,9 @@ struct ScriptedState {
     /// `Some(replaces)` makes a turn extract a queued compact after its gate
     /// and, when `replaces`, compact the history for it.
     interrupt_compaction: Mutex<Option<bool>>,
+    /// The extracted compact waits for its own cancellation instead of
+    /// compacting, and reports it was extracted.
+    interrupt_awaits_cancel: Mutex<Option<flume::Sender<()>>>,
     compact_policies: Mutex<Vec<(Option<bool>, u64)>>,
     compact_modes: Mutex<Vec<Option<AgentMode>>>,
     entered: AtomicU32,
@@ -133,6 +146,9 @@ pub(super) struct ScriptedBackend {
     terminal_checkpoint: Option<super::TerminalCheckpoint>,
     persist_turn_results: bool,
     hold_input: bool,
+    /// Takes the turn's initial submission as `Agent::run` does when it
+    /// takes the turn's input.
+    takes_input: bool,
 }
 
 struct Gate {
@@ -180,6 +196,7 @@ impl ScriptedBackend {
             terminal_checkpoint: None,
             persist_turn_results: true,
             hold_input: false,
+            takes_input: false,
         }
     }
 
@@ -508,7 +525,7 @@ fn controls_reject_inactive_incarnations_before_mutation(control: bool, replaced
         let error = if control {
             actor.push_control(CORRELATION.into(), CORRELATION.into(), None)
         } else {
-            actor.push_compact(before, None)
+            actor.push_compact(before, None).map(drop)
         }
         .unwrap_err();
         assert!(matches!(error, ActorError::WorkAdmission(_)));
@@ -712,6 +729,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
                 delivery_seen: vec![seen_turn],
                 usage: TokenUsage::default(),
                 generation: GENERATION,
+                measurement: None,
             },
             None,
             Box::new(backend),
@@ -889,6 +907,11 @@ impl ActorBackend for ScriptedBackend {
                     .as_ref()
                     .is_some_and(|snapshot| snapshot.bindings.get("queued_tool").is_some()),
             ));
+            if self.takes_input
+                && let Some(inbox) = &context.inbox
+            {
+                inbox.take_initial_submission();
+            }
             self.state.entered.fetch_add(1, Ordering::SeqCst);
             for message in input.preamble {
                 history.push(message).await.unwrap();
@@ -902,14 +925,36 @@ impl ActorBackend for ScriptedBackend {
             }
             let interrupt_compaction = *self.state.interrupt_compaction.lock().unwrap();
             if let Some(replaces) = interrupt_compaction
-                && let Some(crate::ExtractedCommand::Compact(_)) =
+                && let Some(crate::ExtractedCommand::Compact { op, cancel, .. }) =
                     context.interrupt.as_ref().and_then(|source| source.poll())
                 && replaces
             {
-                history
-                    .replace_compacted(vec![Message::user(COMPACTED.into())])
-                    .await
-                    .unwrap();
+                let awaits_cancel = self.state.interrupt_awaits_cancel.lock().unwrap().take();
+                let outcome = match (awaits_cancel, cancel) {
+                    (Some(extracted), Some(cancel)) => {
+                        extracted.send(()).unwrap();
+                        cancel.cancelled().await;
+                        CompactionOutcome::Cancelled
+                    }
+                    _ => {
+                        history
+                            .replace_compacted(vec![Message::user(COMPACTED.into())])
+                            .await
+                            .unwrap();
+                        CompactionOutcome::Completed { context_size: 0 }
+                    }
+                };
+                if let Some(compactions) = &context.compactions {
+                    compactions
+                        .settle(
+                            op,
+                            CompactionReport::unrun(outcome),
+                            false,
+                            &EventSender::new(flume::unbounded().0),
+                            &RunLedger::default(),
+                        )
+                        .await;
+                }
             }
             if let Some(inbox) = &context.inbox {
                 let mut batch = history.input_batch().await;
@@ -995,9 +1040,18 @@ impl ActorBackend for ScriptedBackend {
                 return BackendResult::ControlFailed;
             }
             if self.state.compact_fails.load(Ordering::SeqCst) {
-                BackendResult::ControlFailed
+                let usage = Arc::new(RunLedger::default());
+                usage.add(COMPACT_USAGE, None, None);
+                BackendResult::Compacted(
+                    CompactionReport {
+                        outcome: CompactionOutcome::failed(COMPACT_FAILURE),
+                        usage,
+                        summary: None,
+                    },
+                    None,
+                )
             } else {
-                BackendResult::CompactDone
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
             }
         })
     }
@@ -1104,7 +1158,7 @@ impl ActorBackend for CancellableBackend {
                 .push(Message::user("compact".to_owned()))
                 .await
                 .unwrap();
-            BackendResult::CompactDone
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
         })
     }
 }
@@ -2781,24 +2835,136 @@ fn compact_keeps_admitted_policy() {
     });
 }
 
-/// An idle compaction is no turn, so it reports how it ended on its own,
-/// a failure included, for every frontend's plugins to hear.
-#[test_case::test_case(false, CompactionStatus::Completed; "completed")]
-#[test_case::test_case(true, CompactionStatus::Failed; "failed")]
-fn idle_compaction_reports_how_it_ended(fails: bool, expected: CompactionStatus) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactPath {
+    IdleCompleted,
+    IdleFailed,
+    EarlyCancel,
+    Drain,
+    Removal,
+    Precancel,
+    Extraction,
+    ExtractionCancelled,
+}
+
+/// Every way a queued compaction ends settles it exactly once: one
+/// `CompactionDone` with the status its handle resolves to, a completed one
+/// only after its replacement is published, and a failed one's spend charged
+/// once to the actor.
+#[test_case::test_case(CompactPath::IdleCompleted, CompactionStatus::Completed; "idle")]
+#[test_case::test_case(CompactPath::IdleFailed, CompactionStatus::Failed; "failed_compaction_usage_rolled_up_once")]
+#[test_case::test_case(CompactPath::EarlyCancel, CompactionStatus::Cancelled; "early_cancel")]
+#[test_case::test_case(CompactPath::Drain, CompactionStatus::Cancelled; "drain")]
+#[test_case::test_case(CompactPath::Removal, CompactionStatus::Cancelled; "removal")]
+#[test_case::test_case(CompactPath::Precancel, CompactionStatus::Cancelled; "precancel")]
+#[test_case::test_case(CompactPath::Extraction, CompactionStatus::Completed; "extraction")]
+#[test_case::test_case(CompactPath::ExtractionCancelled, CompactionStatus::Cancelled; "extracted_compact_cancels_alone")]
+fn compaction_done_emitted_once_per_path(path: CompactPath, expected: CompactionStatus) {
+    const RUN: u64 = 1;
+    const RUNNING: &str = "running";
     smol::block_on(async {
-        let backend = ScriptedBackend::new();
-        backend.state.compact_fails.store(fails, Ordering::SeqCst);
-        let (handle, task) = spawn(backend);
-        let events = handle.subscribe_events();
-        handle.push_compact(1, None).unwrap();
-        let status = loop {
-            if let ActorEvent::CompactionEnd(status) = events.recv_async().await.unwrap() {
-                break status;
-            }
+        let gate = Gate::new();
+        let busy = matches!(
+            path,
+            CompactPath::Drain
+                | CompactPath::Removal
+                | CompactPath::Extraction
+                | CompactPath::ExtractionCancelled
+        );
+        let backend = if busy {
+            ScriptedBackend::gated(Arc::clone(&gate))
+        } else {
+            ScriptedBackend::new()
         };
-        assert_eq!(status, expected);
-        handle.shutdown();
+        backend.state.compact_replaces.store(true, Ordering::SeqCst);
+        backend
+            .state
+            .compact_fails
+            .store(path == CompactPath::IdleFailed, Ordering::SeqCst);
+        *backend.state.interrupt_compaction.lock().unwrap() = matches!(
+            path,
+            CompactPath::Extraction | CompactPath::ExtractionCancelled
+        )
+        .then_some(true);
+        let (extracted, was_extracted) = flume::bounded(1);
+        if path == CompactPath::ExtractionCancelled {
+            *backend.state.interrupt_awaits_cancel.lock().unwrap() = Some(extracted);
+        }
+        let (actor, task) = spawn(backend);
+        let events = actor.subscribe_events();
+        let running = busy.then(|| {
+            actor
+                .admit_turn(input(RUNNING), None, RUNNING.into())
+                .unwrap()
+        });
+        if busy {
+            until(|| turn_popped(&actor)).await;
+        }
+        if path == CompactPath::Precancel {
+            actor.cancel_correlation(&run_correlation(RUN), TurnCancellationReason::User);
+        }
+        let paused = (path == CompactPath::EarlyCancel).then(|| actor.pause_after_next_pop());
+        let handle = actor.push_compact(RUN, None).unwrap();
+        match path {
+            CompactPath::EarlyCancel => {
+                let (popped, release) = paused.unwrap();
+                popped.recv_async().await.unwrap();
+                actor.cancel_existing();
+                release.send(()).unwrap();
+            }
+            CompactPath::Drain => actor.cancel_existing(),
+            CompactPath::Removal => {
+                assert!(
+                    actor
+                        .remove_pending_compact(handle.operation_id())
+                        .is_some()
+                );
+            }
+            CompactPath::Extraction => gate.open(),
+            CompactPath::ExtractionCancelled => {
+                gate.open();
+                was_extracted.recv_async().await.unwrap();
+                actor.cancel_compaction(&handle);
+            }
+            _ => {}
+        }
+        let outcome = handle.wait().await;
+        assert_eq!(outcome.status(), expected);
+        if expected == CompactionStatus::Completed {
+            assert_eq!(
+                actor
+                    .committed_history()
+                    .last()
+                    .unwrap()
+                    .first_text_content(),
+                Some(COMPACTED)
+            );
+        }
+        gate.open();
+        if let Some(running) = running {
+            let outcome = running.wait().await;
+            if path == CompactPath::ExtractionCancelled {
+                assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            }
+        }
+        actor.runtime_barrier().await.unwrap();
+        let settled: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                ActorEvent::CompactionDone { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settled, [expected]);
+        if !busy {
+            let spent = if path == CompactPath::IdleFailed {
+                COMPACT_USAGE
+            } else {
+                TokenUsage::default()
+            };
+            assert_eq!(actor.snapshot().cumulative_usage, spent);
+        }
+        actor.shutdown();
         task.await;
     });
 }
@@ -2819,7 +2985,7 @@ fn cancel_existing_catches_compact_between_pop_and_backend_entry() {
         until(|| handle.snapshot().queued == 0).await;
         assert_eq!(state.compacts.load(Ordering::SeqCst), 0);
         let ended = loop {
-            if let ActorEvent::CompactionEnd(status) = events.recv_async().await.unwrap() {
+            if let ActorEvent::CompactionDone { status, .. } = events.recv_async().await.unwrap() {
                 break status;
             }
         };
@@ -4990,7 +5156,10 @@ fn close_cut_wins_over_completed_backend_with_joined_input(shutdown: bool) {
         const FIRST: &str = "initial task";
         const JOINED: &str = "joined instruction";
         let gate = Gate::new();
-        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let backend = ScriptedBackend {
+            takes_input: true,
+            ..ScriptedBackend::gated(Arc::clone(&gate))
+        };
         let state = Arc::clone(&backend.state);
         let (actor, task) = spawn(backend);
         let first = actor
@@ -5033,13 +5202,381 @@ fn close_cut_wins_over_completed_backend_with_joined_input(shutdown: bool) {
     });
 }
 
+/// A compaction still queued when the close cut lands reports its
+/// settlement before `Close`, even when the active turn finishes between
+/// the cut and the drain of the runner queue.
+#[test]
+fn close_reports_queued_compaction_before_close() {
+    smol::block_on(async {
+        const FIRST: &str = "initial task";
+        let gate = Gate::new();
+        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let state = Arc::clone(&backend.state);
+        let (actor, task) = spawn(backend);
+        let events = actor.subscribe_events();
+        let first = actor
+            .submit(input(FIRST), None, FIRST.into(), Default::default())
+            .unwrap();
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        let compaction = actor.push_compact(1, None).unwrap();
+        let (captured, cut) = flume::bounded(1);
+        let (release, released) = flume::bounded(1);
+        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        let closing = actor.clone();
+        let thread = std::thread::spawn(move || closing.close());
+        cut.recv_async().await.unwrap();
+        gate.open();
+        first.wait().await;
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        task.await;
+        assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
+        let order: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                ActorEvent::CompactionDone { .. } => Some(false),
+                ActorEvent::Close { .. } => Some(true),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, [false, true]);
+    });
+}
+
+/// A compaction report with {BILLED_COMPACTION_COST} of spend.
+fn billed_compaction() -> CompactionReport {
+    let usage = Arc::new(RunLedger::default());
+    usage.add(TokenUsage::default(), Some(BILLED_COMPACTION_COST), None);
+    CompactionReport {
+        outcome: CompactionOutcome::Completed {
+            context_size: COMPACTED_CONTEXT,
+        },
+        usage,
+        summary: None,
+    }
+}
+
+/// Completes each compaction with [`billed_compaction`], reporting on its
+/// own stream: standalone, or taken over by a turn once the gate opens.
+struct BilledCompactionBackend(EventSender, Arc<Gate>);
+
+impl ActorBackend for BilledCompactionBackend {
+    fn run_turn<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        context: TurnContext,
+        _: AgentInput,
+        _: WorkKind,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            self.1.wait().await;
+            if let Some(crate::ExtractedCommand::Compact { op, .. }) =
+                context.interrupt.as_ref().and_then(|source| source.poll())
+                && let Some(compactions) = &context.compactions
+            {
+                compactions
+                    .settle(
+                        op,
+                        billed_compaction(),
+                        false,
+                        &self.0,
+                        &RunLedger::default(),
+                    )
+                    .await;
+            }
+            default_completed(&context)
+        })
+    }
+
+    fn run_control<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        _: TurnContext,
+        _: &'a ControlWork,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async { BackendResult::ControlDone })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        _: TurnContext,
+        _: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async { BackendResult::Compacted(billed_compaction(), None) })
+    }
+
+    fn context_event_sender(&self) -> Option<EventSender> {
+        Some(self.0.clone())
+    }
+}
+
+/// Neither a compaction's own requests nor its helpers' reach a
+/// `TurnComplete` a frontend sees, so its `CompactionDone` carries its
+/// spend, standalone or inside a turn, with the compacted context size.
+#[test_case(false ; "standalone")]
+#[test_case(true ; "in_turn")]
+fn compaction_reports_its_spend(in_turn: bool) {
+    smol::block_on(async {
+        let (events, received) = flume::unbounded();
+        let gate = Gate::new();
+        let (actor, task) = spawn(BilledCompactionBackend(
+            EventSender::new(events),
+            Arc::clone(&gate),
+        ));
+        let turn = in_turn.then(|| {
+            actor
+                .admit_turn(input("busy"), None, "busy".into())
+                .unwrap()
+        });
+        let compaction = actor.push_compact(1, None).unwrap();
+        gate.open();
+        compaction.wait().await;
+        if let Some(turn) = turn {
+            turn.wait().await;
+        }
+        let done = received
+            .try_iter()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::CompactionDone {
+                    context_size, cost, ..
+                } => Some((context_size, cost)),
+                _ => None,
+            });
+        assert_eq!(
+            done,
+            Some((Some(COMPACTED_CONTEXT), Some(BILLED_COMPACTION_COST)))
+        );
+        actor.close();
+        task.await;
+    });
+}
+
+/// Compacts at the start of its turn, adds the turn's input, then holds
+/// the turn at its gate.
+struct CompactingTurn(Arc<Gate>);
+
+impl ActorBackend for CompactingTurn {
+    fn run_turn<'a>(
+        &'a mut self,
+        mut history: super::ActorHistory<'a>,
+        context: TurnContext,
+        input: AgentInput,
+        _: WorkKind,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move {
+            history
+                .replace_compacted(vec![Message::user(COMPACTED.into())])
+                .await
+                .unwrap();
+            history.push(Message::user(input.message)).await.unwrap();
+            self.0.wait().await;
+            default_completed(&context)
+        })
+    }
+
+    fn run_control<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        _: TurnContext,
+        _: &'a ControlWork,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async { BackendResult::ControlDone })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        _: TurnContext,
+        _: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
+    }
+}
+
+/// A reader outside a running turn sees only what was committed before
+/// the turn started, also after the turn compacted the history.
+#[test]
+fn outside_history_stays_committed_after_the_turn_compacts() {
+    smol::block_on(async {
+        const COMMITTED: &str = "committed before the turn";
+        const PROMPT: &str = "the running turn's input";
+        let gate = Gate::new();
+        let (actor, task) = AgentActorHandle::spawn(
+            AgentId::generate(),
+            vec![Message::user(COMMITTED.into())],
+            None,
+            Box::new(CompactingTurn(Arc::clone(&gate))),
+        );
+        let turn = actor
+            .admit_turn(input(PROMPT), None, PROMPT.into())
+            .unwrap();
+        until(|| {
+            actor
+                .full_history(true)
+                .iter()
+                .any(|message| message.first_text_content() == Some(PROMPT))
+        })
+        .await;
+        let outside: Vec<_> = actor
+            .full_history(false)
+            .iter()
+            .map(|message| message.first_text_content().map(str::to_owned))
+            .collect();
+        assert_eq!(outside, [Some(COMMITTED.to_owned())]);
+        gate.open();
+        turn.wait().await;
+        actor.close();
+        task.await;
+    });
+}
+
+/// Reports, as `fast`, the policy request assembly and the standalone
+/// compaction each got.
+struct PolicyProbe {
+    seen: flume::Sender<bool>,
+}
+
+impl ActorBackend for PolicyProbe {
+    fn run_turn<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        context: TurnContext,
+        _: AgentInput,
+        _: WorkKind,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async move { default_completed(&context) })
+    }
+
+    fn run_control<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        _: TurnContext,
+        _: &'a ControlWork,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        Box::pin(async { BackendResult::ControlDone })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: super::ActorHistory<'a>,
+        context: TurnContext,
+        _: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
+        let _ = self
+            .seen
+            .send(context.policy.is_some_and(|policy| policy.settings.fast));
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
+    }
+
+    fn request_assembler(&self) -> Option<crate::agent::request_inputs::RequestAssembler> {
+        let seen = self.seen.clone();
+        Some(Arc::new(move |assembly| {
+            let _ = seen.send(assembly.policy.settings.fast);
+            Box::pin(async { Err(makima_providers::AgentError::Cancelled) })
+        }))
+    }
+
+    fn admission_preparation(&self) -> Option<super::AdmissionPreparation> {
+        Some(Arc::new(|_, _| crate::agent::TurnAdmissionSnapshot {
+            mode_def: None,
+            prompt_inputs: None,
+            bindings: Arc::default(),
+            mcp_startup_notice: None,
+        }))
+    }
+}
+
+/// Waits on the pause {popped} armed until the runner takes a standalone
+/// compaction off the queue, letting other work pass, and returns what
+/// releases it.
+async fn pause_at_popped_compaction(
+    actor: &AgentActorHandle,
+    (mut popped, mut release): (flume::Receiver<()>, flume::Sender<()>),
+) -> flume::Sender<()> {
+    loop {
+        popped.recv_async().await.unwrap();
+        let compact = actor
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .processing
+            .as_ref()
+            .is_some_and(|processing| processing.compact);
+        if compact {
+            return release;
+        }
+        let (next_popped, next_release) = actor.pause_after_next_pop();
+        release.send(()).unwrap();
+        (popped, release) = (next_popped, next_release);
+    }
+}
+
+/// A standalone compaction assembles its request under the policy it runs
+/// under, even when the agent's policy changes after the runner took it.
+#[test]
+fn standalone_compaction_assembles_under_its_pinned_policy() {
+    smol::block_on(async {
+        let (seen, observed) = flume::unbounded();
+        let (actor, task) = spawn(PolicyProbe { seen });
+        actor
+            .initialize_config(super::EffectiveAgentConfig::new(
+                policy(false),
+                AgentMode::Build,
+            ))
+            .unwrap();
+        let pause = actor.pause_after_next_pop();
+        let compaction = actor.push_compact(1, None).unwrap();
+        let release = pause_at_popped_compaction(&actor, pause).await;
+        actor.inner.state.lock().unwrap().policy = Some(Arc::new(
+            super::EffectiveAgentConfig::new(policy(true), AgentMode::Build),
+        ));
+        release.send(()).unwrap();
+        compaction.wait().await;
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), [false, false]);
+        actor.close();
+        task.await;
+    });
+}
+
+/// A local cancel stops a standalone compaction the runner already took
+/// from the queue but has not started: it settles cancelled and never runs.
+#[test]
+fn local_cancel_stops_popped_compaction_before_it_starts() {
+    smol::block_on(async {
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let pause = actor.pause_after_next_pop();
+        let compaction = actor.push_compact(1, None).unwrap();
+        let release = pause_at_popped_compaction(&actor, pause).await;
+        actor.cancel_local(0);
+        release.send(()).unwrap();
+        assert_eq!(compaction.wait().await, CompactionOutcome::Cancelled);
+        assert!(
+            actor
+                .committed_history()
+                .iter()
+                .all(|message| message.first_text_content() != Some("compact"))
+        );
+        actor.close();
+        task.await;
+    });
+}
+
 #[test]
 fn local_cancel_cut_wins_over_completed_backend_with_joined_input() {
     smol::block_on(async {
         const FIRST: &str = "initial task";
         const JOINED: &str = "joined instruction";
         let gate = Gate::new();
-        let backend = ScriptedBackend::gated(Arc::clone(&gate));
+        let backend = ScriptedBackend {
+            takes_input: true,
+            ..ScriptedBackend::gated(Arc::clone(&gate))
+        };
         let state = Arc::clone(&backend.state);
         let (actor, task) = spawn(backend);
         let first = actor
@@ -5853,13 +6390,18 @@ fn submit_pending_work_and_configuration_boundaries() {
     });
 }
 
-#[test]
-fn cancel_active_compact_cancels_cleanly_without_panic() {
+/// A cancel that lands while the backend runs settles the compaction as
+/// cancelled, unless the backend already committed its replacement: then it
+/// settles as the completion it is.
+#[test_case(CompactionOutcome::failed(COMPACT_FAILURE), CompactionOutcome::Cancelled ; "cancel_active_compact_cancels_cleanly_without_panic")]
+#[test_case(CompactionOutcome::Completed { context_size: 0 }, CompactionOutcome::Completed { context_size: 0 } ; "committed_compaction_settles_completed_despite_late_cancel")]
+fn cancel_active_compact(reported: CompactionOutcome, settled: CompactionOutcome) {
     smol::block_on(async {
         let (started_tx, started_rx) = flume::bounded(1);
         struct BlockingCompactBackend {
             state: Arc<ScriptedState>,
             started_tx: flume::Sender<()>,
+            reported: CompactionOutcome,
         }
         impl ActorBackend for BlockingCompactBackend {
             fn run_turn<'a>(
@@ -5892,7 +6434,7 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
                     self.state.compacts.fetch_add(1, Ordering::SeqCst);
                     let _ = self.started_tx.send(());
                     context.cancel.cancelled().await;
-                    BackendResult::CompactDone
+                    BackendResult::compacted(self.reported.clone())
                 })
             }
         }
@@ -5900,11 +6442,13 @@ fn cancel_active_compact_cancels_cleanly_without_panic() {
         let backend = BlockingCompactBackend {
             state: Arc::clone(&state),
             started_tx,
+            reported,
         };
         let (handle, task) = spawn(backend);
-        handle.push_compact(7, None).unwrap();
+        let compaction = handle.push_compact(7, None).unwrap();
         started_rx.recv_async().await.unwrap();
         handle.cancel_correlation("r7", TurnCancellationReason::User);
+        assert_eq!(compaction.wait().await, settled);
         handle.close();
         task.await;
         assert_eq!(state.compacts.load(Ordering::SeqCst), 1);
@@ -6361,6 +6905,54 @@ fn pending_compacts(actor: &AgentActorHandle) -> Vec<u64> {
         .collect()
 }
 
+/// A standalone compaction cancelled before it ran records its settlement
+/// before its handle resolves, so a crash right after the caller saw the
+/// result cannot bring the request back.
+#[test]
+fn cancelled_standalone_compaction_journals_before_it_resolves() {
+    smol::block_on(async {
+        let (_manager, actor, journal) = journaled_root(ScriptedBackend::new()).await;
+        let (popped, release) = actor.pause_after_next_pop();
+        let compaction = actor.push_compact(1, None).unwrap();
+        popped.recv_async().await.unwrap();
+        actor.cancel_existing();
+        let (resolved_tx, resolved) = flume::bounded(1);
+        let probed = compaction.clone();
+        journal.probe_next_commit(Box::new(move || {
+            resolved_tx.send(probed.peek().is_some()).unwrap();
+        }));
+        release.send(()).unwrap();
+        assert_eq!(
+            compaction.wait().await.status(),
+            CompactionStatus::Cancelled
+        );
+        assert!(!resolved.recv_async().await.unwrap());
+        actor.shutdown();
+    });
+}
+
+/// A standalone compaction's spend, paid even when it fails, is charged to
+/// the agent once and kept in its record, so the restored total has it.
+#[test]
+fn standalone_compaction_spend_survives_reactivation() {
+    smol::block_on(async {
+        let backend = ScriptedBackend::new();
+        backend.state.compact_fails.store(true, Ordering::SeqCst);
+        let (manager, actor, journal) = journaled_root(backend).await;
+        let compaction = actor.push_compact(1, None).unwrap();
+        assert_eq!(compaction.wait().await.status(), CompactionStatus::Failed);
+        assert_eq!(actor.snapshot().cumulative_usage, COMPACT_USAGE);
+        assert_eq!(
+            AgentManagerHandle::restored_usage(
+                &journal.snapshot(),
+                &journal.agent(actor.agent_id()).unwrap()
+            ),
+            COMPACT_USAGE
+        );
+        manager.shutdown(COMPLETION_TIMEOUT).await;
+    });
+}
+
 async fn journaled_root(
     backend: ScriptedBackend,
 ) -> (AgentManagerHandle, AgentActorHandle, Arc<SessionJournal>) {
@@ -6518,7 +7110,7 @@ fn unjournaled_compact_removal_keeps_the_request_queued() {
             .admit_turn(input(RUNNING), None, RUNNING.into())
             .unwrap();
         until(|| turn_popped(&actor)).await;
-        actor.push_compact(1, None).unwrap();
+        let handle = actor.push_compact(1, None).unwrap();
         let [operation_id] = pending_compacts(&actor)[..] else {
             panic!("one compact must be queued");
         };
@@ -6527,9 +7119,11 @@ fn unjournaled_compact_removal_keeps_the_request_queued() {
         assert!(actor.remove_pending_compact(operation_id).is_none());
         assert_eq!(pending_compacts(&actor), vec![operation_id]);
         assert_eq!(compact_scope(&journal, agent).compacts.len(), 1);
+        assert!(handle.peek().is_none());
         journal.set_incarnation(agent, incarnation.reservation);
         assert!(actor.remove_pending_compact(operation_id).is_some());
         assert!(compact_scope(&journal, agent).compacts.is_empty());
+        assert_eq!(handle.peek(), Some(CompactionOutcome::Cancelled));
         gate.open();
         running.wait().await;
         actor.shutdown();

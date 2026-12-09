@@ -402,8 +402,14 @@ pub fn map_done_reason(reason: DoneReason) -> StopReason {
 pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> SessionUpdate {
     let used = event
         .context_size
-        .unwrap_or_else(|| event.usage.context_tokens()) as u64;
-    let mut update = UsageUpdate::new(used, u64::from(event.context_window));
+        .unwrap_or_else(|| event.usage.context_tokens());
+    context_update(used, event.context_window, cost_total)
+}
+
+/// The context gauge at {used} of {window} tokens, with the session's
+/// {cost_total} so far.
+pub fn context_update(used: u32, window: u32, cost_total: Option<f64>) -> SessionUpdate {
+    let mut update = UsageUpdate::new(u64::from(used), u64::from(window));
     if let Some(cost) = cost_total {
         update = update.cost(Cost::new(cost, CURRENCY));
     }

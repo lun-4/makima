@@ -4,6 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::actor::{ActorBackend, ActorEvent, AgentContextSnapshot, DeliveryStatus};
+use makima_agent::agent::compaction::{
+    CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
+    DEFAULT_REPLACE_REASON,
+};
 use makima_agent::context::{CONTEXT_CHANGED_NOTICE, root_context};
 use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOptions};
 use makima_agent::journal::SessionJournal;
@@ -14,14 +18,15 @@ use makima_agent::tools::{
 };
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode, AgentParams,
-    AgentRef, CancelToken, EffectiveAgentConfig, Envelope, ModeRegistry, RunSettings, ToolOutput,
-    ToolOutputLines, TurnAdmissionOptions, TurnCancellationReason, TurnId, TurnOutcome,
+    AgentRef, CancelToken, CompactionStatus, EffectiveAgentConfig, Envelope, ModeRegistry,
+    RunSettings, ToolOutput, ToolOutputLines, TurnAdmissionOptions, TurnCancellationReason, TurnId,
+    TurnOutcome,
 };
-use makima_config::{ModelPolicy, PermissionsConfig, ProjectConfig};
+use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, Role, TokenUsage,
 };
 use makima_storage::id::SessionRef;
 use makima_storage::sessions::Session;
@@ -1335,6 +1340,129 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
     });
 }
 
+/// A standalone `/compact` that fails on a Lua child reaches the TUI through
+/// the child's own event stream and shows why in the child's chat.
+#[test]
+fn lua_child_standalone_compaction_failure_reaches_its_chat() {
+    smol::block_on(async {
+        const COMMAND: &str = "/ui-failing-child";
+        const STRATEGY: &str = "ui_failing";
+        const STRATEGY_ERROR: &str = "ui strategy gave up";
+        const RUN_ID: u64 = 1;
+        let (mut backend, events) = BackendFixture::new();
+        let host = makima_lua::PluginHost::new(Arc::clone(ToolRegistry::global_arc())).unwrap();
+        backend.options.prompt_slots = host.event_handle().prompt_slot_source();
+        backend.params.modes = host.event_handle().mode_registry();
+        let mut config = stub_policy();
+        config.settings.provider = Arc::new(CommandMcpProvider);
+        let config = config
+            .with_mode_def(ModeRegistry::builtin().get(&makima_agent::ModeId::Build))
+            .with_context(AgentContextSnapshot::new(PathBuf::from(TEST_CWD)));
+        let manager = makima_agent::AgentManagerHandle::new(Default::default()).unwrap();
+        let root_id = AgentId::generate();
+        let backend = backend.build(root_id);
+        let template = backend.template(&config);
+        let root = manager
+            .create_root_with_id_and_config(root_id, Some(config), Vec::new(), None, |_| {
+                Ok::<Box<dyn ActorBackend>, String>(Box::new(backend))
+            })
+            .await
+            .unwrap();
+        let orchestration = Arc::new(makima_lua::orchestration::AgentOrchestration::new(
+            Arc::new(arc_swap::ArcSwapOption::empty()),
+        ));
+        orchestration.register_root(
+            TrustedTarget {
+                target: root.clone(),
+                template,
+            },
+            None,
+        );
+        let pinned = TrustedTarget {
+            target: root.clone(),
+            template: makima_lua::orchestration::OrchestrationServices::template(
+                &*orchestration,
+                &root,
+            )
+            .unwrap(),
+        };
+        orchestration.select(Some(root.clone()));
+        host.event_handle()
+            .install_orchestration_services(orchestration);
+        host.load_source(
+            "ui_failing_child",
+            &format!(
+                r#"
+            makima.compaction.register("{STRATEGY}", function() error("{STRATEGY_ERROR}", 0) end)
+            makima.api.register_command({{
+                name = "{COMMAND}", tui_only = false,
+                handler = function(_, ctx)
+                    local child = assert(makima.agent.spawn(ctx, {{
+                        inherit_provider = true, tools = {{}}, compaction = "{STRATEGY}",
+                        messages = {{
+                            {{ role = "user", content = {{ {{ type = "text", text = "question" }} }} }},
+                            {{ role = "assistant", content = {{ {{ type = "text", text = "answer" }} }} }},
+                        }},
+                    }}))
+                    assert(assert(child:send(ctx, "first turn", {{ when = "idle" }})):wait(ctx))
+                    makima.ui.flash(child:id())
+                end,
+            }})
+        "#,
+            ),
+        )
+        .unwrap();
+        let actions = host.ui_action_rx();
+        let commands = host.command_registry();
+        let target = commands.bind_target(
+            makima_commands::TargetCapabilities::ALL,
+            Arc::new(McpCommandHost(pinned)),
+        );
+        futures_lite::future::or(
+            async {
+                commands.dispatch_input(&target, COMMAND.into()).await;
+                let Ok(makima_lua::UiAction::Flash(child)) = actions.recv_async().await else {
+                    panic!("the command did not report its child");
+                };
+                let child = manager.actor(child.parse().unwrap()).unwrap();
+                let mut app = crate::app::tests::actor_presentation_app(root.clone(), RUN_ID);
+                let run_id = child.reserve_presentation(child.presentation_id());
+                child.push_compact(run_id, None).unwrap();
+                loop {
+                    let envelope = events.recv_async().await.unwrap();
+                    let settled = envelope.subagent.is_some()
+                        && matches!(envelope.event, AgentEvent::CompactionDone { .. });
+                    app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                    if settled {
+                        break;
+                    }
+                }
+                assert!(
+                    app.chats.iter().skip(1).any(|chat| {
+                        let text = chat.last_message_text();
+                        text.starts_with(crate::app::COMPACTION_FAILED)
+                            && text.contains(STRATEGY_ERROR)
+                    }),
+                    "no child chat shows the failure"
+                );
+            },
+            async {
+                smol::Timer::after(TEST_TIMEOUT).await;
+                panic!("the child's compaction failure did not reach the TUI");
+            },
+        )
+        .await;
+        root.actor().unwrap().close();
+        assert!(
+            manager
+                .shutdown(SHUTDOWN_TIMEOUT)
+                .await
+                .timed_out
+                .is_empty()
+        );
+    });
+}
+
 struct McpCommandHost(makima_lua::orchestration::TrustedTarget);
 
 impl makima_commands::CommandHost for McpCommandHost {
@@ -1746,17 +1874,63 @@ impl makima_providers::provider::Provider for ExplicitProvider {
     }
 }
 
+/// Holds the compaction until released, then replaces the history with
+/// [`COMPACTED_HISTORY`] and its [`COMPACTION_SUMMARY`].
+struct GatedStrategy {
+    entered: flume::Sender<()>,
+    release: flume::Receiver<()>,
+}
+
+const COMPACTED_HISTORY: &str = "compacted history";
+const COMPACTION_SUMMARY: &str = "summary of the compacted history";
+
+impl CompactionStrategy for GatedStrategy {
+    fn run<'a>(
+        &'a self,
+        call: CompactionCall,
+    ) -> makima_agent::tools::registry::BoxFuture<'a, Result<CompactionReplacement, CompactionError>>
+    {
+        Box::pin(async move {
+            self.entered.send_async(()).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            call.invocation.record(CompactionReplacement {
+                messages: vec![
+                    Message::user(COMPACTED_HISTORY.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: COMPACTION_SUMMARY.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                reason: DEFAULT_REPLACE_REASON.into(),
+                continue_message: ContinueMessage::Default,
+            })?;
+            call.invocation.take_replacement()
+        })
+    }
+}
+
 #[test_case(false; "success")]
 #[test_case(true; "cancelled")]
-fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
+fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
     smol::block_on(async {
         const PREVIOUS_PRESENTATION: u64 = 7;
+        const ORIGINAL: &str = "summarize this conversation";
+        const ANSWER: &str = "answer before compaction";
         let (mut backend, events) = BackendFixture::new();
-        backend.params.model_policy = Arc::new(ModelPolicy::new(&[], &["*".into()]).unwrap());
+        let (entered, entering) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
+        let registry = Arc::new(ToolRegistry::new());
+        registry.set_compaction_strategy(GatedStrategy {
+            entered,
+            release: released,
+        });
+        backend.params.registry = registry;
         let config = EffectiveAgentConfig::new(
             RunSettings {
-                provider: Arc::new(ExplicitProvider { release: released }),
+                provider: Arc::new(StubProvider),
                 model: crate::components::test_model(),
                 fast: false,
                 workflow: false,
@@ -1768,7 +1942,16 @@ fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
         let root = manager
             .create_root_with_config(
                 Some(config),
-                vec![Message::user("summarize this conversation".into())],
+                vec![
+                    Message::user(ORIGINAL.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ],
                 None,
                 |agent_id| Ok::<Box<dyn ActorBackend>, String>(Box::new(backend.build(agent_id))),
             )
@@ -1779,46 +1962,60 @@ fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
         let actor_events = actor.subscribe_events();
         let mut app =
             crate::app::tests::actor_presentation_app(root.clone(), PREVIOUS_PRESENTATION);
-        actor.push_compact(PREVIOUS_PRESENTATION, None).unwrap();
+        app.status = crate::components::Status::Streaming;
+        let handle = actor.push_compact(PREVIOUS_PRESENTATION, None).unwrap();
         let presentation = PREVIOUS_PRESENTATION + 1;
-        loop {
-            let envelope = events.recv_timeout(TEST_TIMEOUT).unwrap();
-            assert_eq!(envelope.presentation(), Some(presentation));
-            let streamed = matches!(envelope.event, AgentEvent::TextDelta { .. });
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
-            assert_eq!(app.run_id, presentation);
-            assert_eq!(app.status, crate::components::Status::Streaming);
-            if streamed {
-                assert!(!app.main_chat().streaming_text_is_empty());
-                break;
-            }
-        }
+        entering.recv_async().await.unwrap();
         if cancel {
             actor.cancel_existing();
         } else {
             release.send(()).unwrap();
         }
-        loop {
+        let status = loop {
             let envelope = events.recv_timeout(TEST_TIMEOUT).unwrap();
-            let finished = matches!(
-                envelope.event,
-                AgentEvent::ControlComplete { .. } | AgentEvent::ControlError { .. }
-            );
+            assert_eq!(envelope.presentation(), Some(presentation));
+            let settled = match &envelope.event {
+                AgentEvent::CompactionDone { status, .. } => Some(*status),
+                _ => None,
+            };
             app.update(crate::app::Msg::Agent(Box::new(envelope)));
-            if finished {
-                break;
+            assert_eq!(app.run_id, presentation);
+            if let Some(status) = settled {
+                break status;
             }
-        }
-        if cancel {
-            assert!(matches!(
-                app.status,
-                crate::components::Status::Error { .. }
-            ));
+        };
+        assert_eq!(app.status, crate::components::Status::Idle);
+        let (expected, history) = if cancel {
+            (
+                CompactionStatus::Cancelled,
+                vec![Some(ORIGINAL), Some(ANSWER)],
+            )
         } else {
-            assert_eq!(app.status, crate::components::Status::Idle);
-            crate::app::tests::assert_actor_response(&mut app, EXPLICIT_RESPONSE);
-        }
+            (
+                CompactionStatus::Completed,
+                vec![Some(COMPACTED_HISTORY), Some(COMPACTION_SUMMARY)],
+            )
+        };
+        assert_eq!(status, expected);
+        let row = app.main_chat().last_message_text();
+        let header = if cancel {
+            crate::chat::COMPACTION_CANCELLED
+        } else {
+            crate::chat::COMPACTED_TEXT
+        };
+        assert!(row.starts_with(header), "{row}");
+        assert_eq!(row.contains(COMPACTION_SUMMARY), !cancel, "{row}");
+        assert_eq!(handle.wait().await.status(), expected);
+        assert_eq!(
+            actor
+                .committed_history()
+                .iter()
+                .map(|message| message.first_text_content())
+                .collect::<Vec<_>>(),
+            history
+        );
         await_settlement(&actor_events, presentation).await;
+        assert!(events.try_recv().is_err());
         assert!(
             manager
                 .shutdown(SHUTDOWN_TIMEOUT)

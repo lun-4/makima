@@ -1,8 +1,6 @@
-use makima_domain::LockExt;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use event_listener::Event;
@@ -20,16 +18,20 @@ use tracing::warn;
 
 use crate::actor::{
     ActorError, ActorHistory, AdmissionPreparation, AgentActorHandle, AgentContextSnapshot,
-    CompactionStatus, ConfigCommit, PreparedModel, PreparedReadiness, TerminalCheckpoint,
-    TurnAdmissionOptions, TurnOrigin, TurnProvenance,
+    CompactionHandle, ConfigCommit, PreparedModel, PreparedReadiness, TerminalCheckpoint,
+    TurnAdmissionOptions, TurnOrigin, TurnProvenance, run_correlation,
 };
-#[cfg(test)]
 use crate::agent::History;
+use crate::agent::compaction::{
+    self, CompactionCall, CompactionCheckpoint, CompactionInvocation, CompactionMode,
+    CompactionOutcome, CompactionReport,
+};
 #[cfg(test)]
 use crate::agent::isolated_turn::collect_answer;
 use crate::agent::isolated_turn::{IsolatedPrompt, OPERATION_CANCELLED};
+use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{
-    self, Instructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnSetup, resolve_compaction_model,
+    self, LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs, TurnSetup,
 };
 use crate::cancel::{CancelMap, CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 use crate::config_change::{ConfigChangeError, unresolved_model};
@@ -49,11 +51,11 @@ use crate::session_writer::SessionWriter;
 use crate::template;
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{
-    Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools,
+    Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools, ToolAbort,
     ToolAudience, ToolContext, ToolOutputMode, ToolRegistry, TurnToolBindings,
 };
 use crate::{
-    ActorBackend, Agent, AgentConfig, AgentEvent, AgentId, AgentInput, AgentLimits,
+    ActorBackend, Agent, AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentLimits,
     AgentManagerHandle, AgentMode, AgentParams, AgentRef, AgentRunParams, BackendResult,
     ControlWork, EffectiveAgentConfig, Envelope, EventSender, HistorySnapshot, McpHandle,
     McpSession, PermissionsConfig, RunLedger, RunSettings, SessionMailbox, SharedMessages,
@@ -196,6 +198,21 @@ pub struct InteractiveParams {
     pub answers: bool,
 }
 
+/// How a `/compact` ended and what it spent, failed or not.
+pub struct ManualCompactionReport {
+    pub result: Result<(), String>,
+    pub cost: Option<f64>,
+}
+
+impl ManualCompactionReport {
+    fn unrun(error: String) -> Self {
+        Self {
+            result: Err(error),
+            cost: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManualCompactionEvent {
     Started,
@@ -215,32 +232,6 @@ pub enum InteractiveControl {
 #[derive(Clone)]
 pub struct InteractiveControlSender {
     root: RootReadiness,
-    next: Arc<AtomicU64>,
-}
-
-/// A control the actor owns until it runs. Dropping it unrun, because it was
-/// cancelled or the actor closed, reports the cancellation to its caller; once
-/// the actor drops its work, the task forwarding the caller's cancel ends.
-struct PendingControl {
-    control: Option<InteractiveControl>,
-    _done: flume::Sender<()>,
-}
-
-impl PendingControl {
-    fn cancel(&mut self) {
-        match self.control.take() {
-            Some(InteractiveControl::ManualCompaction { output, .. }) => {
-                let _ = output.send(ManualCompactionEvent::Cancelled);
-            }
-            None => {}
-        }
-    }
-}
-
-impl Drop for PendingControl {
-    fn drop(&mut self) {
-        self.cancel();
-    }
 }
 
 impl InteractiveControlSender {
@@ -254,43 +245,59 @@ impl InteractiveControlSender {
         self.send_to(actor, control)
     }
 
+    /// Queues the compaction as a standalone operation and reports when the
+    /// actor starts running it and how its handle settles; cancelling
+    /// {control}'s token cancels the operation.
     pub fn send_to(
         &self,
         actor: AgentActorHandle,
         control: InteractiveControl,
     ) -> Result<(), String> {
-        let key = format!(
-            "headless-control:{}",
-            self.next.fetch_add(1, Ordering::Relaxed)
-        );
-        let InteractiveControl::ManualCompaction { cancel, .. } = &control;
-        let cancel = cancel.clone();
-        let (done, finished) = flume::bounded(0);
-        let pending = Arc::new(StdMutex::new(PendingControl {
-            control: Some(control),
-            _done: done,
-        }));
-        let queued = Arc::downgrade(&pending);
-        actor
-            .push_control(key.clone(), key.clone(), Some(pending))
+        self.queue(actor, control, false).map(drop)
+    }
+
+    /// [`Self::send_to`] whose caller reports the compaction's cost in its
+    /// own result when {reported}.
+    fn queue(
+        &self,
+        actor: AgentActorHandle,
+        control: InteractiveControl,
+        reported: bool,
+    ) -> Result<CompactionHandle, String> {
+        let InteractiveControl::ManualCompaction {
+            instructions,
+            output,
+            cancel,
+        } = control;
+        let run_id = actor.reserve_presentation(actor.presentation_id());
+        if cancel.is_cancelled() {
+            actor.cancel_correlation(&run_correlation(run_id), TurnCancellationReason::User);
+        }
+        let handle = actor
+            .push_compact_reported(run_id, instructions, reported)
             .map_err(|error| error.to_string())?;
+        let settled = handle.clone();
         smol::spawn(async move {
-            future::or(
-                async {
-                    cancel.cancelled().await;
-                    actor.cancel_correlation(&key, crate::TurnCancellationReason::User);
-                    if let Some(pending) = queued.upgrade() {
-                        pending.lock_unpoisoned().cancel();
-                    }
-                },
-                async {
-                    let _ = finished.recv_async().await;
-                },
-            )
+            let run = async {
+                if handle.started().await {
+                    let _ = output.send(ManualCompactionEvent::Started);
+                }
+                handle.wait().await
+            };
+            let outcome = future::or(run, async {
+                cancel.cancelled().await;
+                actor.cancel_compaction(&handle);
+                handle.wait().await
+            })
             .await;
+            let _ = output.send(match outcome {
+                CompactionOutcome::Completed { .. } => ManualCompactionEvent::Completed,
+                CompactionOutcome::Cancelled => ManualCompactionEvent::Cancelled,
+                CompactionOutcome::Failed { message } => ManualCompactionEvent::Failed(message),
+            });
         })
         .detach();
-        Ok(())
+        Ok(settled)
     }
 
     pub async fn compact_to(
@@ -298,22 +305,32 @@ impl InteractiveControlSender {
         actor: AgentActorHandle,
         instructions: Option<String>,
         cancel: CancelToken,
-    ) -> Result<(), String> {
+    ) -> ManualCompactionReport {
         let (output, events) = flume::unbounded();
-        self.send_to(
+        let handle = match self.queue(
             actor,
             InteractiveControl::ManualCompaction {
                 instructions,
                 output,
                 cancel,
             },
-        )?;
-        loop {
+            true,
+        ) {
+            Ok(handle) => handle,
+            Err(error) => return ManualCompactionReport::unrun(error),
+        };
+        let result = loop {
             match events.recv_async().await {
                 Ok(ManualCompactionEvent::Started) => {}
-                Ok(event) => return compaction_result(event),
-                Err(_) => return Err(OPERATION_CANCELLED.into()),
+                Ok(ManualCompactionEvent::Completed) => break Ok(()),
+                Ok(ManualCompactionEvent::Failed(error)) => break Err(error),
+                Ok(ManualCompactionEvent::Cancelled) => break Err(COMPACTION_CANCELLED.into()),
+                Err(_) => break Err(OPERATION_CANCELLED.into()),
             }
+        };
+        ManualCompactionReport {
+            result,
+            cost: handle.cost(),
         }
     }
 }
@@ -569,8 +586,6 @@ impl HeadlessBackend {
                 override_text: options.system_override.map(Arc::from),
                 append_text: options.append_system.map(Arc::from),
                 modes: Arc::clone(&params.modes),
-                cold_slots: (profile.question_mode != QuestionMode::Tui && !options.child)
-                    .then(|| setup.slots.clone()),
                 session_id: params.session_id.clone(),
             },
             answers: options.answers,
@@ -650,36 +665,19 @@ impl HeadlessBackend {
         ))
     }
 
-    fn system(
-        &self,
-        config: &EffectiveAgentConfig,
-        instructions: &Instructions,
-        slots: &ResolvedSlots,
-    ) -> String {
-        self.prompt.system(
-            config.context.cwd(),
-            &config.mode,
-            config.mode_def.as_ref(),
-            instructions,
-            slots,
-        )
+    fn request_source(&self) -> HeadlessRequestSource {
+        HeadlessRequestSource {
+            params: self.params.clone(),
+            prompt: self.prompt.clone(),
+            setup: self.setup.clone(),
+            answers: self.answers.clone(),
+            excluded_tools: self.excluded_tools.clone(),
+            tool_attachments: self.tool_attachments,
+        }
     }
 
     fn tools(&self, config: &EffectiveAgentConfig) -> RequestTools {
-        let build = if self.tool_attachments {
-            RequestTools::build_for_tui
-        } else {
-            RequestTools::build
-        };
-        build(
-            &self.params.registry,
-            &template::env_vars_for(config.context.cwd()),
-            &config.model,
-            &self.params.config,
-            &self.excluded_tools,
-            config.workflow,
-            self.setup.mcp.is_some(),
-        )
+        self.request_source().tools(config)
     }
 
     pub fn template(&self, config: &EffectiveAgentConfig) -> ToolContext {
@@ -739,18 +737,20 @@ impl HeadlessBackend {
             managed_turn: None,
             advertised_attachments: None,
             tool_claim: None,
+            pre_tool_call: self.params.registry.pre_tool_call_hook(),
+            tool_abort: ToolAbort::default(),
         }
     }
 
     async fn compact(
         &self,
-        mut history: ActorHistory<'_>,
+        history: ActorHistory<'_>,
         context: &TurnContext,
         instructions: Option<&str>,
-        cancel: &CancelToken,
-    ) -> ManualCompactionEvent {
+        event_tx: &EventSender,
+    ) -> CompactionReport {
         let Some(config) = &context.policy else {
-            return ManualCompactionEvent::Failed(NO_TURN_CONFIG.into());
+            return CompactionReport::unrun(CompactionOutcome::failed(NO_TURN_CONFIG));
         };
         let previous = history.snapshot().clone();
         let session = self
@@ -758,42 +758,149 @@ impl HeadlessBackend {
             .session_id
             .as_ref()
             .filter(|_| self.persist_turn_results);
-        let (provider, model) = resolve_compaction_model(
-            &config.provider,
-            &config.model,
-            &self.params.providers,
-            &self.params.model_policy,
-        )
-        .await;
-        let event_tx = self.event_sender(context);
-        event_tx.try_send(AgentEvent::ModelSwitched {
-            spec: model.spec(),
-            context_window: model.context_window,
+        let call = CompactionCall {
+            strategy: compaction::strategy_name(config.compaction.as_deref(), &self.params.config),
+            instructions: compaction::compaction_instructions(&self.params.config, instructions),
+            context_size: agent::estimate_message_tokens(&previous.messages),
+            context_window: Some(config.model.context_window),
+            invocation: CompactionInvocation::new(
+                context.agent_id,
+                previous,
+                context.request_inputs.clone(),
+                context.managed_turn.clone(),
+                context.cancel.clone(),
+            ),
+        };
+        event_tx.try_send(AgentEvent::CompactionStarted {
+            strategy: call.strategy.clone(),
+            context_size: call.context_size,
+            context_window: config.model.context_window,
         });
-        let result = agent::compact(
-            &provider,
-            &config.provider,
-            &model,
-            history.reborrow(),
-            &event_tx,
-            cancel,
+        compaction::run_compaction(
+            history,
+            self.params.registry.compaction_strategy(),
+            call,
+            CompactionMode::Standalone,
             &self.params.config,
-            instructions,
-            session,
+            &config.provider,
+            session.map(|session| -> CompactionCheckpoint<'_> {
+                let session = session.id();
+                Box::new(move |snapshot| Box::pin(persist_history(session, snapshot)))
+            }),
         )
-        .await
-        .map_err(|error| error.to_string());
-        settle_manual_compaction(result, history, previous, cancel, |snapshot| async move {
-            match session {
-                Some(session) => persist_history(session.id(), snapshot).await,
-                None => Ok(()),
-            }
-        })
         .await
     }
 }
 
+/// What a headless turn builds its request from, shared by the turn and by
+/// idle assembly so both send the same request.
+#[derive(Clone)]
+struct HeadlessRequestSource {
+    params: AgentParams,
+    prompt: IsolatedPrompt,
+    setup: TurnSetup,
+    answers: Option<AnswerRouter>,
+    excluded_tools: Vec<&'static str>,
+    tool_attachments: bool,
+}
+
+impl HeadlessRequestSource {
+    fn tools(&self, config: &EffectiveAgentConfig) -> RequestTools {
+        let build = if self.tool_attachments {
+            RequestTools::build_for_tui
+        } else {
+            RequestTools::build
+        };
+        build(
+            &self.params.registry,
+            &template::env_vars_for(config.context.cwd()),
+            &config.model,
+            &self.params.config,
+            &self.excluded_tools,
+            config.workflow,
+            self.setup.mcp.is_some(),
+        )
+    }
+
+    fn agent<'h>(
+        self,
+        history: ActorHistory<'h>,
+        event_tx: EventSender,
+        config: &EffectiveAgentConfig,
+        prompt_inputs: &TurnPromptInputs,
+        slots: Arc<ResolvedSlots>,
+        build: impl FnOnce(AgentParams, AgentRunParams<'h>, LoadedInstructions) -> Agent<'h>,
+    ) -> Agent<'h> {
+        let root_context = prompt_inputs.root_context();
+        let instructions = root_context
+            .as_ref()
+            .map(|context| context.instructions.clone())
+            .unwrap_or_else(|| prompt_inputs.instructions.clone());
+        let slots = root_context
+            .as_ref()
+            .map(|context| Arc::clone(&context.slots))
+            .unwrap_or(slots);
+        let system = self.prompt.system(
+            config.context.cwd(),
+            &config.mode,
+            config.mode_def.as_ref(),
+            &instructions,
+            &slots,
+        );
+        let tools = self.tools(config);
+        let mut params = self.params;
+        params.prompt_slots = slots;
+        build(
+            params,
+            AgentRunParams {
+                history,
+                system,
+                event_tx,
+                tools,
+            },
+            instructions.loaded,
+        )
+        .with_answers(self.answers)
+        .with_local_tools(Arc::clone(&self.setup.local_tools))
+        .with_mcp(self.setup.mcp)
+    }
+
+    async fn assemble(self, assembly: RequestAssembly) -> Result<RequestInputs, AgentError> {
+        let prompt_inputs =
+            assembly
+                .admission
+                .prompt_inputs
+                .clone()
+                .ok_or_else(|| AgentError::Config {
+                    message: NO_ADMITTED_CWD_ERR.into(),
+                })?;
+        let mut input = AgentInput::new(String::new(), Vec::new());
+        let slots = prompt_inputs
+            .resolve(&mut input, self.setup.mcp.as_ref())
+            .await?;
+        let mut history = History::new(Vec::new());
+        let (events, _) = flume::unbounded();
+        let policy = Arc::clone(&assembly.policy);
+        let mut agent = self.agent(
+            ActorHistory::new(&mut history),
+            EventSender::new(events),
+            &policy,
+            &prompt_inputs,
+            slots,
+            |params, run, loaded| Agent::for_assembly(params, run, &assembly, loaded),
+        );
+        agent.assemble_next_request().await
+    }
+}
+
 impl ActorBackend for HeadlessBackend {
+    fn request_assembler(&self) -> Option<RequestAssembler> {
+        let source = self.request_source();
+        Some(Arc::new(move |assembly| {
+            Box::pin(source.clone().assemble(assembly))
+        }))
+    }
+
     fn isolated_prompt(&self) -> Option<IsolatedPrompt> {
         Some(self.prompt.clone())
     }
@@ -925,32 +1032,15 @@ impl ActorBackend for HeadlessBackend {
                 }
                 Ok(Ok(slots)) => slots,
             };
-            let root_context = prompt_inputs.root_context();
-            let instructions = root_context
-                .as_ref()
-                .map(|context| context.instructions.clone())
-                .unwrap_or_else(|| prompt_inputs.instructions.clone());
-            let slots = root_context
-                .as_ref()
-                .map(|context| Arc::clone(&context.slots))
-                .unwrap_or(slots);
             context.output.set_terminal_sender(event_tx.clone());
-            let mut params = self.params.clone();
-            params.prompt_slots = Arc::clone(&slots);
-            let mut agent = Agent::for_actor_turn(
-                params,
-                AgentRunParams {
-                    history,
-                    system: self.system(config, &instructions, &slots),
-                    event_tx: event_tx.clone(),
-                    tools: self.tools(config),
-                },
-                &context,
-                instructions.loaded,
-            )
-            .with_answers(self.answers.clone())
-            .with_local_tools(Arc::clone(&self.setup.local_tools))
-            .with_mcp(self.setup.mcp.clone());
+            let mut agent = self.request_source().agent(
+                history,
+                event_tx.clone(),
+                config,
+                prompt_inputs,
+                slots,
+                |params, run, loaded| Agent::for_actor_turn(params, run, &context, loaded),
+            );
             let outcome = agent.run(turn_id, input).await;
             drop(agent);
             BackendResult::EnteredRun(outcome)
@@ -959,47 +1049,13 @@ impl ActorBackend for HeadlessBackend {
 
     fn run_control<'a>(
         &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
+        _history: ActorHistory<'a>,
+        _context: TurnContext,
         control: &'a ControlWork,
     ) -> BoxFuture<'a, BackendResult> {
         Box::pin(async move {
-            let pending = control
-                .payload
-                .clone()
-                .and_then(|payload| payload.downcast::<StdMutex<PendingControl>>().ok());
-            let control = pending
-                .as_ref()
-                .and_then(|pending| pending.lock_unpoisoned().control.take());
-            match control {
-                Some(InteractiveControl::ManualCompaction {
-                    instructions,
-                    output,
-                    cancel,
-                }) => {
-                    let _ = output.send(ManualCompactionEvent::Started);
-                    let (trigger, combined) = CancelToken::new();
-                    let cancellation = smol::spawn({
-                        let actor_cancel = context.cancel.clone();
-                        async move {
-                            future::or(cancel.cancelled(), actor_cancel.cancelled()).await;
-                            trigger.cancel();
-                        }
-                    });
-                    let result = self
-                        .compact(history, &context, instructions.as_deref(), &combined)
-                        .await;
-                    cancellation.cancel().await;
-                    let status = match result {
-                        ManualCompactionEvent::Completed => CompactionStatus::Completed,
-                        ManualCompactionEvent::Cancelled => CompactionStatus::Cancelled,
-                        _ => CompactionStatus::Failed,
-                    };
-                    let _ = output.send(result);
-                    BackendResult::ControlCompacted(status)
-                }
-                None => BackendResult::ControlFailed,
-            }
+            warn!(control = %control.name, "unexpected control for headless backend");
+            BackendResult::ControlFailed
         })
     }
 
@@ -1010,56 +1066,18 @@ impl ActorBackend for HeadlessBackend {
         instructions: Option<&'a str>,
     ) -> BoxFuture<'a, BackendResult> {
         Box::pin(async move {
-            let result = self
-                .compact(history, &context, instructions, &context.cancel)
+            let event_tx = self.event_sender(&context);
+            if let Some(config) = &context.policy {
+                event_tx.try_send(AgentEvent::ModelSwitched {
+                    spec: config.model.spec(),
+                    context_window: config.model.context_window,
+                });
+            }
+            let report = self
+                .compact(history, &context, instructions, &event_tx)
                 .await;
-            match compaction_result(result) {
-                Ok(()) => BackendResult::CompactDone,
-                Err(message) => {
-                    let _ = self
-                        .event_sender(&context)
-                        .send(AgentEvent::ControlError { message });
-                    BackendResult::ControlFailed
-                }
-            }
+            BackendResult::Compacted(report, Some(event_tx))
         })
-    }
-}
-
-fn compaction_result(event: ManualCompactionEvent) -> Result<(), String> {
-    match event {
-        ManualCompactionEvent::Completed => Ok(()),
-        ManualCompactionEvent::Failed(error) => Err(error),
-        ManualCompactionEvent::Cancelled => Err(COMPACTION_CANCELLED.into()),
-        ManualCompactionEvent::Started => unreachable!(),
-    }
-}
-
-async fn settle_manual_compaction<P, F>(
-    compacted: Result<(), String>,
-    mut history: ActorHistory<'_>,
-    previous: crate::agent::HistorySnapshot,
-    cancel: &CancelToken,
-    persist: P,
-) -> ManualCompactionEvent
-where
-    P: FnOnce(crate::agent::HistorySnapshot) -> F,
-    F: Future<Output = Result<(), String>>,
-{
-    let result = match compacted {
-        Ok(()) => persist(history.snapshot().clone()).await,
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(()) => ManualCompactionEvent::Completed,
-        Err(error) => {
-            history.replace_snapshot(previous).await;
-            if cancel.is_cancelled() {
-                ManualCompactionEvent::Cancelled
-            } else {
-                ManualCompactionEvent::Failed(error)
-            }
-        }
     }
 }
 
@@ -1310,10 +1328,7 @@ pub(crate) fn spawn_session_runner(
         },
         _lifetime: lifetime_tx,
     };
-    let control_tx = InteractiveControlSender {
-        root: root.clone(),
-        next: Arc::new(AtomicU64::new(0)),
-    };
+    let control_tx = InteractiveControlSender { root: root.clone() };
     let answers = AnswerRouter::default();
     let backend_answers = params.answers.then(|| answers.clone());
     let permissions = permissions.unwrap_or_else(|| {
@@ -1450,6 +1465,10 @@ pub(crate) fn spawn_session_runner(
                     }
                 }
                 .normalize_initial_mode();
+                let config = match config.compaction {
+                    Some(_) => config,
+                    None => config.with_compaction(Some(params.config.compaction_strategy.clone())),
+                };
                 let mode_fallback =
                     restored_graph && crate::modes::is_read_only_fallback(&config.mode);
                 if mode_fallback {
@@ -1727,7 +1746,10 @@ fn extract_tool_names(tools: &Value) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::actor::CompactionStatus;
     use crate::actor::{ActorEvent, ConfigChange, ConfigPatch, PreparedModel};
+    use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
+    use crate::agent::compaction::{NO_STRATEGY_ERROR, SETTLEMENT_UNSAVED_ERROR};
     use crate::cancel::ReasonedCancelToken;
     use crate::mcp::{McpCommand, test_support::gated_session};
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1740,13 +1762,10 @@ pub(crate) mod tests {
         ActorWorkIdentity, ActorWorkKind, DoneReason, McpPromptRef, ModeRegistry, ToolOutput,
         TurnResult,
     };
-    use makima_providers::login::{AuthStatus, InteractionService};
-    use makima_providers::model_registry;
     use makima_providers::provider::Provider;
     use makima_providers::{
-        ContentBlock, Invocation, InvocationPurpose, ModelInfo, ModelTier, PreparedProvider,
-        ProviderBackend, ProviderEvent, RegisteredProvider, RequestDelivery, Role, StopReason,
-        StreamResponse, TokenUsage,
+        ContentBlock, Invocation, InvocationPurpose, ProviderEvent, RequestDelivery, Role,
+        StopReason, StreamResponse, TokenUsage,
     };
     use makima_storage::StateDir;
     use makima_storage::checkpoint::{
@@ -1758,10 +1777,11 @@ pub(crate) mod tests {
     };
     use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
     use makima_storage::test_util::test_record;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::future::Future;
     use std::io;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Barrier, LazyLock};
+    use std::sync::{Barrier, LazyLock, Mutex};
     use std::thread;
     use test_case::test_case;
 
@@ -1777,10 +1797,11 @@ pub(crate) mod tests {
     const GATE_TIMEOUT: Duration = Duration::from_secs(30);
     const HEADLESS_PROVIDER_ERROR: &str = "headless provider failed";
     const SAVED_OUTPUT: &str = "saved output";
+    const CONFIGURED_STRATEGY: &str = "instruct";
+    const SAVED_STRATEGY: &str = "auto";
     const SAVE_ERROR: &str = "save failed";
-    const COMPACTION_PROVIDER: &str = "test-compaction";
-    const COMPACTION_MODEL: &str = "test-compaction/summary";
-    const COMPACTION_WINDOW: u32 = 32_768;
+    const FLUSH_FAULT: &str = "injected flush fault";
+    const NEXT_PROMPT: &str = "next prompt after a failed compaction";
     const FIRST: &str = "first provider";
     const SECOND: &str = "second provider";
     const TEST_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
@@ -1879,6 +1900,65 @@ pub(crate) mod tests {
         }
     }
 
+    struct FullRequest {
+        model: String,
+        system: String,
+        tools: Value,
+        messages: Vec<Message>,
+        options: RequestOptions,
+    }
+
+    struct FullRecordingProvider {
+        requests: flume::Sender<FullRequest>,
+    }
+
+    impl Provider for FullRecordingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            _: &'a flume::Sender<makima_providers::ProviderEvent>,
+            options: RequestOptions,
+            _: Option<&'a SessionRef>,
+            _invocation: &'a Invocation,
+            _delivery: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+            let _ = self.requests.send(FullRequest {
+                model: model.spec(),
+                system: system.into(),
+                tools: tools.clone(),
+                messages: messages.to_vec(),
+                options,
+            });
+            Box::pin(async { Ok(response(FIRST)) })
+        }
+    }
+
+    struct SideQuestionProbe(&'static str);
+
+    impl crate::tools::Tool for SideQuestionProbe {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
+            "side question probe".into()
+        }
+
+        fn schema(&self) -> Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn parse(
+            &self,
+            _: &Value,
+        ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
+            unreachable!("a side question never executes tools")
+        }
+    }
+
     struct RecordingProvider {
         name: &'static str,
         requests: flume::Sender<RecordedRequest>,
@@ -1910,46 +1990,6 @@ pub(crate) mod tests {
         }
     }
 
-    struct CompactionBackend(Arc<dyn Provider>);
-
-    impl ProviderBackend for CompactionBackend {
-        fn prepare(
-            &self,
-            model: Model,
-            _: ModelInfo,
-        ) -> BoxFuture<'static, Result<PreparedProvider, crate::AgentError>> {
-            let provider = Arc::clone(&self.0);
-            Box::pin(async move { Ok(PreparedProvider { model, provider }) })
-        }
-
-        fn discover(
-            &self,
-            _: bool,
-        ) -> Option<BoxFuture<'static, Result<Vec<ModelInfo>, crate::AgentError>>> {
-            None
-        }
-
-        fn login(
-            &self,
-            _: String,
-            _: Value,
-            _: Arc<dyn InteractionService>,
-        ) -> BoxFuture<'static, Result<Option<String>, crate::AgentError>> {
-            Box::pin(async { Ok(None) })
-        }
-
-        fn auth_status(
-            &self,
-            _: Value,
-        ) -> Option<BoxFuture<'static, Result<AuthStatus, crate::AgentError>>> {
-            None
-        }
-
-        fn logout(&self) -> Option<BoxFuture<'static, Result<(), crate::AgentError>>> {
-            None
-        }
-    }
-
     #[test]
     fn isolated_controls_use_recorded_context_until_explicit_reload() {
         use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1970,7 +2010,7 @@ pub(crate) mod tests {
             let session_id = MakimaId::generate();
             let coordinator = coordinator(session_id, ClaimingWriter::accept_all());
             let (provider, requests) = recording();
-            let slot_content = Arc::new(StdMutex::new(ORIGINAL_SLOT.to_string()));
+            let slot_content = Arc::new(std::sync::Mutex::new(ORIGINAL_SLOT.to_string()));
             let mut params = interactive_params(session_id, Vec::new());
             params.initial_wd = directory.path().to_path_buf();
             params.project_config = ProjectConfig::for_project(directory.path());
@@ -2089,14 +2129,6 @@ pub(crate) mod tests {
             .unwrap();
             let (_, _, system, _, _) = bounded(requests.recv_async()).await.unwrap();
             assert!(system.contains(INSTRUCTIONS));
-            assert!(
-                root_context(&root.state_access())
-                    .unwrap()
-                    .unwrap()
-                    .instructions
-                    .text
-                    .contains(INSTRUCTIONS)
-            );
             assert!(actor.latest_ticket().is_none());
             assert!(actor.committed_history().is_empty());
             bounded(handle.task.cancel()).await;
@@ -2154,6 +2186,65 @@ pub(crate) mod tests {
         });
     }
 
+    /// `/btw` sends the agent's last request header and extends its messages
+    /// while the inputs are unchanged, and sends the current inputs, tools
+    /// included, once they changed.
+    #[test_case(false ; "reuses_the_agent_request")]
+    #[test_case(true ; "uses_current_inputs_after_tools_changed")]
+    fn side_question_follows_the_agent_request(tools_changed: bool) {
+        const FIRST_PROBE: &str = "side_probe_first";
+        const SECOND_PROBE: &str = "side_probe_second";
+        const QUESTION: &str = "side question";
+        smol::block_on(async {
+            let (requests, received) = flume::unbounded();
+            let provider: Arc<dyn Provider> = Arc::new(FullRecordingProvider { requests });
+            let registry = scripted_registry();
+            let source = || crate::tools::ToolSource::Lua {
+                plugin: Arc::from("side-question"),
+            };
+            registry
+                .register(Arc::new(SideQuestionProbe(FIRST_PROBE)), source())
+                .unwrap();
+            let mut params = interactive_params(MakimaId::generate(), Vec::new());
+            params.session_id = None;
+            params.registry = Arc::clone(&registry);
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(turn.wait()).await;
+            if tools_changed {
+                registry
+                    .register(Arc::new(SideQuestionProbe(SECOND_PROBE)), source())
+                    .unwrap();
+            }
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            let events = root
+                .ask_isolated(QUESTION.into(), Vec::new(), CancelToken::none())
+                .unwrap();
+            bounded(collect_answer(events)).await.unwrap();
+            let agent = bounded(received.recv_async()).await.unwrap();
+            let side = bounded(received.recv_async()).await.unwrap();
+            assert!(extract_tool_names(&agent.tools).contains(&FIRST_PROBE.to_owned()));
+            assert_eq!(side.model, agent.model);
+            assert_eq!(side.options, agent.options);
+            assert!(side.messages.starts_with(&agent.messages));
+            assert_eq!(side.messages.len(), agent.messages.len() + 2);
+            if tools_changed {
+                assert!(extract_tool_names(&side.tools).contains(&SECOND_PROBE.to_owned()));
+                assert_ne!(side.tools, agent.tools);
+            } else {
+                assert_eq!(side.system, agent.system);
+                assert_eq!(side.tools, agent.tools);
+            }
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
     fn first_input() -> AgentInput {
         AgentInput::new("hello".into(), Vec::new())
     }
@@ -2173,6 +2264,14 @@ pub(crate) mod tests {
         );
         let _ = smol::block_on(handle.input_tx.admit(first_input()));
         handle
+    }
+
+    /// A registry whose compaction strategy replaces the history with
+    /// [`SCRIPTED_CHECKPOINT`].
+    fn scripted_registry() -> Arc<ToolRegistry> {
+        let registry = Arc::new(ToolRegistry::new());
+        ScriptedStrategy::install(&registry);
+        registry
     }
 
     fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
@@ -2196,7 +2295,7 @@ pub(crate) mod tests {
             defaults: Default::default(),
             model_policy: Arc::default(),
             modes: Arc::new(ModeRegistry::builtin()),
-            registry: Arc::clone(ToolRegistry::global_arc()),
+            registry: scripted_registry(),
             plugin_rules: Arc::default(),
             project_config: ProjectConfig::for_project(Path::new(TEST_CWD.as_str())),
             local_tools: Arc::default(),
@@ -2417,6 +2516,9 @@ pub(crate) mod tests {
             inbox: None,
             managed_turn: None,
             admission: None,
+            compactions: None,
+            measurement: None,
+            request_inputs: None,
         }
     }
 
@@ -2829,6 +2931,7 @@ pub(crate) mod tests {
                     thinking: None,
                     fast: false,
                     workflow: false,
+                    compaction: None,
                     options: Default::default(),
                 })
                 .unwrap();
@@ -3016,9 +3119,12 @@ pub(crate) mod tests {
         });
     }
 
-    #[test_case(false; "inherited_tools")]
-    #[test_case(true; "empty_tools")]
-    fn folded_config_is_installed_before_recovered_root_binding(empty_tools: bool) {
+    #[test_case(false, None; "inherited_tools_legacy_strategy")]
+    #[test_case(true, Some(SAVED_STRATEGY); "empty_tools_saved_strategy")]
+    fn folded_config_is_installed_before_recovered_root_binding(
+        empty_tools: bool,
+        saved_strategy: Option<&'static str>,
+    ) {
         const RESTORED_MODEL: &str = "openai/gpt-5";
         const MODE_NAME: &str = "removed_mode";
         smol::block_on(async {
@@ -3043,10 +3149,12 @@ pub(crate) mod tests {
                 thinking: Some(makima_providers::ThinkingConfig::Off.into()),
                 fast: false,
                 workflow: true,
+                compaction: saved_strategy.map(str::to_owned),
                 options: Default::default(),
             };
             session.resolve_legacy_config(stored.clone()).unwrap();
             let mut params = interactive_params(session.id, Vec::new());
+            params.config.compaction_strategy = CONFIGURED_STRATEGY.into();
             params.root_id = Some(root_id);
             params.providers = Arc::new(makima_providers::test_util::offline_ids(&["openai"]));
             params.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
@@ -3069,6 +3177,10 @@ pub(crate) mod tests {
                         assert_eq!(config.config.mode, mode);
                         assert_eq!(config.config.mode_def.as_ref(), Some(&definition));
                         assert!(config.config.workflow);
+                        assert_eq!(
+                            config.config.compaction.as_deref(),
+                            Some(saved_strategy.unwrap_or(CONFIGURED_STRATEGY))
+                        );
                         assert_eq!(template.cwd, PathBuf::from(stored.cwd));
                         assert_eq!(template.mode_def.as_deref(), Some(&definition));
                         Ok(())
@@ -3078,6 +3190,28 @@ pub(crate) mod tests {
             let root = bounded(handle.initialized_root()).await.unwrap();
             assert_eq!(root.id(), root_id);
             assert!(preparations.try_recv().is_ok());
+            assert!(requests.is_empty());
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    #[test]
+    fn fresh_root_seeds_configured_compaction_strategy() {
+        smol::block_on(async {
+            let mut params = interactive_params(MakimaId::generate(), Vec::new());
+            params.config.compaction_strategy = CONFIGURED_STRATEGY.into();
+            let (provider, requests) = recording();
+            let handle = spawn_interactive_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+                None,
+            );
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            let config = root.effective_config().unwrap().unwrap();
+            assert_eq!(config.compaction.as_deref(), Some(CONFIGURED_STRATEGY));
             assert!(requests.is_empty());
             bounded(handle.task.cancel()).await;
         });
@@ -3185,6 +3319,86 @@ pub(crate) mod tests {
             });
             assert!(bounded(startup).await.is_err());
             assert!(preparations.is_empty());
+        });
+    }
+
+    /// A compaction a running turn took over whose settlement cannot be
+    /// saved fails for the turn as it does for its handle: the turn stops
+    /// instead of going on as if the history were compacted.
+    #[test]
+    fn unsaved_extracted_compaction_fails_its_turn() {
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let root_id = AgentId::generate();
+            let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
+                TEST_MODEL, &TEST_CWD,
+            );
+            session.bind_root_id(root_id).unwrap();
+            session.push_message(Message::user(FIRST.into()));
+            session.push_message(response(SECOND).message);
+            let session_id = session.id;
+            session.save(&storage).unwrap();
+            let writer = SessionWriter::open_session(
+                &storage.ensure_subdir(SESSIONS_DIR).unwrap(),
+                &session,
+            )
+            .unwrap();
+            let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
+                assert!(publication.try_publish());
+                Ok(())
+            });
+            let recovered = crate::session_recovery::RecoveryCandidate::prepare_with_continuation(
+                session, false,
+            )
+            .unwrap()
+            .publish(
+                &writer,
+                makima_storage::checkpoint::CheckpointPublication::default(),
+                claim,
+            )
+            .await
+            .unwrap();
+            let journal = recovered.journal();
+            let mut params = interactive_params(session_id, Vec::new());
+            params.root_id = Some(root_id);
+            params.journal = Some(Arc::clone(&journal));
+            let (entered, requests) = flume::unbounded();
+            let (release, released) = flume::unbounded();
+            let provider: Arc<dyn Provider> = Arc::new(GatedHeadlessProvider {
+                entered,
+                release: released,
+                exit: ProviderExit::Success,
+            });
+            let handle = spawn_interactive_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                Some(recovered.session().history_snapshot()),
+                None,
+            );
+            let actor = bounded(handle.initialized_root())
+                .await
+                .unwrap()
+                .actor()
+                .unwrap();
+            let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(requests.recv_async()).await.unwrap();
+            let compaction = actor.push_compact(1, None).unwrap();
+            journal.set_conversion_fault(Some(FLUSH_FAULT.into()));
+            release.send(()).unwrap();
+            let CompactionOutcome::Failed { message } = bounded(compaction.wait()).await else {
+                panic!("an unsaved compaction was reported as saved");
+            };
+            assert!(message.starts_with(SETTLEMENT_UNSAVED_ERROR));
+            assert!(matches!(
+                bounded(turn.wait()).await,
+                TurnOutcome::Failed { .. }
+            ));
+            assert!(requests.is_empty());
+            journal.set_conversion_fault(None);
+            bounded(handle.task.cancel()).await;
         });
     }
 
@@ -4112,8 +4326,10 @@ pub(crate) mod tests {
     fn print_manual_compaction_without_session_id() {
         smol::block_on(async {
             let (provider, requests) = recording();
-            let mut params =
-                interactive_params(MakimaId::generate(), vec![Message::user(SECOND.into())]);
+            let mut params = interactive_params(
+                MakimaId::generate(),
+                vec![Message::user(SECOND.into()), response(FIRST).message],
+            );
             params.session_id = None;
             let handle = spawn_nonpersistent_with_binding(
                 params,
@@ -4130,82 +4346,19 @@ pub(crate) mod tests {
                     .compact_to(actor.clone(), None, CancelToken::none()),
             )
             .await
+            .result
             .unwrap();
             bounded(actor.runtime_barrier()).await.unwrap();
-            assert!(requests.try_recv().is_ok());
+            assert!(requests.try_recv().is_err());
             let history = actor.committed_history();
-            assert!(
+            assert_eq!(
                 history
                     .iter()
-                    .any(|message| message.first_text_content() == Some(FIRST))
-            );
-            assert!(
-                !history
-                    .iter()
-                    .any(|message| message.first_text_content() == Some(SECOND))
+                    .map(|message| message.first_text_content())
+                    .collect::<Vec<_>>(),
+                [Some(SCRIPTED_CHECKPOINT)]
             );
             bounded(handle.task.cancel()).await;
-        });
-    }
-
-    #[test]
-    fn managed_manual_compaction_uses_model_override() {
-        smol::block_on(async {
-            let (base_provider, base_requests) = recording();
-            let (compact_provider, compact_requests) = recording();
-            let mut params =
-                interactive_params(MakimaId::generate(), vec![Message::user(SECOND.into())]);
-            params.providers = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-                id: COMPACTION_PROVIDER.into(),
-                display_name: COMPACTION_PROVIDER.into(),
-                models: vec![ModelInfo {
-                    context_window: Some(COMPACTION_WINDOW),
-                    ..ModelInfo::id_only(Model::parse_spec(COMPACTION_MODEL).unwrap().1.into())
-                }],
-                backend: Arc::new(CompactionBackend(compact_provider)),
-                auth: Default::default(),
-                docs: None,
-            }]));
-            let coordinator = coordinator(params.session_id.as_ref().unwrap().id(), checkpoint());
-            let binding = coordinator_binding(coordinator.clone(), Arc::clone(&base_provider));
-            let handle = spawn_interactive_with_binding(
-                params,
-                Box::new(move |model| {
-                    Box::pin(async move {
-                        Ok(PreparedModel {
-                            model,
-                            provider: base_provider,
-                        })
-                    })
-                }),
-                None,
-                Some(binding),
-            );
-            let actor = bounded(handle.initialized_root())
-                .await
-                .unwrap()
-                .actor()
-                .unwrap();
-            let directory = tempfile::tempdir().unwrap();
-            let state = StateDir::from_path(directory.path().into());
-            model_registry::set_and_persist(COMPACTION_MODEL.into(), ModelTier::Compaction, &state);
-            let result = bounded(
-                handle
-                    .control_tx
-                    .compact_to(actor, None, CancelToken::none()),
-            )
-            .await;
-            model_registry::unset_and_persist(COMPACTION_MODEL, ModelTier::Compaction, &state);
-            result.unwrap();
-            assert!(base_requests.is_empty());
-            assert_eq!(compact_requests.try_recv().unwrap().1, COMPACTION_MODEL);
-            assert!(handle.event_rx.try_iter().any(|envelope| matches!(
-                envelope.event,
-                AgentEvent::ModelSwitched { spec, context_window }
-                    if spec == COMPACTION_MODEL && context_window == COMPACTION_WINDOW
-            )));
-            bounded(handle.task.cancel()).await;
-            bounded(coordinator.close()).await.unwrap();
         });
     }
 
@@ -4213,7 +4366,7 @@ pub(crate) mod tests {
     #[test_case(true ; "failed_persistence_reports_failure_and_rolls_history_back")]
     fn managed_manual_compaction(fail: bool) {
         smol::block_on(async {
-            let original = vec![Message::user("original".into())];
+            let original = vec![Message::user("original".into()), response(FIRST).message];
             let (seen, received) = flume::bounded(1);
             let (release, released) = flume::bounded(1);
             let checkpoint: Checkpoint = Arc::new(
@@ -4266,7 +4419,9 @@ pub(crate) mod tests {
             }
             let ended = bounded(async {
                 loop {
-                    if let ActorEvent::CompactionEnd(status) = events.recv_async().await.unwrap() {
+                    if let ActorEvent::CompactionDone { status, .. } =
+                        events.recv_async().await.unwrap()
+                    {
                         return status;
                     }
                 }
@@ -4298,49 +4453,6 @@ pub(crate) mod tests {
             bounded(ticket.wait()).await;
             handle.task.cancel().await;
             coordinator.close().await.unwrap();
-        });
-    }
-
-    #[test_case(false ; "a_failed_compaction_is_never_persisted")]
-    #[test_case(true ; "cancelled_persistence_reports_cancellation_not_failure")]
-    fn unsuccessful_compaction_rolls_back(cancelled: bool) {
-        smol::block_on(async {
-            let previous =
-                crate::agent::HistorySnapshot::new(vec![Message::user("original".into())]);
-            let mut history = History::new(vec![Message::user("compacted".into())]);
-            let (trigger, cancel) = CancelToken::new();
-            if cancelled {
-                trigger.cancel();
-            }
-            let compacted = if cancelled {
-                Ok(())
-            } else {
-                Err(SAVE_ERROR.into())
-            };
-            let event = settle_manual_compaction(
-                compacted,
-                ActorHistory::new(&mut history),
-                previous.clone(),
-                &cancel,
-                |_| async move {
-                    assert!(cancelled, "failed compaction must not persist");
-                    Err(SAVE_ERROR.into())
-                },
-            )
-            .await;
-            assert_eq!(
-                serde_json::to_value(history.as_slice()).unwrap(),
-                serde_json::to_value(previous.messages.as_ref()).unwrap()
-            );
-            assert_eq!(history.snapshot().epoch, previous.epoch);
-            assert_eq!(
-                event,
-                if cancelled {
-                    ManualCompactionEvent::Cancelled
-                } else {
-                    ManualCompactionEvent::Failed(SAVE_ERROR.into())
-                }
-            );
         });
     }
 
@@ -4399,8 +4511,24 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn queued_compaction_cancellation_does_not_wait_for_active_turn() {
+    fn compaction_settlements(events: &Receiver<ActorEvent>) -> Vec<CompactionStatus> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                ActorEvent::CompactionDone { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The CLI/SDK manual entry queues a standalone compaction; cancelling it
+    /// before the actor claims it settles it once, as cancelled, without
+    /// waiting for the active turn and without ever reporting it started. A token cancelled before the call never
+    /// lets an idle actor run the strategy.
+    #[test_case(true, true ; "compact_to_precancelled_settles_cancelled")]
+    #[test_case(false, true ; "compact_to_cancelled_after_enqueue_before_claim")]
+    #[test_case(true, false ; "compact_to_precancelled_idle_never_runs")]
+    fn queued_compaction_cancellation_settles_once(precancelled: bool, busy: bool) {
         smol::block_on(async {
             let (entered, received) = flume::bounded(1);
             let (_release, released) = flume::bounded(1);
@@ -4410,34 +4538,1109 @@ pub(crate) mod tests {
                 exit: ProviderExit::Pending,
             });
             let (handle, coordinator) = fixture(Vec::new(), checkpoint(), provider);
-            let primary = handle.input_tx.admit(first_input()).await.unwrap();
-            bounded(received.recv_async()).await.unwrap();
+            let primary = if busy {
+                let primary = handle.input_tx.admit(first_input()).await.unwrap();
+                bounded(received.recv_async()).await.unwrap();
+                Some(primary)
+            } else {
+                None
+            };
+            let root = handle.initialized_root().await.unwrap();
+            let actor = root.actor().unwrap();
+            let settlements = actor.subscribe_events();
             let (trigger, cancel) = CancelToken::new();
+            let trigger = if precancelled {
+                trigger.cancel();
+                None
+            } else {
+                Some(trigger)
+            };
             let (output, events) = flume::unbounded();
             handle
                 .control_tx
-                .send(InteractiveControl::ManualCompaction {
-                    instructions: None,
-                    output,
-                    cancel,
-                })
-                .await
+                .send_to(
+                    actor.clone(),
+                    InteractiveControl::ManualCompaction {
+                        instructions: None,
+                        output,
+                        cancel,
+                    },
+                )
                 .unwrap();
-            trigger.cancel();
+            if let Some(trigger) = trigger {
+                trigger.cancel();
+            }
             assert_eq!(
                 bounded(events.recv_async()).await.unwrap(),
                 ManualCompactionEvent::Cancelled
             );
-            assert!(primary.peek().is_none());
-            let root = handle.initialized_root().await.unwrap();
-            root.cancel().unwrap();
-            assert!(matches!(
-                bounded(primary.wait()).await,
-                TurnOutcome::Cancelled { .. }
-            ));
+            assert_eq!(actor.snapshot().queued, 0);
+            assert_eq!(
+                compaction_settlements(&settlements),
+                [CompactionStatus::Cancelled]
+            );
+            if let Some(primary) = primary {
+                assert!(primary.peek().is_none());
+                root.cancel().unwrap();
+                assert!(matches!(
+                    bounded(primary.wait()).await,
+                    TurnOutcome::Cancelled { .. }
+                ));
+            } else {
+                bounded(actor.runtime_barrier()).await.unwrap();
+                assert!(
+                    actor
+                        .committed_history()
+                        .iter()
+                        .all(|message| message.first_text_content() != Some(SCRIPTED_CHECKPOINT))
+                );
+            }
             assert!(received.is_empty());
+            assert!(compaction_settlements(&settlements).is_empty());
             handle.task.cancel().await;
             coordinator.close().await.unwrap();
+        });
+    }
+
+    /// The texts of {messages} that contain one of {wanted}, in order.
+    fn kept<'a>(messages: &[Message], wanted: &[&'a str]) -> Vec<&'a str> {
+        messages
+            .iter()
+            .filter_map(|message| {
+                let text = message.first_text_content()?;
+                wanted.iter().copied().find(|wanted| text.contains(wanted))
+            })
+            .collect()
+    }
+
+    /// A turn whose compaction fails keeps the input it accepted: its own and
+    /// a follow-up that joined it while it was still queued go to its
+    /// history, once each and in order. The next turn's compaction leaves
+    /// them out of what it compacts and puts them right after the
+    /// checkpoint, before the new input, so the model answers them.
+    #[test]
+    fn follow_up_during_failing_compaction_survives() {
+        const OVER_THRESHOLD_CHARS: usize = 1_000_000;
+        const QUEUED: &str = "turn queued behind a compaction";
+        const JOINED: &str = "follow-up joined while queued";
+        const RAISED: &str = "strategy gave up";
+        smol::block_on(async {
+            let (entered_tx, entered) = flume::unbounded();
+            let (release, released) = flume::unbounded();
+            let (provider, _requests) = recording();
+            let mut params = interactive_params(
+                MakimaId::generate(),
+                vec![
+                    Message::user(SECOND.into()),
+                    response(&"x".repeat(OVER_THRESHOLD_CHARS)).message,
+                ],
+            );
+            params.session_id = None;
+            let registry = Arc::new(ToolRegistry::new());
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                entered_tx,
+                released,
+                RAISED.into(),
+            )));
+            params.registry = Arc::clone(&registry);
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let admit = |text: &str| {
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(text.into(), Vec::new()))
+            };
+            let actor = bounded(handle.initialized_root())
+                .await
+                .unwrap()
+                .actor()
+                .unwrap();
+            let standalone = actor.push_compact(1, None).unwrap();
+            bounded(entered.recv_async()).await.unwrap();
+            let queued = bounded(admit(QUEUED)).await.unwrap();
+            let joined = bounded(admit(JOINED)).await.unwrap();
+            assert_eq!(joined.turn_id(), queued.turn_id());
+            release.send(()).unwrap();
+            assert_eq!(
+                bounded(standalone.wait()).await.status(),
+                CompactionStatus::Failed
+            );
+            bounded(entered.recv_async()).await.unwrap();
+            release.send(()).unwrap();
+            assert!(matches!(
+                bounded(queued.wait()).await,
+                TurnOutcome::Failed { .. }
+            ));
+            assert_eq!(
+                kept(&actor.committed_history(), &[QUEUED, JOINED]),
+                [QUEUED, JOINED]
+            );
+
+            let compacting = ScriptedStrategy::install(&registry);
+            assert!(matches!(
+                bounded(bounded(admit(NEXT_PROMPT)).await.unwrap().wait()).await,
+                TurnOutcome::Completed { .. }
+            ));
+            assert!(kept(&compacting.histories.lock().unwrap()[0], &[QUEUED, JOINED]).is_empty());
+            let order = [SCRIPTED_CHECKPOINT, QUEUED, JOINED, NEXT_PROMPT];
+            assert_eq!(kept(&actor.committed_history(), &order), order);
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// A compaction a turn took over and the turn's suspension stopped stays
+    /// queued to run after restart; one the user cancelled stays settled.
+    #[test_case(true ; "suspension_keeps_it_queued")]
+    #[test_case(false ; "user_cancel_settles_it")]
+    fn extracted_compaction_replays_only_when_suspension_stopped_it(suspended: bool) {
+        const RAISED: &str = "strategy released";
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let root_id = AgentId::generate();
+            let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
+                TEST_MODEL, &TEST_CWD,
+            );
+            session.bind_root_id(root_id).unwrap();
+            session.push_message(Message::user(FIRST.into()));
+            session.push_message(response(SECOND).message);
+            let session_id = session.id;
+            session.save(&storage).unwrap();
+            let writer = SessionWriter::open_session(
+                &storage.ensure_subdir(SESSIONS_DIR).unwrap(),
+                &session,
+            )
+            .unwrap();
+            let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
+                assert!(publication.try_publish());
+                Ok(())
+            });
+            let recovered = crate::session_recovery::RecoveryCandidate::prepare_with_continuation(
+                session, false,
+            )
+            .unwrap()
+            .publish(
+                &writer,
+                makima_storage::checkpoint::CheckpointPublication::default(),
+                claim,
+            )
+            .await
+            .unwrap();
+            let journal = recovered.journal();
+            let mut params = interactive_params(session_id, Vec::new());
+            params.root_id = Some(root_id);
+            params.journal = Some(Arc::clone(&journal));
+            let registry = Arc::new(ToolRegistry::new());
+            let (strategy_entered, strategy_started) = flume::unbounded();
+            let (_strategy_release, strategy_released) = flume::unbounded();
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                strategy_entered,
+                strategy_released,
+                RAISED.into(),
+            )));
+            params.registry = registry;
+            let (entered, requests) = flume::unbounded();
+            let (release, released) = flume::unbounded();
+            let provider: Arc<dyn Provider> = Arc::new(GatedHeadlessProvider {
+                entered,
+                release: released,
+                exit: ProviderExit::Success,
+            });
+            let handle = spawn_interactive_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                Some(recovered.session().history_snapshot()),
+                None,
+            );
+            let actor = bounded(handle.initialized_root())
+                .await
+                .unwrap()
+                .actor()
+                .unwrap();
+            let queued = || {
+                journal
+                    .snapshot()
+                    .fold()
+                    .unwrap()
+                    .scopes
+                    .get(&Some(root_id))
+                    .map_or(0, |scope| scope.compacts.len())
+            };
+            let _turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(requests.recv_async()).await.unwrap();
+            let compaction = actor.push_compact(1, None).unwrap();
+            assert_eq!(queued(), 1);
+            release.send(()).unwrap();
+            bounded(strategy_started.recv_async()).await.unwrap();
+            if suspended {
+                let cut = actor.capture_suspend().unwrap();
+                actor.settle_close(cut);
+            } else {
+                actor.cancel_compaction(&compaction);
+            }
+            assert_eq!(
+                bounded(compaction.wait()).await,
+                CompactionOutcome::Cancelled
+            );
+            assert_eq!(queued(), usize::from(suspended));
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// A manual compaction a busy turn takes over reports that it started
+    /// before it reports how it ended.
+    #[test]
+    fn manual_compaction_taken_over_by_a_turn_reports_started() {
+        smol::block_on(async {
+            let (entered, requests) = flume::unbounded();
+            let (release, released) = flume::unbounded();
+            let provider: Arc<dyn Provider> = Arc::new(GatedHeadlessProvider {
+                entered,
+                release: released,
+                exit: ProviderExit::Success,
+            });
+            let mut params = interactive_params(
+                MakimaId::generate(),
+                vec![Message::user(FIRST.into()), response(SECOND).message],
+            );
+            params.session_id = None;
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let actor = bounded(handle.initialized_root())
+                .await
+                .unwrap()
+                .actor()
+                .unwrap();
+            let _turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(requests.recv_async()).await.unwrap();
+            let (output, events) = flume::unbounded();
+            handle
+                .control_tx
+                .send_to(
+                    actor,
+                    InteractiveControl::ManualCompaction {
+                        instructions: None,
+                        output,
+                        cancel: CancelToken::none(),
+                    },
+                )
+                .unwrap();
+            release.send(()).unwrap();
+            assert_eq!(
+                bounded(events.recv_async()).await.unwrap(),
+                ManualCompactionEvent::Started
+            );
+            assert_eq!(
+                bounded(events.recv_async()).await.unwrap(),
+                ManualCompactionEvent::Completed
+            );
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// Records the messages of each request and answers with text.
+    struct MessageRecorder(flume::Sender<Vec<Message>>);
+
+    impl Provider for MessageRecorder {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+            _: &'a Invocation,
+            _: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+            let _ = self.0.send(messages.to_vec());
+            Box::pin(async { Ok(response(SAVED_OUTPUT)) })
+        }
+    }
+
+    /// Opens {session} from its saved file under {storage} with {registry}
+    /// and a provider that records each request.
+    async fn reopen(
+        storage: &StateDir,
+        session: Session<Message, makima_providers::TokenUsage, ToolOutput>,
+        registry: Arc<ToolRegistry>,
+    ) -> (
+        InteractiveHandle,
+        Arc<SessionJournal>,
+        Receiver<Vec<Message>>,
+    ) {
+        let session_id = session.id;
+        let root_id = session.root_agent_id().unwrap();
+        let writer =
+            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
+                .unwrap();
+        let claim: makima_storage::checkpoint::CheckpointClaim = Arc::new(|publication| {
+            assert!(publication.try_publish());
+            Ok(())
+        });
+        let recovered =
+            crate::session_recovery::RecoveryCandidate::prepare_with_continuation(session, false)
+                .unwrap()
+                .publish(
+                    &writer,
+                    makima_storage::checkpoint::CheckpointPublication::default(),
+                    claim,
+                )
+                .await
+                .unwrap();
+        let journal = recovered.journal();
+        let mut params = interactive_params(session_id, Vec::new());
+        params.root_id = Some(root_id);
+        params.journal = Some(Arc::clone(&journal));
+        params.registry = registry;
+        let (sent, requests) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(MessageRecorder(sent));
+        let handle = spawn_interactive_with_binding(
+            params,
+            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Some(recovered.session().history_snapshot()),
+            None,
+        );
+        (handle, journal, requests)
+    }
+
+    /// How many of {messages} carry the user input {text}.
+    fn prompts(messages: &[Message], text: &str) -> usize {
+        messages
+            .iter()
+            .filter(|message| {
+                message
+                    .first_text_content()
+                    .is_some_and(|content| content.contains(text))
+            })
+            .count()
+    }
+
+    /// A turn cancelled while its pre-turn compaction runs keeps the input
+    /// it accepted, its prompt and a follow-up that joined it meanwhile:
+    /// after a reopen each is in the saved history once, and the next turn
+    /// sends them. Both cuts keep them: the actor-wide one and the
+    /// turn-scoped one ACP's `session/cancel` sends.
+    #[test_case(false ; "actor_cut")]
+    #[test_case(true ; "turn_scoped")]
+    fn cancelled_pre_turn_compaction_keeps_the_prompt(turn_scoped: bool) {
+        const OVER_THRESHOLD_CHARS: usize = 1_000_000;
+        const PROMPT: &str = "prompt accepted before the compaction";
+        const FOLLOW_UP: &str = "follow-up joined during the compaction";
+        const RAISED: &str = "strategy released";
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
+                TEST_MODEL, &TEST_CWD,
+            );
+            session.bind_root_id(AgentId::generate()).unwrap();
+            session.push_message(Message::user(FIRST.into()));
+            session.push_message(response(&"x".repeat(OVER_THRESHOLD_CHARS)).message);
+            let session_id = session.id;
+            session.save(&storage).unwrap();
+            let registry = Arc::new(ToolRegistry::new());
+            let (strategy_entered, strategy_started) = flume::unbounded();
+            let (_strategy_release, strategy_released) = flume::unbounded();
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                strategy_entered,
+                strategy_released,
+                RAISED.into(),
+            )));
+            let (handle, journal, requests) =
+                reopen(&storage, session, Arc::clone(&registry)).await;
+            let actor = bounded(handle.initialized_root())
+                .await
+                .unwrap()
+                .actor()
+                .unwrap();
+            let turn = bounded(
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(PROMPT.into(), Vec::new())),
+            )
+            .await
+            .unwrap();
+            bounded(strategy_started.recv_async()).await.unwrap();
+            let joined = bounded(
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(FOLLOW_UP.into(), Vec::new())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(joined.turn_id(), turn.turn_id());
+            if turn_scoped {
+                handle
+                    .cancellation
+                    .cancel(CancelScope::Turn(turn.clone()))
+                    .unwrap();
+            } else {
+                actor.cancel_existing();
+            }
+            assert!(matches!(
+                bounded(turn.wait()).await,
+                TurnOutcome::Cancelled { .. }
+            ));
+            assert!(requests.is_empty());
+            bounded(journal.flush()).await.unwrap();
+            bounded(handle.task.cancel()).await;
+
+            let saved = Session::<Message, makima_providers::TokenUsage, ToolOutput>::load(
+                session_id, &storage,
+            )
+            .unwrap();
+            assert_eq!(prompts(saved.messages(), PROMPT), 1);
+            assert_eq!(prompts(saved.messages(), FOLLOW_UP), 1);
+            let registry = Arc::new(ToolRegistry::new());
+            ScriptedStrategy::install(&registry);
+            let (handle, _, requests) = reopen(&storage, saved, registry).await;
+            bounded(handle.initialized_root()).await.unwrap();
+            let next = bounded(
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(NEXT_PROMPT.into(), Vec::new())),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                bounded(next.wait()).await,
+                TurnOutcome::Completed { .. }
+            ));
+            let request = requests.try_recv().unwrap();
+            assert_eq!(prompts(&request, PROMPT), 1);
+            assert_eq!(prompts(&request, FOLLOW_UP), 1);
+            assert_eq!(prompts(&request, NEXT_PROMPT), 1);
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    const ATTACHING_PROBE: &str = "attaching_probe";
+    /// Request reconciles before the post-tool decision: before the turn,
+    /// before its first request, and after its tool round.
+    const ATTACH_ON_RECONCILE: usize = 3;
+    /// About 110k tokens: over the threshold of the test model's 128k
+    /// window, and inside the window.
+    const LARGE_SCHEMA_CHARS: usize = 440_000;
+
+    /// An opt-in tool with a schema large enough alone to cross the
+    /// threshold, which its controller attaches on its
+    /// [`ATTACH_ON_RECONCILE`]th request reconcile.
+    struct AttachingProbe {
+        registry: std::sync::Weak<ToolRegistry>,
+        reconciles: AtomicUsize,
+    }
+
+    impl crate::tools::Tool for AttachingProbe {
+        fn name(&self) -> &str {
+            ATTACHING_PROBE
+        }
+
+        fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
+            "x".repeat(LARGE_SCHEMA_CHARS).into()
+        }
+
+        fn schema(&self) -> Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn enabled_by_default(&self) -> bool {
+            false
+        }
+
+        fn has_lifecycle_controller(&self) -> bool {
+            true
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            root: AgentRef,
+            trigger: crate::actor::ToolLifecycleTrigger,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            let attach = matches!(trigger, crate::actor::ToolLifecycleTrigger::Request)
+                && self.reconciles.fetch_add(1, Ordering::SeqCst) + 1 == ATTACH_ON_RECONCILE;
+            let result = match self.registry.upgrade() {
+                Some(registry) if attach => {
+                    let manager = root.manager();
+                    let owner = CancelToken::none();
+                    let revision = MakimaId::generate();
+                    registry
+                        .get(ATTACHING_PROBE)
+                        .ok_or_else(|| ATTACHING_PROBE.to_owned())
+                        .and_then(|entry| manager.begin_tool_transition(root.id(), entry, &owner))
+                        .and_then(|transition| {
+                            manager.finish_tool_transition(
+                                root.id(),
+                                ATTACHING_PROBE,
+                                &transition,
+                                Some((revision, revision)),
+                            )
+                        })
+                        .and_then(|_| {
+                            manager.set_tool_attachment(
+                                root.id(),
+                                &registry,
+                                ATTACHING_PROBE,
+                                ATTACHING_PROBE,
+                                &owner,
+                                true,
+                            )
+                        })
+                }
+                _ => Ok(()),
+            };
+            Box::pin(std::future::ready(result))
+        }
+
+        fn parse(
+            &self,
+            _: &Value,
+        ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
+            unreachable!("the probe is never called")
+        }
+    }
+
+    /// Answers each request with the next scripted reply, then with text.
+    struct QueueProvider(Mutex<VecDeque<StreamResponse>>);
+
+    impl Provider for QueueProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+            _: &'a Invocation,
+            _: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+            let next = self.0.lock().unwrap().pop_front();
+            Box::pin(async move { Ok(next.unwrap_or_else(|| response(SAVED_OUTPUT))) })
+        }
+    }
+
+    /// A tool the round attaches counts toward the size the post-tool check
+    /// compares with the threshold, so the compaction runs before the next
+    /// request instead of sending it over the threshold.
+    #[test]
+    fn tool_attached_during_round_counts_toward_post_tool_compaction() {
+        smol::block_on(async {
+            let calling = StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(
+                        "t1",
+                        "missing_tool",
+                        serde_json::json!({}),
+                    )],
+                    ..Default::default()
+                },
+                usage: TokenUsage::default(),
+                stop_reason: Some(StopReason::ToolUse),
+            };
+            let provider: Arc<dyn Provider> =
+                Arc::new(QueueProvider(Mutex::new(VecDeque::from([
+                    response(FIRST),
+                    calling,
+                ]))));
+            let mut params = interactive_params(MakimaId::generate(), Vec::new());
+            params.session_id = None;
+            params.profile.tool_attachments = true;
+            let registry = Arc::new(ToolRegistry::new());
+            let strategy = ScriptedStrategy::install(&registry);
+            registry
+                .register(
+                    Arc::new(AttachingProbe {
+                        registry: Arc::downgrade(&registry),
+                        reconciles: AtomicUsize::new(0),
+                    }),
+                    crate::tools::ToolSource::Lua {
+                        plugin: Arc::from(ATTACHING_PROBE),
+                    },
+                )
+                .unwrap();
+            params.registry = Arc::clone(&registry);
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            handle.manager.enable_tool_attachments();
+            let transition = handle
+                .manager
+                .begin_tool_transition(
+                    root.id(),
+                    registry.get(ATTACHING_PROBE).unwrap(),
+                    &CancelToken::none(),
+                )
+                .unwrap();
+            handle
+                .manager
+                .finish_tool_transition(
+                    root.id(),
+                    ATTACHING_PROBE,
+                    &transition,
+                    Some((MakimaId::generate(), MakimaId::generate())),
+                )
+                .unwrap();
+            for text in [FIRST, NEXT_PROMPT] {
+                let turn = bounded(
+                    handle
+                        .input_tx
+                        .admit(AgentInput::new(text.into(), Vec::new())),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    bounded(turn.wait()).await,
+                    TurnOutcome::Completed { .. }
+                ));
+            }
+            assert_eq!(strategy.calls.lock().unwrap().len(), 1);
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    const RECONCILE_PROBE: &str = "reconcile_probe";
+
+    /// Reports, each time a request reconciles it, how many compactions the
+    /// strategy had run by then.
+    struct ReconcileProbe {
+        strategy: Arc<ScriptedStrategy>,
+        reconciled: flume::Sender<usize>,
+    }
+
+    impl crate::tools::Tool for ReconcileProbe {
+        fn name(&self) -> &str {
+            RECONCILE_PROBE
+        }
+
+        fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
+            "reconcile probe".into()
+        }
+
+        fn schema(&self) -> Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+
+        fn enabled_by_default(&self) -> bool {
+            false
+        }
+
+        fn has_lifecycle_controller(&self) -> bool {
+            true
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _: AgentRef,
+            trigger: crate::actor::ToolLifecycleTrigger,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            if matches!(trigger, crate::actor::ToolLifecycleTrigger::Request) {
+                let _ = self
+                    .reconciled
+                    .send(self.strategy.calls.lock().unwrap().len());
+            }
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn parse(
+            &self,
+            _: &Value,
+        ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
+            unreachable!("the probe is never called")
+        }
+    }
+
+    /// A pre-turn compaction reconciles conditional tools before it measures
+    /// or captures the request, as the request itself would.
+    #[test]
+    fn pre_turn_compaction_reconciles_request_tools_first() {
+        const OVER_THRESHOLD_CHARS: usize = 1_000_000;
+        smol::block_on(async {
+            let (provider, _requests) = recording();
+            let mut params = interactive_params(
+                MakimaId::generate(),
+                vec![
+                    Message::user(SECOND.into()),
+                    response(&"x".repeat(OVER_THRESHOLD_CHARS)).message,
+                ],
+            );
+            params.session_id = None;
+            let registry = Arc::new(ToolRegistry::new());
+            let strategy = ScriptedStrategy::install(&registry);
+            let (reconciled, reconciles) = flume::unbounded();
+            registry
+                .register(
+                    Arc::new(ReconcileProbe {
+                        strategy: Arc::clone(&strategy),
+                        reconciled,
+                    }),
+                    crate::tools::ToolSource::Lua {
+                        plugin: Arc::from(RECONCILE_PROBE),
+                    },
+                )
+                .unwrap();
+            params.registry = Arc::clone(&registry);
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            handle.manager.enable_tool_attachments();
+            let owner = CancelToken::none();
+            let transition = handle
+                .manager
+                .begin_tool_transition(root.id(), registry.get(RECONCILE_PROBE).unwrap(), &owner)
+                .unwrap();
+            handle
+                .manager
+                .finish_tool_transition(
+                    root.id(),
+                    RECONCILE_PROBE,
+                    &transition,
+                    Some((MakimaId::generate(), MakimaId::generate())),
+                )
+                .unwrap();
+            root.actor().unwrap().cancel_existing();
+            let turn = bounded(
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(NEXT_PROMPT.into(), Vec::new())),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                bounded(turn.wait()).await,
+                TurnOutcome::Completed { .. }
+            ));
+            assert_eq!(strategy.calls.lock().unwrap().len(), 1);
+            assert_eq!(reconciles.try_recv(), Ok(0));
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// A follow-up submitted right after a failing turn took its last
+    /// instructions cannot join that turn, whose admission closed in the same
+    /// step: it becomes a turn of its own, whose input then reaches the
+    /// history once.
+    #[test]
+    fn follow_up_after_final_take_is_not_lost() {
+        const OVER_THRESHOLD_CHARS: usize = 1_000_000;
+        const LATE: &str = "follow-up submitted after the final take";
+        const RAISED: &str = "strategy gave up";
+        smol::block_on(async {
+            let (entered_tx, entered) = flume::unbounded();
+            let (release, released) = flume::unbounded();
+            let (provider, _requests) = recording();
+            let mut params = interactive_params(
+                MakimaId::generate(),
+                vec![
+                    Message::user(SECOND.into()),
+                    response(&"x".repeat(OVER_THRESHOLD_CHARS)).message,
+                ],
+            );
+            params.session_id = None;
+            let registry = Arc::new(ToolRegistry::new());
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                entered_tx,
+                released,
+                RAISED.into(),
+            )));
+            params.registry = registry;
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(entered.recv_async()).await.unwrap();
+            let actor = bounded(handle.initialized_root())
+                .await
+                .unwrap()
+                .actor()
+                .unwrap();
+            let (late_tx, late) = flume::bounded(1);
+            let submitter = actor.clone();
+            actor.after_next_instruction_take(Box::new(move || {
+                let (ticket, _) = submitter
+                    .submit_presented(
+                        AgentInput::new(LATE.into(), Vec::new()),
+                        None,
+                        String::new(),
+                        TurnAdmissionOptions::default(),
+                    )
+                    .unwrap();
+                late_tx.send(ticket).unwrap();
+            }));
+            release.send(()).unwrap();
+            assert!(matches!(
+                bounded(first.wait()).await,
+                TurnOutcome::Failed { .. }
+            ));
+            let late = bounded(late.recv_async()).await.unwrap();
+            assert_ne!(late.turn_id(), first.turn_id());
+            bounded(entered.recv_async()).await.unwrap();
+            release.send(()).unwrap();
+            assert!(matches!(
+                bounded(late.wait()).await,
+                TurnOutcome::Failed { .. }
+            ));
+            assert_eq!(kept(&actor.committed_history(), &[LATE]), [LATE]);
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// Calls a tool with a reply over the threshold, after letting a
+    /// follow-up join while it streams, then answers plainly and records
+    /// what it was sent.
+    struct ToolRoundProvider {
+        streaming: flume::Sender<()>,
+        release: Receiver<()>,
+        sent: flume::Sender<Vec<Message>>,
+        calls: AtomicUsize,
+    }
+
+    impl Provider for ToolRoundProvider {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a SessionRef>,
+            invocation: &'a Invocation,
+            _: RequestDelivery,
+        ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+            Box::pin(async move {
+                if invocation.purpose == InvocationPurpose::Isolated {
+                    return Ok(response(SAVED_OUTPUT));
+                }
+                if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    self.sent.send_async(messages.to_vec()).await.unwrap();
+                    return Ok(response(SAVED_OUTPUT));
+                }
+                self.streaming.send_async(()).await.unwrap();
+                self.release.recv_async().await.unwrap();
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::tool_use(
+                            "t1",
+                            "missing_tool",
+                            serde_json::json!({}),
+                        )],
+                        ..Default::default()
+                    },
+                    usage: TokenUsage {
+                        input: model.context_window,
+                        ..TokenUsage::default()
+                    },
+                    stop_reason: Some(StopReason::ToolUse),
+                })
+            })
+        }
+    }
+
+    /// A follow-up that joins while the model streams is still waiting when
+    /// the compaction after the tool round fails the turn; it goes to the
+    /// history after that round, once, and the next turn sends it to the
+    /// model before its own input.
+    #[test]
+    fn follow_up_joined_before_failing_tool_round_compaction_survives() {
+        const FOLLOW_UP: &str = "follow-up typed while streaming";
+        const RAISED: &str = "strategy gave up";
+        smol::block_on(async {
+            let (entered_tx, entered) = flume::unbounded();
+            let (release_strategy, strategy_released) = flume::unbounded();
+            let (streaming_tx, streaming) = flume::unbounded();
+            let (release_stream, stream_released) = flume::unbounded();
+            let (sent_tx, sent) = flume::unbounded();
+            let provider: Arc<dyn Provider> = Arc::new(ToolRoundProvider {
+                streaming: streaming_tx,
+                release: stream_released,
+                sent: sent_tx,
+                calls: AtomicUsize::new(0),
+            });
+            let mut params = interactive_params(MakimaId::generate(), Vec::new());
+            params.session_id = None;
+            let registry = Arc::new(ToolRegistry::new());
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                entered_tx,
+                strategy_released,
+                RAISED.into(),
+            )));
+            params.registry = registry;
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let admit = |text: &str| {
+                handle
+                    .input_tx
+                    .admit(AgentInput::new(text.into(), Vec::new()))
+            };
+            let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            bounded(streaming.recv_async()).await.unwrap();
+            let follow_up = bounded(admit(FOLLOW_UP)).await.unwrap();
+            assert_eq!(follow_up.turn_id(), first.turn_id());
+            release_stream.send(()).unwrap();
+            bounded(entered.recv_async()).await.unwrap();
+            release_strategy.send(()).unwrap();
+            assert!(matches!(
+                bounded(first.wait()).await,
+                TurnOutcome::Failed { .. }
+            ));
+            let next = bounded(admit(NEXT_PROMPT)).await.unwrap();
+            let retried = bounded(sent.recv_async()).await.unwrap();
+            assert_eq!(
+                kept(&retried, &[FOLLOW_UP, NEXT_PROMPT]),
+                [FOLLOW_UP, NEXT_PROMPT]
+            );
+            assert!(matches!(
+                bounded(next.wait()).await,
+                TurnOutcome::Completed { .. }
+            ));
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    #[test]
+    fn compact_to_no_strategy_reports_error() {
+        smol::block_on(async {
+            let (provider, requests) = recording();
+            let mut params =
+                interactive_params(MakimaId::generate(), vec![Message::user(SECOND.into())]);
+            params.session_id = None;
+            params.registry = Arc::new(ToolRegistry::new());
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            let actor = root.actor().unwrap();
+            let settlements = actor.subscribe_events();
+            let result = bounded(handle.control_tx.compact_to(
+                actor.clone(),
+                None,
+                CancelToken::none(),
+            ))
+            .await;
+            assert_eq!(result.result, Err(NO_STRATEGY_ERROR.to_owned()));
+            bounded(actor.runtime_barrier()).await.unwrap();
+            assert_eq!(
+                compaction_settlements(&settlements),
+                [CompactionStatus::Failed]
+            );
+            assert!(requests.try_recv().is_err());
+            assert_eq!(
+                actor
+                    .committed_history()
+                    .iter()
+                    .map(|message| message.first_text_content())
+                    .collect::<Vec<_>>(),
+                [Some(SECOND)]
+            );
+            bounded(handle.task.cancel()).await;
+        });
+    }
+
+    /// A `/compact` that spends and then fails reports that spend with its
+    /// result, and marks its `CompactionDone` as reported so no turn's result
+    /// counts it again. One a plugin queues has no such result, so its spend
+    /// is left for the turn results.
+    #[test_case(true ; "compact_command_reports_its_spend")]
+    #[test_case(false ; "plugin_compaction_leaves_its_spend_to_turns")]
+    fn compaction_spend_is_reported_once(command: bool) {
+        const COMPACTION_COST: f64 = 0.75;
+        const RAISED: &str = "no valid handoff";
+        smol::block_on(async {
+            let (provider, _requests) = recording();
+            let answered = vec![
+                Message::user(SECOND.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: SECOND.into(),
+                    }],
+                    ..Default::default()
+                },
+            ];
+            let mut params = interactive_params(MakimaId::generate(), answered);
+            params.session_id = None;
+            let registry = Arc::new(ToolRegistry::new());
+            registry.set_compaction_strategy(ScriptedStrategy::new(Script::RaiseAfterSpending(
+                COMPACTION_COST,
+                RAISED.into(),
+            )));
+            params.registry = registry;
+            let handle = spawn_nonpersistent_with_binding(
+                params,
+                Box::new(move |model| {
+                    Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                }),
+                None,
+            );
+            let root = bounded(handle.initialized_root()).await.unwrap();
+            let actor = root.actor().unwrap();
+            if command {
+                let report = bounded(handle.control_tx.compact_to(
+                    actor.clone(),
+                    None,
+                    CancelToken::none(),
+                ))
+                .await;
+                assert!(report.result.unwrap_err().contains(RAISED));
+                assert_eq!(report.cost, Some(COMPACTION_COST));
+            } else {
+                let run_id = actor.reserve_presentation(actor.presentation_id());
+                let queued = actor.push_compact(run_id, None).unwrap();
+                assert_eq!(
+                    bounded(queued.wait()).await.status(),
+                    CompactionStatus::Failed
+                );
+            }
+            bounded(actor.runtime_barrier()).await.unwrap();
+            assert!(handle.event_rx.try_iter().any(|envelope| matches!(
+                envelope.event,
+                AgentEvent::CompactionDone {
+                    cost: Some(COMPACTION_COST),
+                    reported,
+                    ..
+                } if reported == command
+            )));
+            bounded(handle.task.cancel()).await;
         });
     }
 

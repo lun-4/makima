@@ -16,17 +16,19 @@ pub use mcp::protocol::PromptRole;
 pub mod modes;
 pub use actor::{
     ActorBackend, ActorError, ActorEvent, ActorLifecycle, ActorSnapshot, ActorStatus, ActorWork,
-    AgentActorHandle, AgentContextSnapshot, BackendResult, CompactionStatus, CompletionPolicy,
-    ConfigChange, ConfigCommit, ConfigPatch, ControlWork, EffectiveAgentConfig, HistoryChange,
-    InterruptQueue, PendingQueueEntry, PendingSubmission, PreparedModel, QueueProjection,
-    SubmissionId, TranscriptRequest, TranscriptSnapshot, TurnAdmission, TurnAdmissionOptions,
-    TurnContext, TurnOrigin, TurnOutput, TurnProvenance, TurnResult, TurnTicket, WorkKind,
+    AgentActorHandle, AgentContextSnapshot, BackendResult, CompactionHandle, CompactionStatus,
+    CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch, ControlWork, EffectiveAgentConfig,
+    HistoryChange, InterruptQueue, PendingQueueEntry, PendingSubmission, PreparedModel,
+    QueueProjection, SubmissionId, TranscriptRequest, TranscriptSnapshot, TurnAdmission,
+    TurnAdmissionOptions, TurnContext, TurnOrigin, TurnOutput, TurnProvenance, TurnResult,
+    TurnTicket, WorkKind,
 };
+pub use agent::compaction::CompactionOutcome;
 pub use agent::{
     Agent, AgentParams, AgentRunParams, History, HistorySnapshot, Instructions, LoadedInstructions,
     RESTART_TOOL_INTERRUPTION, RunSettings, SharedMessages, UNAVAILABLE_RESULT,
     USER_TOOL_INTERRUPTION, close_dangling_tool_calls, end_conversation_detached,
-    find_subdirectory_instructions, is_instruction_file,
+    find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
 pub use call_scope::{CallGuard, CallHome, CallScope, MoveError, MovedBy};
 pub use cancel::{
@@ -87,6 +89,7 @@ pub use makima_domain::{POST_LEVELS, Post, PostLevel};
 pub use makima_providers::AgentError;
 use makima_providers::Message;
 pub use makima_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
+use makima_storage::id::MakimaId;
 use serde::{Deserialize, Serialize};
 pub use types::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, BufferSnapshot, DoneReason, Envelope,
@@ -136,8 +139,13 @@ pub enum ExtractedCommand {
     Interrupt(Vec<AgentInput>),
     PresentedInterrupt(Vec<PresentedInput>),
     /// Carries the guidance typed as `/compact <instructions>`, for this one
-    /// summary.
-    Compact(Option<String>),
+    /// compaction, the queued operation it settles, and the token that
+    /// cancels this compaction without cancelling the turn running it.
+    Compact {
+        instructions: Option<String>,
+        op: Option<MakimaId>,
+        cancel: Option<CancelToken>,
+    },
 }
 
 pub trait InterruptSource: Send + Sync {

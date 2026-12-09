@@ -691,6 +691,7 @@ mod tests {
             thinking: Some(ThinkingConfig::Effort(Effort::High).into()),
             fast: true,
             workflow: true,
+            compaction: None,
             mode: StoredModeSnapshot {
                 id: "build".into(),
                 label: "Build".into(),
@@ -762,6 +763,7 @@ mod tests {
                 ..Default::default()
             },
             system: String::new(),
+            replace_system: false,
             tools: Vec::new(),
             audience: "all".into(),
             mcp: false,
@@ -775,6 +777,7 @@ mod tests {
                 tools: None,
             },
             plugin: None,
+            fork: None,
         });
         let seq = session.agent_revisions().last().unwrap().0 + 1;
         record.created_seq = seq;

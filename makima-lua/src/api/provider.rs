@@ -229,7 +229,9 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 /// `tools`, `thinking`, `fast`, `session_id` and `invocation`
 /// (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-/// `previous`). `previous` is `{ id, relation, shared }` on every request of
+/// `previous`). `purpose` is `compaction` for the requests of the temporary
+/// agents a compaction strategy runs, `isolated` for an isolated turn and
+/// `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 /// a conversation started from another: `relation` is `continues` (after a
 /// cancel or rewind) or `branches` (a fork, isolated turn or compaction
 /// summary), and the first `shared` messages equal those of the last request

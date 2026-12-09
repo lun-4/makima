@@ -357,7 +357,7 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 ///
 /// Agent events fire for every agent, children included: `"TurnStart"`,
 /// `"TurnEnd"`, `"AgentIdle"`, `"ConfigChanged"`, `"AgentClosed"`,
-/// `"ToolStart"`, `"ToolDone"`, `"AutoCompacting"` and `"CompactionDone"`.
+/// `"ToolStart"`, `"ToolDone"`, `"CompactionStarted"` and `"CompactionDone"`.
 /// Their `ev.agent` is the agent's handle (nil once it has left the graph),
 /// `ctx` is a trusted context pinned to it, and `ev.data` carries `agent_id`,
 /// `session_id` and `parent_id` (nil for a root, so `if ev.data.parent_id then
@@ -368,7 +368,9 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// a compaction) settled, not after a config change alone, and adds `settled`;
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode`;
 /// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`.
-/// `"AutoCompacting"` adds `context_size` and `context_window`.
+/// `"CompactionStarted"` fires when any compaction begins (manual, automatic
+/// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
+/// `context_size` and `context_window`.
 /// `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
 /// `"cancelled"`), and after a compaction inside a turn also
 /// `context_size_before`, `context_size_after` and `context_window`; a

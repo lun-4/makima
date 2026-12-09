@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use makima_agent::CompactionOutcome;
 use makima_agent::{
     ActorBackend, AgentContextSnapshot, AgentInput, AgentManagerHandle, AgentMode, BackendResult,
     ConfigChange, ConfigPatch, ControlWork, DoneReason, PreparedModel, RunSettings, ToolOutput,
@@ -1140,7 +1141,9 @@ impl ActorBackend for ManagedDriver {
         _: TurnContext,
         _: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::CompactDone })
+        Box::pin(async {
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
     }
 }
 

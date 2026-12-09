@@ -257,6 +257,8 @@ impl From<TurnFailureKind> for StoredTurnFailureKind {
             TurnFailureKind::InvalidResponse => Self::InvalidResponse,
             TurnFailureKind::Internal => Self::Internal,
             TurnFailureKind::Compaction => Self::Compaction,
+            TurnFailureKind::ContextOverflow => Self::ContextOverflow,
+            TurnFailureKind::Aborted => Self::Aborted,
         }
     }
 }
@@ -272,6 +274,8 @@ impl From<StoredTurnFailureKind> for TurnFailureKind {
             StoredTurnFailureKind::InvalidResponse => Self::InvalidResponse,
             StoredTurnFailureKind::Internal => Self::Internal,
             StoredTurnFailureKind::Compaction => Self::Compaction,
+            StoredTurnFailureKind::ContextOverflow => Self::ContextOverflow,
+            StoredTurnFailureKind::Aborted => Self::Aborted,
         }
     }
 }
@@ -316,6 +320,7 @@ impl From<TurnOutcome> for StoredTurnOutcome {
             list_cost: outcome.list_cost(),
             context_size: outcome.context_size(),
             context_window: outcome.context_window(),
+            measured_tip: outcome.measured_tip(),
             status: match outcome {
                 TurnOutcome::Completed { reason, .. } => StoredTurnStatus::Completed {
                     reason: reason.into(),
@@ -342,6 +347,7 @@ impl From<StoredTurnOutcome> for TurnOutcome {
             list_cost,
             context_size,
             context_window,
+            measured_tip,
             status,
         } = outcome;
         let usage = TokenUsage {
@@ -360,6 +366,7 @@ impl From<StoredTurnOutcome> for TurnOutcome {
                 list_cost,
                 context_size,
                 context_window,
+                measured_tip,
                 reason: reason.into(),
             },
             StoredTurnStatus::Failed { failure } => Self::Failed {
@@ -404,8 +411,8 @@ mod tests {
     use makima_storage::{
         id::{AgentId, MakimaId, TurnId},
         session_state::{
-            MAX_INLINE_TURN_RESULT_BYTES, StoredOffloadRef, StoredPayload, StoredTurnOutcome,
-            StoredTurnStatus,
+            MAX_INLINE_TURN_RESULT_BYTES, StoredOffloadRef, StoredPayload, StoredTurnFailure,
+            StoredTurnOutcome, StoredTurnStatus,
         },
     };
     use serde_json::json;
@@ -580,6 +587,8 @@ mod tests {
     #[test_case(TurnFailureKind::InvalidResponse)]
     #[test_case(TurnFailureKind::Internal)]
     #[test_case(TurnFailureKind::Compaction)]
+    #[test_case(TurnFailureKind::ContextOverflow)]
+    #[test_case(TurnFailureKind::Aborted)]
     fn failed_outcome_round_trips(kind: TurnFailureKind) {
         let expected = TurnOutcome::failed(
             AgentId::generate(),
@@ -594,6 +603,30 @@ mod tests {
             },
         );
         round_trip(result(expected));
+    }
+
+    #[test_case("provider", TurnFailureKind::Provider)]
+    #[test_case("authentication", TurnFailureKind::Authentication)]
+    #[test_case("timeout", TurnFailureKind::Timeout)]
+    #[test_case("tool", TurnFailureKind::Tool)]
+    #[test_case("transport", TurnFailureKind::Transport)]
+    #[test_case("invalid_response", TurnFailureKind::InvalidResponse)]
+    #[test_case("internal", TurnFailureKind::Internal)]
+    #[test_case("compaction", TurnFailureKind::Compaction)]
+    fn legacy_failure_kind_round_trips(stored: &str, expected: TurnFailureKind) {
+        let record = json!({
+            "kind": stored,
+            "diagnostic": DIAGNOSTIC,
+            "user_message": USER_MESSAGE,
+            "retryable": false,
+        });
+        let failure =
+            TurnFailure::from(serde_json::from_value::<StoredTurnFailure>(record.clone()).unwrap());
+        assert_eq!(failure.kind, expected);
+        assert_eq!(
+            serde_json::to_value(StoredTurnFailure::from(failure)).unwrap(),
+            record
+        );
     }
 
     #[test_case(TurnOrigin::Internal)]

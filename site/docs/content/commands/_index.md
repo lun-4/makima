@@ -26,7 +26,7 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | `/mcp` | Configure MCP servers | none |  | TUI only |
 | `/login` | Authenticate with an LLM provider | none |  | TUI only |
 | `/cd` | Change working directory. Quote paths containing spaces. | typed | [path] | all |
-| `/btw` | Ask a quick question (no tools, no history pollution) | raw (required) | <question> | all |
+| `/btw` | Ask a quick question (tools are never run, no history pollution) | raw (required) | <question> | all |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) | none |  | all |
 | `/fast` | Toggle fast mode on models that offer it | none |  | all |
 | `/workflow` | Toggle workflow mode (task tools callable inside code_execution) | none |  | all |
@@ -99,7 +99,7 @@ Sessions run concurrently. `/new` starts a fresh session while the old one keeps
 - **`/workflow`**: let `code_execution` call the task tools (and other workflow-only tools) from inside the Python sandbox. Config: `always_workflow = true`.
 - **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only).
 - **`/reload`**: rebuild plugins and config without leaving the app.
-- **`/btw`**: one-shot side question with no tools and no history pollution.
+- **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history.
 - **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/).
 
 ## Custom commands

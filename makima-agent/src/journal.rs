@@ -1,4 +1,4 @@
-use makima_domain::LockExt;
+use makima_domain::{LockExt, TokenUsage as RecordUsage};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::take;
@@ -835,6 +835,8 @@ pub struct SessionJournal {
     state: Mutex<JournalState>,
     writer_error: Mutex<Option<String>>,
     conversion_changed: Event,
+    #[cfg(test)]
+    commit_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for SessionJournal {
@@ -866,6 +868,8 @@ impl Default for SessionJournal {
             }),
             writer_error: Mutex::default(),
             conversion_changed: Event::new(),
+            #[cfg(test)]
+            commit_probe: Mutex::default(),
         }
     }
 }
@@ -875,6 +879,26 @@ impl SessionJournal {
         Self {
             persistent: false,
             ..Self::default()
+        }
+    }
+
+    /// Runs {probe} once, inside the next commit.
+    #[cfg(test)]
+    pub(crate) fn probe_next_commit(&self, probe: Box<dyn FnOnce() + Send>) {
+        *self.commit_probe.lock_unpoisoned() = Some(probe);
+    }
+
+    /// Makes checkpoints fail as a lost turn-result conversion does.
+    #[cfg(test)]
+    pub(crate) fn set_conversion_fault(&self, fault: Option<String>) {
+        let mut state = self.lock();
+        match fault {
+            Some(fault) => {
+                state
+                    .conversion_errors
+                    .insert((AgentId::generate(), TurnId::generate()), fault);
+            }
+            None => state.conversion_errors.clear(),
         }
     }
 
@@ -1429,6 +1453,38 @@ impl SessionJournal {
 
     pub fn agent(&self, id: AgentId) -> Option<StoredAgentRecord> {
         self.lock().snapshot.latest_agent(id)
+    }
+
+    /// Adds what {agent} spent outside any stored turn, such as a temporary
+    /// helper charged to it, to its record; reactivation adds the record's
+    /// usage to the turn totals.
+    pub(crate) fn record_agent_usage(
+        &self,
+        agent: AgentId,
+        usage: TokenUsage,
+        cost: Option<f64>,
+    ) -> Result<(), JournalError> {
+        self.commit_with_apply(
+            |snapshot| JournalCommit {
+                agents: snapshot
+                    .latest_agent(agent)
+                    .map(|mut record| {
+                        record.usage += RecordUsage {
+                            input: usage.input,
+                            output: usage.output,
+                            cache_creation: usage.cache_creation,
+                            cache_read: usage.cache_read,
+                            cost,
+                        };
+                        record
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            || {},
+        )
+        .map(|_| ())
     }
 
     pub fn replace_terminal_outcome_for(
@@ -2311,6 +2367,10 @@ impl SessionJournal {
         build: impl FnOnce(&SessionJournalSnapshot) -> JournalCommit,
         apply: impl FnOnce(),
     ) -> Result<(u64, Vec<StateChangeEvent>), JournalError> {
+        #[cfg(test)]
+        if let Some(probe) = self.commit_probe.lock_unpoisoned().take() {
+            probe();
+        }
         let mut state = self.lock();
         let commit = build(&state.snapshot);
         let (revision, events) = self.commit_locked(&mut state, commit)?;
@@ -2863,6 +2923,7 @@ impl SessionJournal {
                     messages: history.messages.as_ref().clone(),
                     ids: history.ids.as_ref().clone(),
                     covered: history.covered,
+                    retained: history.retained.as_ref().clone(),
                 });
             }
             if previous.is_none_or(|previous| {
@@ -3048,6 +3109,7 @@ mod tests {
                             thinking: None,
                             fast: false,
                             workflow: false,
+                            compaction: None,
                             mode: StoredModeSnapshot {
                                 id: "build".into(),
                                 label: "Build".into(),
@@ -3602,7 +3664,10 @@ mod tests {
                     JournalChange {
                         agent: None,
                         generation: 0,
-                        change: StateChange::Compaction { epoch: 1 },
+                        change: StateChange::Compaction {
+                            epoch: 1,
+                            reason: None,
+                        },
                     },
                 ],
                 ..Default::default()
@@ -4271,6 +4336,7 @@ mod tests {
             thinking: None,
             fast: false,
             workflow: false,
+            compaction: None,
             mode: StoredModeSnapshot {
                 id: "build".into(),
                 label: "Build".into(),

@@ -60,7 +60,7 @@ In the TUI, a failed turn or compaction holds the agent's queued user messages. 
 
 ## Isolated questions
 
-`/btw` asks a question using a snapshot of the selected agent's conversation. It can run while the agent is busy. It uses no tools, skips the message queue, and leaves the conversation unchanged.
+`/btw` asks a question using a snapshot of the selected agent's conversation. It can run while the agent is busy. It sends the same system prompt, tool list and options as the agent's last request, so the provider prompt cache covers the history. Tools are listed but never run: a call is answered with an error and the model is asked again, at most twice. It skips the message queue and leaves the conversation unchanged.
 
 ## Focused controls
 

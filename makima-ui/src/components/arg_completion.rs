@@ -484,8 +484,8 @@ mod tests {
 
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
-        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, ControlWork, TurnContext,
-        WorkKind,
+        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, CompactionOutcome,
+        ControlWork, TurnContext, WorkKind,
     };
     use makima_commands::{
         ArgumentKind, CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture,
@@ -684,7 +684,9 @@ mod tests {
             _: TurnContext,
             _: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::CompactDone })
+            Box::pin(async {
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+            })
         }
     }
 

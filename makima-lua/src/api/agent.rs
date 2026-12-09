@@ -2,6 +2,7 @@
 //! validation, concurrency) lives in the task plugin, not here.
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -13,12 +14,13 @@ mod structured_output;
 use structured_output::StructuredOutput;
 
 pub(crate) use handles::{
-    AGENT_DOCS, LuaAgent, LuaAgentRef, REF_DOCS, SUBSCRIPTION_DOCS, TURN_DOCS, current,
-    focused_agent_ref, lookup_agent, origin_json, result_json, selection_json,
+    AGENT_DOCS, COMPACTION_DOCS, LuaAgent, LuaAgentRef, REF_DOCS, SUBSCRIPTION_DOCS, TURN_DOCS,
+    compaction_arguments, current, focused_agent_ref, lookup_agent, origin_json, result_json,
+    selection_json,
 };
 use handles::{
-    get__doc, get__register, list__doc, list__register, root__doc, root__register, spawn__doc,
-    spawn__register,
+    compaction_guard, get__doc, get__register, list__doc, list__register, root__doc,
+    root__register, spawn__doc, spawn__register,
 };
 
 use futures::future::{Either, select};
@@ -27,7 +29,16 @@ use makima_agent::actor::{
     ConfigChange, EffectiveAgentConfig, ModeCeiling, PreparedModel, PreparedReadiness, TurnContext,
     WorkKind,
 };
-use makima_agent::agent::{PromptSlotSource, TurnSetup, build_mode_system_prompt, tool_dispatch};
+use makima_agent::agent::compaction::{
+    self, CompactionCall, CompactionInvocation, CompactionMode, CompactionOutcome, CompactionReport,
+};
+use makima_agent::agent::request_inputs::{
+    ForkSeed, RequestAssembler, RequestAssembly, RequestInputs,
+};
+use makima_agent::agent::{
+    LoadedInstructions, PromptSlotSource, TurnAdmissionSnapshot, TurnSetup, branched_mirror,
+    build_mode_system_prompt, estimate_message_tokens, tool_dispatch,
+};
 use makima_agent::cancel::CancelMap;
 use makima_agent::config_change::{
     ConfigChangeError, ConfigChangeTicket, prepare_model, unresolved_model,
@@ -35,7 +46,8 @@ use makima_agent::config_change::{
 use makima_agent::context::root_context;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::manager::{
-    AgentIncarnation, ManagerError, ReactivationError, ResidentAgent, SpawnRestoration,
+    AgentIncarnation, ManagerError, ReactivationError, ResidentAgent, SpawnPublication,
+    SpawnRestoration, UsageLedger,
 };
 use makima_agent::session_coordinator::{ModelPreparer, SessionCoordinatorHandle};
 use makima_agent::template::env_vars_for;
@@ -53,28 +65,32 @@ use makima_agent::{
     AgentParams, AgentRef, AgentRunParams, CurrentManagedTurn, Envelope, EventSender, History,
     HistorySnapshot, McpSession, ModeDef, Post, RunSettings, SubagentCancel, SubagentInfo,
     ToolDoneEvent, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
-    WakeError,
+    UNAVAILABLE_RESULT, WakeError, close_dangling_tool_calls,
 };
 use makima_config::ToolKey;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
-use makima_providers::{Model, ModelError, ModelSelection, RequestOptions, TokenUsage, add_cost};
+use makima_providers::{
+    Message, Model, ModelError, ModelSelection, RequestOptions, TokenUsage, add_cost,
+};
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
+use makima_storage::conversation::ConversationLink;
 use makima_storage::id::MakimaId;
-use makima_storage::session_state::{StoredAgentSpec, StoredModeCeiling};
+use makima_storage::session_state::{StoredAgentSpec, StoredForkInputs, StoredModeCeiling};
 use mlua::{Function, IntoLuaMulti, Lua, Result as LuaResult, Table, Value as LuaValue};
 use serde_json::Value as JsonValue;
 use tracing::{info, warn};
 
 use crate::agent_errors::{
-    BLANK_POST, INVOCATION_EXPIRED, MANAGED_AUTHORITY_INACTIVE, NO_TASK_AUTHORITY,
-    POST_TARGET_NOT_STARTED, POST_TARGET_SILENT, SHOW_SILENT_AGENT, SHOW_TOOL_AGENT,
-    SHOW_UNTRUSTED_PARENT, STRUCTURED_OUTPUT_CONFLICT,
+    AGENT_CONFIG_UNAVAILABLE, BLANK_POST, INVOCATION_EXPIRED, MANAGED_AUTHORITY_INACTIVE,
+    NO_ORCHESTRATION_SERVICES, NO_TASK_AUTHORITY, POST_TARGET_NOT_STARTED, POST_TARGET_SILENT,
+    SHOW_SILENT_AGENT, SHOW_TEMPORARY_AGENT, SHOW_TOOL_AGENT, SHOW_UNTRUSTED_PARENT,
+    STRUCTURED_OUTPUT_CONFLICT,
 };
 use crate::api::tool::{audiences_to_lua, parse_audience};
 use crate::api::ui::buf::BufHandle;
-use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
+use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{OrchestrationServices, TrustedContext};
@@ -90,18 +106,22 @@ const INVALID_SHOW_OPTION: &str = "show must be a boolean or string";
 const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
 const UNNAMED_AGENT_LABEL: &str = "agent";
 const LOCAL_TOOLS_NOT_RESTORABLE: &str = "agent uses plugin-local tools";
+const SYSTEM_OPTION_SHAPE: &str = "system must be a string or { replace = string }";
 const SPAWN_OPTIONS: &[&str] = &[
     "audience",
     "auto_deliver",
+    "compaction",
     "inherit_provider",
     "local_tools",
     "mcp",
+    "messages",
     "model",
     "name",
     "output_schema",
     "show",
     "silent",
     "system",
+    "temporary",
     "tools",
 ];
 
@@ -163,6 +183,8 @@ struct LuaActorState {
     params: OnceLock<AgentParams>,
     prompt_slots: PromptSlotSource,
     custom_system: String,
+    /// `custom_system` is the whole system prompt, sent verbatim.
+    replace_system: bool,
     tools: RequestTools,
     opts: RequestOptions,
     mcp: Option<McpSession>,
@@ -184,9 +206,110 @@ struct LuaActorState {
     close_notified: std::sync::atomic::AtomicBool,
     relay_snapshot: Mutex<HistorySnapshot>,
     detached: AtomicBool,
+    /// A fork's request inputs, sent verbatim instead of assembled.
+    frozen: Option<Arc<RequestInputs>>,
 }
 
 impl LuaActorState {
+    /// Builds a turn's agent the same way for a run and for idle assembly.
+    #[expect(clippy::too_many_arguments)]
+    fn agent<'h>(
+        &self,
+        mut params: AgentParams,
+        slots: Option<Arc<makima_agent::prompt::ResolvedSlots>>,
+        admission: Option<&TurnAdmissionSnapshot>,
+        mode: &AgentMode,
+        history: ActorHistory<'h>,
+        event_tx: EventSender,
+        build: impl FnOnce(AgentParams, AgentRunParams<'h>, LoadedInstructions) -> Agent<'h>,
+    ) -> Agent<'h> {
+        if let Some(slots) = slots {
+            params.prompt_slots = slots;
+        }
+        let prompt_inputs = admission.and_then(|admission| admission.prompt_inputs.as_ref());
+        let mut system = admission
+            .filter(|_| !self.replace_system)
+            .and_then(|admission| {
+                let inputs = prompt_inputs?;
+                let definition = admission
+                    .mode_def
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| ModeDef::default_for(makima_agent::ModeId::Build));
+                Some(build_mode_system_prompt(
+                    &env_vars_for(&inputs.cwd),
+                    &definition,
+                    mode,
+                ))
+            })
+            .unwrap_or_default();
+        if !self.custom_system.is_empty() {
+            if !system.is_empty() {
+                system.push_str("\n\n");
+            }
+            system.push_str(&self.custom_system);
+        }
+        let loaded = prompt_inputs
+            .map(|inputs| inputs.instructions.loaded.clone())
+            .unwrap_or_default();
+        build(
+            params,
+            AgentRunParams {
+                history,
+                system,
+                event_tx,
+                tools: self.tools.clone(),
+            },
+            loaded,
+        )
+        .with_answers(
+            self.template
+                .get()
+                .and_then(|template| template.answers.clone()),
+        )
+        .with_mcp(self.mcp.clone())
+        .with_exact_system(self.replace_system)
+        .with_local_tools(Arc::clone(&self.local_tools))
+        .with_local_tool_capture(Arc::clone(&self.commit))
+        .with_request_inputs(self.frozen.clone())
+    }
+
+    async fn assemble(
+        &self,
+        assembly: RequestAssembly,
+    ) -> Result<RequestInputs, makima_agent::AgentError> {
+        let params = self
+            .params
+            .get()
+            .ok_or_else(|| makima_agent::AgentError::Config {
+                message: COMPACT_PARAMS_MISSING_ERR.into(),
+            })?
+            .clone();
+        let slots = match &assembly.admission.prompt_inputs {
+            Some(inputs) => Some(
+                inputs
+                    .resolve(
+                        &mut AgentInput::new(String::new(), Vec::new()),
+                        self.mcp.as_ref(),
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        let mut history = History::new(Vec::new());
+        let (events, _) = flume::unbounded();
+        let mut agent = self.agent(
+            params,
+            slots,
+            Some(&assembly.admission),
+            &assembly.policy.mode,
+            ActorHistory::new(&mut history),
+            EventSender::new(events),
+            |params, run, loaded| Agent::for_assembly(params, run, &assembly, loaded),
+        );
+        agent.assemble_next_request().await
+    }
+
     fn init_subagent_info(&self, first_message: &str) {
         if self.subagent_info.get().is_none() {
             let _ = self.subagent_info.set(SubagentInfo {
@@ -343,6 +466,14 @@ impl ActorBackend for LuaActorBackend {
         Some(TurnSetup::readiness())
     }
 
+    fn request_assembler(&self) -> Option<RequestAssembler> {
+        let state = Arc::clone(&self.state);
+        Some(Arc::new(move |assembly| {
+            let state = Arc::clone(&state);
+            Box::pin(async move { state.assemble(assembly).await })
+        }))
+    }
+
     fn run_turn<'a>(
         &'a mut self,
         mut history: ActorHistory<'a>,
@@ -383,7 +514,7 @@ impl ActorBackend for LuaActorBackend {
                 %turn_id,
                 "lua actor turn"
             );
-            let mut params = state
+            let params = state
                 .params
                 .get()
                 .expect("session parameters must be initialized before admission")
@@ -392,13 +523,14 @@ impl ActorBackend for LuaActorBackend {
                 .admission
                 .as_ref()
                 .and_then(|admission| admission.prompt_inputs.as_ref());
+            let mut slots = None;
             if let Some(inputs) = prompt_inputs {
                 match context
                     .cancel
                     .race(inputs.resolve(&mut input, state.mcp.as_ref()))
                     .await
                 {
-                    Ok(Ok(slots)) => params.prompt_slots = slots,
+                    Ok(Ok(resolved)) => slots = Some(resolved),
                     Ok(Err(error)) => {
                         return BackendResult::EnteredRun(TurnOutcome::failed(
                             context.agent_id,
@@ -427,55 +559,18 @@ impl ActorBackend for LuaActorBackend {
                     }
                 }
             }
-            let mut system = context
-                .admission
-                .as_ref()
-                .and_then(|admission| {
-                    let inputs = prompt_inputs?;
-                    let definition = admission
-                        .mode_def
-                        .as_deref()
-                        .cloned()
-                        .unwrap_or_else(|| ModeDef::default_for(makima_agent::ModeId::Build));
-                    Some(build_mode_system_prompt(
-                        &env_vars_for(&inputs.cwd),
-                        &definition,
-                        context
-                            .policy
-                            .as_ref()
-                            .map_or(&AgentMode::Build, |policy| &policy.mode),
-                    ))
-                })
-                .unwrap_or_default();
-            if !state.custom_system.is_empty() {
-                if !system.is_empty() {
-                    system.push_str("\n\n");
-                }
-                system.push_str(&state.custom_system);
-            }
-            let loaded = prompt_inputs
-                .map(|inputs| inputs.instructions.loaded.clone())
-                .unwrap_or_default();
-            let mut agent = Agent::for_actor_turn(
+            let mut agent = state.agent(
                 params,
-                AgentRunParams {
-                    history: history.reborrow(),
-                    system,
-                    event_tx,
-                    tools: state.tools.clone(),
-                },
-                &context,
-                loaded,
-            )
-            .with_answers(
-                state
-                    .template
-                    .get()
-                    .and_then(|template| template.answers.clone()),
-            )
-            .with_mcp(state.mcp.clone())
-            .with_local_tools(Arc::clone(&state.local_tools))
-            .with_local_tool_capture(Arc::clone(&state.commit));
+                slots,
+                context.admission.as_ref(),
+                context
+                    .policy
+                    .as_ref()
+                    .map_or(&AgentMode::Build, |policy| &policy.mode),
+                history.reborrow(),
+                event_tx,
+                |params, run, loaded| Agent::for_actor_turn(params, run, &context, loaded),
+            );
             let commit = Arc::clone(&state.commit);
             let structured = state.structured.clone();
             agent = agent.with_instruction_consumed_callback(Arc::new(move || {
@@ -552,50 +647,46 @@ impl ActorBackend for LuaActorBackend {
                 .chip_event_tx
                 .clone()
                 .with_output(context.output.clone());
+            let failed = |message| {
+                BackendResult::Compacted(
+                    CompactionReport::unrun(CompactionOutcome::failed(message)),
+                    Some(event_tx.clone()),
+                )
+            };
             let Some(params) = state.params.get() else {
-                let _ = event_tx.send(AgentEvent::ControlError {
-                    message: COMPACT_PARAMS_MISSING_ERR.into(),
-                });
-                return BackendResult::ControlFailed;
+                return failed(COMPACT_PARAMS_MISSING_ERR);
             };
-            let Some(settings) = context.policy.as_deref().map(|config| &config.settings) else {
-                let _ = event_tx.send(AgentEvent::ControlError {
-                    message: COMPACT_CONFIG_MISSING_ERR.into(),
-                });
-                return BackendResult::ControlFailed;
+            let Some(config) = context.policy.as_deref() else {
+                return failed(COMPACT_CONFIG_MISSING_ERR);
             };
-            let (provider, model) = makima_agent::agent::resolve_compaction_model(
-                &settings.provider,
-                &settings.model,
-                &params.providers,
-                &params.model_policy,
+            let snapshot = history.snapshot().clone();
+            let call = CompactionCall {
+                strategy: compaction::strategy_name(config.compaction.as_deref(), &params.config),
+                instructions: compaction::compaction_instructions(&params.config, instructions),
+                context_size: estimate_message_tokens(&snapshot.messages),
+                context_window: Some(config.model.context_window),
+                invocation: CompactionInvocation::new(
+                    context.agent_id,
+                    snapshot,
+                    context.request_inputs.clone(),
+                    context.managed_turn.clone(),
+                    context.cancel.clone(),
+                ),
+            };
+            let report = compaction::run_compaction(
+                history.reborrow(),
+                params.registry.compaction_strategy(),
+                call,
+                CompactionMode::Standalone,
+                &params.config,
+                &config.provider,
+                None,
             )
             .await;
-            match makima_agent::agent::compact(
-                &provider,
-                &settings.provider,
-                &model,
-                history.reborrow(),
-                &event_tx,
-                &context.cancel,
-                &params.config,
-                instructions,
-                params.session_id.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    state.relay_history(&history);
-                    BackendResult::CompactDone
-                }
-                Err(error) => {
-                    warn!(error = %error, "Lua agent compaction failed");
-                    let _ = event_tx.send(AgentEvent::ControlError {
-                        message: error.user_message(),
-                    });
-                    BackendResult::ControlFailed
-                }
+            if let CompactionOutcome::Completed { .. } = report.outcome {
+                state.relay_history(&history);
             }
+            BackendResult::Compacted(report, Some(event_tx))
         })
     }
 }
@@ -665,6 +756,7 @@ async fn relay_session_events_scoped(
     state: Option<Weak<LuaActorState>>,
 ) {
     let mut cost = None;
+    let mut usage = TokenUsage::default();
     while let Ok(mut envelope) = sub_rx.recv_async().await {
         if silent
             || state.as_ref().is_some_and(|state| {
@@ -678,8 +770,19 @@ async fn relay_session_events_scoped(
         match &envelope.event {
             AgentEvent::TurnComplete(turn) => {
                 add_cost(&mut cost, turn.cost);
+                usage = turn.usage;
                 if let Some(sink) = &live_sink {
-                    let _ = sink.send(ToolLive::Usage(turn.usage.format_sum_cost(cost)));
+                    let _ = sink.send(ToolLive::Usage(usage.format_sum_cost(cost)));
+                }
+            }
+            // A compaction's spend reaches no `TurnComplete`.
+            AgentEvent::CompactionDone {
+                cost: Some(compaction),
+                ..
+            } => {
+                add_cost(&mut cost, Some(*compaction));
+                if let Some(sink) = &live_sink {
+                    let _ = sink.send(ToolLive::Usage(usage.format_sum_cost(cost)));
                 }
             }
             AgentEvent::ToolOutput { .. }
@@ -718,6 +821,7 @@ async fn resolve_model(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(resolve_ctx(&lua, &ctx));
     let tier_str = opts
         .as_ref()
@@ -757,6 +861,7 @@ async fn system_prompt(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Table,
 ) -> LuaResult<Pair<String>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "system_prompt"));
     let root_context = agent.root_context.clone();
     let slots = root_context.as_ref().map_or_else(
@@ -815,6 +920,7 @@ async fn system_prompt(
 /// print(#defs .. " tools available")
 #[lua_fn]
 async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<LuaValue>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "tools"));
     let audience_str: String = opts.get("audience")?;
     let audience = try_pair!(
@@ -890,6 +996,7 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
 /// end
 #[lua_fn]
 async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "callable_tools"));
     let out = lua.create_table()?;
     for (i, tool) in tool_dispatch::callable(&agent.to_tool_context())
@@ -950,6 +1057,7 @@ async fn call_tool(
     input: LuaValue,
     opts: Option<Table>,
 ) -> LuaResult<(Option<String>, Option<String>, LuaValue)> {
+    compaction_guard(&ctx, None)?;
     if let Err(error) = ctx.validate_origin(&lua) {
         return Ok((None, Some(error), LuaValue::Nil));
     }
@@ -1047,6 +1155,7 @@ async fn permission_prompt(
     ctx: mlua::UserDataRef<LuaCtx>,
     opts: Table,
 ) -> LuaResult<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "permission_prompt"));
     let invocation = try_pair!(InvocationGuard::capture(&lua));
     let tool: String = opts.get("tool")?;
@@ -1117,6 +1226,8 @@ struct SessionParent {
     trusted: Option<TrustedContext>,
     managed_turn: Option<CurrentManagedTurn>,
     agent_id: Option<AgentId>,
+    /// The compaction whose strategy spawns, which closes its temporaries.
+    compaction: Option<Arc<CompactionInvocation>>,
 }
 
 impl SessionParent {
@@ -1144,7 +1255,53 @@ impl SessionParent {
             trusted,
             managed_turn,
             agent_id,
+            compaction: ctx.compaction_invocation().cloned(),
         })
+    }
+
+    fn manager(&self) -> Option<AgentManagerHandle> {
+        self.managed_turn
+            .as_ref()
+            .map(CurrentManagedTurn::manager)
+            .or_else(|| {
+                self.trusted
+                    .as_ref()
+                    .map(|trusted| trusted.target.manager())
+            })
+    }
+
+    fn is_temporary(&self) -> bool {
+        self.manager()
+            .zip(self.agent_id)
+            .is_some_and(|(manager, id)| manager.is_temporary(id))
+    }
+
+    /// The admitted strategy of the parent's running turn, else the committed
+    /// one of a trusted parent.
+    fn compaction(&self) -> Option<String> {
+        match (&self.managed_turn, &self.trusted) {
+            (Some(current), _) => current.compaction().map(str::to_owned),
+            (None, Some(trusted)) => trusted
+                .target
+                .effective_config()
+                .ok()
+                .flatten()
+                .and_then(|config| config.compaction.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// A turn ctx charges the turn's own ledger, a compaction ctx the
+    /// compaction's; a trusted ctx outside any turn charges its target's
+    /// cumulative usage.
+    fn usage_ledger(&self) -> UsageLedger {
+        match (&self.managed_turn, &self.trusted) {
+            _ if self.compaction.is_some() => {
+                UsageLedger::Compaction(Arc::clone(&self.context.ledger))
+            }
+            (None, Some(trusted)) => UsageLedger::Agent(trusted.target.id()),
+            _ => UsageLedger::Run(Arc::clone(&self.context.ledger)),
+        }
     }
 
     fn agent_context(
@@ -1230,6 +1387,9 @@ impl SessionParent {
 struct SessionOptions {
     selection: ModelSelection,
     system: Option<String>,
+    replace_system: bool,
+    /// Seed history, with dangling tool calls already closed.
+    messages: Vec<Message>,
     tools: Option<LuaValue>,
     local_tools: Option<Table>,
     name: String,
@@ -1242,6 +1402,10 @@ struct SessionOptions {
     /// `Some` posts a row for the child in its parent's chat, with an
     /// optional description.
     show: Option<Option<String>>,
+    /// Requested, or forced by a temporary parent; implies `silent`.
+    temporary: bool,
+    /// Strategy name overriding the parent's.
+    compaction: Option<String>,
 }
 
 impl SessionOptions {
@@ -1265,7 +1429,25 @@ impl SessionOptions {
             },
             None => Default::default(),
         };
-        let system = opts.get("system")?;
+        let (system, replace_system) = match opts.get::<LuaValue>("system")? {
+            LuaValue::Nil => (None, false),
+            LuaValue::String(text) => (Some(text.to_str()?.to_owned()), false),
+            LuaValue::Table(table) => match table.get::<LuaValue>("replace")? {
+                LuaValue::String(text) => (Some(text.to_str()?.to_owned()), true),
+                _ => return Err(mlua::Error::runtime(SYSTEM_OPTION_SHAPE)),
+            },
+            _ => return Err(mlua::Error::runtime(SYSTEM_OPTION_SHAPE)),
+        };
+        let messages = match opts.get::<Option<LuaValue>>("messages")? {
+            Some(value) => match messages_from_lua(lua, &value)? {
+                Ok(mut messages) => {
+                    close_dangling_tool_calls(&mut messages, UNAVAILABLE_RESULT);
+                    messages
+                }
+                Err(error) => return Ok(Err(error)),
+            },
+            None => Vec::new(),
+        };
         let tools = opts.get("tools")?;
         let local_tools = opts.get("local_tools")?;
         let name: Option<String> = opts.get("name")?;
@@ -1281,9 +1463,19 @@ impl SessionOptions {
             .unwrap_or(false);
         let fast = selection.fast.unwrap_or(parent.context.opts.fast);
         let mcp = opts.get::<Option<bool>>("mcp")?.unwrap_or(true);
-        let silent = opts.get::<Option<bool>>("silent")?.unwrap_or(false);
+        let temporary =
+            opts.get::<Option<bool>>("temporary")?.unwrap_or(false) || parent.is_temporary();
+        let silent = temporary || opts.get::<Option<bool>>("silent")?.unwrap_or(false);
         let auto_deliver = opts.get::<Option<bool>>("auto_deliver")?.unwrap_or(true);
-        let showable = if silent {
+        let compaction = opts.get::<Option<String>>("compaction")?;
+        if let Some(name) = &compaction
+            && let Err(error) = crate::api::compaction::validate_strategy(lua, name)
+        {
+            return Ok(Err(error));
+        }
+        let showable = if temporary {
+            Err(SHOW_TEMPORARY_AGENT)
+        } else if silent {
             Err(SHOW_SILENT_AGENT)
         } else if parent.context.tool_use_id.is_some() {
             Err(SHOW_TOOL_AGENT)
@@ -1319,6 +1511,8 @@ impl SessionOptions {
         Ok(Ok(Self {
             selection,
             system,
+            replace_system,
+            messages,
             tools,
             local_tools,
             name: name.unwrap_or_default(),
@@ -1329,6 +1523,8 @@ impl SessionOptions {
             silent,
             auto_deliver,
             show,
+            temporary,
+            compaction,
         }))
     }
 }
@@ -1618,7 +1814,11 @@ impl ChildSettings {
         template
     }
 
-    fn initial_config(&self, parent: &SessionParent) -> EffectiveAgentConfig {
+    fn initial_config(
+        &self,
+        parent: &SessionParent,
+        options: &SessionOptions,
+    ) -> EffectiveAgentConfig {
         EffectiveAgentConfig::new(
             RunSettings {
                 provider: Arc::clone(&self.provider),
@@ -1659,6 +1859,7 @@ impl ChildSettings {
                 .map(|config| config.context.clone())
                 .unwrap_or_else(|| AgentContextSnapshot::new(parent.context.cwd.clone())),
         )
+        .with_compaction(options.compaction.clone().or_else(|| parent.compaction()))
     }
 }
 
@@ -1697,14 +1898,19 @@ fn agent_params(
 }
 
 /// Spawn under the active managed turn or trusted target.
+#[expect(clippy::too_many_arguments)]
 async fn spawn_session_actor(
     lua: &Lua,
     parent: &SessionParent,
     state: &Arc<LuaActorState>,
     initial_config: EffectiveAgentConfig,
-    restoration: SpawnRestoration,
+    initial_messages: Vec<Message>,
+    lineage: Option<ConversationLink>,
+    publication: SpawnPublication,
     params: impl FnOnce(AgentId) -> AgentParams,
 ) -> Result<(AgentActorHandle, AgentRef), String> {
+    let seed = lineage.map(branched_mirror);
+    let temporary = matches!(publication, SpawnPublication::Temporary(_));
     let backend = || -> Box<dyn ActorBackend> {
         let mut backend = LuaActorBackend::new(Arc::clone(state));
         backend.offload = parent.context.offload.clone();
@@ -1725,13 +1931,13 @@ async fn spawn_session_actor(
     let child = if let Some(current) = &parent.managed_turn {
         current
             .manager()
-            .spawn_child_with_config_and_restoration(
+            .spawn_child_with_publication(
                 current,
                 initial_config,
                 metadata,
-                Vec::new(),
-                None,
-                Some(restoration),
+                initial_messages,
+                seed,
+                publication,
                 |_| Ok::<_, String>(backend()),
             )
             .await
@@ -1741,13 +1947,13 @@ async fn spawn_session_actor(
         trusted
             .target
             .manager()
-            .spawn_child_trusted_with_config_and_restoration(
+            .spawn_child_trusted_with_publication(
                 &trusted.target,
                 initial_config,
                 metadata,
-                Vec::new(),
-                None,
-                Some(restoration),
+                initial_messages,
+                seed,
+                publication,
                 |_| Ok::<_, String>(backend()),
             )
             .await
@@ -1755,9 +1961,37 @@ async fn spawn_session_actor(
     .map_err(|error| error.to_string())?;
     init_params(child.id());
     let actor = child.actor().map_err(|error| error.to_string())?;
-    if let Err(error) = actor.configure_parent_delivery(state.auto_deliver && !state.silent) {
+    let bound = actor
+        .configure_parent_delivery(state.auto_deliver && !state.silent)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            if !temporary {
+                return Ok(());
+            }
+            let incarnation = child
+                .manager()
+                .incarnation(child.id())
+                .map_err(|error| error.to_string())?;
+            if let Some(invocation) = &parent.compaction {
+                let open = {
+                    let manager = child.manager();
+                    let incarnation = incarnation.clone();
+                    Box::new(move || manager.incarnation_open(&incarnation))
+                };
+                let manager = child.manager();
+                let incarnation = incarnation.clone();
+                invocation.on_invalidate(
+                    open,
+                    Box::new(move || {
+                        let _ = manager.close_incarnation(&incarnation);
+                    }),
+                );
+            }
+            handles::close_at_scope_end(lua, child.manager(), incarnation)
+        });
+    if let Err(error) = bound {
         let _ = child.close_subtree();
-        return Err(error.to_string());
+        return Err(error);
     }
     Ok((actor, child))
 }
@@ -1818,8 +2052,6 @@ async fn build_session(
         .await
     );
     try_pair!(parent.revalidate(&lua, &ctx));
-    let model_annotation = model.spec();
-    let model_id = model.id.clone();
 
     let tools = try_pair!(SessionTools::assemble(
         &lua, &opts, &parent, &options, &model
@@ -1827,7 +2059,7 @@ async fn build_session(
     let child = ChildSettings::new(&parent, &options, model, provider);
     let commit = Arc::new(Mutex::new(None));
     let child_template = child.tool_template(&parent, &options, &tools, &commit);
-    let initial_config = child.initial_config(&parent);
+    let initial_config = child.initial_config(&parent, &options);
     try_pair!(validate_required_output_mode(
         tools.structured.is_some(),
         initial_config.mode_def.as_ref(),
@@ -1840,6 +2072,7 @@ async fn build_session(
             fast: Some(child.opts.fast),
         },
         system: options.system.clone().unwrap_or_default(),
+        replace_system: options.replace_system,
         tools: tools
             .request
             .definitions()
@@ -1858,6 +2091,7 @@ async fn build_session(
         inherit_provider: options.inherit_provider,
         mode_ceiling: StoredModeCeiling::from(&initial_config.mode_authority().unwrap_or_default()),
         plugin: crate::runtime::current_plugin(&lua).map(|(plugin, _)| plugin.to_string()),
+        fork: None,
     };
     let restorable = if tools
         .local
@@ -1868,6 +2102,56 @@ async fn build_session(
     } else {
         Ok(())
     };
+    let publication = if options.temporary {
+        SpawnPublication::Temporary(parent.usage_ledger())
+    } else {
+        SpawnPublication::Durable(Some(Box::new(SpawnRestoration { spec, restorable })))
+    };
+    let seed = SessionSeed {
+        messages: mem::take(&mut options.messages),
+        lineage: None,
+        mcp: child_template.mcp.as_ref().map(McpSession::fresh),
+        frozen: None,
+    };
+    let session = try_pair!(
+        open_session(
+            &lua,
+            &parent,
+            options,
+            tools,
+            child,
+            child_template,
+            initial_config,
+            publication,
+            seed,
+        )
+        .await
+    );
+    Ok((Some(session), None))
+}
+
+/// What a new session starts with besides its options.
+struct SessionSeed {
+    messages: Vec<Message>,
+    lineage: Option<ConversationLink>,
+    mcp: Option<McpSession>,
+    frozen: Option<Arc<RequestInputs>>,
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn open_session(
+    lua: &Lua,
+    parent: &SessionParent,
+    mut options: SessionOptions,
+    tools: SessionTools,
+    child: ChildSettings,
+    child_template: ToolContext,
+    initial_config: EffectiveAgentConfig,
+    publication: SpawnPublication,
+    seed: SessionSeed,
+) -> Result<LuaSession, String> {
+    let model_annotation = child.model.spec();
+    let model_id = child.model.id.clone();
     let (sub_tx, sub_rx) = flume::unbounded::<Envelope>();
     let subagent_info: Arc<OnceLock<SubagentInfo>> = Arc::new(OnceLock::new());
     let ui_id = parent
@@ -1875,17 +2159,9 @@ async fn build_session(
         .tool_use_id
         .clone()
         .filter(|key| {
-            let manager = parent
-                .managed_turn
-                .as_ref()
-                .map(CurrentManagedTurn::manager)
-                .or_else(|| {
-                    parent
-                        .trusted
-                        .as_ref()
-                        .map(|trusted| trusted.target.manager())
-                });
-            manager.is_none_or(|manager| !manager.transcript_key_in_use(key))
+            parent
+                .manager()
+                .is_none_or(|manager| !manager.transcript_key_in_use(key))
         })
         .unwrap_or_else(|| format!("session-{}", MakimaId::generate()));
     let cancel_actor = Arc::new(Mutex::new(None::<AgentActorHandle>));
@@ -1912,9 +2188,10 @@ async fn build_session(
             })
             .unwrap_or_default(),
         custom_system: options.system.take().unwrap_or_default(),
+        replace_system: options.replace_system,
         tools: tools.request,
         opts: child.opts,
-        mcp: child_template.mcp.as_ref().map(McpSession::fresh),
+        mcp: seed.mcp,
         chip_event_tx: EventSender::with_identity(sub_tx, parent.context.event_tx.identity()),
         ui_id,
         parent_event_tx: parent.context.event_tx.clone(),
@@ -1926,31 +2203,42 @@ async fn build_session(
         local_tools: Arc::new(tools.local),
         structured: tools.structured,
         name: options.name.clone(),
-        commit,
+        commit: Arc::clone(
+            child_template
+                .local_tool_capture
+                .as_ref()
+                .expect("session templates capture local tool output"),
+        ),
         start: Instant::now(),
         history_relayed: std::sync::atomic::AtomicBool::new(false),
         close_notified: std::sync::atomic::AtomicBool::new(false),
         relay_snapshot: Mutex::default(),
         detached: AtomicBool::new(false),
+        frozen: seed.frozen,
     });
-    let (actor, agent) = try_pair!(
-        spawn_session_actor(
-            &lua,
-            &parent,
-            &state,
-            initial_config,
-            SpawnRestoration { spec, restorable },
-            |agent_id| agent_params(
+    let (actor, agent) = spawn_session_actor(
+        lua,
+        parent,
+        &state,
+        initial_config,
+        seed.messages,
+        seed.lineage,
+        publication,
+        |agent_id| {
+            agent_params(
                 &parent.context,
                 agent_id,
                 child.model,
                 child.provider,
-                &options
-            ),
-        )
-        .await
-    );
-    let incarnation = try_pair!(agent.manager().incarnation(agent.id()));
+                &options,
+            )
+        },
+    )
+    .await?;
+    let incarnation = agent
+        .manager()
+        .incarnation(agent.id())
+        .map_err(|error| error.to_string())?;
     // A standalone task shows its model via SubagentInfo on the header;
     // a dispatching caller (batch) gets the same thing as a live annotation.
     if !options.silent
@@ -1977,9 +2265,9 @@ async fn build_session(
         state,
         incarnation,
         agent,
-        services: crate::orchestration::services(&lua),
+        services: crate::orchestration::services(lua),
     };
-    let session = try_pair!(register_session(&lua, sess, child_template));
+    let session = register_session(lua, sess, child_template)?;
     if let (Some(description), Some(trusted)) = (options.show, &parent.trusted) {
         let label = if options.name.is_empty() {
             UNNAMED_AGENT_LABEL
@@ -1991,11 +2279,151 @@ async fn build_session(
             level: Default::default(),
             agent: Some(session.agent_id.to_string()),
         };
-        if let Err(error) = send_post(&lua, trusted, post) {
+        if let Err(error) = send_post(lua, trusted, post) {
             warn!(name = %options.name, %error, "could not show spawned agent");
         }
     }
-    Ok((Some(session), None))
+    Ok(session)
+}
+
+/// Spawns a fork of {source} under {ctx}'s agent, like `spawn`: the copied
+/// history, the source's committed mode and authorization, and request
+/// inputs sent verbatim, pinned to the bindings they were published with.
+pub(in crate::api::agent) async fn build_fork(
+    lua: &Lua,
+    ctx: &LuaCtx,
+    source: &AgentRef,
+    seed: ForkSeed,
+    temporary: bool,
+) -> Result<LuaSession, String> {
+    let mut parent = SessionParent::resolve(lua, ctx)?;
+    parent.ensure_root_context(lua, ctx).await?;
+    let ForkSeed {
+        messages,
+        lineage,
+        inputs,
+        ..
+    } = seed;
+    let mut policy = EffectiveAgentConfig::clone(
+        &*source
+            .effective_config()
+            .map_err(|error| error.to_string())?
+            .ok_or(AGENT_CONFIG_UNAVAILABLE)?,
+    );
+    // The fork sends the captured request, so it runs on what that request
+    // was sent with, not on whatever the source has committed since.
+    policy.settings.provider = Arc::clone(&inputs.provider);
+    policy.settings.model = Model::clone(&inputs.model);
+    policy.settings.thinking = inputs.options.thinking;
+    policy.settings.fast = inputs.options.fast;
+    let source_template = crate::orchestration::services(lua)
+        .ok_or(NO_ORCHESTRATION_SERVICES)?
+        .template(source)?;
+    let temporary = temporary || parent.is_temporary();
+    let published: HashSet<&str> = definition_names(&inputs.schemas).collect();
+    let local: HashMap<String, LocalTool> = inputs
+        .local_tools
+        .iter()
+        // The source's `structured_output` reports into the source's turn, so
+        // a fork keeps the published definition but cannot call it.
+        .filter(|(name, _)| {
+            published.contains(name.as_str()) && name.as_str() != structured_output::TOOL_NAME
+        })
+        .map(|(name, tool)| (name.clone(), tool.clone()))
+        .collect();
+    let restorable = if local.is_empty() {
+        Ok(())
+    } else {
+        Err(LOCAL_TOOLS_NOT_RESTORABLE.to_owned())
+    };
+    let tools = SessionTools {
+        request: RequestTools::assembled(
+            inputs.schemas.clone(),
+            &parent.context.config,
+            &policy.model,
+        ),
+        local,
+        structured: None,
+    };
+    let options = SessionOptions {
+        selection: ModelSelection {
+            spec: Some(policy.model.spec().into()),
+            thinking: Some(policy.thinking),
+            fast: Some(policy.fast),
+        },
+        system: Some(inputs.system.clone()),
+        replace_system: true,
+        messages: Vec::new(),
+        tools: None,
+        local_tools: None,
+        name: String::new(),
+        audience: source_template.audience,
+        inherit_provider: false,
+        fast: policy.fast,
+        mcp: inputs.mcp.is_some(),
+        silent: temporary,
+        auto_deliver: true,
+        show: None,
+        temporary,
+        compaction: policy.compaction.clone(),
+    };
+    let child = ChildSettings {
+        model: policy.model.clone(),
+        provider: Arc::clone(&policy.provider),
+        opts: RequestOptions {
+            thinking: policy.thinking,
+            fast: policy.fast,
+        },
+        mode: policy.mode.clone(),
+    };
+    let commit = Arc::new(Mutex::new(None));
+    let mut child_template = child.tool_template(&parent, &options, &tools, &commit);
+    child_template.apply_effective_config(&policy);
+    child_template.mcp = inputs.mcp.clone();
+    let initial_config = EffectiveAgentConfig::clone(&policy);
+    let publication = if temporary {
+        SpawnPublication::Temporary(parent.usage_ledger())
+    } else {
+        let spec = StoredAgentSpec {
+            model: options.selection.clone(),
+            system: inputs.system.clone(),
+            replace_system: true,
+            tools: inputs.schemas.as_array().cloned().unwrap_or_default(),
+            audience: options.audience.name().unwrap_or("model").into(),
+            mcp: options.mcp,
+            output_schema: None,
+            name: None,
+            silent: options.silent,
+            auto_deliver: options.auto_deliver,
+            inherit_provider: false,
+            mode_ceiling: StoredModeCeiling::from(
+                &initial_config.mode_authority().unwrap_or_default(),
+            ),
+            plugin: crate::runtime::current_plugin(lua).map(|(plugin, _)| plugin.to_string()),
+            fork: Some(StoredForkInputs {
+                tools: inputs.stored_tools(),
+            }),
+        };
+        SpawnPublication::Durable(Some(Box::new(SpawnRestoration { spec, restorable })))
+    };
+    let seed = SessionSeed {
+        messages,
+        lineage,
+        mcp: inputs.mcp.clone(),
+        frozen: Some(inputs),
+    };
+    open_session(
+        lua,
+        &parent,
+        options,
+        tools,
+        child,
+        child_template,
+        initial_config,
+        publication,
+        seed,
+    )
+    .await
 }
 
 /// Puts {post} in the chat of {target}. A Lua child shares its parent's event
@@ -2310,6 +2738,7 @@ async fn activate_agent_with_guard(
                 commit,
                 warning,
                 prompt_slots,
+                frozen,
             } = prepared;
             let (sub_tx, sub_rx) = flume::unbounded();
             let cancel_actor = Arc::new(Mutex::new(None::<AgentActorHandle>));
@@ -2332,6 +2761,7 @@ async fn activate_agent_with_guard(
                 )),
                 prompt_slots,
                 custom_system: options.system.take().unwrap_or_default(),
+                replace_system: options.replace_system,
                 tools: tools.request,
                 opts: child.opts,
                 mcp: template.mcp.clone(),
@@ -2352,6 +2782,7 @@ async fn activate_agent_with_guard(
                 close_notified: AtomicBool::new(false),
                 relay_snapshot: Mutex::new(input.history),
                 detached: AtomicBool::new(false),
+                frozen,
             });
             let mut backend = LuaActorBackend::new(state.clone());
             backend.offload = context.offload.clone();
@@ -2656,6 +3087,10 @@ mod tests {
 
     use super::*;
     use crate::runtime::{TaskCell, TaskScope};
+    use makima_agent::agent::compaction::{
+        CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
+        DEFAULT_REPLACE_REASON,
+    };
 
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const HANG_GUARD: Duration = Duration::from_secs(30);
@@ -2850,14 +3285,37 @@ mod tests {
         }))
     }
 
+    /// Replaces the history with one message, like a strategy calling
+    /// `replace_history` once.
+    struct ReplaceWith(&'static str);
+
+    impl CompactionStrategy for ReplaceWith {
+        fn run<'a>(
+            &'a self,
+            call: CompactionCall,
+        ) -> BoxFuture<'a, Result<CompactionReplacement, CompactionError>> {
+            Box::pin(async move {
+                call.invocation.record(CompactionReplacement {
+                    messages: vec![Message::user(self.0.into())],
+                    reason: DEFAULT_REPLACE_REASON.into(),
+                    continue_message: ContinueMessage::Default,
+                })?;
+                call.invocation.take_replacement()
+            })
+        }
+    }
+
     #[test_case::test_case(false; "missing_policy_rejected")]
     #[test_case::test_case(true; "child_history_compacted")]
     fn lua_compaction_uses_common_backend(configured: bool) {
         smol::block_on(async {
             const SUMMARY: &str = "compacted child history";
-            let provider = Arc::new(StreamOnceProvider::new_replies(vec![canned_reply(SUMMARY)]));
-            let (actor, state, session, events) = session_with_provider(provider, None);
+            let provider = Arc::new(StreamOnceProvider::new_replies(Vec::new()));
+            let (actor, state, session, _events) = session_with_provider(provider, None);
             let params = state.params.get().unwrap();
+            params
+                .registry
+                .set_compaction_strategy(ReplaceWith(SUMMARY));
             let policy = configured.then(|| {
                 Arc::new(EffectiveAgentConfig::new(
                     RunSettings {
@@ -2892,29 +3350,39 @@ mod tests {
                 inbox: None,
                 managed_turn: None,
                 admission: None,
+                compactions: None,
+                measurement: None,
+                request_inputs: None,
             };
-            let mut history = History::new(vec![Message::user("original child prompt".into())]);
+            let mut history = History::new(vec![
+                Message::user("original child prompt".into()),
+                Message {
+                    role: makima_providers::Role::Assistant,
+                    content: vec![makima_providers::ContentBlock::Text {
+                        text: "original child answer".into(),
+                    }],
+                    ..Default::default()
+                },
+            ]);
             let original = serde_json::to_value(history.as_slice()).unwrap();
             let result = LuaActorBackend::new(Arc::clone(&state))
                 .run_compact(ActorHistory::new(&mut history), context, None)
                 .await;
+            let BackendResult::Compacted(report, Some(_)) = result else {
+                panic!("compaction must report on the session's events");
+            };
             if configured {
-                assert!(matches!(result, BackendResult::CompactDone));
-                assert!(history.as_slice().iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(SUMMARY)))));
-                assert!(
-                    events.drain().any(|envelope| matches!(
-                        envelope.event,
-                        AgentEvent::ControlComplete { .. }
-                    ))
-                );
+                assert!(matches!(
+                    report.outcome,
+                    CompactionOutcome::Completed { .. }
+                ));
+                assert_eq!(history.as_slice()[0].first_text_content(), Some(SUMMARY));
             } else {
-                assert!(matches!(result, BackendResult::ControlFailed));
-                assert_eq!(serde_json::to_value(history.as_slice()).unwrap(), original);
-                assert!(
-                    events
-                        .drain()
-                        .any(|envelope| matches!(envelope.event, AgentEvent::ControlError { .. }))
+                assert_eq!(
+                    report.outcome,
+                    CompactionOutcome::failed(COMPACT_CONFIG_MISSING_ERR)
                 );
+                assert_eq!(serde_json::to_value(history.as_slice()).unwrap(), original);
             }
             actor.close();
             drop(session);
@@ -3101,6 +3569,7 @@ mod tests {
             params: OnceLock::from(params),
             prompt_slots: PromptSlotSource::default(),
             custom_system: String::new(),
+            replace_system: false,
             tools: RequestTools::default(),
             opts: makima_providers::RequestOptions {
                 thinking: ThinkingConfig::Off,
@@ -3134,6 +3603,7 @@ mod tests {
             close_notified: std::sync::atomic::AtomicBool::new(false),
             relay_snapshot: Mutex::default(),
             detached: AtomicBool::new(false),
+            frozen: None,
         });
         if let Some((sub_rx, gate)) = relay {
             let relay = relay_session_events(
@@ -3916,7 +4386,9 @@ mod tests {
             42
         );
         assert_eq!(result.get::<String>("status").unwrap(), "failed");
-        assert_eq!(result.get::<String>("error").unwrap(), FAILURE);
+        let error = result.get::<Table>("error").unwrap();
+        assert_eq!(error.get::<String>("kind").unwrap(), "provider");
+        assert_eq!(error.get::<String>("message").unwrap(), FAILURE);
     }
 
     struct FailOnceProvider {
@@ -3984,6 +4456,14 @@ mod tests {
 
         for event in [
             turn(tokens(100, 20), 0.25),
+            AgentEvent::CompactionDone {
+                status: makima_agent::CompactionStatus::Completed,
+                context_size: None,
+                summary: None,
+                error: None,
+                cost: Some(1.0),
+                reported: false,
+            },
             turn(tokens(50, 10), 0.5),
             AgentEvent::TurnOutcome(outcome.clone()),
         ] {
@@ -4008,7 +4488,8 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = [
             tokens(100, 20).format_sum_cost(Some(0.25)),
-            tokens(50, 10).format_sum_cost(Some(0.75)),
+            tokens(100, 20).format_sum_cost(Some(1.25)),
+            tokens(50, 10).format_sum_cost(Some(1.75)),
         ];
         assert_eq!(live, expected);
 

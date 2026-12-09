@@ -361,6 +361,7 @@ where
                     let run_id = actor.reserve_presentation(actor.presentation_id());
                     actor
                         .push_compact(run_id, instructions)
+                        .map(drop)
                         .map_err(|error| error.to_string())
                 }
                 (outcome, _) => detached_outcome(&cmdline, InputDispatch::Dispatched(outcome)),

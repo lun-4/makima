@@ -291,6 +291,7 @@ impl EventLoop<'_> {
                     messages: Arc::new(Vec::new()),
                     ids: Arc::new(Vec::new()),
                     covered: source.history.ids.last().copied(),
+                    retained: Arc::default(),
                 });
             let observer = async move {
                 let (idle, committed, history) = idle
