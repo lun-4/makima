@@ -3,12 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use super::AgentManagerHandle;
 #[cfg(test)]
-use super::{
-    AgentMetadata, AgentResidency, GraphLifecycle, ManagedTurnAdmission, ManagerError, Node,
-};
+use super::{AgentMetadata, AgentResidency, GraphLifecycle, ManagerError, Node};
 use crate::actor::ActorRuntimeProbe;
 #[cfg(test)]
-use crate::actor::{AgentActorHandle, ChildDelivery, DeliveryRejection};
+use crate::actor::{AgentActorHandle, ChildDelivery, DeliveryRejection, ManagedTurnAdmission};
 #[cfg(test)]
 use crate::journal::JournalCommit;
 #[cfg(test)]
