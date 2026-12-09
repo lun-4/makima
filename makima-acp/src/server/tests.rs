@@ -22,6 +22,7 @@ use makima_agent::{AgentId, AgentMode, DoneReason, EventSender, ModeId, ToolOutp
 use makima_agent::{TurnCancellationReason, TurnOutcome};
 use makima_commands::TargetCapabilities;
 use makima_config::ToolKey;
+use makima_domain::{Effort, StoredThinking};
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
@@ -40,7 +41,7 @@ use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanS
 use makima_storage::session_state::{
     StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
 };
-use makima_storage::sessions::{Effort, HistorySnapshot, SESSIONS_DIR, Session, StoredThinking};
+use makima_storage::sessions::{HistorySnapshot, SESSIONS_DIR, Session};
 use smol::future::poll_once;
 use tempfile::TempDir;
 use test_case::test_case;

@@ -1,3 +1,14 @@
+/// `writeln!` into a `String`, which cannot fail.
+macro_rules! doc_line {
+    ($out:expr) => {
+        $out.push('\n')
+    };
+    ($out:expr, $($arg:tt)*) => {{
+        $out.push_str(&format!($($arg)*));
+        $out.push('\n');
+    }};
+}
+
 mod gen_commands;
 mod gen_config;
 mod gen_folder_trust;
@@ -116,9 +127,9 @@ where
 }
 
 fn main() -> ExitCode {
-    let _ = color_eyre::install();
     let check = std::env::args().any(|argument| argument == "--check");
-    match run_generation(check, &PAGES, check_file, write_file) {
+    match color_eyre::install().and_then(|()| run_generation(check, &PAGES, check_file, write_file))
+    {
         Ok(status) => status,
         Err(error) => {
             eprintln!("{error:?}");

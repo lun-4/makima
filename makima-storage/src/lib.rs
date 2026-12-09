@@ -1,7 +1,9 @@
 //! Persistent storage. `atomic_write` writes to a `tempfile` in the same
 //! directory then persists (atomic rename) for crash safety.
-//! `atomic_write_permissions` sets file mode before persist (for auth keys at 0600).
+//! `atomic_write_owner_only` also forces the mode to 0600 (for auth keys).
 
+#[cfg(test)]
+mod atomic_test_hook;
 pub mod auth;
 pub mod checkpoint;
 pub mod conversation;
@@ -40,10 +42,14 @@ use std::thread;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
+use tracing::warn;
 
 pub use offload_cleanup::remove_offload_dir_from;
 use paths::state_dir;
 pub use resources::RootResource;
+
+#[cfg(unix)]
+const OWNER_ONLY_MODE: u32 = 0o600;
 
 #[cfg(windows)]
 const RENAME_ATTEMPTS: usize = 20;
@@ -117,86 +123,22 @@ fn atomic_write_at(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     persist(tmp, path)
 }
 
-pub(crate) fn atomic_write_permissions(
-    path: &Path,
-    data: &[u8],
-    mode: u32,
-) -> Result<(), StorageError> {
+pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let path = atomic_destination(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(data)?;
     #[cfg(unix)]
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
-    #[cfg(not(unix))]
-    let _ = mode;
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(OWNER_ONLY_MODE))?;
     tmp.as_file().sync_all()?;
     persist(tmp, &path)
 }
 
-/// Right before the atomic rename, so a test can park the writer with the
-/// complete temporary file prepared and observe readers around the boundary.
-/// Unarmed (the default) it is a single relaxed atomic load.
-#[cfg(test)]
-pub mod atomic_test_hook {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// The hook is process-global; the tests using it are not. Keying it to one
-    /// path keeps an unrelated test's write from parking behind a release only
-    /// the arming test can hand out -- every other write walks straight past.
-    struct Armed {
-        path: PathBuf,
-        reached_tx: flume::Sender<()>,
-        release_rx: flume::Receiver<()>,
-        /// Held here and nowhere else. Waiters clone the receiver, so this
-        /// sender going away is what releases them, and it releases all of
-        /// them: a `send` per waiter would need to know how many there are.
-        _release_tx: flume::Sender<()>,
-    }
-
-    static ARMED: AtomicBool = AtomicBool::new(false);
-    static STATE: Mutex<Option<Armed>> = Mutex::new(None);
-
-    /// Arm once for `path`: the writer signals `reached` when the temp file is
-    /// fully prepared, then blocks until released via [`disarm`]. Returns the
-    /// test's `reached` receiver.
-    pub fn arm(path: &Path) -> flume::Receiver<()> {
-        let (reached_tx, reached_rx) = flume::unbounded();
-        let (release_tx, release_rx) = flume::unbounded();
-        *STATE.lock().expect("hook poisoned") = Some(Armed {
-            path: path.to_owned(),
-            reached_tx,
-            release_rx,
-            _release_tx: release_tx,
-        });
-        ARMED.store(true, Ordering::SeqCst);
-        reached_rx
-    }
-
-    /// Send the writer past the boundary and disarm the hook.
-    pub fn disarm() {
-        ARMED.store(false, Ordering::SeqCst);
-        STATE.lock().expect("hook poisoned").take();
-    }
-
-    pub fn wait_at_replacement_boundary(path: &Path) {
-        if !ARMED.load(Ordering::SeqCst) {
-            return;
-        }
-        let (reached_tx, release_rx) = {
-            let guard = STATE.lock().expect("hook poisoned");
-            match &*guard {
-                Some(armed) if armed.path == path => {
-                    (armed.reached_tx.clone(), armed.release_rx.clone())
-                }
-                _ => return,
-            }
-        };
-        reached_tx.send(()).ok();
-        let _ = release_rx.recv();
-    }
+/// The trimmed content of a one-value file, `None` when missing or blank.
+pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let value = raw.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// `into_parts` drops the auto-cleanup-on-drop guarantee, but we need the
@@ -209,8 +151,10 @@ pub(crate) fn persist(tmp: NamedTempFile, path: &Path) -> Result<(), StorageErro
         let _ = fs::remove_file(&tmp_path);
         StorageError::Io(e)
     })?;
-    if let Some(dir) = path.parent() {
-        let _ = sync_directory(dir);
+    if let Some(dir) = path.parent()
+        && let Err(error) = sync_directory(dir)
+    {
+        warn!(dir = %dir.display(), %error, "directory sync after atomic write failed");
     }
     Ok(())
 }
@@ -269,7 +213,6 @@ mod tests {
     use super::*;
 
     const ORIGINAL: &[u8] = b"original";
-    const OWNER_ONLY_FILE_MODE: u32 = 0o600;
     const REPLACEMENT: &[u8] = b"replacement";
     #[cfg(unix)]
     const FILE_MODE_MASK: u32 = 0o777;
@@ -286,12 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_permissions_replaces_existing_file() {
+    fn atomic_write_owner_only_replaces_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
         fs::write(&path, ORIGINAL).unwrap();
 
-        atomic_write_permissions(&path, REPLACEMENT, OWNER_ONLY_FILE_MODE).unwrap();
+        atomic_write_owner_only(&path, REPLACEMENT).unwrap();
 
         assert_eq!(fs::read(path).unwrap(), REPLACEMENT);
     }
@@ -306,7 +249,7 @@ mod tests {
 
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & FILE_MODE_MASK,
-            OWNER_ONLY_FILE_MODE
+            OWNER_ONLY_MODE
         );
     }
 

@@ -22,8 +22,9 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::model::{MODEL_FILE, persist_model, read_model};
-use crate::sessions::{PREFS_FILE, Prefs, StoredThinking, read_prefs, write_prefs};
+use crate::sessions::{PREFS_FILE, Prefs, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
+use makima_domain::StoredThinking;
 
 const LOCK_FILE: &str = "defaults.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -707,7 +708,7 @@ fn flush(stores: &[Arc<DefaultsStore>]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::Effort;
+    use makima_domain::Effort;
     use std::fs;
     use std::thread;
     use tempfile::TempDir;

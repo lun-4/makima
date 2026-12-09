@@ -36,9 +36,7 @@ use makima_domain::TokenUsage;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use makima_domain::{
-    Effort, MIN_THINKING_BUDGET, Post, PostLevel, StoredThinking, ThinkingParseError,
-};
+use makima_domain::{Post, StoredThinking};
 
 use crate::{
     StateDir, StorageError, atomic_destination, atomic_write, now_epoch, session_lock,
@@ -425,8 +423,6 @@ pub fn generate_title<M: TitleSource>(messages: &[M]) -> Option<String> {
         _ => format!("{truncated}…"),
     })
 }
-
-// -- JSONL record types --
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "t")]
@@ -1571,8 +1567,6 @@ fn visit_history_epochs(
     }
 }
 
-// -- CWD index --
-
 fn load_cwd_index(dir: &Path) -> HashMap<String, String> {
     fs::read(dir.join(CWD_INDEX_FILE))
         .ok()
@@ -1625,8 +1619,6 @@ fn remove_from_cwd_index(dir: &Path, session_id: MakimaId) -> Result<(), Storage
     }
     Ok(())
 }
-
-// -- Header scanning for session list --
 
 #[derive(Deserialize)]
 struct HeaderCompatibility {
@@ -1863,8 +1855,6 @@ where
     session.title = normalize_title(&session.title);
     Ok(session)
 }
-
-// -- Session impl --
 
 impl<M, U, T> Session<M, U, T> {
     fn child_agent(&self, key: &str) -> Option<AgentId> {
@@ -2912,7 +2902,6 @@ where
         self.rewrite();
     }
 
-    /// Header field, see [`Self::set_cwd`].
     pub fn set_model(&mut self, model: String) {
         if self.model == model {
             return;
@@ -3164,9 +3153,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::Effort;
-    use super::StoredThinking;
-    use super::ThinkingParseError;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DEFAULT_TITLE, MAX_TITLE_LEN, SESSIONS_DIR, TAIL_BUF,
         generate_title, jsonl_path, load_cwd_index, migrate_v2_before_append, offload_dir,
@@ -3177,7 +3163,7 @@ mod tests {
         StorageError, TitleSource, context_entries, encode_records,
     };
     use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
-    use super::{Post, PostLevel, StoredPost};
+    use super::{Post, StoredPost};
     use super::{Prefs, read_prefs, write_prefs};
     use crate::StateDir;
     use crate::conversation::ConversationState;
@@ -3187,6 +3173,7 @@ mod tests {
     use crate::session_state::{
         StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredStateRecord,
     };
+    use makima_domain::{Effort, PostLevel, StoredThinking, ThinkingParseError};
     use serde_json::Value;
     use std::collections::{BTreeSet, HashMap};
     use std::fs::{self, OpenOptions};

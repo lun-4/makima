@@ -14,7 +14,8 @@ use makima_commands::{
     HostContextResponse, HostRequest, HostResponse, Producer, ProducerPrecedence, Registration,
     RegistrationError, TargetCapabilities, TargetCapability, resolve_path,
 };
-use makima_config::{PROJECT_DIR, ProjectConfig};
+use makima_config::ProjectConfig;
+use makima_config::locations::{CLAUDE_COMMANDS_DIR, COMMANDS_DIR, PROJECT_DIR};
 use makima_match::{MatchCandidate, Resolution, fuzzy_resolve, fuzzy_resolve_candidates};
 use makima_providers::{ImageMediaType, ImageSource, Model, ProviderRegistry};
 
@@ -29,9 +30,6 @@ use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
 use serde::Deserialize;
 use tracing::{debug, warn};
 
-const COMMANDS_DIR: &str = "commands";
-/// Claude Code's command directory, read in the home and project dirs alike.
-const THIRD_PARTY_COMMAND_DIR: &str = ".claude/commands";
 const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
 const STANDARD_COMMANDS_ALREADY_REGISTERED: &str = "standard commands are already registered";
 const LOCAL_COMMAND_ATTACHMENTS: &str = "local commands cannot include non-text content";
@@ -816,7 +814,7 @@ fn discover_commands_inner(
     }
     if let Some(home) = home {
         scan_command_dir(
-            &home.join(THIRD_PARTY_COMMAND_DIR),
+            &home.join(CLAUDE_COMMANDS_DIR),
             CommandScope::User,
             &mut commands,
         );
@@ -831,7 +829,7 @@ fn discover_commands_inner(
             );
         }
         scan_command_dir(
-            &dir.join(THIRD_PARTY_COMMAND_DIR),
+            &dir.join(CLAUDE_COMMANDS_DIR),
             CommandScope::Project,
             &mut commands,
         );
@@ -1539,7 +1537,7 @@ mod tests {
     #[test]
     fn discover_project_overrides_global() {
         let project = TempDir::new().unwrap();
-        let cmd_dir = project.path().join(".makima/commands");
+        let cmd_dir = project.path().join(PROJECT_DIR).join(COMMANDS_DIR);
         fs::create_dir_all(&cmd_dir).unwrap();
         fs::write(
             cmd_dir.join("overlap.md"),
@@ -1586,7 +1584,7 @@ mod tests {
     #[test]
     fn discover_ignores_non_md_files() {
         let dir = TempDir::new().unwrap();
-        let cmd_dir = dir.path().join(".makima/commands");
+        let cmd_dir = dir.path().join(PROJECT_DIR).join(COMMANDS_DIR);
         fs::create_dir_all(&cmd_dir).unwrap();
         fs::write(cmd_dir.join("valid.md"), "Content").unwrap();
         fs::write(cmd_dir.join("invalid.txt"), "Content").unwrap();

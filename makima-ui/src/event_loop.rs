@@ -5765,6 +5765,7 @@ mod tests {
         ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentInput, BackendResult, BufferSnapshot,
         ControlWork, WorkKind,
     };
+    use makima_domain::StoredThinking;
     use makima_domain::{ModelSelection, ThinkingConfig as DomainThinkingConfig};
     use makima_providers::provider::BoxFuture;
     use makima_providers::{
@@ -5773,7 +5774,7 @@ mod tests {
     use makima_storage::defaults::SavedDefaults;
     use makima_storage::model::read_model;
     use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-    use makima_storage::sessions::{HistorySnapshot, StoredThinking, read_prefs};
+    use makima_storage::sessions::{HistorySnapshot, read_prefs};
 
     /// A preparer for tests, from a blocking one over the resolved model,
     /// run off the executor as a real prepare may block.

@@ -1,4 +1,4 @@
-use makima_storage::sessions::StoredThinking;
+use makima_domain::StoredThinking;
 
 /// The `always_*` knobs that seed a session's own toggles, combined with the
 /// session and the saved preference by `makima_agent::session::defaults::resolve`.

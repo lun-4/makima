@@ -372,7 +372,7 @@ fn legacy_mode_resolution_is_once_and_preserves_existing_config(removed: bool) {
     let mut session = StoredSession::new(MODEL, CWD);
     session.meta.fast = true;
     session.meta.workflow = true;
-    session.meta.thinking = Some(makima_storage::sessions::StoredThinking::Off);
+    session.meta.thinking = Some(makima_domain::StoredThinking::Off);
     session
         .meta
         .session_options
