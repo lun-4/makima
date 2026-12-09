@@ -7,8 +7,23 @@ use base64::Engine;
 use image::{ImageBuffer, RgbaImage};
 use makima_agent::{ImageMediaType, ImageSource};
 
-pub(crate) const MAX_IMAGE_PIXELS: usize = 8_000_000;
-pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Limits for every image the UI loads or decodes, so a paste and an inline
+/// render reject the same images.
+const MAX_IMAGE_PIXELS: usize = 8_000_000;
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_IMAGE_SIZE_LABEL: &str = "20MB";
+/// Base64 length of an image at [`MAX_IMAGE_BYTES`].
+pub(crate) const MAX_ENCODED_IMAGE_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+/// Decoder allocation bound: [`MAX_IMAGE_PIXELS`] at four bytes (RGBA) each.
+pub(crate) const MAX_DECODE_ALLOC: u64 = (MAX_IMAGE_PIXELS * 4) as u64;
+
+pub(crate) fn within_pixel_limit(pixels: u64) -> bool {
+    pixels <= MAX_IMAGE_PIXELS as u64
+}
+
+pub(crate) fn size_limit_error(subject: &str) -> String {
+    format!("{subject} exceeds {MAX_IMAGE_SIZE_LABEL} limit")
+}
 
 const IMAGE_EXTENSIONS: &[(&str, ImageMediaType)] = &[
     ("png", ImageMediaType::Png),
@@ -52,7 +67,7 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
 pub fn load_file_image(path: &Path, media_type: ImageMediaType) -> Result<ImageSource, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() > MAX_IMAGE_BYTES {
-        return Err("Image file exceeds 20MB limit".into());
+        return Err(size_limit_error("Image file"));
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(ImageSource::new(media_type, Arc::from(b64)))
@@ -65,12 +80,12 @@ pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
         .width
         .checked_mul(img.height)
         .ok_or_else(|| format!("Image dimensions overflow ({}x{})", img.width, img.height))?;
-    if pixels > MAX_IMAGE_PIXELS {
+    if !within_pixel_limit(pixels as u64) {
         return Err(format!("Image too large ({}x{})", img.width, img.height));
     }
     let png_bytes = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;
     if png_bytes.len() > MAX_IMAGE_BYTES {
-        return Err("Encoded image exceeds 20MB limit".into());
+        return Err(size_limit_error("Encoded image"));
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     Ok(ImageSource::new(ImageMediaType::Png, Arc::from(b64)))
