@@ -16,9 +16,9 @@ use std::fmt::{self, Debug, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError};
 #[cfg(test)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -116,9 +116,7 @@ fn read_owner(path: &Path, file: &mut File) -> io::Result<Option<LockOwner>> {
 
 fn read_owner_sidecar(path: &Path) -> io::Result<String> {
     #[cfg(test)]
-    if let Some(error) = take_sidecar_read_error(path) {
-        return Err(error);
-    }
+    checkpoint(path, Checkpoint::ReadSidecar)?;
     fs::read_to_string(owner_path(path))
 }
 
@@ -151,58 +149,45 @@ fn owner_token() -> io::Result<String> {
     Ok(token.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Named points where a test can step into a lock operation on one path.
 #[cfg(test)]
-type ReleaseHook = (PathBuf, Box<dyn FnOnce() + Send>);
-
-#[cfg(test)]
-type PublishHook = (PathBuf, Box<dyn FnOnce() + Send>);
-
-#[cfg(test)]
-fn sidecar_read_error() -> &'static Mutex<Option<(PathBuf, io::ErrorKind)>> {
-    static ERROR: OnceLock<Mutex<Option<(PathBuf, io::ErrorKind)>>> = OnceLock::new();
-    ERROR.get_or_init(|| Mutex::new(None))
+#[derive(Debug, PartialEq, Eq)]
+enum Checkpoint {
+    ReadSidecar,
+    ReleaseBeforeWrite,
+    PublishBeforeLock,
 }
 
 #[cfg(test)]
-fn take_sidecar_read_error(path: &Path) -> Option<io::Error> {
-    let mut error = sidecar_read_error().lock_unpoisoned();
-    if error.as_ref().is_some_and(|(expected, _)| expected == path) {
-        let (_, kind) = error.take().expect("matching sidecar read error");
-        return Some(io::Error::new(kind, "injected sidecar read failure"));
-    }
-    None
+type CheckpointHook = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+/// Keyed by path so tests running in parallel never take each other's hooks.
+#[cfg(test)]
+static CHECKPOINTS: Mutex<Vec<(PathBuf, Checkpoint, CheckpointHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn on_checkpoint(
+    path: &Path,
+    at: Checkpoint,
+    hook: impl FnOnce() -> io::Result<()> + Send + 'static,
+) {
+    CHECKPOINTS
+        .lock_unpoisoned()
+        .push((path.to_path_buf(), at, Box::new(hook)));
 }
 
 #[cfg(test)]
-fn release_before_write_hook() -> &'static Mutex<Option<ReleaseHook>> {
-    static HOOK: OnceLock<Mutex<Option<ReleaseHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(test)]
-fn publish_before_lock_hook() -> &'static Mutex<Option<PublishHook>> {
-    static HOOK: OnceLock<Mutex<Option<PublishHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(test)]
-fn run_publish_before_lock_hook(path: &Path) {
-    let mut hook = publish_before_lock_hook().lock_unpoisoned();
-    if hook.as_ref().is_some_and(|(expected, _)| expected == path) {
-        let (_, callback) = hook.take().expect("matching publish hook");
-        drop(hook);
-        callback();
-    }
-}
-
-#[cfg(test)]
-fn run_release_before_write_hook(path: &Path) {
-    let mut hook = release_before_write_hook().lock_unpoisoned();
-    if hook.as_ref().is_some_and(|(expected, _)| expected == path) {
-        let (_, callback) = hook.take().expect("matching release hook");
-        drop(hook);
-        callback();
-    }
+fn checkpoint(path: &Path, at: Checkpoint) -> io::Result<()> {
+    let mut hooks = CHECKPOINTS.lock_unpoisoned();
+    let Some(index) = hooks
+        .iter()
+        .position(|(hook_path, hook_at, _)| hook_path == path && *hook_at == at)
+    else {
+        return Ok(());
+    };
+    let (_, _, hook) = hooks.remove(index);
+    drop(hooks);
+    hook()
 }
 
 /// The sole identity-bearing lease for a claimed session lock.
@@ -237,7 +222,7 @@ impl SessionPublicationGuard {
 
     pub fn publish<T>(&self, publish: impl FnOnce() -> T) -> io::Result<Option<T>> {
         #[cfg(test)]
-        run_publish_before_lock_hook(&self.path);
+        checkpoint(&self.path, Checkpoint::PublishBeforeLock)?;
         let Some(mut file) = open_existing_locked_blocking(&self.path)? else {
             return Ok(None);
         };
@@ -296,7 +281,7 @@ impl ClaimedSessionLock {
         };
         if read_owner(&self.path, &mut file)?.as_ref() == Some(&self.owner) {
             #[cfg(test)]
-            run_release_before_write_hook(&self.path);
+            checkpoint(&self.path, Checkpoint::ReleaseBeforeWrite)?;
             write_record(&mut file, RELEASED_RECORD.as_bytes())?;
         }
         file.unlock()?;
@@ -797,7 +782,9 @@ mod tests {
         let id = MakimaId::generate();
         let path = lock_path(dir.path(), &id);
         let mut lease = claim(dir.path(), &id).unwrap().unwrap();
-        *sidecar_read_error().lock().unwrap() = Some((path, io::ErrorKind::PermissionDenied));
+        on_checkpoint(&path, Checkpoint::ReadSidecar, || {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
 
         assert_eq!(
             lease.heartbeat().unwrap_err().kind(),
@@ -867,12 +854,10 @@ mod tests {
         let lock = File::options().read(true).write(true).open(&path).unwrap();
         lock.lock_exclusive().unwrap();
         let release = std::sync::mpsc::channel();
-        *publish_before_lock_hook().lock().unwrap() = Some((
-            path,
-            Box::new(move || {
-                release.0.send(()).unwrap();
-            }),
-        ));
+        on_checkpoint(&path, Checkpoint::PublishBeforeLock, move || {
+            release.0.send(()).unwrap();
+            Ok(())
+        });
         let (published_tx, published_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             published_tx.send(guard.publish(|| "published")).unwrap();
@@ -949,13 +934,11 @@ mod tests {
         let lease = claim(dir.path(), &id).unwrap().unwrap();
         let replacement = format!("{} replacement", std::process::id());
         let replaced_path = path.clone();
-        *release_before_write_hook().lock().unwrap() = Some((
-            path.clone(),
-            Box::new(move || {
-                fs::remove_file(&replaced_path).unwrap();
-                fs::write(&replaced_path, &replacement).unwrap();
-            }),
-        ));
+        on_checkpoint(&path, Checkpoint::ReleaseBeforeWrite, move || {
+            fs::remove_file(&replaced_path).unwrap();
+            fs::write(&replaced_path, &replacement).unwrap();
+            Ok(())
+        });
 
         lease.release().unwrap();
 
