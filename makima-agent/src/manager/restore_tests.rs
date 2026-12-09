@@ -49,7 +49,7 @@ use crate::{
     journal::{
         JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
     },
-    test_util::{MockBackend, poll_until},
+    test_util::{HANG_GUARD, MockBackend, poll_until},
 };
 
 type StoredSession = Session<Message, TokenUsage, crate::ToolOutput>;
@@ -58,10 +58,8 @@ const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const HISTORY_TEXT: &str = "restored history";
 const INITIALIZATION_ERROR: &str = "initialization rejected";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const RETAINED_AGENTS: usize = 4;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const DETACH_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPACT_INSTRUCTIONS: &str = "keep the API notes";
 const PUBLICATION_PLUGIN: &str = "detach-publication";
 const PUBLICATION_VERSION: u32 = 2;
@@ -193,13 +191,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
             child.wake().await,
             Err(WakeError::ReactivatorUnavailable(child.id()))
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(agent.wake().await, Err(ManagerError::GraphShutdown.into()));
     });
 }
@@ -243,13 +235,7 @@ fn deferred_close_cannot_close_replacement_incarnation() {
             journal.agent(id).unwrap().lifecycle,
             StoredAgentLifecycle::Closed
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -270,7 +256,7 @@ fn publication_commit(binding: &JournalIncarnation) -> JournalCommit {
 }
 
 async fn wait_for_incarnation_cleanup(journal: &SessionJournal, binding: &JournalIncarnation) {
-    poll_until(DETACH_TIMEOUT, || {
+    poll_until(HANG_GUARD, || {
         (journal.incarnation(binding.agent) != *binding).then_some(())
     })
     .await
@@ -320,7 +306,7 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
             ManagerError::Reactivation(ReactivationError::Cancelled)
         );
         token.install().unwrap();
-        poll_until(DETACH_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             manager.lock_graph().nodes[&id]
                 .task
                 .as_ref()
@@ -354,13 +340,7 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
             &saved.latest_state().unwrap().scopes[&Some(id)].plugins[PUBLICATION_PLUGIN],
             candidate
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -424,13 +404,7 @@ fn initializer_rollback_waits_for_prepared_publication_to_finalize() {
             .unwrap();
         assert_ne!(manager.incarnation(id).unwrap(), old);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -472,7 +446,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
         assert_eq!(journal.incarnation(id), binding);
         drop(token);
         or(manager.wait_until_reaped(), async {
-            smol::Timer::after(DETACH_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("shutdown reaper did not finish after publication released");
         })
         .await;
@@ -630,7 +604,7 @@ fn detached_running_child_settles_retained_ticket_before_wake(publication_blocke
                 TurnAdmissionOptions::default(),
             )
             .unwrap();
-        running.recv_timeout(DETACH_TIMEOUT).unwrap();
+        running.recv_timeout(HANG_GUARD).unwrap();
         let retained = manager
             .retained_turn_ticket(&child, ticket.turn_id())
             .unwrap();
@@ -653,7 +627,7 @@ fn detached_running_child_settles_retained_ticket_before_wake(publication_blocke
         assert!(retained.peek().is_none());
         drop(publication);
         release.send(()).unwrap();
-        cleanup.recv_timeout(DETACH_TIMEOUT).unwrap();
+        cleanup.recv_timeout(HANG_GUARD).unwrap();
         wait_for_incarnation_cleanup(&journal, &binding).await;
         assert_dormant(&manager, id);
         let result = retained.wait_result().await;
@@ -706,13 +680,7 @@ fn detached_running_child_settles_retained_ticket_before_wake(publication_blocke
                 .contains_key(&ticket.turn_id())
         );
         assert_eq!(snapshot.state.iter().filter(|record| record.agent == Some(id) && matches!(&record.change, StateChange::Turn { turn, .. } if *turn == ticket.turn_id())).count(), 1);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -989,13 +957,7 @@ fn restored_report_survives_initializer_failure_and_hydrates_once() {
         assert_checkpoint(&journal, &before);
         manager.close_subtree(parent).unwrap();
         assert_eq!(actor.inner.state.lock().unwrap().deliveries.len(), 0);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
     });
 }
@@ -1064,13 +1026,7 @@ fn report_arriving_during_initializer_is_reconciled_with_its_work_hold() {
         assert_eq!(manager.active_agent_count(), 2);
         assert_checkpoint(&journal, &queued);
         manager.close_subtree(parent).unwrap();
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
     });
 }
@@ -1276,13 +1232,7 @@ fn report_arriving_during_failed_finish_with_is_observed_once_after_retry() {
             .unwrap();
         assert!(events.try_recv().is_err());
         assert_checkpoint(&journal, &consumed);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1329,13 +1279,7 @@ fn report_withdrawn_during_initializer_is_not_resurrected() {
         assert!(actor.inner.state.lock().unwrap().deliveries.is_empty());
         assert_checkpoint(&journal, &withdrawn);
         manager.close_subtree(parent).unwrap();
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
     });
 }
@@ -1559,13 +1503,7 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
         assert!(Arc::ptr_eq(&identity, &again.actor().unwrap().identity()));
         assert_eq!(manager.list().len(), records.len());
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1595,13 +1533,7 @@ fn typed_factory_failure_preserves_exact_checkpoint_and_allows_retry(failure: Re
             .unwrap();
         assert!(manager.is_live(id));
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1662,13 +1594,7 @@ fn cancelled_activation_releases_waiter_and_retries_with_new_incarnation(initial
         manager.detach_incarnation(&current).unwrap();
         assert_dormant(&manager, id);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1722,13 +1648,7 @@ fn initializer_failure_discards_hidden_actor_and_retries(close_actor: bool) {
             &agent.actor().unwrap().identity()
         ));
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1884,13 +1804,7 @@ fn detached_activation_cannot_publish_or_roll_back_replacement(initialize: bool)
         ));
         manager.validate_incarnation(&current).unwrap();
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2020,7 +1934,7 @@ fn finish_with_retains_claimed_publication_until_work_returns(cut: Initializatio
         let shutdown_timeout = if cut == InitializationCut::ShutdownWithoutDrainBudget {
             Duration::ZERO
         } else {
-            SHUTDOWN_TIMEOUT
+            HANG_GUARD
         };
         let mut shutdown = Box::pin(manager.shutdown(shutdown_timeout));
         match cut {
@@ -2078,13 +1992,7 @@ fn finish_with_retains_claimed_publication_until_work_returns(cut: Initializatio
             }
             InitializationCut::DropWaiter => {
                 agent.validate_live().unwrap();
-                assert!(
-                    manager
-                        .shutdown(SHUTDOWN_TIMEOUT)
-                        .await
-                        .timed_out
-                        .is_empty()
-                );
+                assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
             }
         }
     });
@@ -2163,13 +2071,7 @@ fn finish_with_rejected_publication_preserves_checkpoint(claim: bool, cancel: bo
             .unwrap();
         assert_ne!(manager.incarnation(id).unwrap(), old);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2273,13 +2175,7 @@ fn close_during_finish_with_is_busy_without_mutation_and_succeeds_after_finish(i
         }
         assert_eq!(actor.lifecycle(), crate::ActorLifecycle::Closed);
         assert!(!manager.is_live(id));
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2319,13 +2215,7 @@ fn finish_with_closed_actor_rejects_activation_without_checkpoint_changes() {
         assert_dormant(&manager, id);
         assert_ne!(actor.lifecycle(), crate::ActorLifecycle::Open);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2383,13 +2273,7 @@ fn folded_legacy_identities_are_readable_but_exempt_from_retention_quota() {
             StoredAgentLifecycle::Retired
         );
         assert!(journal.agent(records[2].id).unwrap().legacy);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2501,13 +2385,7 @@ fn retirement_preserves_identity_and_releases_retention_capacity() {
             &journal.checkpoint_snapshot().unwrap().histories[&id],
             &before.histories[&id],
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2630,7 +2508,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
         for ticket in tickets {
             ticket.wait().await;
         }
-        poll_until(SHUTDOWN_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             (queued_compacts(&journal, id) == 0).then_some(())
         })
         .await
@@ -2641,13 +2519,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
             vec![(first, 1), (second, 0)]
         };
         assert_eq!(*seen.lock().unwrap(), expected);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2740,7 +2612,7 @@ fn restored_held_input_waits_for_user_submit() {
             crate::TurnOutcome::Completed { .. }
         ));
         assert!(!journal.snapshot().fold().unwrap().scopes[&Some(id)].input_held);
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -2821,7 +2693,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
             })
             .unwrap();
         journal.flush().await.unwrap();
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         drop(agent);
         drop(manager);
         drop(journal);
@@ -2906,7 +2778,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         let view = journal.snapshot().fold().unwrap();
         assert!(view.scopes[&Some(target)].preambles.is_empty());
         assert!(!view.scopes[&Some(target)].input_held);
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -2970,13 +2842,7 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
         }
         assert_eq!(manager.pending_continuation_count().unwrap(), 0);
         assert_eq!(actor.snapshot().queued, 0);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -3089,13 +2955,7 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
         } else {
             assert!(matches!(exact, crate::TurnOutcome::Completed { .. }));
         }
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 

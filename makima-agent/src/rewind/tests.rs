@@ -1,4 +1,5 @@
 use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId, context_entries};
+use crate::test_util::HANG_GUARD;
 use crate::{
     AgentInput, AgentLimits, AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult,
     DoneReason, HistorySnapshot, RunSettings, TurnCancellationReason, TurnOutcome, TurnProvenance,
@@ -20,7 +21,6 @@ use std::{
     fs::{File, OpenOptions, read_to_string},
     io::{self, Write},
     sync::Arc,
-    time::Duration,
 };
 use test_case::test_case;
 
@@ -33,8 +33,6 @@ const OLD_DRAFT: &str = "old draft";
 const OLD_QUEUE: &str = "old queued prompt";
 const FORK: &str = "fork";
 const TORN_DRAFT: &[u8] = br#"{"t":"draft","text":"incomplete"#;
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const LATE_PROMPT_CANCELLED: &str = "prompt submitted during fork write did not run";
 const CHILD: &str = "child";
 const SIBLING: &str = "sibling";
@@ -203,13 +201,7 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
 
         finish.send(()).unwrap();
         late.wait().await;
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         writer.close().await.unwrap();
     });
 }
@@ -314,13 +306,7 @@ fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
             context_entries(journal.projection().context_events(), root.id()).unwrap(),
             context_entries(reopened.context_events(), root.id()).unwrap()
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         writer.append(Vec::new()).await.unwrap();
         writer.close().await.unwrap();
         if torn_tail {
@@ -452,7 +438,7 @@ fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
         assert_eq!(actor.snapshot().queued, 1);
         actor.remove(queued.turn_id()).unwrap();
         drop(idle);
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         writer.close().await.unwrap();
     });
 }

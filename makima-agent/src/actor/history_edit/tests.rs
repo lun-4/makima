@@ -1,9 +1,9 @@
 use crate::CompactionOutcome;
 use crate::actor::ActorCheckpoint;
+use crate::test_util::HANG_GUARD;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_lite::future;
@@ -30,8 +30,6 @@ use crate::{
     AgentId, AgentInput, AgentMode, DoneReason, TurnCancellationReason, TurnId, TurnOutcome,
 };
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const HANG_GUARD: Duration = Duration::from_secs(30);
 const CHECKPOINT_ERROR: &str = "checkpoint unavailable";
 
 fn idle_actor(messages: Vec<Message>) -> (AgentActorHandle, smol::Task<()>) {

@@ -2,6 +2,7 @@ use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, GraphLifecycle, ManagerError, ResidentAgent,
 };
 use crate::actor::ActorCheckpoint;
+use crate::test_util::HANG_GUARD;
 use crate::{
     AgentId, AgentInput, AgentMode, DoneReason, History, RunSettings, TurnCancellationReason,
     TurnId, TurnOutcome, TurnProvenance, TurnResult, TurnTicket,
@@ -22,7 +23,7 @@ use makima_storage::{
 };
 use serde_json::json;
 use smol::Timer;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(unix)]
 use std::{fs, os::unix::fs::symlink};
 use tempfile::TempDir;
@@ -31,7 +32,6 @@ use test_case::test_case;
 const MODEL: &str = "test/model";
 const HISTORY_TEXT: &str = "retained conversation";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const POP_GATE_TIMEOUT: &str = "turn did not reach the pop gate";
 #[cfg(unix)]
 const REPLACEMENT: &str = "replacement";
@@ -190,13 +190,7 @@ impl Fixture {
     }
 
     async fn shutdown(&self) {
-        assert!(
-            self.manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(self.manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     }
 }
 
@@ -259,7 +253,7 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
             )
             .unwrap();
         or(async { popped.recv_async().await.unwrap() }, async {
-            Timer::after(SHUTDOWN_TIMEOUT).await;
+            Timer::after(HANG_GUARD).await;
             panic!("{POP_GATE_TIMEOUT}");
         })
         .await;

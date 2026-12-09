@@ -8,6 +8,7 @@ use crate::context::root_context;
 use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
 use crate::modes::{ModeDef, ModeId};
 use crate::session::defaults::{follow_root, saved_prefs};
+use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
@@ -20,11 +21,9 @@ use makima_storage::defaults::{DefaultsStore, SavedDefaults};
 use makima_storage::model::read_model;
 use makima_storage::sessions::{StoredThinking, read_prefs};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const YOLO_PUBLICATION_TIMEOUT: &str =
     "YOLO publication or following policy commit did not complete";
 const FAST_TOGGLE_TIMEOUT: &str = "pending fast toggle did not complete publication";
@@ -512,7 +511,7 @@ fn yolo_publication_pins_committed_policy_without_waiting_for_unresolved_operati
             coordinator.close().await.unwrap();
         },
         async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{YOLO_PUBLICATION_TIMEOUT}");
         },
     ));
@@ -2277,7 +2276,7 @@ fn fast_toggle_cancels_pending_wish_at_the_durable_commit_boundary(fail: bool) {
             coordinator.close().await.unwrap();
         },
         async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{FAST_TOGGLE_TIMEOUT}");
         },
     ));
@@ -2555,7 +2554,7 @@ fn option_setter_preserves_supplied_publication_claim(claimed: bool, id: &str) {
             }
         });
         futures_lite::future::or(async { waiting.recv_async().await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{YOLO_PUBLICATION_TIMEOUT}");
         })
         .await;
@@ -2729,7 +2728,7 @@ fn nonpersistent_yolo_toggle_installs_only_after_publication_claim(fail: bool) {
             root.close_subtree().unwrap();
         },
         async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{YOLO_PUBLICATION_TIMEOUT}");
         },
     ));

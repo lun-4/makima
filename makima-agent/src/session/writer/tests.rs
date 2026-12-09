@@ -3,6 +3,7 @@ use super::{
     SessionIo, SessionWriter, StoredSession, WriterStatus, forget, open_log,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
+use crate::test_util::HANG_GUARD;
 use makima_providers::Message;
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::{AgentId, MakimaId};
@@ -23,7 +24,6 @@ use test_case::test_case;
 
 const DISK_FULL: i32 = libc::ENOSPC;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_STALL_AFTER: Duration = Duration::from_millis(50);
 
 fn output(id: &str) -> Record {
@@ -398,7 +398,7 @@ fn stalled_write_is_flagged_until_it_completes() {
             Arc::new(SessionJournal::from_session(&StoredSession::new("test", "/test")).unwrap());
         writer.attach_journal(&journal);
         let receipt = writer.append(vec![output("stalled")]);
-        let deadline = Instant::now() + RECEIPT_TIMEOUT;
+        let deadline = Instant::now() + HANG_GUARD;
         while !journal
             .persistence_error()
             .is_some_and(|error| error.contains(STALLED))
@@ -749,14 +749,14 @@ fn close_resolves_queued_append_receipts(initialized: bool) {
             })
         };
         let first = writer.append(vec![output("first")]);
-        blocked.recv_timeout(RECEIPT_TIMEOUT).unwrap();
+        blocked.recv_timeout(HANG_GUARD).unwrap();
         let close = writer.close();
         let late = writer.append(Vec::new());
         release.send(()).unwrap();
         assert_eq!(first.await.is_ok(), initialized);
         close.await.unwrap();
         let error = smol::future::or(async { late.await.err() }, async {
-            smol::Timer::after(RECEIPT_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             None
         })
         .await

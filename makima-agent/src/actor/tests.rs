@@ -5,10 +5,11 @@
 #[path = "config_tests.rs"]
 mod config_tests;
 
+use crate::test_util::HANG_GUARD;
 use makima_domain::LockExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -51,9 +52,6 @@ use crate::types::{
 };
 use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, RunLedger, SharedMessages};
 use std::borrow::Cow;
-
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
 const COMPACTED: &str = "compacted summary";
@@ -385,7 +383,7 @@ fn config_publication_pins_committed_policy_and_resumes_unresolved_operation() {
         assert!(!actor.effective_config().unwrap().workflow);
         drop(guard);
         futures_lite::future::or(async { ready.await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{CONDITION_TIMEOUT}");
         })
         .await;
@@ -571,7 +569,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
             actor.push_compact(actor.presentation_id(), None).unwrap();
         }
         futures_lite::future::or(async { popped.recv_async().await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("queued control did not reach execution gate");
         })
         .await;
@@ -583,7 +581,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
         let settled = actor.inner.hooks.next_drain();
         release.send(()).unwrap();
         futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("inactive control did not settle");
         })
         .await;
@@ -1688,7 +1686,7 @@ fn terminal_runner_exits_without_requiring_another_wake() {
         release.send(()).unwrap();
         ticket.wait().await;
         futures_lite::future::or(task, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("terminal runner waited for another wake");
         })
         .await;
@@ -1766,7 +1764,7 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
                 CORRELATION.into(),
                 super::TurnAdmissionOptions {
                     policy_constraint: Some(Arc::new(move |config| {
-                        let deadline = Instant::now() + COMPLETION_TIMEOUT;
+                        let deadline = Instant::now() + HANG_GUARD;
                         while constraint_actor.inner.state.try_lock().is_err() {
                             assert!(Instant::now() < deadline, "{CONDITION_TIMEOUT}");
                             std::thread::yield_now();
@@ -2143,7 +2141,7 @@ fn spawn(backend: impl ActorBackend + 'static) -> (AgentActorHandle, smol::Task<
 }
 
 async fn until(cond: impl Fn() -> bool) {
-    poll_until(COMPLETION_TIMEOUT, || cond().then_some(()))
+    poll_until(HANG_GUARD, || cond().then_some(()))
         .await
         .expect(CONDITION_TIMEOUT);
 }
@@ -3407,7 +3405,7 @@ fn managed_ticket_journals_origin_once_and_join_adds_no_admission(
                 vec![JOINED.to_owned()]
             }
         );
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
@@ -3466,7 +3464,7 @@ fn managed_queued_cancellation_keeps_admission_and_terminal_origin(origin: TurnO
             StoredTurnProvenance::from(provenance)
         );
         start.send(()).unwrap();
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         assert_eq!(state.entered.load(Ordering::SeqCst), 0);
         assert!(state.runs.lock().unwrap().is_empty());
         admission_scope(&journal, actor.agent_id(), &expected);
@@ -3517,7 +3515,7 @@ fn managed_prepared_turn_journals_internal_admission_only_at_commit() {
             settled.results[0].1.provenance,
             StoredTurnProvenance::from(result.provenance)
         );
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
@@ -3593,7 +3591,7 @@ fn managed_child_result_continuation_journals_one_internal_admission() {
             ]
         );
         assert_eq!(state.entered.load(Ordering::SeqCst), 1);
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
@@ -6538,13 +6536,7 @@ fn nonpersistent_graph_descendants_deliver_oversized_results_without_journaling(
             record.change,
             StateChange::Turn { .. } | StateChange::Delivery { .. }
         )));
-        assert!(
-            manager
-                .shutdown(COMPLETION_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -6631,7 +6623,7 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
 
         parent_start.send(()).unwrap();
         let result = futures_lite::future::or(continuation_waiter, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{CONDITION_TIMEOUT}");
         })
         .await;
@@ -6957,7 +6949,7 @@ fn standalone_compaction_spend_survives_reactivation() {
             ),
             COMPACT_USAGE
         );
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -7067,7 +7059,7 @@ fn prepared_turn_orders_before_compact_queued_behind_it() {
         };
         assert!(ticket.turn_id().makima_id() < compact);
         start.send(()).unwrap();
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 

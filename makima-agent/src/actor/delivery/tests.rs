@@ -13,7 +13,7 @@ use crate::actor::{
     ActorBackend, ActorEvent, ActorHistory, BackendResult, ControlWork, TurnContext,
     TurnProvenance, TurnResult, WorkKind,
 };
-use crate::test_util::{MockBackend, poll_until};
+use crate::test_util::{HANG_GUARD, MockBackend, poll_until};
 use crate::{
     AgentActorHandle, AgentId, AgentInput, History, TurnCancellationReason, TurnId, TurnOutcome,
 };
@@ -21,8 +21,6 @@ use crate::{
 const CHILD_TEXT: &str = "child result";
 const LABEL: &str = "research";
 const CORRELATION: &str = "child correlation";
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const CONVERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const CONVERSION_TIMEOUT_MESSAGE: &str = "delivery conversion did not settle";
 
 fn delivery(agent_id: AgentId) -> Arc<ChildDelivery> {
@@ -215,7 +213,7 @@ enum Discard {
 }
 
 async fn settle_conversions(journal: &crate::journal::SessionJournal) {
-    poll_until(CONVERSION_TIMEOUT, || {
+    poll_until(HANG_GUARD, || {
         journal.pending_revision().is_none().then_some(())
     })
     .await
@@ -882,8 +880,6 @@ fn pending_completion_blocks_finish_but_not_instruction_close(held: bool) {
 #[test]
 fn unrelated_plugin_turn_completes_with_restored_held_reports() {
     const INSTRUCTION: &str = "ordinary plugin work";
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const TURN_TIMEOUT_MESSAGE: &str = "plugin turn did not finish with held reports";
 
     struct FinishingBackend;
@@ -1011,7 +1007,7 @@ fn unrelated_plugin_turn_completes_with_restored_held_reports() {
             task.await;
         },
         async {
-            smol::Timer::after(TURN_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{TURN_TIMEOUT_MESSAGE}");
         },
     ));
