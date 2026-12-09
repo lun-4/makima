@@ -12,7 +12,7 @@ use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
-use makima_providers::{ProviderRegistry, Timeouts};
+use makima_providers::{ModelTiers, ProviderRegistry, Timeouts};
 use makima_storage::checkpoint::CheckpointPublication;
 
 use crate::api::completion::{CompletionCtx, ItemSpec};
@@ -565,10 +565,12 @@ impl PluginHost {
 
     /// Builds the provider registry from what the loaded plugins registered
     /// and makes it the one `makima.model` reads. `timeouts` are the defaults
-    /// for every request a provider sends through `ctx.send`.
+    /// for every request a provider sends through `ctx.send`; `tiers` are the
+    /// user's tier assignments its models read.
     pub fn provider_registry(
         &self,
         timeouts: Timeouts,
+        tiers: ModelTiers,
     ) -> Result<Arc<ProviderRegistry>, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
@@ -576,6 +578,7 @@ impl PluginHost {
             .tx
             .send(Request::BuildProviderRegistry {
                 timeouts,
+                tiers,
                 reply: reply_tx,
             })
             .map_err(|_| PluginError::HostDead)?;

@@ -21,7 +21,6 @@ use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCap
 use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use makima_domain::StoredThinking;
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
-use makima_providers::ProviderRegistry;
 use makima_providers::StopReason;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::model::FastSupport;
@@ -30,6 +29,7 @@ use makima_providers::{
     ContentBlock, Invocation, ModelInfo, PreparedProvider, ProviderBackend, ProviderEvent,
     RegisteredProvider, RequestDelivery, RequestOptions, Role, StreamResponse,
 };
+use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 use makima_storage::conversation::{ConversationRelation, ConversationState};
 use makima_storage::session_state::ParentLink;
@@ -1575,7 +1575,9 @@ fn protocol_reports_auth_failure_without_an_answer() {
         "#
     );
     host.load_source(RESET_PROVIDER, &source).unwrap();
-    params.providers = host.provider_registry(params.timeouts).unwrap();
+    params.providers = host
+        .provider_registry(params.timeouts, ModelTiers::default())
+        .unwrap();
 
     let (out_tx, out_rx) = flume::unbounded();
     let session = SdkSession::new(params, storage, out_tx).unwrap();
@@ -1618,17 +1620,20 @@ fn sdk_permission_mode_with_pending_root(
         let mut params = reset_sdk_params(cwd.to_path_buf());
         params.permissions_config.yolo = cli.yolo;
         params.cli = cli;
-        params.providers = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-            id: RESET_PROVIDER.into(),
-            display_name: RESET_PROVIDER.into(),
-            models: vec![ModelInfo::id_only(params.model.id.clone())],
-            backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
-                entered: entered.clone(),
-                release: released.clone(),
-            }))),
-            auth: Default::default(),
-            docs: None,
-        }]));
+        params.providers = Arc::new(ProviderRegistry::new(
+            vec![RegisteredProvider {
+                id: RESET_PROVIDER.into(),
+                display_name: RESET_PROVIDER.into(),
+                models: vec![ModelInfo::id_only(params.model.id.clone())],
+                backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                    entered: entered.clone(),
+                    release: released.clone(),
+                }))),
+                auth: Default::default(),
+                docs: None,
+            }],
+            ModelTiers::default(),
+        ));
         let session = SdkSession::new(params, StateDir::from_path(cwd.to_path_buf()), out_tx);
         (session, out_rx)
     };
@@ -1738,17 +1743,20 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     let (out_tx, out_rx) = flume::unbounded();
     let mut params = reset_sdk_params(cwd.to_path_buf());
     params.cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
-    params.providers = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: RESET_PROVIDER.into(),
-        display_name: RESET_PROVIDER.into(),
-        models: vec![ModelInfo::id_only(params.model.id.clone())],
-        backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
-            entered,
-            release: released,
-        }))),
-        auth: Default::default(),
-        docs: None,
-    }]));
+    params.providers = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: RESET_PROVIDER.into(),
+            display_name: RESET_PROVIDER.into(),
+            models: vec![ModelInfo::id_only(params.model.id.clone())],
+            backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                entered,
+                release: released,
+            }))),
+            auth: Default::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
     let session = SdkSession::new(params, storage, out_tx).unwrap();
     let runtime = session.current();
     let (user_tx, dispatcher) = session.spawn_dispatcher();
@@ -1826,17 +1834,20 @@ fn isolated_question_runs_during_primary_and_interrupt_cancels_both() {
     let (_release, released) = flume::unbounded();
     let (out_tx, out_rx) = flume::unbounded();
     let mut params = reset_sdk_params(cwd.clone());
-    params.providers = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: RESET_PROVIDER.into(),
-        display_name: RESET_PROVIDER.into(),
-        models: vec![ModelInfo::id_only(params.model.id.clone())],
-        backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
-            entered,
-            release: released,
-        }))),
-        auth: Default::default(),
-        docs: None,
-    }]));
+    params.providers = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: RESET_PROVIDER.into(),
+            display_name: RESET_PROVIDER.into(),
+            models: vec![ModelInfo::id_only(params.model.id.clone())],
+            backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                entered,
+                release: released,
+            }))),
+            auth: Default::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
     let session = SdkSession::new(params, StateDir::from_path(cwd), out_tx).unwrap();
     let (user_tx, dispatcher) = session.spawn_dispatcher();
     let send = |message| {

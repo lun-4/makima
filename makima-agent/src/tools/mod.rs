@@ -64,7 +64,9 @@ use crate::{
 use makima_config::{ModelPolicy, ToolOutputLines};
 use makima_providers::RequestOptions;
 use makima_providers::provider::Provider;
-use makima_providers::{Invocation, Model, ModelInfo, ProviderRegistry, RequestDelivery};
+use makima_providers::{
+    Invocation, Model, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
+};
 use makima_storage::id::{MakimaId, SessionRef};
 
 pub struct DescriptionContext<'a> {
@@ -741,6 +743,7 @@ fn modelless_ctx(
         Arc::new(Model::from_info(
             NO_MODEL,
             &ModelInfo::id_only(NO_MODEL.into()),
+            &ModelTiers::default(),
         ))
     });
     let modes = Arc::new(crate::ModeRegistry::builtin());

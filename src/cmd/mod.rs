@@ -12,6 +12,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
 use makima_config::{Config, PermissionsConfig, load_permissions};
 use makima_lua::PluginHost;
+use makima_providers::ModelTiers;
 use makima_storage::StateDir;
 use tracing::warn;
 
@@ -98,9 +99,13 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     match cli.command.take() {
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            makima_providers::model_registry::load_from_storage(&storage);
-            let (_host, providers, config) =
-                subcmd::provider_host(&startup_cwd()?, cli.no_plugins, cli.no_jit, trust_mode)?;
+            let (_host, providers, config) = subcmd::provider_host(
+                &startup_cwd()?,
+                cli.no_plugins,
+                cli.no_jit,
+                trust_mode,
+                ModelTiers::load(&storage),
+            )?;
             match action {
                 AuthAction::Login { provider } => subcmd::auth_login(
                     provider.as_deref(),

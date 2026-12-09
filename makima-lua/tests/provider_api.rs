@@ -16,9 +16,9 @@ use makima_lua::test_support::bounded;
 use makima_lua::test_support::poll_until;
 use makima_providers::{
     AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Invocation,
-    InvocationPurpose, Message, PreparedProvider, ProviderEvent, ProviderRegistry, RequestDelivery,
-    RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason, Timeouts, UsageLimit,
-    UsageWindow,
+    InvocationPurpose, Message, ModelTiers, PreparedProvider, ProviderEvent, ProviderRegistry,
+    RequestDelivery, RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason, Timeouts,
+    UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use test_case::test_case;
@@ -170,7 +170,8 @@ const ECHO_INSTANCE: &str = r#"
 "#;
 
 fn registry(host: &PluginHost) -> Arc<ProviderRegistry> {
-    host.provider_registry(Timeouts::default()).unwrap()
+    host.provider_registry(Timeouts::default(), ModelTiers::default())
+        .unwrap()
 }
 
 fn prepare_fake(instance: &str) -> (PluginHost, PreparedProvider) {
@@ -181,7 +182,9 @@ fn prepare_fake_with(instance: &str, timeouts: Timeouts) -> (PluginHost, Prepare
     let host = host();
     host.load_source(PLUGIN, &spec_source(PROVIDER, "", instance))
         .unwrap();
-    let providers = host.provider_registry(timeouts).unwrap();
+    let providers = host
+        .provider_registry(timeouts, ModelTiers::default())
+        .unwrap();
     let model = providers.model(SPEC).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
     (host, prepared)

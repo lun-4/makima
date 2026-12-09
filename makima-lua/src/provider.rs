@@ -15,10 +15,10 @@ use makima_config::providers::{self, ProvidersConfig};
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, PreparedProvider,
-    ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage, RegisteredProvider,
-    RequestDelivery, RequestDeliveryMarker, RequestOptions, RetryKind, StopReason, StreamResponse,
-    Timeouts, TokenUsage,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, ModelTiers,
+    PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage,
+    RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RequestOptions, RetryKind,
+    StopReason, StreamResponse, Timeouts, TokenUsage,
 };
 use makima_storage::id::SessionRef;
 use mlua::{
@@ -62,6 +62,7 @@ pub(crate) fn build_registry(
     lua: &Lua,
     requests: &Sender<Request>,
     timeouts: Timeouts,
+    tiers: ModelTiers,
 ) -> ProviderRegistry {
     let configs = Arc::new(ProviderConfigs::default());
     let providers = lua
@@ -70,7 +71,7 @@ pub(crate) fn build_registry(
             store
                 .specs()
                 .iter()
-                .filter_map(|spec| match registered(lua, requests, spec, timeouts, &configs) {
+                .filter_map(|spec| match registered(lua, requests, spec, timeouts, &configs, &tiers) {
                     Ok(provider) => Some(provider),
                     Err(error) => {
                         warn!(provider = %spec.id, plugin = %spec.plugin, %error, "provider left out of registry");
@@ -80,7 +81,7 @@ pub(crate) fn build_registry(
                 .collect()
         })
         .unwrap_or_default();
-    ProviderRegistry::new(providers)
+    ProviderRegistry::new(providers, tiers)
 }
 
 fn registered(
@@ -89,6 +90,7 @@ fn registered(
     spec: &ProviderSpec,
     timeouts: Timeouts,
     configs: &Arc<ProviderConfigs>,
+    tiers: &ModelTiers,
 ) -> mlua::Result<RegisteredProvider> {
     let callbacks = Callbacks {
         id: Arc::clone(&spec.id),
@@ -118,6 +120,7 @@ fn registered(
         backend: Arc::new(LuaBackend {
             requests: requests.clone(),
             callbacks: Arc::new(callbacks),
+            tiers: tiers.clone(),
         }),
     })
 }
@@ -303,6 +306,7 @@ impl Callbacks {
 struct LuaBackend {
     requests: Sender<Request>,
     callbacks: Arc<Callbacks>,
+    tiers: ModelTiers,
 }
 
 impl LuaBackend {
@@ -338,6 +342,7 @@ impl ProviderBackend for LuaBackend {
     ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
         let requests = self.requests.clone();
         let callbacks = Arc::clone(&self.callbacks);
+        let tiers = self.tiers.clone();
         Box::pin(async move {
             let job_callbacks = Arc::clone(&callbacks);
             let config = callbacks.config();
@@ -359,7 +364,7 @@ impl ProviderBackend for LuaBackend {
                         info.id, model.id
                     )));
                 }
-                Some(info) => Model::from_info(&model.provider, &info),
+                Some(info) => Model::from_info(&model.provider, &info, &tiers),
                 None => model,
             };
             Ok(PreparedProvider {

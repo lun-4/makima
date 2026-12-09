@@ -1,15 +1,11 @@
 //! User tier overrides (strong / medium / weak / compaction), one model per
 //! tier, persisted across runs.
-//!
-//! The global lock never escapes this module: accessors lock internally and
-//! return owned data. The module owns persistence: [`load_from_storage`] at
-//! startup, [`set_and_persist`] on user edits. Callers never touch the on-disk
-//! format directly.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
+use makima_domain::RwLockExt;
 use makima_storage::{StateDir, atomic_write};
 use tracing::warn;
 
@@ -19,62 +15,68 @@ const TIERS_FILE: &str = "model-tiers";
 
 /// Keyed by tier (not spec) so inserting a model automatically evicts the
 /// previous holder.
-static OVERRIDES: OnceLock<RwLock<Overrides>> = OnceLock::new();
-
 type Overrides = BTreeMap<ModelTier, String>;
 
-fn read() -> RwLockReadGuard<'static, Overrides> {
-    overrides().read().unwrap()
+/// The user's tier assignments, shared by every clone. Built once per process
+/// with [`ModelTiers::load`] and handed to the provider registry; the default
+/// value holds no assignment and persists nothing.
+#[derive(Clone, Default)]
+pub struct ModelTiers(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    overrides: RwLock<Overrides>,
+    file: Option<PathBuf>,
 }
 
-fn write() -> RwLockWriteGuard<'static, Overrides> {
-    overrides().write().unwrap()
-}
+impl ModelTiers {
+    /// The assignments saved in {dir}, where every later change is saved.
+    pub fn load(dir: &StateDir) -> Self {
+        let file = dir.path().join(TIERS_FILE);
+        Self(Arc::new(Shared {
+            overrides: RwLock::new(read_overrides(&file)),
+            file: Some(file),
+        }))
+    }
 
-fn overrides() -> &'static RwLock<Overrides> {
-    OVERRIDES.get_or_init(RwLock::default)
-}
+    /// The spec the user assigned to `tier`, whatever its provider.
+    pub fn tier_override(&self, tier: ModelTier) -> Option<String> {
+        self.0.overrides.read_unpoisoned().get(&tier).cloned()
+    }
 
-/// The spec the user assigned to `tier`, whatever its provider.
-pub fn tier_override(tier: ModelTier) -> Option<String> {
-    read().get(&tier).cloned()
-}
+    /// Tiers whose override points at `spec`, in descending tier order.
+    pub fn override_tiers(&self, spec: &str) -> Vec<ModelTier> {
+        override_tiers_in(&self.0.overrides.read_unpoisoned(), spec)
+    }
 
-/// Tiers whose override points at `spec`, in descending tier order.
-pub fn override_tiers(spec: &str) -> Vec<ModelTier> {
-    override_tiers_in(&read(), spec)
-}
+    /// A spec may hold several tiers; the strongest agent tier wins, and
+    /// Compaction only when it is the sole assignment. Without an override the
+    /// descriptor's tier stands, else Medium.
+    pub fn tier_for(&self, spec: &str, declared: Option<ModelTier>) -> ModelTier {
+        tier_for_in(&self.0.overrides.read_unpoisoned(), spec, declared)
+    }
 
-/// A spec may hold several tiers; the strongest agent tier wins, and
-/// Compaction only when it is the sole assignment. Without an override the
-/// descriptor's tier stands, else Medium.
-pub fn tier_for(spec: &str, declared: Option<ModelTier>) -> ModelTier {
-    tier_for_in(&read(), spec, declared)
-}
+    pub fn assign(&self, spec: String, tier: ModelTier) {
+        self.update(|overrides| {
+            overrides.insert(tier, spec);
+        });
+    }
 
-pub fn load_from_storage(dir: &StateDir) {
-    *write() = read_overrides(dir.path().join(TIERS_FILE).as_path());
-}
+    pub fn unassign(&self, spec: &str, tier: ModelTier) {
+        self.update(|overrides| unset(overrides, spec, tier));
+    }
 
-pub fn set_and_persist(spec: String, tier: ModelTier, dir: &StateDir) {
-    update_and_persist(dir, |overrides| {
-        overrides.insert(tier, spec);
-    });
-}
-
-pub fn unset_and_persist(spec: &str, tier: ModelTier, dir: &StateDir) {
-    update_and_persist(dir, |overrides| unset(overrides, spec, tier));
-}
-
-/// Snapshot under the lock, persist outside it: file IO must never run while
-/// holding the lock.
-fn update_and_persist(dir: &StateDir, update: impl FnOnce(&mut Overrides)) {
-    let snapshot = {
-        let mut overrides = write();
-        update(&mut overrides);
-        overrides.clone()
-    };
-    write_overrides(dir.path().join(TIERS_FILE).as_path(), &snapshot);
+    /// File IO must never run while holding the lock.
+    fn update(&self, update: impl FnOnce(&mut Overrides)) {
+        let snapshot = {
+            let mut overrides = self.0.overrides.write_unpoisoned();
+            update(&mut overrides);
+            overrides.clone()
+        };
+        if let Some(file) = &self.0.file {
+            write_overrides(file, &snapshot);
+        }
+    }
 }
 
 fn unset(overrides: &mut Overrides, spec: &str, tier: ModelTier) {
@@ -199,6 +201,23 @@ mod tests {
         let mut overrides = overrides_of(&[(ModelTier::Strong, "p/a")]);
         unset(&mut overrides, spec, tier);
         assert_eq!(overrides.is_empty(), removed);
+    }
+
+    #[test]
+    fn assignments_persist_across_loads() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let tiers = ModelTiers::load(&dir);
+        tiers.assign("p/a".into(), ModelTier::Strong);
+        tiers.assign("p/b".into(), ModelTier::Weak);
+        tiers.unassign("p/b", ModelTier::Weak);
+
+        let reloaded = ModelTiers::load(&dir);
+        assert_eq!(
+            reloaded.tier_override(ModelTier::Strong).as_deref(),
+            Some("p/a")
+        );
+        assert_eq!(reloaded.tier_override(ModelTier::Weak), None);
     }
 
     #[test]

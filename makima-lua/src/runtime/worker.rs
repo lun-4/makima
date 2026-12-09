@@ -695,9 +695,13 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::CollectPluginOptions { reply } => {
                             let _ = reply.send(collect_plugin_options(&rt.lua));
                         }
-                        Request::BuildProviderRegistry { timeouts, reply } => {
+                        Request::BuildProviderRegistry {
+                            timeouts,
+                            tiers,
+                            reply,
+                        } => {
                             let registry = Arc::new(crate::provider::build_registry(
-                                &rt.lua, &rt.tx, timeouts,
+                                &rt.lua, &rt.tx, timeouts, tiers,
                             ));
                             rt.lua.set_app_data(Arc::clone(&registry));
                             let _ = reply.send(registry);

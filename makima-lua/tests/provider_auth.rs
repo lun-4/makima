@@ -19,8 +19,8 @@ use makima_providers::login::{
 };
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
-    AgentError, Invocation, InvocationPurpose, Message, ProviderRegistry, RequestDelivery,
-    RequestOptions, RetryKind,
+    AgentError, Invocation, InvocationPurpose, Message, ModelTiers, ProviderRegistry,
+    RequestDelivery, RequestOptions, RetryKind,
 };
 use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, save_credentials};
@@ -169,7 +169,7 @@ impl Fixture {
         host.load_source(plugin, source).unwrap();
         Self {
             registry: host
-                .provider_registry(makima_providers::Timeouts::default())
+                .provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
                 .unwrap(),
             _host: host,
             storage: StateDir::from_path(state.path().to_path_buf()),

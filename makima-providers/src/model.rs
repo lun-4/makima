@@ -13,7 +13,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::model_registry;
+use crate::model_tiers::ModelTiers;
 use crate::pricing::PricingSchedule;
 
 const PER_MILLION: f64 = 1_000_000.0;
@@ -121,7 +121,7 @@ impl ModelPricing {
 /// than its parent), so the strength is written down in [`ModelTier::strength`]
 /// instead of being inherited from declaration order, where inserting or moving
 /// a variant would silently redefine "stronger". `Ord` stays because the tier is
-/// also a `BTreeMap` key in `model_registry`.
+/// also a `BTreeMap` key in `ModelTiers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelTier {
@@ -284,14 +284,15 @@ pub struct Model {
 }
 
 impl Model {
-    /// A model described by a registered provider's descriptor. A capability
-    /// the descriptor leaves out reads as unsupported.
-    pub fn from_info(provider: &str, info: &ModelInfo) -> Self {
+    /// A model described by a registered provider's descriptor, at the tier
+    /// {tiers} give it. A capability the descriptor leaves out reads as
+    /// unsupported.
+    pub fn from_info(provider: &str, info: &ModelInfo, tiers: &ModelTiers) -> Self {
         let spec = format!("{provider}/{}", info.id);
         Self {
             id: info.id.clone(),
             provider: Arc::from(provider),
-            tier: model_registry::tier_for(&spec, info.tier),
+            tier: tiers.tier_for(&spec, info.tier),
             tool_examples: info.supports_tool_examples,
             thinking_support: ThinkingSupport::from_flags(
                 info.supports_thinking,
@@ -387,6 +388,7 @@ impl Model {
                 supports_tool_examples: Some(true),
                 ..ModelInfo::id_only(model_id.to_string())
             },
+            &ModelTiers::default(),
         ))
     }
 }
@@ -738,7 +740,7 @@ mod tests {
                 .unwrap();
         assert_eq!(info.supports_fast, Some(expected));
         assert_eq!(serde_json::to_value(expected).unwrap(), declared);
-        let model = Model::from_info(SCHEDULED_PROVIDER, &info);
+        let model = Model::from_info(SCHEDULED_PROVIDER, &info, &ModelTiers::default());
         assert_eq!(model.fast_pending(), expected == FastSupport::Pending);
     }
 
@@ -764,7 +766,7 @@ mod tests {
             ..ModelInfo::id_only(SCHEDULED_MODEL.into())
         };
         assert_eq!(
-            Model::from_info(SCHEDULED_PROVIDER, &info).supports_fast(),
+            Model::from_info(SCHEDULED_PROVIDER, &info, &ModelTiers::default()).supports_fast(),
             expected
         );
     }
@@ -800,7 +802,7 @@ mod tests {
             },
         }))
         .unwrap();
-        Model::from_info(SCHEDULED_PROVIDER, &info)
+        Model::from_info(SCHEDULED_PROVIDER, &info, &ModelTiers::default())
     }
 
     /// `list_cost` stays out of the schedule, `billed_cost` applies it.

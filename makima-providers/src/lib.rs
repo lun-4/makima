@@ -3,7 +3,7 @@ pub(crate) mod image;
 pub mod image_file;
 pub mod login;
 pub mod model;
-pub mod model_registry;
+pub(crate) mod model_tiers;
 pub mod pricing;
 pub mod provider;
 pub mod registry;
@@ -22,6 +22,7 @@ pub use model::{
     FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelTier,
     ThinkingSupport, TokenUsage, format_tokens,
 };
+pub use model_tiers::ModelTiers;
 pub use pricing::{model_cost, settle_session};
 pub use provider::Timeouts;
 pub use registry::{

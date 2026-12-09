@@ -21,7 +21,7 @@ use makima_domain::LockExt;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{
-    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
 use mlua::Lua;
@@ -155,14 +155,17 @@ impl ProviderBackend for OfflineBackend {
 /// request; and discovery reports what {models} holds by then.
 pub fn offline_registry(id: &str, models: SharedModels) -> Arc<ProviderRegistry> {
     let listed = models.lock().unwrap().clone();
-    Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: id.into(),
-        display_name: id.into(),
-        models: listed,
-        backend: Arc::new(OfflineBackend(models)),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]))
+    Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: id.into(),
+            display_name: id.into(),
+            models: listed,
+            backend: Arc::new(OfflineBackend(models)),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ))
 }
 
 struct DetachedCommandHost;

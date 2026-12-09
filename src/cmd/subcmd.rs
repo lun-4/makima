@@ -18,7 +18,7 @@ use makima_providers::login::{
     LoginRequest, ProviderStatus, drive_login,
 };
 use makima_providers::provider::BoxFuture;
-use makima_providers::{AgentError, ProviderRegistry, Timeouts};
+use makima_providers::{AgentError, ModelTiers, ProviderRegistry, Timeouts};
 use makima_storage::StateDir;
 use makima_ui::AppSession;
 
@@ -273,6 +273,7 @@ pub fn provider_host(
     no_plugins: bool,
     no_jit: bool,
     trust_mode: TrustMode,
+    tiers: ModelTiers,
 ) -> Result<(PluginHost, Arc<ProviderRegistry>, Config)> {
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
@@ -284,7 +285,7 @@ pub fn provider_host(
     host.load_configured_builtins(&config)
         .context("load builtin plugins")?;
     let providers = host
-        .provider_registry(Timeouts::from(&config.provider))
+        .provider_registry(Timeouts::from(&config.provider), tiers)
         .context("build provider registry")?;
     Ok((host, providers, config))
 }
@@ -296,7 +297,8 @@ pub fn models(
     refresh: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
-    let (_host, providers, config) = provider_host(cwd, no_plugins, no_jit, trust_mode)?;
+    let (_host, providers, config) =
+        provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
     smol::block_on(
         providers.fetch_all(&config.provider.model_policy, refresh, |batch| {
@@ -628,7 +630,9 @@ mod tests {
         )
         .unwrap();
         host.load_source("fake_plugin", SOURCE).unwrap();
-        let registry = host.provider_registry(Timeouts::default()).unwrap();
+        let registry = host
+            .provider_registry(Timeouts::default(), ModelTiers::default())
+            .unwrap();
         save_credentials(&storage, PROVIDER, &json!({ "api_key": KEY })).unwrap();
         let status = || {
             smol::block_on(login::auth_status(&registry, &storage))

@@ -6,7 +6,7 @@ use makima_config::ModelPolicy;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
-    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
 use makima_providers::{
@@ -166,17 +166,20 @@ fn assert_picker_usable(event_loop: &mut EventLoop<'_>) {
 fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
     let (entered_tx, entered_rx) = flume::bounded(1);
     let (release_tx, release_rx) = flume::bounded(1);
-    let providers = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: PROVIDER.into(),
-        display_name: DISPLAY_NAME.into(),
-        models: Vec::new(),
-        backend: Arc::new(SlowFailingBackend {
-            entered: entered_tx,
-            release: release_rx,
-        }),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]));
+    let providers = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: PROVIDER.into(),
+            display_name: DISPLAY_NAME.into(),
+            models: Vec::new(),
+            backend: Arc::new(SlowFailingBackend {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
 
     with_event_loop_providers(providers, |event_loop| {
         let policy = Arc::new(ModelPolicy::new(&[RECENT.into(), CATALOG.into()], &[]).unwrap());

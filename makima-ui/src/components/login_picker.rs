@@ -485,6 +485,7 @@ mod tests {
     use makima_lua::PluginHost;
     use makima_lua::test_support::InMemoryFs;
     use makima_lua::ui_sink::HostUi;
+    use makima_providers::ModelTiers;
     use makima_storage::auth::load_credentials;
     use makima_storage::model::read_model;
     use serde_json::json;
@@ -564,7 +565,7 @@ mod tests {
             .unwrap();
             host.load_source("fake_plugin", SOURCE).unwrap();
             let registry = host
-                .provider_registry(makima_providers::Timeouts::default())
+                .provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
                 .unwrap();
             let storage = StateDir::from_path(state.path().to_path_buf());
             let (opened_tx, opened) = flume::unbounded();
