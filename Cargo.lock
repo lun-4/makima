@@ -2795,6 +2795,7 @@ dependencies = [
  "bitflags 2.13.1",
  "event-listener",
  "flume 0.11.1",
+ "futures",
  "futures-lite",
  "getrandom 0.3.4",
  "grep-regex",
@@ -2877,6 +2878,7 @@ dependencies = [
  "makima-agent",
  "makima-commands",
  "makima-config",
+ "makima-domain",
  "makima-lua",
  "makima-providers",
  "makima-ui",
@@ -2892,11 +2894,14 @@ dependencies = [
 name = "makima-domain"
 version = "0.6.0"
 dependencies = [
+ "bs58",
+ "globset",
  "serde",
  "serde_json",
  "strum 0.27.2",
  "test-case",
  "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
@@ -3053,9 +3058,7 @@ dependencies = [
  "futures",
  "image",
  "jiff",
- "makima-config",
  "makima-domain",
- "makima-storage",
  "serde",
  "serde_json",
  "smol",
@@ -3070,7 +3073,6 @@ dependencies = [
 name = "makima-storage"
 version = "0.6.0"
 dependencies = [
- "bs58",
  "etcetera",
  "event-listener",
  "flume 0.11.1",
@@ -3087,7 +3089,6 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
- "uuid",
  "windows-sys 0.61.2",
 ]
 
