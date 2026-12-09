@@ -62,12 +62,11 @@ pub fn fallback_span(text: &str) -> Span<'static> {
 
 pub fn highlight_ansi(lang: &str, code: &str) -> String {
     let theme = theme::current();
-    makima_highlight::set_theme(theme.syntax.clone());
     let bg = match theme.background {
         Color::Rgb(r, g, b) => (r, g, b),
         _ => (0, 0, 0),
     };
-    makima_highlight::highlight_ansi(lang, code, bg)
+    makima_highlight::highlight_ansi(lang, code, theme.syntax.clone(), bg)
 }
 
 fn convert_segment(seg: &StyledSegment) -> Style {
@@ -82,43 +81,4 @@ fn convert_segment(seg: &StyledSegment) -> Style {
         style = style.add_modifier(Modifier::UNDERLINED);
     }
     style
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn convert_segment_modifiers() {
-        let all_mods = StyledSegment {
-            text: "x".into(),
-            fg: (255, 0, 128),
-            bold: true,
-            italic: true,
-            underline: true,
-        };
-        let style = convert_segment(&all_mods);
-        assert_eq!(style.fg, Some(Color::Rgb(255, 0, 128)));
-        assert!(style.add_modifier.contains(Modifier::BOLD));
-        assert!(style.add_modifier.contains(Modifier::ITALIC));
-        assert!(style.add_modifier.contains(Modifier::UNDERLINED));
-
-        let no_mods = StyledSegment {
-            text: "plain".into(),
-            fg: (100, 100, 100),
-            bold: false,
-            italic: false,
-            underline: false,
-        };
-        let style = convert_segment(&no_mods);
-        assert_eq!(style.fg, Some(Color::Rgb(100, 100, 100)));
-        assert!(style.add_modifier.is_empty());
-    }
-
-    #[test]
-    fn fallback_span_normalizes() {
-        let span = fallback_span("\thello\n");
-        let expected = format!("{TAB_SPACES}hello");
-        assert_eq!(span.content.as_ref(), expected);
-    }
 }

@@ -11,7 +11,7 @@ use makima_storage::paths::APP_NAME;
 
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use unicode_width::UnicodeWidthStr;
@@ -46,22 +46,9 @@ const INSTRUCTIONS_TOOL: &str = "load";
 const UNNAMED_TOOL: &str = "?";
 const THINKING_EXPAND_HINT: &str = " (click to expand)";
 
-#[derive(Clone)]
-pub struct RoleNames {
-    pub assistant: Arc<str>,
-    pub user: Arc<str>,
-    pub thinking: Arc<str>,
-}
-
-impl Default for RoleNames {
-    fn default() -> Self {
-        Self {
-            assistant: Arc::from(format!("{APP_NAME}> ")),
-            user: Arc::from("you> "),
-            thinking: Arc::from("thinking> "),
-        }
-    }
-}
+static ASSISTANT_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(format!("{APP_NAME}> ")));
+static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("you> "));
+static THINKING_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("thinking> "));
 
 pub struct RoleStyle {
     pub prefix: Arc<str>,
@@ -71,9 +58,9 @@ pub struct RoleStyle {
     pub max_line_bytes: Option<usize>,
 }
 
-pub fn assistant_style(names: &RoleNames) -> RoleStyle {
+pub fn assistant_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&names.assistant),
+        prefix: Arc::clone(&ASSISTANT_PREFIX),
         text_style: theme::current().assistant,
         prefix_style: theme::current().assistant_prefix,
         use_markdown: true,
@@ -81,9 +68,9 @@ pub fn assistant_style(names: &RoleNames) -> RoleStyle {
     }
 }
 
-pub fn user_style(names: &RoleNames) -> RoleStyle {
+pub fn user_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&names.user),
+        prefix: Arc::clone(&USER_PREFIX),
         text_style: theme::current().assistant,
         prefix_style: theme::current().user,
         use_markdown: true,
@@ -91,9 +78,9 @@ pub fn user_style(names: &RoleNames) -> RoleStyle {
     }
 }
 
-pub fn thinking_style(names: &RoleNames) -> RoleStyle {
+pub fn thinking_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&names.thinking),
+        prefix: Arc::clone(&THINKING_PREFIX),
         text_style: theme::current().thinking,
         prefix_style: theme::current().thinking,
         use_markdown: true,
@@ -101,10 +88,10 @@ pub fn thinking_style(names: &RoleNames) -> RoleStyle {
     }
 }
 
-pub fn thinking_indicator(line_count: usize, names: &RoleNames) -> Vec<Line<'static>> {
+pub fn thinking_indicator(line_count: usize) -> Vec<Line<'static>> {
     let theme = theme::current();
     vec![Line::from(vec![
-        Span::styled(format!("{}... ", names.thinking), theme.thinking),
+        Span::styled(format!("{}... ", *THINKING_PREFIX), theme.thinking),
         Span::styled(format!("({line_count} lines) "), theme.tool_dim),
         Span::styled(THINKING_EXPAND_HINT, theme.thinking),
     ])]

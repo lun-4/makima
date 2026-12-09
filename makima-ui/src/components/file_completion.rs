@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::io;
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,11 +21,11 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tracing::warn;
-use unicode_width::UnicodeWidthChar;
 
 use crate::click::{ClickTarget, CompletionGrid, HitTarget, Surface};
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
 use crate::components::file_picker::normalize_file_query;
+use crate::components::list_view::{ListViewport, highlighted_spans};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -55,33 +54,30 @@ pub(crate) struct CompletionGridItem<'a> {
 
 #[derive(Default)]
 pub(crate) struct CompletionGridState {
-    selected: usize,
     cols: usize,
-    scroll_offset: usize,
-    viewport_height: usize,
+    rows: ListViewport,
 }
 
 impl CompletionGridState {
     pub(crate) fn selected(&self) -> usize {
-        self.selected
+        self.rows.selected
     }
 
     pub(crate) fn scroll_offset(&self) -> usize {
-        self.scroll_offset
+        self.rows.offset
     }
 
     pub(crate) fn reset(&mut self) {
-        self.selected = 0;
-        self.scroll_offset = 0;
+        self.rows.reset();
     }
 
     pub(crate) fn set_selected(&mut self, selected: usize) {
-        self.selected = selected;
+        self.rows.selected = selected;
     }
 
     #[cfg(test)]
     fn set_scroll_offset(&mut self, scroll_offset: usize) {
-        self.scroll_offset = scroll_offset;
+        self.rows.offset = scroll_offset;
     }
 
     pub(crate) fn handle_key(&mut self, key: &KeyEvent, item_count: usize, pending: bool) -> bool {
@@ -108,18 +104,18 @@ impl CompletionGridState {
 
     pub(crate) fn set_layout(&mut self, item_count: usize, cols: usize, viewport_height: usize) {
         self.cols = cols.max(1);
-        self.viewport_height = viewport_height;
-        self.selected = self.selected.min(item_count.saturating_sub(1));
-        self.ensure_visible(item_count);
+        self.rows.height = viewport_height.max(1);
+        self.clamp_selection(item_count);
     }
 
     fn move_selection(&mut self, item_count: usize, rows: isize) {
         let cols = self.cols.max(1);
         let last = item_count - 1;
-        let col = (self.selected % cols).min(last);
+        let col = (self.rows.selected % cols).min(last);
         let last_row = last / cols;
-        let row = ((self.selected / cols) as isize + rows).clamp(0, last_row as isize) as usize;
-        self.selected = (row * cols + col).min(last);
+        let row =
+            ((self.rows.selected / cols) as isize + rows).clamp(0, last_row as isize) as usize;
+        self.rows.selected = (row * cols + col).min(last);
         self.ensure_visible(item_count);
     }
 
@@ -128,39 +124,27 @@ impl CompletionGridState {
             return;
         }
         let last = item_count - 1;
-        let row = self.selected / self.cols;
-        let col = self.selected % self.cols;
+        let row = self.rows.selected / self.cols;
+        let col = self.rows.selected % self.cols;
         let last_col = (last - row * self.cols).min(self.cols - 1);
         let new_col = (col as isize + delta).clamp(0, last_col as isize) as usize;
-        self.selected = row * self.cols + new_col;
+        self.rows.selected = row * self.cols + new_col;
         self.ensure_visible(item_count);
     }
 
     pub(crate) fn clamp_selection(&mut self, item_count: usize) {
-        self.selected = self.selected.min(item_count.saturating_sub(1));
+        self.rows.selected = self.rows.selected.min(item_count.saturating_sub(1));
         self.ensure_visible(item_count);
     }
 
     fn ensure_visible(&mut self, item_count: usize) {
         if item_count == 0 {
-            self.selected = 0;
-            self.scroll_offset = 0;
+            self.rows.reset();
             return;
         }
         let cols = self.cols.max(1);
-        let total_rows = item_count.div_ceil(cols);
-        let viewport_height = self.viewport_height.max(1);
-        if total_rows > viewport_height {
-            self.scroll_offset = self.scroll_offset.min(total_rows - viewport_height);
-        } else {
-            self.scroll_offset = 0;
-        }
-        let row = self.selected / cols;
-        if row < self.scroll_offset {
-            self.scroll_offset = row;
-        } else if row >= self.scroll_offset + viewport_height {
-            self.scroll_offset = row + 1 - viewport_height;
-        }
+        self.rows
+            .reveal(self.rows.selected / cols, item_count.div_ceil(cols));
     }
 }
 
@@ -1382,31 +1366,7 @@ fn cell_line<'a>(
         }
         _ => item.label.to_owned(),
     };
-    let mut spans: Vec<Span<'a>> = Vec::new();
-    let mut used = 0usize;
-    let mut in_match = false;
-    let mut run = String::new();
-
-    for (index, ch) in text.chars().enumerate() {
-        let cw = ch.width().unwrap_or(0);
-        if used + cw > width {
-            break;
-        }
-        used += cw;
-        let is_match = item.indices.binary_search(&(index as u32)).is_ok();
-        if is_match != in_match && !run.is_empty() {
-            spans.push(Span::styled(
-                mem::take(&mut run),
-                if in_match { match_style } else { base },
-            ));
-        }
-        in_match = is_match;
-        run.push(ch);
-    }
-    if !run.is_empty() {
-        spans.push(Span::styled(run, if in_match { match_style } else { base }));
-    }
-
+    let (mut spans, used) = highlighted_spans(&text, item.indices, base, match_style, width);
     if used < width {
         spans.push(Span::raw(" ".repeat(width - used)));
     }
@@ -1961,23 +1921,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn discover_one_level_follows_symlinks() {
-        let unique = format!("makima-file-completion-{}", std::process::id());
-        let tmp = std::env::temp_dir().join(unique);
-        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmp = dir.path();
         std::fs::create_dir_all(tmp.join("real_dir")).unwrap();
         std::fs::write(tmp.join("real.txt"), "x").unwrap();
         std::os::unix::fs::symlink(tmp.join("real.txt"), tmp.join("link_file")).unwrap();
         std::os::unix::fs::symlink(tmp.join("real_dir"), tmp.join("link_dir")).unwrap();
         std::os::unix::fs::symlink(tmp.join("missing_target"), tmp.join("dangling")).unwrap();
 
-        let candidates = discover_one_level(&tmp).unwrap();
-
-        std::fs::remove_file(tmp.join("link_file")).unwrap();
-        std::fs::remove_file(tmp.join("link_dir")).unwrap();
-        std::fs::remove_file(tmp.join("dangling")).unwrap();
-        std::fs::remove_file(tmp.join("real.txt")).unwrap();
-        std::fs::remove_dir_all(tmp.join("real_dir")).unwrap();
-        let _ = std::fs::remove_dir_all(&tmp);
+        let candidates = discover_one_level(tmp).unwrap();
 
         let by_name = |name: &str| {
             candidates

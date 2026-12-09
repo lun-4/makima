@@ -8,9 +8,9 @@ use self::render::RenderCursor;
 use self::segment::{Segment, SegmentCache};
 
 use super::tool_display::{
-    RenderCtx, RoleNames, RoleStyle, ToolLines, append_annotation, append_background_hint,
-    append_right_info, assistant_style, build_instructions_lines, build_tool_lines, done_style,
-    error_style, format_timestamp_now, instructions_search_text, post_style, search_text_for,
+    RenderCtx, RoleStyle, ToolLines, append_annotation, append_background_hint, append_right_info,
+    assistant_style, build_instructions_lines, build_tool_lines, done_style, error_style,
+    format_timestamp_now, instructions_search_text, post_style, search_text_for,
     thinking_indicator, thinking_style, truncate_to_header, user_style,
 };
 use super::{
@@ -27,6 +27,7 @@ use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
 use crate::update;
 use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
+use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -102,7 +103,6 @@ pub struct MessagesPanel {
     /// warm cache.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
-    role_names: RoleNames,
     lua_event_handle: EventHandle,
     restore_event_tx: Option<EventSender>,
     restore_target: Option<AgentRef>,
@@ -142,9 +142,8 @@ impl MessagesPanel {
         lua_event_handle: EventHandle,
         provider: Arc<dyn ThemesProvider>,
     ) -> Self {
-        let role_names = RoleNames::default();
-        let thinking = thinking_style(&role_names);
-        let assistant = assistant_style(&role_names);
+        let thinking = thinking_style();
+        let assistant = assistant_style();
         let ms = ui_config.typewriter_ms_per_char;
         let theme_generation = provider.generation();
         Self {
@@ -184,7 +183,6 @@ impl MessagesPanel {
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
-            role_names,
             lua_event_handle,
             restore_event_tx: None,
             restore_target: None,
@@ -498,10 +496,6 @@ impl MessagesPanel {
         self.cancel_in_progress();
     }
 
-    pub fn fail_in_progress_with_message(&mut self, message: String) {
-        self.fail_in_progress_except(message, &HashSet::new());
-    }
-
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
         let ids: Vec<(String, Arc<str>)> = self
             .messages
@@ -650,24 +644,6 @@ impl MessagesPanel {
         self.prompt_progress = None;
     }
 
-    #[allow(dead_code)] // Lua will drive this once the role-prefix API lands.
-    pub fn set_role_names(&mut self, names: RoleNames) {
-        self.role_names = names;
-        let thinking = thinking_style(&self.role_names);
-        let assistant = assistant_style(&self.role_names);
-        self.streaming_thinking.set_style(
-            thinking.prefix,
-            thinking.text_style,
-            thinking.prefix_style,
-        );
-        self.streaming_text.set_style(
-            assistant.prefix,
-            assistant.text_style,
-            assistant.prefix_style,
-        );
-        self.cache.clear();
-    }
-
     pub fn flush(&mut self) {
         self.flush_thinking();
         self.prompt_progress = None;
@@ -710,7 +686,7 @@ impl MessagesPanel {
             && !msg.result_expanded
         {
             msg.result_expanded = true;
-            let lines = build_message_lines(msg, width, &self.role_names);
+            let lines = build_message_lines(msg, width);
             if let Some(seg) = self.cache.get_mut(segment_index) {
                 seg.set_lines(lines);
             }
@@ -794,7 +770,7 @@ impl MessagesPanel {
                 let old_height = seg.height(width);
                 let expanding = !msg.result_expanded;
                 msg.result_expanded = expanding;
-                let lines = build_message_lines(msg, width, &self.role_names);
+                let lines = build_message_lines(msg, width);
                 let anchor = self.cache.anchor_at(u32::from(self.scroll_top), width);
                 let Some(seg) = self.cache.get_mut(seg_idx) else {
                     return false;
@@ -970,7 +946,7 @@ impl MessagesPanel {
         if version_changed {
             self.version_seeded = true;
             self.last_seen_latest = latest;
-            self.lua_event_handle.set_version(update::CURRENT, latest);
+            self.lua_event_handle.set_version(version::CURRENT, latest);
             self.force_pull_once = true;
         }
 
@@ -1026,7 +1002,7 @@ impl MessagesPanel {
         self.pending_splash_event.take()
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
         self.idle_splash.frame()
     }
@@ -1036,12 +1012,12 @@ impl MessagesPanel {
         self.idle_splash.set_frame(frame);
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_pull_suppressed(&self) -> bool {
         self.splash_pull_suppressed
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_shown_flag(&self) -> bool {
         self.splash_shown
     }
@@ -1111,8 +1087,8 @@ impl MessagesPanel {
 
         if width_changed {
             self.cache.mark_all_width_stale();
-            let thinking = thinking_style(&self.role_names);
-            let assistant = assistant_style(&self.role_names);
+            let thinking = thinking_style();
+            let assistant = assistant_style();
             self.streaming_thinking.set_style(
                 thinking.prefix,
                 thinking.text_style,
@@ -1294,6 +1270,7 @@ impl MessagesPanel {
         }
     }
 
+    #[cfg(test)]
     pub fn segment_heights(&self) -> Vec<u16> {
         let width = self.viewport_width;
         self.cache
@@ -1334,7 +1311,7 @@ impl MessagesPanel {
                     None => seg
                         .msg_index
                         .and_then(|i| self.messages.get(i))
-                        .map(|msg| message_search_text(msg, &self.role_names)),
+                        .map(message_search_text),
                 }
                 .unwrap_or_default()
             })
@@ -1580,7 +1557,7 @@ impl MessagesPanel {
         width: u16,
         theme_gen: u64,
     ) -> Vec<Line<'static>> {
-        let mut lines = thinking_indicator(self.streaming_thinking.line_count(), &self.role_names);
+        let mut lines = thinking_indicator(self.streaming_thinking.line_count());
         let rows = self.thinking_tail_rows();
         if rows > 0 {
             if let Some(tail) = self.streaming_thinking.render_tail(rows, width, theme_gen) {
@@ -1596,10 +1573,10 @@ impl MessagesPanel {
     }
 
     fn build_cached_thinking_indicator(&self, text: &str, width: u16) -> Vec<Line<'static>> {
-        let mut lines = thinking_indicator(logical_line_count(text), &self.role_names);
+        let mut lines = thinking_indicator(logical_line_count(text));
         let rows = self.thinking_tail_rows();
         if rows > 0 {
-            let style = thinking_style(&self.role_names);
+            let style = thinking_style();
             if let Some(tail) =
                 super::thinking::render_tail(text, rows, width, style.text_style, None)
             {
@@ -1670,7 +1647,7 @@ impl MessagesPanel {
         let lines = if collapsed {
             self.build_cached_thinking_indicator(&text, width)
         } else {
-            let style = thinking_style(&self.role_names);
+            let style = thinking_style();
             text_to_lines(
                 &text,
                 style.prefix.as_ref(),
@@ -1789,7 +1766,7 @@ impl MessagesPanel {
                     self.cache.push(Segment::with_lines(lines, Some(i)));
                     continue;
                 }
-                let lines = build_message_lines(msg, self.viewport_width, &self.role_names);
+                let lines = build_message_lines(msg, self.viewport_width);
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_lines(lines, Some(i));
                 seg.set_images(message_images(msg));
@@ -1927,7 +1904,7 @@ impl MessagesPanel {
         let Some(msg) = self.messages.get(msg_idx) else {
             return;
         };
-        let lines = build_message_lines(msg, width, &self.role_names);
+        let lines = build_message_lines(msg, width);
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
@@ -1935,11 +1912,11 @@ impl MessagesPanel {
     }
 }
 
-fn message_style(role: &DisplayRole, names: &RoleNames) -> RoleStyle {
+fn message_style(role: &DisplayRole) -> RoleStyle {
     match role {
-        DisplayRole::User => user_style(names),
-        DisplayRole::Assistant => assistant_style(names),
-        DisplayRole::Thinking => thinking_style(names),
+        DisplayRole::User => user_style(),
+        DisplayRole::Assistant => assistant_style(),
+        DisplayRole::Thinking => thinking_style(),
         DisplayRole::Error => error_style(),
         DisplayRole::Done => done_style(),
         DisplayRole::Post(level) => post_style(*level),
@@ -1959,8 +1936,8 @@ fn message_prefix<'a>(msg: &DisplayMessage, style: &'a RoleStyle) -> &'a str {
 /// Carries the role prefix so a query can hit either the prose or the "you>"
 /// and "thinking>" markers the reader sees. Collapsed thinking needs no case of
 /// its own: its indicator is drawn from the same prefix.
-fn message_search_text(msg: &DisplayMessage, names: &RoleNames) -> String {
-    let style = message_style(&msg.role, names);
+fn message_search_text(msg: &DisplayMessage) -> String {
+    let style = message_style(&msg.role);
     format!("{}{}", message_prefix(msg, &style), msg.text)
 }
 
@@ -2030,8 +2007,8 @@ fn logical_line_count(text: &str) -> usize {
 /// given width. Shared by `rebuild_line_cache` (new messages) and
 /// `reflow_text_segment` (stale-on-resize messages) so both paths produce
 /// identical segments.
-fn build_message_lines(msg: &DisplayMessage, width: u16, names: &RoleNames) -> Vec<Line<'static>> {
-    let style = message_style(&msg.role, names);
+fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
+    let style = message_style(&msg.role);
     let prefix = message_prefix(msg, &style);
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
         ""

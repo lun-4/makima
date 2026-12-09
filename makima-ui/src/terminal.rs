@@ -21,6 +21,7 @@ use makima_config::NotificationMethod;
 
 use crate::terminal_da::Da1Feature;
 
+const TMUX_ENV: &str = "TMUX";
 const FALLBACK_NOTIFICATION_MESSAGE: &str = "Makima needs attention";
 const BELL_SEQUENCE: &str = "\u{7}";
 /// XTPUSHTITLE saves whatever title the shell left on the window, so the
@@ -245,11 +246,41 @@ fn notification_sequence(notifier: ResolvedNotifier, mux: TerminalMux, message: 
     }
 }
 
+pub(crate) fn in_tmux_env() -> bool {
+    std::env::var_os(TMUX_ENV).is_some()
+}
+
+/// Wraps `sequence` in tmux's DCS passthrough. Every inner ESC is doubled, so
+/// an `ESC \` inside the payload does not close the wrapper early.
+pub(crate) fn tmux_passthrough(sequence: &str) -> String {
+    let escaped = sequence.replace('\u{1b}', "\u{1b}\u{1b}");
+    format!("\u{1b}Ptmux;{escaped}\u{1b}\\")
+}
+
+/// tmux drops passthrough sequences (inline images) unless the pane allows them.
+#[cfg(unix)]
+pub(crate) fn enable_tmux_passthrough() {
+    if !in_tmux_env() {
+        return;
+    }
+    let status = ProcessCommand::new("tmux")
+        .args(["set", "-p", "allow-passthrough", "on"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(%status, "tmux refused allow-passthrough"),
+        Err(error) => tracing::warn!(%error, "could not run tmux to allow passthrough"),
+    }
+}
+
 impl TerminalMux {
     fn detect() -> Self {
         if std::env::var_os("ZELLIJ").is_some() {
             Self::Zellij
-        } else if std::env::var_os("TMUX").is_some() {
+        } else if in_tmux_env() {
             Self::Tmux
         } else if std::env::var_os("STY").is_some() {
             Self::Screen
@@ -265,10 +296,7 @@ impl TerminalMux {
     fn wrap_for_mux(&self, sequence: String) -> String {
         match self {
             Self::Zellij | Self::None => sequence,
-            Self::Tmux => {
-                let escaped = sequence.replace('\u{1b}', "\u{1b}\u{1b}");
-                format!("\u{1b}Ptmux;{escaped}\u{1b}\\")
-            }
+            Self::Tmux => tmux_passthrough(&sequence),
             Self::Screen => {
                 let escaped = sequence.replace('\u{1b}', "\u{1b}\u{1b}");
                 format!("\u{1b}P{escaped}\u{1b}\\")

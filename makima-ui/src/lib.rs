@@ -3,11 +3,11 @@
 //! `Action`s returned by `App::update()`. Scroll and drag events are coalesced from
 //! the queue to avoid jank.
 
-pub mod animation;
+mod animation;
 pub mod app;
 #[doc(hidden)]
 pub mod bench_support;
-pub mod chat;
+mod chat;
 mod click;
 mod clipboard;
 mod clock;
@@ -23,7 +23,7 @@ mod model_capabilities;
 pub use markdown::text_to_lines;
 pub mod provider_usage;
 mod render_worker;
-pub mod repaint;
+mod repaint;
 mod selection;
 pub mod splash;
 mod text_buffer;
@@ -32,7 +32,7 @@ pub use theme::BUNDLED_THEMES;
 pub(crate) mod terminal_image;
 mod trust_card;
 pub use trust_card::ask_trust;
-pub mod update;
+mod update;
 pub mod wrap;
 
 mod agent;

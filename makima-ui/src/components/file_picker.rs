@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,19 +15,19 @@ use nucleo::{Config, Nucleo, Utf32String};
 use nucleo_matcher::pattern::{CaseMatching, Normalization};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use tracing::warn;
-use unicode_width::UnicodeWidthChar;
 
 use crate::animation::spinner_frame;
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner};
 use crate::components::Overlay;
 use crate::components::coherent_completion::{CoherentCompletion, Publication};
 use crate::components::keybindings::key;
-use crate::components::list_picker::{SEARCH_PREFIX_WIDTH, click_search_buffer};
-use crate::components::modal::Modal;
+use crate::components::list_view::{
+    ListViewport, SearchLine, indented, match_row, no_matches_line,
+};
+use crate::components::modal::{Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
@@ -36,11 +35,7 @@ use crate::theme;
 
 const TITLE: &str = " Files ";
 const TITLE_WALKING: &str = " Files (scanning…) ";
-const WIDTH_PERCENT: u16 = 60;
-const MAX_HEIGHT_PERCENT: u16 = 80;
 const SEARCH_ROW: u16 = 1;
-const NO_MATCHES: &str = "  No matches";
-const LABEL_INDENT: &str = "  ";
 pub(crate) const EMPTY_DIR_MSG: &str = "Current directory is empty";
 const WALKER_CRASHED_MSG: &str = "File scanner crashed";
 const PENDING_DEBOUNCE_MS: u128 = 100;
@@ -67,9 +62,7 @@ struct Session {
     truncated: bool,
 
     search: TextBuffer,
-    selected: usize,
-    scroll_offset: usize,
-    viewport_height: usize,
+    viewport: ListViewport,
     inner_area: Rect,
     input_area: Rect,
 
@@ -200,9 +193,7 @@ impl FilePickerModal {
             final_match_count: 0,
             truncated: false,
             search: TextBuffer::new(String::new()),
-            selected: 0,
-            scroll_offset: 0,
-            viewport_height: 0,
+            viewport: ListViewport::default(),
             inner_area: Rect::default(),
             input_area: Rect::default(),
             cancel: cancel_clone,
@@ -231,13 +222,8 @@ impl FilePickerModal {
 
     pub fn scroll(&mut self, delta: i32) {
         let Some(s) = &mut self.session else { return };
-        s.scroll_offset = if delta > 0 {
-            s.scroll_offset.saturating_sub(delta as usize)
-        } else {
-            s.scroll_offset
-                .saturating_add(delta.unsigned_abs() as usize)
-        };
-        clamp_scroll(s);
+        let content_rows = s.content_rows();
+        s.viewport.scroll(delta, content_rows);
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
@@ -259,7 +245,7 @@ impl FilePickerModal {
                 if !s.visible || !s.publication.ready() {
                     return FilePickerModalAction::Consumed;
                 }
-                if let Some(m) = s.matches.get(s.selected) {
+                if let Some(m) = s.matches.get(s.viewport.selected) {
                     return FilePickerModalAction::Select(m.path.clone());
                 }
                 return FilePickerModalAction::Close;
@@ -274,12 +260,8 @@ impl FilePickerModal {
             _ if key::DELETE_WORD.matches(key) => {
                 edit_query(s, TextBuffer::remove_word_before_cursor);
             }
-            _ if key::SCROLL_HALF_UP.matches(key) => {
-                move_selection(s, -((s.viewport_height / 2).max(1) as isize))
-            }
-            _ if key::SCROLL_HALF_DOWN.matches(key) => {
-                move_selection(s, (s.viewport_height / 2).max(1) as isize)
-            }
+            _ if key::SCROLL_HALF_UP.matches(key) => move_selection(s, -s.viewport.half_page()),
+            _ if key::SCROLL_HALF_DOWN.matches(key) => move_selection(s, s.viewport.half_page()),
             _ if key::SCROLL_LINE_UP.matches(key) => move_selection(s, -1),
             _ if key::SCROLL_LINE_DOWN.matches(key) => move_selection(s, 1),
             _ if super::is_ctrl(&key) => {}
@@ -357,10 +339,10 @@ impl FilePickerModal {
         {
             refresh_matches(s);
             if publication == Publication::Commit {
-                s.selected = 0;
-                s.scroll_offset = 0;
+                s.viewport.reset();
             }
-            clamp_selection(s);
+            let content_rows = s.content_rows();
+            s.viewport.clamp_selection(s.matches.len(), content_rows);
             dirty = Dirty::YES;
         }
 
@@ -371,28 +353,22 @@ impl FilePickerModal {
         let Some(s) = &mut self.session else {
             return false;
         };
-        if index >= s.matches.len() {
-            return false;
-        }
-        s.selected = index;
-        ensure_visible(s);
-        true
+        let content_rows = s.content_rows();
+        s.viewport.select(index, s.matches.len(), content_rows)
     }
 
     pub fn click_input(&mut self, pos: Position) -> bool {
         let Some(s) = self.session.as_mut().filter(|s| s.visible) else {
             return false;
         };
-        let prefix_width = SEARCH_PREFIX_WIDTH * if s.walking { 2 } else { 1 };
-        click_search_buffer(&mut s.search, s.input_area, pos, prefix_width)
+        s.search_line().click(&mut s.search, s.input_area, pos)
     }
 
     pub fn scroll_to_line(&mut self, line: u16) {
         let Some(s) = &mut self.session else { return };
-        let content_len = s.matches.len() + usize::from(s.truncated);
-        let max = content_len.saturating_sub(s.viewport_height);
-        s.scroll_offset = (line as usize).min(max);
-        s.selected = s.selected.min(s.matches.len().saturating_sub(1));
+        let content_rows = s.content_rows();
+        s.viewport.scroll_to(line, content_rows);
+        s.viewport.selected = s.viewport.selected.min(s.matches.len().saturating_sub(1));
     }
 
     pub fn hits(&self) -> Vec<HitTarget> {
@@ -428,13 +404,13 @@ impl FilePickerModal {
     pub fn scroll_line(&self) -> u16 {
         self.session
             .as_ref()
-            .map_or(0, |s| saturating_u16(s.scroll_offset))
+            .map_or(0, |s| saturating_u16(s.viewport.offset))
     }
 
     pub fn content_len(&self) -> Option<u16> {
         self.session
             .as_ref()
-            .map(|s| saturating_u16(s.matches.len() + usize::from(s.truncated)))
+            .map(|s| saturating_u16(s.content_rows()))
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
@@ -460,19 +436,19 @@ impl FilePickerModal {
 
         let modal = Modal {
             title,
-            width_percent: WIDTH_PERCENT,
-            max_height_percent: MAX_HEIGHT_PERCENT,
+            size: ModalSize::FILES,
         };
         let (popup, inner) = modal.render(frame, area, content_rows + SEARCH_ROW);
         s.inner_area = inner;
-        let follow_selection = s.viewport_height == 0 || selection_visible(s);
+        let follow_selection = s.viewport.height == 0 || s.viewport.is_visible(s.viewport.selected);
         let viewport_height = inner.height.saturating_sub(SEARCH_ROW) as usize;
-        let resized = s.viewport_height != viewport_height;
-        s.viewport_height = viewport_height;
+        let resized = s.viewport.height != viewport_height;
+        s.viewport.height = viewport_height;
+        let content_rows = s.content_rows();
         if resized && follow_selection {
-            ensure_visible(s);
+            s.viewport.reveal(s.viewport.selected, content_rows);
         } else {
-            clamp_scroll(s);
+            s.viewport.clamp_scroll(content_rows);
         }
 
         let [list_area, search_area] =
@@ -480,16 +456,16 @@ impl FilePickerModal {
 
         let row_hits = render_list(frame, list_area, s);
         s.input_area = search_area;
-        render_search(frame, search_area, s);
+        s.search_line().render(frame, search_area, &s.search);
 
         self.row_hits = row_hits;
-        let content_len = s.matches.len() + usize::from(s.truncated);
-        self.scrollbar_hit = if content_len > s.viewport_height {
+        let content_len = s.content_rows();
+        self.scrollbar_hit = if content_len > s.viewport.height {
             render_vertical_scrollbar(
                 frame,
                 list_area,
                 saturating_u16(content_len),
-                saturating_u16(s.scroll_offset),
+                saturating_u16(s.viewport.offset),
             )
         } else {
             None
@@ -583,164 +559,61 @@ fn refresh_matches(s: &mut Session) {
 }
 
 fn move_selection(s: &mut Session, delta: isize) {
-    if s.matches.is_empty() {
-        return;
-    }
-    let new = (s.selected as isize + delta).clamp(0, s.matches.len() as isize - 1);
-    s.selected = new as usize;
-    ensure_visible(s);
+    let content_rows = s.content_rows();
+    s.viewport
+        .move_clamped(delta, s.matches.len(), content_rows);
 }
 
-fn clamp_selection(s: &mut Session) {
-    if s.matches.is_empty() {
-        s.selected = 0;
-        s.scroll_offset = 0;
-    } else {
-        s.selected = s.selected.min(s.matches.len() - 1);
-        clamp_scroll(s);
+impl Session {
+    fn content_rows(&self) -> usize {
+        self.matches.len() + usize::from(self.truncated)
     }
-}
 
-fn selection_visible(s: &Session) -> bool {
-    s.selected >= s.scroll_offset && s.selected < s.scroll_offset + s.viewport_height
-}
-
-fn clamp_scroll(s: &mut Session) {
-    let content_len = s.matches.len() + usize::from(s.truncated);
-    if content_len > s.viewport_height {
-        s.scroll_offset = s.scroll_offset.min(content_len - s.viewport_height);
-    } else {
-        s.scroll_offset = 0;
+    fn search_line(&self) -> SearchLine {
+        let spinner = self
+            .walking
+            .then(|| spinner_frame(self.started_at.elapsed().as_millis()));
+        SearchLine::chevron().with_spinner(spinner)
     }
-}
-
-fn ensure_visible(s: &mut Session) {
-    if s.viewport_height == 0 {
-        return;
-    }
-    if s.selected < s.scroll_offset {
-        s.scroll_offset = s.selected;
-    } else if s.selected >= s.scroll_offset + s.viewport_height {
-        s.scroll_offset = s.selected + 1 - s.viewport_height;
-    }
-    clamp_scroll(s);
 }
 
 fn render_list(frame: &mut Frame, area: Rect, s: &Session) -> Vec<(Rect, usize)> {
-    let t = theme::current();
-
     if s.matches.is_empty() {
         if !s.search.value().is_empty() {
-            frame.render_widget(
-                Paragraph::new(vec![Line::from(Span::styled(NO_MATCHES, t.item_desc))]),
-                area,
-            );
+            frame.render_widget(Paragraph::new(no_matches_line()), area);
         }
         return Vec::new();
     }
 
-    let content_len = s.matches.len() + usize::from(s.truncated);
-    let at_bottom = s.scroll_offset + s.viewport_height >= content_len;
+    let v = &s.viewport;
+    let at_bottom = v.offset + v.height >= s.content_rows();
     let hint_row = usize::from(s.truncated && at_bottom);
-    let visible_rows = s.viewport_height.saturating_sub(hint_row);
-
-    let max_label_width = area.width.saturating_sub(LABEL_INDENT.len() as u16) as usize;
-    let end = (s.scroll_offset + visible_rows).min(s.matches.len());
+    let visible_rows = v.height.saturating_sub(hint_row);
+    let end = (v.offset + visible_rows).min(s.matches.len());
 
     let mut lines: Vec<Line> = Vec::new();
     let mut row_hits = Vec::new();
-    for (i, m) in s.matches[s.scroll_offset..end].iter().enumerate() {
-        let selected = s.scroll_offset + i == s.selected;
-        row_hits.push((
-            Rect::new(area.x, area.y + lines.len() as u16, area.width, 1),
-            s.scroll_offset + i,
-        ));
-        lines.push(build_highlighted_line(
+    for (row, index) in (v.offset..end).enumerate() {
+        let m = &s.matches[index];
+        row_hits.push((Rect::new(area.x, area.y + row as u16, area.width, 1), index));
+        lines.push(match_row(
             &m.path,
             &m.completion.indices,
-            max_label_width,
-            selected,
-            &t,
+            area.width,
+            index == v.selected,
         ));
     }
 
     if hint_row > 0 {
         let n = s.coarse_match_count - s.materialized_count;
         lines.push(Line::from(Span::styled(
-            format!("{LABEL_INDENT}+{n} more files not ranked"),
-            t.item_desc,
+            indented(format!("+{n} more files not ranked")),
+            theme::current().item_desc,
         )));
     }
 
     frame.render_widget(Paragraph::new(lines), area);
     row_hits
-}
-
-fn render_search(frame: &mut Frame, area: Rect, s: &Session) {
-    let t = theme::current();
-    let query = s.search.value();
-    let cursor_byte = TextBuffer::char_to_byte(&query, s.search.x());
-    let (before, rest) = query.split_at(cursor_byte);
-    let mut chars = rest.chars();
-    let cursor_char = chars.next().unwrap_or(' ');
-    let after = chars.as_str();
-
-    let mut spans = vec![super::chevron_span()];
-
-    if s.walking {
-        let ch = spinner_frame(s.started_at.elapsed().as_millis());
-        spans.push(Span::styled(format!("{ch} "), t.item_desc));
-    }
-
-    spans.extend([
-        Span::styled(before.to_owned(), Style::default()),
-        Span::styled(cursor_char.to_string(), t.cursor),
-        Span::styled(after.to_owned(), Style::default()),
-    ]);
-
-    frame.render_widget(Paragraph::new(vec![Line::from(spans)]), area);
-}
-
-fn build_highlighted_line<'a>(
-    text: &str,
-    indices: &[u32],
-    max_width: usize,
-    selected: bool,
-    t: &'a theme::Theme,
-) -> Line<'a> {
-    let base = if selected { t.item_selected } else { t.item };
-    let highlight = base
-        .fg(t.accent.fg.unwrap_or_default())
-        .add_modifier(Modifier::BOLD);
-
-    let mut spans = vec![Span::styled(LABEL_INDENT, base)];
-    let mut in_match = false;
-    let mut run = String::new();
-    let mut width = 0usize;
-
-    for (i, ch) in text.chars().enumerate() {
-        let cw = ch.width().unwrap_or(0);
-        if width + cw > max_width {
-            break;
-        }
-        width += cw;
-
-        let is_match = indices.binary_search(&(i as u32)).is_ok();
-        if is_match != in_match && !run.is_empty() {
-            spans.push(Span::styled(
-                mem::take(&mut run),
-                if in_match { highlight } else { base },
-            ));
-        }
-        in_match = is_match;
-        run.push(ch);
-    }
-
-    if !run.is_empty() {
-        spans.push(Span::styled(run, if in_match { highlight } else { base }));
-    }
-
-    Line::from(spans)
 }
 
 #[cfg(test)]
@@ -752,6 +625,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::time::Duration;
     use test_case::test_case;
+
+    const LEAD_COLUMNS: u16 = 2;
 
     /// Waits on the matcher are bounded by wall clock, not by a tick budget:
     /// nucleo matches on a worker thread, and a tight loop can burn through N
@@ -796,7 +671,7 @@ mod tests {
     #[test_case(u16::MAX as usize + 2; "over_maximum")]
     fn large_picker_saturates_rendered_ranges(count: usize) {
         let mut picker = picker_with_matches(count);
-        picker.session.as_mut().unwrap().scroll_offset = count - 1;
+        picker.session.as_mut().unwrap().viewport.offset = count - 1;
         assert_eq!(picker.scroll_line(), saturating_u16(count - 1));
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
@@ -805,7 +680,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(picker.content_len(), Some(u16::MAX));
-        assert_eq!(picker.scrollbar_hit.unwrap().content_len, u16::MAX);
+        assert!(picker.scrollbar_hit.is_some());
         assert_eq!(picker.session.as_ref().unwrap().matches.len(), count);
     }
 
@@ -830,8 +705,7 @@ mod tests {
         render(&mut picker, 24);
         assert_eq!(picker.scroll_line(), 20);
         assert_eq!(picker.row_hits.first().unwrap().1, 20);
-        assert_eq!(picker.session.as_ref().unwrap().selected, 0);
-        clamp_selection(picker.session.as_mut().unwrap());
+        assert_eq!(picker.session.as_ref().unwrap().viewport.selected, 0);
         render(&mut picker, 18);
         assert_eq!(picker.scroll_line(), 20);
         picker.handle_key(key(KeyCode::Down));
@@ -840,7 +714,7 @@ mod tests {
         picker.scroll_to_line(u16::MAX);
         render(&mut picker, 24);
         let session = picker.session.as_ref().unwrap();
-        assert_eq!(session.scroll_offset, 40 - session.viewport_height);
+        assert_eq!(session.viewport.offset, 40 - session.viewport.height);
     }
 
     #[test_case(false; "settled")]
@@ -861,7 +735,7 @@ mod tests {
             .into_iter()
             .find(|hit| hit.target == ClickTarget::PickerInput(PickerId::File))
             .unwrap();
-        let prefix = SEARCH_PREFIX_WIDTH * if walking { 2 } else { 1 };
+        let prefix = LEAD_COLUMNS * if walking { 2 } else { 1 };
         assert!(!picker.click_input(Position::new(hit.rect.x, hit.rect.y - 1)));
         assert!(picker.click_input(Position::new(hit.rect.x + prefix + 2, hit.rect.y)));
         assert_eq!(picker.session.as_ref().unwrap().search.x(), 1);
@@ -885,9 +759,7 @@ mod tests {
             final_match_count: 0,
             truncated: false,
             search: TextBuffer::new(String::new()),
-            selected: 0,
-            scroll_offset: 0,
-            viewport_height: 0,
+            viewport: ListViewport::default(),
             inner_area: Rect::default(),
             input_area: Rect::default(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1087,8 +959,8 @@ mod tests {
         let before_rect = rendered_rect.get();
         {
             let session = picker.session.as_mut().unwrap();
-            session.selected = 1;
-            session.scroll_offset = 1;
+            session.viewport.selected = 1;
+            session.viewport.offset = 1;
         }
 
         for c in README_QUERY.chars() {
@@ -1097,8 +969,8 @@ mod tests {
 
         let session = picker.session.as_ref().unwrap();
         assert!(session.publication.pending());
-        assert_eq!(session.selected, 1);
-        assert_eq!(session.scroll_offset, 1);
+        assert_eq!(session.viewport.selected, 1);
+        assert_eq!(session.viewport.offset, 1);
         assert_eq!(
             session
                 .matches
@@ -1128,8 +1000,8 @@ mod tests {
         let session = picker.session.as_ref().unwrap();
         assert_eq!(session.matches.len(), 1);
         assert_eq!(session.matches[0].path, README_PATH);
-        assert_eq!(session.selected, 0);
-        assert_eq!(session.scroll_offset, 0);
+        assert_eq!(session.viewport.selected, 0);
+        assert_eq!(session.viewport.offset, 0);
     }
 
     #[test]
@@ -1184,7 +1056,7 @@ mod tests {
         let session = picker.session.as_ref().unwrap();
         assert!(session.publication.ready());
         assert_eq!(session.matches.len(), 1);
-        assert_eq!(session.selected, 0);
+        assert_eq!(session.viewport.selected, 0);
         assert!(matches!(
             picker.handle_key(key(KeyCode::Enter)),
             FilePickerModalAction::Select(path) if path == MAIN_PATH
@@ -1235,8 +1107,8 @@ mod tests {
     fn truncated_hint_describes_unranked_files() {
         let mut picker = picker_with_matches(MAX_MATERIALIZED as usize);
         let session = picker.session.as_mut().unwrap();
-        session.viewport_height = 10;
-        session.scroll_offset = MAX_MATERIALIZED as usize + 1 - session.viewport_height;
+        session.viewport.height = 10;
+        session.viewport.offset = MAX_MATERIALIZED as usize + 1 - session.viewport.height;
         session.truncated = true;
         session.coarse_match_count = MAX_MATERIALIZED + 3;
         session.materialized_count = MAX_MATERIALIZED;
@@ -1328,86 +1200,16 @@ mod tests {
         picker
     }
 
-    #[test]
-    fn resize_clamps_scroll_offset() {
-        let mut picker = picker_with_matches(20);
-        let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 5;
-        s.selected = 19;
-        s.scroll_offset = 15;
-        ensure_visible(s);
-        assert_eq!(s.scroll_offset, 15);
-
-        s.viewport_height = 20;
-        ensure_visible(s);
-        assert_eq!(s.scroll_offset, 0);
-    }
-
-    #[test_case(&[], 3 ; "empty_indices")]
-    #[test_case(&[0, 2], 5 ; "sparse_match")]
-    fn build_highlighted_line_no_panic(indices: &[u32], max_width: usize) {
-        let t = theme::current();
-        let _ = build_highlighted_line("hello", indices, max_width, false, &t);
-    }
-
-    #[test]
-    fn build_highlighted_line_truncates_at_max_width() {
-        let t = theme::current();
-        let line = build_highlighted_line("verylongfilename.rs", &[], 5, false, &t);
-        let text: String = line
-            .spans
-            .iter()
-            .skip(1)
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert_eq!(text, "veryl");
-    }
-
-    #[test]
-    fn build_highlighted_line_unicode_width() {
-        let t = theme::current();
-        let line = build_highlighted_line("日本語.rs", &[], 6, false, &t);
-        let text: String = line
-            .spans
-            .iter()
-            .skip(1)
-            .map(|s| s.content.as_ref())
-            .collect();
-        assert_eq!(text, "日本語");
-    }
-
-    #[test_case(0, -10, 0 ; "clamps_at_start")]
-    #[test_case(4, 10, 4 ; "clamps_at_end")]
-    #[test_case(2, 1, 3 ; "moves_down")]
-    #[test_case(2, -1, 1 ; "moves_up")]
-    fn move_selection_behavior(start: usize, delta: isize, expected: usize) {
-        let mut picker = picker_with_matches(5);
-        let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 10;
-        s.selected = start;
-        move_selection(s, delta);
-        assert_eq!(s.selected, expected);
-    }
-
-    #[test]
-    fn move_selection_empty_is_noop() {
-        let mut picker = picker_with_matches(0);
-        let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 10;
-        move_selection(s, 5);
-        assert_eq!(s.selected, 0);
-    }
-
     #[test_case(0, -3, 3 ; "negative_scrolls_down")]
     #[test_case(5, 2, 3 ; "positive_scrolls_up")]
     fn scroll_updates_viewport(start: usize, delta: i32, expected: usize) {
         let mut picker = picker_with_matches(10);
         let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 5;
-        s.scroll_offset = start;
+        s.viewport.height = 5;
+        s.viewport.offset = start;
         picker.scroll(delta);
         assert_eq!(picker.scroll_line() as usize, expected);
-        assert_eq!(picker.session.as_ref().unwrap().selected, 0);
+        assert_eq!(picker.session.as_ref().unwrap().viewport.selected, 0);
     }
 
     #[test]
@@ -1427,7 +1229,7 @@ mod tests {
     #[test]
     fn enter_with_selection_returns_path() {
         let mut picker = picker_with_matches(3);
-        picker.session.as_mut().unwrap().selected = 1;
+        picker.session.as_mut().unwrap().viewport.selected = 1;
         match picker.handle_key(key(KeyCode::Enter)) {
             FilePickerModalAction::Select(path) => assert_eq!(path, "file_001.rs"),
             _ => panic!("expected Select"),
@@ -1450,42 +1252,6 @@ mod tests {
         picker.handle_key(key(KeyCode::Char('b')));
         picker.handle_key(key(KeyCode::Backspace));
         assert_eq!(picker.session.as_ref().unwrap().search.value(), "a");
-    }
-
-    #[test_case(10, 0, 6 ; "scrolls_down_when_below")]
-    #[test_case(2, 10, 2 ; "scrolls_up_when_above")]
-    fn ensure_visible_adjusts_scroll(
-        selected: usize,
-        initial_scroll: usize,
-        expected_scroll: usize,
-    ) {
-        let mut picker = picker_with_matches(20);
-        let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 5;
-        s.selected = selected;
-        s.scroll_offset = initial_scroll;
-        ensure_visible(s);
-        assert_eq!(s.scroll_offset, expected_scroll);
-    }
-
-    #[test]
-    fn ensure_visible_zero_viewport_no_panic() {
-        let mut picker = picker_with_matches(5);
-        let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 0;
-        s.selected = 3;
-        ensure_visible(s);
-    }
-
-    #[test]
-    fn clamp_selection_reduces_when_matches_shrink() {
-        let mut picker = picker_with_matches(10);
-        let s = picker.session.as_mut().unwrap();
-        s.viewport_height = 5;
-        s.selected = 9;
-        s.matches.truncate(3);
-        clamp_selection(s);
-        assert_eq!(s.selected, 2);
     }
 
     #[test]

@@ -23,11 +23,11 @@ use ratatui_image::{
     sliced::SlicedProtocol,
 };
 
-use crate::image::{MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS};
+use crate::image::{MAX_DECODE_ALLOC, MAX_ENCODED_IMAGE_LEN, size_limit_error, within_pixel_limit};
 use crate::repaint::Dirty;
-use crate::terminal_da;
 #[cfg(any(unix, test))]
 use crate::terminal_da::Da1Feature;
+use crate::{terminal, terminal_da};
 
 const MAX_IMAGE_ROWS: u16 = 20;
 const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);
@@ -47,12 +47,11 @@ const MAX_PROBE_BYTES: usize = 64 * 1024;
 const PROBE_KITTY_DIRECT: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
 #[cfg(unix)]
 const PROBE_SENTINELS: &[u8] = b"\x1b[>c\x1b[c\x1b[5n";
-/// Ghostty resumes escape parsing inside an ignored DCS, so the doubled ESC
-/// makes it answer this wrapper even without tmux. The probe sends it only
-/// after tmux detection.
+/// Sent inside tmux passthrough. Ghostty resumes escape parsing inside an
+/// ignored DCS, so the doubled ESC makes it answer this wrapper even without
+/// tmux. The probe sends it only after tmux detection.
 #[cfg(unix)]
-const PROBE_KITTY_TMUX: &[u8] =
-    b"\x1bPtmux;\x1b\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\x1b\\\x1b\x1b[5n\x1b\\";
+const PROBE_KITTY_TMUX: &str = "\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[5n";
 #[cfg(any(unix, test))]
 const DSR_RESPONSE: &[u8] = b"\x1b[0n";
 #[cfg(any(unix, test))]
@@ -200,19 +199,6 @@ pub(crate) fn parse_probe_stream(buffer: &[u8], env_tmux: bool) -> ProbeResult {
 }
 
 #[cfg(unix)]
-fn ensure_tmux_passthrough() {
-    if env::var_os("TMUX").is_some() {
-        let _ = std::process::Command::new("tmux")
-            .args(["set", "-p", "allow-passthrough", "on"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .and_then(|mut child| child.wait());
-    }
-}
-
-#[cfg(unix)]
 fn write_probe(bytes: &[u8]) -> Option<()> {
     let mut out = stdout().lock();
     out.write_all(bytes).ok()?;
@@ -240,11 +226,12 @@ pub(crate) fn probe_terminal_graphics(timeout: Duration) -> Option<DetectedGraph
     if !stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return None;
     }
-    let env_tmux = env::var_os("TMUX").is_some();
+    let env_tmux = terminal::in_tmux_env();
+    let kitty_tmux = terminal::tmux_passthrough(PROBE_KITTY_TMUX);
     let mut tmux_query_sent = env_tmux;
     if env_tmux {
         write_probe(PROBE_SENTINELS)?;
-        write_probe(PROBE_KITTY_TMUX)?;
+        write_probe(kitty_tmux.as_bytes())?;
     } else {
         write_probe(PROBE_KITTY_DIRECT)?;
         write_probe(PROBE_SENTINELS)?;
@@ -267,7 +254,7 @@ pub(crate) fn probe_terminal_graphics(timeout: Duration) -> Option<DetectedGraph
                     break;
                 }
                 if !tmux_query_sent && is_tmux_detected(&buf, env_tmux) {
-                    tmux_query_sent = write_probe(PROBE_KITTY_TMUX).is_some();
+                    tmux_query_sent = write_probe(kitty_tmux.as_bytes()).is_some();
                 }
                 match parse_probe_stream(&buf, env_tmux) {
                     ProbeResult::Detected(graphics) => {
@@ -313,7 +300,7 @@ fn wait_readable(fd: RawFd, timeout: Duration) -> bool {
 
 pub(crate) fn init_graphics_detection() {
     #[cfg(unix)]
-    ensure_tmux_passthrough();
+    terminal::enable_tmux_passthrough();
 
     let detected = probe_terminal_graphics(PROBE_TIMEOUT);
     if let Some(detected) = detected {
@@ -544,18 +531,18 @@ impl InlineImage {
 
 fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedProtocol> {
     ensure!(
-        source.data.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
-        "Image exceeds 20MB limit"
+        source.data.len() <= MAX_ENCODED_IMAGE_LEN,
+        size_limit_error("Image")
     );
     let bytes = STANDARD.decode(source.data.as_ref())?;
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
-    limits.max_alloc = Some((MAX_IMAGE_PIXELS * 4) as u64);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
     let decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
     ensure!(
-        u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS as u64,
+        within_pixel_limit(u64::from(w) * u64::from(h)),
         "Image exceeds pixel limit"
     );
     let image = DynamicImage::from_decoder(decoder)?;

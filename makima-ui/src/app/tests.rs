@@ -2694,15 +2694,18 @@ fn wait_for(mut cond: impl FnMut() -> bool, what: &str) {
 }
 
 fn wait_for_receiver<T>(receiver: &flume::Receiver<T>, what: &str) -> T {
-    let mut value = None;
-    wait_for(
-        || {
-            value = receiver.try_recv().ok();
-            value.is_some()
-        },
-        what,
-    );
-    value.unwrap()
+    receiver
+        .recv_timeout(SETTLE_TIMEOUT)
+        .unwrap_or_else(|_| panic!("timed out waiting: {what}"))
+}
+
+fn warm_splash_host(handle: &makima_lua::EventHandle) {
+    handle
+        .request_splash_frame(80, 20, 0.0, 1.0)
+        .expect("splash host is running")
+        .recv_timeout(SETTLE_TIMEOUT)
+        .expect("splash host replied")
+        .expect("splash rendered a frame");
 }
 
 fn settle_command_palette(app: &mut App) {
@@ -13630,6 +13633,7 @@ fn test_splash_survives_reset_to_empty_session() {
     let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle.clone());
+    warm_splash_host(&handle);
     rendered(&mut app); // assigns the splash area in view
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -13748,14 +13752,7 @@ fn test_splash_still_repulls_once_on_version_change() {
     );
     // Warm the Lua JIT so the still-splash pull and the forced repull below
     // fit inside the pull timeout even under parallel test load.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while handle.splash_frame(80, 20, 0.0, 1.0).is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "splash never warmed up"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    warm_splash_host(&handle);
     rendered(&mut app);
     let _ = app.tick(); // consume SplashShown, pull the fading still frame
     app.main_chat().advance_splash_past_fade();

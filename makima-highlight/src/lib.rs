@@ -337,9 +337,9 @@ pub fn highlight_lines_independent(lang: &str, code: &str) -> Vec<Vec<StyledSegm
         .collect()
 }
 
-pub fn highlight_ansi(lang: &str, code: &str, bg: (u8, u8, u8)) -> String {
+pub fn highlight_ansi(lang: &str, code: &str, theme: Theme, bg: Rgb) -> String {
     let bg_code = format!("\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2);
-    let mut hl = Highlighter::for_token(lang);
+    let mut hl = Highlighter::new(syntax_for_token(lang), Arc::new(theme));
     let mut out = String::new();
     for line in LinesWithEndings::from(code) {
         out.push_str(&bg_code);
@@ -569,7 +569,12 @@ mod tests {
     #[test]
     fn highlight_ansi_formatting() {
         warmup();
-        let out = highlight_ansi("rust", "let x = 1;\nlet y = 2;\n", (30, 30, 30));
+        let out = highlight_ansi(
+            "rust",
+            "let x = 1;\nlet y = 2;\n",
+            Theme::default(),
+            (30, 30, 30),
+        );
         let bg_count = out.matches("\x1b[48;2;30;30;30m").count();
         assert_eq!(bg_count, 2, "each line should get its own bg escape");
         assert!(out.ends_with("\x1b[K\x1b[0m\n"));

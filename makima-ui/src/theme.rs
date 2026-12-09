@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -172,12 +172,13 @@ pub(crate) trait ThemesProvider: Send + Sync {
     fn select(&self, name: &str);
     /// Remember the active theme and persist it.
     fn persist(&self, name: &str);
-    /// Install `name` as the active theme: store the palette in `THEME`,
-    /// refresh the highlighter, then bump the invalidation generation.
-    /// Store-then-bump is observable: a reader that sees the new generation
-    /// always sees the new palette.
+    /// Install `name` as the active theme and advance [`Self::generation`].
     fn install(&self, name: &str) -> Result<(), String>;
-    fn generation(&self) -> u64;
+    /// The one theme epoch: every cache of theme-derived output, here and in
+    /// the highlight and markdown crates, keys on it.
+    fn generation(&self) -> u64 {
+        makima_highlight::theme_generation()
+    }
     /// current → persisted → DEFAULT_THEME.
     fn current_theme_name(&self) -> String {
         self.current_name()
@@ -186,12 +187,11 @@ pub(crate) trait ThemesProvider: Send + Sync {
     }
 }
 
-fn store_and_bump(gen_counter: &AtomicU64, theme: Theme) {
-    // Order matters: install colors before bumping the counter, otherwise a
-    // reader could see the new generation but bake with the old palette.
+/// Stores the palette before the syntax refresh bumps the shared theme
+/// generation, so a reader that sees the new generation sees the new palette.
+fn install_theme(theme: Theme) {
     THEME.store(Arc::new(theme));
     crate::highlight::refresh_syntax_theme();
-    gen_counter.fetch_add(1, Ordering::Release);
 }
 
 fn load_bundled(name: &str) -> Result<Theme, String> {
@@ -217,7 +217,6 @@ pub(crate) struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
     current: Mutex<Option<String>>,
-    gen_counter: AtomicU64,
 }
 
 impl DiskThemesProvider {
@@ -230,7 +229,6 @@ impl DiskThemesProvider {
                 .map(|d| d.join("themes"))
                 .unwrap_or_default(),
             current: Mutex::new(None),
-            gen_counter: AtomicU64::new(0),
         }
     }
 
@@ -241,7 +239,6 @@ impl DiskThemesProvider {
             storage,
             themes_root,
             current: Mutex::new(None),
-            gen_counter: AtomicU64::new(0),
         }
     }
 }
@@ -292,12 +289,8 @@ impl ThemesProvider for DiskThemesProvider {
     }
 
     fn install(&self, name: &str) -> Result<(), String> {
-        store_and_bump(&self.gen_counter, self.load(name)?);
+        install_theme(self.load(name)?);
         Ok(())
-    }
-
-    fn generation(&self) -> u64 {
-        self.gen_counter.load(Ordering::Acquire)
     }
 }
 
@@ -308,7 +301,6 @@ pub(crate) struct InMemoryThemesProvider {
     extra: Vec<(String, String)>,
     current: Mutex<Option<String>>,
     persisted: Mutex<Option<String>>,
-    gen_counter: AtomicU64,
 }
 
 #[cfg(test)]
@@ -323,7 +315,6 @@ impl InMemoryThemesProvider {
             extra,
             current: Mutex::new(None),
             persisted: Mutex::new(None),
-            gen_counter: AtomicU64::new(0),
         }
     }
 }
@@ -359,12 +350,8 @@ impl ThemesProvider for InMemoryThemesProvider {
     }
 
     fn install(&self, name: &str) -> Result<(), String> {
-        store_and_bump(&self.gen_counter, self.load(name)?);
+        install_theme(self.load(name)?);
         Ok(())
-    }
-
-    fn generation(&self) -> u64 {
-        self.gen_counter.load(Ordering::Acquire)
     }
 }
 
