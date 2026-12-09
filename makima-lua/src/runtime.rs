@@ -63,7 +63,7 @@ use crate::api::slot::{LayeredTools, SlotStore, run_host_chain};
 use crate::api::store::Store;
 use crate::api::timer::{self, TimerStore};
 use crate::api::tool::{
-    LuaTool, MutablePathSpec, PermissionScopeSpec, ToolCallReply, resolve_rules,
+    LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, ToolCallReply, resolve_rules,
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::{ClickRegions, HintStore, StatusContentStore};
@@ -1934,6 +1934,8 @@ struct LuaRuntime {
     /// Held for its Drop (joins the poker thread). Field order doesn't
     /// matter: the thread keeps its own `Lua` clone alive.
     _watchdog: Watchdog,
+    /// Held for its Drop, which releases the VM clones the callbacks capture.
+    _local_callbacks: LocalCallbacks,
     lua: Lua,
     plugin_rules: Arc<PluginRuleStore>,
     plugins: PluginMap,
@@ -2072,28 +2074,27 @@ impl LuaRuntime {
         completion::install(&lua);
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
-        {
-            let lua = lua.clone();
-            let plugins = Rc::clone(&plugins);
-            crate::api::tool::set_local_describe(move |plugin, tool, dctx| {
-                run_describe(&lua, &plugins, plugin, tool, dctx)
-            });
-        }
-        {
-            let lua = lua.clone();
-            let plugins = Rc::clone(&plugins);
-            crate::api::tool::set_local_tool_handles(move |tool| {
-                let plugins = plugins.borrow();
-                let tk = plugins.values().find_map(|owner| owner.tools.get(tool))?;
-                let to_fn = |key: Option<&RegistryKey>| {
-                    key.and_then(|k| lua.registry_value::<Function>(k).ok())
-                };
-                Some((to_fn(tk.header.as_ref()), to_fn(tk.restore.as_ref())))
-            });
-        }
+        let local_callbacks = {
+            let (describe_lua, describe_plugins) = (lua.clone(), Rc::clone(&plugins));
+            let (handles_lua, handles_plugins) = (lua.clone(), Rc::clone(&plugins));
+            LocalCallbacks::install(
+                move |plugin, tool, dctx| {
+                    run_describe(&describe_lua, &describe_plugins, plugin, tool, dctx)
+                },
+                move |tool| {
+                    let plugins = handles_plugins.borrow();
+                    let tk = plugins.values().find_map(|owner| owner.tools.get(tool))?;
+                    let to_fn = |key: Option<&RegistryKey>| {
+                        key.and_then(|k| handles_lua.registry_value::<Function>(k).ok())
+                    };
+                    Some((to_fn(tk.header.as_ref()), to_fn(tk.restore.as_ref())))
+                },
+            )
+        };
 
         Ok(Self {
             _watchdog: watchdog,
+            _local_callbacks: local_callbacks,
             lua,
             plugin_rules,
             plugins,
@@ -4725,7 +4726,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
             // queued requests. Drain them so queued command work is dropped.
             for _ in rx.drain() {}
             for _ in prio_rx.drain() {}
-            crate::api::tool::clear_local_callbacks();
+            drop(rt);
         })
         .map_err(|e| PluginError::Io {
             path: PathBuf::from("lua-thread"),

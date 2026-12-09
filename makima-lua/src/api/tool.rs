@@ -108,10 +108,6 @@ thread_local! {
     static LOCAL_DESCRIBE: RefCell<Option<DescribeFn>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn set_local_describe(f: impl Fn(&str, &str, &Value) -> Option<String> + 'static) {
-    LOCAL_DESCRIBE.with(|c| *c.borrow_mut() = Some(Box::new(f)));
-}
-
 fn local_describe(plugin: &str, tool: &str, dctx: &Value) -> Option<Option<String>> {
     LOCAL_DESCRIBE.with(|c| c.borrow().as_ref().map(|f| f(plugin, tool, dctx)))
 }
@@ -125,13 +121,26 @@ thread_local! {
 
 }
 
-pub(crate) fn set_local_tool_handles(f: impl Fn(&str) -> Option<ToolHandles> + 'static) {
-    LOCAL_TOOL_HANDLES.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+/// Installs the Lua thread's in-thread describe and tool-handle lookups until
+/// dropped. The lookups capture the VM, so dropping this releases it.
+pub(crate) struct LocalCallbacks(());
+
+impl LocalCallbacks {
+    pub(crate) fn install(
+        describe: impl Fn(&str, &str, &Value) -> Option<String> + 'static,
+        handles: impl Fn(&str) -> Option<ToolHandles> + 'static,
+    ) -> Self {
+        LOCAL_DESCRIBE.with(|c| *c.borrow_mut() = Some(Box::new(describe)));
+        LOCAL_TOOL_HANDLES.with(|c| *c.borrow_mut() = Some(Box::new(handles)));
+        Self(())
+    }
 }
 
-pub(crate) fn clear_local_callbacks() {
-    LOCAL_DESCRIBE.with(|cell| cell.borrow_mut().take());
-    LOCAL_TOOL_HANDLES.with(|cell| cell.borrow_mut().take());
+impl Drop for LocalCallbacks {
+    fn drop(&mut self) {
+        LOCAL_DESCRIBE.with(|cell| cell.borrow_mut().take());
+        LOCAL_TOOL_HANDLES.with(|cell| cell.borrow_mut().take());
+    }
 }
 
 fn local_tool_handles(tool: &str) -> Option<ToolHandles> {

@@ -189,19 +189,15 @@ fn local_callbacks_release_captured_runtime_before_thread_teardown() {
     let runtime = Arc::new(());
     let weak = Arc::downgrade(&runtime);
     let describe_runtime = Arc::clone(&runtime);
-    set_local_describe(move |_, _, _| {
-        let _ = &describe_runtime;
-        None
-    });
     let handles_runtime = Arc::clone(&runtime);
-    set_local_tool_handles(move |_| {
-        let _ = &handles_runtime;
-        None
-    });
+    let callbacks = LocalCallbacks::install(
+        move |_, _, _| Some(format!("{describe_runtime:?}")),
+        move |_| Some(handles_runtime.as_ref()).map(|()| (None, None)),
+    );
     drop(runtime);
 
     assert!(weak.upgrade().is_some());
-    clear_local_callbacks();
+    drop(callbacks);
     assert!(weak.upgrade().is_none());
 }
 
