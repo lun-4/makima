@@ -4,12 +4,11 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
-use makima_agent::{command, tools::ToolRegistry};
+use makima_agent::{command, model_tiers, tools::ToolRegistry};
 use makima_config::load_env_files;
 use makima_config::project::{self, TrustMode};
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
-use makima_providers::ModelTiers;
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
@@ -51,9 +50,9 @@ pub fn run(
         .load_configured_builtins(&config)
         .context("load builtin plugins")?;
 
-    let timeouts = makima_providers::Timeouts::from(&config.provider);
+    let timeouts = makima_domain::Timeouts::from(&config.provider);
     let providers = plugin_host
-        .provider_registry(timeouts, ModelTiers::load(&storage))
+        .provider_registry(timeouts, model_tiers::load(&storage))
         .context("build provider registry")?;
 
     let model_arg = model_arg.as_deref().or(cli.model.as_deref());

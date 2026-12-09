@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use makima_config_macro::ConfigSection;
-use makima_domain::{StoredThinking, ThinkingParseError};
+use makima_domain::{
+    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
+    ModelPatternError, ModelPolicy, RetryPolicy, StoredThinking, ThinkingParseError, Timeouts,
+};
 use makima_storage::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -66,17 +69,6 @@ pub const DEFAULT_MAX_TURN_OUTPUT: u32 = 32_768;
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_STREAM_TIMEOUT_SECS: u64 = 300;
-
-pub const DEFAULT_RETRY_BASE_MS: u64 = 2_000;
-/// Server errors are retried for as long as they last, so this cap sets the
-/// pace of a long outage: a minute between tries is around 180 requests over
-/// three hours, where the old eight seconds would have sent around 1350.
-pub const DEFAULT_RETRY_MAX_MS: u64 = 60_000;
-pub const DEFAULT_MAX_TIMEOUT_RETRIES: u32 = 10;
-/// Spent only on rate limits the server sent no `Retry-After` for, which is how
-/// a spend cap reads, and that one does not clear for the rest of the billing
-/// period.
-pub const DEFAULT_MAX_RETRIES: u32 = 5;
 
 pub const DEFAULT_MAX_LOG_BYTES_MB: u64 = 200;
 pub const DEFAULT_MAX_LOG_FILES: u32 = 10;
@@ -1341,7 +1333,7 @@ impl Default for ProviderConfig {
             default_model: None,
             allowed_models: Vec::new(),
             excluded_models: Vec::new(),
-            model_policy: ModelPolicy::allow_all(),
+            model_policy: ModelPolicy::default(),
             connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
             low_speed_timeout: Duration::from_secs(DEFAULT_LOW_SPEED_TIMEOUT_SECS),
             stream_timeout: Duration::from_secs(DEFAULT_STREAM_TIMEOUT_SECS),
@@ -1382,60 +1374,29 @@ impl ProviderConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ModelPolicy {
-    allowed: GlobSet,
-    excluded: GlobSet,
-    has_allowed_models: bool,
-}
-
-impl Default for ModelPolicy {
-    fn default() -> Self {
-        Self::allow_all()
-    }
-}
-
-impl ModelPolicy {
-    fn allow_all() -> Self {
-        Self::new(&[], &[]).expect("empty model policy is valid")
-    }
-
-    pub fn new(allowed_models: &[String], excluded_models: &[String]) -> Result<Self, ConfigError> {
-        Ok(Self {
-            allowed: Self::compile("allowed_models", allowed_models)?,
-            excluded: Self::compile("excluded_models", excluded_models)?,
-            has_allowed_models: !allowed_models.is_empty(),
-        })
-    }
-
-    fn compile(field: &'static str, patterns: &[String]) -> Result<GlobSet, ConfigError> {
-        let mut globset = GlobSetBuilder::new();
-        for pattern in patterns {
-            let glob = GlobBuilder::new(pattern)
-                .literal_separator(false)
-                .build()
-                .map_err(|source| ConfigError::InvalidModelPattern {
-                    field,
-                    pattern: pattern.clone(),
-                    source,
-                })?;
-            globset.add(glob);
+impl From<&ProviderConfig> for Timeouts {
+    fn from(config: &ProviderConfig) -> Self {
+        Self {
+            connect: config.connect_timeout,
+            low_speed: config.low_speed_timeout,
+            stream: config.stream_timeout,
+            retry: RetryPolicy {
+                base_delay: Duration::from_millis(config.retry_base_ms),
+                max_delay: Duration::from_millis(config.retry_max_ms),
+                max_retries: config.max_retries,
+                max_timeout_retries: config.max_timeout_retries,
+            },
         }
-        globset
-            .build()
-            .map_err(|source| ConfigError::InvalidModelPattern {
-                field,
-                pattern: String::new(),
-                source,
-            })
     }
+}
 
-    pub fn is_restrictive(&self) -> bool {
-        self.has_allowed_models || !self.excluded.is_empty()
-    }
-
-    pub fn allows(&self, spec: &str) -> bool {
-        (!self.has_allowed_models || self.allowed.is_match(spec)) && !self.excluded.is_match(spec)
+impl From<ModelPatternError> for ConfigError {
+    fn from(error: ModelPatternError) -> Self {
+        Self::InvalidModelPattern {
+            field: error.field,
+            pattern: error.pattern,
+            source: error.source,
+        }
     }
 }
 

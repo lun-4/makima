@@ -1,7 +1,7 @@
 use clap::Parser;
+use makima_domain::id::MakimaId;
 use makima_lua::orchestration::AgentOrchestration;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
-use makima_storage::id::MakimaId;
 
 use super::*;
 use makima_agent::TurnOutcome;
@@ -18,8 +18,10 @@ use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
-use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use makima_config::{ProjectConfig, SessionDefaults};
+use makima_domain::ModelPolicy;
 use makima_domain::StoredThinking;
+use makima_domain::conversation::{ConversationRelation, ConversationState};
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
 use makima_providers::StopReason;
 use makima_providers::login::{AuthStatus, InteractionService};
@@ -31,7 +33,6 @@ use makima_providers::{
 };
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
-use makima_storage::conversation::{ConversationRelation, ConversationState};
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredStateRecord,
@@ -2352,7 +2353,7 @@ fn sdk_resume_retains_opted_out_recovery_results_without_reissuing_work() {
 #[test_case(true, false, true; "v3_latest_fork")]
 fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest: bool) {
     use clap::Parser;
-    use makima_storage::conversation::ConversationLink;
+    use makima_domain::conversation::ConversationLink;
     let tmp = tempfile::tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
     const STORED_CONVERSATION: &str = "stored-conversation";

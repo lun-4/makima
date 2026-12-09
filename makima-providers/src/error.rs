@@ -157,16 +157,6 @@ impl<T> From<flume::SendError<T>> for AgentError {
     }
 }
 
-impl From<makima_storage::StorageError> for AgentError {
-    fn from(e: makima_storage::StorageError) -> Self {
-        match e {
-            makima_storage::StorageError::Io(io) => Self::Io(io),
-            makima_storage::StorageError::Json(j) => Self::Json(j),
-            other => Self::api(0, other.to_string()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use test_case::test_case;

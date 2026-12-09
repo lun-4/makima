@@ -14,9 +14,9 @@ use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycle
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
+use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
 use makima_providers::PreparedProvider;
-use makima_storage::id::MakimaId;
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::session_lock::{ClaimedSessionLock, SessionPublicationGuard};
 use tracing::warn;

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
 use makima_lua::orchestration::{OrchestrationServices, TrustedTarget};
 
 use super::{EventLoop, SessionRuntime, runtime_config_mutations};

@@ -28,10 +28,10 @@ use makima_agent::{
     CurrentManagedTurn, McpSession, ModeDef, Post, RunSettings, UNAVAILABLE_RESULT,
     close_dangling_tool_calls,
 };
+use makima_domain::conversation::ConversationLink;
+use makima_domain::id::MakimaId;
 use makima_providers::provider;
 use makima_providers::{Message, Model, ModelSelection, RequestOptions};
-use makima_storage::conversation::ConversationLink;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::{StoredAgentSpec, StoredForkInputs, StoredModeCeiling};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 use serde_json::Value as JsonValue;

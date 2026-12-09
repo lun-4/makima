@@ -11,10 +11,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
 use smol::Task;
 
-use makima_config::ModelPolicy;
-use makima_providers::login::{
-    ChoiceOption, InteractionRequest, InteractionService, LoginOutcome, LoginRequest, drive_login,
-};
+use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
+use makima_domain::ModelPolicy;
+use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{AgentError, ProviderRegistry};
 use makima_storage::StateDir;
@@ -565,7 +564,7 @@ mod tests {
             .unwrap();
             host.load_source("fake_plugin", SOURCE).unwrap();
             let registry = host
-                .provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
+                .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
                 .unwrap();
             let storage = StateDir::from_path(state.path().to_path_buf());
             let (opened_tx, opened) = flume::unbounded();

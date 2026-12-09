@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use event_listener::Event;
 use makima_config::AgentConfig;
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 #[cfg(any(unix, windows))]
 use makima_storage::remove_offload_dir_from;
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
@@ -802,7 +802,7 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(unix)]
-    use makima_storage::id::{MakimaId, SessionRef};
+    use makima_domain::id::{MakimaId, SessionRef};
     #[cfg(unix)]
     use makima_storage::sessions::SESSIONS_DIR;
     use tempfile::TempDir;

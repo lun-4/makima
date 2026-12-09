@@ -1,8 +1,9 @@
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
+use makima_agent::login::auth_status;
 use makima_providers::ProviderRegistry;
-use makima_providers::login::{AuthState, auth_status};
+use makima_providers::login::AuthState;
 use makima_providers::model::{Model, ModelTier};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
@@ -59,7 +60,7 @@ pub fn resolve_model(
 /// has a model for the tier.
 fn auto_detect_model(
     providers: &ProviderRegistry,
-    policy: &makima_config::ModelPolicy,
+    policy: &makima_domain::ModelPolicy,
     storage: &StateDir,
 ) -> Option<Model> {
     let usable: Vec<_> = smol::block_on(auth_status(providers, storage))

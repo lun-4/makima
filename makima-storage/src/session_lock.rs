@@ -27,7 +27,7 @@ use tracing::warn;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
-use crate::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 pub const STALE_AFTER: Duration = Duration::from_secs(5);

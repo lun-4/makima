@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
+use makima_domain::id::SessionRef;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
     CheckpointClaim, CheckpointPublication, CheckpointWriter, ClaimingWriter,
 };
-use makima_storage::id::SessionRef;
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::SESSIONS_DIR;

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use makima_storage::session_lock::{self, ClaimedSessionLock, SessionPublicationGuard};
 use tracing::warn;
 

@@ -12,9 +12,12 @@ use std::time::Duration;
 use async_lock::{RwLock, RwLockReadGuardArc, RwLockWriteGuardArc};
 use event_listener::{Event, EventListener};
 use imbl::{OrdMap, OrdSet};
-use makima_providers::{Message, TokenUsage, add_cost};
-use makima_storage::conversation::ConversationState;
-use makima_storage::id::{AgentId, MakimaId, TurnId};
+use makima_domain::StoredTokenUsage;
+use makima_domain::add_cost;
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::{AgentId, MakimaId, TurnId};
+use makima_domain::title::{generate_title, normalize_title};
+use makima_providers::{Message, TokenUsage};
 use makima_storage::now_epoch;
 use makima_storage::session_state::{
     ParentLink, SessionStateReducer, SessionStateView, StateChange, StateFoldError,
@@ -23,8 +26,8 @@ use makima_storage::session_state::{
     StoredTurnOutcome, StoredTurnResult, StoredTurnStatus,
 };
 use makima_storage::sessions::{
-    DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule, StoredTokenUsage,
-    append_context_events, generate_title, normalize_title,
+    DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
+    append_context_events,
 };
 use thiserror::Error;
 

@@ -394,10 +394,10 @@ mod tests {
         journal::{JournalChange, JournalCommit, SessionJournal},
         tools::{ToolContext, offload::OffloadStore, test_support::stub_ctx},
     };
+    use makima_domain::id::{MakimaId, SessionRef};
     use makima_storage::{
-        id::{MakimaId, SessionRef},
-        session_state::{MAX_INLINE_TURN_RESULT_BYTES, StateChange, StoredPayload},
-        test_util::test_record,
+        session_state::MAX_INLINE_TURN_RESULT_BYTES, session_state::StateChange,
+        session_state::StoredPayload, test_util::test_record,
     };
     use mlua::Lua;
     use serde_json::json;

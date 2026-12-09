@@ -24,7 +24,7 @@ use makima_agent::session::SessionEventPump;
 use makima_agent::turn_result::add_event_cost;
 use makima_agent::types::AgentEvent;
 use makima_domain::LockExt;
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;

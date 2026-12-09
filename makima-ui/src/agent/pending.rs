@@ -6,12 +6,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_lock::OnceCell;
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, ProviderUsage,
     RequestDelivery, RequestOptions, StreamResponse,
 };
-use makima_storage::id::SessionRef;
 use serde_json::Value;
 
 use super::TrackedProvider;

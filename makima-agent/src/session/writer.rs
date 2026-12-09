@@ -2,13 +2,12 @@
 
 use crate::{ToolOutput, journal::SessionJournal};
 use makima_domain::LockExt;
+use makima_domain::id::MakimaId;
 use makima_providers::{Message, TokenUsage};
 use makima_storage::{
-    StorageError,
-    id::MakimaId,
-    session_lock::{ClaimedSessionLock, SessionPublicationGuard},
-    sessions::{Session, SessionError, SessionRecord, append_record, initialize_session_log},
-    sync_directory,
+    StorageError, session_lock::ClaimedSessionLock, session_lock::SessionPublicationGuard,
+    sessions::Session, sessions::SessionError, sessions::SessionRecord, sessions::append_record,
+    sessions::initialize_session_log, sync_directory,
 };
 use serde_json::Value;
 use std::{

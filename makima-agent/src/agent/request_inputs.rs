@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use makima_domain::conversation::{ConversationLink, ConversationRelation};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{Message, Model, RequestOptions, estimate_overhead_tokens};
-use makima_storage::conversation::{ConversationLink, ConversationRelation};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
 };

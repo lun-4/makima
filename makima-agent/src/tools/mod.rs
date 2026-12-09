@@ -61,13 +61,14 @@ use crate::session::AnswerRouter;
 use crate::{
     AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, SharedBuf, TurnId,
 };
-use makima_config::{ModelPolicy, ToolOutputLines};
+use makima_config::ToolOutputLines;
+use makima_domain::ModelPolicy;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::RequestOptions;
 use makima_providers::provider::Provider;
 use makima_providers::{
     Invocation, Model, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
 };
-use makima_storage::id::{MakimaId, SessionRef};
 
 pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
@@ -567,7 +568,7 @@ pub struct ToolContext {
     /// Compact applies model presentation limits and offload.
     pub output_mode: ToolOutputMode,
     pub permissions: Arc<PermissionManager>,
-    pub timeouts: makima_providers::Timeouts,
+    pub timeouts: makima_domain::Timeouts,
     pub file_tracker: Arc<FileReadTracker>,
     pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
     pub root_context: Option<Arc<RootContext>>,
@@ -774,7 +775,7 @@ fn modelless_ctx(
         tool_output_lines: ToolOutputLines::default(),
         output_mode: ToolOutputMode::Full,
         permissions,
-        timeouts: makima_providers::Timeouts::default(),
+        timeouts: makima_domain::Timeouts::default(),
         file_tracker: Arc::new(FileReadTracker::new()),
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         root_context: None,
@@ -971,14 +972,14 @@ pub mod test_support {
         mode: &AgentMode,
         event_tx: Option<&EventSender>,
         tool_use_id: Option<&str>,
-        session_id: makima_storage::id::MakimaId,
+        session_id: makima_domain::id::MakimaId,
     ) -> ToolContext {
         let mut ctx = stub_ctx_with(mode, event_tx, tool_use_id);
         set_session(&mut ctx, session_id);
         ctx
     }
 
-    pub fn set_session(ctx: &mut ToolContext, session_id: makima_storage::id::MakimaId) {
+    pub fn set_session(ctx: &mut ToolContext, session_id: makima_domain::id::MakimaId) {
         ctx.session_id = Some(SessionRef::from(session_id));
     }
 

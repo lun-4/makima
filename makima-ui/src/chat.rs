@@ -20,11 +20,11 @@ use makima_agent::{
     ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::{ToolKey, ToolOutputLines, UiConfig};
+use makima_domain::id::MakimaId;
 use makima_lua::WinView;
 use makima_providers::{
     ContentBlock, ImageSource, Message, ObservationSource, Role, format_tokens,
 };
-use makima_storage::id::MakimaId;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
 use ratatui::layout::Rect;

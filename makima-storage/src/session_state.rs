@@ -1,8 +1,6 @@
-use crate::{
-    id::{AgentId, MakimaId, TurnId},
-    sessions::StoredRule,
-};
+use crate::sessions::StoredRule;
 use imbl::{OrdMap, OrdSet};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{ModelSelection, StoredThinking, TokenUsage};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -944,7 +942,7 @@ mod tests {
         StoredAgentConfig, StoredAgentRecord, StoredDelivery, StoredDeliveryOp, StoredStateRecord,
         StoredTurnResult,
     };
-    use crate::id::{AgentId, MakimaId, TurnId};
+    use makima_domain::id::{AgentId, MakimaId, TurnId};
     use serde_json::{Value, json};
 
     use test_case::test_case;

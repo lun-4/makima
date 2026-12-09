@@ -46,9 +46,9 @@ use std::time::Instant;
 
 use color_eyre::Result;
 use makima_agent::ToolOutput;
+use makima_domain::id::MakimaId;
 use makima_providers::Message;
 use makima_providers::TokenUsage;
-use makima_storage::id::MakimaId;
 
 pub type AppSession = makima_storage::sessions::Session<Message, TokenUsage, ToolOutput>;
 

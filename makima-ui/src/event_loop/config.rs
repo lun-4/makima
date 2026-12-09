@@ -16,14 +16,14 @@ use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
 use makima_agent::{AgentRef, GraphLifecycle};
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
+use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{
     AgentOrchestration, ConfigMutationReserver, DURABLE_CONFIG_UNAVAILABLE, OrchestrationServices,
     PinnedCommandTarget,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::MakimaId;
 
 use crate::command_runtime::CLOSED_TARGET_ERR;
 

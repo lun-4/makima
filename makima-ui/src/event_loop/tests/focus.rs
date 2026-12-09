@@ -5,6 +5,7 @@ use makima_agent::actor::{ConfigChange, ConfigPatch, PendingQueueEntry};
 use makima_agent::{AgentError, ThinkingConfig};
 use makima_commands::{CommandError, CommandOutcome, HostContextRequest, HostRequest};
 use makima_config::SessionDefaults;
+use makima_domain::id::SessionRef;
 use makima_domain::{Effort as StoredEffort, StoredThinking};
 use makima_providers::model::Model;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -12,7 +13,6 @@ use makima_providers::{
     Effort, Invocation, Message, ProviderEvent, RequestDelivery, RequestOptions, StopReason,
     StreamResponse, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use test_case::test_case;
 
 use super::{pump_until, select_child_chat, with_event_loop, with_event_loop_providers};

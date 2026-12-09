@@ -15,8 +15,8 @@ use makima_agent::tools::{
 };
 use makima_agent::{AgentEvent, AgentRef, MovedBy, SessionMailbox};
 use makima_config::{AgentConfig, ToolOutputLines};
+use makima_domain::id::SessionRef;
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
-use makima_storage::id::SessionRef;
 use mlua::{LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods, Value as LuaValue};
 
 use crate::agent_errors::AgentApiError;

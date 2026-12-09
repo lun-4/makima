@@ -25,6 +25,7 @@ use crate::test_util::poll_until;
 use event_listener::Event;
 use flume::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use futures_lite::future::{or, poll_once, zip};
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     Invocation, Message, Model, ProviderEvent, RequestDelivery, RequestOptions, StreamResponse,
@@ -33,7 +34,6 @@ use makima_providers::{
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::model::read_model;
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredAgentSpec, StoredDelivery, StoredDeliveryOp,

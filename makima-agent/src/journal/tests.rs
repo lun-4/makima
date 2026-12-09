@@ -8,8 +8,8 @@ use crate::actor::{
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::tools::offload::OffloadStore;
 use crate::{HistorySnapshot, Post, ToolOutput, TurnCancellationReason, TurnOutcome};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
-use makima_storage::id::{AgentId, MakimaId, TurnId};
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
     StoredDeliveryOp, StoredModeSnapshot, StoredPayload, StoredTurnOrigin,

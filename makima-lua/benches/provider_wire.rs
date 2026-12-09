@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use makima_agent::tools::ToolRegistry;
+use makima_domain::Timeouts;
 use makima_lua::PluginHost;
 use makima_providers::{
     Invocation, InvocationPurpose, ModelTiers, PreparedProvider, RequestDelivery, RequestOptions,
-    Timeouts,
 };
 use serde_json::Value;
 use tempfile::TempDir;

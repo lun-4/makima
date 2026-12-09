@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use makima_config::{ModelPolicy, SessionDefaults};
+use makima_config::SessionDefaults;
+use makima_domain::ModelPolicy;
 use makima_domain::StoredThinking;
 use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
 use makima_storage::StateDir;

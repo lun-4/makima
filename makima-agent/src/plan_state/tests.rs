@@ -6,6 +6,7 @@ use crate::{
 };
 #[cfg(windows)]
 use crate::{journal::SessionJournalSnapshot, test_util::test_symlink};
+use makima_domain::id::AgentId;
 use makima_domain::{ModelSelection, ThinkingConfig};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::session_state::StoredAgentConfig;
@@ -13,9 +14,9 @@ use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, StoredAgentRecord};
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
 use makima_storage::{
-    id::AgentId,
-    plans::{ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot},
-    session_state::{SessionStateView, StoredPluginValue, StoredScopeState},
+    plans::ApprovedPlan, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry,
+    plans::PlanSlot, session_state::SessionStateView, session_state::StoredPluginValue,
+    session_state::StoredScopeState,
 };
 #[cfg(windows)]
 use std::path::Path;

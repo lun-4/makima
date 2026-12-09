@@ -39,6 +39,7 @@ use makima_commands::{
 use makima_config::project::{self, TrustMode};
 use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
 use makima_domain::LockExt;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
     AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
     PinnedCommandTarget, TrustedTarget,
@@ -46,7 +47,6 @@ use makima_lua::orchestration::{
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
 use serde::Serialize;

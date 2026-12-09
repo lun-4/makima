@@ -1,24 +1,23 @@
 use super::{
-    ARCHIVE_DIR, CWD_INDEX_FILE, DEFAULT_TITLE, MAX_TITLE_LEN, SESSIONS_DIR, TAIL_BUF,
-    generate_title, jsonl_path, load_cwd_index, migrate_v2_before_append, offload_dir, root_record,
-    update_cwd_index, write_full_session,
+    ARCHIVE_DIR, CWD_INDEX_FILE, DEFAULT_TITLE, SESSIONS_DIR, TAIL_BUF, jsonl_path, load_cwd_index,
+    migrate_v2_before_append, offload_dir, root_record, update_cwd_index, write_full_session,
 };
 use super::{
     HistorySnapshot, SCAN_CACHE_FILE, Session, SessionError, SessionMeta, SessionRecord,
-    StorageError, TitleSource, context_entries, encode_records,
+    StorageError, context_entries, encode_records,
 };
 use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
 use super::{Post, StoredPost};
 use super::{Prefs, read_prefs, write_prefs};
 use crate::StateDir;
-use crate::conversation::ConversationState;
-use crate::id::{AgentId, MakimaId};
 use crate::plans::{PLAN_STATE_KEY, PlanSlot};
 use crate::session_lock;
 use crate::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredStateRecord,
 };
-use makima_domain::{Effort, PostLevel, StoredThinking, ThinkingParseError};
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::{AgentId, MakimaId};
+use makima_domain::{Effort, PostLevel, StoredThinking, StoredTokenUsage, ThinkingParseError};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
@@ -425,12 +424,6 @@ struct UnserializableMessage;
 impl serde::Serialize for UnserializableMessage {
     fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
         Err(serde::ser::Error::custom(POST_TEXT))
-    }
-}
-
-impl TitleSource for UnserializableMessage {
-    fn first_user_text(&self) -> Option<&str> {
-        None
     }
 }
 
@@ -1291,22 +1284,6 @@ fn malformed_v3_records_refuse_load_without_modifying_disk(record: &[u8]) {
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
-impl TitleSource for Value {
-    fn first_user_text(&self) -> Option<&str> {
-        if self.get("role")?.as_str()? != "user" {
-            return None;
-        }
-        self.get("content")?.as_array()?.iter().find_map(|b| {
-            if b.get("type")?.as_str()? == "text" {
-                let text = b.get("text")?.as_str()?;
-                (!text.is_empty()).then_some(text)
-            } else {
-                None
-            }
-        })
-    }
-}
-
 fn user_message(text: &str) -> Value {
     text_message("user", text)
 }
@@ -1441,7 +1418,7 @@ fn roundtrip_usage_by_model() {
     let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
     session.add_model_usage(
         "claude-sonnet-4",
-        super::StoredTokenUsage {
+        StoredTokenUsage {
             input: 100,
             output: 20,
             cache_creation: 5,
@@ -1451,7 +1428,7 @@ fn roundtrip_usage_by_model() {
     );
     session.add_model_usage(
         "claude-haiku-4",
-        super::StoredTokenUsage {
+        StoredTokenUsage {
             input: 30,
             output: 10,
             cost: Some(HAIKU_COST),
@@ -1474,18 +1451,8 @@ fn roundtrip_usage_by_model() {
     );
 }
 
-/// A turn that reports no price must not erase what was already billed.
-#[test_case(None, None, None ; "unpriced_stays_unpriced")]
-#[test_case(None, Some(SONNET_COST), Some(SONNET_COST) ; "first_price_starts_the_total")]
-#[test_case(Some(SONNET_COST), Some(HAIKU_COST), Some(SONNET_COST + HAIKU_COST) ; "priced_turns_accumulate")]
-#[test_case(Some(SONNET_COST), None, Some(SONNET_COST) ; "unpriced_turn_keeps_the_total")]
-fn add_cost_only_grows_a_total(mut total: Option<f64>, addend: Option<f64>, expected: Option<f64>) {
-    super::add_cost(&mut total, addend);
-    assert_eq!(total, expected);
-}
-
-fn usage(input: u32, cost: Option<f64>) -> super::StoredTokenUsage {
-    super::StoredTokenUsage {
+fn usage(input: u32, cost: Option<f64>) -> StoredTokenUsage {
+    StoredTokenUsage {
         input,
         cost,
         ..Default::default()
@@ -2125,28 +2092,6 @@ fn latest_falls_back_when_index_stale() {
     assert_eq!(latest.id, session.id);
 }
 
-#[test_case("short title", "short title" ; "short_passthrough")]
-#[test_case("", DEFAULT_TITLE ; "empty_defaults")]
-#[test_case(
-    "This is a very long title that exceeds the sixty character limit and should be truncated at a word boundary",
-    "This is a very long title that exceeds the sixty character…"
-    ; "long_truncates_at_word"
-)]
-#[test_case("one\n\ntwo\t three", "one two three" ; "whitespace_collapses")]
-fn title_extraction(input: &str, expected: &str) {
-    let messages: Vec<Value> = if input.is_empty() {
-        vec![]
-    } else {
-        vec![user_message(input)]
-    };
-    assert_eq!(
-        generate_title(&messages)
-            .as_deref()
-            .unwrap_or(DEFAULT_TITLE),
-        expected
-    );
-}
-
 #[test]
 fn delete_removes_file_and_cwd_index() {
     let tmp = TempDir::new().unwrap();
@@ -2211,14 +2156,6 @@ fn load_with_corrupt_header_id_reports_missing_header() {
 
     let err = TestSession::load_from(id, dir).unwrap_err();
     assert!(matches!(err, SessionError::MissingHeader { .. }));
-}
-
-#[test]
-fn title_unicode_safe() {
-    let input = "あ".repeat(100);
-    let title = generate_title(&[user_message(&input)]).unwrap();
-    assert!(title.len() <= MAX_TITLE_LEN * 4);
-    assert!(title.is_char_boundary(title.len()));
 }
 
 #[test]
@@ -2667,7 +2604,7 @@ fn usage_records_restore_latest_aggregate_totals() {
     let path = jsonl_path(tmp.path(), session.id);
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
     for input in [10, 20] {
-        let totals = super::StoredTokenUsage {
+        let totals = StoredTokenUsage {
             input,
             cost: Some(SONNET_COST),
             ..Default::default()

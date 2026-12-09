@@ -200,9 +200,9 @@ mod tests {
         ProducerPrecedence, Registration, TargetCapabilities,
     };
     use makima_domain::TokenUsage as StoredTokenUsage;
+    use makima_domain::id::MakimaId;
     use makima_providers::provider::Provider;
     use makima_providers::{Message, TokenUsage};
-    use makima_storage::id::MakimaId;
     use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAgentRecord};
     use mlua::Lua;
     use smol::Timer;

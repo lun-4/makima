@@ -12,7 +12,8 @@ use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
-use makima_providers::{ModelTiers, ProviderRegistry, Timeouts};
+use makima_domain::Timeouts;
+use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 
 use crate::api::completion::{CompletionCtx, ItemSpec};

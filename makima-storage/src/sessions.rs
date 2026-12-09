@@ -23,8 +23,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileInformationByHandle,
 };
 
-use crate::conversation::ConversationState;
-use crate::id::{AgentId, MakimaId, TurnId};
 use crate::offload_cleanup::Root;
 use crate::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use crate::session_state::{
@@ -32,7 +30,10 @@ use crate::session_state::{
     StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredModeSnapshot,
     StoredStateRecord, StoredTurnResult,
 };
-use makima_domain::TokenUsage;
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::{AgentId, MakimaId, TurnId};
+use makima_domain::title::normalize_title;
+use makima_domain::{StoredTokenUsage, TokenUsage};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +55,6 @@ const SCAN_CACHE_VERSION: u32 = 4;
 #[cfg(test)]
 const TAIL_BUF: u64 = 4096;
 pub const DEFAULT_TITLE: &str = "New session";
-const MAX_TITLE_LEN: usize = 60;
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
 /// Original v2 logs retained during one-time migration.
 const ARCHIVE_DIR: &str = "archive";
@@ -108,58 +108,6 @@ pub enum SessionError {
         line: usize,
         reason: String,
     },
-}
-
-/// Per-model token breakdown entry. Mirrors the four usage counters tracked by
-/// the active provider; kept storage-local to avoid a circular dependency on
-/// `makima-providers`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct StoredTokenUsage {
-    #[serde(default)]
-    pub input: u32,
-    #[serde(default)]
-    pub output: u32,
-    #[serde(default)]
-    pub cache_creation: u32,
-    #[serde(default)]
-    pub cache_read: u32,
-    /// What the turns billed, in USD. Prices move (some providers by the hour),
-    /// so re-pricing these counters later would be fiction. `None` on unpriced
-    /// models, and on entries written before we recorded it until the next load
-    /// settles an estimate into them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<f64>,
-}
-
-impl StoredTokenUsage {
-    pub fn total_input(&self) -> u32 {
-        self.input
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_creation)
-    }
-
-    pub fn total(&self) -> u32 {
-        self.total_input().saturating_add(self.output)
-    }
-}
-
-impl std::ops::AddAssign for StoredTokenUsage {
-    fn add_assign(&mut self, rhs: Self) {
-        self.input = self.input.saturating_add(rhs.input);
-        self.output = self.output.saturating_add(rhs.output);
-        self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
-        self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
-        add_cost(&mut self.cost, rhs.cost);
-    }
-}
-
-/// The one way costs are summed, re-exported by `makima-providers` so every
-/// running total agrees: `None` until the first priced turn shows up, and from
-/// there it only grows.
-pub fn add_cost(total: &mut Option<f64>, addend: Option<f64>) {
-    if let Some(addend) = addend {
-        *total = Some(total.unwrap_or_default() + addend);
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -388,34 +336,6 @@ pub struct StoredPost {
     #[serde(default)]
     pub after_message: Option<MakimaId>,
     pub post: Post,
-}
-
-pub trait TitleSource {
-    fn first_user_text(&self) -> Option<&str>;
-}
-
-/// A pasted code block bakes `\n` into a title and skews width-based padding
-/// in single-line UI like the picker, so every title entry point calls this.
-pub fn normalize_title(title: &str) -> String {
-    title.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub fn generate_title<M: TitleSource>(messages: &[M]) -> Option<String> {
-    let text = messages
-        .iter()
-        .filter_map(|message| message.first_user_text().map(str::trim))
-        .find(|text| !text.is_empty())?;
-    let text = normalize_title(text);
-    if text.len() <= MAX_TITLE_LEN {
-        return Some(text);
-    }
-
-    let boundary = text.floor_char_boundary(MAX_TITLE_LEN);
-    let truncated = &text[..boundary];
-    Some(match truncated.rfind(' ') {
-        Some(pos) if pos > MAX_TITLE_LEN / 2 => format!("{}…", &truncated[..pos]),
-        _ => format!("{truncated}…"),
-    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1881,7 +1801,7 @@ where
 {
     let data = fs::read(path).map_err(StorageError::from)?;
     // Decodes the same image payload once per record that mentions it.
-    let _intern = crate::intern::Scope::enter();
+    let _intern = makima_domain::intern::Scope::enter();
     let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
     session.title = normalize_title(&session.title);
     Ok(session)
@@ -2274,7 +2194,7 @@ impl<M, U, T> Session<M, U, T> {
 
 impl<M, U, T> Session<M, U, T>
 where
-    M: Serialize + DeserializeOwned + TitleSource + Clone,
+    M: Serialize + DeserializeOwned + Clone,
     U: Serialize + DeserializeOwned + Default,
     T: Serialize + DeserializeOwned,
 {

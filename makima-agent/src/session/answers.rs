@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use flume::{Receiver, RecvError, Sender, TryRecvError};
 use makima_domain::LockExt;
-use makima_storage::id::{AgentId, MakimaId};
+use makima_domain::id::{AgentId, MakimaId};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -93,7 +93,7 @@ mod tests {
     use test_case::test_case;
 
     use super::AnswerRouter;
-    use makima_storage::id::AgentId;
+    use makima_domain::id::AgentId;
 
     const FIRST: &str = "first response";
     const SECOND: &str = "second response";

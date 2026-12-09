@@ -1,4 +1,5 @@
-use makima_providers::{TokenUsage, add_cost};
+use makima_domain::add_cost;
+use makima_providers::TokenUsage;
 
 use crate::{AgentEvent, DoneReason, Envelope, TurnOutcome};
 

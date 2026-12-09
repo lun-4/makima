@@ -7,10 +7,10 @@ use makima_agent::ModeId;
 use makima_agent::actor::{AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch};
 use makima_agent::session::checkpoint::stored_agent_config;
 use makima_agent::session::options::SessionOptionError;
+use makima_domain::id::MakimaId;
 use makima_domain::{Effort, ModelSelection, ThinkingConfig};
 use makima_providers::model::FastSupport;
 use makima_providers::{RequestOptions, ThinkingSupport};
-use makima_storage::id::MakimaId;
 use test_case::test_case;
 
 use super::{

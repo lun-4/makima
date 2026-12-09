@@ -6,13 +6,11 @@ use crate::{
     session::coordinator::SessionCheckpoint,
     session::writer::{SessionWriter, WriterError},
 };
+use makima_domain::id::MakimaId;
 use makima_storage::{
-    checkpoint::{
-        CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,
-        CheckpointRequest, CheckpointWriter,
-    },
-    id::MakimaId,
-    session_state::StoredAgentConfig,
+    checkpoint::CheckpointAck, checkpoint::CheckpointClaim, checkpoint::CheckpointError,
+    checkpoint::CheckpointFuture, checkpoint::CheckpointPublication, checkpoint::CheckpointRequest,
+    checkpoint::CheckpointWriter, session_state::StoredAgentConfig,
 };
 use std::{collections::BTreeMap, sync::Arc};
 

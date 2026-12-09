@@ -17,20 +17,18 @@ pub(crate) mod types;
 
 pub use error::AgentError;
 pub use makima_domain::{Effort, ThinkingConfig};
-pub use makima_storage::sessions::add_cost;
 pub use model::{
     FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelTier,
     ThinkingSupport, TokenUsage, format_tokens,
 };
-pub use model_tiers::ModelTiers;
+pub use model_tiers::{ModelTiers, TierOverrides};
 pub use pricing::{model_cost, settle_session};
-pub use provider::Timeouts;
 pub use registry::{
     PreparedProvider, ProviderBackend, ProviderDocs, ProviderListing, ProviderRegistry,
     RegisteredProvider,
 };
 pub use request_delivery::{RequestDelivery, RequestDeliveryMarker, RequestDeliveryTracker};
-pub use retry::{RetryKind, RetryPolicy, RetryState};
+pub use retry::{RetryKind, RetryState};
 pub use selection::{
     CompleteModelSelection, FAST_VALUES, MODEL_FAST_KEY, MODEL_SPEC_KEY, MODEL_THINKING_KEY,
     ModelCapabilities, ModelOption, ModelSelection, ModelSelectionError, parse_fast,

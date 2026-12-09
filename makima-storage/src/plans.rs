@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock};
 
-use crate::{StateDir, StorageError, id::AgentId};
+use crate::{StateDir, StorageError};
 use makima_domain::ModelSelection;
+use makima_domain::id::AgentId;
 use serde::{Deserialize, Serialize};
 
 pub const PLANS_DIR: &str = "plans";

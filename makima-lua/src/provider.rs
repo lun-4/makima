@@ -12,15 +12,16 @@ use flume::Sender;
 use futures::future::LocalBoxFuture;
 use makima_agent::cancel::CancelToken;
 use makima_config::providers::{self, ProvidersConfig};
+use makima_domain::Timeouts;
+use makima_domain::id::SessionRef;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, ModelTiers,
     PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage,
     RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RequestOptions, RetryKind,
-    StopReason, StreamResponse, Timeouts, TokenUsage,
+    StopReason, StreamResponse, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use mlua::{
     AnyUserData, FromLua, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey,
     SerializeOptions, Table, Value as LuaValue,

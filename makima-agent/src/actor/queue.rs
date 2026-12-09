@@ -17,7 +17,7 @@ use crate::agent::CompactSettlements;
 use crate::cancel::CancelToken;
 use crate::types::TurnId;
 use crate::{AgentInput, ExtractedCommand};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 /// Neutral projection of one queued item, enough for the TUI to draw the
 /// queue panel without importing UI types.
@@ -376,7 +376,7 @@ mod tests {
     use crate::ExtractedCommand;
     use crate::actor::{ActorIdentity, ActorWork, TurnAdmission, TurnTicket};
     use crate::types::{ActorWorkIdentity, ActorWorkKind, AgentId, TurnId};
-    use makima_storage::id::MakimaId;
+    use makima_domain::id::MakimaId;
 
     const INSTRUCTIONS: &str = "retain decisions";
 

@@ -7,18 +7,18 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
+use makima_agent::login::{self, LoginOutcome, LoginRequest, ProviderStatus, drive_login};
 use makima_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectConfig, TrustMode};
-use makima_config::{Config, ModelPolicy, load_env_files, load_permissions};
+use makima_config::{Config, load_env_files, load_permissions};
+use makima_domain::ModelPolicy;
+use makima_domain::Timeouts;
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
-use makima_providers::login::{
-    self, AuthState, AuthStatus, InteractionRequest, InteractionService, LoginOutcome,
-    LoginRequest, ProviderStatus, drive_login,
-};
+use makima_providers::login::{AuthState, AuthStatus, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
-use makima_providers::{AgentError, ModelTiers, ProviderRegistry, Timeouts};
+use makima_providers::{AgentError, ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_ui::AppSession;
 

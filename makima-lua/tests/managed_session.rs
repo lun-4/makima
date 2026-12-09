@@ -23,6 +23,7 @@ use makima_agent::{
     GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput, TurnCancellationReason,
     TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
 };
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::bounded;
@@ -34,7 +35,6 @@ use makima_providers::{
     RequestDelivery, RequestOptions, Role, StreamResponse,
 };
 use makima_storage::checkpoint::accept_all;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::StoredAgentLifecycle;
 use serde_json::{Value, json};
 
@@ -944,7 +944,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         context.model = Arc::new(Model::from_spec("anthropic/claude-opus-5").unwrap());
         let parent_model = context.model.spec();
         context.model_policy =
-            Arc::new(makima_config::ModelPolicy::new(&["anthropic/*".to_owned()], &[]).unwrap());
+            Arc::new(makima_domain::ModelPolicy::new(&["anthropic/*".to_owned()], &[]).unwrap());
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
         let root = manager

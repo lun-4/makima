@@ -172,7 +172,7 @@ impl Fixture {
         let host = new_host(state.path());
         host.load_source(PLUGIN, &source(server)).unwrap();
         let providers = host
-            .provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
+            .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
             .unwrap();
         let prepared =
             smol::block_on(bounded(providers.prepare(providers.model(SPEC).unwrap()))).unwrap();
@@ -494,7 +494,7 @@ fn concurrent_provider_prepares_read_one_cached_store() {
     .unwrap();
     host.load_source(PLUGIN, &source).unwrap();
     let providers = host
-        .provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
+        .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
         .unwrap();
     let model = providers.model(SPEC).unwrap();
     let results = smol::block_on(bounded(futures::future::join_all(

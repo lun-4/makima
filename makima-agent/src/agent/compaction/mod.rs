@@ -21,7 +21,7 @@ use crate::cancel::CancelToken;
 use crate::tools::registry::BoxFuture;
 use crate::tools::{MEMORY_TOOL_NAME, TODOWRITE_TOOL_NAME};
 use crate::{AgentId, CurrentManagedTurn, RunLedger};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 pub(crate) use threshold::exceeds_threshold;
 
@@ -760,8 +760,8 @@ mod tests {
     use crate::journal::{
         JournalChange, JournalCheckpoint, JournalCommit, JournalError, SessionJournal,
     };
+    use makima_domain::id::MakimaId;
     use makima_providers::{ContentBlock, Role};
-    use makima_storage::id::MakimaId;
     use makima_storage::session_state::StateChange;
     use makima_storage::sessions::RetainedMessage;
 

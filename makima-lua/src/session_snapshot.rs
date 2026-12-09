@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use makima_agent::{AgentEvent, AgentRef, Envelope};
+use makima_domain::StoredTokenUsage;
+use makima_domain::id::MakimaId;
 use makima_providers::TokenUsage;
-use makima_storage::id::MakimaId;
-use makima_storage::sessions::StoredTokenUsage;
 use serde::Serialize;
 use serde_json::{Value, json};
 

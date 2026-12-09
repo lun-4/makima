@@ -4,8 +4,8 @@ use crate::context::{ContextBinding, ContextPolicy, ContextUpdate, root_context}
 use crate::journal::{JournalCommit, JournalError, SessionJournal};
 use crate::prompt::ResolvedSlots;
 use crate::state::{StateAccess, StateError, StateScope, StateSlotSpec};
+use makima_domain::id::AgentId;
 use makima_providers::Message;
-use makima_storage::id::AgentId;
 use makima_storage::session_state::StateChange;
 use makima_storage::test_util::test_record;
 use std::path::PathBuf;

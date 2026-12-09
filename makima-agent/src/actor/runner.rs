@@ -18,7 +18,7 @@ use super::{
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::types::{ActorWorkIdentity, TurnCancellationReason, TurnOutcome};
 use crate::{ActorBackend, ActorLifecycle, EventSender, History, InterruptSource};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 const UNEXPECTED_COMPACT_RESULT: &str = "compaction backend returned no compaction result";
 

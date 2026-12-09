@@ -20,10 +20,10 @@ use std::{
 };
 
 use futures_lite::future::{or, poll_once, yield_now};
+use makima_domain::id::MakimaId;
 use makima_providers::{Message, Model, ObservationSource, provider::unconfigured};
 use makima_providers::{TokenUsage, provider::BoxFuture};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
     StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredTurnOrigin,

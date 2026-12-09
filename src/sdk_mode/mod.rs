@@ -55,6 +55,7 @@ use makima_commands::{
     CommandRegistry, HostRequest, HostResponse, InputDispatch, Producer, ProducerPrecedence,
     Registration, TargetHandle,
 };
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
     BoundHeadless, Discovery, HeadlessServices, ModelCatalog, PinnedCommandHost,
     PinnedCommandTarget, TrustedTarget,
@@ -65,7 +66,6 @@ use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{ImageSource, Message, TokenUsage};
 use makima_storage::StateDir;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_lock;
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;

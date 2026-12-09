@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
 use makima_domain::ModelSelection;
+use makima_domain::id::MakimaId;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ThinkingConfig};
 use makima_storage::checkpoint::{
     CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication, CheckpointRequest,
     CheckpointVersion, CheckpointWriter,
 };
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::HistorySnapshot;
 use thiserror::Error;

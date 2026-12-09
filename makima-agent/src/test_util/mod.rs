@@ -11,8 +11,8 @@ use crate::{
     agent::TurnSetup,
     session::writer::{OpenedSessionIo, SessionIo, SessionWriter},
 };
+use makima_domain::id::MakimaId;
 use makima_providers::provider::BoxFuture;
-use makima_storage::id::MakimaId;
 #[cfg(any(unix, all(test, windows)))]
 use std::path::Path;
 #[cfg(unix)]

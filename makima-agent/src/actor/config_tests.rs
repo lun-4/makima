@@ -2,6 +2,7 @@ use crate::SubmitWhen;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use makima_domain::id::MakimaId;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
@@ -11,7 +12,6 @@ use makima_providers::{
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointPublication, CheckpointWriter, accept_all};
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::MakimaId;
 use serde_json::Value;
 use test_case::test_case;
 

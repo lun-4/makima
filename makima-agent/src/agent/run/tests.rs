@@ -1474,7 +1474,7 @@ fn test_params(provider: impl Provider + 'static) -> AgentParams {
         )),
         session_id: None,
         mailbox: None,
-        timeouts: makima_providers::Timeouts::default(),
+        timeouts: makima_domain::Timeouts::default(),
         file_tracker: FileReadTracker::fresh(),
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         root_context: None,
@@ -1582,7 +1582,7 @@ fn internal_child_observation_reaches_provider_without_empty_user_message() {
 #[test]
 fn run_ingests_preamble_then_mailbox_then_user_message() {
     smol::block_on(async {
-        let id = makima_storage::id::MakimaId::generate();
+        let id = makima_domain::id::MakimaId::generate();
         let mailbox = SessionMailbox::new(id);
         mailbox.push("mailbox".into(), false);
         let mut history = History::new(Vec::new());
@@ -1606,7 +1606,7 @@ fn run_ingests_preamble_then_mailbox_then_user_message() {
 #[test]
 fn queued_input_drains_preamble_and_mailbox() {
     smol::block_on(async {
-        let id = makima_storage::id::MakimaId::generate();
+        let id = makima_domain::id::MakimaId::generate();
         let mailbox = SessionMailbox::new(id);
         mailbox.push("mailbox".into(), false);
         let mut input = default_input();
@@ -1634,7 +1634,7 @@ fn queued_input_drains_preamble_and_mailbox() {
 #[test]
 fn wake_only_run_does_not_insert_an_empty_user_turn() {
     smol::block_on(async {
-        let id = makima_storage::id::MakimaId::generate();
+        let id = makima_domain::id::MakimaId::generate();
         let mailbox = SessionMailbox::new(id);
         mailbox.push("failed".into(), true);
         let mut history = History::new(Vec::new());

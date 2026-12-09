@@ -5,7 +5,7 @@ use makima_domain::LockExt;
 use std::sync::{Arc, Mutex};
 
 use event_listener::Event;
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use thiserror::Error;
 
 use crate::cancel::{CancelToken, CancelTrigger};

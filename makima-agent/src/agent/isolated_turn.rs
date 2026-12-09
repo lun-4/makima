@@ -4,11 +4,11 @@ use std::sync::Arc;
 use flume::Receiver;
 use futures_lite::future;
 
+use makima_domain::id::SessionRef;
 use makima_providers::{
     ContentBlock, ConversationEnd, ConversationLink, ImageSource, Invocation, InvocationPurpose,
     Message, ProviderEvent, RequestDeliveryTracker, Role,
 };
-use makima_storage::id::SessionRef;
 use thiserror::Error;
 
 use crate::actor::ActorError;

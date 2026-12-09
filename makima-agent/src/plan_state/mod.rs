@@ -5,11 +5,11 @@ use crate::state::{
     StateAccess, StateEdit, StateError, StateRevision, StateScope, StateSlot, StateSlotSpec,
 };
 use makima_domain::ModelSelection;
+use makima_domain::id::AgentId;
 use makima_storage::session_state::StoredModeSnapshot;
 use makima_storage::{
-    id::AgentId,
-    plans::{ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot},
-    session_state::SessionStateView,
+    plans::ApprovedPlan, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry,
+    plans::PlanSlot, session_state::SessionStateView,
 };
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};

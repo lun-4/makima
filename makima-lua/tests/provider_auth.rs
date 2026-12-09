@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use flume::{Receiver, Sender};
+use makima_agent::login::{LoginOutcome, LoginRequest, auth_status, drive_login, logout};
 use makima_agent::tools::ToolRegistry;
 use makima_config::providers::ProvidersConfig;
 use makima_lua::PluginHost;
@@ -13,10 +14,7 @@ use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::spawn_host;
-use makima_providers::login::{
-    AuthState, InteractionRequest, InteractionService, LoginOutcome, LoginRequest, auth_status,
-    drive_login, logout,
-};
+use makima_providers::login::{AuthState, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
     AgentError, Invocation, InvocationPurpose, Message, ModelTiers, ProviderRegistry,
@@ -169,7 +167,7 @@ impl Fixture {
         host.load_source(plugin, source).unwrap();
         Self {
             registry: host
-                .provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
+                .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
                 .unwrap(),
             _host: host,
             storage: StateDir::from_path(state.path().to_path_buf()),
@@ -199,7 +197,7 @@ impl Fixture {
                 &registry,
                 ui,
                 &storage,
-                &makima_config::ModelPolicy::default(),
+                &makima_domain::ModelPolicy::default(),
                 request,
             )))
         });

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use makima_agent::actor::{ToolIdleFence, ToolTransition};
 use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentId, AgentManagerHandle, CancelToken, TurnId};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use makima_storage::plugin_session::{PluginRecord, PluginSession};
 use mlua::{Function, Lua, LuaSerdeExt, Table, UserData, UserDataMethods, UserDataRef};
 

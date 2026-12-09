@@ -8,10 +8,12 @@ use makima_agent::permissions::PluginRuleStore;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_commands::CommandRegistry;
-use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use makima_config::{ProjectConfig, SessionDefaults};
+use makima_domain::ModelPolicy;
+use makima_domain::Timeouts;
 use makima_lua::EventHandle;
+use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
-use makima_providers::{ProviderRegistry, Timeouts};
 
 use crate::cli::Cli;
 

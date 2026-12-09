@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use futures_lite::future;
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, RequestDelivery,
     RequestOptions, Role, StreamResponse, TokenUsage,
 };
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::conversation::ConversationState;
-use makima_storage::id::SessionRef;
 use makima_storage::sessions::HistorySnapshot;
 use serde_json::Value;
 use test_case::test_case;

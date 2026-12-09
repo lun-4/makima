@@ -11,9 +11,9 @@ use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOption
 use makima_agent::{
     AgentId, AgentInput, AgentMode, AgentRef, CancelToken, EffectiveAgentConfig, EventSender,
 };
+use makima_domain::id::MakimaId;
 use makima_providers::{Message, ModelSelection, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::ParentLink;
 use makima_storage::sessions::{HistorySnapshot, StoredRule};
 

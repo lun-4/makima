@@ -2,51 +2,18 @@ use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use flume::Sender;
-use makima_config::ProviderConfig;
 use serde_json::Value;
 
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 
 use crate::model::Model;
 use crate::registry::PreparedProvider;
-use crate::retry::RetryPolicy;
 use crate::{
     AgentError, ConversationEnd, Invocation, Message, ProviderEvent, ProviderUsage,
     RequestDelivery, RequestOptions, StreamResponse,
 };
-
-#[derive(Debug, Clone, Copy)]
-pub struct Timeouts {
-    pub connect: Duration,
-    pub low_speed: Duration,
-    pub stream: Duration,
-    pub retry: RetryPolicy,
-}
-
-impl Default for Timeouts {
-    fn default() -> Self {
-        Self {
-            connect: Duration::from_secs(10),
-            low_speed: Duration::from_secs(30),
-            stream: Duration::from_secs(300),
-            retry: RetryPolicy::default(),
-        }
-    }
-}
-
-impl From<&ProviderConfig> for Timeouts {
-    fn from(config: &ProviderConfig) -> Self {
-        Self {
-            connect: config.connect_timeout,
-            low_speed: config.low_speed_timeout,
-            stream: config.stream_timeout,
-            retry: RetryPolicy::from(config),
-        }
-    }
-}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
