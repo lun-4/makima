@@ -2028,8 +2028,8 @@ fn actor_queue_settlement_flows_through_the_session_pump(waiting: bool) {
         };
         let wake = if waiting {
             smol::block_on(async {
-                let mut wake =
-                    Box::pin(event_loop.wait_for_wake(GLOBAL_WAKE_SOURCES + SESSION_WAKE_SOURCES));
+                let sources = event_loop.wake_sources();
+                let mut wake = Box::pin(event_loop.wait_for_wake(&sources));
                 assert!(poll_once(&mut wake).await.is_none());
                 actor_tx.send(settled).unwrap();
                 bounded_session_op(async { Ok(wake.await.1) }, PUMP_TIMEOUT)

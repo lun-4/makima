@@ -33,21 +33,19 @@ use self::pending::PendingProvider;
 use self::shared_queue::QueueSender;
 pub(crate) use self::shared_queue::QueuedMessage;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderChange {
-    Installed(ProviderIdentity),
-    Auth(ProviderIdentity),
-}
+/// A slot's provider was installed or re-authenticated; the usage
+/// coordinator reads the new identity from the slot it watches.
+pub(crate) struct ProviderChanged;
 
 pub(crate) struct TrackedProvider {
     inner: Arc<dyn Provider>,
     instance: ProviderInstanceGeneration,
     auth_generation: AtomicU64,
-    change_tx: flume::Sender<ProviderChange>,
+    change_tx: flume::Sender<ProviderChanged>,
 }
 
 impl TrackedProvider {
-    fn wrap(provider: Arc<dyn Provider>, change_tx: &flume::Sender<ProviderChange>) -> Arc<Self> {
+    fn wrap(provider: Arc<dyn Provider>, change_tx: &flume::Sender<ProviderChanged>) -> Arc<Self> {
         let erased: Arc<dyn Any + Send + Sync> = provider.clone();
         Arc::downcast(erased).unwrap_or_else(|_| {
             Arc::new(Self {
@@ -72,16 +70,8 @@ impl TrackedProvider {
     }
 
     fn bump_auth_generation(&self) {
-        let auth = self
-            .auth_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        let _ = self
-            .change_tx
-            .send(ProviderChange::Auth(ProviderIdentity::new(
-                self.instance,
-                ProviderAuthGeneration(auth),
-            )));
+        self.auth_generation.fetch_add(1, Ordering::AcqRel);
+        let _ = self.change_tx.send(ProviderChanged);
     }
 }
 
@@ -160,7 +150,7 @@ fn next_provider_instance() -> ProviderInstanceGeneration {
 
 pub(crate) struct ProviderSlot {
     current: ArcSwap<ProviderSnapshot>,
-    change_tx: flume::Sender<ProviderChange>,
+    change_tx: flume::Sender<ProviderChanged>,
 }
 
 impl ProviderSlot {
@@ -169,7 +159,7 @@ impl ProviderSlot {
     pub(crate) fn new(
         model: Model,
         provider: Arc<dyn Provider>,
-    ) -> (Arc<Self>, flume::Receiver<ProviderChange>) {
+    ) -> (Arc<Self>, flume::Receiver<ProviderChanged>) {
         let (change_tx, change_rx) = flume::unbounded();
         (Self::with_change_tx(model, provider, change_tx), change_rx)
     }
@@ -179,7 +169,7 @@ impl ProviderSlot {
     pub(crate) fn with_change_tx(
         model: Model,
         provider: Arc<dyn Provider>,
-        change_tx: flume::Sender<ProviderChange>,
+        change_tx: flume::Sender<ProviderChanged>,
     ) -> Arc<Self> {
         let tracked = TrackedProvider::wrap(provider, &change_tx);
         Arc::new(Self {
@@ -195,7 +185,7 @@ impl ProviderSlot {
         self.current.load()
     }
 
-    pub(crate) fn change_tx(&self) -> flume::Sender<ProviderChange> {
+    pub(crate) fn change_tx(&self) -> flume::Sender<ProviderChanged> {
         self.change_tx.clone()
     }
 
@@ -234,7 +224,7 @@ impl ProviderSlot {
             model,
             provider: tracked,
         }));
-        let _ = self.change_tx.send(ProviderChange::Installed(identity));
+        let _ = self.change_tx.send(ProviderChanged);
         identity
     }
 }
@@ -404,7 +394,7 @@ mod tests {
     };
 
     use super::{
-        Arc, Duration, Provider, ProviderAuthGeneration, ProviderChange, ProviderSlot, SessionRef,
+        Arc, Duration, Provider, ProviderAuthGeneration, ProviderChanged, ProviderSlot, SessionRef,
         join_all,
     };
     use makima_providers::{Message, Model};
@@ -451,7 +441,7 @@ mod tests {
         }
     }
 
-    fn auth_slot(reload_ok: bool) -> (Arc<ProviderSlot>, flume::Receiver<ProviderChange>) {
+    fn auth_slot(reload_ok: bool) -> (Arc<ProviderSlot>, flume::Receiver<ProviderChanged>) {
         ProviderSlot::new(
             crate::components::test_model(),
             Arc::new(AuthProvider { reload_ok }),
@@ -487,29 +477,20 @@ mod tests {
             "a new provider starts its auth generation over"
         );
         assert_eq!(slot.load().provider.identity(), identity);
-        assert_eq!(
-            change_rx.recv().expect("install notification"),
-            ProviderChange::Installed(identity)
-        );
+        change_rx.recv().expect("install notification");
     }
 
     #[test]
-    fn successful_auth_operations_bump_before_notification() {
+    fn successful_auth_operations_bump_and_notify() {
         let (slot, change_rx) = auth_slot(true);
         let provider = Arc::clone(&slot.load().provider);
 
         smol::block_on(provider.reload_auth()).expect("reload succeeds");
-        assert_eq!(
-            change_rx.recv().expect("reload notification"),
-            ProviderChange::Auth(provider.identity())
-        );
+        change_rx.recv().expect("reload notification");
         assert_eq!(provider.identity().auth, ProviderAuthGeneration(1));
 
         smol::block_on(provider.refresh_auth()).expect("refresh succeeds");
-        assert_eq!(
-            change_rx.recv().expect("refresh notification"),
-            ProviderChange::Auth(provider.identity())
-        );
+        change_rx.recv().expect("refresh notification");
         assert_eq!(provider.identity().auth, ProviderAuthGeneration(2));
     }
 
@@ -546,23 +527,19 @@ mod tests {
 
         let provider = Arc::clone(&session_slot.load().provider);
         smol::block_on(provider.reload_auth()).expect("reload succeeds");
-        assert_eq!(
-            change_rx
-                .recv_timeout(HANG_GUARD)
-                .expect("the re-auth reaches the event loop"),
-            ProviderChange::Auth(provider.identity())
-        );
+        change_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the re-auth reaches the event loop");
+        assert_eq!(provider.identity().auth, ProviderAuthGeneration(1));
 
         let installed = session_slot.install(
             crate::components::test_model(),
             Arc::new(AuthProvider { reload_ok: true }),
         );
-        assert_eq!(
-            change_rx
-                .recv_timeout(HANG_GUARD)
-                .expect("the install reaches the event loop"),
-            ProviderChange::Installed(installed)
-        );
+        change_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the install reaches the event loop");
+        assert_eq!(session_slot.load().provider.identity(), installed);
     }
 
     #[test]

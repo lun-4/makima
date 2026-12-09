@@ -7,7 +7,6 @@ use makima_lua::{
 };
 use makima_providers::provider::Provider;
 
-use crate::agent::ProviderChange;
 use crate::provider_usage::{
     ProviderIdentity, ProviderUsageFetch, ProviderUsageFetchResult, ProviderUsageInput,
     ProviderUsageOutput, ProviderUsageResolution,
@@ -39,7 +38,7 @@ pub(super) fn provider_usage_limit(limit: makima_providers::UsageLimit) -> Provi
 }
 
 impl EventLoop<'_> {
-    pub(super) fn handle_provider_change(&mut self, _change: ProviderChange) {
+    pub(super) fn handle_provider_change(&mut self) {
         self.ctx.model_capabilities.clear();
         let provider = self.focused_model_slot().load().provider.identity();
         for runtime in &self.sessions {

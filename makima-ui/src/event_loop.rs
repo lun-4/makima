@@ -44,7 +44,7 @@ use tracing::{info, warn};
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
-use crate::agent::{ProviderChange, ProviderSlot, SystemPromptOverride};
+use crate::agent::{ProviderChanged, ProviderSlot, SystemPromptOverride};
 use crate::app::{App, Msg};
 use crate::color_compat;
 use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent, CommandRuntime};
@@ -110,8 +110,6 @@ use runtime::{
 use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};
 
-const GLOBAL_WAKE_SOURCES: usize = 6;
-const SESSION_WAKE_SOURCES: usize = 3;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
@@ -239,7 +237,7 @@ pub(crate) struct EventLoop<'t> {
     warn_tx: flume::Sender<String>,
     ui_action_rx: flume::Receiver<UiAction>,
     command_rx: flume::Receiver<CommandEvent>,
-    provider_change_rx: flume::Receiver<ProviderChange>,
+    provider_change_rx: flume::Receiver<ProviderChanged>,
     provider_usage: ProviderUsageCoordinator<flume::Sender<ProviderUsageReply>>,
     next_status_invalidation: u64,
     pending_status_invalidation: Option<ProviderUsageInvalidation>,
@@ -645,7 +643,7 @@ impl<'t> EventLoop<'t> {
             Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Command(command) => self.handle_command(command),
-            Wake::ProviderChanged(change) => self.handle_provider_change(change),
+            Wake::ProviderChanged => self.handle_provider_change(),
             Wake::Internal(event) => self.handle_internal(event),
         }
         Ok(())

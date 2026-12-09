@@ -18,16 +18,13 @@ use makima_providers::{Model, PreparedProvider};
 use makima_storage::id::MakimaId;
 
 use crate::AppSession;
-use crate::agent::ProviderChange;
+use crate::agent::ProviderChanged;
 use crate::agent::pending::PendingProvider;
 use crate::app::shell::ShellEvent;
 use crate::command_runtime::CommandEvent;
 use crate::provider_usage::{ProviderIdentity, ProviderUsageFetchId, ProviderUsageFetchResult};
 
-use super::{
-    ApprovalStep, EventLoop, GLOBAL_WAKE_SOURCES, NewTab, RuntimeTarget, SESSION_WAKE_SOURCES,
-    SessionOpKind, WakeOperation,
-};
+use super::{ApprovalStep, EventLoop, NewTab, RuntimeTarget, SessionOpKind, WakeOperation};
 
 pub(super) enum InternalEvent {
     AgentWoken {
@@ -104,71 +101,130 @@ pub(super) enum Wake {
     Shell(usize, ShellEvent),
     Warn(String),
     Command(CommandEvent),
-    ProviderChanged(ProviderChange),
+    ProviderChanged,
     Internal(InternalEvent),
+}
+
+/// The loop-wide channels, in the order a wake rotates through them.
+#[derive(Clone, Copy)]
+pub(super) enum GlobalSource {
+    Input,
+    Ui,
+    Warn,
+    Command,
+    ProviderChanged,
+    Internal,
+}
+
+impl GlobalSource {
+    const ALL: [Self; 6] = [
+        Self::Input,
+        Self::Ui,
+        Self::Warn,
+        Self::Command,
+        Self::ProviderChanged,
+        Self::Internal,
+    ];
+}
+
+/// The channels every session runtime owns.
+#[derive(Clone, Copy)]
+pub(super) enum SessionSource {
+    Agent,
+    Actor,
+    Shell,
+}
+
+impl SessionSource {
+    const ALL: [Self; 3] = [Self::Agent, Self::Actor, Self::Shell];
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Global(GlobalSource),
+    Session(usize, SessionSource),
 }
 
 impl EventLoop<'_> {
     /// Wait for the next event from any source, or time out so animations
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
-    /// already pending.
+    /// already pending. Sources take turns, starting after the last one that
+    /// woke, so a busy one cannot starve the rest.
     pub(super) fn next_wake(&mut self, timeout: Duration) -> Option<Wake> {
-        let count = GLOBAL_WAKE_SOURCES + SESSION_WAKE_SOURCES * self.sessions.len();
+        let sources = self.wake_sources();
+        let count = sources.len();
         let ready = (0..count).find_map(|offset| {
-            let source = (self.next_wake_source + offset) % count;
-            self.try_wake(source).map(|wake| (source, wake))
+            let turn = (self.next_wake_source + offset) % count;
+            self.try_wake(sources[turn]).map(|wake| (turn, wake))
         });
-        let (source, wake) = match ready {
+        let (turn, wake) = match ready {
             Some(ready) => ready,
             None if timeout.is_zero() => return None,
-            None => smol::block_on(or(async { Some(self.wait_for_wake(count).await) }, async {
-                smol::Timer::after(timeout).await;
-                None
-            }))?,
+            None => smol::block_on(or(
+                async { Some(self.wait_for_wake(&sources).await) },
+                async {
+                    smol::Timer::after(timeout).await;
+                    None
+                },
+            ))?,
         };
-        self.next_wake_source = (source + 1) % count;
+        self.next_wake_source = (turn + 1) % count;
         Some(wake)
     }
 
-    pub(super) fn try_wake(&self, source: usize) -> Option<Wake> {
+    pub(super) fn wake_sources(&self) -> Vec<Source> {
+        let sessions = (0..self.sessions.len())
+            .flat_map(|index| SessionSource::ALL.map(|source| Source::Session(index, source)));
+        GlobalSource::ALL
+            .map(Source::Global)
+            .into_iter()
+            .chain(sessions)
+            .collect()
+    }
+
+    fn try_wake(&self, source: Source) -> Option<Wake> {
         match source {
-            0 => match self.input.receiver().try_recv() {
+            Source::Global(GlobalSource::Input) => match self.input.receiver().try_recv() {
                 Ok(event) => Some(Wake::Input(event)),
                 Err(flume::TryRecvError::Disconnected) => Some(Wake::InputGone),
                 Err(flume::TryRecvError::Empty) => None,
             },
-            1 => self.ui_action_rx.try_recv().ok().map(Wake::Ui),
-            2 => self.warn_rx.try_recv().ok().map(Wake::Warn),
-            3 => self.command_rx.try_recv().ok().map(Wake::Command),
-            4 => self
+            Source::Global(GlobalSource::Ui) => self.ui_action_rx.try_recv().ok().map(Wake::Ui),
+            Source::Global(GlobalSource::Warn) => self.warn_rx.try_recv().ok().map(Wake::Warn),
+            Source::Global(GlobalSource::Command) => {
+                self.command_rx.try_recv().ok().map(Wake::Command)
+            }
+            Source::Global(GlobalSource::ProviderChanged) => self
                 .provider_change_rx
                 .try_recv()
                 .ok()
-                .map(Wake::ProviderChanged),
-            5 => self.internal_rx.try_recv().ok().map(Wake::Internal),
-            _ => {
-                let source = source - GLOBAL_WAKE_SOURCES;
-                let i = source / SESSION_WAKE_SOURCES;
+                .map(|ProviderChanged| Wake::ProviderChanged),
+            Source::Global(GlobalSource::Internal) => {
+                self.internal_rx.try_recv().ok().map(Wake::Internal)
+            }
+            Source::Session(i, source) => {
                 let rt = &self.sessions[i];
-                match source % SESSION_WAKE_SOURCES {
-                    0 => rt
+                match source {
+                    SessionSource::Agent => rt
                         .handles
                         .events
                         .try_next()
                         .map(|SessionEvent::Agent(envelope)| Wake::Agent(i, Box::new(envelope))),
-                    1 => rt
+                    SessionSource::Actor => rt
                         .handles
                         .actor_rx
                         .try_recv()
                         .ok()
                         .map(|ev| Wake::Actor(i, ev)),
-                    _ => rt.shell_rx.try_recv().ok().map(|ev| Wake::Shell(i, ev)),
+                    SessionSource::Shell => {
+                        rt.shell_rx.try_recv().ok().map(|ev| Wake::Shell(i, ev))
+                    }
                 }
             }
         }
     }
 
-    pub(super) async fn wait_for_wake(&self, count: usize) -> (usize, Wake) {
+    pub(super) async fn wait_for_wake(&self, sources: &[Source]) -> (usize, Wake) {
         async fn recv<T>(rx: &flume::Receiver<T>, wake: impl FnOnce(T) -> Wake) -> Wake {
             match rx.recv_async().await {
                 Ok(event) => wake(event),
@@ -177,38 +233,60 @@ impl EventLoop<'_> {
         }
 
         let input = self.input.receiver();
-        let mut sources: Vec<BoxFuture<'_, Wake>> = Vec::with_capacity(count);
-        sources.extend([
-            Box::pin(async {
-                input
-                    .recv_async()
-                    .await
-                    .map_or(Wake::InputGone, Wake::Input)
-            }) as BoxFuture<'_, Wake>,
-            Box::pin(recv(&self.ui_action_rx, Wake::Ui)),
-            Box::pin(recv(&self.warn_rx, Wake::Warn)),
-            Box::pin(recv(&self.command_rx, Wake::Command)),
-            Box::pin(recv(&self.provider_change_rx, Wake::ProviderChanged)),
-            Box::pin(recv(&self.internal_rx, Wake::Internal)),
-        ]);
-        for (i, rt) in self.sessions.iter().enumerate() {
-            let events = &rt.handles.events;
-            sources.push(Box::pin(async move {
-                match events.next().await {
-                    Some(SessionEvent::Agent(envelope)) => Wake::Agent(i, Box::new(envelope)),
-                    None => pending().await,
+        let mut waits: Vec<BoxFuture<'_, Wake>> = sources
+            .iter()
+            .map(|&source| -> BoxFuture<'_, Wake> {
+                match source {
+                    Source::Global(GlobalSource::Input) => Box::pin(async {
+                        input
+                            .recv_async()
+                            .await
+                            .map_or(Wake::InputGone, Wake::Input)
+                    }),
+                    Source::Global(GlobalSource::Ui) => {
+                        Box::pin(recv(&self.ui_action_rx, Wake::Ui))
+                    }
+                    Source::Global(GlobalSource::Warn) => Box::pin(recv(&self.warn_rx, Wake::Warn)),
+                    Source::Global(GlobalSource::Command) => {
+                        Box::pin(recv(&self.command_rx, Wake::Command))
+                    }
+                    Source::Global(GlobalSource::ProviderChanged) => {
+                        Box::pin(recv(&self.provider_change_rx, |ProviderChanged| {
+                            Wake::ProviderChanged
+                        }))
+                    }
+                    Source::Global(GlobalSource::Internal) => {
+                        Box::pin(recv(&self.internal_rx, Wake::Internal))
+                    }
+                    Source::Session(i, SessionSource::Agent) => {
+                        let events = &self.sessions[i].handles.events;
+                        Box::pin(async move {
+                            match events.next().await {
+                                Some(SessionEvent::Agent(envelope)) => {
+                                    Wake::Agent(i, Box::new(envelope))
+                                }
+                                None => pending().await,
+                            }
+                        })
+                    }
+                    Source::Session(i, SessionSource::Actor) => {
+                        Box::pin(recv(&self.sessions[i].handles.actor_rx, move |ev| {
+                            Wake::Actor(i, ev)
+                        }))
+                    }
+                    Source::Session(i, SessionSource::Shell) => {
+                        Box::pin(recv(&self.sessions[i].shell_rx, move |ev| {
+                            Wake::Shell(i, ev)
+                        }))
+                    }
                 }
-            }));
-            sources.push(Box::pin(recv(&rt.handles.actor_rx, move |ev| {
-                Wake::Actor(i, ev)
-            })));
-            sources.push(Box::pin(recv(&rt.shell_rx, move |ev| Wake::Shell(i, ev))));
-        }
+            })
+            .collect();
         poll_fn(|cx| {
-            for offset in 0..count {
-                let i = (self.next_wake_source + offset) % count;
-                if let Poll::Ready(wake) = sources[i].as_mut().poll(cx) {
-                    return Poll::Ready((i, wake));
+            for offset in 0..waits.len() {
+                let turn = (self.next_wake_source + offset) % waits.len();
+                if let Poll::Ready(wake) = waits[turn].as_mut().poll(cx) {
+                    return Poll::Ready((turn, wake));
                 }
             }
             Poll::Pending
