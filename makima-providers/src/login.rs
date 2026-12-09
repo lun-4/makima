@@ -6,9 +6,9 @@ use std::sync::Arc;
 use futures::future::join_all;
 use makima_config::ModelPolicy;
 use makima_config::providers::ProvidersConfig;
-use makima_storage::StateDir;
 use makima_storage::auth::{delete_credentials, load_credentials, save_credentials};
 use makima_storage::defaults::DefaultsStore;
+use makima_storage::{StateDir, StorageError};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -240,8 +240,12 @@ pub async fn drive_login(
     }
     .filter(|spec| policy.allows(spec));
     if let Some(spec) = &model {
-        // The store logs and reports a failed write; the login itself stands.
-        let _ = DefaultsStore::shared(storage).save(Some(spec), None);
+        match DefaultsStore::shared(storage).save(Some(spec), None) {
+            Ok(()) | Err(StorageError::LockBusy(_)) => {}
+            Err(error) => {
+                warn!(provider = %id, model = %spec, error = %error, "login default model not saved")
+            }
+        }
     }
     rollback.disarm();
     Ok(LoginOutcome {
