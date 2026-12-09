@@ -31,13 +31,13 @@ pub(crate) use self::plugins::{
     LoadingPlugin, loading_plugin_generation, loading_plugin_is, require_plugin_load,
 };
 pub(crate) use self::request::{Lane, Request, RequestLanes, RequestTx, SplashFrameRequest};
-pub use self::task::current_managed_turn;
 pub(crate) use self::task::{
     DelegatedTool, TaskCell, TaskHandle, TaskScope, active_task, active_task_id, bind_plugin_owner,
-    command_depth, command_invocation, current_plugin, delegated_tool, deny_delegated_registration,
-    enqueue_async_task, enqueue_callback, event_depth, in_delegated_tool, job_task_id, lock_cell,
-    pinned_target, register_cancel_hook, register_defer_close, register_defer_close_while,
-    same_invocation, validate_plugin_effect, with_jobs, with_task_bufs,
+    command_depth, command_invocation, current_managed_turn, current_plugin, delegated_tool,
+    deny_delegated_registration, enqueue_async_task, enqueue_callback, event_depth,
+    in_delegated_tool, job_task_id, lock_cell, pinned_target, register_cancel_hook,
+    register_defer_close, register_defer_close_while, same_invocation, validate_plugin_effect,
+    with_jobs, with_task_bufs,
 };
 pub(crate) use self::tool_call::strip_traceback;
 pub(crate) use self::worker::{LuaThread, SpawnConfig, spawn};
@@ -72,7 +72,7 @@ pub(crate) fn next_command_generation() -> u64 {
 /// How long a doomed task may run without yielding before the watchdog
 /// kills it. Cleanup runs with the interrupt already armed; every yield
 /// renews the budget, while a loop that never yields dies within one grace.
-pub const KILL_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const KILL_GRACE: Duration = Duration::from_millis(500);
 pub(crate) const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 /// Upper bound for `makima.timer.set` seconds values: `f64::MAX` seconds
 /// would panic in `Duration::from_secs_f64`.

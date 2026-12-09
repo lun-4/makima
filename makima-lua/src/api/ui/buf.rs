@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use makima_agent::types::InlineStyle;
@@ -12,8 +11,7 @@ use crate::runtime::{TaskHandle, lock_cell};
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
 pub(crate) struct BufferStore {
-    buffers: HashMap<u32, Arc<SharedBuf>>,
-    next_id: u32,
+    buffers: Vec<Arc<SharedBuf>>,
     live_buf: Option<Arc<SharedBuf>>,
     slots: Vec<HandlerSlot>,
 }
@@ -45,8 +43,7 @@ fn track_slot(lua: &Lua, slot: HandlerSlot) {
 impl BufferStore {
     pub fn new() -> Self {
         Self {
-            buffers: HashMap::new(),
-            next_id: 1,
+            buffers: Vec::new(),
             live_buf: None,
             slots: Vec::new(),
         }
@@ -54,10 +51,8 @@ impl BufferStore {
 
     pub fn create(&mut self) -> BufHandle {
         let buf = Arc::new(SharedBuf::new());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.buffers.insert(id, Arc::clone(&buf));
-        BufHandle { id, buf }
+        self.buffers.push(Arc::clone(&buf));
+        BufHandle { buf }
     }
 
     pub fn create_live(&mut self) -> BufHandle {
@@ -90,8 +85,6 @@ impl BufferStore {
 /// `on_live_buf`) routes clicks to the one handler the owner registered.
 #[derive(Clone)]
 pub(crate) struct BufHandle {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub id: u32,
     pub buf: Arc<SharedBuf>,
 }
 
@@ -100,7 +93,7 @@ impl BufHandle {
     /// delivered through `on_live_buf`. Clicks still reach the owner's
     /// handler.
     pub(crate) fn foreign(buf: Arc<SharedBuf>) -> Self {
-        Self { id: 0, buf }
+        Self { buf }
     }
 
     pub(crate) fn click_fn(&self) -> Option<Function> {
@@ -495,20 +488,11 @@ mod tests {
     #[test]
     fn clear_frees_all_buffers() {
         let mut store = BufferStore::new();
-        let a = store.create().id;
-        let b = store.create().id;
+        let a = store.create();
+        let b = store.create();
         store.clear();
-        assert!(!store.buffers.contains_key(&a));
-        assert!(!store.buffers.contains_key(&b));
-    }
-
-    #[test]
-    fn clear_does_not_reset_next_id() {
-        let mut store = BufferStore::new();
-        store.create();
-        store.create();
-        store.clear();
-        assert_eq!(store.create().id, 3);
+        assert_eq!(Arc::strong_count(&a.buf), 1);
+        assert_eq!(Arc::strong_count(&b.buf), 1);
     }
 
     #[test_case("#ff0000", Some((255, 0, 0))   ; "red")]
@@ -635,12 +619,8 @@ mod tests {
     #[test]
     fn buf_handle_line_and_len_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -653,8 +633,7 @@ mod tests {
         let len: usize = lua.load("return buf:len()").eval().unwrap();
         assert_eq!(len, 2);
 
-        let store = lua.app_data_ref::<BufferStore>().unwrap();
-        assert_eq!(store.buffers[&id].len(), 2);
+        assert_eq!(buf.len(), 2);
     }
 
     #[test]
@@ -676,12 +655,8 @@ mod tests {
     #[test]
     fn buf_handle_line_with_inline_style_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -690,8 +665,7 @@ mod tests {
             .exec()
             .unwrap();
 
-        let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-        let snap = store.buffers.remove(&id).unwrap().take();
+        let snap = buf.take();
         assert_eq!(snap.lines.len(), 1);
         assert_eq!(snap.lines[0].spans[0].text, "ERROR");
         match &snap.lines[0].spans[0].style {
@@ -708,7 +682,7 @@ mod tests {
         let mut store = BufferStore::new();
         let handle1 = store.create_live();
         let handle2 = store.create_live();
-        assert_ne!(handle1.id, handle2.id);
+        assert!(!Arc::ptr_eq(&handle1.buf, &handle2.buf));
         handle1.buf.append(SnapshotLine { spans: vec![] });
         let live = store.live_buf().unwrap();
         assert_eq!(live.len(), 1);
@@ -733,7 +707,7 @@ mod tests {
                 style: SpanStyle::Default,
             }],
         });
-        assert_eq!(store.buffers[&handle.id].len(), 1);
+        assert_eq!(handle.buf.len(), 1);
         assert_eq!(store.live_buf().unwrap().len(), 1);
     }
 

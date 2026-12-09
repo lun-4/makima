@@ -32,10 +32,11 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_lua::test_support::UNKNOWN_STRATEGY_ERROR;
 use makima_lua::test_support::spawn_host;
 use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD, PluginHostTestExt, bounded_at};
 use makima_lua::{
-    PluginHost, UNKNOWN_STRATEGY_ERROR, UiAction,
+    PluginHost, UiAction,
     agent_errors::AgentApiError,
     orchestration::{
         AgentOrchestration, ConfigMutationReserver, OrchestrationServices, TrustedTarget,
@@ -5182,7 +5183,7 @@ fn public_output_schema_exhaustion_falls_back_bounded(invalid: bool) {
 #[test]
 fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
     smol::block_on(async {
-        const CALLBACKS: usize = makima_lua::MAX_INFLIGHT_TOOLS;
+        const CALLBACKS: usize = makima_lua::test_support::MAX_INFLIGHT_TOOLS;
         const TOOL: &str = "pr5_saturation_child_tool";
         let fixture = Fixture::start("pr5_saturation_root", "");
         assert_eq!(

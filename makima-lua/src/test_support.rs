@@ -57,7 +57,9 @@ pub const TEST_STATE_DIR: &str = "/makima-test-state";
 pub const HANG_GUARD: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
 pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+pub use crate::runtime::{COMMAND_HANDLER_UNAVAILABLE, MAX_INFLIGHT_TOOLS};
 
 /// Awaits {future}, failing the test if it outlives [`HANG_GUARD`].
 pub async fn bounded<T>(future: impl Future<Output = T>) -> T {

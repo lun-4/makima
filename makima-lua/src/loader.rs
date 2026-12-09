@@ -41,11 +41,9 @@ use std::sync::Mutex;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
 const PROJECT_INIT_OWNER: &str = "makima_init.project";
-#[allow(dead_code)]
-pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
-pub const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
+const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
      tool of the same name, together with any \"always allow\" you saved";
-pub const TRUST_SCOPE_WARNING: &str =
+const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
 
 /// How far user `init.lua` may reach. An untrusted project stops at the global

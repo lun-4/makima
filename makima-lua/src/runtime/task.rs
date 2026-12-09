@@ -668,7 +668,7 @@ impl<F: Future> Future for ScopedFuture<F> {
     }
 }
 
-pub fn current_managed_turn(lua: &Lua) -> Option<CurrentManagedTurn> {
+pub(crate) fn current_managed_turn(lua: &Lua) -> Option<CurrentManagedTurn> {
     let handle = lua.app_data_ref::<TaskHandle>()?;
     let cell = lock_cell(&handle);
     cell.scope_alive

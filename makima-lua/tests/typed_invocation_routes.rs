@@ -172,7 +172,7 @@ fn queued_execute_command_rejects_retired_generation_before_worker_consumes_it()
     assert!(matches!(
         smol::block_on(old_outcome),
         InputDispatch::Dispatched(CommandOutcome::Failed(CommandError::Producer(error)))
-            if error.as_ref() == makima_lua::COMMAND_HANDLER_UNAVAILABLE
+            if error.as_ref() == makima_lua::test_support::COMMAND_HANDLER_UNAVAILABLE
     ));
 
     assert!(matches!(
