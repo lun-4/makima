@@ -1,0 +1,310 @@
+use super::{
+    InflightGate, LiveCtx, LuaRuntime, PluginMap, RESTORE_ASYNC_DEADLINE, RESTORE_ITEM_TIMEOUT,
+    RESTORE_SPAWN_ROUNDS, TaskCell, TaskScope, compute_header, covered, lock_cell,
+    resolve_root_buf, run_work_fn,
+};
+use crate::api::ui::buf::BufHandle;
+use crate::api::util::convert::json_to_lua;
+use crate::api::util::ctx::LuaCtx;
+use makima_agent::BufferSnapshot;
+use makima_agent::cancel::CancelToken;
+use mlua::{Function, Lua, Value as LuaValue};
+use serde_json::Value;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+pub struct RestoreItem {
+    pub tool: Arc<str>,
+    pub tool_use_id: String,
+    pub output: String,
+    pub input: Value,
+    pub is_error: bool,
+    pub tool_output_lines: makima_config::ToolOutputLines,
+    /// Lets the UI discard snapshots from a stale theme.
+    pub theme_gen: Option<u64>,
+    /// Buf rows the user clicked since the tool completed, replayed in
+    /// order after restore so the tool's own toggle logic reproduces the
+    /// expansion state (each row was measured against the layout the
+    /// previous replays produce).
+    pub clicks: Vec<usize>,
+    /// Structured state the tool persisted alongside its output.
+    pub state: Option<Value>,
+    pub state_target: Option<makima_agent::AgentRef>,
+}
+
+pub(crate) struct ClickFallback {
+    pub item: RestoreItem,
+    pub event_tx: makima_agent::EventSender,
+}
+
+pub(crate) struct RestoreReply {
+    pub body: Option<BufferSnapshot>,
+    pub header: Option<BufferSnapshot>,
+}
+
+/// The UI restores tool bodies from these events; a send can only fail when
+/// the receiver is gone, but that still loses the snapshot, so it gets a log.
+pub(crate) fn send_render_event(
+    event_tx: &makima_agent::EventSender,
+    tool_id: &str,
+    what: &str,
+    event: makima_agent::AgentEvent,
+) {
+    if event_tx.send(event).is_err() {
+        tracing::warn!(tool_id, what, "tool render event dropped: channel closed");
+    }
+}
+
+impl RestoreReply {
+    pub(crate) fn emit(
+        self,
+        tool_use_id: &str,
+        theme_gen: Option<u64>,
+        event_tx: &makima_agent::EventSender,
+    ) {
+        if let Some(snapshot) = self.body {
+            send_render_event(
+                event_tx,
+                tool_use_id,
+                "body_snapshot",
+                makima_agent::AgentEvent::ToolSnapshot {
+                    id: tool_use_id.to_owned(),
+                    snapshot,
+                    theme_gen,
+                },
+            );
+        }
+        if let Some(snapshot) = self.header {
+            send_render_event(
+                event_tx,
+                tool_use_id,
+                "header_snapshot",
+                makima_agent::AgentEvent::ToolHeaderSnapshot {
+                    id: tool_use_id.to_owned(),
+                    snapshot,
+                    theme_gen,
+                },
+            );
+        }
+    }
+}
+
+/// Restore items run as spawned tasks, so queue order no longer says when a
+/// batch is done: the App sends its `restoring` flag after the items, and the
+/// flag may only clear once every in-flight item has finished (it drives the
+/// restore spinner).
+#[derive(Default)]
+pub(super) struct RestoreTracker {
+    pub(super) inflight: Cell<usize>,
+    pub(super) flags: RefCell<Vec<Arc<AtomicBool>>>,
+}
+
+impl RestoreTracker {
+    /// Flags are global across sessions on purpose: any batch reaching idle
+    /// releases every registered spinner flag.
+    pub(super) fn release_if_idle(&self) {
+        if self.inflight.get() == 0 {
+            for flag in self.flags.borrow_mut().drain(..) {
+                flag.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn finish(&self) {
+        self.inflight.set(self.inflight.get().saturating_sub(1));
+        self.release_if_idle();
+    }
+
+    pub(super) fn complete(&self, flag: Arc<AtomicBool>) {
+        self.flags.borrow_mut().push(flag);
+        self.release_if_idle();
+    }
+
+    /// Counts one in-flight item until the guard drops, so an early return
+    /// (or future refactor) inside a restore task can't strand the spinner.
+    pub(super) fn track(self: &Rc<Self>) -> RestoreGuard {
+        self.inflight.set(self.inflight.get() + 1);
+        RestoreGuard(Rc::clone(self))
+    }
+}
+
+pub(super) struct RestoreGuard(pub(super) Rc<RestoreTracker>);
+
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+pub(super) async fn restore_item(
+    lua: &Lua,
+    plugins: &PluginMap,
+    item: RestoreItem,
+) -> Option<RestoreReply> {
+    let (func, plugin_name) = {
+        let plugins = plugins.borrow();
+        let (pname, tk) = plugins.iter().find_map(|(pname, owner)| {
+            owner.tools.get(&*item.tool).map(|tk| (pname.clone(), tk))
+        })?;
+        let key = tk.restore.as_ref()?;
+        (lua.registry_value::<Function>(key).ok()?, pname)
+    };
+    let input_lua = json_to_lua(lua, &item.input).ok()?;
+
+    let (dummy_tx, _) = flume::unbounded();
+    let cell = TaskCell::new(
+        CancelToken::none(),
+        Some(Instant::now() + RESTORE_ITEM_TIMEOUT),
+        Some(LiveCtx {
+            event_tx: makima_agent::EventSender::new(dummy_tx),
+            tool_use_id: item.tool_use_id.clone(),
+        }),
+    );
+
+    let scope = TaskScope::new(lua, cell);
+    let mut ctx = LuaCtx::restore(item.tool_output_lines, item.state, item.state_target);
+    ctx.bind_origin(scope.handle());
+    let ctx = lua.create_userdata(ctx).ok()?;
+    let inner = func.call_async::<LuaValue>((input_lua, &*item.output, item.is_error, ctx));
+    lock_cell(scope.handle()).inline_spawn = Some(Vec::new());
+    let ret = scope
+        .scope_future(inner)
+        .await
+        .inspect_err(|e| tracing::warn!(tool = &*item.tool, error = %e, "restore callback failed"))
+        .ok()?;
+    run_inline_tasks(lua, &scope).await;
+
+    if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
+        lock_cell(scope.handle()).root_buf = Some(buf);
+    }
+
+    if !item.clicks.is_empty()
+        && let Some(root) = resolve_root_buf(scope.handle())
+        && let Some(func) = crate::api::ui::buf::click_fn(&root)
+    {
+        for &row in &item.clicks {
+            let Ok(data) = lua.create_table() else {
+                break;
+            };
+            let _ = data.set("row", row);
+            if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
+                break;
+            }
+            run_inline_tasks(lua, &scope).await;
+        }
+    }
+
+    drop(scope);
+
+    let mut reply = extract_restore_reply(&ret)?;
+    if reply.header.is_none() {
+        reply.header = Some(
+            compute_header(lua, plugins, &plugin_name, &item.tool, item.input)
+                .await
+                .into_snapshot(),
+        );
+    }
+    Some(reply)
+}
+
+/// Runs `makima.async.run` tasks queued during restore inline, so their
+/// buf mutations land before the snapshot is extracted. Tasks may queue
+/// more tasks, hence the rounds.
+pub(super) async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
+    for _ in 0..RESTORE_SPAWN_ROUNDS {
+        let tasks = {
+            let mut cell = lock_cell(scope.handle());
+            match cell.inline_spawn.as_mut() {
+                Some(queue) if !queue.is_empty() => std::mem::take(queue),
+                _ => return,
+            }
+        };
+        for task in tasks {
+            if !task.cancel.is_cancelled() {
+                // Its own cell: the window is per task, not the restore
+                // scope's, and only `until_abandoned` reads it.
+                let handle = TaskCell::new(
+                    task.cancel.clone(),
+                    Some(Instant::now() + RESTORE_ASYNC_DEADLINE),
+                    None,
+                )
+                .into_handle();
+                if let Err(e) = scope
+                    .scope_future(run_work_fn(lua, &task.work_fn, &handle, &task.call))
+                    .await
+                {
+                    tracing::debug!(error = %e, "restore inline async task failed");
+                }
+            }
+            lua.remove_registry_value(task.work_fn).ok();
+        }
+    }
+}
+
+/// Spawns one restore item as a gated task. The restore supersedes any
+/// warm click handle, so evict it first: a later click must not resurface
+/// the stale view.
+pub(super) fn spawn_restore(
+    ex: &Rc<smol::LocalExecutor<'_>>,
+    gate: &Rc<InflightGate>,
+    restores: &Rc<RestoreTracker>,
+    rt: &LuaRuntime,
+    item: RestoreItem,
+    event_tx: makima_agent::EventSender,
+) {
+    rt.evict_warm(&item.tool_use_id);
+    let tracker = restores.track();
+    let lua = rt.lua.clone();
+    let plugins = Rc::clone(&rt.plugins);
+    let g = Rc::clone(gate);
+    ex.spawn(async move {
+        let _tracker = tracker;
+        // Acquired before the timeout race starts, so the per-item deadline
+        // measures the item's own run, not time queued behind the whole batch.
+        let slot = Some(g.acquire().await);
+        let id = item.tool_use_id.clone();
+        let theme_gen = item.theme_gen;
+        let tool = Arc::clone(&item.tool);
+        let res = covered(
+            slot,
+            futures_lite::future::race(restore_item(&lua, &plugins, item), async {
+                smol::Timer::after(RESTORE_ITEM_TIMEOUT).await;
+                tracing::warn!(tool = &*tool, "restore item timed out");
+                None
+            }),
+        )
+        .await;
+        if let Some(reply) = res {
+            reply.emit(&id, theme_gen, &event_tx);
+        }
+    })
+    .detach();
+}
+
+pub(super) fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
+    let (body, header) = match ret {
+        LuaValue::UserData(ud) => {
+            let h = ud.borrow::<BufHandle>().ok()?;
+            (Some(h.buf.take()), None)
+        }
+        LuaValue::Table(t) => {
+            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
+                let ud = v.as_userdata()?;
+                let h = ud.borrow::<BufHandle>().ok()?;
+                Some(h.buf.take())
+            });
+            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
+                let ud = v.as_userdata()?;
+                let h = ud.borrow::<BufHandle>().ok()?;
+                Some(h.buf.take())
+            });
+            (body, header)
+        }
+        _ => return None,
+    };
+    Some(RestoreReply { body, header })
+}
