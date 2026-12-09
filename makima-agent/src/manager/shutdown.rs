@@ -1,5 +1,5 @@
 use super::manager_error::ManagerError;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
 use super::types::{AgentIncarnation, AgentResidency, GraphLifecycle, ShutdownReport};
 use super::work::WorkLedger;
@@ -180,7 +180,7 @@ impl AgentManagerHandle {
             drop(state);
             (actor, cut, descendants)
         };
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.0.checkpoints.hit(ManagerCheckpoint::DescendantCut);
         actor.settle_turn_cancel(cut, reason);
         for (descendant, close) in descendants {
@@ -230,7 +230,7 @@ impl AgentManagerHandle {
             drop(state);
             (actor, cut, descendants)
         };
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.0.checkpoints.hit(ManagerCheckpoint::DescendantCut);
         actor.settle_correlation_cancel(cut, correlation, reason);
         for (descendant, close) in descendants {
@@ -388,7 +388,7 @@ impl AgentManagerHandle {
         };
         drop(publication);
         drop(completion);
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.0.checkpoints.hit(ManagerCheckpoint::ShutdownCut);
         for (actor, cut) in actors {
             actor.settle_close(cut);

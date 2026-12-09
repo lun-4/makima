@@ -66,7 +66,7 @@ pub mod rewind;
 pub mod shell;
 mod subagents;
 pub mod template;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 pub mod test_util;
 pub mod tools;
 pub mod turn_result;

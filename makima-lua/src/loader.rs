@@ -20,7 +20,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
 use crate::api::util::picker::PickerEvent;
@@ -36,7 +36,7 @@ use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::prompt::ResolvedSlots;
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 use std::sync::Mutex;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -707,7 +707,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
-            #[cfg(feature = "test-support")]
+            #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
     }
@@ -748,7 +748,7 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
-    #[cfg(feature = "test-support")]
+    #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }
 

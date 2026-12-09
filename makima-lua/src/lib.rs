@@ -45,5 +45,5 @@ pub use api::completion::{
 };
 pub use api::net::set_allowed_private_hosts;
 
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 pub mod test_support;

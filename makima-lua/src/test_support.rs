@@ -1,5 +1,5 @@
-//! The test-only surface of the plugin host, behind the `test-support`
-//! feature: booting a disk-free host, fakes for what a host talks to, and the
+//! The test-only surface of the plugin host, compiled into debug builds
+//! only: booting a disk-free host, fakes for what a host talks to, and the
 //! worker round-trips tests synchronise on instead of sleeping.
 
 use std::collections::HashMap;

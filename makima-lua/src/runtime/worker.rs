@@ -58,7 +58,7 @@ const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
 
 pub(crate) struct LuaThread {
     pub lanes: RequestLanes,
-    #[cfg(feature = "test-support")]
+    #[cfg(debug_assertions)]
     pub command_generations: Arc<Mutex<CommandGenerationMap>>,
     pub join: Option<JoinHandle<()>>,
     pub shutdown: Arc<AtomicBool>,
@@ -516,7 +516,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 entries.into_values().flat_map(CommandEntry::into_keys),
                             );
                         }
-                        #[cfg(feature = "test-support")]
+                        #[cfg(debug_assertions)]
                         Request::Test(hook) => {
                             let drained = async {
                                 mutable_gate.drain().await;
@@ -1125,7 +1125,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
 
     Ok(LuaThread {
         lanes,
-        #[cfg(feature = "test-support")]
+        #[cfg(debug_assertions)]
         command_generations,
         join: Some(handle),
         shutdown,

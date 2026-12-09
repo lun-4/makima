@@ -50,14 +50,14 @@ open = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
-makima-providers = { workspace = true, features = ["test-util"] }
-makima-agent = { workspace = true, features = ["test-util"] }
-makima-config = { workspace = true, features = ["test-util"] }
-makima-lua = { workspace = true, features = ["test-support"] }
-makima-storage = { workspace = true, features = ["test-util"] }
 test-case = { workspace = true }
 tempfile = { workspace = true }
 criterion = { workspace = true }
+
+# `cargo bench` would otherwise build the unit tests in the bench profile,
+# where the debug_assertions-gated test helpers do not exist.
+[lib]
+bench = false
 
 [[bench]]
 name = "splash"

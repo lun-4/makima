@@ -1,6 +1,6 @@
 use super::managed::{PermitSuspensionGuard, PromptWaitInner};
 use super::manager_error::ManagerError;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
 use super::types::{
     AgentMetadata, AgentRef, AgentResidency, CurrentManagedTurn, GraphLifecycle,
@@ -670,7 +670,7 @@ impl AgentManagerHandle {
             });
         }
         drop(graph);
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.0
             .checkpoints
             .hit(ManagerCheckpoint::PromptWaitRegistration);
@@ -978,7 +978,7 @@ impl AgentManagerHandle {
                 if std::mem::take(&mut graph.nodes.get_mut(&agent_id).unwrap().cancel_on_commit) {
                     drop(graph);
                     actor.cancel_existing();
-                    #[cfg(any(test, feature = "test-util"))]
+                    #[cfg(debug_assertions)]
                     self.0.checkpoints.hit(ManagerCheckpoint::Commit);
                     continue;
                 }

@@ -8,9 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 autotests = false
 
-[features]
-test-support = ["dep:globset"]
-
 [dependencies]
 makima-domain = { workspace = true }
 arc-swap = { workspace = true }
@@ -41,7 +38,7 @@ smol = { workspace = true }
 strum = { workspace = true }
 event-listener = { workspace = true }
 flume = { workspace = true }
-globset = { workspace = true, optional = true }
+globset = { workspace = true }
 futures = { workspace = true }
 futures-lite = { workspace = true }
 pin-project-lite = { workspace = true }
@@ -97,14 +94,9 @@ tree-sitter-make = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
-makima-storage = { workspace = true, features = ["test-util"] }
-makima-providers = { workspace = true, features = ["test-util"] }
-makima-config = { workspace = true, features = ["test-util"] }
-makima-lua = { path = ".", features = ["test-support"] }
 base64 = { workspace = true }
 criterion = { workspace = true }
 image = { workspace = true }
-makima-agent = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -112,6 +104,11 @@ tracing-subscriber = { workspace = true }
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# `cargo bench` would otherwise build the unit tests in the bench profile,
+# where the debug_assertions-gated test helpers do not exist.
+[lib]
+bench = false
 
 [[bench]]
 name = "luau_perf"

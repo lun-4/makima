@@ -83,7 +83,7 @@ impl ActorQueue {
             .any(Self::runs_during_input_hold)
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub(super) fn unheld_len(&self) -> usize {
         self.items
             .lock_unpoisoned()

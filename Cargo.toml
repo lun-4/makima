@@ -45,11 +45,6 @@ event-listener = { workspace = true }
 open = { workspace = true }
 
 [dev-dependencies]
-makima-agent = { workspace = true, features = ["test-util"] }
-makima-providers = { workspace = true, features = ["test-util"] }
-makima-storage = { workspace = true, features = ["test-util"] }
-makima-config = { workspace = true, features = ["test-util"] }
-makima-lua = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }

@@ -31,7 +31,9 @@ use std::time::{Duration, Instant};
 
 use common::spawn_watchdog;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use makima_lua::test_support::{InMemoryFs, spawn_host_with_fs_and_opts_for_tests};
+use makima_agent::tools::ToolRegistry;
+use makima_config::PluginsConfig;
+use makima_lua::PluginHost;
 use mlua::{Compiler, Function, Lua, MultiValue, Table};
 
 const W: u16 = 200;
@@ -229,12 +231,14 @@ fn pull_roundtrip(c: &mut Criterion) {
             serde_json::Value::String(name.to_string()),
         );
         opts.insert("splashes".to_string(), plugin_opts);
-        let (handle, _guard) = spawn_host_with_fs_and_opts_for_tests(
-            &["splashes_default", "splashes"],
-            Arc::new(InMemoryFs::new()),
-            None,
+        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        host.load_builtins(&PluginsConfig {
+            enabled: true,
+            names: vec!["splashes_default".to_string(), "splashes".to_string()],
             opts,
-        );
+        })
+        .unwrap();
+        let handle = host.event_handle();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if handle.splash_frame(W, H, 1.0, 1.0).is_some() {

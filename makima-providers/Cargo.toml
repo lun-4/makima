@@ -3,9 +3,6 @@ name = "makima-providers"
 version.workspace = true
 edition.workspace = true
 
-[features]
-test-util = []
-
 [dependencies]
 makima-domain = { workspace = true }
 serde = { workspace = true }

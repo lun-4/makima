@@ -372,7 +372,7 @@ impl CompactionInvocation {
 
     /// [`Self::invalidate`] without firing the cancel token, so a strategy
     /// keeps running and can observe what its ctx now raises.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn invalidate_for_test(&self) {
         self.invalidate();
     }

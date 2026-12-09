@@ -3162,7 +3162,6 @@ dependencies = [
  "makima-domain",
  "makima-highlight",
  "makima-interpreter",
- "makima-lua",
  "makima-lua-macro",
  "makima-markdown",
  "makima-match",

@@ -2950,14 +2950,14 @@ where
         }
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn save(&mut self, dir: &StateDir) -> Result<(), SessionError> {
         let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
         self.save_to(&sessions_dir)
     }
 
     /// Writes a complete fixture. Runtime persistence uses the agent's session writer.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn save_to(&mut self, dir: &Path) -> Result<(), SessionError> {
         fs::create_dir_all(dir).map_err(StorageError::from)?;
         let mut bytes = Vec::new();

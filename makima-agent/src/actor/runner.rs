@@ -165,13 +165,13 @@ impl Runner {
             // Compacts retire no turn, so they record their
             // settlement here once they finish; turns record theirs on retire.
             let settles = work.identity();
-            #[cfg(any(test, feature = "test-util"))]
+            #[cfg(debug_assertions)]
             self.inner
                 .checkpoints
                 .hit_async(super::ActorCheckpoint::AfterPop)
                 .await;
             let completion = self.process(work, cancellation_generation).await;
-            #[cfg(any(test, feature = "test-util"))]
+            #[cfg(debug_assertions)]
             self.inner
                 .checkpoints
                 .hit_async(super::ActorCheckpoint::AfterWorkExecution)
@@ -194,7 +194,7 @@ impl Runner {
             state.runner_busy = false;
             state.lifecycle != ActorLifecycle::Open && state.pending_publications == 0
         };
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.inner
             .checkpoints
             .hit_async(super::ActorCheckpoint::Drained)

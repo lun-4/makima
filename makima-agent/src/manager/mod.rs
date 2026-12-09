@@ -13,13 +13,13 @@ mod report_restart_tests;
 mod restore_tests;
 #[cfg(test)]
 mod result_tests;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 mod test_support;
 #[cfg(test)]
 mod tests;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use crate::test_util::Checkpoints;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 pub use test_support::ManagerCheckpoint;
 mod activation;
 mod managed;
@@ -460,7 +460,7 @@ pub(crate) struct ManagerInner {
     shutdown: AtomicBool,
     shutdown_started: Event,
     reaped: Event,
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     checkpoints: Checkpoints<ManagerCheckpoint>,
 }
 
@@ -524,7 +524,7 @@ impl AgentManagerHandle {
             shutdown: AtomicBool::new(false),
             shutdown_started: Event::new(),
             reaped: Event::new(),
-            #[cfg(any(test, feature = "test-util"))]
+            #[cfg(debug_assertions)]
             checkpoints: Checkpoints::default(),
         })))
     }
