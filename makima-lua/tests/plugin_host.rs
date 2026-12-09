@@ -34,7 +34,7 @@ use makima_config::{
     PluginsConfig, ProjectConfig, ToolKey, ToolOutputLines,
 };
 use makima_lua::agent_errors::AgentApiError;
-use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command};
+use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
 use makima_lua::{
     MAX_INFLIGHT_TOOLS, PluginError, PluginHost, RESERVED_STRATEGY_ERROR, SessionRequest, UiAction,
     WARM_TOOL_CAP, WinCommand, WinEvent,
@@ -1848,17 +1848,18 @@ fn async_job_callback_error_surfaces() {
     assert!(err.contains("callback exploded"), "got: {err}");
 }
 
-/// Runs `tool`, whose handler parks on `jobstart("sleep 30")` until a
-/// click lands, while this thread keeps re-sending clicks until it
-/// finishes. Clicks are fire-and-forget, so the loop self-corrects: only a
-/// click delivered while the handler is registered can finish the tool.
-fn click_until_finished(
+/// Flashed by a click test's handler once its click handler is wired.
+const CLICK_ARMED: &str = "click armed";
+
+/// Runs `tool`, whose handler flashes [`CLICK_ARMED`] once its click handler
+/// is wired and then parks on `jobstart("sleep 30")`, and clicks it once.
+fn click_when_armed(
     host: &PluginHost,
     reg: &ToolRegistry,
     tool: &str,
     click_id: &'static str,
 ) -> String {
-    let eh = host.event_handle();
+    let actions = host.ui_action_rx();
     let entry = reg.get(tool).expect("tool registered");
     let inv = entry.tool.parse(&serde_json::json!({})).expect("parse");
     let worker = std::thread::spawn(move || {
@@ -1869,13 +1870,16 @@ fn click_until_finished(
         );
         smol::block_on(inv.execute(&ctx)).output
     });
-    for _ in 0..500 {
-        if worker.is_finished() {
-            break;
+    loop {
+        match actions
+            .recv_timeout(HANG_GUARD)
+            .expect("handler never armed")
+        {
+            UiAction::Flash(message) if message == CLICK_ARMED => break,
+            _ => {}
         }
-        eh.request_click(click_id.to_owned(), 0);
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    host.event_handle().request_click(click_id.to_owned(), 0);
     let out = worker.join().expect("worker thread").expect("tool output");
     match out {
         makima_agent::ToolOutput::Plain(s) => s.text,
@@ -1901,12 +1905,13 @@ fn live_click_reaches_running_tool() {
                     ctx:finish("{CLICKED_MSG}")
                 end)
                 makima.fn.jobstart("sleep 30", {{}})
+                makima.ui.flash("{CLICK_ARMED}")
             end
         }})"#,
     );
     host.load_source("live_click", &src).unwrap();
     assert_eq!(
-        click_until_finished(&host, &reg, "live_click", LIVE_CLICK_ID),
+        click_when_armed(&host, &reg, "live_click", LIVE_CLICK_ID),
         CLICKED_MSG
     );
 }
@@ -1933,12 +1938,13 @@ fn live_click_routes_to_root_buf_among_many() {
                 root:on("click", function() ctx:finish("{ROOT_MSG}") end)
                 ctx:live_buf(root)
                 makima.fn.jobstart("sleep 30", {{}})
+                makima.ui.flash("{CLICK_ARMED}")
             end
         }})"#,
     );
     host.load_source("root_click", &src).unwrap();
     assert_eq!(
-        click_until_finished(&host, &reg, "root_click", ROOT_CLICK_ID),
+        click_when_armed(&host, &reg, "root_click", ROOT_CLICK_ID),
         ROOT_MSG
     );
 }
@@ -2423,7 +2429,10 @@ makima.api.register_tool({{
         local id = makima.fn.jobstart("sleep 0.1; printf plugin-output; exit 7", {{
             owner = "plugin",
             on_stdout = function(_, line) output = line end,
-            on_exit = function(_, code) exit_code = tostring(code) end,
+            on_exit = function(_, code)
+                exit_code = tostring(code)
+                makima.ui.flash(output .. "/" .. exit_code)
+            end,
         }})
         return makima.fn.jobwait(id, 1) == nil and "started" or "did not time out"
     end,
@@ -2440,23 +2449,20 @@ makima.api.register_tool({{
 "#
     );
     host.load_source("plugin_job", &src).unwrap();
+    let actions = host.ui_action_rx();
     assert_eq!(
         exec_tool(&reg, "start_plugin_job", json!({})).unwrap(),
         "started"
     );
 
-    let deadline = std::time::Instant::now() + HANG_GUARD;
-    loop {
-        let state = exec_tool(&reg, "plugin_job_state", json!({})).unwrap();
-        if state == "plugin-output/7" {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin-owned callbacks did not run: {state}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(matches!(
+        actions.recv_timeout(HANG_GUARD).expect("plugin-owned job never exited"),
+        UiAction::Flash(state) if state == "plugin-output/7"
+    ));
+    assert_eq!(
+        exec_tool(&reg, "plugin_job_state", json!({})).unwrap(),
+        "plugin-output/7"
+    );
 }
 
 #[cfg(unix)]
@@ -2473,37 +2479,17 @@ fn unloading_plugin_kills_its_jobs() {
     );
     host.load_source("plugin_job", &src).unwrap();
 
-    // The shell creates the redirect target before printf writes to it,
-    // so poll until the file holds a parseable pid, not until it exists.
-    let deadline = std::time::Instant::now() + HANG_GUARD;
-    let pid = loop {
-        if let Ok(pid) = std::fs::read_to_string(&pid_path)
-            .unwrap_or_default()
-            .parse::<i32>()
-        {
-            break pid;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin job did not publish its process id"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let pid = Pid::from_raw(pid).unwrap();
+    let pid = process_group_pid(&pid_path);
     assert!(test_kill_process_group(pid).is_ok());
 
     host.unload("plugin_job").unwrap();
 
-    let deadline = std::time::Instant::now() + HANG_GUARD;
-    while test_kill_process_group(pid).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "plugin process group survived unload"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_process_group_exit(pid);
 }
 
+/// The job is another process: the shell creates the redirect target before
+/// printf writes to it, and a killed group exits on the OS's schedule, so
+/// these poll what only the OS can tell.
 #[cfg(unix)]
 fn process_group_pid(path: &Path) -> Pid {
     poll_until("job did not publish its process id", || {
@@ -4541,15 +4527,14 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
         drop(host);
     });
 
-    let buf = poll_until("bash must publish its live buf", || {
-        if let Ok(result) = result_rx.try_recv() {
-            panic!("bash settled before publishing its live buf: {result:?}");
-        }
-        recv_live_buf(&events, BASH_CANCEL_ID)
-    });
-    poll_until("bash output never reached the live buf", || {
-        buf.take().text().contains(BASH_PARTIAL_PROBE).then_some(())
-    });
+    let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
+    assert!(
+        wait_for_buf(&buf, CANCEL_TEST_TIMEOUT, |_| buf
+            .take()
+            .text()
+            .contains(BASH_PARTIAL_PROBE)),
+        "bash output never reached the live buf"
+    );
 
     trigger.cancel();
 
@@ -5689,6 +5674,30 @@ makima.api.register_tool({{
     (reg, host)
 }
 
+/// The live buf {id} publishes, failing if its call settles first.
+fn await_live_buf<T: std::fmt::Debug>(
+    events: &flume::Receiver<makima_agent::Envelope>,
+    result: &flume::Receiver<T>,
+    id: &str,
+) -> Arc<makima_agent::SharedBuf> {
+    let deadline = std::time::Instant::now() + CANCEL_TEST_TIMEOUT;
+    loop {
+        let published = flume::Selector::new()
+            .recv(events, |env| match env.expect("event sender alive").event {
+                makima_agent::AgentEvent::LiveToolBuf { id: got, body } if got == id => Some(body),
+                _ => None,
+            })
+            .recv(result, |settled| {
+                panic!("call settled before publishing its live buf: {settled:?}")
+            })
+            .wait_deadline(deadline)
+            .expect("call never published its live buf");
+        if let Some(buf) = published {
+            return buf;
+        }
+    }
+}
+
 fn recv_live_buf(
     rx: &flume::Receiver<makima_agent::Envelope>,
     id: &str,
@@ -5932,7 +5941,9 @@ fn nested_calls_run_deeper_than_the_inflight_cap() {
         let _ = done_tx.send(out);
     });
 
-    let out = poll_until(NESTED_DEPTH_WEDGED, || done_rx.try_recv().ok());
+    let out = done_rx
+        .recv_timeout(CANCEL_TEST_TIMEOUT)
+        .expect(NESTED_DEPTH_WEDGED);
 
     assert_eq!(out, Ok(NESTED_DEPTH_BOTTOM.to_owned()));
     drop(host);
@@ -6752,29 +6763,6 @@ mod read_tool_required_params {
 
 // ---- splashes_default plugin (home-screen) ----
 
-fn wait_for_splash_text(handle: &makima_lua::EventHandle, needle: &str) -> makima_lua::SplashFrame {
-    // Each timed-out pull leaves a render queued on the host, so a tight loop
-    // floods its request channel and starves it (especially during JIT warmup).
-    // Back off so the host drains the backlog and a warm frame fits the pull
-    // timeout even under heavy parallel test load.
-    const DEADLINE: Duration = Duration::from_secs(30);
-    const BACKOFF: Duration = Duration::from_millis(100);
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(frame) = handle.splash_frame(80, 20, 10.0, 1.0) {
-            let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
-            if all.contains(needle) {
-                return frame;
-            }
-        }
-        assert!(
-            start.elapsed() < DEADLINE,
-            "splash never contained '{needle}'"
-        );
-        std::thread::sleep(BACKOFF);
-    }
-}
-
 fn frame_has_text(frame: &makima_lua::SplashFrame, needle: &str) -> bool {
     frame.rows.iter().any(|r| {
         matches!(r.style, makima_lua::SplashStyle::Rgba { .. }) && r.glyphs.contains(needle)
@@ -6784,7 +6772,7 @@ fn frame_has_text(frame: &makima_lua::SplashFrame, needle: &str) -> bool {
 #[test]
 fn test_splash_host_boots_and_serves_frames() {
     let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
-    let frame = wait_for_splash_text(&handle, "makima");
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert_eq!(frame.width, 80);
     assert_eq!(frame.height, 20);
     assert!(!frame.rows.is_empty(), "frame has rows");
@@ -6794,7 +6782,7 @@ fn test_splash_host_boots_and_serves_frames() {
 fn test_splash_slot_default() {
     let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
     handle.set_version("0.4.8-makima", None);
-    let frame = wait_for_splash_text(&handle, "makima");
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(frame_has_text(&frame, "makima"), "{frame:?}");
     assert!(
         frame_has_text(&frame, "v0.4.8-makima"),
@@ -6810,7 +6798,7 @@ fn test_splash_slot_default() {
 
     // A newer version pushed into the Lua store surfaces as the update notice.
     handle.set_version("0.4.8-makima", Some("9.9.9"));
-    let frame = wait_for_splash_text(&handle, "run makima update to get v9.9.9");
+    let frame = handle.wait_for_splash_frame(Some("run makima update to get v9.9.9"));
     assert!(
         frame_has_text(&frame, "0.4.8-makima"),
         "still shows current"
@@ -6821,7 +6809,7 @@ fn test_splash_slot_default() {
 fn test_splash_default_degrades_without_theme_colors() {
     const LOGO: &str = "makima";
     let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
-    let frame = wait_for_splash_text(&handle, LOGO);
+    let frame = handle.wait_for_splash_frame(Some(LOGO));
     // The test host never seeds theme colors, so every semantic name is nil
     // and the frame degrades to the host foreground instead of baking a
     // fallback palette.
@@ -6861,12 +6849,7 @@ end)
 "##,
         )
         .unwrap();
-    let frame = loop {
-        if let Some(f) = handle.splash_frame(80, 20, 0.0, 1.0) {
-            break f;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let frame = handle.wait_for_splash_frame(None);
     assert!(
         frame
             .rows
@@ -8036,15 +8019,14 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
             .unwrap();
     });
 
-    let buf = poll_until("bash must publish its live buf", || {
-        if let Ok(result) = result_rx.try_recv() {
-            panic!("bash settled before publishing its live buf: {result:?}");
-        }
-        recv_live_buf(&events, BASH_CANCEL_ID)
-    });
-    poll_until("bash output never reached the live buf", || {
-        buf.take().text().contains(BASH_PARTIAL_PROBE).then_some(())
-    });
+    let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
+    assert!(
+        wait_for_buf(&buf, CANCEL_TEST_TIMEOUT, |_| buf
+            .take()
+            .text()
+            .contains(BASH_PARTIAL_PROBE)),
+        "bash output never reached the live buf"
+    );
 
     trigger.cancel();
 

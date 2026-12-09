@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use makima_agent::ModeRegistry;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
+use makima_agent::{ModeRegistry, SharedBuf, SnapshotLine};
 use makima_commands::{
     CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
     CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
@@ -50,6 +50,8 @@ pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffload
 /// Synthetic state dir for hosts booted by [`spawn_host_for_tests`].
 /// Never created on the real disk; hosts run on the in-memory backend.
 pub const TEST_STATE_DIR: &str = "/makima-test-state";
+/// Only a host that never renders waits this long.
+const SPLASH_FRAME_DEADLINE: Duration = Duration::from_secs(30);
 
 pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
 
@@ -346,6 +348,31 @@ impl UiSink for RecordingUi {
     fn notify(&mut self, text: String) {
         let _ = self.0.send(text);
     }
+}
+
+/// Waits until {done} accepts {buf}'s lines, re-checking on each change
+/// instead of polling. False when {timeout} passes first. Takes the buf's one
+/// change hook for the wait, so use it only on bufs no plugin watches.
+pub fn wait_for_buf(
+    buf: &SharedBuf,
+    timeout: Duration,
+    mut done: impl FnMut(&[SnapshotLine]) -> bool,
+) -> bool {
+    let (changed_tx, changed) = flume::bounded(1);
+    buf.set_on_change(move || {
+        let _ = changed_tx.try_send(());
+    });
+    let deadline = Instant::now() + timeout;
+    let met = loop {
+        if done(&buf.read()) {
+            break true;
+        }
+        if changed.recv_deadline(deadline).is_err() {
+            break false;
+        }
+    };
+    buf.clear_on_change();
+    met
 }
 
 /// Resolves [`TEST_STATE_DIR`] against the current drive on Windows so test seeds match paths resolved by the fs API.
@@ -704,6 +731,12 @@ pub trait EventHandleTestExt {
 
     /// Blocks until every restore item queued so far has finished.
     fn wait_restore_complete_for_test(&self);
+
+    /// Pulls 80x20 splash frames until one contains {needle} (any frame when
+    /// `None`), waiting on each reply instead of the UI's pull timeout. A
+    /// declined pull (superseded, or a render killed at its deadline on a
+    /// starved thread) is retried.
+    fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame;
 }
 
 impl EventHandleTestExt for EventHandle {
@@ -746,5 +779,24 @@ impl EventHandleTestExt for EventHandle {
         idle_rx
             .recv_timeout(DEADLINE)
             .expect("restore batch never completed");
+    }
+
+    fn wait_for_splash_frame(&self, needle: Option<&str>) -> SplashFrame {
+        let deadline = Instant::now() + SPLASH_FRAME_DEADLINE;
+        loop {
+            let reply = self
+                .request_splash_frame(80, 20, 10.0, 1.0)
+                .expect("splash host disconnected before serving a frame");
+            if let Ok(Some(frame)) = reply.recv_deadline(deadline) {
+                let text: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+                if needle.is_none_or(|needle| text.contains(needle)) {
+                    return frame;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "splash frame never matched {needle:?}"
+            );
+        }
     }
 }

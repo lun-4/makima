@@ -1593,7 +1593,7 @@ fn until_abandoned_re_arms_on_a_deadline_set_after_it_started() {
     let cell = Arc::clone(&handle);
     smol::block_on(async {
         let set = async {
-            smol::Timer::after(Duration::from_millis(1)).await;
+            futures_lite::future::yield_now().await;
             let cell = lock_cell(&cell);
             cell.deadline.replace(Deadline::at(Instant::now()));
             cell.deadline_changed.notify(usize::MAX);
