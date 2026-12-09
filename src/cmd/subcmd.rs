@@ -438,7 +438,7 @@ pub fn prompt(
     trust_mode: TrustMode,
 ) -> Result<()> {
     use crate::cli::PromptVariant;
-    use makima_agent::agent::{build_system_prompt, load_instruction_text};
+    use makima_agent::agent::{build_system_prompt, load_instructions};
     use makima_agent::prompt::{PromptId, assemble};
     use makima_agent::template;
     use makima_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
@@ -490,8 +490,8 @@ pub fn prompt(
         return Ok(());
     }
 
-    let cwd_str = cwd.to_string_lossy();
-    let instructions = load_instruction_text(&cwd_str);
+    let instructions =
+        load_instructions(&cwd, makima_storage::paths::config_dir().ok().as_deref()).text;
     let slots = host.event_handle().collect_prompt_slots();
 
     let output = match variant {

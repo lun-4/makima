@@ -1,6 +1,7 @@
 use makima_domain::LockExt;
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +9,7 @@ use crate::AgentMode;
 use crate::ModeRegistry;
 use crate::command::find_project_ancestor_dirs;
 use crate::template::Vars;
+use tracing::warn;
 
 const INSTRUCTION_FILES: &[&str] = &[
     "AGENTS.md",
@@ -31,6 +33,10 @@ pub struct LoadedInstructions(Arc<Mutex<HashSet<PathBuf>>>);
 impl LoadedInstructions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.0.lock_unpoisoned().contains(path)
     }
 
     pub fn contains_or_insert(&self, path: PathBuf) -> bool {
@@ -117,23 +123,38 @@ pub fn build_mode_system_prompt(vars: &Vars, def: &crate::ModeDef, mode: &AgentM
         .into_owned()
 }
 
+/// A missing file is the common case and stays quiet; one that exists but
+/// cannot be read is logged, and stays unloaded so a later look can retry.
 fn read_instruction(path: &Path, loaded: &LoadedInstructions) -> Option<(PathBuf, String)> {
-    let canonical = path.canonicalize().ok()?;
-    if loaded.contains_or_insert(canonical.clone()) {
+    let canonical = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "instruction file not loaded");
+            return None;
+        }
+    };
+    if loaded.contains(&canonical) {
         return None;
     }
-    let content = fs::read_to_string(&canonical).ok()?;
-    Some((canonical, content))
+    let content = match fs::read_to_string(&canonical) {
+        Ok(content) => content,
+        Err(error) => {
+            warn!(path = %canonical.display(), %error, "instruction file not loaded");
+            return None;
+        }
+    };
+    (!loaded.contains_or_insert(canonical.clone())).then_some((canonical, content))
 }
 
 fn collect_instruction_files(
-    cwd: &str,
+    cwd: &Path,
     global_config: Option<&Path>,
     loaded: &LoadedInstructions,
 ) -> Vec<InstructionSource> {
     let mut out = Vec::new();
 
-    let ancestor_dirs: Vec<_> = find_project_ancestor_dirs(Path::new(cwd)).collect();
+    let ancestor_dirs: Vec<_> = find_project_ancestor_dirs(cwd).collect();
     let has_git_root = ancestor_dirs.iter().any(|dir| dir.join(".git").exists());
     let project_dirs = if has_git_root {
         ancestor_dirs
@@ -179,22 +200,9 @@ fn collect_instruction_files(
     out
 }
 
-pub fn load_instruction_text(cwd: &str) -> String {
-    load_instruction_text_with_global(cwd, makima_storage::paths::config_dir().ok().as_deref())
-}
-
-pub(crate) fn load_instruction_text_with_global(cwd: &str, global_config: Option<&Path>) -> String {
-    load_instructions_with_global(cwd, global_config).text
-}
-
-pub fn load_instructions(cwd: &str) -> Instructions {
-    load_instructions_with_global(cwd, makima_storage::paths::config_dir().ok().as_deref())
-}
-
-pub(crate) fn load_instructions_with_global(
-    cwd: &str,
-    global_config: Option<&Path>,
-) -> Instructions {
+/// The project instructions from {cwd} up to its git root, then the global
+/// `AGENTS.md` in {global_config}.
+pub fn load_instructions(cwd: &Path, global_config: Option<&Path>) -> Instructions {
     let loaded = LoadedInstructions::new();
     let sources = collect_instruction_files(cwd, global_config, &loaded);
     let mut instructions = Instructions::from_sources(sources);
@@ -435,7 +443,7 @@ mod tests {
         } else {
             global.path()
         };
-        let instructions = load_instructions_with_global(sub.to_str().unwrap(), Some(global_dir));
+        let instructions = load_instructions(&sub, Some(global_dir));
         let actual: Vec<_> = instructions
             .sources
             .iter()
@@ -456,7 +464,7 @@ mod tests {
                 .collect::<String>()
         );
         assert_eq!(
-            load_instruction_text_with_global(sub.to_str().unwrap(), Some(global_dir)),
+            load_instructions(&sub, Some(global_dir)).text,
             instructions.text
         );
         for (path, _, _) in expected {
@@ -470,7 +478,7 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "team rules").unwrap();
         fs::write(dir.path().join("AGENTS.local.md"), "my preferences").unwrap();
 
-        let text = &load_instructions_with_global(dir.path().to_str().unwrap(), None).text;
+        let text = &load_instructions(dir.path(), None).text;
         assert!(text.contains("team rules"));
         assert!(text.contains("my preferences"));
         assert!(
@@ -484,7 +492,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("AGENTS.local.md"), "solo preferences").unwrap();
         assert!(
-            load_instructions_with_global(dir.path().to_str().unwrap(), None)
+            load_instructions(dir.path(), None)
                 .text
                 .contains("solo preferences")
         );
@@ -493,11 +501,7 @@ mod tests {
     #[test]
     fn load_instructions_empty_when_no_files() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(
-            load_instructions_with_global(dir.path().to_str().unwrap(), None)
-                .text
-                .is_empty()
-        );
+        assert!(load_instructions(dir.path(), None).text.is_empty());
     }
 
     #[test]
@@ -505,7 +509,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let global = tempfile::tempdir().unwrap();
         assert!(
-            load_instructions_with_global(cwd.path().to_str().unwrap(), Some(global.path()))
+            load_instructions(cwd.path(), Some(global.path()))
                 .text
                 .is_empty()
         );
@@ -517,8 +521,7 @@ mod tests {
         let global = tempfile::tempdir().unwrap();
         fs::write(global.path().join(GLOBAL_INSTRUCTION_FILE), "global rules").unwrap();
 
-        let text =
-            load_instructions_with_global(cwd.path().to_str().unwrap(), Some(global.path())).text;
+        let text = load_instructions(cwd.path(), Some(global.path())).text;
         assert!(text.contains("global rules"));
     }
 
@@ -533,7 +536,7 @@ mod tests {
         fs::write(dir.path().join("AGENTS.md"), "root rules").unwrap();
         fs::write(sub.join("AGENTS.md"), "crate rules").unwrap();
 
-        let text = load_instructions_with_global(sub.to_str().unwrap(), None).text;
+        let text = load_instructions(&sub, None).text;
         assert!(
             text.contains("crate rules"),
             "should load instructions from cwd"
@@ -603,7 +606,7 @@ mod tests {
         let agents_path = dir.path().join("AGENTS.md");
         fs::write(&agents_path, "content").unwrap();
 
-        let instr = load_instructions_with_global(dir.path().to_str().unwrap(), None);
+        let instr = load_instructions(dir.path(), None);
         assert!(
             instr
                 .loaded

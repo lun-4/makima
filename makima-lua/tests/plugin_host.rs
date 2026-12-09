@@ -14,7 +14,8 @@ use makima_agent::template::{Vars, env_vars_for};
 use makima_agent::tools::hook::{
     HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
-use makima_agent::tools::offload::{LINE_CUT_PREFIX, OffloadStore};
+use makima_agent::tools::offload::OffloadStore;
+use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
     BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, FILE_TRUNCATED_MARKER,
     HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext,

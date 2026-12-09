@@ -23,7 +23,7 @@ pub use history::{
 pub use instructions::{
     InstructionSource, Instructions, LoadedInstructions, build_mode_system_prompt,
     build_system_prompt, build_system_prompt_with_def, find_subdirectory_instructions,
-    is_instruction_file, load_instruction_text, load_instructions,
+    is_instruction_file, load_instructions,
 };
 pub use run::{
     Agent, AgentParams, AgentRunParams, NO_ADMITTED_CWD_ERR, ResolvedPromptInputs, RunSettings,

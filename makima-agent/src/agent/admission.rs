@@ -113,7 +113,7 @@ impl TurnSetup {
     fn prompt_inputs(&self, input: &AgentInput, config: &EffectiveAgentConfig) -> TurnPromptInputs {
         let cwd = config.context.cwd().to_path_buf();
         let instructions = if self.instructions {
-            load_instructions(&cwd.to_string_lossy())
+            load_instructions(&cwd, makima_storage::paths::config_dir().ok().as_deref())
         } else {
             Instructions::default()
         };
