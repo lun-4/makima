@@ -79,8 +79,7 @@ fn system_uses_12h() -> bool {
 mod tests {
     use test_case::test_case;
 
-    use super::{posix_fmt_is_12h, resolved};
-    use makima_config::ClockFormat;
+    use super::posix_fmt_is_12h;
 
     #[test_case(b"%r", true ; "twelve_hour_r")]
     #[test_case(b"%I:%M:%S %p", true ; "twelve_hour_i_and_p")]
