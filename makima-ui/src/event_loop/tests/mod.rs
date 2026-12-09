@@ -223,7 +223,6 @@ use std::{
 
 use tempfile::TempDir;
 
-
 const OBSERVATION: &str = "failed";
 
 const DISCOVERY_PROVIDER: &str = "tui-discovery";

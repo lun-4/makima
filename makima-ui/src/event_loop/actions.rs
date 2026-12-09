@@ -305,9 +305,7 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Runs a command for a keymap or event callback against the agent that
-    /// callback was pinned to, in the session that owns it.
-    /// Pins the keymap callback to the agent selected when the key was
+    /// Runs keymap callback {id} pinned to the agent selected when the key was
     /// pressed, so later focus changes do not retarget it.
     pub(super) fn run_keybind(&mut self, idx: usize, id: u64) {
         self.sync_orchestration();

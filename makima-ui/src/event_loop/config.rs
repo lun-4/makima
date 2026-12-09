@@ -314,13 +314,12 @@ impl EventLoop<'_> {
         kind: SessionOpKind,
         result: Result<(), String>,
     ) {
-        // The tab may have been closed or reordered while the operation ran.
         let Some(idx) = self.position(session) else {
             return;
         };
         match kind {
             SessionOpKind::ModelChanged { spec } => match result {
-                Ok(()) => self.apply_model_change(idx, &spec),
+                Ok(()) => self.sessions[idx].app.record_recent_model(&spec),
                 Err(error) => self.sessions[idx].app.flash(error),
             },
             SessionOpKind::ProviderRefreshed => {
@@ -362,12 +361,6 @@ impl EventLoop<'_> {
         {
             self.sessions[idx].project_config(&commit);
         }
-    }
-
-    /// The app-side half of a model change, run once the coordinator has
-    /// adopted the model into the session's slot.
-    pub(super) fn apply_model_change(&mut self, idx: usize, spec: &str) {
-        self.sessions[idx].app.record_recent_model(spec);
     }
 
     /// The actor behind {target}, once it is checked to live in session {idx}.

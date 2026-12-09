@@ -512,7 +512,7 @@ impl EventLoop<'_> {
                 )
             });
         drop(app);
-        let shutdown = handles.shutdown();
+        let shutdown = handles.suspend();
         async move {
             shutdown.await;
             if !lock_lost

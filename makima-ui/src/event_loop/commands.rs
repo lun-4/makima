@@ -250,9 +250,6 @@ impl EventLoop<'_> {
         None
     }
 
-    /// `List` and `ListAll` reply from a background task (the scan can be
-    /// slow); every other request is answered synchronously by the event
-    /// loop, which owns the live runtimes.
     pub(super) fn handle_session_request(
         &mut self,
         req: SessionRequest,

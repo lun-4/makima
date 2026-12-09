@@ -87,7 +87,7 @@ pub(super) async fn discard_session(
     } = runtime;
     coordinator.retire();
     drop(app);
-    handles.shutdown().await;
+    handles.suspend().await;
     match settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT) {
         LockSettlement::Held(lease) => {
             smol::unblock(move || {

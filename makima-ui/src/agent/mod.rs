@@ -33,6 +33,9 @@ use self::pending::PendingProvider;
 use self::shared_queue::QueueSender;
 pub(crate) use self::shared_queue::QueuedMessage;
 
+/// How long agents get to stop when a session closes or the UI exits.
+pub(crate) const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// A slot's provider was installed or re-authenticated; the usage
 /// coordinator reads the new identity from the slot it watches.
 pub(crate) struct ProviderChanged;
@@ -350,12 +353,8 @@ impl RuntimeChannels {
 
     pub(crate) fn suspend(self) -> smol::Task<()> {
         smol::spawn(async move {
-            let _ = self.session.manager.suspend(Duration::from_secs(3)).await;
+            let _ = self.session.manager.suspend(AGENT_SHUTDOWN_TIMEOUT).await;
         })
-    }
-
-    pub(crate) fn shutdown(self) -> smol::Task<()> {
-        self.suspend()
     }
 }
 

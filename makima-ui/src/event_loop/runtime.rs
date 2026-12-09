@@ -44,7 +44,7 @@ pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
         }
     }
     for runtime in runtimes {
-        runtime.handles.shutdown().detach();
+        runtime.handles.suspend().detach();
     }
 }
 
@@ -331,7 +331,7 @@ pub(super) fn replace_session_runtime(
 impl SessionRuntime {
     /// Shuts the agents down and closes the coordinator.
     pub(super) async fn close(self) {
-        let shutdown = self.handles.shutdown();
+        let shutdown = self.handles.suspend();
         close_coordinator(&self.coordinator).await;
         shutdown.await;
     }

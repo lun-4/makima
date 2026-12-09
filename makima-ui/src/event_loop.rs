@@ -44,7 +44,7 @@ use tracing::{info, warn};
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
-use crate::agent::{ProviderChanged, ProviderSlot, SystemPromptOverride};
+use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
 use crate::app::{App, Msg};
 use crate::color_compat;
 use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent, CommandRuntime};
@@ -58,6 +58,7 @@ use crate::repaint::{Dirty, IDLE_POLL};
 
 use crate::terminal;
 use crate::theme::ThemesProvider;
+use ratatui::DefaultTerminal;
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
@@ -111,7 +112,6 @@ use runtime::{
 use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};
 
-const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
 const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
@@ -203,7 +203,7 @@ fn parse_session_id(id: &str) -> Result<MakimaId, String> {
 }
 
 pub(crate) struct EventLoop<'t> {
-    terminal: &'t mut ratatui::DefaultTerminal,
+    terminal: &'t mut DefaultTerminal,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     session_picker: bool,
@@ -233,16 +233,13 @@ pub(crate) struct EventLoop<'t> {
 }
 
 impl<'t> EventLoop<'t> {
-    pub(crate) fn new(
-        terminal: &'t mut ratatui::DefaultTerminal,
-        params: EventLoopParams,
-    ) -> Result<Self> {
+    pub(crate) fn new(terminal: &'t mut DefaultTerminal, params: EventLoopParams) -> Result<Self> {
         let prepare = default_model_preparer(Arc::clone(&params.providers));
         Self::new_with(terminal, params, prepare, InputReader::spawn)
     }
 
     fn new_with(
-        terminal: &'t mut ratatui::DefaultTerminal,
+        terminal: &'t mut DefaultTerminal,
         params: EventLoopParams,
         prepare_provider: ModelPreparer,
         input: impl FnOnce() -> InputReader,
@@ -1020,7 +1017,7 @@ impl<'t> EventLoop<'t> {
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
             tabs.push(handles.manager_and_root().0.journal());
-            agent_tasks.push(handles.shutdown());
+            agent_tasks.push(handles.suspend());
         }
         let save_sessions_ms = lap();
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
