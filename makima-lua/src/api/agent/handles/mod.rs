@@ -284,6 +284,7 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::PluginHostTestExt;
     use makima_agent::SubmitWhen;
     use makima_domain::LockExt;
     use std::path::PathBuf;
@@ -1361,7 +1362,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(scope.scope_cleanups(), 1);
+            assert_eq!(crate::runtime::test_util::scope_cleanups(&scope), 1);
             drop(scope);
             manager.shutdown(RETIRE_TIMEOUT).await;
             drop(root_fixture);

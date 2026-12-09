@@ -1,4 +1,5 @@
 use super::*;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
 use test_case::test_case;
 

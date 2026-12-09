@@ -456,7 +456,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::runtime::{CANCELLED_MSG, TaskCell, TaskScope, block_on_or_fail};
+    use crate::runtime::test_util::block_on_or_fail;
+    use crate::runtime::{CANCELLED_MSG, TaskCell, TaskScope};
 
     const ERR_TOO_FEW_ARGS: &str =
         "makima.async.await requires at least 2 arguments: argc, fun, ...";

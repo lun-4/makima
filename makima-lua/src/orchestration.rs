@@ -805,7 +805,6 @@ pub trait OrchestrationServices: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct OrchestrationServicesSlot(pub Option<Arc<dyn OrchestrationServices>>);
 
-/// The orchestration services the host installed, if any.
 pub(crate) fn services(lua: &Lua) -> Option<Arc<dyn OrchestrationServices>> {
     lua.app_data_ref::<OrchestrationServicesSlot>()
         .and_then(|slot| slot.0.clone())

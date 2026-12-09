@@ -144,6 +144,7 @@ impl HeadlessObserver {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::EventHandleTestExt;
     use makima_agent::{AgentId, DoneReason, TurnCompleteEvent, TurnId, TurnOutcome};
     use makima_providers::Message;
 

@@ -1,6 +1,7 @@
 mod common;
 
 use makima_agent::SubmitWhen;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::sync::Arc;
 
 use makima_agent::{

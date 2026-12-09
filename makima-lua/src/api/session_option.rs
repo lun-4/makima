@@ -437,17 +437,6 @@ pub(crate) fn activate_pending(lua: &Lua, pending: &PendingSessionOptions) {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn commit_pending(
-    lua: &Lua,
-    catalog: &SessionOptionCatalog,
-    pending: &PendingSessionOptions,
-) -> Result<(), String> {
-    commit_catalog(lua, catalog, pending).await?;
-    activate_pending(lua, pending);
-    Ok(())
-}
-
 pub(crate) async fn restore(
     catalog: &SessionOptionCatalog,
     plugin: &str,
@@ -498,6 +487,16 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    async fn commit_pending(
+        lua: &Lua,
+        catalog: &SessionOptionCatalog,
+        pending: &PendingSessionOptions,
+    ) -> Result<(), String> {
+        commit_catalog(lua, catalog, pending).await?;
+        activate_pending(lua, pending);
+        Ok(())
+    }
 
     fn coordinator(id: MakimaId, catalog: &SessionOptionCatalog) -> SessionCoordinatorHandle {
         let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = ClaimingWriter::accept_all();

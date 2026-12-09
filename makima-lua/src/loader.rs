@@ -1,4 +1,3 @@
-use makima_domain::LockExt;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +10,7 @@ use makima_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
-use makima_commands::{CommandBehavior, CommandRegistry};
+use makima_commands::CommandRegistry;
 use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_providers::{ProviderRegistry, Timeouts};
 use makima_storage::checkpoint::CheckpointPublication;
@@ -28,8 +27,8 @@ use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
-    CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaCommandBehavior, LuaThread,
-    Request, RestoreItem, SplashFrameRequest, lifecycle_superseded,
+    CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request, RestoreItem,
+    SplashFrameRequest,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
@@ -41,18 +40,13 @@ pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
 const PROJECT_INIT_OWNER: &str = "makima_init.project";
 #[allow(dead_code)]
 pub const SKIPPED_PLUGIN_WARNING: &str = "skipping plugin lua";
-/// Tests assert on this exact text, so a wording tweak here updates them too.
 pub const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
      tool of the same name, together with any \"always allow\" you saved";
 pub const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
 
-/// How far user `init.lua` may reach. `--no-plugins` turns it off, and a
-/// project folder nobody vouched for stops at the global file.
-///
-/// The project variant carries the path instead of a trust verdict, so the only
-/// way to build one is a `Some` out of [`ProjectConfig::gated_path`] and
-/// "trusted" cannot disagree with "which file".
+/// How far user `init.lua` may reach. An untrusted project stops at the global
+/// file; the project variant is only built from [`ProjectConfig::gated_path`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InitFiles {
     Disabled,
@@ -200,12 +194,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         name: "providers",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/providers"),
     },
-    // Bundled splashes: the default starfield plus the named picker entries.
     BundledPlugin {
         name: "splashes_default",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes_default"),
     },
-    // Splash picker: presents the `splash` registry as a switchable set.
     BundledPlugin {
         name: "splashes",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes"),
@@ -230,7 +222,7 @@ static BUNDLED_DIRS: LazyLock<&'static [&'static Dir<'static>]> = LazyLock::new(
 });
 
 pub struct PluginHost {
-    inner: LuaThread,
+    pub(crate) inner: LuaThread,
     plugin_rules: Arc<PluginRuleStore>,
     registry: Arc<ToolRegistry>,
     command_registry: CommandRegistry,
@@ -288,9 +280,8 @@ impl PluginHost {
         )
     }
 
-    /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
-    /// interpreter with full debug info. Applied at VM creation, so
-    /// every chunk gets it, init.lua files included.
+    /// `jit: false` (`--no-jit`) runs plugin Lua on the O1 interpreter with
+    /// full debug info, for every chunk including init.lua files.
     pub fn with_jit(
         registry: Arc<ToolRegistry>,
         jit: bool,
@@ -299,47 +290,7 @@ impl PluginHost {
         Self::with_command_registry(registry, CommandRegistry::new(), jit, ui)
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn with_fs_for_tests(
-        registry: Arc<ToolRegistry>,
-        fs: Arc<dyn FsBackend>,
-        state_dir: PathBuf,
-    ) -> Result<Self, PluginError> {
-        Self::spawn(
-            registry,
-            CommandRegistry::new(),
-            true,
-            fs,
-            Some(state_dir),
-            None,
-            HostUi::Frontend,
-        )
-    }
-
-    /// A host whose Lua child agents prepare their models through
-    /// {session_provider_preparer} instead of the real providers.
-    #[cfg(feature = "test-support")]
-    pub fn with_session_provider_preparer(
-        registry: Arc<ToolRegistry>,
-        command_registry: CommandRegistry,
-        jit: bool,
-        fs: Arc<dyn FsBackend>,
-        state_dir: Option<PathBuf>,
-        session_provider_preparer: Option<crate::api::agent::SessionProviderPreparer>,
-        ui: HostUi,
-    ) -> Result<Self, PluginError> {
-        Self::spawn(
-            registry,
-            command_registry,
-            jit,
-            fs,
-            state_dir,
-            session_provider_preparer,
-            ui,
-        )
-    }
-
-    fn spawn(
+    pub(crate) fn spawn(
         registry: Arc<ToolRegistry>,
         command_registry: CommandRegistry,
         jit: bool,
@@ -378,8 +329,6 @@ impl PluginHost {
         })
     }
 
-    /// The tool registry the host booted with, so tests can execute the
-    /// plugins' tools outside the Lua thread.
     pub fn registry(&self) -> Arc<ToolRegistry> {
         Arc::clone(&self.registry)
     }
@@ -392,12 +341,9 @@ impl PluginHost {
     }
 
     /// Stop the Lua thread from taking new work without joining it, so the
-    /// caller can rebuild shared state (like the tool registry) while the
-    /// old VM winds down on its own. The flag makes the watchdog abort
-    /// in-flight callbacks, `Shutdown` on the priority lane skips ahead of
-    /// queued bulk work, and swapping the senders for disconnected ones
-    /// makes every later host call fail right at the send; `&mut self`
-    /// rules out a call racing the swap. `Drop` still joins the thread.
+    /// caller can rebuild shared state while the old VM winds down. The
+    /// watchdog aborts in-flight callbacks, `Shutdown` skips queued bulk work,
+    /// and later host calls fail at the send. `Drop` still joins the thread.
     pub fn begin_shutdown(&mut self) {
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.inner.prio_tx.send(Request::Shutdown);
@@ -405,9 +351,7 @@ impl PluginHost {
         self.inner.prio_tx = flume::unbounded().0;
     }
 
-    /// Boots the runtime and loads every default bundled plugin into `registry`.
-    /// For callers like tests and docgen that want the full builtin set
-    /// without building a config.
+    /// Loads every default bundled plugin without a config, for tests and docgen.
     pub fn with_all_builtins(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
         let mut host = Self::new(registry)?;
         host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))?;
@@ -467,8 +411,7 @@ impl PluginHost {
     }
 
     /// `--no-plugins` recovery path: skip every user `init.lua` while the
-    /// host and builtin plugins stay live. Centralized so every entry point
-    /// (TUI, index, acp, prompt) honors the flag identically.
+    /// host and builtin plugins stay live.
     pub fn load_init_files_or_skip(
         &self,
         no_plugins: bool,
@@ -606,82 +549,7 @@ impl PluginHost {
         reply_rx.recv().map_err(|_| PluginError::HostDead)?
     }
 
-    #[cfg(feature = "test-support")]
-    pub fn pause_worker_for_test(&self) -> flume::Sender<()> {
-        let (ready_tx, ready_rx) = flume::bounded(1);
-        let (release_tx, release_rx) = flume::bounded(1);
-        self.inner
-            .prio_tx
-            .send(Request::TestPause {
-                ready: ready_tx,
-                release: release_rx,
-            })
-            .expect("Lua worker is alive");
-        ready_rx.recv().expect("Lua worker reached test pause");
-        release_tx
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn queue_load_source_for_test(
-        &self,
-        name: &str,
-        source: &str,
-    ) -> Result<flume::Receiver<Result<(), PluginError>>, PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.inner
-            .prio_tx
-            .send(Request::LoadSource {
-                name: Arc::from(name),
-                source: source.to_owned(),
-                plugin_dir: None,
-                permissions: PluginPermissions::trusted(),
-                opts: PluginOpts::default(),
-                reply: reply_tx,
-            })
-            .map_err(|_| PluginError::HostDead)?;
-        Ok(reply_rx)
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn collect_garbage_for_test(&self) -> Result<(), PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::TestCollectGarbage { reply: reply_tx })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx
-            .recv()
-            .map_err(|_| PluginError::HostDead)?
-            .map_err(|source| PluginError::Lua {
-                plugin: "<test-gc>".to_owned(),
-                source,
-            })
-    }
-
-    /// Waits until every queued and running Lua task, event callbacks
-    /// included, has finished.
-    #[cfg(feature = "test-support")]
-    pub fn drain_tasks_for_test(&self) {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::TestDrainTasks { reply: reply_tx })
-            .expect("Lua worker is alive");
-        reply_rx.recv().expect("Lua worker drained its tasks");
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn wait_for_worker_barrier_for_test(&self) {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.inner
-            .tx
-            .send(Request::TestBarrier { reply: reply_tx })
-            .expect("Lua worker is alive");
-        reply_rx.recv().expect("Lua worker reached test barrier");
-    }
-
-    /// Option specs declared by loaded plugins via `makima.api.register_options`,
-    /// keyed by plugin name. Used by docgen.
+    /// Specs from `makima.api.register_options`, keyed by plugin name.
     pub fn plugin_options(&self) -> Result<PluginOptionSpecs, PluginError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
@@ -793,10 +661,7 @@ impl PluginHost {
         })?;
         let plugin_dir = path.parent().map(Path::to_path_buf);
         let permissions = load_plugin_permissions(plugin_dir.as_deref());
-        // Test-only path today. Once user plugin dirs exist: derive a real
-        // plugin name, since the hardcoded "user" would collide across files,
-        // pass the `plugins.<name>` opts through, and teach the
-        // unknown-plugin guards about user plugin names.
+        // Test-only: the hardcoded "user" name would collide across real plugin files.
         self.send_load(
             Arc::from("user"),
             source,
@@ -806,11 +671,8 @@ impl PluginHost {
         )
     }
 
-    /// The names the plugin registered that makima's own permission defaults are
-    /// keyed on. Taking such a name is allowed, and a drop-in replacement may
-    /// want the builtin's rules, but the user has to be told which rules the
-    /// plugin just inherited. One warning lists them all, because the TUI
-    /// flashes a single warning and a per-tool one would drop the rest.
+    /// Names the plugin registered that makima's permission defaults are keyed
+    /// on. One warning lists them all: the TUI flashes only a single warning.
     pub fn permission_name_warning(&self, plugin: &str) -> Option<String> {
         let snapshot = self.registry.iter();
         let names: Vec<String> = snapshot
@@ -835,8 +697,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
-            completion: None,
-            command_generations: Some(Arc::clone(&self.inner.command_generations)),
+            command_generations: Arc::clone(&self.inner.command_generations),
             command_arguments: self.inner.command_arguments.clone(),
             command_argument_lifecycle: self.inner.command_argument_lifecycle.clone(),
             splash_frames: self.inner.splash_frames.clone(),
@@ -871,124 +732,23 @@ impl PluginHost {
 
 #[derive(Clone)]
 pub struct EventHandle {
-    tx: flume::Sender<Request>,
-    /// Set once the host starts shutting down. A handle outlives
-    /// `begin_shutdown` -- it holds its own sender clone -- so without this it
-    /// would race the dispatch loop for whether a request still gets served.
-    shutdown: Arc<AtomicBool>,
+    pub(crate) tx: flume::Sender<Request>,
+    /// A handle holds its own sender clone and outlives `begin_shutdown`;
+    /// without this flag it would race the dispatch loop.
+    pub(crate) shutdown: Arc<AtomicBool>,
     /// User-initiated requests bypass queued bulk work (session restores).
-    prio_tx: flume::Sender<Request>,
-    /// Shared mode registry; `None`-less so plugins and the Rust agent see
-    /// the same definitions. Test handles use an empty builtin set.
-    modes: Arc<makima_agent::ModeRegistry>,
-    tools: Arc<ToolRegistry>,
-    session_options: SessionOptionCatalog,
-    /// In-memory stand-in for the Lua completion/expander stores, used only by
-    /// tests that build an `App` without a running plugin host. `None` in
-    /// production, where the two RPC methods below talk to the Lua thread.
-    completion: Option<Arc<TestCompletionBackend>>,
-    command_generations: Option<Arc<Mutex<CommandGenerationMap>>>,
-    command_arguments: CoalescedLatest<CommandArgumentRequest>,
-    command_argument_lifecycle: CoalescedLatest<CommandArgumentLifecycleRequest>,
-    splash_frames: CoalescedLatest<SplashFrameRequest>,
-}
-
-/// In-memory completion/expander store for tests with no running Lua thread.
-/// Mirrors what the Lua-side stores offer, so `App` code is identical between
-/// production (RPC) and tests (direct lookup).
-#[derive(Default)]
-pub struct TestCompletionBackend {
-    sources: std::sync::Mutex<HashMap<String, Vec<ItemSpec>>>,
-    expanders: std::sync::Mutex<ExpanderMap>,
-}
-
-type ExpanderFn = Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
-type ExpanderMap = HashMap<String, ExpanderFn>;
-
-impl TestCompletionBackend {
-    pub fn new() -> Self {
-        Self {
-            sources: std::sync::Mutex::new(HashMap::new()),
-            expanders: std::sync::Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn register_source(&self, prefix: &str, items: Vec<ItemSpec>) {
-        self.sources
-            .lock()
-            .unwrap()
-            .insert(prefix.to_string(), items);
-    }
-
-    pub fn register_expander<F>(&self, prefix: &str, f: F)
-    where
-        F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
-    {
-        self.expanders
-            .lock()
-            .unwrap()
-            .insert(prefix.to_string(), Box::new(f));
-    }
-
-    fn collect(&self, _ctx: &CompletionCtx) -> Vec<ItemSpec> {
-        self.sources
-            .lock()
-            .unwrap()
-            .values()
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    fn expand(&self, text: &str) -> Result<String, String> {
-        let tokens = crate::api::completion::parse_at_tokens(text);
-        if tokens.is_empty() {
-            return Ok(text.to_string());
-        }
-        let expanders = self.expanders.lock().unwrap();
-        let mut out = String::with_capacity(text.len());
-        let mut last_end = 0;
-        for tok in &tokens {
-            out.push_str(&text[last_end..tok.range.start]);
-            match expanders.get(&tok.prefix) {
-                Some(f) => out.push_str(&f(&tok.value)?),
-                None => out.push_str(&text[tok.range.start..tok.range.end]),
-            }
-            last_end = tok.range.end;
-        }
-        out.push_str(&text[last_end..]);
-        Ok(out)
-    }
+    pub(crate) prio_tx: flume::Sender<Request>,
+    /// Shared with plugins so they and the Rust agent see the same definitions.
+    pub(crate) modes: Arc<makima_agent::ModeRegistry>,
+    pub(crate) tools: Arc<ToolRegistry>,
+    pub(crate) session_options: SessionOptionCatalog,
+    pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
+    pub(crate) command_arguments: CoalescedLatest<CommandArgumentRequest>,
+    pub(crate) command_argument_lifecycle: CoalescedLatest<CommandArgumentLifecycleRequest>,
+    pub(crate) splash_frames: CoalescedLatest<SplashFrameRequest>,
 }
 
 impl EventHandle {
-    pub(crate) fn from_tx(tx: flume::Sender<Request>) -> Self {
-        Self {
-            tx: tx.clone(),
-            shutdown: Arc::default(),
-            prio_tx: flume::unbounded().0,
-            modes: Arc::new(makima_agent::ModeRegistry::builtin()),
-            tools: Arc::new(ToolRegistry::new()),
-            session_options: SessionOptionCatalog::default(),
-            completion: None,
-            command_generations: None,
-            command_arguments: CoalescedLatest::new({
-                let tx = tx.clone();
-                move |work| tx.send(Request::CollectCommandArgumentItems(work)).is_ok()
-            }),
-            command_argument_lifecycle: CoalescedLatest::with_supersede(
-                {
-                    let tx = tx.clone();
-                    move |work| tx.send(Request::CommandArgumentLifecycle(work)).is_ok()
-                },
-                lifecycle_superseded,
-            ),
-            splash_frames: CoalescedLatest::new(move |work| {
-                tx.send(Request::SplashFrame(work)).is_ok()
-            }),
-        }
-    }
-
     pub fn mode_registry(&self) -> Arc<makima_agent::ModeRegistry> {
         Arc::clone(&self.modes)
     }
@@ -1052,126 +812,15 @@ impl EventHandle {
             .map_err(|_| crate::SessionOptionMutationError::HostDead)?
     }
 
-    #[doc(hidden)]
-    pub fn command_generation_for_test(&self, plugin: &str, command: &str) -> u64 {
-        self.command_generations
-            .as_ref()
-            .and_then(|generations| {
-                generations
-                    .lock_unpoisoned()
-                    .get(&(Arc::from(plugin), Arc::from(command)))
-                    .copied()
-            })
-            .unwrap_or_default()
-    }
-
-    /// The behavior the registry runs for {plugin}'s {command}, sending its
-    /// `ExecuteCommand` request down this handle.
-    #[doc(hidden)]
-    pub fn command_behavior_for_test(
-        &self,
-        plugin: &str,
-        command: &str,
-    ) -> Arc<dyn CommandBehavior> {
-        Arc::new(LuaCommandBehavior {
-            plugin: Arc::from(plugin),
-            command: Arc::from(command),
-            generation: self.command_generation_for_test(plugin, command),
-            tx: self.tx.clone(),
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn disconnected_for_test() -> Self {
-        Self::from_tx(flume::unbounded().0)
-    }
-
-    /// Test sibling of `disconnected_for_test` that carries a specific mode
-    /// registry, for exercising mode-gated plan behavior.
-    #[doc(hidden)]
-    pub fn disconnected_for_test_with_modes(modes: Arc<makima_agent::ModeRegistry>) -> Self {
-        Self {
-            tx: flume::unbounded().0,
-            shutdown: Arc::default(),
-            prio_tx: flume::unbounded().0,
-            modes,
-            tools: Arc::new(ToolRegistry::new()),
-            session_options: SessionOptionCatalog::default(),
-            completion: None,
-            command_generations: None,
-            command_arguments: CoalescedLatest::new(|_| false),
-            command_argument_lifecycle: CoalescedLatest::new(|_| false),
-            splash_frames: CoalescedLatest::new(|_| false),
-        }
-    }
-
-    /// Test handle backed by an in-memory completion/expander store, so `@`
-    /// completion and submit expansion work without a running plugin host.
-    #[doc(hidden)]
-    pub fn with_completion_for_test(backend: Arc<TestCompletionBackend>) -> Self {
-        Self {
-            shutdown: Arc::default(),
-            tx: flume::unbounded().0,
-            prio_tx: flume::unbounded().0,
-            modes: Arc::new(makima_agent::ModeRegistry::builtin()),
-            tools: Arc::new(ToolRegistry::new()),
-            session_options: SessionOptionCatalog::default(),
-            completion: Some(backend),
-            command_generations: None,
-            command_arguments: CoalescedLatest::new(|_| false),
-            command_argument_lifecycle: CoalescedLatest::new(|_| false),
-            splash_frames: CoalescedLatest::new(|_| false),
-        }
-    }
-
-    /// True when no runtime is draining requests. Production handles stay
-    /// connected for the host's lifetime; the disconnected-for-test handle
-    /// and a host whose thread has shut down both report true. Callers use
-    /// this to skip async side effects (e.g. a restore-complete flip) that
-    /// no live consumer would ever observe.
+    /// True when no runtime is draining requests (hostless test handle or a
+    /// host whose thread has shut down).
     pub fn is_disconnected(&self) -> bool {
         self.tx.is_disconnected() && self.prio_tx.is_disconnected()
     }
 
-    /// Test probe sibling of `from_tx`: collapses both senders onto one
-    /// channel so a `RequestProbe` sees every request, including the
-    /// `prio_tx`-routed commands and keybind callbacks that `from_tx`
-    /// would route to a disconnected channel.
-    #[cfg(feature = "test-support")]
-    pub(crate) fn probed_for_test(shared: flume::Sender<Request>) -> Self {
-        Self {
-            shutdown: Arc::default(),
-            tx: shared.clone(),
-            prio_tx: shared.clone(),
-            modes: Arc::new(makima_agent::ModeRegistry::builtin()),
-            tools: Arc::new(ToolRegistry::new()),
-            session_options: SessionOptionCatalog::default(),
-            completion: None,
-            command_generations: None,
-            command_arguments: CoalescedLatest::new({
-                let shared = shared.clone();
-                move |work| {
-                    shared
-                        .send(Request::CollectCommandArgumentItems(work))
-                        .is_ok()
-                }
-            }),
-            command_argument_lifecycle: CoalescedLatest::with_supersede(
-                {
-                    let shared = shared.clone();
-                    move |work| shared.send(Request::CommandArgumentLifecycle(work)).is_ok()
-                },
-                lifecycle_superseded,
-            ),
-            splash_frames: CoalescedLatest::new(move |work| {
-                shared.send(Request::SplashFrame(work)).is_ok()
-            }),
-        }
-    }
-
     /// Queues {request} on its lane without waiting for it to run. Returns
     /// false when the host has stopped, so the request never runs.
-    fn post(&self, request: Request) -> bool {
+    pub(crate) fn post(&self, request: Request) -> bool {
         let name: &'static str = (&request).into();
         let tx = match request.lane() {
             Lane::Normal => &self.tx,
@@ -1188,7 +837,6 @@ impl EventHandle {
         self.post(Request::NotifyStateRestored(target));
     }
 
-    /// Install explicit agent target and discovery services supplied by the host.
     pub fn install_orchestration_services(
         &self,
         services: Arc<dyn crate::orchestration::OrchestrationServices>,
@@ -1221,8 +869,7 @@ impl EventHandle {
         self.request_prompt_slots().recv().unwrap_or_default()
     }
 
-    /// Gather `@`-completion candidates from every registered source, for the
-    /// popup opened with `ctx` (mode + available models). Returns empty when no
+    /// `@`-completion candidates from every registered source; empty when no
     /// host is connected.
     pub fn collect_command_argument_items(
         &self,
@@ -1259,9 +906,6 @@ impl EventHandle {
     }
 
     pub fn collect_completion_items(&self, ctx: &CompletionCtx) -> Vec<ItemSpec> {
-        if let Some(backend) = &self.completion {
-            return backend.collect(ctx);
-        }
         let (tx, rx) = flume::bounded(1);
         if self
             .tx
@@ -1280,9 +924,6 @@ impl EventHandle {
     /// its registered expander. A disconnected handle (no host) passes the text
     /// through unchanged so plain prompts still submit.
     pub fn expand_references(&self, text: &str) -> Result<String, String> {
-        if let Some(backend) = &self.completion {
-            return backend.expand(text);
-        }
         let (tx, rx) = flume::bounded(1);
         if self
             .tx
@@ -1333,7 +974,7 @@ impl EventHandle {
     /// Like [`Self::request_click`], but when the runtime no longer holds
     /// a live or warm handle for the tool it restores from `item` (whose
     /// `clicks` must already include `row`) and emits fresh snapshots on
-    /// `event_tx`. Callers need no knowledge of the runtime's warm cache.
+    /// `event_tx`.
     pub fn request_click_with_fallback(
         &self,
         tool_use_id: String,
@@ -1353,21 +994,6 @@ impl EventHandle {
         self.post(Request::RestoreComplete {
             on_idle: Box::new(move || flag.store(false, Ordering::Relaxed)),
         });
-    }
-
-    /// Blocks until every restore item queued so far has finished.
-    #[doc(hidden)]
-    pub fn wait_restore_complete_for_test(&self) {
-        const DEADLINE: Duration = runtime::RESTORE_ITEM_TIMEOUT.saturating_mul(2);
-        let (idle_tx, idle_rx) = flume::bounded(1);
-        self.post(Request::RestoreComplete {
-            on_idle: Box::new(move || {
-                let _ = idle_tx.send(());
-            }),
-        });
-        idle_rx
-            .recv_timeout(DEADLINE)
-            .expect("restore batch never completed");
     }
 
     pub fn fire_autocmd(&self, event: &str, data: serde_json::Value) {
@@ -1429,7 +1055,6 @@ impl EventHandle {
         }
     }
 
-    /// Convenience: frame-only view of [`Self::splash_pull`].
     pub fn splash_frame(
         &self,
         width: u16,
@@ -1440,9 +1065,8 @@ impl EventHandle {
         self.splash_pull(width, height, elapsed_secs, fade).frame()
     }
 
-    /// Push fresh version/update info into the Lua-side `VersionStore` via the
-    /// priority lane so a frame pull queued right after sees it in channel
-    /// order. Only called when the reported version actually changes.
+    /// Goes through the priority lane so a frame pull queued right after sees
+    /// it in channel order.
     pub fn set_version(&self, current: &str, latest: Option<&str>) {
         self.post(Request::SetVersion {
             current: current.to_owned(),

@@ -1,4 +1,5 @@
 use makima_agent::SubmitWhen;
+use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

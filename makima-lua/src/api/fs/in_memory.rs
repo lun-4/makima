@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use event_listener::{Event, Listener};
 use globset::{Glob, GlobMatcher};
 use makima_agent::tools::grep::GrepParams;
 use makima_agent::tools::offload::OffloadBackend;
@@ -35,6 +36,7 @@ use super::{
 #[derive(Default)]
 pub struct InMemoryFs {
     inner: RwLock<Inner>,
+    written: Event,
 }
 
 #[derive(Default)]
@@ -50,11 +52,26 @@ enum Entry {
 
 impl InMemoryFs {
     pub fn new() -> Self {
-        Self {
-            inner: RwLock::new(Inner {
-                entries: BTreeMap::new(),
-                seq: 0,
-            }),
+        Self::default()
+    }
+
+    /// Waits until the file at {path} holds content {done} accepts, waking on
+    /// each write instead of polling. `None` when {timeout} passes first.
+    pub fn wait_for_file<T>(
+        &self,
+        path: &Path,
+        timeout: Duration,
+        mut done: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let written = self.written.listen();
+            if let Some(Entry::File(bytes, _)) = self.inner.read().unwrap().entries.get(path)
+                && let Some(got) = done(bytes)
+            {
+                return Some(got);
+            }
+            written.wait_deadline(deadline)?;
         }
     }
 
@@ -255,6 +272,8 @@ impl FsBackend for InMemoryFs {
             }
             let seq = Self::bump_seq(&mut inner);
             inner.entries.insert(path, Entry::File(content, seq));
+            drop(inner);
+            self.written.notify(usize::MAX);
             Ok(())
         })
     }

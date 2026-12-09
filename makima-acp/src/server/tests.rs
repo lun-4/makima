@@ -1,3 +1,4 @@
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::collections::BTreeMap;
 use std::fs::{OpenOptions, read};
 use std::slice::from_ref;

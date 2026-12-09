@@ -564,7 +564,7 @@ fn session_fixture(
         frozen: None,
     });
     if let Some((sub_rx, gate)) = relay {
-        let relay = relay_session_events(
+        let relay = relay_session_events_scoped(
             sub_rx,
             EventSender::with_identity(
                 parent_raw_tx.clone(),
@@ -580,6 +580,7 @@ fn session_fixture(
             Arc::clone(&state.subagent_info),
             None,
             false,
+            None,
         );
         smol::spawn(async move {
             let _ = gate.recv_async().await;
@@ -1431,12 +1432,13 @@ fn relay_session_events_reports_live_usage_and_done_total() {
     }
     drop(sub_tx);
 
-    smol::block_on(relay_session_events(
+    smol::block_on(relay_session_events_scoped(
         sub_rx,
         EventSender::new(parent_raw_tx),
         subagent_info,
         Some(live_tx),
         false,
+        None,
     ));
 
     let live = live_rx
@@ -1509,12 +1511,13 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         .unwrap();
     drop(sub_tx);
 
-    smol::block_on(relay_session_events(
+    smol::block_on(relay_session_events_scoped(
         sub_rx,
         EventSender::new(parent_raw_tx),
         parent_info,
         None,
         false,
+        None,
     ));
 
     let forwarded = parent_rx.recv().unwrap();

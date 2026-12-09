@@ -1,5 +1,6 @@
 use clap::Parser;
 use makima_lua::orchestration::AgentOrchestration;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_storage::id::MakimaId;
 
 use super::*;

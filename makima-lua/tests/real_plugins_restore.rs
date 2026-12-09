@@ -3,6 +3,7 @@
 //! things only the real views produce (gutters, command headers, truncation).
 
 use makima_agent::SubmitWhen;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::path::{Path, PathBuf};

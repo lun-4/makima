@@ -3,7 +3,7 @@ use crate::api::agent::create_agent_table;
 use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
-use crate::test_support::run_command;
+use crate::test_support::{PluginHostTestExt, run_command};
 use futures_lite::future::poll_once;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
@@ -788,7 +788,7 @@ fn dropped_event_handle_option_request_preserves_publication_order(claim_first: 
 fn dropped_event_handle_option_request_cancels_before_runtime_dispatch() {
     smol::block_on(async {
         let (tx, rx) = flume::unbounded();
-        let handle = EventHandle::from_tx(tx);
+        let handle = crate::test_support::hostless_handle(tx, flume::unbounded().0);
         let coordinator = test_coordinator(SessionOptionCatalog::default());
         let mut request =
             Box::pin(handle.set_session_option(coordinator.clone(), YOLO_OPTION_ID, ENABLED_VALUE));
@@ -1170,7 +1170,7 @@ fn usage_builtin_registers_command() {
 #[test]
 fn command_argument_requests_keep_only_latest_pending() {
     let (tx, rx) = flume::unbounded();
-    let handle = EventHandle::probed_for_test(tx);
+    let handle = crate::test_support::hostless_handle(tx.clone(), tx);
     let request = |arg: &str| {
         handle.collect_command_argument_items(
             CommandArgumentContext {
@@ -1219,7 +1219,7 @@ fn command_argument_requests_keep_only_latest_pending() {
 #[test]
 fn splash_requests_coalesce_across_handle_clones() {
     let (tx, rx) = flume::unbounded();
-    let handle = EventHandle::probed_for_test(tx);
+    let handle = crate::test_support::hostless_handle(tx.clone(), tx);
     let clone = handle.clone();
     let request = |width| {
         let (reply, wake) = flume::bounded(1);
@@ -1266,7 +1266,7 @@ fn splash_requests_coalesce_across_handle_clones() {
 #[test]
 fn splash_pull_wakes_unknown_when_transport_closes() {
     let (tx, rx) = flume::unbounded();
-    let handle = EventHandle::probed_for_test(tx);
+    let handle = crate::test_support::hostless_handle(tx.clone(), tx);
     let pull = thread::spawn(move || handle.splash_pull(10, 5, 1.0, 0.0));
     let work = match rx.recv().unwrap() {
         Request::SplashFrame(work) => work,

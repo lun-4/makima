@@ -525,6 +525,9 @@ function Batch:run(ctx)
     ctx:finish(self:reply())
   end)
   makima.async.gather(funs)
+  -- A child that never yields is shot inside this slice, so `gather` can
+  -- return before the hook ever ran: the token still knows.
+  self.cancelled = self.cancelled or ctx:cancelled()
   self:sweep_cancelled(self.cut_reason or tool_text.CANCELLED)
 end
 

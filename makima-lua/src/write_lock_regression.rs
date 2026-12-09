@@ -25,6 +25,7 @@ use makima_config::PluginsConfig;
 use serde_json::{Map, Value, json};
 
 use crate::api::fs::{FsBackend, InMemoryFs, InMemoryOffloadBackend};
+use crate::test_support::PluginHostTestExt;
 
 const FILE: &str = "/tmp/writelock/file.txt";
 const STATE_DIR: &str = crate::test_support::TEST_STATE_DIR;
@@ -39,12 +40,7 @@ fn boot_with_backend(
     opts: HashMap<String, Map<String, Value>>,
 ) -> (Arc<ToolRegistry>, crate::PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let mut host = crate::PluginHost::with_fs_for_tests(
-        Arc::clone(&registry),
-        backend,
-        PathBuf::from(STATE_DIR),
-    )
-    .unwrap();
+    let mut host = crate::test_support::host_on(Arc::clone(&registry), backend).unwrap();
     let config = PluginsConfig {
         enabled: true,
         names: plugins.iter().map(|s| s.to_string()).collect(),

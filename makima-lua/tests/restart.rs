@@ -1,5 +1,6 @@
 mod common;
 
+use makima_lua::test_support::PluginHostTestExt;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
