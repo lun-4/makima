@@ -10,7 +10,7 @@
 use std::io::{self, Read};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,12 +19,10 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::cancel::CancelToken;
-use makima_agent::command::{self, StandardCommands, StandardCompletions, session_capabilities};
+use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
 };
-use makima_agent::mcp::McpHandle;
-use makima_agent::permissions::PluginRuleStore;
 use makima_agent::session::{
     Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
 };
@@ -32,27 +30,25 @@ use makima_agent::session_coordinator::SessionOptionCatalog;
 use makima_agent::session_defaults;
 use makima_agent::tools::offload::OffloadCleanup;
 use makima_agent::turn_result::{TurnResult, add_event_cost};
-use makima_agent::{
-    AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, ImageSource, PermissionsConfig,
-};
+use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};
 use makima_commands::{
     CommandContent, CommandOutcome, CommandRegistry, InputDispatch, IsolatedTurn, TargetHandle,
 };
-use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use makima_lua::EventHandle;
 use makima_lua::orchestration::{
     ACTIVE_DISCOVERY_BOUND, Discovery, HeadlessServices, ModelCatalog, PinnedCommandTarget,
     TrustedTarget,
 };
-use makima_providers::model::Model;
-use makima_providers::{ProviderRegistry, TokenUsage};
+use makima_providers::TokenUsage;
 use makima_storage::StateDir;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::sessions::{SessionMeta, read_prefs};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::cli::Cli;
 use crate::command_attachments;
+use crate::headless::{HeadlessParams, start_mcp};
 
 const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
 
@@ -64,23 +60,6 @@ fn settled_cost(events: &SessionSubscription) -> Option<f64> {
         add_event_cost(&mut cost, &envelope.event);
     }
     cost
-}
-
-/// Starts the project's MCP servers and waits until their tools are listed.
-pub(crate) async fn start_mcp(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    commands: CommandRegistry,
-) -> Option<McpHandle> {
-    let (handle, errors) =
-        makima_agent::mcp::start_with_commands(cwd, project_config, commands).await;
-    if let Some(handle) = &handle {
-        handle.ready().await;
-    }
-    if !errors.is_empty() {
-        eprintln!("MCP config error: {errors}");
-    }
-    handle
 }
 
 fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
@@ -425,28 +404,34 @@ fn operation_result(outcome: Result<String, String>, session_id: &SessionRef) ->
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    cwd: PathBuf,
-    model: &Model,
-    prompt_arg: Option<String>,
-    image_paths: Vec<PathBuf>,
-    format: OutputFormat,
-    verbose: bool,
-    config: AgentConfig,
-    permissions_config: PermissionsConfig,
-    timeouts: makima_providers::Timeouts,
-    lua_handle: EventHandle,
-    defaults: SessionDefaults,
-    model_policy: Arc<ModelPolicy>,
-    providers: Arc<ProviderRegistry>,
-    system_prompt_override: Option<String>,
-    append_system_prompt: Option<String>,
-    plugin_rules: Arc<PluginRuleStore>,
-    commands: &[command::CustomCommand],
-    command_registry: CommandRegistry,
-    project_config: ProjectConfig,
-) -> Result<()> {
+pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
+    let HeadlessParams {
+        cli,
+        cwd,
+        model,
+        config,
+        permissions_config,
+        timeouts,
+        prompt_slots,
+        defaults,
+        model_policy,
+        providers,
+        plugin_rules,
+        project_config,
+        commands,
+        command_registry,
+        session_options,
+        lua_handle,
+        ..
+    } = params;
+    let Cli {
+        images: image_paths,
+        output_format: format,
+        verbose,
+        system_prompt: system_prompt_override,
+        append_system_prompt,
+        ..
+    } = cli;
     let prompt = match prompt_arg {
         Some(p) => p,
         None => {
@@ -461,11 +446,10 @@ pub fn run(
         .map(|state| read_prefs(&state))
         .unwrap_or_default();
     let defaults =
-        session_defaults::resolve(defaults, &prefs, &SessionMeta::default(), true, model);
+        session_defaults::resolve(defaults, &prefs, &SessionMeta::default(), true, &model);
     let literal = AgentInput::new(prompt, images);
     let _standard_commands =
-        StandardCommands::register(&command_registry, commands, StandardCompletions::default())?;
-    let session_options = lua_handle.session_option_catalog();
+        StandardCommands::register(&command_registry, &commands, StandardCompletions::default())?;
     let mcp_handle = smol::block_on(start_mcp(
         &cwd,
         project_config.clone(),
@@ -480,7 +464,7 @@ pub fn run(
                 config,
                 permissions_config,
                 timeouts,
-                prompt_slots: lua_handle.prompt_slot_source(),
+                prompt_slots,
                 profile: FrontendProfile::unattended(),
                 mcp_handle,
                 system_prompt_override,
@@ -489,7 +473,7 @@ pub fn run(
                 plugin_rules: Arc::clone(&plugin_rules),
                 state_dir,
                 ..InteractiveParams::new(
-                    model.clone(),
+                    model,
                     Arc::clone(&providers),
                     Arc::clone(&model_policy),
                     lua_handle.mode_registry(),

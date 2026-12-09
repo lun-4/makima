@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, BufRead, Write};
 use std::mem;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -19,19 +18,18 @@ use event_listener::Event;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
-use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
-use makima_agent::command::{
-    CustomCommand, StandardCommands, StandardCompletions, session_capabilities,
-};
+#[cfg(test)]
+use makima_agent::command::CustomCommand;
+use makima_agent::command::{StandardCommands, StandardCompletions, session_capabilities};
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::RootBinding;
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveControlSender, InteractiveInputSender, InteractiveParams,
     RootSubmission, WorkCancel,
 };
-use makima_agent::permissions::{PermissionAnswer, PermissionManager, PluginRuleStore};
+use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendObserver, FrontendServices, OpenRequest,
     PrepareOptions, ResetSeed, SessionEvent, SessionHandle, SessionSubscription, prepare,
@@ -47,8 +45,7 @@ use makima_agent::session_recovery::{OpenSessionError, SessionSource, seed_fork}
 use makima_agent::session_writer::SessionWriter;
 use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{
-    AgentConfig, AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId,
-    PermissionsConfig, ToolOutput, TurnId,
+    AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
 };
 #[cfg(test)]
 use makima_agent::{command::SessionCommandHost, headless::InteractiveHandle, session_defaults};
@@ -57,7 +54,6 @@ use makima_commands::{
     CommandRegistry, HostRequest, HostResponse, InputDispatch, Producer, ProducerPrecedence,
     Registration, TargetHandle,
 };
-use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use makima_lua::orchestration::{
     BoundHeadless, Discovery, HeadlessServices, ModelCatalog, PinnedCommandHost,
     PinnedCommandTarget, TrustedTarget,
@@ -66,7 +62,7 @@ use makima_lua::orchestration::{
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
-use makima_providers::{ImageSource, Message, ProviderRegistry, Timeouts, TokenUsage};
+use makima_providers::{ImageSource, Message, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_lock;
@@ -76,7 +72,7 @@ use tracing::warn;
 
 use crate::cli::Cli;
 use crate::command_attachments;
-use crate::print::start_mcp;
+use crate::headless::{HeadlessParams, start_mcp};
 
 mod wire;
 use wire::{
@@ -205,28 +201,6 @@ impl SdkWriter {
             },
         }))
     }
-}
-
-pub struct SdkParams {
-    pub cli: Cli,
-    pub cwd: PathBuf,
-    pub model: Model,
-    pub explicit_model: bool,
-    pub config: AgentConfig,
-    pub permissions_config: PermissionsConfig,
-    pub timeouts: Timeouts,
-    pub prompt_slots: PromptSlotSource,
-    pub defaults: SessionDefaults,
-    pub model_policy: Arc<ModelPolicy>,
-    pub providers: Arc<ProviderRegistry>,
-    pub plugin_rules: Arc<PluginRuleStore>,
-    pub project_config: ProjectConfig,
-    pub commands: Vec<CustomCommand>,
-    pub command_registry: CommandRegistry,
-    /// Plugin-registered session options, so a tool's options resolve here the
-    /// same way they do in the TUI.
-    pub session_options: makima_agent::session_coordinator::SessionOptionCatalog,
-    pub lua_handle: makima_lua::EventHandle,
 }
 
 struct Shared {
@@ -389,7 +363,7 @@ struct SdkRuntime {
 }
 
 struct SdkSession {
-    params: SdkParams,
+    params: HeadlessParams,
     storage: StateDir,
     standard_commands: Arc<StandardCommands>,
     _reset_alias: Producer,
@@ -402,7 +376,7 @@ struct SdkSession {
 
 struct SdkServices<'a> {
     lua: HeadlessServices<'a>,
-    params: &'a SdkParams,
+    params: &'a HeadlessParams,
     storage: &'a StateDir,
     permission_mode: PermissionMode,
 }
@@ -700,7 +674,7 @@ impl SdkRuntime {
 }
 
 impl SdkSession {
-    fn new(params: SdkParams, storage: StateDir, out_tx: Sender<String>) -> Result<Arc<Self>> {
+    fn new(params: HeadlessParams, storage: StateDir, out_tx: Sender<String>) -> Result<Arc<Self>> {
         let standard_commands = Arc::new(StandardCommands::register(
             &params.command_registry,
             &params.commands,
@@ -905,7 +879,7 @@ fn sdk_command_error(error: impl ToString) -> CommandError {
     CommandError::Producer(error.to_string().into())
 }
 
-pub fn run(params: SdkParams) -> Result<()> {
+pub fn run(params: HeadlessParams) -> Result<()> {
     params.cli.warn_ignored_flags();
     let storage = StateDir::resolve().context("resolve state dir")?;
     let (out_tx, out_rx) = flume::unbounded::<String>();

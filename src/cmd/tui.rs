@@ -23,6 +23,7 @@ use makima_ui::{AppSession, RunOutcome, StartupSessions};
 
 use super::load_config;
 use crate::cli::Cli;
+use crate::headless::HeadlessParams;
 use crate::setup;
 
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
@@ -342,9 +343,16 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         }
     }
 
-    if cli.is_sdk_mode() {
+    if cli.is_sdk_mode() || cli.print {
+        let sdk = cli.is_sdk_mode();
+        let initial_prompt = if sdk {
+            None
+        } else {
+            read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?
+        };
         let timeouts = stack.timeouts();
-        crate::sdk_mode::run(crate::sdk_mode::SdkParams {
+        let lua_handle = stack.plugin_host.event_handle().clone();
+        let params = HeadlessParams {
             cli,
             cwd,
             model: stack.model,
@@ -352,7 +360,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             timeouts,
-            prompt_slots: stack.plugin_host.event_handle().prompt_slot_source(),
+            prompt_slots: lua_handle.prompt_slot_source(),
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
             providers: stack.providers,
@@ -360,40 +368,17 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             project_config: trust.project_config.clone(),
             commands: stack.commands,
             command_registry: stack.plugin_host.command_registry(),
-            session_options: stack.plugin_host.event_handle().session_option_catalog(),
-            lua_handle: stack.plugin_host.event_handle().clone(),
-        })
-        .context("run sdk mode")?;
-        return Ok(());
+            session_options: lua_handle.session_option_catalog(),
+            lua_handle,
+        };
+        return if sdk {
+            crate::sdk_mode::run(params).context("run sdk mode")
+        } else {
+            crate::print::run(params, initial_prompt).context("run print mode")
+        };
     }
     let mut initial_prompt =
         read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?;
-    if cli.print {
-        let timeouts = stack.timeouts();
-        crate::print::run(
-            cwd,
-            &stack.model,
-            initial_prompt,
-            cli.images,
-            cli.output_format,
-            cli.verbose,
-            stack.config.agent,
-            stack.config.permissions,
-            timeouts,
-            stack.plugin_host.event_handle(),
-            stack.config.session_defaults,
-            Arc::new(stack.config.provider.model_policy.clone()),
-            stack.providers,
-            cli.system_prompt,
-            cli.append_system_prompt,
-            stack.plugin_host.plugin_rules(),
-            &stack.commands,
-            stack.plugin_host.command_registry(),
-            trust.project_config.clone(),
-        )
-        .context("run print mode")?;
-        return Ok(());
-    }
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);

@@ -1,5 +1,6 @@
 use super::*;
 use flume::{Receiver, Sender};
+use makima_agent::command;
 use makima_agent::session_coordinator::SessionCoordinatorHandle;
 use makima_agent::{
     ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle,
@@ -14,6 +15,9 @@ use makima_agent::{
 use makima_commands::{
     CommandError, CommandFuture, FrontendFeedback, TargetCapabilities, TargetCapability,
 };
+use makima_config::{ModelPolicy, ProjectConfig};
+use makima_providers::ProviderRegistry;
+use makima_providers::model::Model;
 use makima_providers::{
     ContentBlock, FastSupport, Invocation, Message, ModelInfo, ProviderEvent, RequestDelivery,
     RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
@@ -22,6 +26,7 @@ use makima_providers::{
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
 use std::borrow::Cow;
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use test_case::test_case;

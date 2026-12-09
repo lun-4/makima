@@ -13,9 +13,12 @@ use makima_agent::session_options::{
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
 use makima_agent::tools::ToolRegistry;
+use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, PreparedModel};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
+use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
+use makima_providers::ProviderRegistry;
 use makima_providers::StopReason;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::model::FastSupport;
@@ -117,9 +120,9 @@ impl makima_agent::session_writer::SessionIo for TerminalSyncGate {
     }
 }
 
-fn reset_sdk_params(cwd: PathBuf) -> SdkParams {
+fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
     use clap::Parser;
-    SdkParams {
+    HeadlessParams {
         cli: Cli::parse_from(["makima"]),
         cwd: cwd.clone(),
         model: Model::from_spec(RESET_MODEL).unwrap(),
