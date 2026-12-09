@@ -1,13 +1,14 @@
 use makima_domain::LockExt;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use event_listener::{Event, EventListener};
 use makima_providers::ThinkingConfig;
 use thiserror::Error;
+
+#[cfg(test)]
+use crate::test_util::Checkpoints;
 
 pub const MODEL_OPTION_ID: &str = "model";
 pub const YOLO_OPTION_ID: &str = "yolo";
@@ -207,13 +208,17 @@ impl Deref for OptionsState {
 }
 
 #[cfg(test)]
-type OptionsProjector = Box<dyn Fn(&SessionOptionsSnapshot) + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OptionsCheckpoint {
+    /// A committed snapshot is published, before subscribers wake.
+    Published,
+}
 
 pub struct SessionOptions {
     state: Mutex<OptionsState>,
     changed: Event,
     #[cfg(test)]
-    projector: OnceLock<OptionsProjector>,
+    pub(crate) checkpoints: Checkpoints<OptionsCheckpoint>,
 }
 
 pub(crate) struct SessionOptionsReservation {
@@ -232,7 +237,7 @@ impl SessionOptionsReservation {
         state.committed = candidate.state;
         let snapshot = snapshot(&state);
         drop(state);
-        self.options.published(&snapshot);
+        self.options.published();
         snapshot
     }
 }
@@ -286,20 +291,9 @@ impl SessionOptionDefinition {
 }
 
 impl SessionOptions {
-    /// Applies {project} to the current snapshot and then to every committed
-    /// one, synchronously and before subscribers wake. One projector per
-    /// store; a second is ignored.
-    #[cfg(test)]
-    pub fn project(&self, project: impl Fn(&SessionOptionsSnapshot) + Send + Sync + 'static) {
-        project(&self.snapshot());
-        let _ = self.projector.set(Box::new(project));
-    }
-
-    fn published(&self, _snapshot: &SessionOptionsSnapshot) {
+    fn published(&self) {
         #[cfg(test)]
-        if let Some(project) = self.projector.get() {
-            project(_snapshot);
-        }
+        self.checkpoints.hit(OptionsCheckpoint::Published);
         self.changed.notify(usize::MAX);
     }
 
@@ -343,7 +337,7 @@ impl SessionOptions {
             }),
             changed: Event::new(),
             #[cfg(test)]
-            projector: OnceLock::new(),
+            checkpoints: Checkpoints::default(),
         }))
     }
 
@@ -571,32 +565,11 @@ impl SessionOptions {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn commit_batch(
-        candidates: Vec<(&SessionOptionsReservation, SessionOptionsCandidate)>,
-    ) -> Result<Vec<SessionOptionsSnapshot>, SessionOptionError> {
-        Self::commit_batch_with(candidates, || Ok(()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn commit_batch_with(
-        candidates: Vec<(&SessionOptionsReservation, SessionOptionsCandidate)>,
-        before_commit: impl FnOnce() -> Result<(), SessionOptionError>,
-    ) -> Result<Vec<SessionOptionsSnapshot>, SessionOptionError> {
-        let reservations = candidates
-            .iter()
-            .map(|(reservation, _)| *reservation)
-            .collect::<Vec<_>>();
-        let snapshots = Self::commit_batch_unpublished(candidates, before_commit)?;
-        Self::publish_batch(reservations.into_iter().zip(&snapshots));
-        Ok(snapshots)
-    }
-
     pub(crate) fn publish_batch<'a>(
-        snapshots: impl IntoIterator<Item = (&'a SessionOptionsReservation, &'a SessionOptionsSnapshot)>,
+        reservations: impl IntoIterator<Item = &'a SessionOptionsReservation>,
     ) {
-        for (reservation, snapshot) in snapshots {
-            reservation.options.published(snapshot);
+        for reservation in reservations {
+            reservation.options.published();
         }
     }
 
@@ -635,64 +608,6 @@ impl SessionOptions {
             snapshots.push(snapshot(guard));
         }
         Ok(snapshots)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn restore_reserved_batch_if_versions(
-        snapshots: Vec<(&SessionOptionsReservation, u64, SessionOptionsSnapshot)>,
-    ) -> bool {
-        if snapshots
-            .iter()
-            .enumerate()
-            .any(|(index, (reservation, _, _))| {
-                snapshots[..index]
-                    .iter()
-                    .any(|(previous, _, _)| Arc::ptr_eq(&reservation.options, &previous.options))
-            })
-        {
-            return false;
-        }
-        let changed = snapshots
-            .iter()
-            .map(|(reservation, _, _)| Arc::clone(&reservation.options))
-            .collect::<Vec<_>>();
-        let mut guards = changed
-            .iter()
-            .map(|options| options.state.lock_unpoisoned())
-            .collect::<Vec<_>>();
-        if guards
-            .iter()
-            .zip(&snapshots)
-            .any(|(guard, (_, expected_version, _))| guard.version != *expected_version)
-        {
-            return false;
-        }
-        for (guard, (_, _, snapshot)) in guards.iter_mut().zip(snapshots) {
-            guard.committed = State {
-                version: snapshot.version,
-                pending_fast_model: snapshot.pending_fast_model,
-                definitions: snapshot
-                    .options
-                    .iter()
-                    .map(|option| option.definition.clone())
-                    .collect(),
-                values: snapshot
-                    .options
-                    .iter()
-                    .map(|option| {
-                        (
-                            Arc::clone(&option.definition.id),
-                            Arc::clone(&option.current_value),
-                        )
-                    })
-                    .collect(),
-            };
-        }
-        drop(guards);
-        for options in changed {
-            options.published(&options.snapshot());
-        }
-        true
     }
 
     pub(crate) fn prepare_replace_definition(
@@ -1211,48 +1126,6 @@ mod tests {
             Err(SessionOptionError::StaleHandle(_))
         ));
         set(&options, FAST_OPTION_ID, DISABLED_VALUE).unwrap();
-    }
-
-    #[test]
-    fn rollback_does_not_overwrite_a_newer_option_update() {
-        let options = SessionOptions::new(
-            vec![definition(YOLO_OPTION_ID, DISABLED_VALUE)],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let previous = options.snapshot();
-        let candidate = options
-            .prepare_set(YOLO_OPTION_ID, ENABLED_VALUE)
-            .unwrap()
-            .unwrap();
-        let reservation = options.reserve(&candidate).unwrap();
-        let committed = SessionOptions::commit_batch(vec![(&reservation, candidate)]).unwrap();
-        drop(reservation);
-        let newer = set(&options, YOLO_OPTION_ID, DISABLED_VALUE).unwrap();
-        let reservation = options.try_reserve(None).unwrap();
-
-        assert!(!SessionOptions::restore_reserved_batch_if_versions(vec![(
-            &reservation,
-            committed[0].version,
-            previous,
-        )]));
-        assert_eq!(options.snapshot(), newer);
-    }
-
-    #[test]
-    fn duplicate_restore_target_is_rejected() {
-        let options = SessionOptions::new(
-            vec![definition(YOLO_OPTION_ID, DISABLED_VALUE)],
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let snapshot = options.snapshot();
-        let reservation = options.try_reserve(None).unwrap();
-
-        assert!(!SessionOptions::restore_reserved_batch_if_versions(vec![
-            (&reservation, snapshot.version, snapshot.clone()),
-            (&reservation, snapshot.version, snapshot),
-        ]));
     }
 
     #[test]

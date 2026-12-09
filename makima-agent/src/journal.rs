@@ -38,6 +38,8 @@ use crate::state::{
     StateChangeEvent, StateChangeReason, StateEdit, StateError, StateRevision, StateRuntime,
     StateScope, read_slot, validate_access, validate_record,
 };
+#[cfg(test)]
+use crate::test_util::Checkpoints;
 use crate::tools::offload::OffloadStore;
 use crate::{HistorySnapshot, Post, ToolOutput, TurnOutcome};
 
@@ -836,7 +838,16 @@ pub struct SessionJournal {
     writer_error: Mutex<Option<String>>,
     conversion_changed: Event,
     #[cfg(test)]
-    commit_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) checkpoints: Checkpoints<JournalCheckpoint>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum JournalCheckpoint {
+    /// Inside a commit, before the journal lock is taken.
+    Commit,
+    /// Before a state-change notice is sent to its subscribers.
+    NoticeDispatch,
 }
 
 impl Default for SessionJournal {
@@ -869,7 +880,7 @@ impl Default for SessionJournal {
             writer_error: Mutex::default(),
             conversion_changed: Event::new(),
             #[cfg(test)]
-            commit_probe: Mutex::default(),
+            checkpoints: Checkpoints::default(),
         }
     }
 }
@@ -880,12 +891,6 @@ impl SessionJournal {
             persistent: false,
             ..Self::default()
         }
-    }
-
-    /// Runs {probe} once, inside the next commit.
-    #[cfg(test)]
-    pub(crate) fn probe_next_commit(&self, probe: Box<dyn FnOnce() + Send>) {
-        *self.commit_probe.lock_unpoisoned() = Some(probe);
     }
 
     /// Makes checkpoints fail as a lost turn-result conversion does.
@@ -950,6 +955,7 @@ impl SessionJournal {
         Ok(journal)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_exact_snapshot(
         session: &StoredSession,
         mut snapshot: SessionJournalSnapshot,
@@ -2356,9 +2362,7 @@ impl SessionJournal {
         apply: impl FnOnce(),
     ) -> Result<(u64, Vec<StateChangeEvent>), JournalError> {
         #[cfg(test)]
-        if let Some(probe) = self.commit_probe.lock_unpoisoned().take() {
-            probe();
-        }
+        self.checkpoints.hit(JournalCheckpoint::Commit);
         let mut state = self.lock();
         let commit = build(&state.snapshot);
         let (revision, events) = self.commit_locked(&mut state, commit)?;

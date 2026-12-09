@@ -3,7 +3,7 @@ use super::manager_error::ManagerError;
 #[cfg(any(test, feature = "test-util"))]
 use super::test_support::ManagerCheckpoint;
 use super::types::{
-    AgentIncarnation, AgentMetadata, AgentRef, AgentResidency, CurrentManagedTurn, GraphLifecycle,
+    AgentMetadata, AgentRef, AgentResidency, CurrentManagedTurn, GraphLifecycle,
     ManagedCompactionWait, ManagedPromptWait, ManagedWait, PromptWaitError, SpawnPublication,
     SpawnRestoration, TurnPermitLease,
 };
@@ -18,9 +18,7 @@ use event_listener::Event;
 use futures_lite::future::or;
 use makima_domain::LockExt;
 use makima_providers::Message;
-use makima_storage::session_state::{
-    StateChange, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
-};
+use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAgentRecord};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
@@ -72,29 +70,6 @@ impl AgentManagerHandle {
             initial_messages,
             shared_messages,
             factory,
-        )
-        .await
-    }
-
-    pub async fn create_root_deferred_with_config<F, E>(
-        &self,
-        config: Option<crate::actor::EffectiveAgentConfig>,
-        initial_messages: Vec<Message>,
-        shared_messages: Option<SharedMessages>,
-        factory: F,
-        start: flume::Receiver<()>,
-    ) -> Result<AgentRef, ManagerError>
-    where
-        F: FnOnce(AgentId) -> Result<Box<dyn ActorBackend>, E>,
-        E: ToString,
-    {
-        self.create_root_deferred_with_id_and_config(
-            AgentId::generate(),
-            config,
-            initial_messages,
-            shared_messages,
-            factory,
-            start,
         )
         .await
     }
@@ -1218,49 +1193,6 @@ impl AgentManagerHandle {
             }
             _ => ManagerError::Policy(error.to_string()),
         }
-    }
-
-    pub fn set_agent_restoration(
-        &self,
-        incarnation: &AgentIncarnation,
-        spec: StoredAgentSpec,
-        restorable: Result<(), String>,
-    ) -> Result<(), ManagerError> {
-        let graph = self.lock_graph();
-        if incarnation.manager_generation != self.generation() {
-            return Err(ManagerError::WrongManager);
-        }
-        let node = graph
-            .nodes
-            .get(&incarnation.agent_id)
-            .ok_or(ManagerError::UnknownAgent(incarnation.agent_id))?;
-        if node.reservation != incarnation.reservation {
-            return Err(ManagerError::StaleIncarnation(incarnation.agent_id));
-        }
-        if graph.shutting_down {
-            return Err(ManagerError::GraphShutdown);
-        }
-        if node.reservation_pending
-            || node.revision_pending
-            || node.lifecycle != GraphLifecycle::Live
-        {
-            return Err(ManagerError::NonLiveAgent(incarnation.agent_id));
-        }
-        let mut record = self
-            .0
-            .journal
-            .agent(incarnation.agent_id)
-            .ok_or(ManagerError::UnknownAgent(incarnation.agent_id))?;
-        record.spec = Some(spec);
-        record.restorable = restorable;
-        self.0
-            .journal
-            .commit(JournalCommit {
-                agents: vec![record],
-                ..Default::default()
-            })
-            .map_err(|error| ManagerError::Policy(error.to_string()))?;
-        Ok(())
     }
 
     pub(super) fn finish_failed_commit(&self, agent_id: AgentId, reservation: u64) {

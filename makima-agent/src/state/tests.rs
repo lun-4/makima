@@ -1,7 +1,7 @@
 use super::{StateChangeReason, StateError, StateRevision, StateScope, StateSlot, StateSlotSpec};
 use crate::{
     AgentId, CancelToken, History, HistorySnapshot, TurnId,
-    journal::{JournalChange, JournalCommit, SessionJournal},
+    journal::{JournalChange, JournalCheckpoint, JournalCommit, SessionJournal},
 };
 use makima_storage::session_state::{StateChange, StoredAgentRecord};
 use makima_storage::test_util::test_record;
@@ -453,7 +453,9 @@ fn concurrent_commit_and_transition_notices_follow_install_order(prepared: bool)
     let receiver = journal.subscribe_state_changes();
     let (entered, entry) = flume::bounded(1);
     let (release, released) = flume::bounded(1);
-    journal.lock().plugin_state.dispatch_gate = Some((entered, released));
+    journal
+        .checkpoints
+        .pause_with(JournalCheckpoint::NoticeDispatch, entered, released);
     let first_access = access.clone();
     let first_slot = state_slot.clone();
     let first_journal = Arc::clone(&journal);

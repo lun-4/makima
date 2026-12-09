@@ -67,10 +67,6 @@ impl AgentActorHandle {
         (*self.inner.history.load_full()).clone()
     }
 
-    pub fn committed_message_count(&self) -> usize {
-        self.inner.history.load().messages.len()
-    }
-
     #[cfg(any(test, feature = "test-util"))]
     pub fn committed_history(&self) -> std::sync::Arc<Vec<Message>> {
         std::sync::Arc::clone(&self.inner.history.load().messages)
@@ -94,18 +90,6 @@ impl AgentActorHandle {
     }
 
     pub fn transcript(&self, request: TranscriptRequest) -> Result<TranscriptSnapshot, ActorError> {
-        self.transcript_inner(
-            request,
-            #[cfg(test)]
-            || {},
-        )
-    }
-
-    pub(super) fn transcript_inner(
-        &self,
-        request: TranscriptRequest,
-        #[cfg(test)] after_snapshot: impl FnOnce(),
-    ) -> Result<TranscriptSnapshot, ActorError> {
         request.validate()?;
         let (history, through_turn, end) = {
             // Settlement takes outcomes before state, then coverage. Keep that order
@@ -140,8 +124,10 @@ impl AgentActorHandle {
             };
             (history, through_turn, end)
         };
-        #[cfg(test)]
-        after_snapshot();
+        #[cfg(any(test, feature = "test-util"))]
+        self.inner
+            .checkpoints
+            .hit(super::ActorCheckpoint::AfterTranscriptSnapshot);
         bounded_snapshot(
             &history.messages[..end],
             through_turn,

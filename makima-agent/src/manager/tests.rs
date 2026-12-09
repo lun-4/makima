@@ -5032,7 +5032,7 @@ fn transcript_key_query_includes_reservations_and_hidden_logical_agents() {
     assert!(hidden.transcript_key_in_use(KEY));
     assert!(!hidden.transcript_key_in_use(AVAILABLE));
     assert_eq!(journal.pending_revision(), pending_revision);
-    let reserved_child = smol::block_on(manager.spawn_child_with(
+    let _reserved_child = smol::block_on(manager.spawn_child_with(
         &current,
         AgentMetadata {
             transcript_key: Some(RESERVED.into()),
@@ -5049,7 +5049,18 @@ fn transcript_key_query_includes_reservations_and_hidden_logical_agents() {
     .unwrap();
     assert!(hidden.transcript_key_in_use(RESERVED));
     assert!(matches!(
-        manager.set_agent_transcript_key(reserved_child.id(), KEY.into()),
+        smol::block_on(manager.spawn_child_with(
+            &current,
+            AgentMetadata {
+                transcript_key: Some(KEY.into()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            |_| -> Result<Box<dyn ActorBackend>, String> {
+                panic!("duplicate transcript key reached the actor factory")
+            },
+        )),
         Err(ManagerError::Policy(_))
     ));
     journal
@@ -5136,15 +5147,22 @@ fn child_graph_metadata_is_persisted_and_explicit_close_is_durable() {
     let snapshot = journal.snapshot();
     assert_eq!(journal.agent(child.id()).unwrap().transcript_key, TOOL);
     let created = journal.agent(child.id()).unwrap().created_seq;
-    manager
-        .set_agent_transcript_key(child.id(), TOOL.into())
-        .unwrap();
+    assert!(matches!(
+        smol::block_on(manager.spawn_child_with(
+            &current,
+            AgentMetadata {
+                transcript_key: Some(String::new()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            |_| -> Result<Box<dyn ActorBackend>, String> {
+                panic!("empty transcript key reached the actor factory")
+            },
+        )),
+        Err(ManagerError::Policy(_))
+    ));
     assert_eq!(journal.snapshot().revision, snapshot.revision);
-    assert!(
-        manager
-            .set_agent_transcript_key(child.id(), String::new())
-            .is_err()
-    );
     assert_eq!(journal.agent(child.id()).unwrap().created_seq, created);
     let mut session = Session::new("test/model", ".");
     snapshot.apply_to(&mut session).unwrap();
@@ -6013,8 +6031,8 @@ fn closing_idle_child_retains_identity_quota_until_retired() {
 }
 
 #[test]
-fn closing_descendants_does_not_resurrect_closed_tombstones() {
-    let (manager, root, current, gate) = active_root(AgentLimits::default());
+fn closing_closed_child_does_not_resurrect_its_tombstone() {
+    let (manager, _root, current, gate) = active_root(AgentLimits::default());
     let child = smol::block_on(manager.spawn_child(
         &current,
         AgentMetadata::default(),
@@ -6031,7 +6049,7 @@ fn closing_descendants_does_not_resurrect_closed_tombstones() {
     );
     let revision = manager.lock_graph().revision;
 
-    manager.close_descendants(root.id()).unwrap();
+    manager.close_subtree(child.id()).unwrap();
 
     assert_eq!(
         child.snapshot().unwrap().graph_lifecycle,
@@ -6523,7 +6541,7 @@ fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
 }
 
 #[test]
-fn close_descendants_rejects_reserved_child_and_preserves_root() {
+fn closing_reserved_child_rejects_its_creation_and_preserves_root() {
     let (manager, root, current, root_gate) = active_root(AgentLimits::default());
     let creating = manager.clone();
     let child_current = current.clone();
@@ -6544,7 +6562,7 @@ fn close_descendants_rejects_reserved_child_and_preserves_root() {
     });
     let child_id = reserved_rx.recv().unwrap();
 
-    manager.close_descendants(root.id()).unwrap();
+    manager.close_subtree(child_id).unwrap();
     assert_eq!(
         manager.node(root.id()).unwrap().graph_lifecycle,
         GraphLifecycle::Live

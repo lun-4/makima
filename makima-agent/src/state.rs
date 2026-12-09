@@ -184,8 +184,6 @@ pub(crate) struct StateRuntime {
     pub(crate) subscribers: Vec<flume::Sender<StateChangeEvent>>,
     notices: VecDeque<StateNotice>,
     draining_notices: bool,
-    #[cfg(test)]
-    dispatch_gate: Option<(flume::Sender<()>, flume::Receiver<()>)>,
     pub(crate) valid: bool,
 }
 
@@ -200,8 +198,6 @@ impl Default for StateRuntime {
             subscribers: Vec::new(),
             notices: VecDeque::new(),
             draining_notices: false,
-            #[cfg(test)]
-            dispatch_gate: None,
             valid: true,
         }
     }
@@ -591,13 +587,8 @@ impl SessionJournal {
                 }
             };
             #[cfg(test)]
-            {
-                let gate = self.lock().plugin_state.dispatch_gate.take();
-                if let Some((entered, release)) = gate {
-                    entered.send(()).unwrap();
-                    release.recv().unwrap();
-                }
-            }
+            self.checkpoints
+                .hit(crate::journal::JournalCheckpoint::NoticeDispatch);
             for subscriber in notice.subscribers {
                 let _ = subscriber.send(notice.event.clone());
             }

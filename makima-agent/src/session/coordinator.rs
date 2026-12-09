@@ -757,6 +757,7 @@ impl SessionCoordinatorHandle {
             .ok_or(SessionCoordinatorError::StaleSession(session_id))
     }
 
+    #[cfg(test)]
     pub fn rebind_checkpoint_writer(
         &self,
         checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>>,
@@ -1647,15 +1648,6 @@ impl SessionReadHandle {
         binding.agent.effective_config().ok().flatten()
     }
 
-    /// See [`SessionOptions::project`].
-    #[cfg(test)]
-    pub fn project_options(
-        &self,
-        project: impl Fn(&SessionOptionsSnapshot) + Send + Sync + 'static,
-    ) {
-        self.options.project(project);
-    }
-
     pub fn model(&self) -> Option<Arc<str>> {
         self.config().map(|config| Arc::from(config.model.spec()))
     }
@@ -2101,8 +2093,7 @@ async fn finish_plugin_options(
         SessionOptions::publish_batch(
             prepared
                 .iter()
-                .zip(&snapshots)
-                .map(|((staged, _), snapshot)| (staged.reservation.as_ref(), snapshot)),
+                .map(|(staged, _)| staged.reservation.as_ref()),
         );
         installed = true;
         let mut save_error = None;

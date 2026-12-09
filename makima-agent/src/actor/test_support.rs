@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use makima_domain::LockExt;
 
-use super::{ActorError, ActorInner, ActorLifecycle, AgentActorHandle, lifecycle_error};
+use super::{
+    ActorError, ActorInner, ActorLifecycle, AgentActorHandle, PendingSubmission, lifecycle_error,
+};
 use crate::test_util::Checkpoints;
-#[cfg(test)]
 use crate::types::TurnId;
+#[cfg(test)]
+use crate::types::TurnOutcome;
 
 const QUIESCENCE_BARRIER_ROUNDS: usize = 256;
 
@@ -22,6 +25,8 @@ pub enum ActorCheckpoint {
     /// anything else touches the actor.
     AfterInstructionTake,
     StalePreparation,
+    /// After a transcript read captured its history, before it renders it.
+    AfterTranscriptSnapshot,
     /// The runner ran out of work.
     Drained,
 }
@@ -89,6 +94,36 @@ impl AgentActorHandle {
         receive.recv_async().await.map_err(|_| ActorError::Closed)
     }
 
+    pub fn pending_submissions(&self) -> Vec<PendingSubmission> {
+        let state = self.inner.state.lock_unpoisoned();
+        let mut pending: Vec<_> = state
+            .instructions
+            .values()
+            .flat_map(|inbox| {
+                inbox
+                    .initial
+                    .iter()
+                    .cloned()
+                    .chain(inbox.pending.iter().map(|entry| entry.presentation.clone()))
+            })
+            .collect();
+        pending.sort_by_key(|submission| submission.id);
+        pending
+    }
+
+    pub fn cancel_local(&self, displayed: u64) -> (Option<TurnId>, u64) {
+        let mut state = self.inner.state.lock_unpoisoned();
+        let cut = self.capture_local_cancel(&mut state, displayed);
+        drop(state);
+        let captured = (cut.turn_id, cut.fence);
+        self.settle_local_cancel(cut);
+        captured
+    }
+
+    pub fn committed_message_count(&self) -> usize {
+        self.inner.history.load().messages.len()
+    }
+
     /// Receives a probe the next time the runner runs out of work.
     pub(crate) fn next_drain(&self) -> flume::Receiver<ActorRuntimeProbe> {
         let (sender, receiver) = flume::bounded(1);
@@ -104,6 +139,39 @@ impl AgentActorHandle {
 
 #[cfg(test)]
 impl AgentActorHandle {
+    pub(crate) fn allocate_processing_presentation(
+        &self,
+        turn_id: TurnId,
+        displayed: Option<u64>,
+    ) -> Result<u64, ActorError> {
+        let mut state = self.inner.state.lock_unpoisoned();
+        if state.lifecycle != ActorLifecycle::Open {
+            return Err(lifecycle_error(state.lifecycle));
+        }
+        let processing = state
+            .processing
+            .as_ref()
+            .filter(|processing| processing.turn_id == Some(turn_id))
+            .ok_or(ActorError::UnknownTurn(turn_id))?;
+        if processing.cancellation_reason.is_some() {
+            return Err(ActorError::PolicyCancelled);
+        }
+        if displayed == Some(state.presentation) {
+            return Ok(state.presentation);
+        }
+        state.presentation += 1;
+        Ok(state.presentation)
+    }
+
+    /// Exact wait for a turn's published outcome, including its terminal checkpoint.
+    pub(crate) async fn wait_outcome(&self, turn_id: TurnId) -> Result<TurnOutcome, ActorError> {
+        if let Some(ticket) = self.turn_ticket(turn_id) {
+            return Ok(ticket.wait().await);
+        }
+        self.outcome(turn_id)
+            .ok_or(ActorError::UnknownTurn(turn_id))
+    }
+
     /// Captures the nominal processing turn, including the pop/install gap.
     pub(crate) fn processing_turn_id(&self) -> Option<TurnId> {
         self.inner

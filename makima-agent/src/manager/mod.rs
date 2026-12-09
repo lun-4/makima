@@ -1013,50 +1013,6 @@ impl AgentManagerHandle {
         }
     }
 
-    /// Read the latest admitted ticket even while its actor is closing or closed.
-    /// Nonresident agents fall back to their latest stored terminal result.
-    pub fn latest_retained_turn_ticket(
-        &self,
-        agent: &AgentRef,
-    ) -> Result<Option<TurnTicket>, ManagerError> {
-        if !self.same_manager(&agent.manager) {
-            return Err(ManagerError::WrongManager);
-        }
-        let actor = {
-            let graph = self.lock_graph();
-            let node = graph
-                .nodes
-                .get(&agent.agent_id)
-                .ok_or(ManagerError::UnknownAgent(agent.agent_id))?;
-            node.actor.clone()
-        };
-        if let Some(actor) = actor {
-            return Ok(actor.latest_ticket());
-        }
-        let snapshot = self
-            .0
-            .journal
-            .checkpoint_snapshot()
-            .map_err(ManagerError::InvalidGraph)?;
-        let view = snapshot
-            .fold()
-            .map_err(|error| ManagerError::InvalidGraph(error.to_string()))?;
-        view.scopes
-            .get(&Some(agent.agent_id))
-            .and_then(|scope| scope.results.back())
-            .map(|(turn, _)| self.retained_turn_ticket(agent, *turn))
-            .transpose()
-    }
-
-    pub fn retained_turn_ticket_with(
-        &self,
-        agent: &AgentRef,
-        turn_id: TurnId,
-        resolve: impl FnMut(&StoredOffloadRef) -> io::Result<Vec<u8>>,
-    ) -> Result<crate::TurnTicket, ManagerError> {
-        self.retained_turn_ticket_inner(agent, turn_id, resolve)
-    }
-
     pub fn retained_turn_ticket(
         &self,
         agent: &AgentRef,

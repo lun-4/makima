@@ -160,29 +160,6 @@ impl AgentManagerHandle {
         Ok(manager)
     }
 
-    pub fn pending_continuation_agents(&self) -> Result<Vec<AgentId>, ManagerError> {
-        let view = self
-            .0
-            .journal
-            .snapshot()
-            .fold()
-            .map_err(|error| ManagerError::InvalidGraph(error.to_string()))?;
-        let graph = self.lock_graph();
-        Ok(view
-            .scopes
-            .iter()
-            .filter_map(|(agent, scope)| {
-                let agent = (*agent)?;
-                (scope.has_pending_continuation()
-                    && graph.nodes.get(&agent).is_some_and(|node| {
-                        node.lifecycle == GraphLifecycle::Dormant
-                            && node.residency == AgentResidency::Dormant
-                    }))
-                .then_some(agent)
-            })
-            .collect())
-    }
-
     pub fn pending_continuation_count(&self) -> Result<usize, ManagerError> {
         let view = self
             .0

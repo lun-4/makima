@@ -1867,23 +1867,6 @@ impl AgentActorHandle {
                 .any(|operation| matches!(operation, ActorOperation::Compact { .. }))
     }
 
-    pub fn pending_submissions(&self) -> Vec<PendingSubmission> {
-        let state = self.inner.state.lock_unpoisoned();
-        let mut pending: Vec<_> = state
-            .instructions
-            .values()
-            .flat_map(|inbox| {
-                inbox
-                    .initial
-                    .iter()
-                    .cloned()
-                    .chain(inbox.pending.iter().map(|entry| entry.presentation.clone()))
-            })
-            .collect();
-        pending.sort_by_key(|submission| submission.id);
-        pending
-    }
-
     pub fn remove_submission(&self, id: SubmissionId) -> Option<PendingSubmission> {
         let mut state = self.inner.state.lock_unpoisoned();
         let turn_id = state.instructions.iter().find_map(|(turn_id, inbox)| {
@@ -1993,30 +1976,6 @@ impl AgentActorHandle {
             .state
             .lock_unpoisoned()
             .reserve_presentation(displayed)
-    }
-
-    pub fn allocate_processing_presentation(
-        &self,
-        turn_id: TurnId,
-        displayed: Option<u64>,
-    ) -> Result<u64, ActorError> {
-        let mut state = self.inner.state.lock_unpoisoned();
-        if state.lifecycle != ActorLifecycle::Open {
-            return Err(lifecycle_error(state.lifecycle));
-        }
-        let processing = state
-            .processing
-            .as_ref()
-            .filter(|processing| processing.turn_id == Some(turn_id))
-            .ok_or(ActorError::UnknownTurn(turn_id))?;
-        if processing.cancellation_reason.is_some() {
-            return Err(ActorError::PolicyCancelled);
-        }
-        if displayed == Some(state.presentation) {
-            return Ok(state.presentation);
-        }
-        state.presentation += 1;
-        Ok(state.presentation)
     }
 
     pub fn identity(&self) -> ActorIdentity {
@@ -2527,37 +2486,6 @@ impl AgentActorHandle {
         Ok(generation)
     }
 
-    pub fn push_control(
-        &self,
-        name: String,
-        correlation: String,
-        payload: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Result<(), ActorError> {
-        let mut state = self.inner.state.lock_unpoisoned();
-        if state.lifecycle != ActorLifecycle::Open {
-            return Err(lifecycle_error(state.lifecycle));
-        }
-        self.inner.validate_effect_admission()?;
-        state.next_operation_id = state.next_operation_id.wrapping_add(1);
-        let id = state.next_operation_id;
-        let presentation_id = state.reserve_presentation(0);
-        state.operations.push_back(ActorOperation::Control {
-            id,
-            control: ControlWork {
-                name,
-                correlation,
-                work: ActorWorkIdentity::new(
-                    self.inner.agent_id,
-                    ActorWorkKind::Control { operation_id: id },
-                    presentation_id,
-                ),
-                payload,
-            },
-        });
-        drive_operations(&self.inner, &mut state);
-        Ok(())
-    }
-
     /// Queues a standalone compaction and returns the handle its settlement
     /// resolves. A compact whose run was precancelled settles `cancelled`
     /// at once instead of queueing.
@@ -2621,6 +2549,37 @@ impl AgentActorHandle {
 
     /// Removes an admitted turn from the queue and terminalizes it instead
     /// of stranding it.
+    pub fn push_control(
+        &self,
+        name: String,
+        correlation: String,
+        payload: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Result<(), ActorError> {
+        let mut state = self.inner.state.lock_unpoisoned();
+        if state.lifecycle != ActorLifecycle::Open {
+            return Err(lifecycle_error(state.lifecycle));
+        }
+        self.inner.validate_effect_admission()?;
+        state.next_operation_id = state.next_operation_id.wrapping_add(1);
+        let id = state.next_operation_id;
+        let presentation_id = state.reserve_presentation(0);
+        state.operations.push_back(ActorOperation::Control {
+            id,
+            control: ControlWork {
+                name,
+                correlation,
+                work: ActorWorkIdentity::new(
+                    self.inner.agent_id,
+                    ActorWorkKind::Control { operation_id: id },
+                    presentation_id,
+                ),
+                payload,
+            },
+        });
+        drive_operations(&self.inner, &mut state);
+        Ok(())
+    }
+
     pub fn remove(&self, turn_id: TurnId) -> Result<TurnOutcome, ActorError> {
         let mut state = self.inner.state.lock_unpoisoned();
         let deferred = state
@@ -2710,15 +2669,6 @@ impl AgentActorHandle {
 
     pub fn outcome(&self, turn_id: TurnId) -> Option<TurnOutcome> {
         self.inner.outcomes.lock_unpoisoned().get(&turn_id).cloned()
-    }
-
-    /// Exact wait for a turn's published outcome, including its terminal checkpoint.
-    pub async fn wait_outcome(&self, turn_id: TurnId) -> Result<TurnOutcome, ActorError> {
-        if let Some(ticket) = self.turn_ticket(turn_id) {
-            return Ok(ticket.wait().await);
-        }
-        self.outcome(turn_id)
-            .ok_or(ActorError::UnknownTurn(turn_id))
     }
 
     pub(crate) fn preserve_unfinished_turns(&self) {
