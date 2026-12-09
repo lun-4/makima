@@ -189,7 +189,6 @@ impl EventLoop<'_> {
             ProviderUsageResolution::CompletedWithIdentity { provider, result } => {
                 (provider, result)
             }
-            ProviderUsageResolution::Completed(result) => (*self.provider_usage.provider(), result),
             ProviderUsageResolution::ProviderChanged { .. } => {
                 return Err(PROVIDER_USAGE_CHANGED_ERR.to_owned());
             }

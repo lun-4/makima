@@ -4039,10 +4039,6 @@ impl App {
         (snapshot.generation, dirty)
     }
 
-    pub fn tick(&mut self) -> Dirty {
-        self.tick_at(Instant::now())
-    }
-
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = std::mem::take(&mut self.pending_dirty)
@@ -4132,12 +4128,6 @@ impl App {
     fn terminalize_turn(&mut self, message: &str) {
         self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
         self.sync_task_picker();
-    }
-
-    pub fn flush_all_chats(&mut self) {
-        for chat in &mut self.chats {
-            chat.flush();
-        }
     }
 
     fn route_paste(&mut self, text: &str) {

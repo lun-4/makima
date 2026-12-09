@@ -67,6 +67,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use test_case::test_case;
 
+impl App {
+    pub(crate) fn tick(&mut self) -> Dirty {
+        self.tick_at(Instant::now())
+    }
+}
+
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 const NO_COMMAND_WINDOW: Duration = Duration::from_secs(1);
 const SETTLE_POLL: Duration = Duration::from_millis(1);
