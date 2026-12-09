@@ -2,6 +2,7 @@
 
 local codec = require("providers.codec")
 local sse = require("providers.sse")
+local util = require("providers.util")
 
 local M = {}
 
@@ -178,7 +179,7 @@ function M.stream(response, emit)
       end
       break
     end
-    if event.data:match("^%s*(.-)%s*$") == DONE then
+    if util.trim(event.data) == DONE then
       break
     end
     local chunk = makima.json.decode(event.data)

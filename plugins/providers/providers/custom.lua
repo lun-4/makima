@@ -8,6 +8,7 @@
 -- `M.creator(notes)` the spec whose login adds a section, with {notes}
 -- after its own on the providers reference page.
 
+local anthropic = require("providers.anthropic")
 local chat = require("providers.chat_completions")
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
@@ -15,6 +16,7 @@ local openai = require("providers.openai")
 local responses = require("providers.responses")
 local routes = require("providers.routes")
 local thinking = require("providers.thinking")
+local util = require("providers.util")
 
 local M = {}
 
@@ -118,7 +120,10 @@ end
 M.PROTOCOLS = {
   openai = openai_protocol(chat_stream),
   ["openai-responses"] = openai_protocol(responses_stream),
-  anthropic = routed_protocol("anthropic", { context_window = 200000, max_output_tokens = 128000 }),
+  anthropic = routed_protocol(
+    "anthropic",
+    { context_window = anthropic.CONTEXT_WINDOW, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
+  ),
   google = routed_protocol("google", { context_window = 1000000, max_output_tokens = 65536 }),
 }
 
@@ -278,7 +283,7 @@ local function create(ui)
   if not base_url then
     return nil, url_err
   end
-  base_url = base_url:match("^%s*(.-)%s*$")
+  base_url = util.trim(base_url)
   if base_url == "" then
     return nil, http.config_error(M.EMPTY_URL)
   end

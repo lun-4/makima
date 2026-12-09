@@ -74,6 +74,15 @@ function M.stream(client, ctx, request, emit)
   return http.post_stream(ctx, url, client.headers(), gemini.build_request(request), gemini.stream, emit)
 end
 
+-- How a gateway or custom section reaches this provider (see `routes.lua`).
+M.ROUTE = {
+  def = M.def,
+  stream = function(client, _, ctx, request, emit)
+    return M.stream(client, ctx, request, emit)
+  end,
+  list_models = M.def.list_models,
+}
+
 function M.provider()
   local spec = compat.provider(M.def)
 

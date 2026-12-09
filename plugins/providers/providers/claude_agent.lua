@@ -6,6 +6,7 @@
 -- Claude and ends a step when Claude calls one.
 
 local anthropic = require("providers.anthropic_provider")
+local codec = require("providers.anthropic")
 local http = require("providers.http")
 local sse = require("providers.sse")
 local usage = require("providers.usage")
@@ -20,8 +21,6 @@ M.ID = "claude-agent"
 M.PROTOCOL_VERSION = 1
 M.STATE_DIR = "claude-agent"
 M.SOCKET_FILE = "bridge.sock"
-M.DEFAULT_CONTEXT = 200000
-M.LONG_CONTEXT = 1000000
 M.CACHE_FILE = "claude-agent-models.json"
 
 local BASE_URL = "http://claude-agent"
@@ -45,7 +44,13 @@ local CONNECT_FAILED = "could not connect"
 local LOGIN_COMMAND = { "claude", "auth", "login" }
 
 local function alias(id, tier)
-  return { id = id, tier = tier, context_window = M.DEFAULT_CONTEXT, supports_thinking = true, supports_vision = true }
+  return {
+    id = id,
+    tier = tier,
+    context_window = codec.CONTEXT_WINDOW,
+    supports_thinking = true,
+    supports_vision = true,
+  }
 end
 
 -- Claude Code's aliases, for when no discovery was ever cached.
@@ -148,7 +153,7 @@ function M.describe(row)
   return {
     id = id,
     tier = not long and tier or nil,
-    context_window = reported or (long and M.LONG_CONTEXT or M.DEFAULT_CONTEXT),
+    context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
     supports_thinking = row.supports_adaptive_thinking ~= false,
     supports_vision = true,
   }

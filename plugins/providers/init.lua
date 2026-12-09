@@ -1,9 +1,8 @@
 local catalog = require("providers.catalog")
-local compat = require("providers.openai_compat")
 local custom = require("providers.custom")
 local http = require("providers.http")
-local local_server = require("providers.local_server")
 local opencode = require("providers.opencode")
+local routes = require("providers.routes")
 local upstreams = require("providers.upstreams")
 
 local registered = {}
@@ -33,19 +32,10 @@ local function register_user(id, source, make_spec)
   end
 end
 
-local FACTORIES = {
-  compat = function(module)
-    return compat.provider(module.def)
-  end,
-  ["local"] = function(module)
-    return local_server.provider(module.def)
-  end,
-}
-
 for _, upstream in ipairs(upstreams) do
   local module = require("providers." .. upstream.module)
-  local factory = FACTORIES[upstream.kind]
-  register(factory and factory(module) or module.provider())
+  local kind = routes.KINDS[upstream.kind]
+  register(kind and kind.provider(module.def) or module.provider())
 end
 local claude_agent = require("providers.claude_agent")
 register(claude_agent.provider(claude_agent.cache_path()))

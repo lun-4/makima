@@ -457,11 +457,10 @@ local function stream(state, model, ctx, request, emit)
   end
   request.fast = false
   if data.route == "messages" then
-    local extra = { ["anthropic-version"] = anthropic.API_VERSION }
     return http.post_stream(
       ctx,
       auth.endpoint .. MESSAGES_PATH,
-      headers(state, auth, true, extra),
+      headers(state, auth, true, anthropic.headers()),
       anthropic.build_request(request),
       anthropic.stream,
       emit
