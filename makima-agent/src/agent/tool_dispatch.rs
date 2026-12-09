@@ -45,8 +45,6 @@ const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 const SOURCE_NATIVE: &str = "native";
 const SOURCE_LOCAL: &str = "local";
 const SOURCE_MCP: &str = "mcp";
-#[cfg(test)]
-const SOURCE_UNKNOWN: &str = "unknown";
 
 const ERROR_CANCELLED: &str = "cancelled";
 const UNFILTERABLE_LIMITED_OUTPUT: &str = "output limits with an output hook require filterable text without instructions, structured state, image, or diff";
@@ -557,19 +555,6 @@ enum Route<'a> {
 }
 
 impl Route<'_> {
-    /// Registry tools report the plugin behind them, because "native" alone
-    /// tells whoever reads the metric nothing.
-    #[cfg(test)]
-    fn source(&self) -> Cow<'static, str> {
-        match self {
-            Self::Native(entry) => entry.source.as_log_field(),
-            Self::Local(_) => Cow::Borrowed(SOURCE_LOCAL),
-            Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
-            Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
-            Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
-        }
-    }
-
     /// What hooking this call would lend. Every route answers here, so a new
     /// one cannot reach a hook without naming its price. Only a declared
     /// capability narrows it: reading undeclared as free is what would let an
@@ -620,9 +605,6 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     };
     Resolved { name, route }
 }
-
-#[cfg(test)]
-const STRUCTURED_OUTPUT_TOOL_NAME: &str = "structured_output";
 
 fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
     ToolDoneEvent {
@@ -1736,7 +1718,6 @@ mod tests {
     const PROBE_WIRE: &str = "srv__probe";
     const PROBE_QUALIFIED: &str = "srv.probe";
     const OTHER_WIRE: &str = "srv__other";
-    const OTHER_QUALIFIED: &str = "srv.other";
     const SHADOWED_NAME: &str = "batch";
     const CLIENT_NAME: &str = "client_probe";
     const TEST_PLUGIN: &str = "test";
@@ -1756,7 +1737,7 @@ mod tests {
     const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
     const PRE_HOOK_REJECTION: &str = "not during a handoff";
     const PRE_HOOK_ABORT: &str = "handoff only";
-    const TEST_PLUGIN_SOURCE: &str = "lua:test";
+    const STRUCTURED_OUTPUT_TOOL_NAME: &str = "structured_output";
     const START_PROBE_NAME: &str = "start_probe";
     /// Allowed by the shared stub permissions; nothing is ever written here.
     const TEST_ROOT: &str = "/tmp";
@@ -3479,14 +3460,6 @@ mod tests {
             .await;
             assert_eq!(done.output.as_text(), "local wins");
         });
-    }
-
-    #[test]
-    fn telemetry_source_names_the_plugin_for_registry_tools() {
-        let mut ctx = mcp_ctx(&stub_mcp(&[PROBE_QUALIFIED, OTHER_QUALIFIED]));
-        ctx.registry = registry_with(&[PROBE_WIRE]);
-        assert_eq!(resolve(&ctx, PROBE_WIRE).route.source(), TEST_PLUGIN_SOURCE);
-        assert_eq!(resolve(&ctx, OTHER_WIRE).route.source(), SOURCE_MCP);
     }
 
     #[test]

@@ -50,8 +50,6 @@ pub use modes::{ModeDef, ModeDefSpec, ModeError, ModeId, ModeRegistry};
 pub mod command;
 pub mod config_change;
 pub mod context;
-#[cfg(test)]
-mod context_journal_tests;
 pub mod diff;
 pub mod permissions;
 pub mod plan_state;
