@@ -3345,7 +3345,7 @@ impl<'t> EventLoop<'t> {
                             if let Some(rt) = runtime {
                                 let (manager, root) = rt.handles.manager_and_root();
                                 if let Ok(actor) = manager.actor(root) {
-                                    actor.cancel_all();
+                                    actor.cancel_existing();
                                 }
                                 let _ = bounded_session_op(
                                     async {

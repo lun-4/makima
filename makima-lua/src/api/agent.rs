@@ -2169,7 +2169,7 @@ async fn open_session(
         let cancel_actor = Arc::clone(&cancel_actor);
         move || {
             if let Some(actor) = cancel_actor.lock().unwrap().as_ref() {
-                actor.cancel_all();
+                actor.cancel_existing();
             }
         }
     });
@@ -2746,7 +2746,7 @@ async fn activate_agent_with_guard(
                 let actor = cancel_actor.clone();
                 move || {
                     if let Some(actor) = actor.lock().unwrap().as_ref() {
-                        actor.cancel_all();
+                        actor.cancel_existing();
                     }
                 }
             });

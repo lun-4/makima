@@ -580,7 +580,7 @@ fn prepared_config_terminal_transition_publishes_single_idle(invalid: bool) {
             crate::actor::ActorEvent::Idle { .. }
         ));
         assert!(events.is_empty());
-        actor.cancel_all();
+        actor.cancel_existing();
         assert_eq!(actor.clear(), 0);
         assert!(events.is_empty());
         actor.close();
@@ -1376,7 +1376,7 @@ fn final_submitted_preparation_panic_publishes_end_before_idle_once() {
         assert!(observed.runs.lock().unwrap().is_empty());
         assert_eq!(actor.inner.outcomes.lock().unwrap().len(), 1);
         assert!(actor.snapshot().queue.is_empty());
-        actor.cancel_all();
+        actor.cancel_existing();
         assert_eq!(actor.clear(), 0);
         assert!(events.is_empty());
         actor.close();

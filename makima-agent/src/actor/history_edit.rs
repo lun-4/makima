@@ -1555,7 +1555,7 @@ mod tests {
             match invalidation {
                 "cancel" => actor.cancel_local(0),
                 "cancel_all" => {
-                    actor.cancel_all();
+                    actor.cancel_existing();
                     (None, 0)
                 }
                 "close" => {

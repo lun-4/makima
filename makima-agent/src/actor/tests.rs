@@ -2294,7 +2294,7 @@ fn pending_cancellation_publishes_end_before_single_idle(
         assert_eq!(observations.entered.load(Ordering::SeqCst), 0);
         assert!(events.is_empty());
         if !close {
-            handle.cancel_all();
+            handle.cancel_existing();
             assert_eq!(handle.clear(), 0);
             assert!(events.is_empty());
             handle.close();
@@ -2701,7 +2701,7 @@ fn cancel_all_is_reusable() {
             .admit_turn(input("queued"), None, "t2".into())
             .unwrap();
 
-        handle.cancel_all();
+        handle.cancel_existing();
 
         // Queued admitted turn terminalized with User; root dropped silently.
         assert!(matches!(
@@ -4004,7 +4004,7 @@ fn first_reason_wins_across_sources(source: &str) {
         match source {
             "turn" => handle.cancel_turn(ticket.turn_id()).unwrap(),
             "all" => {
-                handle.cancel_all();
+                handle.cancel_existing();
             }
             "correlation" => {
                 handle.cancel_correlation("w", TurnCancellationReason::User);
@@ -4230,7 +4230,7 @@ fn reserved_policy_orders_admissions_and_failed_updates() {
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let next = handle.clone();
         let b = next.admit_turn(input("b"), None, "b".into()).unwrap();
-        assert!(handle.policy_snapshot().is_some_and(|p| !p.fast));
+        assert!(handle.effective_config().is_some_and(|p| !p.fast));
         let options = smol::spawn(options.commit_when_ready(Some(fast_change(true))));
         let reservation = smol::spawn(
             reservation.commit_when_ready(Some(super::ConfigChange::Mode {
@@ -4352,7 +4352,7 @@ fn overlapping_reservations_commit_fifo_and_cancel_preserves_pending_policy() {
                     ),
                 })),
             );
-        assert!(!handle.policy_snapshot().unwrap().fast);
+        assert!(!handle.effective_config().unwrap().fast);
         let after = handle
             .admit_turn(input("after"), None, "after".into())
             .unwrap();
@@ -4415,16 +4415,16 @@ fn cancel_all_preserves_config_changes() {
             .admit_turn(input("deferred"), None, "deferred".into())
             .unwrap();
 
-        handle.cancel_all();
+        handle.cancel_existing();
         assert!(matches!(
             deferred.wait().await,
             TurnOutcome::Cancelled { .. }
         ));
-        assert!(handle.policy_snapshot().is_some_and(|policy| !policy.fast));
+        assert!(handle.effective_config().is_some_and(|policy| !policy.fast));
 
         gate.open();
         setter.await.unwrap();
-        assert!(handle.policy_snapshot().is_some_and(|policy| policy.fast));
+        assert!(handle.effective_config().is_some_and(|policy| policy.fast));
 
         let next = handle
             .admit_turn(input("next"), None, "next".into())
@@ -4786,7 +4786,7 @@ fn close_wakes_policy_waiter() {
         assert_eq!(handle.outcome(ticket.turn_id()), Some(outcome));
         drop(reservation);
         assert!(handle.inner.state.lock().unwrap().operations.is_empty());
-        assert!(handle.policy_snapshot().is_none());
+        assert!(handle.effective_config().is_none());
         assert!(matches!(
             handle.admit_turn(input("after close"), None, "after close".into()),
             Err(ActorError::Closed)
@@ -6342,12 +6342,12 @@ fn local_cancellation_preserves_pending_configuration_and_advances_fence() {
             .commit_when_ready(Some(fast_change(true)))
             .await
             .unwrap();
-        assert!(actor.policy_snapshot().unwrap().fast);
+        assert!(actor.effective_config().unwrap().fast);
         let next = actor
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
         assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
-        assert!(actor.policy_snapshot().unwrap().fast);
+        assert!(actor.effective_config().unwrap().fast);
         actor.close();
         task.await;
     });

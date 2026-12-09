@@ -3,7 +3,7 @@ use crate::{
     cancel::CancelToken,
     config_change::ConfigChangeError,
     journal::{JournalIncarnation, JournalPrepared, SessionJournal},
-    session::coordinator::{SessionCheckpoint, SessionCheckpointKind},
+    session::coordinator::SessionCheckpoint,
     session::writer::{SessionWriter, WriterError},
 };
 use makima_storage::{
@@ -185,7 +185,8 @@ pub fn stored_agent_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckpointFailure, SessionCheckpoint, SessionCheckpointKind, SessionWriter};
+    use super::{CheckpointFailure, SessionCheckpoint, SessionWriter};
+    use crate::session::coordinator::SessionCheckpointKind;
     use crate::{
         cancel::CancelToken,
         journal::{JournalChange, JournalCommit, SessionJournal},

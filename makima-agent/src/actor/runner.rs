@@ -342,7 +342,7 @@ impl Runner {
         }
 
         // A cancellation that landed between admission and this check (from a
-        // racing cancel_all) is a setup cancellation: synthesize one Cancelled
+        // racing cancel_existing) is a setup cancellation: synthesize one Cancelled
         // outcome and deliver it once.
         if plain.is_cancelled() {
             let reason = reasoned.reason().unwrap_or(TurnCancellationReason::User);

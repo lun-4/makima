@@ -261,7 +261,7 @@ use crate::types::{
 };
 use crate::{
     AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot, ModeDef,
-    RunSettings, SharedMessages,
+    SharedMessages,
 };
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::MakimaId;
@@ -2830,17 +2830,6 @@ impl AgentActorHandle {
         self.inner.state.lock_unpoisoned().lifecycle
     }
 
-    /// Captures the nominal processing turn, including the pop/install gap.
-    #[cfg(test)]
-    pub(crate) fn processing_turn_id(&self) -> Option<TurnId> {
-        self.inner
-            .state
-            .lock_unpoisoned()
-            .processing
-            .as_ref()
-            .and_then(|processing| processing.turn_id)
-    }
-
     pub fn cancel_local(&self, displayed: u64) -> (Option<TurnId>, u64) {
         let mut state = self.inner.state.lock_unpoisoned();
         let cut = self.capture_local_cancel(&mut state, displayed);
@@ -3301,26 +3290,6 @@ impl AgentActorHandle {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn admit_turn_if_idle(
-        &self,
-        input: AgentInput,
-        event_sender: Option<EventSender>,
-        correlation: String,
-        after_turn: Option<TurnId>,
-    ) -> Result<TurnTicket, ActorError> {
-        self.admit_turn_with_options(
-            input,
-            event_sender,
-            correlation,
-            TurnAdmissionOptions {
-                idle_only: true,
-                after_turn,
-                ..TurnAdmissionOptions::default()
-            },
-        )
-    }
-
     /// Starts ordinary work or steers its open instruction admission. The host
     /// must authorize the sender before calling; provenance never changes the
     /// execution's original authority. Lock order is actor state, then queue or
@@ -3720,11 +3689,6 @@ impl AgentActorHandle {
         })
     }
 
-    pub fn policy_snapshot(&self) -> Option<Arc<RunSettings>> {
-        self.effective_config()
-            .map(|config| Arc::new(config.settings.clone()))
-    }
-
     pub fn initialize_config(&self, config: EffectiveAgentConfig) -> Result<u64, ActorError> {
         let mut state = self.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
@@ -3942,10 +3906,6 @@ impl AgentActorHandle {
 
     /// Cancels the active turn, terminalizes every queued admitted turn, and
     /// drops queued roots/controls. The actor stays open and reusable.
-    pub fn cancel_all(&self) {
-        self.cancel_existing();
-    }
-
     /// Cancels exactly the active and queued work present at one actor cut.
     /// The state lock spans active removal and queue draining, so a runner
     /// cannot move a turn through the pop/install gap without observing the cut.
