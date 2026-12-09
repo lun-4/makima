@@ -27,6 +27,7 @@ use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
 use crate::update;
 use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
+use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -495,10 +496,6 @@ impl MessagesPanel {
         self.cancel_in_progress();
     }
 
-    pub fn fail_in_progress_with_message(&mut self, message: String) {
-        self.fail_in_progress_except(message, &HashSet::new());
-    }
-
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
         let ids: Vec<(String, Arc<str>)> = self
             .messages
@@ -949,7 +946,7 @@ impl MessagesPanel {
         if version_changed {
             self.version_seeded = true;
             self.last_seen_latest = latest;
-            self.lua_event_handle.set_version(update::CURRENT, latest);
+            self.lua_event_handle.set_version(version::CURRENT, latest);
             self.force_pull_once = true;
         }
 
@@ -1005,7 +1002,7 @@ impl MessagesPanel {
         self.pending_splash_event.take()
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
         self.idle_splash.frame()
     }
@@ -1015,12 +1012,12 @@ impl MessagesPanel {
         self.idle_splash.set_frame(frame);
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_pull_suppressed(&self) -> bool {
         self.splash_pull_suppressed
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_shown_flag(&self) -> bool {
         self.splash_shown
     }
@@ -1273,6 +1270,7 @@ impl MessagesPanel {
         }
     }
 
+    #[cfg(test)]
     pub fn segment_heights(&self) -> Vec<u16> {
         let width = self.viewport_width;
         self.cache

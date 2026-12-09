@@ -27,7 +27,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const SEARCH_ROW: u16 = 1;
 const DETAIL_RIGHT_PAD: u16 = 1;
@@ -1396,6 +1396,7 @@ fn render_list<T: PickerItem>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthChar;
 
     fn fixed_clock() -> ClockSample {
         ClockSample {
@@ -1441,7 +1442,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(picker.content_len(), Some(u16::MAX));
-        assert_eq!(picker.scrollbar_hit.unwrap().content_len, u16::MAX);
+        assert!(picker.scrollbar_hit.is_some());
         assert_eq!(ready_state(&picker).items.len(), count);
     }
 

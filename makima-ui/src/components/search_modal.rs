@@ -393,7 +393,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(modal.content_len(), u16::MAX);
-        assert_eq!(modal.scrollbar_hit.unwrap().content_len, u16::MAX);
+        assert!(modal.scrollbar_hit.is_some());
         modal.scroll_to_line(u16::MAX);
         assert_eq!(
             modal.viewport.offset,

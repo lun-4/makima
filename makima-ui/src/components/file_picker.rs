@@ -680,7 +680,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(picker.content_len(), Some(u16::MAX));
-        assert_eq!(picker.scrollbar_hit.unwrap().content_len, u16::MAX);
+        assert!(picker.scrollbar_hit.is_some());
         assert_eq!(picker.session.as_ref().unwrap().matches.len(), count);
     }
 

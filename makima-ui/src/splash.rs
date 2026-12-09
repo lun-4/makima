@@ -450,14 +450,14 @@ mod tests {
     /// screen with `" .:+*"` glyphs via the blit LUT).
     #[test]
     fn test_splash_lua_matches_rust_golden() {
-        use crate::update;
         use makima_lua::test_support::spawn_host_for_tests;
+        use makima_storage::version::CURRENT;
         use std::collections::HashMap;
 
         let golden = cells_map(include_str!("splash_golden.txt"));
         assert!(!golden.is_empty(), "golden fixture missing");
         let (handle, _guard) = spawn_host_for_tests(&["splashes_default"]);
-        handle.set_version(update::CURRENT, None);
+        handle.set_version(CURRENT, None);
 
         // Back off between pulls so the host's render queue (which every
         // timed-out pull refills during JIT warmup) can drain under load.
@@ -465,7 +465,7 @@ mod tests {
         let frame = loop {
             if let Some(f) = handle.splash_frame(80, 20, 10.0, 1.0) {
                 let all: String = f.rows.iter().map(|r| r.glyphs.as_str()).collect();
-                if all.contains(update::CURRENT) {
+                if all.contains(CURRENT) {
                     break f;
                 }
             }

@@ -21,7 +21,6 @@ pub fn set_enabled(enabled: bool) {
 pub struct ScrollbarHit {
     /// The one-column rect that was actually drawn.
     pub area: Rect,
-    pub content_len: u16,
 }
 
 /// The thumb geometry ratatui derives for a bar drawn over `height` rows with
@@ -106,7 +105,6 @@ pub fn render_vertical_scrollbar(
     frame.render_stateful_widget(scrollbar, area, &mut state);
     Some(ScrollbarHit {
         area: Rect::new(area.right().saturating_sub(1), area.y, 1, area.height),
-        content_len,
     })
 }
 
