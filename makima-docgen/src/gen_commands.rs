@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 use makima_commands::{BUILTIN_COMMANDS, CommandArguments, TargetCapabilities};
 
 use crate::lua_util;
@@ -70,7 +68,7 @@ fn write_row(
     explicit_hint: Option<&str>,
     required: TargetCapabilities,
 ) {
-    writeln!(
+    doc_line!(
         out,
         "| `{}` | {} | {} | {} | {} |",
         markdown_cell(name),
@@ -78,8 +76,7 @@ fn write_row(
         argument_mode(arguments),
         markdown_cell(&argument_hint(arguments, explicit_hint)),
         frontends(required),
-    )
-    .unwrap();
+    );
 }
 
 fn write_plugin_row(out: &mut String, command: &lua_util::LuaPluginCommand) {
@@ -99,40 +96,36 @@ fn write_plugin_row(out: &mut String, command: &lua_util::LuaPluginCommand) {
 
 pub fn generate() -> color_eyre::Result<String> {
     let mut out = String::new();
-    writeln!(out, "+++").unwrap();
-    writeln!(out, "title = \"Commands\"").unwrap();
-    writeln!(out, "weight = 8").unwrap();
-    writeln!(out, "[extra]").unwrap();
-    writeln!(out, "group = \"Reference\"").unwrap();
-    writeln!(out, "+++").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "# Commands").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out, "+++");
+    doc_line!(out, "title = \"Commands\"");
+    doc_line!(out, "weight = 8");
+    doc_line!(out, "[extra]");
+    doc_line!(out, "group = \"Reference\"");
+    doc_line!(out, "+++");
+    doc_line!(out);
+    doc_line!(out, "# Commands");
+    doc_line!(out);
+    doc_line!(
         out,
         "Type `/` in the TUI input box to open the command palette. A leading slash command is also recognized in `--print`, SDK stream mode, and ACP. Command names use exact ASCII-insensitive matching. Unknown and unavailable slash-prefixed text is rejected with an error instead of becoming a prompt. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Text sent programmatically (`Agent:send`, subagent chat) is not parsed as a command. A known available command with invalid arguments returns an error instead of becoming a prompt."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "The active registry combines built-ins, custom Markdown commands, MCP prompts, and Lua commands. Lua commands have the highest collision priority, followed by MCP prompts, custom commands, and built-ins. Each frontend advertises its capabilities, and the registry omits commands that require unavailable capabilities. Registrations can change when plugins reload or MCP servers reconnect. The palette and protocol command lists show the current target-scoped winners. Root CLI subcommands such as `makima auth` are separate from slash commands."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    );
+    doc_line!(out);
 
-    writeln!(out, "## Built-in commands").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out, "## Built-in commands");
+    doc_line!(out);
+    doc_line!(
         out,
         "| Command | Description | Mode | Arguments | Frontends |"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "|---------|-------------|------|-----------|-----------|"
-    )
-    .unwrap();
+    );
     for cmd in BUILTIN_COMMANDS {
         let spec = cmd.spec();
         write_row(
@@ -155,226 +148,224 @@ pub fn generate() -> color_eyre::Result<String> {
         }
     }
 
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(
         out,
         "The portable built-ins are `/compact`, `/reload-context`, `/model`, `/cd`, `/btw`, `/yolo`, `/fast`, and `/workflow`. ACP advertises these built-ins plus custom, MCP, and portable Lua commands. ACP hides `/new` and `/clear`. The ACP client owns session creation through `session/new`. A typed `/new` or `/clear` resolves locally and returns guidance to use `session/new`; it does not invoke model inference or reset model history. Commands that require TUI capabilities are omitted from ACP. Invoking an unavailable command returns an error; to send it as a literal prompt, escape the leading slash (`//help` sends `/help`)."
-    )
-    .unwrap();
+    );
 
-    writeln!(out).unwrap();
-    writeln!(out, "## Bundled plugin commands").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(out, "## Bundled plugin commands");
+    doc_line!(out);
+    doc_line!(
         out,
         "Bundled Lua plugins register these commands at startup. Plugin commands have higher collision priority than built-ins, so a bundled plugin can replace a built-in implementation for the targets it supports."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "| Command | Description | Mode | Arguments | Frontends |"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "|---------|-------------|------|-----------|-----------|"
-    )
-    .unwrap();
+    );
     for command in lua_util::load_builtin_plugin_commands()? {
         write_plugin_row(&mut out, &command);
     }
 
-    writeln!(out).unwrap();
-    writeln!(out, "## Goals").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "The default-enabled `goal` plugin keeps one objective per terminal session. Run it from the main chat, not a child chat. It is not available in print, the SDK, or ACP.").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "- **`/goal <objective>`** sets or refines the objective and activates it if there is allowance left. It sends a normal user message announcing the goal, even mid-turn. A refinement keeps the turn counts. At the cap it still announces the change, but does not reactivate the goal.").unwrap();
-    writeln!(out, "- **`/goal`** shows the objective, state, current and lifetime counts, and any stop reason without calling the model.").unwrap();
-    writeln!(out, "- **`/goal pause`** stops automatic follow-ups without cancelling work or removing messages already queued.").unwrap();
-    writeln!(out, "- **`/goal resume`** reactivates a paused, blocked, or capped goal and sends a fresh announcement. It uses the remaining allowance, or grants ten more turns if exhausted. A completed goal cannot be resumed; give it a new objective instead.").unwrap();
-    writeln!(out, "- **`/goal clear`** forgets the objective and resets both counts. Like pause, clear does not withdraw queued messages.").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "Each allowance is ten root turns. A turn counts once if any of its requests offered the `goal` tool, including turns started by normal input or child-result delivery, and turns that fail or are cancelled. Child turns never count. The gold `goal:0/10` badge starts at zero and includes the current turn as soon as the tool is offered. Only settled counts are saved. While the goal is active, it can start another turn when the root is idle and has no higher-priority work or recovery text.").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "The root model reports completion with verification evidence or blocking with evidence of an external dependency. Reports are provisional until that turn finishes normally. Unlike the earlier checker design, no independent model or checker verifies the report. A valid completion on turn ten wins over the cap. Activation changes the tool list on new requests, which can affect provider caching; a request already in flight and its retries keep their original tool list.").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "Cancelling root work, a terminal turn failure or limit, and entering plan mode pause Goal. Plan mode does not allow setting or resuming it, and leaving plan mode does not restart it. Reopening a session, reloading, or rewinding does not restart an active goal or replay its announcement. The saved objective and counts stay with the original session; a fork starts without a goal.").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "## Command arguments").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(out, "## Goals");
+    doc_line!(out);
+    doc_line!(
+        out,
+        "The default-enabled `goal` plugin keeps one objective per terminal session. Run it from the main chat, not a child chat. It is not available in print, the SDK, or ACP."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "- **`/goal <objective>`** sets or refines the objective and activates it if there is allowance left. It sends a normal user message announcing the goal, even mid-turn. A refinement keeps the turn counts. At the cap it still announces the change, but does not reactivate the goal."
+    );
+    doc_line!(
+        out,
+        "- **`/goal`** shows the objective, state, current and lifetime counts, and any stop reason without calling the model."
+    );
+    doc_line!(
+        out,
+        "- **`/goal pause`** stops automatic follow-ups without cancelling work or removing messages already queued."
+    );
+    doc_line!(
+        out,
+        "- **`/goal resume`** reactivates a paused, blocked, or capped goal and sends a fresh announcement. It uses the remaining allowance, or grants ten more turns if exhausted. A completed goal cannot be resumed; give it a new objective instead."
+    );
+    doc_line!(
+        out,
+        "- **`/goal clear`** forgets the objective and resets both counts. Like pause, clear does not withdraw queued messages."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "Each allowance is ten root turns. A turn counts once if any of its requests offered the `goal` tool, including turns started by normal input or child-result delivery, and turns that fail or are cancelled. Child turns never count. The gold `goal:0/10` badge starts at zero and includes the current turn as soon as the tool is offered. Only settled counts are saved. While the goal is active, it can start another turn when the root is idle and has no higher-priority work or recovery text."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "The root model reports completion with verification evidence or blocking with evidence of an external dependency. Reports are provisional until that turn finishes normally. Unlike the earlier checker design, no independent model or checker verifies the report. A valid completion on turn ten wins over the cap. Activation changes the tool list on new requests, which can affect provider caching; a request already in flight and its retries keep their original tool list."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "Cancelling root work, a terminal turn failure or limit, and entering plan mode pause Goal. Plan mode does not allow setting or resuming it, and leaving plan mode does not restart it. Reopening a session, reloading, or rewinding does not restart an active goal or replay its announcement. The saved objective and counts stay with the original session; a fork starts without a goal."
+    );
+    doc_line!(out);
+    doc_line!(out, "## Command arguments");
+    doc_line!(out);
+    doc_line!(
         out,
         "Lua commands declare their arguments with `arguments`. Use `arguments = {{ raw = true }}` for an optional unparsed argument string, or add `required = true` to reject empty input. Provide a dense array of typed positional descriptors for decoded values. Each typed argument has a name and one of `string`, `integer`, `enum`, `file`, `directory`, or `model` types. Set `optional = true` only after required arguments, and set `variadic = true` only on the final argument."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "Typed command input uses shell-like single or double quotes to keep spaces in one value. Quotes are removed before validation; double-quoted values only escape `\\\"` and `\\\\`. Integers are signed decimal values from `-9007199254740991` through `9007199254740991`. Handlers receive the original text in `opts.args`, decoded tokens in `opts.fargs`, and typed values in `opts.values` keyed by argument name."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "Completion callbacks receive the typed argument name as `ctx.argument`, its type as `ctx.type`, and successfully parsed preceding values as `ctx.values`. Raw commands receive the original argument text."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "`/model` and `/theme` also accept an argument. While you type it, the palette lists the possible values (model specs, theme names), and submitting resolves the argument without opening the picker:"
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "- **`/model <spec>`**: a full `provider/id` spec is used as-is, even if it is not in the discovered list. A fragment is fuzzy-matched against the discovered specs, and a unique match switches to it. Zero or multiple matches flash a note and keep the current model."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/model [spec] [thinking=value] [fast=true|false]`**: options change the thinking level and fast mode together with the spec, as one change to the selected agent. Options without a spec keep the current model, so `/model thinking=high` only changes thinking. The same options also fit in braces after the spec, as in `/model openai/gpt-5{{thinking=high,fast=true}}`; braces are understood by `/model` only. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names flash a note and leave the current theme. With no argument, the picker opens and previews each theme as you navigate."
-    )
-    .unwrap();
+    );
 
-    writeln!(out).unwrap();
-    writeln!(out, "## Sessions").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(out, "## Sessions");
+    doc_line!(out);
+    doc_line!(
         out,
         "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima flashes a note in the status bar. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open."
-    )
-    .unwrap();
+    );
 
-    writeln!(out).unwrap();
-    writeln!(out, "## Modes and toggles").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(out, "## Modes and toggles");
+    doc_line!(out);
+    doc_line!(
         out,
         "- **`/yolo`**: skip permission prompts for this session (deny rules still apply). Config: `always_yolo = true`."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and the status bar says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. Config: `always_thinking`."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/fast`**: toggle fast mode when the selected model reports support for it. Availability can depend on the provider, model, and signed-in account. Config: `always_fast = true`."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/workflow`**: let `code_execution` call the task tools (and other workflow-only tools) from inside the Python sandbox. Config: `always_workflow = true`."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only)."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/reload`**: rebuild plugins and config without leaving the app."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history."
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "- **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/)."
-    )
-    .unwrap();
+    );
 
-    writeln!(out).unwrap();
-    writeln!(out, "## Custom commands").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(out, "## Custom commands");
+    doc_line!(out);
+    doc_line!(
         out,
         "You can define your own slash commands as Markdown files. Empty files are skipped."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    );
+    doc_line!(out);
 
-    writeln!(out, "### Discovery and priority").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out, "### Discovery and priority");
+    doc_line!(out);
+    doc_line!(
         out,
         "Later sources override earlier ones when the command **name** matches (the stem of the file, or `name` in frontmatter):"
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "1. User config: `~/.config/makima/commands/`").unwrap();
-    writeln!(out, "2. User third-party: `~/.claude/commands/`").unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(out, "1. User config: `~/.config/makima/commands/`");
+    doc_line!(out, "2. User third-party: `~/.claude/commands/`");
+    doc_line!(
         out,
         "3. Project dirs, walking from the current working directory up to the nearest `.git` root. At each level: `.makima/commands/`, then `.claude/commands/`"
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "Because the walk goes cwd → … → git root, a command at the **repository root overrides** the same name found only under a nested cwd. Project commands override user commands. Palette names are `/project:<name>` or `/user:<name>` depending on which scope won."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "Skip all of the above with `--no-commands` (see [CLI](/docs/cli/))."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    );
+    doc_line!(out);
 
-    writeln!(out, "### Metadata").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out, "### Metadata");
+    doc_line!(out);
+    doc_line!(
         out,
         "You can add optional metadata at the top of the file between `---` lines to set `name`, `description`, and `argument-hint`:"
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "```markdown").unwrap();
-    writeln!(out, "---").unwrap();
-    writeln!(out, "description: Review code for issues").unwrap();
-    writeln!(out, "argument-hint: <file>").unwrap();
-    writeln!(out, "---").unwrap();
-    writeln!(out, "Review $ARGUMENTS and suggest improvements.").unwrap();
-    writeln!(out, "```").unwrap();
-    writeln!(out).unwrap();
+    );
+    doc_line!(out);
+    doc_line!(out, "```markdown");
+    doc_line!(out, "---");
+    doc_line!(out, "description: Review code for issues");
+    doc_line!(out, "argument-hint: <file>");
+    doc_line!(out, "---");
+    doc_line!(out, "Review $ARGUMENTS and suggest improvements.");
+    doc_line!(out, "```");
+    doc_line!(out);
 
-    writeln!(out, "### Arguments").unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out, "### Arguments");
+    doc_line!(out);
+    doc_line!(
         out,
         "Use `$ARGUMENTS` in the command body. It gets replaced with whatever you type after the command name. The command is treated as accepting args if the body contains `$ARGUMENTS` or you set `argument-hint`."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
+    );
+    doc_line!(out);
+    doc_line!(
         out,
         "For example, `/project:review main.rs` replaces `$ARGUMENTS` with `main.rs`."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "{ALIASING}").unwrap();
+    );
+    doc_line!(out);
+    doc_line!(out, "{ALIASING}");
 
-    writeln!(out).unwrap();
-    writeln!(
+    doc_line!(out);
+    doc_line!(
         out,
         "Related: [CLI](/docs/cli/) for shell flags and subcommands, [Skills](/docs/skills/) for on-demand playbooks."
-    )
-    .unwrap();
+    );
 
     if out.ends_with('\n') {
         out.pop();
