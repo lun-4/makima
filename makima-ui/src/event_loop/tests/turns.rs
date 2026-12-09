@@ -1,4 +1,7 @@
 use super::*;
+use makima_agent::SubmitWhen;
+use makima_agent::TurnAdmissionOptions;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 struct GoalRequest {
@@ -564,10 +567,11 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             .unwrap();
             let root_idle = root_actor.prepare_idle().unwrap();
             let ticket = root_actor
-                .admit_turn(
+                .submit(
                     AgentInput::new(REWIND_QUEUED.into(), vec![]),
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             let app = &mut event_loop.sessions[0].app;
@@ -586,10 +590,11 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             assert_eq!(app.rewind_guard.as_ref().unwrap().agent_id(), child.id());
             let child_actor = child.actor().unwrap();
             let child_ticket = child_actor
-                .admit_turn(
+                .submit(
                     AgentInput::new(CHILD_QUEUED.into(), vec![]),
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             if navigate {
@@ -639,10 +644,11 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue(failure: ForkFailur
             let journal = root.manager().journal();
             let actor = root.actor().unwrap();
             let ticket = actor
-                .admit_turn(
+                .submit(
                     AgentInput::new(REWIND_QUEUED.into(), vec![]),
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             rt.app.input_box.set_input(REWIND_DRAFT.into());
@@ -706,10 +712,11 @@ fn applied_rewind_matches_reopened_session(failure: Option<ForkFailure>) {
             let root = rt.app.root_agent.as_ref().unwrap().clone();
             let actor = root.actor().unwrap();
             let ticket = actor
-                .admit_turn(
+                .submit(
                     AgentInput::new(REWIND_QUEUED.into(), vec![]),
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             rt.app.input_box.set_input(REWIND_DRAFT.into());
@@ -819,11 +826,12 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
             submit(event_loop, FIRST);
             requests.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
             actor
-                .admit_turn_with_options(
+                .submit(
                     AgentInput::new(HELD.into(), vec![]),
                     None,
                     String::new(),
                     TurnAdmissionOptions {
+                        when: SubmitWhen::Queue,
                         provenance: TurnProvenance {
                             origin: TurnOrigin::User,
                             ..Default::default()
@@ -888,7 +896,7 @@ fn turn_submitted_at_startup_completes_on_prepared_provider() {
         let index = event_loop.push_runtime(runtime);
         let seeded = {
             let current = event_loop.sessions[index].model_slot.load();
-            PreparedModel {
+            PreparedProvider {
                 model: current.model.clone(),
                 provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
             }
@@ -1017,7 +1025,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             startup_model.pricing.input = FALLBACK_INPUT_PRICE;
             let startup_spec = startup_model.spec();
             let startup_id = startup_model.id.clone();
-            let prepared_startup = PreparedModel {
+            let prepared_startup = PreparedProvider {
                 model: startup_model,
                 provider: fallback,
             };
@@ -1033,7 +1041,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
                 root: false,
                 targets: vec![(
                     session,
-                    PreparedModel {
+                    PreparedProvider {
                         model: config.model.clone(),
                         provider: config.provider.clone(),
                     },

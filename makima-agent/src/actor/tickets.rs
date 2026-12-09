@@ -14,6 +14,7 @@ use std::time::Instant;
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 
+use super::ActorIdentity;
 use crate::agent::compaction::CompactionOutcome;
 use crate::types::{TurnId, TurnOutcome};
 
@@ -103,7 +104,7 @@ impl TurnOutput {
 #[derive(Clone)]
 pub struct TurnTicket {
     turn_id: TurnId,
-    actor_identity: Arc<()>,
+    actor_identity: ActorIdentity,
     shared: Arc<Shared>,
     output: TurnOutput,
     provenance: TurnProvenance,
@@ -116,10 +117,10 @@ struct Shared {
 
 impl TurnTicket {
     pub fn from_result(result: TurnResult) -> Self {
-        Self::from_result_for_actor(result, Arc::new(()))
+        Self::from_result_for_actor(result, ActorIdentity::default())
     }
 
-    pub(crate) fn from_result_for_actor(result: TurnResult, actor_identity: Arc<()>) -> Self {
+    pub(crate) fn from_result_for_actor(result: TurnResult, actor_identity: ActorIdentity) -> Self {
         Self {
             turn_id: result.outcome.turn_id(),
             actor_identity,
@@ -135,7 +136,7 @@ impl TurnTicket {
         }
     }
 
-    pub(crate) fn new(turn_id: TurnId, actor_identity: Arc<()>) -> Self {
+    pub(crate) fn new(turn_id: TurnId, actor_identity: ActorIdentity) -> Self {
         Self {
             turn_id,
             actor_identity,
@@ -172,8 +173,8 @@ impl TurnTicket {
             .expect("resolved ticket has a frozen result")
     }
 
-    pub(crate) fn belongs_to(&self, actor_identity: &Arc<()>) -> bool {
-        Arc::ptr_eq(&self.actor_identity, actor_identity)
+    pub(crate) fn belongs_to(&self, actor_identity: &ActorIdentity) -> bool {
+        self.actor_identity == *actor_identity
     }
 
     pub fn turn_id(&self) -> TurnId {
@@ -350,8 +351,6 @@ impl CompactionHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use futures_lite::future::poll_once;
     use makima_providers::TokenUsage;
     use serde_json::json;
@@ -392,7 +391,7 @@ mod tests {
         let ticket = TurnTicket::from_result(result.clone());
         assert_eq!(ticket.turn_id(), result.outcome.turn_id());
         assert_eq!(ticket.provenance(), &result.provenance);
-        assert!(!ticket.belongs_to(&Arc::new(())));
+        assert!(!ticket.belongs_to(&super::ActorIdentity::default()));
         assert_eq!(
             smol::block_on(poll_once(ticket.wait())),
             Some(result.outcome.clone())

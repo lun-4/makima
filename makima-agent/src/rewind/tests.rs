@@ -1,4 +1,5 @@
 use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId, context_entries};
+use crate::SubmitWhen;
 use crate::test_util::{GateIo, GatedCall, HANG_GUARD};
 use crate::{
     AgentInput, AgentLimits, AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult,
@@ -239,10 +240,11 @@ fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
         };
         if redo {
             actor
-                .admit_turn(
+                .submit(
                     AgentInput::new(REPLACEMENT.into(), Vec::new()),
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap()
                 .wait()
@@ -365,10 +367,11 @@ fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
         let idle = grandchild.begin_rewind().unwrap();
         let actor = grandchild.actor().unwrap();
         let queued = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new(OLD_QUEUE.into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let selected = if rewind_child { &child } else { &root };
@@ -803,10 +806,11 @@ fn queued_messages_wait_and_nonidle_rewind_fails() {
         let guard = root.begin_rewind().unwrap();
         let actor = root.actor().unwrap();
         let ticket = actor
-            .admit_turn(
+            .submit(
                 crate::AgentInput::new(FIRST.into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         actor.runtime_barrier().await.unwrap();

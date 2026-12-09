@@ -1659,6 +1659,7 @@ fn panic_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::SubmitWhen;
     use std::fs::read_to_string;
     use std::future::ready;
     use std::io::{self, Write};
@@ -4901,10 +4902,11 @@ mod tests {
             let ticket = target
                 .actor()
                 .unwrap()
-                .admit_turn(
+                .submit(
                     crate::AgentInput::new(TEST_ID.into(), Vec::new()),
                     None,
                     TEST_ID.into(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             let turn = current.0.recv_async().await.unwrap();

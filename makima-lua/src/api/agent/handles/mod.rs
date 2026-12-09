@@ -10,7 +10,7 @@ use makima_domain::LockExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use makima_agent::actor::ActorLifecycle;
+use makima_agent::actor::{ActorIdentity, ActorLifecycle};
 use makima_agent::agent::compaction::{CompactionError, CompactionInvocation};
 use makima_agent::manager::RetainedTurn;
 use makima_agent::{
@@ -190,12 +190,12 @@ impl AgentOwners {
         drop(previous);
     }
 
-    fn retire_incarnation(&self, id: AgentId, identity: &Arc<()>) {
+    fn retire_incarnation(&self, id: AgentId, identity: &ActorIdentity) {
         let retired = self.0.lock_unpoisoned().get_mut(&id).and_then(|owner| {
             owner
                 .actor
                 .upgrade()
-                .filter(|actor| Arc::ptr_eq(&actor.identity(), identity))
+                .filter(|actor| actor.identity() == *identity)
                 .and_then(|_| owner.take_hold())
         });
         Self::drop_settled(retired);
@@ -284,6 +284,7 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::SubmitWhen;
     use makima_domain::LockExt;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -601,10 +602,20 @@ mod tests {
                 assert!(open(actor), "every node starts open");
             }
             let active = leaf_actor
-                .admit_turn(turn_input(), None, "active".into())
+                .submit(
+                    turn_input(),
+                    None,
+                    "active".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             let queued = leaf_actor
-                .admit_turn(turn_input(), None, "queued".into())
+                .submit(
+                    turn_input(),
+                    None,
+                    "queued".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             // Cancelling the parent must spare its descendants.
             assert!(parent.cancel().is_ok());
@@ -962,7 +973,7 @@ mod tests {
                 .await
                 .unwrap();
             let replacement_actor = replacement.actor().unwrap();
-            assert!(!Arc::ptr_eq(&old_identity, &replacement_actor.identity()));
+            assert_ne!(old_identity, replacement_actor.identity());
             let record = root.manager.journal().agent(id).unwrap();
             if controlled {
                 old.close_controlled();
@@ -971,10 +982,10 @@ mod tests {
             drop(old);
             assert_eq!(root.manager.journal().agent(id).unwrap(), record);
             assert!(root.manager.is_live(id));
-            assert!(Arc::ptr_eq(
-                &root.manager.actor(id).unwrap().identity(),
-                &replacement_actor.identity()
-            ));
+            assert_eq!(
+                root.manager.actor(id).unwrap().identity(),
+                replacement_actor.identity()
+            );
             root.shutdown();
         });
     }

@@ -255,8 +255,7 @@ pub(super) async fn activate_agent_with_guard(
                                 .map_err(ReactivationError::Initialization)?;
                         }
                         initialization
-                            .actor
-                            .configure_restored_parent_delivery(state.auto_deliver && !state.silent)
+                            .configure_parent_delivery(state.auto_deliver && !state.silent)
                             .map_err(|error| {
                                 ReactivationError::Initialization(error.to_string())
                             })?;

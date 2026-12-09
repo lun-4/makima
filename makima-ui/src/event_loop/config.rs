@@ -595,7 +595,7 @@ impl EventLoop<'_> {
             {
                 let _ = internal_tx.send(InternalEvent::SessionOp {
                     session,
-                    runtime: Arc::clone(&runtime),
+                    runtime: runtime.clone(),
                     kind: SessionOpKind::ModelChanged {
                         spec: spec.to_string(),
                     },

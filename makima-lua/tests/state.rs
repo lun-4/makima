@@ -1,5 +1,6 @@
 mod common;
 
+use makima_agent::SubmitWhen;
 use std::sync::Arc;
 
 use makima_agent::{
@@ -717,10 +718,11 @@ fn retained_reads_reject_unrelated_agent_topology() {
     caller
         .actor()
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new("read sibling".into(), Vec::new()),
             None,
             "read sibling".into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     ctx.managed_turn = Some(smol::block_on(common::bounded(current.recv_async())).unwrap());

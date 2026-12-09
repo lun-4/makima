@@ -10,7 +10,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
 use arc_swap::ArcSwap;
-use makima_agent::actor::{ActorEvent, ConfigCommit, ToolLifecycleTrigger};
+use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycleTrigger};
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
@@ -124,7 +124,7 @@ pub(super) enum RuntimeTarget {
     Open { reply: flume::Sender<UiReply> },
     /// In place of the runtime `runtime` identifies.
     Replace {
-        runtime: Arc<()>,
+        runtime: ActorIdentity,
         kind: Option<SessionReplacementKind>,
         reply: Option<flume::Sender<UiReply>>,
     },
@@ -375,7 +375,7 @@ impl SessionRuntime {
         let Ok(actor) = manager.actor(root) else {
             return false;
         };
-        if !Arc::ptr_eq(&actor.identity(), &commit.identity)
+        if actor.identity() != commit.identity
             || self
                 .projected_config
                 .as_ref()

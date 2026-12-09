@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 const STARTUP_MODEL_ID: &str = "tui-discovery-startup";
@@ -151,7 +152,7 @@ fn login_refresh_reprepares_the_originating_session() {
         let (prepared_tx, prepared_rx) = flume::unbounded();
         event_loop.ctx.prepare_provider = sync_preparer(move |requested| {
             prepared_tx.send(requested.spec()).unwrap();
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model: requested.clone(),
                 provider: Arc::new(StubProvider),
             })
@@ -191,7 +192,7 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                     started.send(()).unwrap();
                     let _ = gate.recv_async().await;
                 }
-                Ok(PreparedModel {
+                Ok(PreparedProvider {
                     model: Model::from_spec(&spec).unwrap(),
                     provider: Arc::new(StubProvider),
                 })
@@ -328,7 +329,7 @@ fn startup_provider_preparation_saves_no_defaults() {
             root: false,
             targets: vec![(
                 event_loop.sessions[index].id(),
-                PreparedModel {
+                PreparedProvider {
                     model: seeded.model.clone(),
                     provider: Arc::clone(&seeded.provider),
                 },
@@ -359,7 +360,7 @@ fn resumed_session_uses_its_stored_model_and_provider() {
 
     let mut harness = RuntimeHarness::new();
     harness.ctx.as_mut().unwrap().prepare_provider = sync_preparer(|model| {
-        Ok(makima_agent::PreparedModel {
+        Ok(PreparedProvider {
             model,
             provider: Arc::new(FocusedProvider),
         })
@@ -423,7 +424,7 @@ fn startup_prepare_does_not_retarget_an_authoritative_runtime(root_prepare: bool
         let current = actor.effective_config().unwrap();
         let target = (
             runtime.id(),
-            PreparedModel {
+            PreparedProvider {
                 model: current.model.clone(),
                 provider: Arc::clone(&current.provider),
             },
@@ -433,7 +434,7 @@ fn startup_prepare_does_not_retarget_an_authoritative_runtime(root_prepare: bool
             Arc::from(STALE_SPEC),
             root_prepare,
             vec![target],
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model: Model::from_spec(STALE_SPEC).unwrap(),
                 provider: Arc::new(StubProvider),
             }),

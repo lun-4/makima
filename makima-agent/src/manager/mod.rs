@@ -40,7 +40,7 @@ pub use types::{
     AgentIncarnation, AgentLimits, AgentMetadata, AgentNodeSnapshot, AgentRef, AgentResidency,
     CurrentManagedTurn, GraphLifecycle, ManagedCompactionWait, ManagedPromptWait, ManagedWait,
     PromptWaitError, ReactivationInput, ResidentAgent, ResidentInitialization, ResidentInitializer,
-    RetainedTurn, ShutdownReport, SpawnPublication, SpawnRestoration, SubmitOptions, SubmitWhen,
+    RetainedTurn, ShutdownReport, SpawnPublication, SpawnRestoration, SubmitOptions,
     TurnPermitLease, UsageLedger,
 };
 

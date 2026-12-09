@@ -1621,7 +1621,8 @@ mod tests {
         const FAILED: &str = "discarded";
         const SECOND: &str = "second";
         const EXPECTED: &str = SECOND;
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, rx) = flume::unbounded();
         drop(rx);
         let sender = EventSender::new(tx).with_output(ticket.output());
@@ -1668,7 +1669,8 @@ mod tests {
     #[test_case(true; "disconnected_channel")]
     fn output_capture_preserves_channel_errors_in_derived_senders(disconnected: bool) {
         const TEXT: &str = "captured despite channel failure";
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, rx) = flume::bounded(1);
         let sender = EventSender::new(tx).with_output(ticket.output());
         if disconnected {
@@ -1698,7 +1700,8 @@ mod tests {
     #[test]
     fn relayed_envelopes_do_not_contaminate_turn_output() {
         const RELAYED: &str = "relayed child text";
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, _rx) = flume::unbounded();
         let sender = EventSender::new(tx).with_output(ticket.output());
         sender

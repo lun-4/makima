@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 const SESSION_STATUS_CHANGED: &str = "SessionStatusChanged";
@@ -67,7 +68,7 @@ fn real_turn_autocmds_reach_the_tui() {
             );
 
             let (requests, _received) = flume::unbounded();
-            smol::block_on(pending.fill(Ok(PreparedModel {
+            smol::block_on(pending.fill(Ok(PreparedProvider {
                 model: event_loop.sessions[0].app.root_config().model.clone(),
                 provider: Arc::new(AnsweringProvider {
                     requests,

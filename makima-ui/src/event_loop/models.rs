@@ -1,9 +1,10 @@
+use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::sync::Arc;
 
 use color_eyre::Result;
 
-use makima_agent::actor::{ConfigChange, PreparedModel};
+use makima_agent::actor::ConfigChange;
 use makima_agent::config_change::{ConfigChangeError, prepare_model};
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_config::ModelPolicy;
@@ -31,7 +32,7 @@ pub(super) struct StartupPrepare {
     pub(super) spec: Arc<str>,
     pub(super) pending: Arc<PendingProvider>,
     pub(super) root: bool,
-    pub(super) targets: Vec<(MakimaId, PreparedModel)>,
+    pub(super) targets: Vec<(MakimaId, PreparedProvider)>,
 }
 
 impl StartupPrepare {
@@ -108,8 +109,8 @@ impl EventLoop<'_> {
         &mut self,
         spec: Arc<str>,
         root: bool,
-        targets: Vec<(MakimaId, PreparedModel)>,
-        result: Result<PreparedModel, String>,
+        targets: Vec<(MakimaId, PreparedProvider)>,
+        result: Result<PreparedProvider, String>,
         fallback_waiter: Option<Arc<PendingProvider>>,
     ) {
         let replacement = match result {
@@ -128,7 +129,7 @@ impl EventLoop<'_> {
             }
             Err(error) => {
                 let startup = self.ctx.model_slot.load();
-                let fallback = PreparedModel {
+                let fallback = PreparedProvider {
                     model: startup.model.clone(),
                     provider: Arc::clone(&startup.provider) as Arc<dyn Provider>,
                 };
@@ -175,9 +176,9 @@ impl EventLoop<'_> {
     pub(super) fn refresh_root_model(
         &self,
         idx: usize,
-        expected: Option<PreparedModel>,
+        expected: Option<PreparedProvider>,
         fallback_waiter: Option<Arc<PendingProvider>>,
-        replacement: impl Future<Output = Result<PreparedModel, ConfigChangeError>> + Send + 'static,
+        replacement: impl Future<Output = Result<PreparedProvider, ConfigChangeError>> + Send + 'static,
     ) {
         let (manager, root) = self.sessions[idx].handles.manager_and_root();
         let reserved = manager
@@ -190,7 +191,7 @@ impl EventLoop<'_> {
                         let current = actor
                             .effective_config()
                             .ok_or("missing actor configuration")?;
-                        PreparedModel {
+                        PreparedProvider {
                             provider: Arc::clone(&current.provider),
                             model: current.model.clone(),
                         }
@@ -231,7 +232,7 @@ impl EventLoop<'_> {
                     if PendingProvider::from_provider(commit.config.provider.as_ref()).is_some() {
                         return Err(STARTUP_FALLBACK_NOT_ADOPTED.into());
                     }
-                    Ok(PreparedModel {
+                    Ok(PreparedProvider {
                         model: commit.config.model.clone(),
                         provider: Arc::clone(&commit.config.provider),
                     })

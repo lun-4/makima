@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::PreparedProvider;
 use test_case::test_case;
 
 enum ForwardedEffect {
@@ -94,7 +95,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
         .unwrap()
         .actor()
         .unwrap();
-        assert!(!Arc::ptr_eq(&original.identity(), &replacement.identity()));
+        assert_ne!(original.identity(), replacement.identity());
         assert!(pinned.validate().is_err());
         let before = replacement.config_snapshot().unwrap();
         let history = replacement.committed_history();
@@ -158,7 +159,7 @@ fn initial_cli_model_prompt_syncs_admission_before_submission(explicit_model: bo
         assert!(command_runtime.target_agent(&target).is_none());
         assert!(event_loop.orchestration_revisions.is_empty());
         event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(makima_agent::actor::PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })
@@ -962,7 +963,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
     with_event_loop(|event_loop| {
         let command_runtime = Arc::clone(&event_loop.ctx.command_runtime);
         event_loop.ctx.prepare_provider = sync_preparer(|model| {
-            Ok(makima_agent::actor::PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(StubProvider),
             })
@@ -1020,7 +1021,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 .reserve_prepared_operation(None)
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(makima_agent::actor::PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::new(StubProvider),
                         model: model_named("child-model"),
                     }),

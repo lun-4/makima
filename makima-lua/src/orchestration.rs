@@ -2,7 +2,10 @@ use crate::EventHandle;
 use crate::agent_errors::AgentApiError;
 use crate::runtime::{TaskHandle, active_task_id, lock_cell};
 use crate::session_snapshot::HeadlessObserver;
-use makima_agent::actor::{ConfigChange, ConfigCommit, EffectiveAgentConfig, PreparedTransaction};
+use makima_agent::SubmitWhen;
+use makima_agent::actor::{
+    ActorIdentity, ConfigChange, ConfigCommit, EffectiveAgentConfig, PreparedTransaction,
+};
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::command::{SessionCommandHost, command_input};
 use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket};
@@ -332,11 +335,12 @@ where
                     .map(|_| ())
                     .map_err(|error| error.to_string()),
                 (CommandOutcome::AgentTurn(turn), Some(actor)) => actor
-                    .admit_turn_with_options(
+                    .submit(
                         command_input(turn)?,
                         None,
                         String::new(),
                         TurnAdmissionOptions {
+                            when: SubmitWhen::Queue,
                             provenance: TurnProvenance {
                                 origin: TurnOrigin::User,
                                 ..Default::default()
@@ -775,7 +779,7 @@ pub trait OrchestrationServices: Send + Sync + 'static {
         self.register_child_target(target, history_key)
     }
 
-    fn unregister_child_target(&self, _target: &AgentRef, _identity: &Arc<()>) {}
+    fn unregister_child_target(&self, _target: &AgentRef, _identity: &ActorIdentity) {}
 
     fn register_child_target(
         &self,

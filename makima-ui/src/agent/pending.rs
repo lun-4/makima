@@ -1,11 +1,11 @@
 //! A provider that exists before it is prepared, so startup never waits on a
 //! prepare: requests wait for it instead.
 
+use makima_providers::PreparedProvider;
 use std::any::Any;
 use std::sync::Arc;
 
 use async_lock::OnceCell;
-use makima_agent::actor::PreparedModel;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, ProviderUsage,
@@ -18,7 +18,7 @@ use super::TrackedProvider;
 
 #[derive(Default)]
 pub(crate) struct PendingProvider {
-    ready: OnceCell<Result<PreparedModel, Arc<str>>>,
+    ready: OnceCell<Result<PreparedProvider, Arc<str>>>,
     #[cfg(test)]
     request_probe: Option<flume::Sender<()>>,
 }
@@ -33,7 +33,7 @@ impl PendingProvider {
 
     /// Settles the provider every waiting and later request uses. Only the
     /// first call counts.
-    pub(crate) async fn fill(&self, result: Result<PreparedModel, Arc<str>>) {
+    pub(crate) async fn fill(&self, result: Result<PreparedProvider, Arc<str>>) {
         let _ = self.ready.set(result).await;
     }
 
@@ -45,7 +45,7 @@ impl PendingProvider {
         }
     }
 
-    pub(crate) async fn prepared(&self) -> Result<&PreparedModel, AgentError> {
+    pub(crate) async fn prepared(&self) -> Result<&PreparedProvider, AgentError> {
         self.ready
             .wait()
             .await
@@ -57,7 +57,7 @@ impl PendingProvider {
 }
 
 impl Provider for PendingProvider {
-    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedModel, AgentError>>> {
+    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedProvider, AgentError>>> {
         Some(Box::pin(async {
             #[cfg(test)]
             if let Some(probe) = &self.request_probe {

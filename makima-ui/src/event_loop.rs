@@ -7,6 +7,7 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
+use makima_providers::PreparedProvider;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
-use makima_agent::actor::{ActorEvent, PreparedModel};
+use makima_agent::actor::ActorEvent;
 use makima_agent::command::CustomCommand;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::journal::SessionJournalSnapshot;
@@ -411,7 +412,7 @@ impl<'t> EventLoop<'t> {
             if let Some(config) = runtime.config() {
                 let seeded = (
                     runtime.id(),
-                    PreparedModel {
+                    PreparedProvider {
                         model: config.model.clone(),
                         provider: Arc::clone(&config.provider),
                     },
@@ -644,7 +645,7 @@ impl<'t> EventLoop<'t> {
                 result,
             } => {
                 if let Some(idx) = self.position(session).filter(|idx| {
-                    Arc::ptr_eq(&runtime, &self.sessions[*idx].handles.identity())
+                    self.sessions[*idx].handles.identity() == runtime
                         && self.sessions[*idx]
                             .pending_approval
                             .as_ref()
@@ -697,9 +698,9 @@ impl<'t> EventLoop<'t> {
                 kind,
                 result,
             } => {
-                let current = self.position(session).is_some_and(|idx| {
-                    Arc::ptr_eq(&runtime, &self.sessions[idx].handles.identity())
-                });
+                let current = self
+                    .position(session)
+                    .is_some_and(|idx| self.sessions[idx].handles.identity() == runtime);
                 if current {
                     self.handle_session_op(session, kind, result);
                 }

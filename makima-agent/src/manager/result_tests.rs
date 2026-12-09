@@ -1,6 +1,7 @@
 use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, GraphLifecycle, ManagerError, ResidentAgent,
 };
+use crate::SubmitWhen;
 use crate::actor::ActorCheckpoint;
 use crate::test_util::HANG_GUARD;
 use crate::{
@@ -241,7 +242,7 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
         let actor = fixture.manager.actor(fixture.agent_id()).unwrap();
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let pending = actor
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: HISTORY_TEXT.into(),
                     images: Vec::new(),
@@ -250,6 +251,7 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
                 },
                 None,
                 HISTORY_TEXT.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         or(async { popped.recv_async().await.unwrap() }, async {

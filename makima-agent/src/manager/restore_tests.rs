@@ -35,9 +35,10 @@ use test_case::test_case;
 use super::{
     AgentLimits, AgentManagerHandle, AgentMetadata, AgentResidency, GraphLifecycle, ManagerError,
     ReactivationError, ResidentAgent, ResidentInitialization, RetainedTurn, SubmitError,
-    SubmitOptions, SubmitWhen, WakeError,
+    SubmitOptions, WakeError,
 };
 use crate::CompactionOutcome;
+use crate::SubmitWhen;
 use crate::{
     ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, ControlWork, History,
     HistorySnapshot, ModeDef, ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId,
@@ -162,7 +163,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
             .submit(
                 input(),
                 SubmitOptions {
-                    when: SubmitWhen::Queue,
+                    admission: SubmitWhen::Queue.into(),
                     ..Default::default()
                 },
             )
@@ -170,7 +171,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
         assert_ne!(queued.turn_id(), first.turn_id());
         assert_ne!(queued_presentation, first_presentation);
         let idle = SubmitOptions {
-            when: SubmitWhen::Idle,
+            admission: SubmitWhen::Idle.into(),
             ..Default::default()
         };
         assert!(matches!(
@@ -430,7 +431,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
         assert!(report.joined.is_empty());
         assert_eq!(journal.incarnation(id), binding);
         assert!(matches!(
-            actor.admit_turn(
+            actor.submit(
                 AgentInput {
                     message: HISTORY_TEXT.into(),
                     images: Vec::new(),
@@ -439,6 +440,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
                 },
                 None,
                 HISTORY_TEXT.into(),
+                SubmitWhen::Queue.into(),
             ),
             Err(crate::ActorError::Shutdown)
         ));
@@ -1491,8 +1493,8 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
         let first = first.await.unwrap();
         let sibling = sibling.await.unwrap();
         assert_eq!(calls, 1);
-        assert!(Arc::ptr_eq(&identity, &first.actor().unwrap().identity()));
-        assert!(Arc::ptr_eq(&identity, &sibling.actor().unwrap().identity()));
+        assert_eq!(identity, first.actor().unwrap().identity());
+        assert_eq!(identity, sibling.actor().unwrap().identity());
         assert_eq!(manager.incarnation(id).unwrap(), incarnation);
         let again = manager
             .ensure_resident_with(id, |_| async {
@@ -1500,7 +1502,7 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
             })
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&identity, &again.actor().unwrap().identity()));
+        assert_eq!(identity, again.actor().unwrap().identity());
         assert_eq!(manager.list().len(), records.len());
         assert_checkpoint(&journal, &before);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
@@ -1585,10 +1587,7 @@ fn cancelled_activation_releases_waiter_and_retries_with_new_incarnation(initial
             Err(ManagerError::StaleIncarnation(id))
         );
         assert!(manager.is_live(id));
-        assert!(Arc::ptr_eq(
-            &identity,
-            &manager.actor(id).unwrap().identity()
-        ));
+        assert_eq!(identity, manager.actor(id).unwrap().identity());
         assert_checkpoint(&journal, &before);
         let current = manager.incarnation(id).unwrap();
         manager.detach_incarnation(&current).unwrap();
@@ -1643,10 +1642,7 @@ fn initializer_failure_discards_hidden_actor_and_retries(close_actor: bool) {
             .ensure_resident_with(id, |_| async { Ok(resident()) })
             .await
             .unwrap();
-        assert!(!Arc::ptr_eq(
-            &failed_identity,
-            &agent.actor().unwrap().identity()
-        ));
+        assert_ne!(failed_identity, agent.actor().unwrap().identity());
         assert_checkpoint(&journal, &before);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
@@ -1798,10 +1794,7 @@ fn detached_activation_cannot_publish_or_roll_back_replacement(initialize: bool)
         assert_eq!(stale.await.unwrap_err(), ManagerError::StaleIncarnation(id));
         assert!(manager.is_live(id));
         assert_eq!(manager.incarnation(id).unwrap(), current);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &manager.actor(id).unwrap().identity()
-        ));
+        assert_eq!(identity, manager.actor(id).unwrap().identity());
         manager.validate_incarnation(&current).unwrap();
         assert_checkpoint(&journal, &before);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
@@ -2590,11 +2583,12 @@ fn restored_held_input_waits_for_user_submit() {
         assert_eq!(actor.snapshot().queued, 1);
         let held = actor.turn_ticket(turn).unwrap();
         let next = actor
-            .admit_turn_with_options(
+            .submit(
                 AgentInput::new(String::new(), Vec::new()),
                 None,
                 String::new(),
                 TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: TurnProvenance {
                         origin: TurnOrigin::User,
                         ..Default::default()
@@ -2733,8 +2727,8 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
             manager.lookup(id).unwrap().submit(
                 input,
                 SubmitOptions {
-                    when,
                     admission: TurnAdmissionOptions {
+                        when: when.clone(),
                         provenance: TurnProvenance {
                             origin: TurnOrigin::User,
                             ..Default::default()
@@ -2818,8 +2812,7 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
                     initialize: Some(Box::new(|initialization| {
                         Box::pin(async move {
                             initialization
-                                .actor
-                                .configure_restored_parent_delivery(false)
+                                .configure_parent_delivery(false)
                                 .map_err(|error| {
                                     ReactivationError::Initialization(error.to_string())
                                 })

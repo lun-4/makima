@@ -4,6 +4,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 
 use makima_agent::AgentId;
+use makima_agent::actor::ActorIdentity;
 use makima_agent::rewind::RewindOutcome;
 use makima_agent::{AgentRef, CancelToken, GraphLifecycle, McpCommand};
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
@@ -37,7 +38,7 @@ impl EventLoop<'_> {
     /// that operation, unless the user has moved to another agent meanwhile.
     pub(super) fn complete_agent_wake(
         &mut self,
-        runtime: &Arc<()>,
+        runtime: &ActorIdentity,
         agent: AgentId,
         operation: WakeOperation,
         result: Result<(), String>,
@@ -68,7 +69,7 @@ impl EventLoop<'_> {
 
     pub(super) fn complete_rewind(
         &mut self,
-        runtime: &Arc<()>,
+        runtime: &ActorIdentity,
         agent: AgentId,
         result: Result<RewindOutcome, String>,
     ) {

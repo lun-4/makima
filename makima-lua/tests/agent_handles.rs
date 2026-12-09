@@ -1,5 +1,6 @@
 use makima_agent::CompactionOutcome;
 use makima_agent::SessionMailbox;
+use makima_agent::SubmitWhen;
 use makima_agent::agent::compaction::{
     self, CompactionCall, CompactionError, CompactionInvocation, CompactionMode,
     CompactionReplacement, CompactionStatus, CompactionStrategy, InstalledCompactionStrategy,
@@ -40,6 +41,7 @@ use makima_lua::{
     },
     test_support::{InMemoryFs, run_command},
 };
+use makima_providers::PreparedProvider;
 use makima_providers::{
     AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model,
     ObservationSource, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
@@ -255,9 +257,7 @@ fn gated_config_mutations(
                 Arc::new(move |spec| {
                     let provider = Arc::clone(&provider);
                     let model = Model::from_spec(&spec).unwrap();
-                    Box::pin(
-                        async move { Ok(makima_agent::actor::PreparedModel { model, provider }) },
-                    )
+                    Box::pin(async move { Ok(PreparedProvider { model, provider }) })
                 }),
                 Arc::new(move |commit| {
                     *committed.lock().unwrap() = Some(Arc::clone(&commit.config))
@@ -1041,7 +1041,7 @@ impl Fixture {
         let root_ticket = root
             .actor()
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: "exercise handles".into(),
                     images: Vec::new(),
@@ -1050,6 +1050,7 @@ impl Fixture {
                 },
                 None,
                 tool.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         Self {
@@ -3038,7 +3039,7 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
         let ticket = child
             .actor()
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: "check foreign scope".into(),
                     images: Vec::new(),
@@ -3047,6 +3048,7 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
                 },
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         assert_eq!(
@@ -4768,7 +4770,7 @@ fn retained_tool_context_cannot_authorize_another_invocation() {
             .unwrap()
             .actor()
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: PROMPT.into(),
                     images: Vec::new(),
@@ -4777,6 +4779,7 @@ fn retained_tool_context_cannot_authorize_another_invocation() {
                 },
                 None,
                 TOOL.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let request = fixture.request().await;
@@ -6428,10 +6431,11 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput::new("probe".into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let first = bounded(requests.recv_async(), "initial request")
@@ -6506,10 +6510,11 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         let command = |cmd| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
         let actor = root.actor().unwrap();
         let ticket = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new("probe".into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let request = || bounded(requests.recv_async(), "attachment provider request");
@@ -6777,10 +6782,11 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
         assert_eq!(record["count"], 0);
         assert!(actor.latest_ticket().is_none());
         let user = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new("ordinary input".into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let request = bounded(requests.recv_async(), "ordinary input after reopen")
@@ -6817,10 +6823,11 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
             assert_eq!(common::tool_names(&current.tools), ["goal"], "turn {i}");
             let prior = actor.latest_ticket().unwrap();
             let queued = actor
-                .admit_turn(
+                .submit(
                     AgentInput::new(format!("ordinary {i}"), Vec::new()),
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             if i == 1 {
@@ -7680,10 +7687,11 @@ fn retained_ticket_raises_cancelled_on_fresh_host() {
             .manager
             .actor(child)
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput::new("first prompt".into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         fixture
@@ -8224,10 +8232,11 @@ fn btw_sends_the_next_request_with_attachments() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput::new(NEXT_PROMPT.into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let normal = bounded(requests.recv_async(), "normal request")
@@ -8322,10 +8331,11 @@ fn fork_from_running_turn_carries_attachment() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(
+            .submit(
                 AgentInput::new("probe".into(), Vec::new()),
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let request = || bounded(requests.recv_async(), "live fork request");

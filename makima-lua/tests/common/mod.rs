@@ -11,13 +11,15 @@
 
 #![allow(dead_code)]
 
+use makima_agent::SubmitWhen;
+use makima_providers::PreparedProvider;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use makima_agent::actor::{AgentContextSnapshot, EffectiveAgentConfig, PreparedModel};
+use makima_agent::actor::{AgentContextSnapshot, EffectiveAgentConfig};
 use makima_agent::agent::{RunSettings, TurnSetup};
 use makima_agent::cancel::{CancelMap, CancelToken, CancelTrigger};
 use makima_agent::config_change::unresolved_model;
@@ -620,7 +622,7 @@ impl RestartHost {
                 }
                 let mut config = EffectiveAgentConfig::from_stored(
                     &stored,
-                    PreparedModel {
+                    PreparedProvider {
                         provider: root_provider,
                         model: Model::from_spec(&stored.model).unwrap(),
                     },
@@ -678,7 +680,7 @@ impl RestartHost {
                     let model = model_registry.model(&spec).map_err(unresolved_model);
                     let provider = Arc::clone(&model_provider);
                     Box::pin(async move {
-                        Ok(PreparedModel {
+                        Ok(PreparedProvider {
                             model: model?,
                             provider,
                         })
@@ -895,7 +897,7 @@ pub fn bind_parked_root(
     ctx.execution_agent_id = Some(root.id());
     root.actor()
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput {
                 message: PARKED_ROOT_PROMPT.into(),
                 images: Vec::new(),
@@ -904,6 +906,7 @@ pub fn bind_parked_root(
             },
             None,
             PARKED_ROOT_PROMPT.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     ctx.managed_turn = Some(smol::block_on(bounded(turn_rx.recv_async())).unwrap());

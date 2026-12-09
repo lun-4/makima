@@ -10,7 +10,8 @@ use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, ControlWork, EffectiveAgentConfig};
 use super::{
     ActorEvent, ActorInner, ActorWork, AdmissionPolicyConstraint, ConfigFollower,
-    ExtractedCompaction, ProcessingWork, correlation_run_id, delivery, inbox, prepared,
+    ExtractedCompaction, ProcessingWork, SubmissionPresentation, correlation_run_id, delivery,
+    inbox, prepared,
 };
 use crate::AgentInput;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
@@ -309,8 +310,7 @@ impl ActorState {
         &mut self,
         turn_id: TurnId,
         input: &AgentInput,
-        already_displayed: bool,
-        mcp_startup_notice: Option<usize>,
+        presentation: SubmissionPresentation,
     ) -> PendingSubmission {
         self.next_submission_id += 1;
         PendingSubmission {
@@ -319,8 +319,8 @@ impl ActorState {
             turn_id,
             text: input.message.clone(),
             images: input.images.clone(),
-            already_displayed,
-            mcp_startup_notice,
+            already_displayed: presentation.already_displayed,
+            mcp_startup_notice: presentation.mcp_startup_notice,
         }
     }
 

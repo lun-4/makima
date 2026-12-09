@@ -773,7 +773,6 @@ fn admit(
     agent: &LuaAgent,
     ctx: &LuaCtx,
     message: String,
-    when: SubmitWhen,
     admission: TurnAdmissionOptions,
 ) -> Result<LuaAgentTurn, String> {
     authorize(lua, ctx, agent)?;
@@ -808,7 +807,6 @@ fn admit(
         }
     };
     let options = SubmitOptions {
-        when,
         admission: TurnAdmissionOptions {
             provenance,
             ..admission
@@ -826,7 +824,7 @@ fn admit(
 }
 
 /// Reads `send`'s options; a malformed table is a programmer error.
-fn send_options(opts: &Table) -> mlua::Result<(SubmitWhen, TurnAdmissionOptions)> {
+fn send_options(opts: &Table) -> mlua::Result<TurnAdmissionOptions> {
     let when = match opts.get::<Option<String>>("when")?.as_deref() {
         Some("idle") => SubmitWhen::Idle,
         Some("join") => SubmitWhen::Join,
@@ -844,12 +842,15 @@ fn send_options(opts: &Table) -> mlua::Result<(SubmitWhen, TurnAdmissionOptions)
     if after_turn.is_some() && !matches!(when, SubmitWhen::Idle) {
         return Err(mlua::Error::runtime(AFTER_TURN_NEEDS_IDLE));
     }
-    let options = TurnAdmissionOptions {
-        existing_only: existing_only.unwrap_or_default(),
-        after_turn,
-        ..Default::default()
+    let when = match (when, existing_only, after_turn) {
+        (SubmitWhen::Join, Some(true), _) => SubmitWhen::Existing,
+        (SubmitWhen::Idle, _, Some(turn)) => SubmitWhen::After {
+            turn,
+            tool_fence: None,
+        },
+        (when, _, _) => when,
     };
-    Ok((when, options))
+    Ok(when.into())
 }
 
 /// Send a user message and get the ticket of the turn that carries it.
@@ -876,7 +877,7 @@ async fn agent_send(
     message: String,
     opts: Table,
 ) -> mlua::Result<Pair<AnyUserData>> {
-    let (when, options) = send_options(&opts)?;
+    let options = send_options(&opts)?;
     compaction_guard(&ctx, Some(this.id))?;
     try_pair!(authorize(&lua, &ctx, &this));
     let agent = (*this).clone();
@@ -884,7 +885,7 @@ async fn agent_send(
     let context = (*ctx).clone();
     drop(ctx);
     try_pair!(ensure_agent_resident(&lua, &context, &agent).await);
-    let turn = try_pair!(admit(&lua, &agent, &context, message, when, options));
+    let turn = try_pair!(admit(&lua, &agent, &context, message, options));
     let turn = lua.create_userdata(turn)?;
     raise_cancelled_as_table(&lua, &turn)?;
     Ok((Some(turn), None))

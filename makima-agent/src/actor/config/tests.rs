@@ -1,3 +1,4 @@
+use makima_providers::PreparedProvider;
 use std::path::PathBuf;
 
 use super::{ConfigChange, ModeCeiling};
@@ -133,7 +134,6 @@ fn post_spawn_policy_commit_records_once_before_observation(child: bool) {
 #[test_case(true; "supported")]
 #[test_case(false; "unsupported")]
 fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
-    use crate::actor::PreparedModel;
     use crate::actor::tests::{ScriptedBackend, policy};
     use crate::manager::AgentManagerHandle;
     use crate::session::checkpoint::stored_agent_config;
@@ -177,11 +177,11 @@ fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
             .reserve_prepared_operation(None)
             .unwrap()
             .commit_when_ready(Some(ConfigChange::Refresh {
-                expected: PreparedModel {
+                expected: PreparedProvider {
                     provider: Arc::clone(&before.provider),
                     model: before.model.clone(),
                 },
-                replacement: PreparedModel {
+                replacement: PreparedProvider {
                     provider: Arc::clone(&before.provider),
                     model: replacement,
                 },
@@ -202,7 +202,6 @@ fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
 #[test_case(true; "supported")]
 #[test_case(false; "unsupported")]
 fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
-    use crate::actor::PreparedModel;
     use crate::actor::tests::policy;
     use crate::session::checkpoint::stored_agent_config;
     use makima_providers::model::FastSupport;
@@ -247,7 +246,7 @@ fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
     });
     let restored = EffectiveAgentConfig::from_stored(
         &stored,
-        PreparedModel {
+        PreparedProvider {
             provider: Arc::clone(&original.provider),
             model,
         },

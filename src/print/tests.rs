@@ -17,6 +17,7 @@ use makima_commands::{
     CommandError, CommandFuture, FrontendFeedback, TargetCapabilities, TargetCapability,
 };
 use makima_config::{ModelPolicy, ProjectConfig};
+use makima_providers::PreparedProvider;
 use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
 use makima_providers::{
@@ -288,9 +289,7 @@ fn print_params(cwd: &Path, state_dir: Option<PathBuf>) -> InteractiveParams {
 }
 
 fn provided(provider: Arc<dyn Provider>) -> ProviderPreparation {
-    Box::new(move |model| {
-        Box::pin(async move { Ok(makima_agent::actor::PreparedModel { model, provider }) })
-    })
+    Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) }))
 }
 
 /// Starts a print session on {provider} and admits {message}.

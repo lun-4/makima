@@ -1,6 +1,7 @@
 //! `makima.agent` exposes subagent primitives to Lua plugins. Policy (retries,
 //! validation, concurrency) lives in the task plugin, not here.
 
+use makima_providers::PreparedProvider;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,7 +36,6 @@ use handles::{
     root__register, spawn__doc, spawn__register,
 };
 
-use makima_agent::actor::PreparedModel;
 use makima_agent::agent::tool_dispatch;
 use makima_agent::config_change::{ConfigChangeError, prepare_model, unresolved_model};
 use makima_agent::headless::default_model_preparer;
@@ -130,7 +130,7 @@ fn session_model_preparer(
                 .map_err(unresolved_model)
                 .and_then(|model| {
                     prepare(model)
-                        .map(|(model, provider)| PreparedModel { model, provider })
+                        .map(|(model, provider)| PreparedProvider { model, provider })
                         .map_err(|error| ConfigChangeError::ModelPreparation(error.into()))
                 });
             Box::pin(async move { prepared })

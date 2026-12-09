@@ -1,3 +1,4 @@
+use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
 use makima_domain::StoredThinking;
@@ -7,7 +8,6 @@ use makima_storage::{
     sessions::{SessionRecord, normalize_title},
 };
 
-use crate::actor::PreparedModel;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::writer::{SessionWriter, StoredSession};
 use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
@@ -61,7 +61,7 @@ impl ResetSeed {
     /// starts with thinking off, and one without fast support with fast off.
     pub fn with_defaults(
         mut self,
-        model: Option<PreparedModel>,
+        model: Option<PreparedProvider>,
         thinking: Option<StoredThinking>,
     ) -> Self {
         if let Some((config, _)) = &mut self.config {
@@ -147,7 +147,7 @@ mod tests {
         target: FastSupport,
         expected: bool,
     ) {
-        let prepared = PreparedModel {
+        let prepared = PreparedProvider {
             model: model(target),
             provider: unconfigured(),
         };

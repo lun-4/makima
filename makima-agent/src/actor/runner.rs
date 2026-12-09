@@ -127,8 +127,11 @@ impl Runner {
                 let mut state = self.inner.state.lock_unpoisoned();
                 super::delivery::schedule(&self.inner, &mut state);
                 let guarded = state.idle.is_some();
-                let work = if self.inner.terminal_checkpoint.is_some()
-                    && state.pending_terminal_publications != 0
+                // Work still queued after a close cut belongs to that cut's
+                // settlement, which drains and settles it by the cut's rules.
+                let work = if state.lifecycle != ActorLifecycle::Open
+                    || (self.inner.terminal_checkpoint.is_some()
+                        && state.pending_terminal_publications != 0)
                 {
                     None
                 } else {
@@ -425,7 +428,7 @@ impl Runner {
                 turn_id,
                 provenance: admission.ticket.provenance().clone(),
                 config: admission.policy.as_ref().map(|config| super::ConfigCommit {
-                    identity: Arc::clone(&self.inner.identity),
+                    identity: self.inner.identity.clone(),
                     generation: admission.generation,
                     config: Arc::clone(config),
                 }),

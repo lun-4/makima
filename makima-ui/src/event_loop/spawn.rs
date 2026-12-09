@@ -5,7 +5,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
 use arc_swap::ArcSwap;
-use makima_agent::actor::{ConfigCommit, PreparedModel};
+use makima_agent::actor::ConfigCommit;
 use makima_agent::headless::{FrontendProfile, InteractiveParams};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::coordinator::ModelPreparer;
@@ -135,7 +135,7 @@ impl SpawnCtx {
             .into_iter()
             .flatten()
             .find(|(model, _)| model.spec() == spec)
-            .map(|(model, provider)| PreparedModel { model, provider });
+            .map(|(model, provider)| PreparedProvider { model, provider });
         let thinking = session_defaults::saved_prefs(&self.storage)
             .default_thinking
             .or(self.session_defaults.thinking);
@@ -175,7 +175,7 @@ impl SpawnCtx {
         pending: Option<Arc<PendingProvider>>,
     ) -> Result<PreparedSessionRuntime> {
         let startup = self.model_slot.load();
-        let fallback = PreparedModel {
+        let fallback = PreparedProvider {
             model: startup.model.clone(),
             provider: Arc::clone(&startup.provider) as Arc<dyn Provider>,
         };
@@ -199,7 +199,7 @@ impl SpawnCtx {
                 } else if fallback.model.spec() == spec {
                     fallback
                 } else if let Some(provider) = pending {
-                    PreparedModel { model, provider }
+                    PreparedProvider { model, provider }
                 } else {
                     prepare_provider(Arc::from(spec)).await.map_err(|error| {
                         makima_providers::AgentError::Config {

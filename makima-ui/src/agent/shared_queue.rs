@@ -3,6 +3,7 @@
 //! `push` translates a TUI [`QueueItem`] into an acknowledged ordinary
 //! submission; reads project the actor's own queue. There is no second deque.
 
+use makima_agent::SubmissionPresentation;
 use std::sync::Arc;
 
 use makima_agent::actor::{
@@ -105,8 +106,11 @@ impl QueueSender {
                     origin,
                     ..Default::default()
                 },
-                already_displayed: displayed.is_some(),
-                displayed_presentation: displayed,
+                presentation: SubmissionPresentation {
+                    id: displayed,
+                    already_displayed: displayed.is_some(),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )?;

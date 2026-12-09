@@ -5,7 +5,6 @@ use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
 use crate::test_support::run_command;
 use futures_lite::future::poll_once;
-use makima_agent::actor::PreparedModel;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
 use makima_agent::session::coordinator::{
@@ -17,6 +16,7 @@ use makima_agent::test_util::MockBackend;
 use makima_agent::tools::test_support::stub_ctx_with_session;
 use makima_agent::tools::{ToolContext, ToolRegistry};
 use makima_agent::{ActorBackend, AgentMode, EffectiveAgentConfig, RunSettings, SessionMailbox};
+use makima_providers::PreparedProvider;
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointRequest,
     CheckpointWriter, ClaimingWriter,
@@ -148,7 +148,7 @@ async fn option_target(coordinator: &SessionCoordinatorHandle) -> TrustedTarget 
         .bind_actor(
             target.clone(),
             Arc::new(move |_| {
-                let prepared = PreparedModel {
+                let prepared = PreparedProvider {
                     model: model.clone(),
                     provider: provider.clone(),
                 };

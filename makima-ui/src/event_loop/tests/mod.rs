@@ -63,8 +63,7 @@ mod targets;
 mod turns;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
-    ActorError, ActorHistory, ConfigPatch, TurnAdmissionOptions, TurnContext, TurnOrigin,
-    TurnProvenance,
+    ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
 };
 use makima_agent::manager::{AgentMetadata, ResidentAgent};
 use makima_agent::plan_state::content_sha256;
@@ -156,7 +155,7 @@ fn replace_and_activate(
 /// A preparer for tests, from a blocking one over the resolved model,
 /// run off the executor as a real prepare may block.
 pub(super) fn sync_preparer(
-    prepare: impl Fn(Model) -> Result<PreparedModel, Arc<str>> + Send + Sync + 'static,
+    prepare: impl Fn(Model) -> Result<PreparedProvider, Arc<str>> + Send + Sync + 'static,
 ) -> ModelPreparer {
     let prepare = Arc::new(prepare);
     Arc::new(move |spec| {
@@ -862,7 +861,7 @@ fn gated_preparer(
         Box::pin(async move {
             started_tx.send_async(()).await.unwrap();
             release_rx.recv_async().await.unwrap();
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model: Model::from_spec(&spec).unwrap(),
                 provider,
             })

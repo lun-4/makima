@@ -3,6 +3,7 @@ pub(crate) mod pending;
 mod runtime_tests;
 pub(crate) mod shared_queue;
 
+use makima_providers::PreparedProvider;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
-use makima_agent::actor::{ActorEvent, PreparedModel};
+use makima_agent::actor::{ActorEvent, ActorIdentity};
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::{SessionHandle, SessionSubscription};
 use makima_agent::tools::{ToolContext, offload::OffloadStore};
@@ -79,7 +80,7 @@ impl TrackedProvider {
 }
 
 impl Provider for TrackedProvider {
-    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedModel, AgentError>>> {
+    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedProvider, AgentError>>> {
         self.inner.model_preparation()
     }
 
@@ -192,7 +193,7 @@ impl ProviderSlot {
         self.change_tx.clone()
     }
 
-    pub(crate) fn track_model(&self, mut prepared: PreparedModel) -> PreparedModel {
+    pub(crate) fn track_model(&self, mut prepared: PreparedProvider) -> PreparedProvider {
         prepared.provider = TrackedProvider::wrap(prepared.provider, &self.change_tx);
         prepared
     }
@@ -302,7 +303,7 @@ impl RuntimeChannels {
         (self.session.manager.clone(), self.session.root().id())
     }
 
-    pub(crate) fn identity(&self) -> Arc<()> {
+    pub(crate) fn identity(&self) -> ActorIdentity {
         self.session
             .root()
             .actor()

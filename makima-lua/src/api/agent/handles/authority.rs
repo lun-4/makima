@@ -175,6 +175,7 @@ pub(crate) fn lookup(
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::SubmitWhen;
     use std::future::Future;
     use std::pin::Pin;
 
@@ -733,7 +734,7 @@ mod tests {
             let id = target.id();
             let events = actor.subscribe_events();
             let ticket = actor
-                .admit_turn(
+                .submit(
                     AgentInput {
                         message: REPLY.into(),
                         images: Vec::new(),
@@ -742,6 +743,7 @@ mod tests {
                     },
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             race(

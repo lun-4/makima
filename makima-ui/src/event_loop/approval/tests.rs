@@ -1,3 +1,4 @@
+use makima_agent::SubmitWhen;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use makima_agent::actor::{
     ActorEvent, ActorStatus, AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch,
-    PreparedModel, TranscriptRequest,
+    TranscriptRequest,
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
@@ -404,10 +405,11 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
             let frozen = Arc::clone(&source.source.history.messages);
             let calls = provider.root_requests.load(Ordering::SeqCst);
             let ticket = child
-                .admit_turn(
+                .submit(
                     AgentInput::new(CHILD_PROMPT.into(), Vec::new()),
                     None,
                     CHILD_PROMPT.into(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             entry.recv_timeout(WAIT).unwrap();
@@ -1295,7 +1297,7 @@ fn setup_with_registry(
         .app
         .stage_plan_selection(implementation_selection());
     event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-        Ok(PreparedModel {
+        Ok(PreparedProvider {
             model: capable_model(&model.spec()),
             provider: Arc::new(RecordingProvider {
                 requests: requests.clone(),
@@ -1410,7 +1412,7 @@ fn apply_patch(actor: &AgentActorHandle, patch: ConfigPatch) -> ConfigCommit {
 
 fn model_patch(spec: &str, provider: Arc<dyn Provider>) -> ConfigPatch {
     ConfigPatch {
-        model: Some(PreparedModel {
+        model: Some(PreparedProvider {
             model: Model::from_spec(spec).unwrap(),
             provider,
         }),
@@ -1764,7 +1766,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
                 && !requests.is_empty()
         });
         let runtime = &event_loop.sessions[index];
-        assert!(!Arc::ptr_eq(&identity, &runtime.handles.identity()));
+        assert_ne!(identity, runtime.handles.identity());
         assert!(!Arc::ptr_eq(&permissions, &runtime.app.permissions));
         assert_ne!(runtime.app.command_target.id(), command_target);
         assert_eq!(runtime.app.root_mode(), Mode::Build);
@@ -1804,7 +1806,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
         let (record, recorded) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),
@@ -1834,10 +1836,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
             Some(makima_agent::TurnOutcome::Cancelled { turn_id, .. }) if turn_id == turn
         ));
         assert_eq!(event_loop.sessions[index].id(), id);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &event_loop.sessions[index].handles.identity()
-        ));
+        assert_eq!(identity, event_loop.sessions[index].handles.identity());
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Build);
         assert_eq!(
             event_loop.sessions[index].app.root_config().model.spec(),
@@ -2236,7 +2235,7 @@ fn cancel_during_provider_preparation_ignores_late_result(clear_context: bool) {
             entered.send(()).unwrap();
             gate.recv().unwrap();
             completed.send(()).unwrap();
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),

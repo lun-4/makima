@@ -1,6 +1,8 @@
 use super::*;
+use crate::SubmitWhen;
+use crate::TurnAdmissionOptions;
 use crate::actor::{ActorCheckpoint, CompactionStatus};
-use crate::actor::{ActorEvent, ConfigChange, ConfigPatch, PreparedModel};
+use crate::actor::{ActorEvent, ConfigChange, ConfigPatch};
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
 use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
 use crate::cancel::ReasonedCancelToken;
@@ -16,6 +18,7 @@ use crate::{
     ActorWorkIdentity, ActorWorkKind, DoneReason, McpPromptRef, ModeRegistry, ToolOutput,
     TurnResult,
 };
+use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_providers::{
     ContentBlock, Invocation, InvocationPurpose, ProviderEvent, RequestDelivery, Role, StopReason,
@@ -288,7 +291,9 @@ fn isolated_controls_use_recorded_context_until_explicit_reload() {
         let binding = coordinator_binding(coordinator.clone(), Arc::clone(&provider));
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             Some(binding),
         );
@@ -359,7 +364,9 @@ fn isolated_control_initializes_nonpersistent_context_without_coordinator() {
         params.system_prompt_override = None;
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let root = bounded(handle.root.get()).await.unwrap();
@@ -457,7 +464,9 @@ fn side_question_follows_the_agent_request(tools_changed: bool) {
         params.registry = Arc::clone(&registry);
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
@@ -502,7 +511,7 @@ fn spawn_started(
     let handle = spawn_interactive_with_binding(
         params,
         Box::new(move |model| {
-            Box::pin(async move { provider.map(|provider| PreparedModel { model, provider }) })
+            Box::pin(async move { provider.map(|provider| PreparedProvider { model, provider }) })
         }),
         None,
         None,
@@ -559,7 +568,7 @@ pub(crate) fn command_fixture(
     let binding = coordinator_binding(coordinator, Arc::clone(&provider));
     spawn_interactive_with_binding(
         params,
-        Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+        Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         None,
         Some(binding),
     )
@@ -577,7 +586,7 @@ fn coordinator_binding(
             let prepare: ModelPreparer = Arc::new(move |spec| {
                 let provider = Arc::clone(&provider);
                 let model = Model::from_spec(&spec).unwrap();
-                Box::pin(async move { Ok(PreparedModel { provider, model }) })
+                Box::pin(async move { Ok(PreparedProvider { provider, model }) })
             });
             match initialization {
                 Some(initialization) => {
@@ -624,7 +633,7 @@ fn fixture(
     let binding = coordinator_binding(coordinator.clone(), Arc::clone(&provider));
     let handle = spawn_interactive_with_binding(
         interactive_params(session_id, history),
-        Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+        Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         None,
         Some(binding),
     );
@@ -1021,7 +1030,9 @@ fn session_mcp_lifecycle(shared: bool) {
         }
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
@@ -1203,7 +1214,9 @@ fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
         let expected_config = recovered_config.clone();
         let handle = spawn_session_runner(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(recovered.session().history_snapshot()),
             Some(Box::new(move |manager, root, _, initialization| {
                 Box::pin(async move {
@@ -1305,7 +1318,9 @@ fn permissions_restore_and_bind_before_root_ready(seed_yolo: bool, stored_yolo: 
         let expected_rules = rules.clone();
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(session.history_snapshot()),
             Some(Box::new(move |_, root, template, initialization| {
                 Box::pin(async move {
@@ -1393,7 +1408,7 @@ fn folded_config_is_installed_before_recovered_root_binding(
             Box::new(move |model| {
                 assert_eq!(model.spec(), RESTORED_MODEL);
                 prepared.send(()).unwrap();
-                Box::pin(async move { Ok(PreparedModel { model, provider }) })
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
             }),
             Some(session.history_snapshot()),
             Some(Box::new(move |_, root, template, initialization| {
@@ -1431,7 +1446,9 @@ fn fresh_root_seeds_configured_compaction_strategy() {
         let (provider, requests) = recording();
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             None,
         );
@@ -1482,7 +1499,7 @@ fn cancelled_recovered_startup_settles_readiness_without_running_provider(initia
                         prepare_entered.send_async(()).await.unwrap();
                         prepare_wait.recv_async().await.unwrap();
                     }
-                    Ok(PreparedModel { model, provider })
+                    Ok(PreparedProvider { model, provider })
                 })
             }),
             Some(session.history_snapshot()),
@@ -1529,7 +1546,7 @@ fn rejected_recovery_publication_never_activates_root_or_prepares_provider() {
                 Box::new(move |model| {
                     prepared.send(()).unwrap();
                     Box::pin(async move {
-                        Ok(PreparedModel {
+                        Ok(PreparedProvider {
                             model,
                             provider: Arc::new(crate::tools::NullProvider),
                         })
@@ -1591,7 +1608,9 @@ fn unsaved_extracted_compaction_fails_its_turn() {
         });
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(recovered.session().history_snapshot()),
             None,
         );
@@ -1668,7 +1687,9 @@ fn recovered_startup_preserves_identity_and_resumes_work(continue_turns: bool) {
         let (provider, requests) = recording();
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(recovered.session().history_snapshot()),
             None,
         );
@@ -1727,7 +1748,9 @@ fn oversized_results_survive_headless_restart_and_wake() {
         params.state_dir = Some(directory.path().to_path_buf());
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             Some(binding),
         );
@@ -1824,7 +1847,9 @@ fn oversized_results_survive_headless_restart_and_wake() {
         let (provider, requests) = recording();
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(loaded.history_snapshot()),
             None,
         );
@@ -1893,7 +1918,9 @@ fn nonpersistent_print_preserves_oversized_result_without_durable_conversion(off
         params.state_dir = offload.then(|| state.path().to_path_buf());
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(binding),
         );
         let ticket = handle.input_tx.admit(first_input()).await.unwrap();
@@ -1942,7 +1969,9 @@ fn startup_checkpoint_publishes_coherent_config_and_rules_once(yolo: Option<bool
         let (provider, requests) = recording();
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             None,
         );
@@ -2065,7 +2094,9 @@ fn startup_checkpoint_adopts_the_actor_history_identity(restored: bool) {
             restored.then(|| Arc::new(SessionJournal::from_session(&session).unwrap()));
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             initial.clone(),
             None,
         );
@@ -2106,7 +2137,7 @@ fn startup_checkpoint_adopts_the_actor_history_identity(restored: bool) {
                 Arc::new(move |spec| {
                     let provider = Arc::clone(&provider);
                     let model = Model::from_spec(&spec).unwrap();
-                    Box::pin(async move { Ok(PreparedModel { provider, model }) })
+                    Box::pin(async move { Ok(PreparedProvider { provider, model }) })
                 }),
                 Arc::new(|_| {}),
             )
@@ -2238,7 +2269,9 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         let params = interactive_params(session_id, Vec::new());
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             Some(binding),
         );
@@ -2259,10 +2292,11 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
             let queued = root
                 .actor()
                 .unwrap()
-                .admit_turn(
+                .submit(
                     first_input(),
                     Some(EventSender::new(handle.input_tx.admitter.events.clone())),
                     SAVED_OUTPUT.into(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             assert_ne!(queued.turn_id(), first.turn_id());
@@ -2419,7 +2453,9 @@ fn terminal_conversion_timeout_does_not_strand_or_start_checkpoint() {
         params.timeouts.low_speed = Duration::ZERO;
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             Some(binding),
         );
@@ -2476,7 +2512,9 @@ fn checkpoint_failure_fails_the_turn_with_its_usage(hang: bool, expected: &str) 
         }
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             Some(binding),
         );
@@ -2520,7 +2558,9 @@ fn print_manual_compaction_without_session_id() {
         params.session_id = None;
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let root = bounded(handle.initialized_root()).await.unwrap();
@@ -2659,7 +2699,7 @@ fn headless_queued_settings_survive_config_change() {
         let update = actor.reserve_prepared_operation(None).unwrap();
         update
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                model: Some(PreparedModel {
+                model: Some(PreparedProvider {
                     provider: Arc::new(RecordingProvider {
                         name: SECOND,
                         requests,
@@ -2830,7 +2870,9 @@ fn follow_up_during_failing_compaction_survives() {
         params.registry = Arc::clone(&registry);
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let admit = |text: &str| {
@@ -2933,7 +2975,9 @@ fn extracted_compaction_replays_only_when_suspension_stopped_it(suspended: bool)
         });
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             Some(recovered.session().history_snapshot()),
             None,
         );
@@ -2991,7 +3035,9 @@ fn manual_compaction_taken_over_by_a_turn_reports_started() {
         params.session_id = None;
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let actor = bounded(handle.initialized_root())
@@ -3086,7 +3132,7 @@ async fn reopen(
     let provider: Arc<dyn Provider> = Arc::new(MessageRecorder(sent));
     let handle = spawn_interactive_with_binding(
         params,
-        Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+        Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
         Some(recovered.session().history_snapshot()),
         None,
     );
@@ -3351,7 +3397,9 @@ fn tool_attached_during_round_counts_toward_post_tool_compaction() {
         params.registry = Arc::clone(&registry);
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let root = bounded(handle.initialized_root()).await.unwrap();
@@ -3474,7 +3522,9 @@ fn pre_turn_compaction_reconciles_request_tools_first() {
         params.registry = Arc::clone(&registry);
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let root = bounded(handle.initialized_root()).await.unwrap();
@@ -3541,7 +3591,9 @@ fn follow_up_after_final_take_is_not_lost() {
         params.registry = registry;
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let first = bounded(handle.input_tx.admit(first_input())).await.unwrap();
@@ -3668,7 +3720,9 @@ fn follow_up_joined_before_failing_tool_round_compaction_survives() {
         params.registry = registry;
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let admit = |text: &str| {
@@ -3711,7 +3765,9 @@ fn compact_to_no_strategy_reports_error() {
         params.registry = Arc::new(ToolRegistry::new());
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let root = bounded(handle.initialized_root()).await.unwrap();
@@ -3773,7 +3829,9 @@ fn compaction_spend_is_reported_once(command: bool) {
         params.registry = registry;
         let handle = spawn_nonpersistent_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
         );
         let root = bounded(handle.initialized_root()).await.unwrap();
@@ -3835,7 +3893,9 @@ fn binding_precedes_first_admission(restored: bool) {
         }
         let handle = spawn_interactive_with_binding(
             params,
-            Box::new(move |model| Box::pin(async move { Ok(PreparedModel { model, provider }) })),
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
             None,
             Some(Box::new(move |manager, root, template, initialization| {
                 Box::pin(async move {

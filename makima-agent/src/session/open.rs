@@ -1,3 +1,4 @@
+use makima_providers::PreparedProvider;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,7 @@ use smol::Task;
 use tracing::warn;
 
 use super::defaults;
-use crate::actor::{PreparedModel, PreparedTransactionSnapshot};
+use crate::actor::PreparedTransactionSnapshot;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
@@ -280,7 +281,7 @@ pub struct PrepareOptions {
     pub expected_cwd: Option<String>,
     pub project_config: Option<ConfigProjector>,
     pub offload: Option<Arc<OffloadStore>>,
-    pub startup: Option<PreparedModel>,
+    pub startup: Option<PreparedProvider>,
     /// The frontend already opened this session in this process, so opening
     /// it again switches back to it rather than resuming it, and saves
     /// nothing as the defaults for new sessions.
@@ -669,7 +670,7 @@ pub async fn prepare(
         .map_err(OpenSessionError::Compose)?;
     let model = params.model.clone();
     let model = match (&effective_config, startup) {
-        (Some(config), _) => PreparedModel {
+        (Some(config), _) => PreparedProvider {
             model: config.model.clone(),
             provider: Arc::clone(&config.provider),
         },

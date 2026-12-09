@@ -8,7 +8,7 @@ use color_eyre::Result;
 use crossterm::event::Event;
 use futures_lite::future::or;
 use makima_agent::AgentId;
-use makima_agent::actor::{ActorEvent, PreparedModel};
+use makima_agent::actor::{ActorEvent, ActorIdentity};
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::rewind::RewindOutcome;
 use makima_agent::session::SessionEvent;
@@ -28,13 +28,13 @@ use super::{ApprovalStep, EventLoop, NewTab, RuntimeTarget, SessionOpKind, WakeO
 
 pub(super) enum InternalEvent {
     AgentWoken {
-        runtime: Arc<()>,
+        runtime: ActorIdentity,
         agent: AgentId,
         operation: WakeOperation,
         result: Result<(), String>,
     },
     RewindCommitted {
-        runtime: Arc<()>,
+        runtime: ActorIdentity,
         agent: AgentId,
         result: Result<RewindOutcome, String>,
     },
@@ -55,13 +55,13 @@ pub(super) enum InternalEvent {
     /// finished. See [`SessionOpKind`] for why they cannot run inline.
     SessionOp {
         session: MakimaId,
-        runtime: Arc<()>,
+        runtime: ActorIdentity,
         kind: SessionOpKind,
         result: Result<(), String>,
     },
     PlanApprovalReady {
         session: MakimaId,
-        runtime: Arc<()>,
+        runtime: ActorIdentity,
         request: Arc<()>,
         result: Result<ApprovalStep, String>,
     },
@@ -69,8 +69,8 @@ pub(super) enum InternalEvent {
     StartupPrepared {
         spec: Arc<str>,
         root: bool,
-        targets: Vec<(MakimaId, PreparedModel)>,
-        result: Result<PreparedModel, String>,
+        targets: Vec<(MakimaId, PreparedProvider)>,
+        result: Result<PreparedProvider, String>,
         fallback_waiter: Option<Arc<PendingProvider>>,
     },
     /// A session's model finished preparing off the loop; see

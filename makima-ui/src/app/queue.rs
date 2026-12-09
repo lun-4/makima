@@ -1,6 +1,7 @@
 //! Focused actor pending-message presentation.
 
 use crate::theme;
+use makima_agent::SubmissionPresentation;
 use makima_agent::actor::{
     AgentActorHandle, PendingQueueEntry, SubmissionId, TurnAdmissionOptions, TurnOrigin,
     TurnProvenance,
@@ -335,23 +336,26 @@ impl App {
         let reserved = starting.then(|| actor.reserve_presentation(self.run_id));
         let images = input.images.clone();
         let options = TurnAdmissionOptions {
+            when: if display.is_some() {
+                SubmitWhen::Join
+            } else {
+                SubmitWhen::Queue
+            },
             provenance: TurnProvenance {
                 origin: TurnOrigin::User,
                 ..Default::default()
             },
-            already_displayed: starting && display.is_some(),
-            displayed_presentation: reserved,
+            presentation: SubmissionPresentation {
+                id: reserved,
+                already_displayed: starting && display.is_some(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (_, presentation) = target
             .submit(
                 input,
                 SubmitOptions {
-                    when: if display.is_some() {
-                        SubmitWhen::Join
-                    } else {
-                        SubmitWhen::Queue
-                    },
                     admission: options,
                     ..Default::default()
                 },

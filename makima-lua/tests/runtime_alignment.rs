@@ -1,3 +1,5 @@
+use makima_agent::SubmitWhen;
+use makima_providers::PreparedProvider;
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -9,8 +11,8 @@ use std::{
 use makima_agent::CompactionOutcome;
 use makima_agent::{
     ActorBackend, AgentContextSnapshot, AgentInput, AgentManagerHandle, AgentMode, BackendResult,
-    ConfigChange, ConfigPatch, ControlWork, DoneReason, PreparedModel, RunSettings, ToolOutput,
-    TurnContext, TurnOutcome, WorkKind,
+    ConfigChange, ConfigPatch, ControlWork, DoneReason, RunSettings, ToolOutput, TurnContext,
+    TurnOutcome, WorkKind,
     actor::{
         ActorEvent, ActorHistory, DeliveryStatus, EffectiveAgentConfig, graph_quiescence_barrier,
     },
@@ -353,7 +355,12 @@ impl Fixture {
         host.wait_for_worker_barrier_for_test();
         root.actor()
             .unwrap()
-            .admit_turn(ordinary_input(INITIAL), None, INITIAL.into())
+            .submit(
+                ordinary_input(INITIAL),
+                None,
+                INITIAL.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         ready.recv_timeout(SHUTDOWN_TIMEOUT).unwrap();
         context = held_context.lock().unwrap().take().unwrap();
@@ -578,7 +585,12 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
         let root = fixture.manager.root().unwrap();
         let actor = ActorProbe::child(&fixture.manager, root.id()).actor;
         let queued = actor
-            .admit_turn(ordinary_input(QUEUED), None, QUEUED.into())
+            .submit(
+                ordinary_input(QUEUED),
+                None,
+                QUEUED.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let change = smol::spawn(
             actor
@@ -709,7 +721,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
                 .reserve_prepared_operation(None)
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::clone(&fixture.context.provider),
                         model: Model::from_spec(UPDATED_MODEL).unwrap(),
                     }),
@@ -785,7 +797,12 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
         let actor = ActorProbe::child(&fixture.manager, root.id()).actor;
         let first = actor.latest_ticket().unwrap();
         let exact = actor
-            .admit_turn(ordinary_input(EXACT), None, EXACT.into())
+            .submit(
+                ordinary_input(EXACT),
+                None,
+                EXACT.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let before = actor
             .submit(
@@ -802,7 +819,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 .reserve_prepared_operation(None)
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::clone(&fixture.context.provider),
                         model: Model::from_spec(UPDATED_MODEL).unwrap(),
                     }),
@@ -1254,7 +1271,12 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         let driver = root
             .actor()
             .unwrap()
-            .admit_turn(ordinary_input(INITIAL), None, INITIAL.into())
+            .submit(
+                ordinary_input(INITIAL),
+                None,
+                INITIAL.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         common::bounded(spawned.recv_async()).await.unwrap();
         let mut a = ActorProbe::child(&manager, root.id());
@@ -1347,7 +1369,12 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         if extra_continuation {
             let leaf_turn = c
                 .actor
-                .admit_turn(ordinary_input(STEERING), None, STEERING.into())
+                .submit(
+                    ordinary_input(STEERING),
+                    None,
+                    STEERING.into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             let request = fixture.request().await;
             assert!(request.contains(PROMPTS[2]));

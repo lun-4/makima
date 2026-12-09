@@ -721,7 +721,7 @@ pub(super) fn schedule(inner: &Arc<ActorInner>, state: &mut super::ActorState) {
         return;
     }
     let turn_id = TurnId::generate();
-    let ticket = TurnTicket::new(turn_id, Arc::clone(&inner.identity));
+    let ticket = TurnTicket::new(turn_id, inner.identity.clone());
     let mut bytes = 0;
     let batch: Vec<_> = state
         .delivery_order

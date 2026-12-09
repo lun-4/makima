@@ -1,3 +1,5 @@
+use makima_agent::SubmissionPresentation;
+use makima_agent::SubmitWhen;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,8 +133,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     None,
                     String::new(),
                     TurnAdmissionOptions {
-                        already_displayed: true,
-                        displayed_presentation: Some(RUN_ID - 1),
+                        presentation: SubmissionPresentation {
+                            id: Some(RUN_ID - 1),
+                            already_displayed: true,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 )
@@ -156,10 +161,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     make_input("folded user input"),
                     None,
                     String::new(),
-                    TurnAdmissionOptions {
-                        already_displayed: false,
-                        ..Default::default()
-                    },
+                    TurnAdmissionOptions::default(),
                 )
                 .unwrap();
             assert_eq!(
@@ -190,11 +192,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
             events.drain().for_each(drop);
         }
         let ticket = actor
-            .admit_turn_with_options(
+            .submit(
                 input,
                 None,
                 String::new(),
                 TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: makima_agent::actor::TurnProvenance {
                         origin: makima_agent::actor::TurnOrigin::Plugin,
                         ..Default::default()
@@ -218,7 +221,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
             (
                 Some(
                     actor
-                        .admit_turn(make_input("successor"), None, String::new())
+                        .submit(
+                            make_input("successor"),
+                            None,
+                            String::new(),
+                            SubmitWhen::Queue.into(),
+                        )
                         .unwrap(),
                 ),
                 RUN_ID + 1,
@@ -466,7 +474,9 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
             actor.observe_presentation(FIRST_RUN - 1);
             let queue = crate::agent::shared_queue::actor_queue(Arc::new(actor.clone()));
             let mut app = crate::app::tests::actor_presentation_app(root.clone(), FIRST_RUN - 1);
-            let first = actor.admit_turn(make_input(), None, String::new()).unwrap();
+            let first = actor
+                .submit(make_input(), None, String::new(), SubmitWhen::Queue.into())
+                .unwrap();
             loop {
                 let envelope = events.recv_async().await.unwrap();
                 assert_eq!(envelope.presentation(), Some(FIRST_RUN));
@@ -487,7 +497,12 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 (
                     Some(
                         actor
-                            .admit_turn(make_input(), None, SHARED_CORRELATION.into())
+                            .submit(
+                                make_input(),
+                                None,
+                                SHARED_CORRELATION.into(),
+                                SubmitWhen::Queue.into(),
+                            )
                             .unwrap(),
                     ),
                     FIRST_RUN + 1,
@@ -571,7 +586,12 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
             } else {
                 Some(
                     actor
-                        .admit_turn(make_input(), None, SHARED_CORRELATION.into())
+                        .submit(
+                            make_input(),
+                            None,
+                            SHARED_CORRELATION.into(),
+                            SubmitWhen::Queue.into(),
+                        )
                         .unwrap(),
                 )
             };
@@ -1566,7 +1586,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             let mut app =
                 crate::app::tests::actor_presentation_app(root.clone(), RUN_ID - 1);
             let actor_events = actor.subscribe_events();
-            let parent = active.then(|| actor.admit_turn(input, None, String::new()).unwrap());
+            let parent = active.then(|| actor.submit(input, None, String::new(), SubmitWhen::Queue.into()).unwrap());
             if active {
                 request_rx.recv_async().await.unwrap();
                 loop {
@@ -1589,7 +1609,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             ).await.unwrap();
             let child_actor = child.actor().unwrap();
             child_actor.configure_parent_delivery(true).unwrap();
-            let child_ticket = child_actor.admit_turn(child_input, None, String::new()).unwrap();
+            let child_ticket = child_actor.submit(child_input, None, String::new(), SubmitWhen::Queue.into()).unwrap();
             let outcome = child_ticket.wait().await;
             assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
             if active { release.send(()).unwrap(); }
@@ -1681,7 +1701,7 @@ fn shared_consumption_wrapper_and_request_order(child: bool) {
             ).await.unwrap();
             let child_actor = child.actor().unwrap();
             child_actor.configure_parent_delivery(true).unwrap();
-            let child_ticket = child_actor.admit_turn(child_input, None, String::new()).unwrap();
+            let child_ticket = child_actor.submit(child_input, None, String::new(), SubmitWhen::Queue.into()).unwrap();
             let outcome = child_ticket.wait().await;
             assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
             let mut seen = Vec::new();
@@ -2125,10 +2145,11 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     }
                 }
                 let ticket = actor
-                    .admit_turn(
+                    .submit(
                         AgentInput::new(format!("context turn {turn}"), Vec::new()),
                         None,
                         String::new(),
+                        SubmitWhen::Queue.into(),
                     )
                     .unwrap();
                 let system = requests.recv_async().await.unwrap();

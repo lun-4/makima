@@ -803,7 +803,7 @@ impl PreparedOperation {
             .as_ref()
             .filter(|current| config::equivalent(current, candidate));
         ConfigCommit {
-            identity: Arc::clone(&inner.identity),
+            identity: inner.identity.clone(),
             generation: state
                 .policy_generation
                 .wrapping_add(u64::from(current.is_none())),
@@ -889,7 +889,7 @@ impl PreparedOperation {
         let ticket = self.turn.take().map(|turn| {
             let turn_id = self.turn_id;
             state.turn_work.insert(turn_id, self.work);
-            let ticket = TurnTicket::new(turn_id, Arc::clone(&inner.identity));
+            let ticket = TurnTicket::new(turn_id, inner.identity.clone());
             inner.admit_ticket_flagging_failure(
                 turn_id,
                 ticket.clone(),
@@ -1272,7 +1272,7 @@ mod tests {
             let observed = Arc::clone(&finalized);
             let config = Arc::new(EffectiveAgentConfig::new(policy(false), AgentMode::Build));
             let commit = super::ConfigCommit {
-                identity: Arc::new(()),
+                identity: crate::actor::ActorIdentity::default(),
                 generation: 1,
                 config: Arc::clone(&config),
             };

@@ -1,3 +1,4 @@
+use makima_agent::SubmitWhen;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_lite::future::poll_once;
@@ -619,7 +620,7 @@ fn session_fixture(
 
 fn admit(actor: &AgentActorHandle, message: &str) -> TurnTicket {
     actor
-        .admit_turn(
+        .submit(
             AgentInput {
                 message: message.to_owned(),
                 images: Vec::new(),
@@ -628,6 +629,7 @@ fn admit(actor: &AgentActorHandle, message: &str) -> TurnTicket {
             },
             None,
             String::new(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap()
 }
@@ -793,7 +795,7 @@ fn close_rejects_new_admission_and_closes_actor() {
     assert!(matches!(actor.snapshot().lifecycle, ActorLifecycle::Closed));
     assert!(
         actor
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: "rejected".into(),
                     images: Vec::new(),
@@ -802,6 +804,7 @@ fn close_rejects_new_admission_and_closes_actor() {
                 },
                 None,
                 String::new(),
+                SubmitWhen::Queue.into(),
             )
             .is_err()
     );
@@ -942,7 +945,7 @@ fn normal_close_follows_completed_child_events_through_relay() {
         assert!(matches!(actor.snapshot().lifecycle, ActorLifecycle::Closed));
         assert!(
             actor
-                .admit_turn(
+                .submit(
                     AgentInput {
                         message: "rejected".into(),
                         images: Vec::new(),
@@ -950,7 +953,8 @@ fn normal_close_follows_completed_child_events_through_relay() {
                         prompt: None,
                     },
                     None,
-                    String::new()
+                    String::new(),
+                    SubmitWhen::Queue.into()
                 )
                 .is_err()
         );
