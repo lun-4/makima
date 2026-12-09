@@ -1,5 +1,6 @@
 pub(crate) mod error;
 pub(crate) mod image;
+pub mod image_file;
 pub mod login;
 pub mod model;
 pub mod model_registry;

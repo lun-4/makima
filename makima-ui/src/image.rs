@@ -1,17 +1,17 @@
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
 use image::{ImageBuffer, RgbaImage};
 use makima_agent::{ImageMediaType, ImageSource};
+pub(crate) use makima_providers::image_file::{
+    MAX_IMAGE_BYTES, load_file_image, media_type_for, size_limit_error,
+};
 
 /// Limits for every image the UI loads or decodes, so a paste and an inline
 /// render reject the same images.
 const MAX_IMAGE_PIXELS: usize = 8_000_000;
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
-const MAX_IMAGE_SIZE_LABEL: &str = "20MB";
 /// Base64 length of an image at [`MAX_IMAGE_BYTES`].
 pub(crate) const MAX_ENCODED_IMAGE_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 /// Decoder allocation bound: [`MAX_IMAGE_PIXELS`] at four bytes (RGBA) each.
@@ -19,26 +19,6 @@ pub(crate) const MAX_DECODE_ALLOC: u64 = (MAX_IMAGE_PIXELS * 4) as u64;
 
 pub(crate) fn within_pixel_limit(pixels: u64) -> bool {
     pixels <= MAX_IMAGE_PIXELS as u64
-}
-
-pub(crate) fn size_limit_error(subject: &str) -> String {
-    format!("{subject} exceeds {MAX_IMAGE_SIZE_LABEL} limit")
-}
-
-const IMAGE_EXTENSIONS: &[(&str, ImageMediaType)] = &[
-    ("png", ImageMediaType::Png),
-    ("jpg", ImageMediaType::Jpeg),
-    ("jpeg", ImageMediaType::Jpeg),
-    ("gif", ImageMediaType::Gif),
-    ("webp", ImageMediaType::Webp),
-];
-
-pub fn media_type_for(path: &Path) -> Option<ImageMediaType> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    IMAGE_EXTENSIONS
-        .iter()
-        .find(|(e, _)| *e == ext)
-        .map(|&(_, mt)| mt)
 }
 
 pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
@@ -62,15 +42,6 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
     };
     let media_type = media_type_for(&path)?;
     Some((path, media_type))
-}
-
-pub fn load_file_image(path: &Path, media_type: ImageMediaType) -> Result<ImageSource, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(size_limit_error("Image file"));
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(ImageSource::new(media_type, Arc::from(b64)))
 }
 
 pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
@@ -140,23 +111,5 @@ mod tests {
     #[test_case("look at /home/user/photo.png" ; "embedded_path")]
     fn try_parse_image_path_none(input: &str) {
         assert!(try_parse_image_path(input).is_none());
-    }
-
-    #[test]
-    fn load_file_image_nonexistent() {
-        let err = load_file_image(Path::new("/nonexistent/image.png"), ImageMediaType::Png);
-        assert!(err.is_err());
-    }
-
-    #[test]
-    fn load_file_image_valid() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("test.png");
-        fs::write(&path, b"fake png data").unwrap();
-        let result = load_file_image(&path, ImageMediaType::Png);
-        assert!(result.is_ok());
-        let source = result.unwrap();
-        assert_eq!(source.media_type, ImageMediaType::Png);
-        assert!(!source.data.is_empty());
     }
 }

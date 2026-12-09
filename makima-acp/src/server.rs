@@ -20,7 +20,7 @@ use flume::Sender;
 use makima_agent::cancel::SessionCancellation;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
-    self, FrontendProfile, InteractiveInputSender, InteractiveParams, RootBinding, WorkCancel,
+    self, FrontendProfile, InteractiveInputSender, InteractiveParams, WorkCancel,
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
@@ -31,15 +31,14 @@ use makima_agent::session::{
     PrepareOptions, SessionHandle, SessionSource, prepare,
 };
 use makima_agent::tools::QuestionMode;
-use makima_agent::{
-    AgentManagerHandle, AgentRef, CancelScope, Envelope, ModeError, TurnId, TurnTicket,
-};
+use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
     AgentTurn, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch, PresentedCommand,
     TargetHandle,
 };
 use makima_config::project::{self, TrustMode};
 use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
+use makima_domain::LockExt;
 use makima_lua::orchestration::{
     AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
     PinnedCommandTarget, TrustedTarget,
@@ -231,7 +230,7 @@ impl OptionProjection {
         snapshot: &makima_agent::session::options::SessionOptionsSnapshot,
         emit: bool,
     ) {
-        let mut emitted_version = self.emitted_version.lock().unwrap();
+        let mut emitted_version = self.emitted_version.lock_unpoisoned();
         if snapshot.version <= *emitted_version {
             return;
         }
@@ -651,8 +650,8 @@ struct AcpServices<'a> {
 }
 
 impl FrontendServices for AcpServices<'_> {
-    fn root_binding(&mut self) -> Option<RootBinding> {
-        self.lua.root_binding()
+    fn extends(&mut self) -> Option<&mut (dyn FrontendServices + Send)> {
+        Some(&mut self.lua)
     }
 
     fn configure<'a>(
@@ -689,17 +688,6 @@ impl FrontendServices for AcpServices<'_> {
             params.permissions_config = permissions;
             Ok(())
         })
-    }
-
-    fn bind_root<'a>(
-        &'a mut self,
-        session: &'a SessionHandle,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        self.lua.bind_root(session)
-    }
-
-    fn observe(&mut self, session: &SessionHandle) -> Box<dyn FnMut(&Envelope) + Send> {
-        self.lua.observe(session)
     }
 }
 
@@ -807,7 +795,7 @@ async fn open_acp_session(
 /// refused, now and from here on.
 fn refuse_asks(session: &SessionState) {
     let permission_answers = {
-        let mut pending = session.pending.lock().unwrap();
+        let mut pending = session.pending.lock_unpoisoned();
         pending.input_closed = true;
         for elicitation in std::mem::take(&mut pending.elicitations).into_values() {
             let _ = pending.with_live_root_turn(elicitation.turn_id, || {
@@ -818,7 +806,9 @@ fn refuse_asks(session: &SessionState) {
         }
         std::mem::take(&mut pending.permissions)
     };
-    deny_permissions(session.answers(), permission_answers);
+    session
+        .answers()
+        .refuse_permissions(permission_answers.into_values());
 }
 
 /// The client closed its input but still reads the output: the work in
@@ -829,7 +819,7 @@ async fn finish_in_flight(session: &SessionState) {
     refuse_asks(session);
     loop {
         let settled = {
-            let pending = session.pending.lock().unwrap();
+            let pending = session.pending.lock_unpoisoned();
             if pending.operation.is_none() && pending.isolated.is_none() {
                 break;
             }
@@ -854,14 +844,16 @@ async fn close_session(srv: &mut Server) {
     // The event pump dies with the session, so the requests it owed answers to
     // have to be answered here or the client waits on them forever.
     let (operations, permission_answers) = {
-        let mut pending = state.pending.lock().unwrap();
+        let mut pending = state.pending.lock_unpoisoned();
         pending.elicitations.clear();
         (pending.take_all(), std::mem::take(&mut pending.permissions))
     };
     for request_id in operations.iter().flat_map(PendingOperation::requests) {
         respond_prompt(&srv.out_tx, request_id, StopReason::Cancelled);
     }
-    deny_permissions(state.answers(), permission_answers);
+    state
+        .answers()
+        .refuse_permissions(permission_answers.into_values());
     #[cfg(test)]
     if let Some(coordinator) = &state.test.coordinator
         && let Err(error) = coordinator.close().await
@@ -1123,7 +1115,7 @@ fn start_prompt(srv: &mut Server, raw: &Value, id: &RequestId) -> Result<(), Acp
     }
     let admission = PinnedCommandTarget::pin(session.command_root.clone())
         .map_err(session_registration_error)?;
-    let mut pending = session.pending.lock().unwrap();
+    let mut pending = session.pending.lock_unpoisoned();
     let operation_id = (!pending.admits_prompt()?).then(|| {
         let operation_id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
         pending.operation = Some(PendingOperation {
@@ -1180,13 +1172,13 @@ async fn finish_prompt(srv: &mut Server, dispatched: InputDispatch) -> Result<()
     let Some(session) = srv.session.as_ref() else {
         return Ok(());
     };
-    if operation_id.is_none() && session.pending.lock().unwrap().cancels != cancels {
+    if operation_id.is_none() && session.pending.lock_unpoisoned().cancels != cancels {
         respond_prompt(&srv.out_tx, request_id, StopReason::Cancelled);
         return Ok(());
     }
     if let Some(operation_id) = operation_id {
         let cancelling = {
-            let mut pending = session.pending.lock().unwrap();
+            let mut pending = session.pending.lock_unpoisoned();
             let Some(operation) = pending.operation.take_if(|operation| {
                 operation.id == operation_id && operation.kind == OperationKind::Command
             }) else {
@@ -1242,7 +1234,7 @@ async fn run_dispatch(
         InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(feedback)) => {
             let text = feedback.to_string();
             let sid = SessionId::from(session.handle.session_id.to_string());
-            let _pending = session.pending.lock().unwrap();
+            let _pending = session.pending.lock_unpoisoned();
             session_update(&srv.out_tx, &sid, translate::text_delta(&text));
             respond_prompt(&srv.out_tx, id.clone(), StopReason::EndTurn);
             Ok(())
@@ -1289,7 +1281,7 @@ fn finish_operation(
     respond: impl FnMut(RequestId),
 ) -> bool {
     let operation = {
-        let mut pending = pending.lock().unwrap();
+        let mut pending = pending.lock_unpoisoned();
         let matches = |operation: &mut PendingOperation| {
             operation.id == operation_id && operation.kind == kind
         };
@@ -1310,7 +1302,7 @@ fn finish_primary_run(
     turn_id: Option<TurnId>,
     respond: impl FnMut(RequestId),
 ) {
-    let mut pending = pending.lock().unwrap();
+    let mut pending = pending.lock_unpoisoned();
     if let Some(turn_id) = turn_id {
         pending.continuing_root.remove(&turn_id);
         pending
@@ -1443,12 +1435,6 @@ fn effective_session_cwd(
     if cwd.is_absolute() { cwd } else { client }.to_path_buf()
 }
 
-fn deny_permissions(answers: &AnswerRouter, permission_answers: HashMap<i64, AnswerKey>) {
-    for ask in permission_answers.into_values() {
-        let _ = answers.answer(ask, PermissionAnswer::Deny.encode());
-    }
-}
-
 fn handle_notification(srv: &Server, method: &str, raw: &Value) {
     match method {
         "session/cancel" => {
@@ -1461,7 +1447,7 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
             };
             if let Ok(session) = validate_session(srv, requested) {
                 let (cancellations, permission_answers) = {
-                    let mut pending = session.pending.lock().unwrap();
+                    let mut pending = session.pending.lock_unpoisoned();
                     let pending = &mut *pending;
                     pending.cancels += 1;
                     if pending.cancellation_in_progress() {
@@ -1505,7 +1491,9 @@ fn handle_notification(srv: &Server, method: &str, raw: &Value) {
                     pending.elicitations.clear();
                     (cancellations, permission_answers)
                 };
-                deny_permissions(session.answers(), permission_answers);
+                session
+                    .answers()
+                    .refuse_permissions(permission_answers.into_values());
                 for cancellation in cancellations {
                     cancellation.cancel();
                 }
@@ -1523,7 +1511,7 @@ fn ask_id(id: &Value) -> Option<i64> {
 fn handle_incoming_response(srv: &Server, raw: &Value) {
     let Some(session) = &srv.session else { return };
     let id_num = raw.get("id").and_then(ask_id);
-    let mut pending = session.pending.lock().unwrap();
+    let mut pending = session.pending.lock_unpoisoned();
     if let Some(id) = id_num
         && let Some(elicitation) = pending.elicitations.remove(&id)
     {

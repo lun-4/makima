@@ -40,6 +40,7 @@ use makima_lua::orchestration::{
     TrustedTarget,
 };
 use makima_providers::TokenUsage;
+use makima_providers::image_file::{load_file_image, media_type_for};
 use makima_storage::StateDir;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::sessions::{SessionMeta, read_prefs};
@@ -67,10 +68,9 @@ fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
     paths
         .iter()
         .map(|path| {
-            let media_type = makima_ui::image::media_type_for(path)
+            let media_type = media_type_for(path)
                 .ok_or_else(|| eyre!("unsupported image type: {}", path.display()))?;
-            makima_ui::image::load_file_image(path, media_type)
-                .map_err(|e| eyre!("failed to load image: {e}"))
+            load_file_image(path, media_type).map_err(|e| eyre!("failed to load image: {e}"))
         })
         .collect()
 }

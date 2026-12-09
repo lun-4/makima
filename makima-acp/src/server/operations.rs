@@ -23,6 +23,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::headless::WorkCancel;
 use makima_commands::AgentTurn;
 use makima_commands::IsolatedTurn;
+use makima_domain::LockExt;
 use makima_lua::orchestration::PinnedCommandTarget;
 use serde_json::Value;
 use std::sync::Arc;
@@ -51,7 +52,7 @@ pub(super) async fn send_manual_compaction(
     let tool_id = format!("compact-{operation_id}");
     let (trigger, cancel) = makima_agent::cancel::CancelToken::new();
     {
-        let mut pending = session.pending.lock().unwrap();
+        let mut pending = session.pending.lock_unpoisoned();
         if pending.operation.is_some() || pending.isolated.is_some() {
             return Err(active_operation_error());
         }
@@ -192,7 +193,7 @@ pub(super) fn send_isolated_turn(
     let operation_id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
     let (trigger, cancel) = CancelToken::new();
     let events = {
-        let mut pending = session.pending.lock().unwrap();
+        let mut pending = session.pending.lock_unpoisoned();
         if pending.isolated.is_some()
             || pending
                 .operation
@@ -258,7 +259,7 @@ pub(super) async fn project_isolated_turn(
         }
     };
 
-    let mut pending = pending.lock().unwrap();
+    let mut pending = pending.lock_unpoisoned();
     let Some(operation) = pending.isolated.take_if(|op| op.id == operation_id) else {
         return;
     };
@@ -318,7 +319,7 @@ pub(super) async fn send_command_turn(
         .for_actor(admission.actor().map_err(session_registration_error)?);
     // Submitting under the lock records the turn before its events can
     // reach the pump.
-    let mut pending = session.pending.lock().unwrap();
+    let mut pending = session.pending.lock_unpoisoned();
     pending.admits_prompt()?;
     let (ticket, run_id) = submission.submit(input).map_err(|error| {
         if error.is_closed() {

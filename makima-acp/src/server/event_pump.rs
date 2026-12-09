@@ -18,12 +18,12 @@ use makima_agent::ActorWorkKind;
 use makima_agent::CompactionStatus;
 use makima_agent::TurnFailureKind;
 use makima_agent::TurnOutcome;
-use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::AnswerRouter;
 use makima_agent::session::SessionEvent;
 use makima_agent::session::SessionEventPump;
 use makima_agent::turn_result::add_event_cost;
 use makima_agent::types::AgentEvent;
+use makima_domain::LockExt;
 use makima_storage::id::SessionRef;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -148,7 +148,7 @@ pub(super) fn start_event_pump(
                             permissions::permission_options(project_trusted),
                         ));
                     let request_id = NEXT_OUTGOING_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-                    let mut pending = pending.lock().unwrap();
+                    let mut pending = pending.lock_unpoisoned();
                     let send_request = || {
                         send_with_pending_tool_status(
                             &out_tx,
@@ -161,7 +161,7 @@ pub(super) fn start_event_pump(
                         );
                     };
                     if pending.refuses_asks() {
-                        let _ = answers.answer(ask, PermissionAnswer::Deny.encode());
+                        answers.refuse_permissions([ask]);
                     } else {
                         if let Some(turn_id) = turn_id.filter(|_| is_root) {
                             if pending.with_live_root_turn(turn_id, send_request).is_none() {
@@ -175,7 +175,7 @@ pub(super) fn start_event_pump(
                     continue;
                 }
                 AgentEvent::Question { id, ask, questions } => {
-                    let mut pending = pending.lock().unwrap();
+                    let mut pending = pending.lock_unpoisoned();
                     if let Some(turn_id) = turn_id
                         && !pending.operation.as_ref().is_some_and(|operation| {
                             operation.cancelling && operation.run_id == Some(run_id)
@@ -315,7 +315,7 @@ pub(super) fn start_event_pump(
             session_update(&out_tx, &sid, update);
         }
         let unanswered = {
-            let mut pending = pending.lock().unwrap();
+            let mut pending = pending.lock_unpoisoned();
             pending.elicitations.clear();
             if pending
                 .operation

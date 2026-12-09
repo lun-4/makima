@@ -4,6 +4,7 @@ use std::fs::{OpenOptions, read};
 use std::slice::from_ref;
 
 use flume::Receiver;
+use makima_agent::Envelope;
 use makima_agent::actor::{ActorLifecycle, ActorStatus, TurnResult};
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::compaction::{
