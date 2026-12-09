@@ -5,6 +5,7 @@ use super::reply::{
 };
 use super::*;
 use crate::api::util::command::CommandHandlerMap;
+use crate::runtime::test_util::reply_from_lua;
 use makima_agent::tools::offload::PreviewShape;
 
 #[test_case::test_case(false; "request_disconnected")]
@@ -241,7 +242,7 @@ fn tool_name_validation(name: &str, expected: bool) {
 fn malformed_image_reply_fails_the_call(src: &str, expected: &str) {
     let lua = Lua::new();
     let val: LuaValue = lua.load(format!("return {src}")).eval().unwrap();
-    let reply = ToolCallReply::from_lua_value(&lua, &val);
+    let reply = reply_from_lua(&lua, &val);
     assert!(reply.image.is_none());
     let err = reply.result.expect_err("malformed image must error");
     assert!(err.contains(expected), "got: {err}");
@@ -660,7 +661,7 @@ fn output_limits_parse_preview_and_zero_per_tool_limits() {
     options.set("max_bytes", 0).unwrap();
     reply.set("output_limits", options).unwrap();
 
-    let parsed = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(reply));
+    let parsed = reply_from_lua(&lua, &LuaValue::Table(reply));
     let options = parsed.output_limits.expect("limits should be parsed");
     assert_eq!(options.deadline, None);
     assert_eq!(options.trailer.as_deref(), Some("Exit code: 0"));
@@ -693,7 +694,7 @@ fn output_limits_require_plain_llm_text_without_sidecar_fields() {
             .set("output_limits", lua.create_table().unwrap())
             .unwrap();
         reply.set(field, value).unwrap();
-        let parsed = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(reply));
+        let parsed = reply_from_lua(&lua, &LuaValue::Table(reply));
         assert!(
             parsed.result.is_err(),
             "output_limits accepted incompatible field {field}"
@@ -708,7 +709,7 @@ fn output_limits_require_plain_llm_text_without_sidecar_fields() {
     reply
         .set("output_limits", lua.create_table().unwrap())
         .unwrap();
-    let parsed = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(reply));
+    let parsed = reply_from_lua(&lua, &LuaValue::Table(reply));
     assert!(
         parsed.result.is_err(),
         "invalid UTF-8 must not satisfy llm_output"
@@ -719,7 +720,7 @@ fn output_limits_require_plain_llm_text_without_sidecar_fields() {
     let options = lua.create_table().unwrap();
     options.set("preview", "middle").unwrap();
     reply.set("output_limits", options).unwrap();
-    let parsed = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(reply));
+    let parsed = reply_from_lua(&lua, &LuaValue::Table(reply));
     assert!(
         parsed.result.is_err(),
         "unsupported preview shape must be rejected"
@@ -730,7 +731,7 @@ fn output_limits_require_plain_llm_text_without_sidecar_fields() {
 fn from_lua_value_table_with_markdown_format_ok() {
     let lua = Lua::new();
     let val = reply_table(&lua, "hi", Some(LUA_FORMAT_MARKDOWN), false);
-    let reply = ToolCallReply::from_lua_value(&lua, &val);
+    let reply = reply_from_lua(&lua, &val);
     assert_eq!(reply.result, Ok("hi".to_string()));
     assert_eq!(reply.format, LuaOutputFormat::Markdown);
 }
@@ -742,7 +743,7 @@ fn from_lua_value_table_with_markdown_format_and_is_error_captures_format() {
     // as markdown.
     let lua = Lua::new();
     let val = reply_table(&lua, "boom", Some(LUA_FORMAT_MARKDOWN), true);
-    let reply = ToolCallReply::from_lua_value(&lua, &val);
+    let reply = reply_from_lua(&lua, &val);
     assert_eq!(reply.result, Err("boom".to_string()));
     assert_eq!(reply.format, LuaOutputFormat::Markdown);
 }
@@ -751,7 +752,7 @@ fn from_lua_value_table_with_markdown_format_and_is_error_captures_format() {
 fn from_lua_value_table_without_format_defaults_to_plain() {
     let lua = Lua::new();
     let val = reply_table(&lua, "hi", None, false);
-    let reply = ToolCallReply::from_lua_value(&lua, &val);
+    let reply = reply_from_lua(&lua, &val);
     assert_eq!(reply.result, Ok("hi".to_string()));
     assert_eq!(reply.format, LuaOutputFormat::Plain);
 }
@@ -760,11 +761,11 @@ fn from_lua_value_table_without_format_defaults_to_plain() {
 fn from_lua_value_non_table_defaults_to_plain() {
     let lua = Lua::new();
     let string_val = LuaValue::String(lua.create_string("hello").unwrap());
-    let reply = ToolCallReply::from_lua_value(&lua, &string_val);
+    let reply = reply_from_lua(&lua, &string_val);
     assert_eq!(reply.result, Ok("hello".to_string()));
     assert_eq!(reply.format, LuaOutputFormat::Plain);
 
-    let bool_reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Boolean(true));
+    let bool_reply = reply_from_lua(&lua, &LuaValue::Boolean(true));
     assert_eq!(bool_reply.result, Err(TOOL_HANDLER_RETURN_ERR.to_string()));
     assert_eq!(bool_reply.format, LuaOutputFormat::Plain);
 }
@@ -783,7 +784,7 @@ fn from_lua_value_extracts_instructions() {
     instructions.set(1, inst1).unwrap();
     t.set("instructions", instructions).unwrap();
 
-    let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
+    let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert_eq!(reply.result, Ok("file contents".to_string()));
     let blocks = reply.instructions.expect("instructions should be Some");
     assert_eq!(blocks.len(), 1);
@@ -800,7 +801,7 @@ fn from_lua_value_extracts_diff_fields() {
     t.set("diff_path", "/tmp/file.rs").unwrap();
     t.set("diff_before", "old content").unwrap();
     t.set("diff_after", "new content").unwrap();
-    let diff = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t))
+    let diff = reply_from_lua(&lua, &LuaValue::Table(t))
         .diff
         .expect("diff should be Some");
     assert_eq!(diff.path, "/tmp/file.rs");
@@ -810,7 +811,7 @@ fn from_lua_value_extracts_diff_fields() {
     let partial = lua.create_table().unwrap();
     partial.set("llm_output", "patched").unwrap();
     partial.set("diff_path", "/tmp/file.rs").unwrap();
-    let d = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(partial))
+    let d = reply_from_lua(&lua, &LuaValue::Table(partial))
         .diff
         .unwrap();
     assert_eq!(d.before, "");

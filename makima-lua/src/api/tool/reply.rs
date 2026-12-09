@@ -52,11 +52,6 @@ pub(crate) struct ToolCallReply {
 }
 
 impl ToolCallReply {
-    #[cfg(test)]
-    pub fn from_lua_value(lua: &Lua, val: &LuaValue) -> Self {
-        Self::from_lua_value_with_limits(lua, val, OutputLimits::from_config(&Default::default()))
-    }
-
     pub(crate) fn from_lua_value_with_config(
         lua: &Lua,
         val: &LuaValue,

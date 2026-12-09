@@ -16,8 +16,6 @@ mod structured_output;
 use self::activation::{InvocationGuard, ensure_agent_resident};
 pub(crate) use self::activation::{reactivate_agent, wake_restored_children};
 use self::actor::{LuaActorBackend, LuaActorState, RestoredSession, SessionBlueprint};
-#[cfg(test)]
-use self::relay::relay_session_events;
 use self::relay::{LiveCallbacks, dispatch_racing_live, relay_session_events_scoped};
 use self::spawn::build_fork;
 use self::spawn::{

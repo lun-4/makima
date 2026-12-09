@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::time::Duration;
 
-use mlua::Lua;
+use mlua::{Lua, Value};
+
+use crate::api::tool::ToolCallReply;
 
 use super::gate::covered;
 use super::{LiveCtx, TaskHandle, TaskScope, lock_cell};
@@ -31,4 +33,9 @@ pub(crate) fn scope_cleanups(scope: &TaskScope) -> usize {
 /// Runs {inner} as a tool body outside any in-flight gate slot.
 pub(crate) async fn covered_outside_gate<F: Future>(inner: F) -> F::Output {
     covered(None, inner).await
+}
+
+/// A reply parsed with the default output limits.
+pub(crate) fn reply_from_lua(lua: &Lua, val: &Value) -> ToolCallReply {
+    ToolCallReply::from_lua_value_with_config(lua, val, &Default::default())
 }

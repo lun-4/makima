@@ -1,6 +1,6 @@
 use super::commands::LuaCommandCompletion;
 use super::restore::extract_restore_reply;
-use super::test_util::{block_on_or_fail, with_live_ctx};
+use super::test_util::{block_on_or_fail, reply_from_lua, with_live_ctx};
 use super::watchdog::{store_interrupt, watchdog_interrupt};
 use super::*;
 use crate::api::autocmd::{AutocmdEntry, next_autocmd_id};
@@ -742,7 +742,7 @@ fn lifecycle_events_from_distinct_providers_do_not_coalesce(
 fn from_lua_value_plain_string() {
     let lua = test_lua();
     let val = LuaValue::String(lua.create_string("ok").unwrap());
-    let reply = ToolCallReply::from_lua_value(&lua, &val);
+    let reply = reply_from_lua(&lua, &val);
     assert_eq!(reply.result, Ok("ok".to_string()));
     assert!(reply.snapshot.is_none());
     assert!(reply.header.is_none());
@@ -757,7 +757,7 @@ fn from_lua_value_table_with_body_and_header() {
     t.set("llm_output", "text").unwrap();
     t.set("body", body_handle).unwrap();
     t.set("header", hdr_handle).unwrap();
-    let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
+    let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert_eq!(reply.result, Ok("text".to_string()));
     assert_eq!(reply.snapshot.unwrap().first_line_text(), "body line");
     assert_eq!(reply.header.unwrap().first_line_text(), "hdr line");
@@ -769,7 +769,7 @@ fn from_lua_value_missing_llm_output_still_extracts_body() {
     let t = lua.create_table().unwrap();
     t.set("body", lua.create_userdata(make_buf_handle("x")).unwrap())
         .unwrap();
-    let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
+    let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert!(reply.result.is_err());
     assert!(reply.snapshot.is_some());
 }

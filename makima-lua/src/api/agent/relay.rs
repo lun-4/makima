@@ -11,18 +11,6 @@ use std::pin::pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, Weak};
 
-/// Forwards subagent events to the parent, stamped with the subagent identity.
-#[cfg(test)]
-pub(super) async fn relay_session_events(
-    sub_rx: flume::Receiver<Envelope>,
-    parent_tx: EventSender,
-    subagent_info: Arc<OnceLock<SubagentInfo>>,
-    live_sink: Option<flume::Sender<ToolLive>>,
-    silent: bool,
-) {
-    relay_session_events_scoped(sub_rx, parent_tx, subagent_info, live_sink, silent, None).await;
-}
-
 pub(super) async fn relay_session_events_scoped(
     sub_rx: flume::Receiver<Envelope>,
     parent_tx: EventSender,
