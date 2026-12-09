@@ -25,9 +25,11 @@ use ratatui_image::{
 
 use crate::image::{MAX_DECODE_ALLOC, MAX_ENCODED_IMAGE_LEN, size_limit_error, within_pixel_limit};
 use crate::repaint::Dirty;
+#[cfg(unix)]
+use crate::terminal;
+use crate::terminal_da;
 #[cfg(any(unix, test))]
 use crate::terminal_da::Da1Feature;
-use crate::{terminal, terminal_da};
 
 const MAX_IMAGE_ROWS: u16 = 20;
 const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);

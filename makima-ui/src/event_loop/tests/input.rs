@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(not(windows))]
+use crate::event_loop::input::{terminal_focus_event, terminal_input_proves_focus};
+#[cfg(not(windows))]
+use crossterm::event::KeyEventKind;
 use test_case::test_case;
 
 const MIDDLE_SCROLL_STEP: Duration = Duration::from_millis(100);

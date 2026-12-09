@@ -4,7 +4,7 @@ use super::actions::REWIND_UNCERTAIN;
 use super::commands::{command_target_index, live_session_row};
 use super::config::CONFIG_EXPIRED_ERR;
 use super::config::{ConfigTarget, reserve_config_change};
-use super::input::{route_terminal_lifecycle, terminal_focus_event, terminal_input_proves_focus};
+use super::input::route_terminal_lifecycle;
 use super::lifecycle::new_session_from_slot;
 use super::lock::{
     HeartbeatCompletion, apply_heartbeat_completion, collect_heartbeat,
@@ -21,9 +21,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use crossterm::event::{
-    Event, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
-};
+use crossterm::event::{Event, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind};
 use futures_lite::future::or;
 use makima_agent::McpConfigErrors;
 use makima_agent::actor::{ConfigChange, ConfigCommit};
