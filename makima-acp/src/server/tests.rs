@@ -50,6 +50,7 @@ use super::mcp_servers::injected_servers;
 use super::*;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::session::SessionEventPump;
+use makima_agent::test_util::HANG_GUARD;
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
 
@@ -91,8 +92,6 @@ const SAVED_PLAN_FILE: &str = "saved-plan.md";
 const SAVED_PLAN_CONTENT: &str = "saved legacy plan content";
 
 const THINKING_MODEL_ID: &str = "acp-load-thinker";
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const PRIMARY_TURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const LIFECYCLE_STRESS_ITERATIONS: usize = 64;
 const SPAWN_TEST_SPEC: &str = "acp-test/acp-end-turn-test";
 const DISCOVERY_PROVIDER: &str = "acp-test";
@@ -591,7 +590,7 @@ async fn prompt_terminal(out: &Receiver<Value>, id: i64) -> Value {
             }
         },
         async {
-            smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("ACP prompt {id} did not complete");
         },
     )
@@ -830,7 +829,7 @@ fn text_of(message: &Message) -> String {
 
 async fn within<T>(work: impl std::future::Future<Output = T>, failure: &str) -> T {
     smol::future::or(work, async {
-        smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("{failure}");
     })
     .await
@@ -4549,8 +4548,8 @@ fn event_pump_reports_standalone_compaction_usage(
         })
         .unwrap();
 
-    let _turn = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
-    let update = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+    let _turn = out_rx.recv_timeout(HANG_GUARD).unwrap();
+    let update = out_rx.recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(update["params"]["update"]["sessionUpdate"], "usage_update");
     assert_eq!(update["params"]["update"]["used"], used);
     assert_eq!(update["params"]["update"]["size"], WINDOW);
@@ -4616,8 +4615,8 @@ fn standalone_compaction_usage_uses_the_current_model_window() {
             )),
         })
         .unwrap();
-    let _turn = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
-    let update = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+    let _turn = out_rx.recv_timeout(HANG_GUARD).unwrap();
+    let update = out_rx.recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(update["params"]["update"]["size"], window);
 }
 
@@ -4666,7 +4665,7 @@ fn event_pump_includes_subagent_cost_in_next_root_usage_update() {
         })
         .unwrap();
 
-    let update = out_rx.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap();
+    let update = out_rx.recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(update["params"]["update"]["sessionUpdate"], "usage_update");
     assert_eq!(
         update["params"]["update"]["cost"]["amount"],
@@ -4705,7 +4704,7 @@ fn event_pump_routes_subagent_permission_answer_to_subagent() {
                 }
             },
             async {
-                smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("managed child did not request permission");
             },
         )
@@ -4724,7 +4723,7 @@ fn event_pump_routes_subagent_permission_answer_to_subagent() {
             "end_turn"
         );
         assert_eq!(
-            notices.recv_timeout(PRIMARY_TURN_TIMEOUT).unwrap(),
+            notices.recv_timeout(HANG_GUARD).unwrap(),
             format!("{ACP_TURN_END}{session_id}")
         );
         assert!(
@@ -5482,7 +5481,7 @@ fn spawned_primary_turn_end_turn_releases_pending_operation() {
                 }
             },
             async {
-                smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 None
             },
         )
@@ -5566,7 +5565,7 @@ fn acp_immediate_prompt_and_option_change(lua_root_option: bool, nested: bool) {
                     child_started_rx.recv_async().await.unwrap();
                 },
                 async {
-                    smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+                    smol::Timer::after(HANG_GUARD).await;
                     panic!("ACP child completion policy did not start");
                 },
             )
@@ -5592,7 +5591,7 @@ fn acp_immediate_prompt_and_option_change(lua_root_option: bool, nested: bool) {
                 started_rx.recv_async().await.unwrap();
             },
             async {
-                smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("ACP terminal checkpoint did not start");
             },
         )
@@ -6020,7 +6019,7 @@ fn completed_then_cancelled_session_can_be_replaced_and_prompted() {
                 }
             },
             async {
-                smol::Timer::after(PRIMARY_TURN_TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 None
             },
         )

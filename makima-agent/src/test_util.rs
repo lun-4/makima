@@ -13,6 +13,9 @@ use std::path::Path;
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{io, time::Duration};
 
+/// Bounds a wait only a stuck test exceeds; generous so a loaded runner cannot
+/// trip it.
+pub const HANG_GUARD: Duration = Duration::from_secs(30);
 const UNEXPECTED_OPERATION: &str = "unexpected work in MockBackend";
 #[cfg(unix)]
 const FIFO_MODE: libc::mode_t = 0o600;

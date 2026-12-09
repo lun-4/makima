@@ -8,6 +8,7 @@ use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
 use crate::session_coordinator::tests::bind_initializing_actor;
 use crate::session_coordinator::{SessionCoordinatorParams, builtin_option_definitions};
+use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::QUESTION_TOOL_NAME;
 use crate::tools::offload::{OffloadBackend, OffloadError};
@@ -46,8 +47,6 @@ const MCP_WIRE_TOOL: &str = "stub__tool";
 const OUTPUT_LINES: usize = 12;
 const CHANGED_CWD: &str = "/tmp/changed";
 const PRESENTATION: u64 = 1;
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const GATE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADLESS_PROVIDER_ERROR: &str = "headless provider failed";
 const SAVED_OUTPUT: &str = "saved output";
 const CONFIGURED_STRATEGY: &str = "instruct";
@@ -634,7 +633,7 @@ fn fixture(
 
 async fn bounded<F: Future>(future: F) -> F::Output {
     future::or(future, async {
-        smol::Timer::after(GATE_TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("headless operation did not settle");
     })
     .await
@@ -647,7 +646,7 @@ async fn bounded_terminal<F: Future>(
     ticket: &TurnTicket,
 ) -> F::Output {
     future::or(future, async {
-        smol::Timer::after(GATE_TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!(
             "{phase} did not settle; graph={:?}; ticket={:?}; sealed={:?}; journal_error={:?}",
             handle.manager.snapshot(),
@@ -1806,7 +1805,7 @@ fn oversized_results_survive_headless_restart_and_wake() {
         session.save(&storage).unwrap();
         handle.task.cancel().await;
         assert!(
-            bounded(handle.manager.shutdown(GATE_TIMEOUT))
+            bounded(handle.manager.shutdown(HANG_GUARD))
                 .await
                 .timed_out
                 .is_empty()
@@ -1872,7 +1871,7 @@ fn oversized_results_survive_headless_restart_and_wake() {
         assert!(requests.is_empty());
         handle.task.cancel().await;
         assert!(
-            bounded(manager.shutdown(GATE_TIMEOUT))
+            bounded(manager.shutdown(HANG_GUARD))
                 .await
                 .timed_out
                 .is_empty()
@@ -2316,7 +2315,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         assert!(future::poll_once(&mut exact).await.is_none());
         let mut settled = Box::pin(handle.manager.wait_settled());
         assert!(future::poll_once(&mut settled).await.is_none());
-        let mut shutdown = setup_failure.then(|| Box::pin(handle.manager.shutdown(GATE_TIMEOUT)));
+        let mut shutdown = setup_failure.then(|| Box::pin(handle.manager.shutdown(HANG_GUARD)));
         if let Some(shutdown) = &mut shutdown {
             assert!(future::poll_once(shutdown).await.is_none());
         }
@@ -2377,7 +2376,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         }
         let manager = handle.manager.clone();
         future::or(handle.task.cancel(), async {
-            smol::Timer::after(GATE_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!(
                 "{TERMINAL_HANDLE_CANCEL} did not settle; graph={:?}; ticket={:?}",
                 manager.snapshot(),
@@ -2386,7 +2385,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         })
         .await;
         future::or(coordinator.close(), async {
-            smol::Timer::after(GATE_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!(
                 "{TERMINAL_COORDINATOR_CLOSE} did not settle; graph={:?}; ticket={:?}",
                 manager.snapshot(),
@@ -3929,7 +3928,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
         offload_cleanup,
         ..
     } = handle;
-    received.recv_timeout(GATE_TIMEOUT).unwrap();
+    received.recv_timeout(HANG_GUARD).unwrap();
     let store = session_offload(Some(state.path()), &SessionRef::from(session_id)).unwrap();
     let result = TurnResult {
         outcome: TurnOutcome::completed(
@@ -3989,7 +3988,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
             smol::block_on(task);
         }
     }
-    smol::block_on(manager.shutdown(GATE_TIMEOUT));
+    smol::block_on(manager.shutdown(HANG_GUARD));
     if persistent {
         let loaded = Session::<Message, TokenUsage, ToolOutput>::load_from(
             session_id,
@@ -4036,7 +4035,7 @@ impl OffloadBackend for GatedGuardRemoval {
     }
     fn remove_all(&self) -> io::Result<()> {
         self.entered.send(()).unwrap();
-        self.release.recv_timeout(GATE_TIMEOUT).unwrap();
+        self.release.recv_timeout(HANG_GUARD).unwrap();
         Ok(())
     }
     fn path(&self, name: &str) -> PathBuf {
@@ -4059,7 +4058,7 @@ fn headless_dropped_task_requests_cleanup_without_waiting_for_removal() {
         std::future::pending::<()>().await;
     });
     drop(task);
-    received.recv_timeout(GATE_TIMEOUT).unwrap();
+    received.recv_timeout(HANG_GUARD).unwrap();
     assert!(matches!(store.put(SAVED_OUTPUT), Err(OffloadError::Closed)));
     let mut wait = Box::pin(cleanup.wait());
     assert!(smol::block_on(future::poll_once(&mut wait)).is_none());

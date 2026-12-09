@@ -12,6 +12,7 @@ use makima_agent::session_options::{
     SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner, SessionOptionValue,
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
+use makima_agent::test_util::HANG_GUARD;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, PreparedModel};
@@ -50,8 +51,6 @@ const SDK_AUTH_FAILURE: &str =
     "authentication failed, run `makima auth login` or check your API key";
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SDK_HANG_GUARD: Duration = Duration::from_secs(30);
 const SDK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
 const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
@@ -219,7 +218,7 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
                 }
             }),
             async {
-                smol::Timer::after(SDK_HANG_GUARD).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("{RESET_INITIALIZATION_TIMEOUT}");
             },
         )
@@ -270,7 +269,7 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
                         }
                     },
                     async {
-                        smol::Timer::after(SDK_HANG_GUARD).await;
+                        smol::Timer::after(HANG_GUARD).await;
                         panic!("{SDK_SETTLEMENT_TIMEOUT}");
                     },
                 )
@@ -286,7 +285,7 @@ fn protocol_reset_replaces_runtime_without_destroying_previous_state(
                 dispatcher.await.unwrap();
             },
             async {
-                smol::Timer::after(SDK_HANG_GUARD).await;
+                smol::Timer::after(HANG_GUARD).await;
                 let current = session.current();
                 let protocol: Vec<_> = out_rx.try_iter().collect();
                 panic!("{RESET_DISPATCH_TIMEOUT}; same_runtime={}; previous={:?}; current={:?}; protocol={protocol:?}",
@@ -910,7 +909,7 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
         run(&old, "/sdk_reset_capture");
         run(&old, RESET_COMMAND);
         let current = session.current();
-        let notice = notices.recv_timeout(SDK_HANG_GUARD).unwrap();
+        let notice = notices.recv_timeout(HANG_GUARD).unwrap();
         let notice: Value = serde_json::from_str(&notice).unwrap();
         assert_eq!(notice["ended"], old.handle.session_id.to_string());
         assert_eq!(notice["root"], current.root.target.id().to_string());
@@ -920,7 +919,7 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
         ));
         assert!(SessionCoordinatorHandle::resolve(old.handle.session_id.id()).is_err());
         run(&current, "/sdk_reset_probe");
-        let notice = notices.recv_timeout(SDK_HANG_GUARD).unwrap();
+        let notice = notices.recv_timeout(HANG_GUARD).unwrap();
         let notice: Value = serde_json::from_str(&notice).unwrap();
         assert_eq!(notice["session"], current.handle.session_id.to_string());
         assert_eq!(notice["root"], current.root.target.id().to_string());
@@ -950,17 +949,14 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
     )
     .unwrap();
     let outcome = smol::block_on(futures_lite::future::or(ticket.wait(), async {
-        smol::Timer::after(SDK_HANG_GUARD).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("{SDK_SETTLEMENT_TIMEOUT}");
     }));
     assert!(
         matches!(outcome, TurnOutcome::Completed { .. }),
         "{outcome:?}"
     );
-    assert_eq!(
-        notices.recv_timeout(SDK_HANG_GUARD).unwrap(),
-        RESET_REJECTED
-    );
+    assert_eq!(notices.recv_timeout(HANG_GUARD).unwrap(), RESET_REJECTED);
     assert!(Arc::ptr_eq(&current, &session.current()));
     smol::block_on(current.close()).unwrap();
     let reloaded = StoredSession::load(current.handle.session_id.id(), &session.storage).unwrap();
@@ -1330,12 +1326,12 @@ impl PendingSdkSession {
             smol::block_on(admit_sdk_turn(&self.shared, &self.handle, input)),
             Ok(true)
         );
-        self.entering.recv_timeout(SDK_HANG_GUARD).unwrap();
+        self.entering.recv_timeout(HANG_GUARD).unwrap();
     }
 
     fn next_result(&self) -> Value {
         loop {
-            let line = self.out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
+            let line = self.out_rx.recv_timeout(HANG_GUARD).unwrap();
             let message: Value = serde_json::from_str(&line).unwrap();
             if message["type"] == "result" {
                 return message;
@@ -1374,7 +1370,7 @@ impl PendingSdkSession {
                 pump.await;
             },
             async {
-                smol::Timer::after(SDK_HANG_GUARD).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("{SDK_SETTLEMENT_TIMEOUT}");
             },
         ));
@@ -1448,7 +1444,7 @@ fn input_end_exits_once_the_output_is_gone(stuck: bool) {
             task.await;
         },
         async {
-            smol::Timer::after(SDK_HANG_GUARD).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{SDK_SETTLEMENT_TIMEOUT}");
         },
     ));
@@ -1550,7 +1546,7 @@ fn command_runner_runs_the_outcome_or_fails_with_the_handler(turn: bool) {
     if turn {
         assert_eq!(result, Ok(()));
         session.release.send(()).unwrap();
-        session.entering.recv_timeout(SDK_HANG_GUARD).unwrap();
+        session.entering.recv_timeout(HANG_GUARD).unwrap();
     } else {
         assert_eq!(result, Err(failure.to_string()));
     }
@@ -1589,7 +1585,7 @@ fn protocol_reports_auth_failure_without_an_answer() {
         handle_sdk_message(&session, &user_tx, serde_json::from_value(prompt).unwrap()).unwrap()
     );
 
-    let deadline = Instant::now() + SDK_HANG_GUARD;
+    let deadline = Instant::now() + HANG_GUARD;
     let result = from_fn(|| out_rx.recv_deadline(deadline).ok())
         .map(|line| serde_json::from_str::<Value>(&line).unwrap())
         .find(|message| message["type"] == "result");
@@ -1651,7 +1647,7 @@ fn sdk_permission_mode_with_pending_root(
     let id = runtime.handle.session_id.id();
     let (user_tx, dispatcher) = session.spawn_dispatcher();
     user_tx.send((SDK_ROOT_PROMPT.into(), Vec::new())).unwrap();
-    requests.recv_timeout(SDK_HANG_GUARD).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
     let turn = runtime
         .root
         .target
@@ -1687,15 +1683,14 @@ fn sdk_permission_mode_with_pending_root(
 
     let resumed = resumed.unwrap();
     let runtime = resumed.current();
-    let read = || -> Value {
-        serde_json::from_str(&output.recv_timeout(SDK_HANG_GUARD).unwrap()).unwrap()
-    };
+    let read =
+        || -> Value { serde_json::from_str(&output.recv_timeout(HANG_GUARD).unwrap()).unwrap() };
     let init = read();
     assert_eq!(init["type"], "system");
     assert_eq!(init["subtype"], "init");
     assert_eq!(init["permissionMode"], startup_mode);
     assert!(runtime.handle.continuing_root().contains(&turn));
-    requests.recv_timeout(SDK_HANG_GUARD).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(
         runtime.handle.permissions.persisted_yolo(),
         save_default.then_some(false)
@@ -1763,9 +1758,8 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
                 .unwrap()
         );
     };
-    let read = || -> Value {
-        serde_json::from_str(&out_rx.recv_timeout(SDK_HANG_GUARD).unwrap()).unwrap()
-    };
+    let read =
+        || -> Value { serde_json::from_str(&out_rx.recv_timeout(HANG_GUARD).unwrap()).unwrap() };
     assert_eq!(read()["subtype"], "init");
     let notice = read();
     assert_eq!(notice["subtype"], "warning");
@@ -1773,7 +1767,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
         notice["message"],
         makima_agent::session_recovery::continuation_notice(1).unwrap()
     );
-    requests.recv_timeout(SDK_HANG_GUARD).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
     let ticket = runtime.root.target.turn_ticket(turn).unwrap();
 
     send(serde_json::json!({
@@ -1807,7 +1801,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     ));
 
     send(serde_json::json!({"type": "user", "message": {"content": SDK_CHILD_PROMPT}}));
-    requests.recv_timeout(SDK_HANG_GUARD).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
     release.send(()).unwrap();
     loop {
         let message = read();
@@ -1852,13 +1846,12 @@ fn isolated_question_runs_during_primary_and_interrupt_cancels_both() {
         );
     };
     let user = |content| send(serde_json::json!({"type": "user", "message": {"content": content}}));
-    let read = || -> Value {
-        serde_json::from_str(&out_rx.recv_timeout(SDK_HANG_GUARD).unwrap()).unwrap()
-    };
+    let read =
+        || -> Value { serde_json::from_str(&out_rx.recv_timeout(HANG_GUARD).unwrap()).unwrap() };
     user(SDK_ROOT_PROMPT);
-    requests.recv_timeout(SDK_HANG_GUARD).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
     user(QUESTION);
-    requests.recv_timeout(SDK_HANG_GUARD).unwrap();
+    requests.recv_timeout(HANG_GUARD).unwrap();
     user(QUESTION);
     let rejection = loop {
         let message = read();
@@ -1918,7 +1911,7 @@ fn message_sent_mid_turn_joins_the_running_turn() {
     );
     assert_eq!(tracked_turns(&session.shared), running);
     session.release.send(()).unwrap();
-    session.entering.recv_timeout(SDK_HANG_GUARD).unwrap();
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
     let results = session.end_input();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["is_error"], false);
@@ -3051,10 +3044,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         smol::block_on(commands.dispatch_input("/sdk_spawn", &[])),
         InputDispatch::Dispatched(CommandOutcome::Completed)
     ));
-    assert_eq!(
-        notices.recv_timeout(SDK_HANG_GUARD).unwrap(),
-        SDK_COMMAND_DONE
-    );
+    assert_eq!(notices.recv_timeout(HANG_GUARD).unwrap(), SDK_COMMAND_DONE);
     assert_eq!(
         handle
             .manager
@@ -3190,7 +3180,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         _ => panic!("one SDK turn in flight"),
     };
     let permission = loop {
-        let line = out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
+        let line = out_rx.recv_timeout(HANG_GUARD).unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
         if message["type"] == "control_request" {
             break message;
@@ -3206,7 +3196,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             decode_permission_response(&serde_json::json!({ "behavior": "allow" })).encode(),
         )
         .unwrap();
-    grandchild_gate.recv_timeout(SDK_HANG_GUARD).unwrap();
+    grandchild_gate.recv_timeout(HANG_GUARD).unwrap();
     let graph = handle.manager.snapshot();
     assert_eq!(handle.manager.limits().max_concurrent_agent_turns, 1);
     assert_eq!(graph.len(), 4);
@@ -3278,7 +3268,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let child_ticket = child_ref.actor().unwrap().latest_ticket().unwrap();
     assert!(child_ticket.peek_result().is_none());
     grandchild_release.send(()).unwrap();
-    child_completion_gate.recv_timeout(SDK_HANG_GUARD).unwrap();
+    child_completion_gate.recv_timeout(HANG_GUARD).unwrap();
     assert!(child_ticket.peek_result().is_none());
     assert!(ticket.peek_result().is_none());
     let mut requests = received.try_iter().collect::<Vec<_>>();
@@ -3306,7 +3296,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         TARGET_MODEL
     );
     child_completion_release.send(()).unwrap();
-    terminal_gate.recv_timeout(SDK_HANG_GUARD).unwrap();
+    terminal_gate.recv_timeout(HANG_GUARD).unwrap();
     let persisted = StoredSession::load(id, &child_storage).unwrap();
     let state = persisted.latest_state().unwrap();
     let saved = state.scopes[&Some(child.agent_id)].config.as_ref().unwrap();
@@ -3331,7 +3321,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     assert!(ticket.peek().is_none());
     let mut output = Vec::new();
     loop {
-        let line = out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
+        let line = out_rx.recv_timeout(HANG_GUARD).unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
         let root_assistant = message["type"] == "assistant"
             && message["parent_tool_use_id"].is_null()
@@ -3354,7 +3344,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     );
     terminal_release.send(()).unwrap();
     loop {
-        let line = out_rx.recv_timeout(SDK_HANG_GUARD).unwrap();
+        let line = out_rx.recv_timeout(HANG_GUARD).unwrap();
         let message: Value = serde_json::from_str(&line).unwrap();
         let terminal = message["type"] == "result";
         output.push(message);
@@ -3420,7 +3410,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             pump.await;
         },
         async {
-            smol::Timer::after(SDK_HANG_GUARD).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{SDK_SETTLEMENT_TIMEOUT}");
         },
     ));

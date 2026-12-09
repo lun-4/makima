@@ -2,6 +2,7 @@ use super::*;
 use flume::{Receiver, Sender};
 use makima_agent::command;
 use makima_agent::session_coordinator::SessionCoordinatorHandle;
+use makima_agent::test_util::HANG_GUARD;
 use makima_agent::{
     ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle,
     SubagentInfo, ToolOutput, TurnCancellationReason, TurnFailure, TurnId, TurnOutcome,
@@ -28,11 +29,8 @@ use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use test_case::test_case;
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const GATE_TIMEOUT: Duration = Duration::from_secs(30);
 const PRINT_MODEL: &str = "anthropic/claude-opus-4-8";
 const PRINT_RUNNER_AUTOCMD: &str = "PrintRunnerAutocmd";
 const RUNNER_DISPATCHED: &str = "true|nil";
@@ -171,7 +169,7 @@ impl OffloadBackend for GatedRemoval {
 
     fn remove_all(&self) -> io::Result<()> {
         self.entered.send(()).unwrap();
-        self.release.recv_timeout(GATE_TIMEOUT).unwrap();
+        self.release.recv_timeout(HANG_GUARD).unwrap();
         self.removed.store(true, Ordering::Release);
         Ok(())
     }
@@ -218,7 +216,7 @@ fn print_cancellation_returns_with_persistence_still_gated() {
     })));
     let writer_store = Arc::clone(&store);
     let writer = std::thread::spawn(move || writer_store.put("pending output"));
-    writing_rx.recv_timeout(GATE_TIMEOUT).unwrap();
+    writing_rx.recv_timeout(HANG_GUARD).unwrap();
     let cleanup = OffloadCleanup::new(Arc::clone(&store));
     let observer = cleanup.clone();
     let task = smol::spawn(std::future::pending::<()>());
@@ -236,7 +234,7 @@ fn print_cancellation_returns_with_persistence_still_gated() {
         completed.send(()).unwrap();
         result
     });
-    returned.recv_timeout(GATE_TIMEOUT).unwrap();
+    returned.recv_timeout(HANG_GUARD).unwrap();
     let result = thread.join().unwrap();
     assert_eq!(result.unwrap_err().to_string(), OUTPUT_ERROR);
     assert!(matches!(
@@ -247,7 +245,7 @@ fn print_cancellation_returns_with_persistence_still_gated() {
     assert!(!removed.load(Ordering::Acquire));
     drop(release_write);
     writer.join().unwrap().unwrap();
-    removing_rx.recv_timeout(GATE_TIMEOUT).unwrap();
+    removing_rx.recv_timeout(HANG_GUARD).unwrap();
     drop(release_remove);
     smol::block_on(observer.wait()).unwrap();
     assert!(removed.load(Ordering::Acquire));
@@ -588,7 +586,7 @@ fn print_failure_cancels_pending_headless_before_next_tool(panic: bool) {
             release: gate,
         }),
     );
-    polling.recv_timeout(GATE_TIMEOUT).unwrap();
+    polling.recv_timeout(HANG_GUARD).unwrap();
     let manager = session.handle.manager.clone();
     let root = session.handle.root().clone();
     let actor = root.actor().unwrap();
@@ -711,7 +709,7 @@ fn print_root_starts_on_its_discovered_provider() {
             smol::block_on(registry.dispatch_input(&session.commands, MODELS_COMMAND.into())),
             InputDispatch::Dispatched(CommandOutcome::Completed)
         ));
-        assert_eq!(notices.recv_timeout(GATE_TIMEOUT).unwrap(), "true");
+        assert_eq!(notices.recv_timeout(HANG_GUARD).unwrap(), "true");
         Ok(())
     })
     .unwrap();
@@ -739,7 +737,7 @@ fn print_run_removes_offload_dir() {
     std::fs::write(dir.join("saved.txt"), "output").unwrap();
 
     with_print_session(session, |_| {
-        received.recv_timeout(GATE_TIMEOUT).unwrap();
+        received.recv_timeout(HANG_GUARD).unwrap();
         Ok(())
     })
     .unwrap();
@@ -965,16 +963,13 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
         }
         host.event_handle()
             .fire_agent_autocmd(MODE_AUTOCMD, root.clone(), serde_json::json!({}));
-        assert_eq!(notices.recv_timeout(GATE_TIMEOUT).unwrap(), MODES_SET);
+        assert_eq!(notices.recv_timeout(HANG_GUARD).unwrap(), MODES_SET);
         host.event_handle().fire_agent_autocmd(
             PRINT_RUNNER_AUTOCMD,
             root.clone(),
             serde_json::json!({}),
         );
-        assert_eq!(
-            notices.recv_timeout(GATE_TIMEOUT).unwrap(),
-            RUNNER_DISPATCHED
-        );
+        assert_eq!(notices.recv_timeout(HANG_GUARD).unwrap(), RUNNER_DISPATCHED);
         if outcome == "turn" {
             let dispatch = smol::block_on(registry.dispatch_input(target, COMMAND.into()));
             assert!(
@@ -985,7 +980,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                 "{dispatch:?}"
             );
             assert_eq!(
-                notices.recv_timeout(GATE_TIMEOUT).unwrap(),
+                notices.recv_timeout(HANG_GUARD).unwrap(),
                 COMMAND_FINISHED,
                 "initialized command did not finish"
             );
@@ -1013,7 +1008,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                 assert_eq!(input.message, PRINT_PROMPT);
                 let ticket = smol::block_on(handle.input_tx.admit(input)).unwrap();
                 let child_actor = if nested {
-                    entering.recv_timeout(GATE_TIMEOUT).unwrap();
+                    entering.recv_timeout(HANG_GUARD).unwrap();
                     let graph = manager.snapshot();
                     assert_eq!(graph.len(), 4);
                     let closed_child = graph
@@ -1065,7 +1060,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                         Ok(state)
                     },
                     async {
-                        smol::Timer::after(GATE_TIMEOUT).await;
+                        smol::Timer::after(HANG_GUARD).await;
                         Err(eyre!(PRINT_SETTLEMENT_TIMEOUT))
                     },
                 ))?;
