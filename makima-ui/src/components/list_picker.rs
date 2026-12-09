@@ -642,7 +642,6 @@ impl<T: PickerItem> ListPicker<T> {
             }
             return PickerAction::Consumed;
         }
-        // Any other key clears a pending delete confirm.
         self.confirming_delete = None;
         if key::DELETE_WORD.matches(key) {
             s.search.remove_word_before_cursor();

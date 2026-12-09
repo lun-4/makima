@@ -25,7 +25,7 @@ pub struct ScrollbarHit {
 
 /// The thumb geometry ratatui derives for a bar drawn over `height` rows with
 /// `total` content lines. Returns `(length, start)`.
-fn thumb_geometry(height: u16, total: u16, position: u16) -> (u16, u16) {
+pub fn thumb(height: u16, total: u16, position: u16) -> (u16, u16) {
     if height == 0 {
         return (0, 0);
     }
@@ -40,17 +40,13 @@ fn thumb_geometry(height: u16, total: u16, position: u16) -> (u16, u16) {
     (thumb_len as u16, thumb_start as u16)
 }
 
-pub fn thumb(height: u16, total: u16, position: u16) -> (u16, u16) {
-    thumb_geometry(height, total, position)
-}
-
 /// Maps a pointer row inside the bar to the scroll position whose thumb
 /// covers it, given the pointer's offset within the thumb (`grab`).
 pub fn position_at(height: u16, total: u16, grab: u16, y: u16, current: u16) -> u16 {
     if height == 0 {
         return current;
     }
-    let (thumb_len, thumb_start) = thumb_geometry(height, total, current);
+    let (thumb_len, thumb_start) = thumb(height, total, current);
     let travel = height.saturating_sub(thumb_len);
     if travel == 0 {
         return current;
@@ -71,7 +67,7 @@ pub fn position_at(height: u16, total: u16, grab: u16, y: u16, current: u16) -> 
 
 /// The offset to grab within the thumb for a press at `y` rows into the bar.
 pub fn grab_at(height: u16, total: u16, position: u16, y: u16) -> u16 {
-    let (thumb_len, thumb_start) = thumb_geometry(height, total, position);
+    let (thumb_len, thumb_start) = thumb(height, total, position);
     if (thumb_start..thumb_start + thumb_len).contains(&y) {
         y.saturating_sub(thumb_start)
     } else {
