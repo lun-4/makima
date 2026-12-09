@@ -32,10 +32,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
-use crate::api::util::command::{
-    HintEntries, HintReader, HintWriter, StatusContentEntries, StatusContentReader,
-    StatusContentSnapshot, StatusContentWriter,
-};
+use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
@@ -237,22 +234,6 @@ impl HintWriterHandle {
 pub fn hint_writer_pair() -> (HintWriterHandle, HintReader) {
     let (writer, reader) = HintWriter::new();
     (HintWriterHandle(writer), reader)
-}
-
-pub struct StatusContentWriterHandle(StatusContentWriter);
-
-impl StatusContentWriterHandle {
-    pub fn publish(&self, entries: StatusContentEntries) -> bool {
-        self.0.publish(StatusContentSnapshot {
-            entries,
-            ..Default::default()
-        })
-    }
-}
-
-pub fn status_content_writer_pair() -> (StatusContentWriterHandle, StatusContentReader) {
-    let (writer, reader) = StatusContentWriter::new();
-    (StatusContentWriterHandle(writer), reader)
 }
 
 /// Observes which requests an [`EventHandle`] sends, without a
