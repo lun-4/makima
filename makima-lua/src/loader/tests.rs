@@ -26,7 +26,6 @@ use makima_storage::session_state::StateChange;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::thread;
-use std::time::Instant;
 use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -172,6 +171,51 @@ impl makima_commands::CommandHost for FakeCommandHost {
     > {
         Box::pin(async { Ok(makima_commands::HostResponse::Completed) })
     }
+}
+
+/// Waits on registry changes, not a poll, until {done} holds for the
+/// commands {host}'s plugins have published.
+fn wait_for_commands(
+    host: &PluginHost,
+    what: &str,
+    done: impl Fn(&makima_commands::RegistrySnapshot) -> bool,
+) {
+    let subscription = host.command_registry().subscribe();
+    smol::block_on(async {
+        let mut generation = subscription.generation();
+        while !done(&command_snapshot(host)) {
+            generation = futures_lite::future::or(subscription.changed(generation), async {
+                smol::Timer::after(HANG_GUARD).await;
+                panic!("{what}")
+            })
+            .await;
+        }
+    });
+}
+
+/// Runs a timer set to fire after every 1ms timer the tests arm, so once it
+/// has fired, any of theirs that was still live has fired too.
+fn wait_for_later_timer(host: &PluginHost) {
+    host.load_source(
+        "later_timer",
+        r#"
+            makima.timer.set(0.005, function()
+                makima.api.register_command({
+                    name = "/later-timer-fired",
+                    description = "later timer",
+                    tui_only = false,
+                    handler = function() end,
+                })
+            end)
+        "#,
+    )
+    .unwrap();
+    wait_for_commands(host, "later timer did not fire", |snapshot| {
+        snapshot
+            .commands()
+            .iter()
+            .any(|command| command.spec().name.as_ref() == "/later-timer-fired")
+    });
 }
 
 fn command_snapshot(host: &PluginHost) -> makima_commands::RegistrySnapshot {
@@ -1389,22 +1433,12 @@ fn keybind_callback_runs_end_to_end() {
     let handle = host.event_handle();
     handle.run_keybind_callback(entry.id, None);
 
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        let snapshot = command_snapshot(&host);
-        if snapshot
+    wait_for_commands(&host, "keybind callback did not fire", |snapshot| {
+        snapshot
             .commands()
             .iter()
             .any(|c| c.spec().name.as_ref() == "/fired")
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "keybind callback did not register /fired within 2s"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    });
 }
 
 #[test]
@@ -1515,15 +1549,12 @@ fn command_and_keymap_replacement_is_transactional() {
     host.event_handle()
         .run_keybind_callback(keymaps.entries[0].id, None);
 
-    let deadline = Instant::now() + HANG_GUARD;
-    while !command_snapshot(&host)
-        .commands()
-        .iter()
-        .any(|command| command.spec().name.as_ref() == "/old_callback")
-    {
-        assert!(Instant::now() < deadline, "old keymap callback was lost");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_commands(&host, "old keymap callback was lost", |snapshot| {
+        snapshot
+            .commands()
+            .iter()
+            .any(|command| command.spec().name.as_ref() == "/old_callback")
+    });
 
     host.load_source("transaction", "return true").unwrap();
     assert!(
@@ -1565,15 +1596,12 @@ fn autocmd_failed_replacement_keeps_old_listener() {
     host.event_handle()
         .fire_autocmd("Replacement", serde_json::json!({}));
 
-    let deadline = Instant::now() + HANG_GUARD;
-    while !command_snapshot(&host)
-        .commands()
-        .iter()
-        .any(|command| command.spec().name.as_ref() == "/old-fired")
-    {
-        assert!(Instant::now() < deadline, "old autocmd listener was lost");
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_commands(&host, "old autocmd listener was lost", |snapshot| {
+        snapshot
+            .commands()
+            .iter()
+            .any(|command| command.spec().name.as_ref() == "/old-fired")
+    });
     assert!(
         command_snapshot(&host)
             .commands()
@@ -1612,18 +1640,12 @@ fn autocmd_successful_replacement_omits_old_listener_and_keeps_others() {
     host.event_handle()
         .fire_autocmd("Replacement", serde_json::json!({}));
 
-    let deadline = Instant::now() + HANG_GUARD;
-    while !command_snapshot(&host)
-        .commands()
-        .iter()
-        .any(|command| command.spec().name.as_ref() == "/retained-fired")
-    {
-        assert!(
-            Instant::now() < deadline,
-            "retained autocmd listener was lost"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_commands(&host, "retained autocmd listener was lost", |snapshot| {
+        snapshot
+            .commands()
+            .iter()
+            .any(|command| command.spec().name.as_ref() == "/retained-fired")
+    });
     assert!(
         command_snapshot(&host)
             .commands()
@@ -1652,7 +1674,7 @@ fn timer_failed_load_never_fires_candidate_callback() {
         )
         .is_err()
     );
-    thread::sleep(Duration::from_millis(50));
+    wait_for_later_timer(&host);
     assert!(
         command_snapshot(&host)
             .commands()
@@ -1681,16 +1703,13 @@ fn committed_timer_keeps_id_and_successful_omission_stops_it() {
             "#,
     )
     .unwrap();
-    let deadline = Instant::now() + HANG_GUARD;
-    while command_snapshot(&host)
-        .commands()
-        .iter()
-        .all(|command| command.spec().name.as_ref() != "/committed-timer-1")
-    {
-        assert!(Instant::now() < deadline, "committed timer did not fire");
-        thread::sleep(Duration::from_millis(10));
-    }
-    thread::sleep(Duration::from_millis(20));
+    wait_for_commands(&host, "committed timer did not fire", |snapshot| {
+        !snapshot
+            .commands()
+            .iter()
+            .all(|command| command.spec().name.as_ref() != "/committed-timer-1")
+    });
+    wait_for_later_timer(&host);
     assert!(
         command_snapshot(&host)
             .commands()
@@ -1816,13 +1835,11 @@ fn complete_plugin_replacement_is_transactional() {
         );
         assert_eq!(handle.expand_references("@old:x").unwrap(), "<old:x>");
         handle.fire_autocmd("TransactionProbe", serde_json::json!({}));
-        let deadline = Instant::now() + HANG_GUARD;
-        while !command_snapshot(&host).commands().iter().any(|c| {
-            c.spec().name.as_ref() == "/old-store" || c.spec().name.as_ref() == "/old-timer"
-        }) {
-            assert!(Instant::now() < deadline, "old callbacks did not fire");
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_commands(&host, "old callbacks did not fire", |snapshot| {
+            snapshot.commands().iter().any(|c| {
+                c.spec().name.as_ref() == "/old-store" || c.spec().name.as_ref() == "/old-timer"
+            })
+        });
         let commands = command_snapshot(&host);
         assert!(
             commands
