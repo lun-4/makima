@@ -1,10 +1,8 @@
 use makima_agent::CompactionOutcome;
 use makima_agent::SessionMailbox;
 use makima_agent::agent::compaction::{
-    self, ALREADY_REPLACED_ERROR, COMPACTION_CANCELLED_ERROR, CompactionCall, CompactionError,
-    CompactionInvocation, CompactionMode, CompactionReplacement, CompactionStatus,
-    CompactionStrategy, InstalledCompactionStrategy, NO_REPLACEMENT_ERROR, NO_STRATEGY_ERROR,
-    REENTRANT_COMPACTION_ERROR,
+    self, CompactionCall, CompactionError, CompactionInvocation, CompactionMode,
+    CompactionReplacement, CompactionStatus, CompactionStrategy, InstalledCompactionStrategy,
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentResidency;
@@ -7122,6 +7120,10 @@ const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
 /// without recording all fail. `pr_once` also checks it cannot re-enter its own agent and records
 /// what it was handed.
 fn contract_strategies() -> String {
+    let reentrant_error = CompactionError::Reentrant;
+    let already_replaced_error = CompactionError::AlreadyReplaced;
+    let cancelled_error = CompactionError::Cancelled;
+    let no_replacement_error = CompactionError::NoReplacement;
     format!(
         r#"
         local function checkpoint(text)
@@ -7135,7 +7137,7 @@ fn contract_strategies() -> String {
                 function() return agent:compact(ctx) end,
             }}) do
                 local ok, err = pcall(call)
-                assert(not ok and tostring(err):find("{REENTRANT_COMPACTION_ERROR}", 1, true), tostring(err))
+                assert(not ok and tostring(err):find("{reentrant_error}", 1, true), tostring(err))
             end
             pr_seen.instructions = opts.instructions
             pr_seen.context_size = opts.context_size
@@ -7145,7 +7147,7 @@ fn contract_strategies() -> String {
         makima.compaction.register("pr_twice", function(agent, ctx)
             assert(agent:replace_history(ctx, checkpoint("twice")))
             local ok, err = pcall(function() return agent:replace_history(ctx, checkpoint("again")) end)
-            assert(not ok and tostring(err):find("{ALREADY_REPLACED_ERROR}", 1, true), tostring(err))
+            assert(not ok and tostring(err):find("{already_replaced_error}", 1, true), tostring(err))
         end)
         makima.compaction.register("pr_twice_empty", function(agent, ctx)
             assert(agent:replace_history(ctx, checkpoint("twice")))
@@ -7189,16 +7191,16 @@ fn contract_strategies() -> String {
                 local doomed = assert(child:compact(ctx))
                 assert(child:cancel(ctx))
                 local cancelled = assert(doomed:wait(ctx))
-                assert(cancelled.status == "cancelled" and cancelled.error == "{COMPACTION_CANCELLED_ERROR}", tostring(cancelled.error))
+                assert(cancelled.status == "cancelled" and cancelled.error == "{cancelled_error}", tostring(cancelled.error))
                 assert(assert(held:wait(ctx)).status == "cancelled")
 
                 local kept = #assert(child:history(ctx))
                 for _, case in ipairs({{
-                    {{ "pr_twice", "{ALREADY_REPLACED_ERROR}" }},
-                    {{ "pr_twice_empty", "{ALREADY_REPLACED_ERROR}" }},
-                    {{ "pr_twice_bad_opts", "{ALREADY_REPLACED_ERROR}" }},
+                    {{ "pr_twice", "{already_replaced_error}" }},
+                    {{ "pr_twice_empty", "{already_replaced_error}" }},
+                    {{ "pr_twice_bad_opts", "{already_replaced_error}" }},
                     {{ "pr_raise", "{STRATEGY_RAISE}", exact = true }},
-                    {{ "pr_skip", "{NO_REPLACEMENT_ERROR}" }},
+                    {{ "pr_skip", "{no_replacement_error}" }},
                 }}) do
                     assert(child:set_option(ctx, "compaction", case[1]))
                     local failed = assert(assert(child:compact(ctx)):wait(ctx))
@@ -7294,7 +7296,7 @@ const OVERFLOW_PROMPT: &str = "overflowing prompt";
 
 /// An agent whose strategy is gone falls back to `summary` with one warning
 /// per agent; with no `summary` either, manual compaction fails with
-/// `NO_STRATEGY_ERROR`, and the turn after a reply over the threshold fails
+/// [`CompactionError::NoStrategy`], and the turn after a reply over the threshold fails
 /// with it before sending anything.
 #[test]
 fn missing_strategy_warns_once_and_fails_compaction() {
@@ -7302,6 +7304,7 @@ fn missing_strategy_warns_once_and_fails_compaction() {
         { role = "user", content = { { type = "text", text = "seeded question" } } },
         { role = "assistant", content = { { type = "text", text = "seeded answer" } } },
     }"#;
+    let no_strategy_error = CompactionError::NoStrategy;
     smol::block_on(async {
         let fixture = Fixture::start_with_options(
             "pr_missing_strategy",
@@ -7317,7 +7320,7 @@ fn missing_strategy_warns_once_and_fails_compaction() {
                     end)
                     local function no_strategy(handle, ctx)
                         local result = assert(handle:wait(ctx))
-                        assert(result.status == "failed" and result.error == "{NO_STRATEGY_ERROR}", tostring(result.error))
+                        assert(result.status == "failed" and result.error == "{no_strategy_error}", tostring(result.error))
                     end
                     makima.api.register_command({{
                         name = "/pr_missing", tui_only = false,
@@ -7331,7 +7334,7 @@ fn missing_strategy_warns_once_and_fails_compaction() {
                             assert(measured.status == "completed", measured.status)
                             local turn = assert(assert(child:send(ctx, "{OVERFLOW_PROMPT}", {{ when = "idle" }})):wait(ctx))
                             assert(turn.status == "failed" and turn.error.kind == "compaction", turn.status)
-                            assert(turn.error.message:find("{NO_STRATEGY_ERROR}", 1, true), turn.error.message)
+                            assert(turn.error.message:find("{no_strategy_error}", 1, true), turn.error.message)
                             assert(pr_warnings == 1, pr_warnings)
                             -- Nothing to compact still needs the strategy.
                             local other = assert(makima.agent.spawn(ctx, {{

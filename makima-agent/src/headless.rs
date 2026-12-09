@@ -7,9 +7,9 @@ use event_listener::Event;
 use flume::{Receiver, Sender};
 use futures_lite::future;
 use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
-use makima_providers::Message;
 use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
+use makima_providers::{Message, estimate_message_tokens};
 use makima_providers::{ProviderRegistry, RequestOptions, Timeouts};
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::StateChange;
@@ -31,7 +31,7 @@ use crate::agent::isolated_turn::collect_answer;
 use crate::agent::isolated_turn::{IsolatedPrompt, OPERATION_CANCELLED};
 use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use crate::agent::{
-    self, LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs, TurnSetup,
+    LoadedInstructions, NO_ADMITTED_CWD_ERR, PromptSlotSource, TurnPromptInputs, TurnSetup,
 };
 use crate::cancel::{CancelMap, CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 use crate::config_change::{ConfigChangeError, unresolved_model};
@@ -811,7 +811,7 @@ impl HeadlessBackend {
         let call = CompactionCall {
             strategy: compaction::strategy_name(config.compaction.as_deref(), &self.params.config),
             instructions: compaction::compaction_instructions(&self.params.config, instructions),
-            context_size: agent::estimate_message_tokens(&previous.messages),
+            context_size: estimate_message_tokens(&previous.messages),
             context_window: Some(config.model.context_window),
             invocation: CompactionInvocation::new(
                 context.agent_id,

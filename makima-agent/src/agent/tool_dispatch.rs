@@ -23,13 +23,13 @@ use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
     CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext,
-    ToolOutputMode, TurnToolRoute, truncate_scope,
+    ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, SessionMailbox, ToolDoneEvent,
     ToolOutput, ToolStartEvent,
 };
-use makima_config::{FILE_WRITE_TOOLS, ToolKey};
+use makima_config::ToolKey;
 use makima_providers::StreamResponse;
 use makima_storage::id::SessionRef;
 
@@ -598,8 +598,8 @@ struct Resolved<'a> {
 /// executing against another is how a tool escapes its audience.
 fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     // Names coming back from model JSON (batch children, `call_tool`, the
-    // interpreter bridge) never passed through streaming.rs, so clean up here.
-    let name = super::streaming::canonical_tool_name(name);
+    // interpreter bridge) never passed through streaming.rs.
+    let name = canonical_tool_name(name);
     let route = if let Some(local) = ctx.local_tools.get(name) {
         Route::Local(local)
     } else if let Some(entry) = ctx.registry.get(name) {
@@ -1189,7 +1189,7 @@ async fn enforce_permission(
         return Err(MOVED_PERMISSION_ERR.into());
     }
     if let Some(scopes) = inv.permission_scopes(ctx.session_id.as_ref()).await {
-        let scopes = if FILE_WRITE_TOOLS.contains(&name) {
+        let scopes = if is_file_write_tool(name) {
             crate::tools::PermissionScopes {
                 scopes: scopes
                     .scopes

@@ -27,6 +27,6 @@ pub use instructions::{
 };
 pub use run::{
     Agent, AgentParams, AgentRunParams, NO_ADMITTED_CWD_ERR, ResolvedPromptInputs, RunSettings,
-    TurnAdmissionSnapshot, TurnPromptInputs, estimate_message_tokens,
+    TurnAdmissionSnapshot, TurnPromptInputs,
 };
 pub use streaming::end_conversation_detached;

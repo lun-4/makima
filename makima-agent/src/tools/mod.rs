@@ -11,6 +11,7 @@ mod file_tracker;
 pub mod grep;
 pub mod hook;
 pub mod interpreter_bridge;
+mod names;
 pub mod offload;
 pub mod registry;
 pub mod schema;
@@ -20,6 +21,13 @@ pub use deadline::Deadline;
 pub use file_locks::FileWriteLocks;
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
 pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
+pub use names::{
+    BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME, EFFICIENT_TOOLS,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME,
+    READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
+    WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name, capability_exclusions,
+    is_builtin_tool, is_file_write_tool,
+};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes,
     RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult, ToolInvocation,
@@ -119,16 +127,6 @@ impl ToolFilter {
         exclude.extend(capability_exclusions(model));
         exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
         base.excluding(&exclude)
-    }
-}
-
-/// One gate for every definitions builder (main loop, headless, Lua): a model
-/// without vision never learns `view_image` exists.
-pub fn capability_exclusions(model: &Model) -> &'static [&'static str] {
-    if model.supports_vision() {
-        &[]
-    } else {
-        &[VIEW_IMAGE_TOOL_NAME]
     }
 }
 
@@ -315,19 +313,6 @@ impl ToolClaim {
     }
 }
 
-pub const BASH_TOOL_NAME: &str = "bash";
-pub const CODE_EXECUTION_TOOL_NAME: &str = "code_execution";
-pub const EDIT_TOOL_NAME: &str = "edit";
-pub const GLOB_TOOL_NAME: &str = "glob";
-pub const GREP_TOOL_NAME: &str = "grep";
-pub const MULTIEDIT_TOOL_NAME: &str = "multiedit";
-pub const QUESTION_TOOL_NAME: &str = "question";
-pub const READ_TOOL_NAME: &str = "read";
-pub const TASK_SPAWN_TOOL_NAME: &str = "task_spawn";
-pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
-pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
-pub const WRITE_TOOL_NAME: &str = "write";
-
 pub const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
 /// How long a timed-out tool's output hook and offload write may still run.
 /// Both cross threads, so a loaded machine needs seconds here; a shorter window
@@ -489,8 +474,7 @@ impl TurnToolBindings {
     }
 
     pub fn get(&self, name: &str) -> Option<&TurnToolRoute> {
-        self.routes
-            .get(name.strip_prefix("functions.").unwrap_or(name))
+        self.routes.get(canonical_tool_name(name))
     }
 
     pub fn is_current(
@@ -500,7 +484,7 @@ impl TurnToolBindings {
         local_tools: &LocalTools,
         mcp: Option<&McpSession>,
     ) -> bool {
-        let name = name.strip_prefix("functions.").unwrap_or(name);
+        let name = canonical_tool_name(name);
         match self.routes.get(name) {
             Some(TurnToolRoute::Native(entry)) => registry.is_current(entry),
             Some(TurnToolRoute::Local(tool)) => local_tools
@@ -939,18 +923,6 @@ pub fn format_file_truncated_marker(remaining_lines: Option<usize>) -> String {
 
 pub fn truncate_output(text: String, max_lines: usize, max_bytes: usize) -> String {
     truncate_file(&text, max_lines, max_bytes, None)
-}
-
-pub fn is_builtin_tool(name: &str) -> bool {
-    makima_config::DEFAULT_BUILTINS.contains(&name) || makima_config::EDIT_SUB_TOOLS.contains(&name)
-}
-
-pub fn all_builtin_tool_names() -> Vec<&'static str> {
-    makima_config::DEFAULT_BUILTINS
-        .iter()
-        .chain(makima_config::EDIT_SUB_TOOLS.iter())
-        .copied()
-        .collect()
 }
 
 use makima_providers::{Message, ProviderEvent, StreamResponse};
@@ -1768,14 +1740,5 @@ mod tests {
             err.contains("invalid glob pattern"),
             "expected 'invalid glob pattern', got: {err}"
         );
-    }
-
-    #[test]
-    fn all_builtin_names_no_duplicates() {
-        let names = all_builtin_tool_names();
-        let mut seen = std::collections::HashSet::new();
-        for name in &names {
-            assert!(seen.insert(name), "duplicate builtin tool name: {name}");
-        }
     }
 }

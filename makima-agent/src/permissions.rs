@@ -18,6 +18,7 @@ use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
 };
 use crate::session::AnswerRouter;
+use crate::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME, is_file_write_tool};
 use crate::{AgentEvent, AgentId, CancelToken, EventSender, Post, PostLevel};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
@@ -25,9 +26,6 @@ pub const DEFAULT_DENY_GUIDANCE: &str =
 
 /// Tests assert on this exact prefix; a wording tweak here updates them in one place.
 pub const PERMISSION_DENIED_PREFIX: &str = "Permission denied for";
-
-const TASK_SPAWN_TOOL: &str = "task_spawn";
-const BASH_TOOL: &str = "bash";
 
 /// Words that open a block the bash plugin keeps as one scope. Their first
 /// token names no program, so wildcarding it would cover every command the
@@ -50,7 +48,7 @@ fn builtin_rules(cwd: &Path) -> Vec<PermissionRule> {
         .iter()
         .map(|tool| allow(tool, &cwd_glob))
         .collect();
-    rules.push(allow(TASK_SPAWN_TOOL, "*"));
+    rules.push(allow(TASK_SPAWN_TOOL_NAME, "*"));
     rules
 }
 
@@ -62,7 +60,7 @@ pub const BOUNDARY_UNVERIFIABLE_PREFIX: &str = "Cannot verify project boundary f
 /// Rules are keyed by name alone, so a plugin taking one of these names
 /// inherits all of it.
 pub fn carries_builtin_defaults(tool: &str) -> bool {
-    FILE_WRITE_TOOLS.contains(&tool) || matches!(tool, TASK_SPAWN_TOOL | BASH_TOOL)
+    is_file_write_tool(tool) || matches!(tool, TASK_SPAWN_TOOL_NAME | BASH_TOOL_NAME)
 }
 
 #[derive(Debug)]
@@ -471,13 +469,12 @@ impl PermissionManager {
         // A single non-plan scope means we must prompt for the rest.
         if !force_prompt && !pending.is_empty() {
             let is_plan_write = plan_path.is_some_and(|pp| {
-                matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
-                    && {
-                        let normalized_plan = normalize_scope_path(&pp.display().to_string());
-                        pending
-                            .iter()
-                            .all(|s| normalize_scope_path(s) == normalized_plan)
-                    }
+                matches!(tool, ToolKey::Native(name) if is_file_write_tool(name)) && {
+                    let normalized_plan = normalize_scope_path(&pp.display().to_string());
+                    pending
+                        .iter()
+                        .all(|s| normalize_scope_path(s) == normalized_plan)
+                }
             });
             if is_plan_write {
                 return PermissionCheck::Allowed;
@@ -1217,8 +1214,8 @@ pub fn generalized_scopes(tool: &ToolKey, scopes: &[String]) -> Vec<String> {
 
 fn generalize_scope(tool: &ToolKey, scope: &str) -> String {
     match tool {
-        ToolKey::Native(name) if name.as_ref() == BASH_TOOL => generalize_bash_segment(scope),
-        ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()) => {
+        ToolKey::Native(name) if name.as_ref() == BASH_TOOL_NAME => generalize_bash_segment(scope),
+        ToolKey::Native(name) if is_file_write_tool(name) => {
             let p = Path::new(scope);
             match p.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => {
@@ -1689,7 +1686,7 @@ mod tests {
             PathBuf::from(TEST_CWD),
         );
         outcome(mgr.check_inner(
-            &ToolKey::native(BASH_TOOL),
+            &ToolKey::native(BASH_TOOL_NAME),
             &[command],
             &[],
             force_prompt,
@@ -1713,7 +1710,7 @@ mod tests {
         config.yolo = yolo;
         let mgr = mgr_with(config, PathBuf::from(TEST_CWD));
         let check = mgr.check_inner(
-            &ToolKey::native(BASH_TOOL),
+            &ToolKey::native(BASH_TOOL_NAME),
             &[INPUT],
             &[TARGET.into()],
             false,
@@ -2071,7 +2068,11 @@ mod tests {
         manager.set_session_yolo(restored.yolo);
         manager.set_yolo(false);
         for answer in [PermissionAnswer::AllowOnce, PermissionAnswer::Deny] {
-            manager.apply_decision(&ToolKey::native(BASH_TOOL), &["cargo test".into()], &answer);
+            manager.apply_decision(
+                &ToolKey::native(BASH_TOOL_NAME),
+                &["cargo test".into()],
+                &answer,
+            );
         }
         assert_eq!(journal.snapshot().revision, 0);
 
@@ -2081,7 +2082,7 @@ mod tests {
             "cargo check".into(),
         ];
         manager.apply_decision(
-            &ToolKey::native(BASH_TOOL),
+            &ToolKey::native(BASH_TOOL_NAME),
             &scopes,
             &PermissionAnswer::AllowSession,
         );
@@ -2099,7 +2100,7 @@ mod tests {
             other => panic!("unexpected permission change: {other:?}"),
         }
         manager.apply_decision(
-            &ToolKey::native(BASH_TOOL),
+            &ToolKey::native(BASH_TOOL_NAME),
             &scopes,
             &PermissionAnswer::AllowSession,
         );
@@ -2226,15 +2227,15 @@ mod tests {
         );
         restored.restore(stored);
         assert_eq!(
-            outcome(restored.check(&ToolKey::native(BASH_TOOL), "cargo test", None)),
+            outcome(restored.check(&ToolKey::native(BASH_TOOL_NAME), "cargo test", None)),
             DENIED
         );
         assert_eq!(
-            outcome(restored.check(&ToolKey::native(BASH_TOOL), "git status", None)),
+            outcome(restored.check(&ToolKey::native(BASH_TOOL_NAME), "git status", None)),
             DENIED
         );
         assert_eq!(
-            outcome(restored.check(&ToolKey::native(BASH_TOOL), "rm file", None)),
+            outcome(restored.check(&ToolKey::native(BASH_TOOL_NAME), "rm file", None)),
             PROMPTS
         );
         let path = directory.path().join("restored.txt");
@@ -2258,7 +2259,7 @@ mod tests {
         manager.add_session_rule(allow_rule("cargo *"));
         manager.set_yolo(true);
         assert!(!manager.apply_decision_checked(
-            &ToolKey::native(BASH_TOOL),
+            &ToolKey::native(BASH_TOOL_NAME),
             &["git status".into()],
             &PermissionAnswer::AllowSession
         ));
@@ -2298,7 +2299,7 @@ mod tests {
             assert!(
                 manager
                     .try_apply_decision(
-                        &ToolKey::native(BASH_TOOL),
+                        &ToolKey::native(BASH_TOOL_NAME),
                         &["cargo test".into()],
                         &PermissionAnswer::AllowSession
                     )
@@ -2334,7 +2335,7 @@ mod tests {
             let manager = default_mgr();
             let answers = AnswerRouter::default();
             let scope = Some((&answers, AgentId::generate()));
-            let tool = ToolKey::native(BASH_TOOL);
+            let tool = ToolKey::native(BASH_TOOL_NAME);
             let denied = crate::tools::PermissionScopes::single(DENIED_SCOPE.into());
             let allowed = crate::tools::PermissionScopes::single(ALLOWED_SCOPE.into());
             let cancel = CancelToken::none();
@@ -2380,7 +2381,7 @@ mod tests {
             let (event_tx, events) = flume::unbounded();
             let answers = AnswerRouter::default();
             let event_tx = EventSender::new(event_tx);
-            let tool = ToolKey::native(BASH_TOOL);
+            let tool = ToolKey::native(BASH_TOOL_NAME);
             let scopes = crate::tools::PermissionScopes::single(SCOPE.into());
             let cancel = CancelToken::none();
             let mut pending = Box::pin(manager.enforce(
@@ -2422,7 +2423,7 @@ mod tests {
             let (event_tx, events) = flume::unbounded();
             let event_tx = EventSender::new(event_tx);
             let answers = AnswerRouter::default();
-            let tool = ToolKey::native(BASH_TOOL);
+            let tool = ToolKey::native(BASH_TOOL_NAME);
             let scopes = crate::tools::PermissionScopes::single("cargo test".into());
             let cancel = CancelToken::none();
             let mut pending = Box::pin(manager.enforce(
@@ -2485,7 +2486,7 @@ mod tests {
                 let (event_tx, events) = flume::unbounded();
                 let event_tx = EventSender::new(event_tx);
                 let answers = AnswerRouter::default();
-                let tool = ToolKey::native(BASH_TOOL);
+                let tool = ToolKey::native(BASH_TOOL_NAME);
                 let scopes = crate::tools::PermissionScopes::single("cargo test".into());
                 let mut pending = Box::pin(manager.enforce(
                     &tool,

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Message, Model, RequestOptions};
+use makima_providers::{Message, Model, RequestOptions, estimate_overhead_tokens};
 use makima_storage::conversation::{ConversationLink, ConversationRelation};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
@@ -237,6 +237,12 @@ impl RequestInputs {
             vision: self.model.supports_vision(),
             options: self.options.clamped(&self.model),
         }
+    }
+
+    /// The estimated tokens the system prompt and tool schemas add to every
+    /// request.
+    pub fn overhead_tokens(&self) -> u32 {
+        estimate_overhead_tokens(&self.system, &self.schemas)
     }
 
     /// A digest of what a provider measures besides the messages: the model
