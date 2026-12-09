@@ -1,4 +1,3 @@
-
 use super::{
     CONTEXT_CHANGED_NOTICE, CONTEXT_MANIFEST, ContextBinding, ContextPolicy, ContextUpdate,
     MANIFEST_VERSION, Manifest, RootContext, Source, context_change, encode, manifest_hash,

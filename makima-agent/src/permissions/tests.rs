@@ -13,6 +13,7 @@ use makima_storage::session_state::StateChange;
 use makima_storage::sessions::Session;
 use std::sync::Barrier;
 use std::thread;
+use tempfile::TempDir;
 use test_case::test_case;
 
 const PLAN_FILE: &str = "/home/user/.local/state/makima/plans/test.md";
@@ -171,11 +172,9 @@ fn builtin_check(tool: &str, scope: &str) -> bool {
 #[test]
 #[cfg(unix)]
 fn scope_matches_resolves_symlinked_parent() {
-    let tmp = std::env::temp_dir();
-    let real = tmp.join("__makima_test_scope_symlink_real");
-    let link = tmp.join("__makima_test_scope_symlink_link");
-    let _ = std::fs::remove_dir_all(&real);
-    let _ = std::fs::remove_file(&link);
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    let link = tmp.path().join("link");
     std::fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
@@ -185,9 +184,6 @@ fn scope_matches_resolves_symlinked_parent() {
         scope_matches(&pattern, &value),
         "symlinked parent should resolve: pattern={pattern}, value={value}"
     );
-
-    let _ = std::fs::remove_dir_all(&real);
-    let _ = std::fs::remove_file(&link);
 }
 
 #[test]
@@ -210,11 +206,9 @@ fn scope_matches_symlinked_parent_with_nonexistent_tail() {
     // Regression: symlinked leading component plus a non-existent tail
     // (`proj`). Both sides must resolve the symlink before appending the
     // lexical tail, else the prefix stays lexical and this returns false.
-    let tmp = std::env::temp_dir();
-    let real = tmp.join("__makima_test_scope_symlink_tail_real");
-    let link = tmp.join("__makima_test_scope_symlink_tail_link");
-    let _ = std::fs::remove_dir_all(&real);
-    let _ = std::fs::remove_file(&link);
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    let link = tmp.path().join("link");
     std::fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
@@ -225,9 +219,6 @@ fn scope_matches_symlinked_parent_with_nonexistent_tail() {
         scope_matches(&pattern, &value),
         "symlinked parent with non-existent tail should match: pattern={pattern}, value={value}"
     );
-
-    let _ = std::fs::remove_dir_all(&real);
-    let _ = std::fs::remove_file(&link);
 }
 
 #[test]
@@ -361,8 +352,8 @@ fn boundary_outside_proceeds_via_prompt() {
 
 #[test]
 fn boundary_dotdot_smuggling_proceeds_via_prompt() {
-    let tmp = std::env::temp_dir();
-    let sub = tmp.join("__makima_test_boundary");
+    let tmp = TempDir::new().unwrap();
+    let sub = tmp.path().join("boundary");
     std::fs::create_dir_all(&sub).unwrap();
     #[cfg(unix)]
     let attack = sub
@@ -386,7 +377,6 @@ fn boundary_dotdot_smuggling_proceeds_via_prompt() {
         "outside-cwd dotdot path should prompt, not hard-block: {}",
         attack.display()
     );
-    let _ = std::fs::remove_dir_all(&sub);
 }
 
 #[test]
@@ -395,12 +385,11 @@ fn boundary_symlink_escape_proceeds_via_prompt() {
     // Lexical normalization resolves this inside (/project/escape), but
     // incremental canonicalization follows the symlink first, so `..`
     // escapes outside. The permission prompt catches it, not this function.
-    let tmp = std::env::temp_dir();
-    let project = tmp.join("__makima_test_symlink_escape");
-    let _ = std::fs::remove_dir_all(&project);
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     let link = project.join("link");
-    let _ = std::os::unix::fs::symlink(&tmp, &link);
+    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
 
     let attack = link.join("..").join("escape_target");
     let mgr = mgr_with(PermissionsConfig::default(), project.clone());
@@ -409,13 +398,12 @@ fn boundary_symlink_escape_proceeds_via_prompt() {
         "outside-boundary edits are gated by the prompt, not hard-blocked: {}",
         attack.display()
     );
-    let _ = std::fs::remove_dir_all(&project);
 }
 
 #[test]
 fn boundary_nonexistent_cwd_proceeds_via_lexical_tail() {
-    let missing = std::env::temp_dir().join("__makima_test_absent_cwd_xyz");
-    let _ = std::fs::remove_dir_all(&missing);
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("absent");
     let mgr = mgr_with(PermissionsConfig::default(), missing.clone());
     assert!(
         mgr.boundary_block_reason(&missing.join("file.txt"))
