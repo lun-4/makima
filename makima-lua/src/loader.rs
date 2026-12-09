@@ -246,14 +246,22 @@ impl Drop for PluginHost {
         self.begin_shutdown();
         let (done_tx, done_rx) = flume::bounded(1);
         std::thread::spawn(move || {
-            let _ = done_tx.send(handle.join().is_err());
+            let _ = done_tx.send(handle.join().err().map(|panic| panic_message(&*panic)));
         });
         match done_rx.recv_timeout(SHUTDOWN_TIMEOUT) {
-            Ok(true) => tracing::warn!("lua thread panicked on shutdown"),
+            Ok(Some(panic)) => tracing::warn!(%panic, "lua thread panicked on shutdown"),
             Err(_) => tracing::warn!("lua thread did not stop within timeout, detaching"),
-            Ok(false) => {}
+            Ok(None) => {}
         }
     }
+}
+
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
 }
 
 impl PluginHost {
@@ -1340,23 +1348,26 @@ impl EventHandle {
         });
     }
 
+    /// Clears {flag} once every restore item queued so far has finished.
     pub fn send_restore_complete(&self, flag: Arc<AtomicBool>) {
-        self.post(Request::RestoreComplete { flag });
+        self.post(Request::RestoreComplete {
+            on_idle: Box::new(move || flag.store(false, Ordering::Relaxed)),
+        });
     }
 
-    /// Blocks until every restore item queued so far has finished; restores
-    /// run as spawned tasks, and the `RestoreComplete` flag flips only once
-    /// the whole batch has landed, making it the batch barrier.
+    /// Blocks until every restore item queued so far has finished.
     #[doc(hidden)]
     pub fn wait_restore_complete_for_test(&self) {
         const DEADLINE: Duration = runtime::RESTORE_ITEM_TIMEOUT.saturating_mul(2);
-        let flag = Arc::new(AtomicBool::new(true));
-        self.send_restore_complete(Arc::clone(&flag));
-        let start = std::time::Instant::now();
-        while flag.load(Ordering::Relaxed) {
-            assert!(start.elapsed() < DEADLINE, "restore batch never completed");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let (idle_tx, idle_rx) = flume::bounded(1);
+        self.post(Request::RestoreComplete {
+            on_idle: Box::new(move || {
+                let _ = idle_tx.send(());
+            }),
+        });
+        idle_rx
+            .recv_timeout(DEADLINE)
+            .expect("restore batch never completed");
     }
 
     pub fn fire_autocmd(&self, event: &str, data: serde_json::Value) {

@@ -74,7 +74,12 @@ impl Drop for Watchdog {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            let _ = thread.join();
+            if let Err(panic) = thread.join() {
+                tracing::warn!(
+                    panic = %crate::loader::panic_message(&*panic),
+                    "lua watchdog thread panicked"
+                );
+            }
         }
     }
 }

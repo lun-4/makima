@@ -13,7 +13,6 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub struct RestoreItem {
@@ -99,16 +98,17 @@ impl RestoreReply {
 #[derive(Default)]
 pub(super) struct RestoreTracker {
     pub(super) inflight: Cell<usize>,
-    pub(super) flags: RefCell<Vec<Arc<AtomicBool>>>,
+    pub(super) idle_waiters: RefCell<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RestoreTracker {
-    /// Flags are global across sessions on purpose: any batch reaching idle
-    /// releases every registered spinner flag.
+    /// Waiters are global across sessions on purpose: any batch reaching
+    /// idle releases every registered waiter.
     pub(super) fn release_if_idle(&self) {
         if self.inflight.get() == 0 {
-            for flag in self.flags.borrow_mut().drain(..) {
-                flag.store(false, Ordering::Relaxed);
+            let waiters = std::mem::take(&mut *self.idle_waiters.borrow_mut());
+            for on_idle in waiters {
+                on_idle();
             }
         }
     }
@@ -118,8 +118,8 @@ impl RestoreTracker {
         self.release_if_idle();
     }
 
-    pub(super) fn complete(&self, flag: Arc<AtomicBool>) {
-        self.flags.borrow_mut().push(flag);
+    pub(super) fn complete(&self, on_idle: Box<dyn FnOnce() + Send>) {
+        self.idle_waiters.borrow_mut().push(on_idle);
         self.release_if_idle();
     }
 

@@ -410,8 +410,9 @@ pub(crate) enum Request {
         item: RestoreItem,
         event_tx: makima_agent::EventSender,
     },
+    /// Runs {on_idle} once every restore item queued before it has finished.
     RestoreComplete {
-        flag: Arc<AtomicBool>,
+        on_idle: Box<dyn FnOnce() + Send>,
     },
     FireAutocmd {
         event: String,
@@ -4331,8 +4332,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::RestoreToolAsync { item, event_tx } => {
                             spawn_restore(&ex, &gate, &restores, &rt, item, event_tx);
                         }
-                        Request::RestoreComplete { flag } => {
-                            restores.complete(flag);
+                        Request::RestoreComplete { on_idle } => {
+                            restores.complete(on_idle);
                         }
                         Request::ClickTool {
                             tool_use_id,
