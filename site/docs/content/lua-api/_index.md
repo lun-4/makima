@@ -8744,12 +8744,46 @@ function TextInput:click(rendered, row, col)
 function Toast.show(text, opts)
 ```
 
+### `require("makima.tool_text")`
+
+```lua
+-- Text the tool plugins share with each other and with the model.
+
+local M = {}
+
+-- Marks a failed tool result wherever the model meets one: a batch child or
+-- a call `code_execution`'s `gather` kept going past.
+M.ERROR_PREFIX = "[ERROR] "
+M.CANCELLED = "cancelled"
+-- The rule under a tool's header.
+M.SEPARATOR = "──────"
+
+-- {text} rendered as Markdown wrapped at {width}, or nil when rendering fails.
+function M.markdown(text, width)
+  local ok, lines = pcall(makima.ui.markdown, text, width)
+  return ok and type(lines) == "table" and lines or nil
+end
+
+-- The Markdown lines of {text}, else {text} as one plain line.
+function M.markdown_or_plain(text, width)
+  local lines = M.markdown(text, width)
+  if not lines or #lines == 0 then
+    return { { { text, "" } } }
+  end
+  return lines
+end
+
+return M
+```
+
 ### `require("makima.tool_view")`
 
 ```lua
 -- The shared truncate/expand body that tool plugins render through.
 --
--- Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
+-- A view that can collapse wires its buf's click to `toggle`; a caller with
+-- its own click targets registers its handler after `new`, which replaces
+-- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
 -- click landed outside it (the header). The handler lives on the buf
 -- itself, so any wrapper of the same buf (a batch child's foreign handle)
 -- reaches the same toggle. Expansion is never stored: the UI records
@@ -8766,6 +8800,10 @@ function ToolView.line_nr_fmt(max_line_nr)
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
 -- max_line_bytes (optional) per-line byte cap applied at render time.
 function ToolView.new(buf, opts)
+
+-- Options for a view sized by the `[tool_output_lines]` setting {key} of
+-- {ctx}, kept from the head. Fields of {extra} win.
+function ToolView.tool_opts(ctx, key, extra)
 function ToolView:set_header(lines)
 function ToolView:clear()
 function ToolView:append(line)
@@ -8774,6 +8812,12 @@ function ToolView:append_text(text)
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
 function ToolView:set_highlight(content, ext)
+
+-- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
+-- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
+-- that highlighted row {i} replaces and the new line, or nil to leave it;
+-- lines past the expansion cap are not kept, so they stay as they are.
+function ToolView:highlight(text, ext, line_for, hl_opts)
 
 -- Content rows on screen, for callers with their own per-row click targets. A
 -- single hidden line is drawn as itself instead of a notice, so it counts as
