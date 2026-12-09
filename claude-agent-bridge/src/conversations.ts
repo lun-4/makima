@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk"
+import { logged, withTimeout } from "./async.ts"
 import { catchUp, continuation, StepTranslator } from "./convert.ts"
 import type { ClaudeBlock, Continuation } from "./convert.ts"
 import { effort, launchKey, sessionOptions } from "./options.ts"
@@ -72,14 +73,6 @@ export function isLoggedIn(probe: Probe): boolean {
 
 function launchHash(request: StepRequest): string {
   return createHash("sha256").update(launchKey(request)).digest("hex")
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms)
-  })
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 // The messages after {record.seen} that Claude has not seen. After an
@@ -286,7 +279,7 @@ export class Conversations {
       this.noteSession(conversation, translator)
       record.interrupted = { tools: [] }
       if (opened.session.running) {
-        await opened.session.interrupt().catch(() => {})
+        await opened.session.interrupt().catch(logged("interrupt claude"))
         opened.pending.clear()
       }
       throw error
@@ -299,7 +292,7 @@ export class Conversations {
         record.interrupted = { tools: record.waiting ?? [] }
         record.waiting = undefined
         if (opened.session.running) {
-          await opened.session.interrupt().catch(() => {})
+          await opened.session.interrupt().catch(logged("interrupt claude"))
           opened.pending.clear()
         }
         await this.save(conversation)

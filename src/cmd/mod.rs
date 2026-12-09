@@ -154,8 +154,6 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             yolo,
             automode,
         }) => {
-            // The subcommand's copies fold into the global flags so every mode
-            // reads them from one place.
             cli.yolo |= yolo;
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;

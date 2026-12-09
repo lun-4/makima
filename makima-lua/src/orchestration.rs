@@ -6,7 +6,7 @@ use crate::runtime::{TaskHandle, active_task_id, lock_cell};
 use crate::session_snapshot::HeadlessObserver;
 use makima_agent::actor::{ConfigChange, ConfigCommit, EffectiveAgentConfig, PreparedTransaction};
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
-use makima_agent::command::command_input;
+use makima_agent::command::{SessionCommandHost, command_input};
 use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket};
 use makima_agent::headless::{
     InteractiveControl, InteractiveControlSender, InteractiveHandle, RootBinding, TurnAdmitter,
@@ -507,6 +507,39 @@ impl BoundHeadless {
         self.events
             .install_orchestration_services(self.orchestration.clone());
         self.observer.install(self.root.target.clone());
+    }
+
+    /// The host {session}'s root commands run through, controlling
+    /// {session_host}.
+    pub fn command_host(
+        &self,
+        session: &SessionHandle,
+        session_host: SessionCommandHost,
+    ) -> PinnedCommandHost {
+        PinnedCommandHost::new(
+            session_host,
+            self.root.clone(),
+            &self.orchestration,
+            session.model_preparer(),
+        )
+    }
+
+    /// Lets plugins run commands on the root through {target}, with their
+    /// outcomes run on {session}.
+    pub fn bind_commands(
+        &self,
+        session: &SessionHandle,
+        registry: &CommandRegistry,
+        target: &TargetHandle,
+    ) {
+        self.orchestration.bind_commands(
+            &self.root.target,
+            command_runner(
+                registry.clone(),
+                target.clone(),
+                headless_session_outcomes(session),
+            ),
+        );
     }
 }
 

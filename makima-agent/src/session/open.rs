@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
@@ -23,7 +22,8 @@ use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
     self, InteractiveControlSender, InteractiveHandle, InteractiveInputSender, InteractiveParams,
-    McpLifecycle, ProviderPreparation, RootBinding, SessionRunnerSettings,
+    McpLifecycle, ProviderPreparation, RootBinding, SESSION_SHUTDOWN_TIMEOUT,
+    SessionRunnerSettings,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournalSnapshot};
 use crate::mcp::McpHandle;
@@ -97,7 +97,6 @@ pub trait FrontendServices {
 pub struct OpenRequest<'a> {
     pub params: InteractiveParams,
     pub durability: Durability<'a>,
-    pub continue_turns: bool,
     pub options: SessionOptionCatalog,
     pub model_options: Vec<Arc<str>>,
     pub prepare: ProviderPreparation,
@@ -236,8 +235,13 @@ impl SessionHandle {
         Ok(())
     }
 
-    pub async fn close(&self, timeout: Duration) -> Result<(), OpenSessionError> {
-        self.manager.suspend(timeout).await;
+    /// The model preparer the session's commands switch models with.
+    pub fn model_preparer(&self) -> ModelPreparer {
+        headless::default_model_preparer(Arc::clone(&self.providers))
+    }
+
+    pub async fn close(&self) -> Result<(), OpenSessionError> {
+        self.manager.suspend(SESSION_SHUTDOWN_TIMEOUT).await;
         self.manager.journal().invalidate_state_access();
         let task = self.task.lock_unpoisoned().take();
         if let Some(task) = task {
@@ -437,7 +441,6 @@ pub async fn prepare(
     let OpenRequest {
         mut params,
         durability,
-        continue_turns,
         options,
         model_options,
         prepare,
@@ -606,8 +609,7 @@ pub async fn prepare(
             manager.set_cwd(params.initial_wd.clone());
             permissions = Some(manager);
         }
-        let candidate =
-            RecoveryCandidate::prepare_with_continuation(stored.clone(), continue_turns)?;
+        let candidate = RecoveryCandidate::prepare(stored.clone())?;
         let state = candidate.session().latest_state()?;
         continuation_count = state
             .scopes

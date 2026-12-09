@@ -1,5 +1,6 @@
 import { query } from "@anthropic-ai/claude-agent-sdk"
 import type { AccountInfo, ModelInfo, Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk"
+import { logged, withTimeout } from "./async.ts"
 import { planUsage } from "./convert.ts"
 import type { ClaudeBlock } from "./convert.ts"
 import type { PlanUsage } from "./protocol.ts"
@@ -193,7 +194,7 @@ export const startSession: StartSession = (options) => {
     stop() {
       stopping ??= (async () => {
         try {
-          if (!ended) await interrupt().catch(() => {})
+          if (!ended) await interrupt().catch(logged("interrupt claude"))
           input.close()
           await pump
         } finally {
@@ -235,10 +236,11 @@ async function idleClaude<T>(options: Options, timeoutMs: number, use: (sdk: Que
   }
   const sdk = query({ prompt: idle(), options: { ...options, persistSession: false } })
   try {
-    const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`claude did not answer within ${timeoutMs / 1000} seconds`)), timeoutMs).unref(),
+    return await withTimeout(
+      sdk.initializationResult().then((init) => use(sdk, init)),
+      timeoutMs,
+      `claude did not answer within ${timeoutMs / 1000} seconds`,
     )
-    return await Promise.race([sdk.initializationResult().then((init) => use(sdk, init)), timeout])
   } finally {
     stop.resolve()
     sdk.close()

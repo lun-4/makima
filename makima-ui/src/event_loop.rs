@@ -55,7 +55,7 @@ use makima_agent::session_defaults;
 use makima_agent::session_options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
-use makima_agent::session_recovery::{OpenModel, continue_all_agents};
+use makima_agent::session_recovery::OpenModel;
 use makima_agent::tools::FileWriteLocks;
 #[cfg(test)]
 use makima_agent::tools::offload::OffloadStore;
@@ -1348,7 +1348,6 @@ impl SpawnCtx {
                     require_matching_cwd: options.expected_cwd.is_some(),
                     skip_startup_if_children_continue: true,
                 },
-                continue_turns: continue_all_agents(),
                 options: self.lua_event_handle.session_option_catalog(),
                 model_options: self.catalog.snapshot(),
                 prepare,

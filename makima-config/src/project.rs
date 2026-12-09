@@ -434,6 +434,31 @@ pub fn policy_grant<'policy>(
     policy.matched_pattern(question.folder.path())
 }
 
+/// Answers {decision}'s unanswered question with a yes when a `trust.paths`
+/// pattern in {policy} matches, recorded through [`apply_answer`] like any
+/// other yes. Returns the decision and the pattern that matched.
+///
+/// `unanswered` and not `question`: a recorded `Never` is a stored decision,
+/// and granting over it would wipe the rejection out of the store.
+pub fn apply_policy(
+    storage: &StateDir,
+    decision: ProjectDecision,
+    policy: &TrustConfig,
+) -> (ProjectDecision, Option<String>) {
+    let Some(pattern) = decision
+        .state
+        .unanswered()
+        .and_then(|question| policy_grant(question, policy))
+        .map(str::to_owned)
+    else {
+        return (decision, None);
+    };
+    (
+        apply_answer(storage, decision, TrustAnswer::Trust),
+        Some(pattern),
+    )
+}
+
 /// Records a permanent no. The counterpart to [`grant`]; "not now" records
 /// nothing and so goes through neither.
 pub fn deny(storage: &StateDir, question: &TrustQuestion) -> Result<(), String> {
