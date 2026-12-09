@@ -3,20 +3,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use makima_domain::RetryPolicy;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::Provider;
-use makima_providers::retry::{RetryPolicy, RetryState};
+use makima_providers::retry::RetryState;
 use makima_providers::{
     ContentBlock, ConversationEnd, ConversationLink, Invocation, InvocationPurpose, Message, Model,
     ProviderEvent, RequestDeliveryTracker, RequestOptions, Role, StreamResponse,
 };
-use makima_storage::id::{MakimaId, SessionRef};
 use serde_json::Value;
 use tracing::warn;
 
 use crate::cancel::CancelToken;
+use crate::tools::canonical_tool_name;
 use crate::{AgentError, AgentEvent, EventSender};
 
-const FUNCTIONS_PREFIX: &str = "functions.";
 const END_CONVERSATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn fresh_id() -> Arc<str> {
@@ -75,13 +76,6 @@ pub fn end_conversation_detached(
         }
     })
     .detach();
-}
-
-/// GPT models sometimes emit `functions.<name>`, a Codex training habit.
-/// Stripped here at the provider boundary so no raw name enters the agent;
-/// the batch plugin mirrors the rule in Lua.
-pub(crate) fn canonical_tool_name(name: &str) -> &str {
-    name.strip_prefix(FUNCTIONS_PREFIX).unwrap_or(name)
 }
 
 fn canonicalize_tool_names(message: &mut Message) {
@@ -401,7 +395,10 @@ mod tests {
         smol::block_on(async {
             const DELTAS: [&str; 3] = ["first", "second", "third"];
             const EXPECTED: &str = "firstsecondthird";
-            let ticket = crate::TurnTicket::new(crate::TurnId::generate(), std::sync::Arc::new(()));
+            let ticket = crate::TurnTicket::new(
+                crate::TurnId::generate(),
+                crate::actor::ActorIdentity::default(),
+            );
             let (event_tx, event_rx) = flume::bounded(1);
             if full {
                 event_tx
@@ -539,7 +536,10 @@ mod tests {
             const PRIOR: &str = "prior message";
             const EXPECTED: &str = "accepted response";
             let provider = CapturedProvider::default();
-            let ticket = crate::TurnTicket::new(crate::TurnId::generate(), std::sync::Arc::new(()));
+            let ticket = crate::TurnTicket::new(
+                crate::TurnId::generate(),
+                crate::actor::ActorIdentity::default(),
+            );
             let (tx, _rx) = flume::unbounded();
             let sender = EventSender::new(tx).with_output(ticket.output());
             sender

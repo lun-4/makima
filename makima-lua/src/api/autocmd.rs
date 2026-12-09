@@ -9,8 +9,9 @@ use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, Result as LuaResult, Table, UserData, UserDataRef, Value};
 
 use crate::agent_autocmd::AGENT_CLOSED_EVENT;
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, lookup_agent};
+use crate::api::registry::PluginRegistry;
 use crate::api::util::dispatch::MAX_HOOK_DEPTH;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{self, TrustedTarget};
@@ -159,10 +160,6 @@ impl AutocmdStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
-        self.retain(|e| e.plugin.as_ref() != plugin);
-    }
-
     fn revoke(&mut self, revoked: impl Fn(&AutocmdEntry) -> bool) {
         self.retain(|entry| {
             let keep = !revoked(entry);
@@ -189,6 +186,14 @@ impl AutocmdStore {
                     .filter(|entry| entry.plugin.as_ref() == plugin),
             );
         }
+    }
+}
+
+impl PluginRegistry for AutocmdStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.retain(|e| e.plugin.as_ref() != plugin);
     }
 }
 
@@ -413,7 +418,7 @@ fn create_autocmd(
     opts: Table,
 ) -> LuaResult<Pair<u64>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let events = parse_string_or_seq(event, "event")?;
@@ -537,8 +542,7 @@ mod tests {
     use super::*;
     use crate::api::util::command::UiAction;
     use crate::orchestration::OrchestrationServices;
-    use crate::runtime::block_on_or_fail;
-    use crate::test_support::spawn_host_for_tests;
+    use crate::test_support::{HANG_GUARD, block_on_bounded, spawn_host_for_tests};
     use makima_agent::actor::EffectiveAgentConfig;
     use makima_agent::agent::RunSettings;
     use makima_agent::manager::ResidentAgent;
@@ -547,7 +551,7 @@ mod tests {
     use makima_agent::tools::test_support::stub_ctx;
     use makima_agent::{ActorBackend, AgentMode, ManagerError};
     use makima_commands::CommandInvocation;
-    use std::{path::PathBuf, time::Duration};
+    use std::path::PathBuf;
     use test_case::test_case;
 
     const PLUGIN: &str = "owner";
@@ -556,8 +560,6 @@ mod tests {
     const CALLBACK_GATE: &str = "/callback-gate";
     const STALE_REJECTED: &str = "stale callback rejected";
     const FRESH_CLOSED: &str = "fresh callback closed replacement";
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct CallbackTarget(TrustedTarget);
 
@@ -578,7 +580,7 @@ mod tests {
 
     #[test_case(EVENT; "turn_end")]
     fn queued_callback_cannot_close_replacement_but_fresh_invocation_can(event: &str) {
-        block_on_or_fail(async {
+        block_on_bounded(async {
             let template = stub_ctx(&AgentMode::Build);
             let config = EffectiveAgentConfig::new(
                 RunSettings {
@@ -644,7 +646,7 @@ mod tests {
                 target,
                 path,
                 reply_tx: release,
-            } = actions.recv_timeout(CALLBACK_TIMEOUT).unwrap()
+            } = actions.recv_timeout(HANG_GUARD).unwrap()
             else {
                 panic!("callback did not reach its suspension gate");
             };
@@ -667,7 +669,7 @@ mod tests {
             let before = manager.journal().checkpoint_snapshot().unwrap();
             release.send(0).unwrap();
             assert!(matches!(
-                actions.recv_timeout(CALLBACK_TIMEOUT).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == STALE_REJECTED
             ));
             replacement.validate_live().unwrap();
@@ -679,17 +681,11 @@ mod tests {
 
             events.fire_agent_autocmd(event, agent.clone(), serde_json::json!({ "fresh": true }));
             assert!(matches!(
-                actions.recv_timeout(CALLBACK_TIMEOUT).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == FRESH_CLOSED
             ));
             assert!(!manager.is_live(agent.id()));
-            assert!(
-                manager
-                    .shutdown(CALLBACK_TIMEOUT)
-                    .await
-                    .timed_out
-                    .is_empty()
-            );
+            assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         });
     }
 

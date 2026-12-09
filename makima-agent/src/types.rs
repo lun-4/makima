@@ -1,5 +1,6 @@
 use makima_domain::LockExt;
 use std::any::Any;
+use std::env;
 #[cfg(test)]
 use std::fmt;
 use std::fmt::Write;
@@ -8,18 +9,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use event_listener::Event;
-use flume::{Receiver, Sender};
+use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::Post;
+use makima_domain::add_cost;
+pub use makima_domain::id::{AgentId, TurnId};
 use makima_providers::{
     AgentError, ContentBlock, ImageSource, Message, RetryKind, Role, StopReason, TokenUsage,
-    add_cost,
 };
-pub use makima_storage::id::{AgentId, TurnId};
 use makima_storage::session_state::MeasuredTip;
 use serde::{Deserialize, Serialize};
 use strum::Display;
+use tracing::warn;
 
+use crate::paths::relative_path;
 use crate::session::AnswerKey;
 
 pub const NO_FILES_FOUND: &str = "No files found";
@@ -209,6 +212,15 @@ fn lines_remaining_after(total: usize, start_line: usize, shown: usize) -> usize
     total.saturating_sub(end)
 }
 
+/// A diff path as the person running makima reads it: relative to the
+/// directory the process runs in, which the frontend shares.
+fn display_path(path: &str) -> String {
+    match env::current_dir() {
+        Ok(cwd) => relative_path(path, &cwd),
+        Err(_) => path.to_owned(),
+    }
+}
+
 impl ToolOutput {
     /// Short header suffix summarizing the output, e.g. `12 lines`.
     /// The UI uses it on tool completion, and `makima.agent.call_tool` falls
@@ -372,12 +384,7 @@ impl ToolOutput {
                 before,
                 after,
                 summary,
-            } => crate::diff::unified_text(
-                before,
-                after,
-                summary,
-                &crate::tools::relative_path(path),
-            ),
+            } => crate::diff::unified_text(before, after, summary, &display_path(path)),
             Self::TodoList(items) => {
                 if items.is_empty() {
                     return "No todos.".into();
@@ -1452,14 +1459,16 @@ impl EventSender {
         self.tx.try_send(envelope).map_err(|_| AgentError::Channel)
     }
 
+    /// A gone receiver is nobody listening; a full channel loses the event,
+    /// which is logged.
     pub fn try_send(&self, event: impl Into<AgentEvent>) {
         let event = event.into();
         self.capture(&event);
-        let _ = self.tx.try_send(Envelope {
+        warn_if_full(self.tx.try_send(Envelope {
             event,
             subagent: None,
             identity: self.identity,
-        });
+        }));
     }
 
     pub fn identity(&self) -> Option<ActorWorkIdentity> {
@@ -1534,11 +1543,17 @@ impl EventStreamGuard {
 
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(Envelope {
+        warn_if_full(self.tx.try_send(Envelope {
             event: AgentEvent::StreamClosed,
             subagent: None,
             identity: None,
-        });
+        }));
+    }
+}
+
+fn warn_if_full(sent: Result<(), TrySendError<Envelope>>) {
+    if let Err(TrySendError::Full(envelope)) = sent {
+        warn!(identity = ?envelope.identity, "event channel full, event dropped");
     }
 }
 
@@ -1582,7 +1597,7 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makima_storage::id::MakimaIdParseError;
+    use makima_domain::id::MakimaIdParseError;
     use std::str::FromStr;
     use test_case::test_case;
 
@@ -1606,7 +1621,8 @@ mod tests {
         const FAILED: &str = "discarded";
         const SECOND: &str = "second";
         const EXPECTED: &str = SECOND;
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, rx) = flume::unbounded();
         drop(rx);
         let sender = EventSender::new(tx).with_output(ticket.output());
@@ -1653,7 +1669,8 @@ mod tests {
     #[test_case(true; "disconnected_channel")]
     fn output_capture_preserves_channel_errors_in_derived_senders(disconnected: bool) {
         const TEXT: &str = "captured despite channel failure";
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, rx) = flume::bounded(1);
         let sender = EventSender::new(tx).with_output(ticket.output());
         if disconnected {
@@ -1683,7 +1700,8 @@ mod tests {
     #[test]
     fn relayed_envelopes_do_not_contaminate_turn_output() {
         const RELAYED: &str = "relayed child text";
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, _rx) = flume::unbounded();
         let sender = EventSender::new(tx).with_output(ticket.output());
         sender

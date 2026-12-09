@@ -1,6 +1,7 @@
 //! Focused actor pending-message presentation.
 
 use crate::theme;
+use makima_agent::SubmissionPresentation;
 use makima_agent::actor::{
     AgentActorHandle, PendingQueueEntry, SubmissionId, TurnAdmissionOptions, TurnOrigin,
     TurnProvenance,
@@ -14,11 +15,12 @@ use std::sync::Arc;
 
 use super::{Action, App, Status};
 
-#[cfg(test)]
-use crate::agent::shared_queue::QueueItem;
 use crate::agent::shared_queue::{QueueSender, visible_pending};
 use crate::components::input::Submission;
 use crate::components::queue_panel::QueueEntry;
+
+#[cfg(test)]
+mod test_support;
 
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
 
@@ -123,11 +125,6 @@ impl MessageQueue {
         self.target.as_ref().map_or(Vec::new(), visible_pending)
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.entries().len()
     }
@@ -147,34 +144,14 @@ impl MessageQueue {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn clear_root_user_work(&mut self) {
-        if let Some(ref shared) = self.shared {
-            shared.clear_user_work();
-        }
-        self.unfocus_root();
-    }
-
     pub(crate) fn unfocus_root(&mut self) {
         if !self.child_selected {
             self.unfocus();
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn root_actor(&self) -> Option<&AgentActorHandle> {
-        self.shared.as_ref().map(QueueSender::actor)
-    }
-
     pub(crate) fn root_config(&self) -> Option<Arc<EffectiveAgentConfig>> {
         self.shared.as_ref()?.effective_config()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn root_text_messages(&self) -> Vec<String> {
-        self.shared
-            .as_ref()
-            .map_or(Vec::new(), QueueSender::text_messages)
     }
 
     pub(crate) fn focus(&self) -> Option<usize> {
@@ -228,11 +205,6 @@ impl MessageQueue {
 
     pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
         self.entries().into_iter().map(panel_entry).collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn text_messages(&self) -> Vec<String> {
-        crate::agent::shared_queue::pending_texts(self.entries())
     }
 
     pub(crate) fn set_focus_at(&mut self, index: usize) {
@@ -335,23 +307,26 @@ impl App {
         let reserved = starting.then(|| actor.reserve_presentation(self.run_id));
         let images = input.images.clone();
         let options = TurnAdmissionOptions {
+            when: if display.is_some() {
+                SubmitWhen::Join
+            } else {
+                SubmitWhen::Queue
+            },
             provenance: TurnProvenance {
                 origin: TurnOrigin::User,
                 ..Default::default()
             },
-            already_displayed: starting && display.is_some(),
-            displayed_presentation: reserved,
+            presentation: SubmissionPresentation {
+                id: reserved,
+                already_displayed: starting && display.is_some(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (_, presentation) = target
             .submit(
                 input,
                 SubmitOptions {
-                    when: if display.is_some() {
-                        SubmitWhen::Join
-                    } else {
-                        SubmitWhen::Queue
-                    },
                     admission: options,
                     ..Default::default()
                 },
@@ -364,23 +339,6 @@ impl App {
             }
         }
         Ok(starting)
-    }
-
-    /// Deferred path: the agent is busy, so park the message and let
-    /// `QueueItemConsumed` draw it once the agent picks it up. Returns
-    /// false when there is no shared queue, meaning the message was dropped.
-    #[cfg(test)]
-    pub(super) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let Some(ref shared) = self.queue.shared else {
-            return false;
-        };
-        let input = self.build_agent_input(&msg);
-        shared
-            .try_push(QueueItem {
-                input,
-                displayed: None,
-            })
-            .is_ok()
     }
 
     pub(crate) fn start_mailbox_run(

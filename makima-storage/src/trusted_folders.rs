@@ -7,12 +7,12 @@ use crate::lock::{Lock, LockError};
 use crate::paths::{canonicalize_clean, normalize_path};
 use crate::{StateDir, StorageError, atomic_write};
 
-const DOCUMENT_FILE: &str = "trusted-folders.json";
+pub const DOCUMENT_FILE: &str = "trusted-folders.json";
 /// The store holds no compatibility with older formats, so the way out of an
 /// unreadable one is to start over.
 const RESET_HINT: &str = "delete the file and makima asks about each folder again";
 const DOCUMENT_VERSION: u32 = 2;
-const LOCK_FILE: &str = "trusted-folders.lock";
+pub const LOCK_FILE: &str = "trusted-folders.lock";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CanonicalFolder {
@@ -337,7 +337,9 @@ impl TrustedFolders {
         match Lock::acquire(&self.lock_path) {
             Ok(lock) => Ok(lock),
             Err(LockError::Held { path }) => Err(TrustedFoldersError::Locked { path }),
-            Err(LockError::Io { path, source }) => Err(TrustedFoldersError::Io { path, source }),
+            Err(LockError::Io { path, source } | LockError::Unsupported { path, source }) => {
+                Err(TrustedFoldersError::Io { path, source })
+            }
         }
     }
 

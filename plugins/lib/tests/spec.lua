@@ -15,14 +15,19 @@ local function eq(actual, expected, msg)
   end
 end
 
--- Mock buf that records set_lines calls
+-- Mock buf that keeps the last rendered lines and the click handler.
 local function mock_buf()
-  local b = { lines = nil, call_count = 0 }
+  local b = { lines = nil }
   function b:set_lines(lines)
     self.lines = lines
-    self.call_count = self.call_count + 1
   end
-  function b:on() end
+  function b:on(event, handler)
+    assert(event == "click")
+    self.on_click = handler
+  end
+  function b:click()
+    self.on_click({ row = 1 })
+  end
   return b
 end
 
@@ -255,7 +260,6 @@ case("tool_view_ring_wraparound", function()
   for i = 1, 10 do
     view:append("line" .. i)
   end
-  eq(view.skipped, 7)
   eq(buf.lines[1][1][1], "... (7 lines) (click to expand)")
   eq(buf.lines[2], "line8")
   eq(buf.lines[3], "line9")
@@ -268,9 +272,8 @@ case("tool_view_finish_flushes_head_skipped", function()
   for i = 1, 5 do
     view:append("line" .. i)
   end
-  local count_before = buf.call_count
+  eq(#buf.lines, 2, "the notice waits for finish")
   view:finish()
-  assert(buf.call_count > count_before, "finish should flush when head has skipped lines")
   eq(buf.lines[3][1][1], "... (3 lines) (click to expand)")
 end)
 
@@ -281,7 +284,7 @@ case("tool_view_no_truncation_within_limit", function()
     view:append("line" .. i)
   end
   eq(#buf.lines, 5)
-  eq(view.skipped, 0)
+  eq(buf.lines[5], "line5")
 end)
 
 case("tool_view_toggle_expands_all_lines", function()
@@ -291,7 +294,7 @@ case("tool_view_toggle_expands_all_lines", function()
     view:append("line" .. i)
   end
   eq(#buf.lines, 4) -- 3 visible + hidden notice
-  view:toggle()
+  buf:click()
   eq(#buf.lines, 10) -- 10 data lines
   eq(buf.lines[1], "line1")
   eq(buf.lines[10], "line10")
@@ -303,8 +306,8 @@ case("tool_view_toggle_twice_collapses_back", function()
   for i = 1, 10 do
     view:append("line" .. i)
   end
-  view:toggle()
-  view:toggle()
+  buf:click()
+  buf:click()
   eq(#buf.lines, 4)
   eq(buf.lines[1][1][1], "... (7 lines) (click to expand)")
   eq(buf.lines[2], "line8")
@@ -330,7 +333,6 @@ case("tool_view_expand_cap_overflow_shows_omitted", function()
   for i = 1, cap + 5 do
     view:append("line" .. i)
   end
-  eq(view.all_skipped, 5)
   view:toggle()
   eq(buf.lines[1], "line1")
   eq(buf.lines[cap], "line" .. cap)
@@ -358,12 +360,13 @@ case("tool_view_clear_resets_data_but_keeps_expanded", function()
     view:append("line" .. i)
   end
   view:toggle()
-  eq(view.expanded, true)
   view:clear()
-  eq(#view.all_lines, 0)
-  eq(view.all_skipped, 0)
-  eq(view.ring_count, 0)
-  eq(view.skipped, 0)
+  eq(#buf.lines, 0)
+  for i = 1, 5 do
+    view:append("again" .. i)
+  end
+  eq(#buf.lines, 5, "the view stays expanded")
+  eq(buf.lines[1], "again1")
 end)
 
 case("tool_view_header_preserved_after_toggle", function()
@@ -378,6 +381,25 @@ case("tool_view_header_preserved_after_toggle", function()
   eq(buf.lines[2][1][1], "---")
   eq(buf.lines[3], "line1")
   eq(buf.lines[12], "line10")
+end)
+
+case("tool_view_uncapped_leaves_click_to_its_caller", function()
+  local buf = mock_buf()
+  ToolView.new(buf, { max_lines = math.huge, keep = "head" })
+  eq(buf.on_click, nil)
+end)
+
+case("tool_view_tool_opts_reads_the_tool_line_setting", function()
+  local ctx = {
+    tool_output_lines = function()
+      return { grep = 4 }
+    end,
+  }
+  local opts = ToolView.tool_opts(ctx, "grep", { max_line_bytes = 9 })
+  eq(opts.max_lines, 4)
+  eq(opts.keep, "head")
+  eq(opts.max_line_bytes, 9)
+  eq(ToolView.tool_opts(nil, "grep").max_lines, nil, "no ctx leaves the view default")
 end)
 
 case("tool_view_no_truncate_single_line", function()
@@ -404,7 +426,7 @@ case("tool_view_append_after_toggle_still_works", function()
   end
   view:toggle()
   view:append("line6")
-  eq(view.all_lines[6], "line6")
+  eq(buf.lines[6], "line6")
 end)
 
 case("tool_view_max_line_bytes_truncates_string_line", function()
@@ -1303,7 +1325,7 @@ case("set_highlight_number_width_scales", function()
   local content = table.concat(lines, "\n")
   local ok = view:set_highlight(content, "txt")
   eq(ok, true)
-  eq(view.ring_count, 100)
+  eq(#buf.lines, 100)
   local first_nr = buf.lines[1][1][1]
   local last_nr = buf.lines[100][1][1]
   eq(first_nr, "  1 ", "3-digit width for 100 lines, right-aligned")
@@ -1325,13 +1347,11 @@ case("set_highlight_toggle_keeps_lines_and_collapses_back", function()
   eq(view:set_highlight("a\nb\nc\nd\ne", "txt"), true)
 
   view:toggle()
-  eq(view.expanded, true)
   eq(#buf.lines, 5, "expanded renders every line")
   eq(buf.lines[1][2][1], "a")
   eq(buf.lines[5][2][1], "e")
 
   view:toggle()
-  eq(view.expanded, false)
   eq(buf.lines[3][2][1], "c", "collapsed shows the head window")
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
 end)

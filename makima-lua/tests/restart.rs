@@ -1,5 +1,6 @@
 mod common;
 
+use makima_lua::test_support::PluginHostTestExt;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -11,27 +12,28 @@ use makima_agent::{
     manager::{AgentIncarnation, ReactivationError},
     mcp::{TOOL_SEARCH_TOOL_NAME, test_support::stub_session_with_result},
     permissions::{PermissionCheck, PermissionSnapshot},
-    session_coordinator::SessionCoordinatorHandle,
+    session::coordinator::SessionCoordinatorHandle,
     tools::ToolContext,
 };
 use makima_commands::CommandInvocation;
 use makima_config::ToolKey;
+use makima_domain::id::SessionRef;
+use makima_lua::test_support::bounded;
 use makima_lua::{
     orchestration::{AgentOrchestration, OrchestrationServices, TrustedTarget},
     test_support::{InMemoryFs, run_command},
 };
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, PreparedProvider,
-    ProviderBackend, ProviderEvent, ProviderRegistry, RegisteredProvider, RequestDelivery,
-    RequestOptions, StreamResponse, ThinkingConfig,
+    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelTiers,
+    PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, RegisteredProvider,
+    RequestDelivery, RequestOptions, StreamResponse, ThinkingConfig,
     login::{AuthSpec, AuthStatus, InteractionService},
     provider::{BoxFuture, Provider},
 };
 use makima_storage::session_state::{SessionStateView, StoredAgentLifecycle};
 use makima_storage::{
-    StateDir,
-    id::SessionRef,
-    sessions::{SESSIONS_DIR, StoredEffect, StoredMode, StoredRule},
+    StateDir, sessions::SESSIONS_DIR, sessions::StoredEffect, sessions::StoredMode,
+    sessions::StoredRule,
 };
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -540,7 +542,7 @@ fn command(host: &RestartHost, input: Value) {
         Some(host.root.clone()),
     );
     assert_eq!(
-        smol::block_on(common::bounded(finished.recv_async())).unwrap(),
+        smol::block_on(bounded(finished.recv_async())).unwrap(),
         Ok(())
     );
 }
@@ -564,7 +566,7 @@ fn reject_without_mutation(
         .cwd
         .join(SESSIONS_DIR)
         .join(format!("{}.jsonl", host.session.id));
-    smol::block_on(common::bounded(host.manager.journal().flush())).unwrap();
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     let published = std::fs::read(&disk).unwrap();
     let ids = saved(host, path);
     let id = ids["agent_id"].as_str().unwrap().parse().unwrap();
@@ -576,7 +578,7 @@ fn reject_without_mutation(
         json!({ "action": "reject", "path": path, "error": error, "closed": closed }),
     );
     assert_eq!(provider.request_count(), requests);
-    smol::block_on(common::bounded(host.manager.journal().flush())).unwrap();
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     assert!(
         std::fs::read(disk).unwrap() == published,
         "rejected operation changed the durable session log"
@@ -679,28 +681,31 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
         Ok(vec![ModelInfo::id_only(format!("{model_id}-other"))])
     }));
     let calls = Arc::new(Mutex::new(0));
-    let registry = Arc::new(ProviderRegistry::new(if failure == "removed_provider" {
-        Vec::new()
-    } else {
-        vec![RegisteredProvider {
-            id: provider_id.into(),
-            display_name: provider_id.into(),
-            models: Vec::new(),
-            backend: Arc::new(DiscoveredModels {
-                models: Arc::clone(&models),
-                calls: Arc::clone(&calls),
-                discovery_gate: None,
-            }),
-            auth: AuthSpec::default(),
-            docs: None,
-        }]
-    }));
+    let registry = Arc::new(ProviderRegistry::new(
+        if failure == "removed_provider" {
+            Vec::new()
+        } else {
+            vec![RegisteredProvider {
+                id: provider_id.into(),
+                display_name: provider_id.into(),
+                models: Vec::new(),
+                backend: Arc::new(DiscoveredModels {
+                    models: Arc::clone(&models),
+                    calls: Arc::clone(&calls),
+                    discovery_gate: None,
+                }),
+                auth: AuthSpec::default(),
+                docs: None,
+            }]
+        },
+        ModelTiers::default(),
+    ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
     let disk = dir
         .path()
         .join(SESSIONS_DIR)
         .join(format!("{}.jsonl", host.session.id));
-    smol::block_on(common::bounded(host.manager.journal().flush())).unwrap();
+    smol::block_on(bounded(host.manager.journal().flush())).unwrap();
     let before = std::fs::read(&disk).unwrap();
     let unavailable = if error == MODEL_UNAVAILABLE {
         format!("{error}: {model_spec}")
@@ -747,22 +752,25 @@ fn restart_reactivation_uses_cached_model_without_discovery(discovery_fails: boo
     );
     let (provider_id, model_id) = Model::parse_spec(CHILD_MODEL).unwrap();
     let calls = Arc::new(Mutex::new(0));
-    let registry = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: provider_id.into(),
-        display_name: provider_id.into(),
-        models: vec![ModelInfo::id_only(model_id.into())],
-        backend: Arc::new(DiscoveredModels {
-            models: Arc::new(Mutex::new(if discovery_fails {
-                Err(DISCOVERY_ERROR.into())
-            } else {
-                Ok(Vec::new())
-            })),
-            calls: Arc::clone(&calls),
-            discovery_gate: None,
-        }),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]));
+    let registry = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: provider_id.into(),
+            display_name: provider_id.into(),
+            models: vec![ModelInfo::id_only(model_id.into())],
+            backend: Arc::new(DiscoveredModels {
+                models: Arc::new(Mutex::new(if discovery_fails {
+                    Err(DISCOVERY_ERROR.into())
+                } else {
+                    Ok(Vec::new())
+                })),
+                calls: Arc::clone(&calls),
+                discovery_gate: None,
+            }),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
     command(
         &host,
@@ -821,7 +829,7 @@ fn wake_restored_child_without_focus(register_first: bool) {
     events.clear_orchestration_services();
     host.host.wait_for_worker_barrier_for_test();
     assert_eq!(
-        smol::block_on(common::bounded(child.wake())),
+        smol::block_on(bounded(child.wake())),
         Err(WakeError::ReactivatorUnavailable(child_id)),
     );
 
@@ -836,7 +844,7 @@ fn wake_restored_child_without_focus(register_first: bool) {
     }
     assert!(services.resolve_target(None).unwrap().is_none());
 
-    smol::block_on(common::bounded(child.wake())).unwrap();
+    smol::block_on(bounded(child.wake())).unwrap();
     assert!(child.is_live());
     assert_eq!(provider.request_count(), 1);
     let view = host.manager.journal().snapshot().fold().unwrap();
@@ -1172,10 +1180,7 @@ fn post_spawn_options_and_root_cwd_survive_restart_without_retargeting_child() {
         json!({ "action": "check_config", "path": path, "transient": SAVED_OPTION_VALUE }),
     );
     let coordinator = SessionCoordinatorHandle::resolve(host.session.id).unwrap();
-    smol::block_on(common::bounded(
-        coordinator.change_directory(cwd.path().into()),
-    ))
-    .unwrap();
+    smol::block_on(bounded(coordinator.change_directory(cwd.path().into()))).unwrap();
     let child_id = saved(&host, &path)["agent_id"]
         .as_str()
         .unwrap()
@@ -1284,7 +1289,7 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     let session_id = host.session.id;
     let root_id = host.root.target.id();
     let coordinator = SessionCoordinatorHandle::resolve(session_id).unwrap();
-    smol::block_on(common::bounded(
+    smol::block_on(bounded(
         coordinator.persist_history(host.history.load_full().as_ref().clone()),
     ))
     .unwrap();
@@ -1669,18 +1674,21 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
     let (release, released) = flume::bounded(1);
     let calls = Arc::new(Mutex::new(0));
     let (provider_id, model_id) = Model::parse_spec(CHILD_MODEL).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: provider_id.into(),
-        display_name: provider_id.into(),
-        models: Vec::new(),
-        backend: Arc::new(DiscoveredModels {
-            models: Arc::new(Mutex::new(Ok(vec![ModelInfo::id_only(model_id.into())]))),
-            calls: Arc::clone(&calls),
-            discovery_gate: Some((entered, released)),
-        }),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]));
+    let registry = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: provider_id.into(),
+            display_name: provider_id.into(),
+            models: Vec::new(),
+            backend: Arc::new(DiscoveredModels {
+                models: Arc::new(Mutex::new(Ok(vec![ModelInfo::id_only(model_id.into())]))),
+                calls: Arc::clone(&calls),
+                discovery_gate: Some((entered, released)),
+            }),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
     assert!(!host.manager.is_live(child_id));
     let finished = run_command(
@@ -1692,13 +1700,13 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
         0,
         Some(host.root.clone()),
     );
-    smol::block_on(common::bounded(discovery.recv_async())).unwrap();
+    smol::block_on(bounded(discovery.recv_async())).unwrap();
     host.host.wait_for_worker_barrier_for_test();
     assert_eq!(*calls.lock().unwrap(), 1);
     assert_eq!(provider.request_count(), 1);
     release.send(()).unwrap();
     assert_eq!(
-        smol::block_on(common::bounded(finished.recv_async())).unwrap(),
+        smol::block_on(bounded(finished.recv_async())).unwrap(),
         Ok(())
     );
     assert_eq!(*calls.lock().unwrap(), 1);
@@ -1711,14 +1719,14 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
         .latest_ticket()
         .unwrap()
         .turn_id();
-    smol::block_on(common::bounded(
+    smol::block_on(bounded(
         host.manager
             .journal()
             .wait_terminal_conversion(child_id, latest_turn),
     ))
     .unwrap();
     let coordinator = SessionCoordinatorHandle::resolve(host.session.id).unwrap();
-    smol::block_on(common::bounded(
+    smol::block_on(bounded(
         coordinator.persist_history(host.history.load_full().as_ref().clone()),
     ))
     .unwrap();

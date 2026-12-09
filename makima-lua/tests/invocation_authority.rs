@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
 use makima_commands::ResolutionError;
-use makima_lua::agent_errors::ORCHESTRATION_CONTEXT_EXPIRED;
+use makima_lua::agent_errors::AgentApiError;
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::spawn_host;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::{PluginHost, UiAction};
 use test_case::test_case;
@@ -17,22 +19,13 @@ const PUBLISHED: &str = "/invocation_published";
 const READY: &str = "invocation parked";
 
 fn host(registry: Arc<ToolRegistry>) -> PluginHost {
-    PluginHost::with_session_provider_preparer(
-        registry,
-        Default::default(),
-        true,
-        Arc::new(InMemoryFs::new()),
-        None,
-        None,
-        makima_lua::ui_sink::HostUi::Frontend,
-    )
-    .unwrap()
+    spawn_host(registry, Arc::new(InMemoryFs::new()), None, None)
 }
 
 #[test_case(true; "accepted_reload_revokes_effects")]
 #[test_case(false; "rejected_reload_preserves_effects")]
 fn suspended_command_effects_use_captured_owner(accepted: bool) {
-    let host = host(Arc::clone(ToolRegistry::global_arc()));
+    let host = host(Arc::clone(ToolRegistry::global()));
     host.load_source(
         CONTROLLER,
         r#"
@@ -83,11 +76,11 @@ fn suspended_command_effects_use_captured_owner(accepted: bool) {
             end,
         })
         "#
-        .replace("expected_error", &format!("{ORCHESTRATION_CONTEXT_EXPIRED:?}"))
+        .replace("expected_error", &format!("{:?}", AgentApiError::OrchestrationContextExpired.message()))
         .as_str(),
     )
     .unwrap();
-    smol::block_on(common::bounded(async {
+    smol::block_on(bounded(async {
         let parked = run_command(&host.command_registry(), PARK, 0, None);
         assert!(
             matches!(host.ui_action_rx().recv_async().await.unwrap(), UiAction::Flash(text) if text == READY)

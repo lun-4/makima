@@ -20,11 +20,11 @@ use makima_agent::{
     ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::{ToolKey, ToolOutputLines, UiConfig};
+use makima_domain::id::MakimaId;
 use makima_lua::WinView;
 use makima_providers::{
     ContentBlock, ImageSource, Message, ObservationSource, Role, format_tokens,
 };
-use makima_storage::id::MakimaId;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -386,7 +386,7 @@ impl Chat {
         self.messages_panel.take_splash_event()
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
         self.messages_panel.splash_frame()
     }
@@ -396,12 +396,12 @@ impl Chat {
         self.messages_panel.set_splash_frame(frame);
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_pull_suppressed(&self) -> bool {
         self.messages_panel.splash_pull_suppressed()
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_shown_flag(&self) -> bool {
         self.messages_panel.splash_shown_flag()
     }
@@ -440,10 +440,6 @@ impl Chat {
 
     pub fn scroll_to_line(&mut self, line: u16) {
         self.messages_panel.scroll_to_line(line);
-    }
-
-    pub fn segment_heights(&self) -> Vec<u16> {
-        self.messages_panel.segment_heights()
     }
 
     pub fn segment_search_texts(&self) -> Vec<String> {
@@ -584,10 +580,6 @@ impl Chat {
             annotation: None,
             written_path: None,
         });
-    }
-
-    pub fn fail_in_progress_with_message(&mut self, message: String) {
-        self.messages_panel.fail_in_progress_with_message(message);
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
@@ -745,6 +737,7 @@ impl Chat {
 }
 
 /// {posts} must all belong to the chat {messages} come from.
+#[cfg(test)]
 pub fn history_to_display(
     messages: &[Message],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
@@ -809,7 +802,7 @@ pub(crate) fn history_to_display_with_notes(
                 turn += 1;
                 // An empty `display_text` marks a message the transcript never
                 // shows, so its attachments must not sneak in either.
-                if msg.display_text.as_deref() == Some("") {
+                if msg.is_synthetic() {
                     continue;
                 }
                 let images = user_images(msg);
@@ -1149,6 +1142,7 @@ mod tests {
         AgentEvent, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use makima_config::UiConfig;
+    use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 

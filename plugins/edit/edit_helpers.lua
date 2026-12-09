@@ -1,3 +1,5 @@
+local text_lines = require("makima.lines")
+
 local M = {}
 
 local LF = "\n"
@@ -28,11 +30,8 @@ function M.preserve_line_endings(content, transform)
   return (result:gsub(CRLF, LF):gsub(LF, ending))
 end
 
-local function split_lines(s)
-  if s:sub(-1) == "\n" then
-    s = s:sub(1, -2)
-  end
-  return makima.split(s, "\n")
+local function split_lines(text)
+  return text_lines.of(text, { empty_line = true })
 end
 
 function M.replace_lines(content, start_line, end_line, new_string)

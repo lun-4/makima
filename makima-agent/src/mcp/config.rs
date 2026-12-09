@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,9 +9,9 @@ use toml_edit::DocumentMut;
 
 use super::error::McpError;
 use crate::tools::is_builtin_tool;
+use makima_config::locations::{MCP_FILE, existing_global_file};
 use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 
-const MCP_CONFIG_FILE: &str = "mcp.toml";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
 
@@ -368,7 +369,7 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
 pub fn load_config(cwd: &Path, project_config: ProjectConfig) -> (McpConfig, McpConfigErrors) {
     load_config_inner(
         cwd,
-        makima_storage::paths::find_config_path(MCP_CONFIG_FILE).as_deref(),
+        existing_global_file(MCP_FILE).as_deref(),
         project_config,
     )
 }
@@ -395,7 +396,16 @@ pub fn persist_enabled(
     server_name: &str,
     enabled: bool,
 ) -> Result<(), McpError> {
-    let content = fs::read_to_string(config_path).unwrap_or_default();
+    let content = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(McpError::Config(format!(
+                "cannot read {}: {error}",
+                config_path.display()
+            )));
+        }
+    };
     let mut doc: DocumentMut = content
         .parse()
         .map_err(|e| McpError::Config(format!("failed to parse {}: {e}", config_path.display())))?;
@@ -692,7 +702,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
         let global_dir = dir.path().join("global");
         fs::create_dir_all(&global_dir).unwrap();
         fs::write(
-            global_dir.join("mcp.toml"),
+            global_dir.join(MCP_FILE),
             r#"[mcp.srv]
 command = ["global"]
 timeout = 5000
@@ -702,10 +712,10 @@ timeout = 5000
 
         let project_dir = dir.path().join("project");
         fs::create_dir_all(&project_dir).unwrap();
-        let project_makima_dir = project_dir.join(".makima");
+        let project_makima_dir = project_dir.join(makima_config::PROJECT_DIR);
         fs::create_dir_all(&project_makima_dir).unwrap();
         fs::write(
-            project_makima_dir.join("mcp.toml"),
+            project_makima_dir.join(MCP_FILE),
             r#"[mcp.srv]
 command = ["project"]
 "#,
@@ -714,7 +724,7 @@ command = ["project"]
 
         let (global_only, errors) = load_config_inner(
             &project_dir,
-            Some(&global_dir.join(MCP_CONFIG_FILE)),
+            Some(&global_dir.join(MCP_FILE)),
             ProjectConfig::discover(&project_dir),
         );
         assert!(errors.is_empty());
@@ -726,7 +736,7 @@ command = ["project"]
 
         let (merged, errors) = load_config_inner(
             &project_dir,
-            Some(&global_dir.join(MCP_CONFIG_FILE)),
+            Some(&global_dir.join(MCP_FILE)),
             ProjectConfig::for_project(&project_dir),
         );
         assert!(errors.is_empty());

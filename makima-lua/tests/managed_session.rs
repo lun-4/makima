@@ -1,4 +1,6 @@
+use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
+use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,19 +12,22 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentResidency;
-use makima_agent::session_coordinator::{SessionCoordinatorHandle, SessionCoordinatorParams};
+use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionCoordinatorParams};
 use makima_agent::template::Vars;
 use makima_agent::tools::{
     DescriptionContext, RequestTools, ToolAudience, ToolContext, ToolRegistry, TurnToolBindings,
 };
 use makima_agent::{
     ActorBackend, ActorEvent, ActorLifecycle, AgentEvent, AgentId, AgentInput, AgentLimits,
-    AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult, ControlWork, DoneReason,
-    Envelope, GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput,
-    TurnCancellationReason, TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
+    AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult, DoneReason, Envelope,
+    GraphLifecycle, ManagerError, RunSettings, SessionMailbox, ToolOutput, TurnCancellationReason,
+    TurnContext, TurnId, TurnOutcome, TurnResult, TurnTicket, WorkKind,
 };
-use makima_lua::agent_errors::{INVOCATION_EXPIRED, TURN_WAIT_TIMEOUT};
+use makima_domain::id::{MakimaId, SessionRef};
+use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::InMemoryFs;
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::spawn_host;
 use makima_lua::{PluginHost, UiAction};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -30,9 +35,10 @@ use makima_providers::{
     RequestDelivery, RequestOptions, Role, StreamResponse,
 };
 use makima_storage::checkpoint::accept_all;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::StoredAgentLifecycle;
 use serde_json::{Value, json};
+
+const INVOCATION_EXPIRED: &str = AgentApiError::InvocationExpired.message();
 
 mod common;
 
@@ -49,7 +55,7 @@ const RETAIN_NESTED_TOOL_NAME: &str = "managed_session_retain_nested";
 const RETRY_NESTED_TOOL_NAME: &str = "managed_session_retry_nested";
 const CAPTURE_UNMANAGED_CTX_TOOL_NAME: &str = "capture_unmanaged_ctx";
 const REJECT_FOREIGN_CTX_TOOL_NAME: &str = "reject_foreign_unmanaged_ctx";
-const TIMEOUT_ERROR: &str = TURN_WAIT_TIMEOUT;
+const TIMEOUT_ERROR: &str = AgentApiError::TurnWaitTimeout.message();
 const NESTED_RESULT: &str = "nested child result";
 const NESTED_ASYNC_TOOL_NAME: &str = "nested_async_task";
 const SELECTED_MODEL: &str = "anthropic/claude-opus-4-20250514";
@@ -489,7 +495,10 @@ makima.api.register_tool({
 
 fn session_plugin_source() -> String {
     PLUGIN_SRC
-        .replace("$EXPIRED_CONTEXT_ERROR", INVOCATION_EXPIRED)
+        .replace(
+            "$EXPIRED_CONTEXT_ERROR",
+            AgentApiError::InvocationExpired.message(),
+        )
         .replace("$TIMEOUT_ERROR", TIMEOUT_ERROR)
 }
 
@@ -571,15 +580,6 @@ impl ActorBackend for LuaToolBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -655,15 +655,6 @@ impl ActorBackend for NestedTaskBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -703,7 +694,7 @@ impl ActorBackend for SpawnManagedChildBackend {
             let ticket = child
                 .actor()
                 .unwrap()
-                .admit_turn(input(), None, CORRELATION.into())
+                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
                 .unwrap();
             self.child.send((child, ticket)).unwrap();
             BackendResult::EnteredRun(TurnOutcome::completed(
@@ -714,15 +705,6 @@ impl ActorBackend for SpawnManagedChildBackend {
                 DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -825,7 +807,7 @@ async fn spawn_managed_parent(
     let root_ticket = root
         .actor()
         .unwrap()
-        .admit_turn(input(), None, CORRELATION.into())
+        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
         .unwrap();
     let child = child_rx.recv_async().await.unwrap();
     assert!(matches!(
@@ -891,16 +873,14 @@ impl Provider for RecordingProvider {
 #[test]
 fn managed_lua_requests_follow_resolved_and_updated_configuration() {
     smol::block_on(async {
-        let registry = Arc::clone(ToolRegistry::global_arc());
+        let registry = Arc::clone(ToolRegistry::global());
         let (first_tx, first_rx) = flume::unbounded();
         let selected_provider: Arc<dyn Provider> =
             Arc::new(RecordingProvider { requests: first_tx });
         let prepared_provider = Arc::clone(&selected_provider);
         let (prepared_tx, prepared_rx) = flume::unbounded();
-        let host = PluginHost::with_session_provider_preparer(
+        let host = spawn_host(
             Arc::clone(&registry),
-            Default::default(),
-            true,
             Arc::new(InMemoryFs::new()),
             None,
             Some(Arc::new(move |model| {
@@ -910,9 +890,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
                 }
                 Ok((model, Arc::clone(&prepared_provider)))
             })),
-            makima_lua::ui_sink::HostUi::Frontend,
-        )
-        .unwrap();
+        );
         host.load_source(
             "managed-config",
             &r#"
@@ -966,7 +944,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         context.model = Arc::new(Model::from_spec("anthropic/claude-opus-5").unwrap());
         let parent_model = context.model.spec();
         context.model_policy =
-            Arc::new(makima_config::ModelPolicy::new(&["anthropic/*".to_owned()], &[]).unwrap());
+            Arc::new(makima_domain::ModelPolicy::new(&["anthropic/*".to_owned()], &[]).unwrap());
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
         let root = manager
@@ -983,7 +961,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(completed_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
@@ -1024,7 +1002,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             .unwrap()
             .commit_when_ready(Some(makima_agent::actor::ConfigChange::Patch(
                 makima_agent::actor::ConfigPatch {
-                    model: Some(makima_agent::actor::PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::clone(&updated.provider),
                         model: updated.model.clone(),
                     }),
@@ -1036,7 +1014,9 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             )))
             .await
             .unwrap();
-        let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
+        let ticket = actor
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
+            .unwrap();
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         let requests: Vec<_> = updated_rx.try_iter().collect();
         // The nested child inherits the provider of the configuration it was
@@ -1244,9 +1224,7 @@ impl Provider for AutoDeliveryProvider {
                 .any(|message| has_text(message, AUTO_DELIVERY_PARENT_PROMPT))
             {
                 self.child_started.send(()).unwrap();
-                common::bounded(self.child_release.recv_async())
-                    .await
-                    .unwrap();
+                bounded(self.child_release.recv_async()).await.unwrap();
                 return Ok(common::canned_reply(AUTO_DELIVERY_CHILD_REPLY));
             }
             self.parent_requests.send(messages.to_vec()).unwrap();
@@ -1261,9 +1239,7 @@ impl Provider for AutoDeliveryProvider {
                 )),
                 1 => {
                     self.parent_paused.send(()).unwrap();
-                    common::bounded(self.parent_release.recv_async())
-                        .await
-                        .unwrap();
+                    bounded(self.parent_release.recv_async()).await.unwrap();
                     Ok(common::canned_tool_use(AUTO_DELIVERY_PROBE_TOOL, json!({})))
                 }
                 2 => Ok(common::canned_reply(AUTO_DELIVERY_PARENT_REPLY)),
@@ -1340,15 +1316,15 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         )
         .await;
 
-        common::bounded(parent_paused.recv_async()).await.unwrap();
-        common::bounded(child_started.recv_async()).await.unwrap();
+        bounded(parent_paused.recv_async()).await.unwrap();
+        bounded(child_started.recv_async()).await.unwrap();
         let parent_id = only_child(&manager, driver.id());
         let child_id = only_child(&manager, parent_id);
         let parent_events = manager.actor(parent_id).unwrap().subscribe_events();
 
         child_release.send(()).unwrap();
         let mut observed = Vec::new();
-        let child_turn = common::bounded(async {
+        let child_turn = bounded(async {
             loop {
                 let event = parent_events.recv_async().await.unwrap();
                 if let ActorEvent::Delivery(delivery) = &event
@@ -1362,7 +1338,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         .await;
 
         parent_release.send(()).unwrap();
-        let parent_result = common::bounded(async {
+        let parent_result = bounded(async {
             loop {
                 match parent_events.recv_async().await.unwrap() {
                     ActorEvent::End(result) => break result,
@@ -1427,7 +1403,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         );
         assert_eq!(parent_result.text, AUTO_DELIVERY_PARENT_REPLY);
 
-        let completed = common::bounded(completed.recv_async()).await.unwrap();
+        let completed = bounded(completed.recv_async()).await.unwrap();
         assert_eq!(completed, Ok(AUTO_DELIVERY_PARENT_REPLY.into()));
         driver_release.send(()).unwrap();
         assert!(matches!(
@@ -1510,9 +1486,7 @@ impl ScriptedTaskProvider {
                 .any(|prompt| has_text(last, prompt))
         }) {
             self.child_started.send(()).unwrap();
-            common::bounded(self.child_release.recv_async())
-                .await
-                .unwrap();
+            bounded(self.child_release.recv_async()).await.unwrap();
         }
         common::canned_reply(AUTO_DELIVERY_CHILD_REPLY)
     }
@@ -1545,9 +1519,7 @@ impl Provider for ScriptedTaskProvider {
                 .count();
             if self.pause_at == Some(step) {
                 self.parent_paused.send(()).unwrap();
-                common::bounded(self.parent_release.recv_async())
-                    .await
-                    .unwrap();
+                bounded(self.parent_release.recv_async()).await.unwrap();
             }
             let spawned = || tool_results(messages).remove(0);
             match self.script.get(step) {
@@ -1634,7 +1606,7 @@ async fn next_end(
     events: &flume::Receiver<ActorEvent>,
     observed: &mut Vec<ActorEvent>,
 ) -> TurnResult {
-    common::bounded(async {
+    bounded(async {
         loop {
             match events.recv_async().await.unwrap() {
                 ActorEvent::End(result) => break result,
@@ -1702,7 +1674,7 @@ impl AutoDeliveryRun {
     }
 
     async fn finish(self, expected: &str) {
-        let completed = common::bounded(self.completed.recv_async()).await.unwrap();
+        let completed = bounded(self.completed.recv_async()).await.unwrap();
         assert_eq!(completed, Ok(expected.into()));
         self.driver_release.send(()).unwrap();
         assert!(matches!(
@@ -1743,7 +1715,7 @@ impl Drop for MailboxSession {
 #[test_case::test_case(TASK_WAIT_TOOL ; "direct")]
 #[test_case::test_case(NESTED_WAIT_TOOL ; "via_call_tool")]
 fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static str) {
-    smol::block_on(common::bounded(async {
+    smol::block_on(bounded(async {
         let session = MailboxSession::new();
         let mailbox = session.0.mailbox().unwrap();
         let (provider, handles) = scripted_provider(
@@ -1853,9 +1825,7 @@ fn subagent_joins_unwaited_child_before_reporting() {
         )
         .await;
 
-        common::bounded(handles.child_started.recv_async())
-            .await
-            .unwrap();
+        bounded(handles.child_started.recv_async()).await.unwrap();
         let parent_id = only_child(&run.manager, run.driver.id());
         let child_id = only_child(&run.manager, parent_id);
         let parent = run.manager.actor(parent_id).unwrap();
@@ -1914,12 +1884,8 @@ fn incident_coordination_updates_do_not_trigger_post_answer_turns(late_update: b
         let (provider, handles) = scripted_provider(script, Some(1));
         let run = AutoDeliveryRun::start(Arc::new(provider), AgentLimits::default()).await;
 
-        common::bounded(handles.parent_paused.recv_async())
-            .await
-            .unwrap();
-        common::bounded(handles.child_started.recv_async())
-            .await
-            .unwrap();
+        bounded(handles.parent_paused.recv_async()).await.unwrap();
+        bounded(handles.child_started.recv_async()).await.unwrap();
         let parent_id = only_child(&run.manager, run.driver.id());
         let worker_id = only_child(&run.manager, parent_id);
         let parent_events = run.manager.actor(parent_id).unwrap().subscribe_events();
@@ -1929,19 +1895,13 @@ fn incident_coordination_updates_do_not_trigger_post_answer_turns(late_update: b
         let mut requests = Vec::new();
         let mut await_request = async |step: usize| {
             while requests.len() <= step {
-                requests.push(
-                    common::bounded(handles.parent_requests.recv_async())
-                        .await
-                        .unwrap(),
-                );
+                requests.push(bounded(handles.parent_requests.recv_async()).await.unwrap());
             }
         };
         await_request(wait_step).await;
         handles.child_release.send(()).unwrap();
         if late_update {
-            common::bounded(handles.child_started.recv_async())
-                .await
-                .unwrap();
+            bounded(handles.child_started.recv_async()).await.unwrap();
             await_request(wait_step + 2).await;
             handles.child_release.send(()).unwrap();
         }
@@ -2175,7 +2135,7 @@ fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
         let first_ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(first_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(
@@ -2233,7 +2193,7 @@ fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
         let second_ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(first_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(
@@ -2272,7 +2232,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let capture = origin
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
         assert_eq!(captured_rx.recv_async().await.unwrap(), Ok(()));
         assert!(matches!(
@@ -2299,7 +2259,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(
@@ -2355,7 +2315,7 @@ fn managed_session_uses_root_authority_and_closes_its_node() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(
@@ -2407,7 +2367,7 @@ fn silent_managed_session_returns_result_without_parent_visibility() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(completed_rx.recv_async().await.unwrap(), Ok(()));
@@ -2455,7 +2415,7 @@ fn retained_managed_prompt_outside_turn_is_rejected_without_mutation() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(completed_rx.recv_async().await.unwrap(), Ok(()));
@@ -2523,7 +2483,7 @@ fn managed_prompt_timeout_returns_pair_closes_child_and_resumes_parent() {
         let ticket = root
             .actor()
             .unwrap()
-            .admit_turn(input(), None, CORRELATION.into())
+            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
 
         assert_eq!(

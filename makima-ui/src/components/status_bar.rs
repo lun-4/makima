@@ -10,6 +10,7 @@ use makima_lua::StatusEntry;
 
 use crate::animation::spinner_frame;
 use crate::click::{ClickTarget, HitTarget};
+use crate::components::truncate;
 use crate::theme;
 
 use makima_providers::format_tokens;
@@ -20,7 +21,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use tracing::info;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::repaint::{Cadence, Dirty};
 
@@ -495,7 +496,7 @@ fn status_content_spans(
                 return (spans, clicks);
             }
             remaining -= separator;
-            let clipped = truncate_head(&entry.text, remaining);
+            let clipped = truncate::head(&entry.text, remaining);
             let width = clipped.width();
             if width == 0 {
                 continue;
@@ -508,7 +509,7 @@ fn status_content_spans(
                 clicks.push((spans.len(), id));
             }
             spans.push(Span::styled(
-                clipped.into_owned(),
+                clipped.to_owned(),
                 theme::style_by_name(&entry.style),
             ));
             has_content = true;
@@ -518,48 +519,12 @@ fn status_content_spans(
     (spans, clicks)
 }
 
-fn truncate_head(s: &str, max_width: usize) -> Cow<'_, str> {
-    if s.width() <= max_width {
-        return Cow::Borrowed(s);
-    }
-    let mut width = 0;
-    let end = s
-        .char_indices()
-        .take_while(|(_, ch)| {
-            let next = width + ch.width().unwrap_or(0);
-            if next > max_width {
-                false
-            } else {
-                width = next;
-                true
-            }
-        })
-        .map(|(index, ch)| index + ch.len_utf8())
-        .last()
-        .unwrap_or(0);
-    Cow::Owned(s[..end].to_owned())
-}
-
 /// Marks a model change adopted but not yet reached by the run, which picks
 /// one up at its next request rather than mid-flight.
 const MODEL_SWITCH_QUEUED: &str = "[switch queued]";
 
 pub(crate) fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
-    if s.width() <= max_width {
-        return Cow::Borrowed(s);
-    }
-    let budget = max_width.saturating_sub(TRUNCATE_PREFIX.width());
-    let mut used = 0;
-    let mut start = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let w = c.width().unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        start = i;
-    }
-    Cow::Owned(format!("{TRUNCATE_PREFIX}{}", &s[start..]))
+    truncate::ellipsize_start(s, max_width, TRUNCATE_PREFIX)
 }
 
 fn collapse_home(path: &str) -> String {

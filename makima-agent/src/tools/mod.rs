@@ -11,31 +11,42 @@ mod file_tracker;
 pub mod grep;
 pub mod hook;
 pub mod interpreter_bridge;
+mod names;
 pub mod offload;
 pub mod registry;
 pub mod schema;
+pub mod truncation;
 
 pub(crate) use deadline::DEADLINE_EXCEEDED;
 pub use deadline::Deadline;
 pub use file_locks::FileWriteLocks;
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
 pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
+pub use names::{
+    BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME, EFFICIENT_TOOLS,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME,
+    READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
+    WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name, capability_exclusions,
+    is_builtin_tool, is_file_write_tool,
+};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes,
     RegisteredTool, RegistryError, Tool, ToolAudience, ToolExecResult, ToolInvocation,
     ToolRegistry, ToolSource,
 };
+pub use truncation::{
+    FILE_TRUNCATED_MARKER, LEGACY_LINE_TRUNCATED_MARKER, LINE_TRUNCATED_PREFIX, TruncationMarker,
+    format_file_truncated_marker, format_line_truncated_marker, trailing_truncation_marker,
+    truncate_file, truncate_line, truncate_output, truncate_scope,
+};
 
 use makima_domain::LockExt;
 use std::collections::HashMap;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use humantime::format_duration;
-use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
@@ -44,16 +55,20 @@ use crate::context::RootContext;
 use crate::mcp::{
     McpPublishedBinding, McpSession, McpToolBinding, TOOL_SEARCH_TOOL_NAME, wire_tool_name,
 };
+use crate::paths;
 use crate::permissions::PermissionManager;
 use crate::session::AnswerRouter;
 use crate::{
     AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, SharedBuf, TurnId,
 };
-use makima_config::{ModelPolicy, ToolOutputLines};
+use makima_config::ToolOutputLines;
+use makima_domain::ModelPolicy;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::RequestOptions;
 use makima_providers::provider::Provider;
-use makima_providers::{Invocation, Model, ModelInfo, ProviderRegistry, RequestDelivery};
-use makima_storage::id::{MakimaId, SessionRef};
+use makima_providers::{
+    Invocation, Model, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
+};
 
 pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
@@ -119,16 +134,6 @@ impl ToolFilter {
         exclude.extend(capability_exclusions(model));
         exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
         base.excluding(&exclude)
-    }
-}
-
-/// One gate for every definitions builder (main loop, headless, Lua): a model
-/// without vision never learns `view_image` exists.
-pub fn capability_exclusions(model: &Model) -> &'static [&'static str] {
-    if model.supports_vision() {
-        &[]
-    } else {
-        &[VIEW_IMAGE_TOOL_NAME]
     }
 }
 
@@ -315,19 +320,6 @@ impl ToolClaim {
     }
 }
 
-pub const BASH_TOOL_NAME: &str = "bash";
-pub const CODE_EXECUTION_TOOL_NAME: &str = "code_execution";
-pub const EDIT_TOOL_NAME: &str = "edit";
-pub const GLOB_TOOL_NAME: &str = "glob";
-pub const GREP_TOOL_NAME: &str = "grep";
-pub const MULTIEDIT_TOOL_NAME: &str = "multiedit";
-pub const QUESTION_TOOL_NAME: &str = "question";
-pub const READ_TOOL_NAME: &str = "read";
-pub const TASK_SPAWN_TOOL_NAME: &str = "task_spawn";
-pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
-pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
-pub const WRITE_TOOL_NAME: &str = "write";
-
 pub const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
 /// How long a timed-out tool's output hook and offload write may still run.
 /// Both cross threads, so a loaded machine needs seconds here; a shorter window
@@ -489,8 +481,7 @@ impl TurnToolBindings {
     }
 
     pub fn get(&self, name: &str) -> Option<&TurnToolRoute> {
-        self.routes
-            .get(name.strip_prefix("functions.").unwrap_or(name))
+        self.routes.get(canonical_tool_name(name))
     }
 
     pub fn is_current(
@@ -500,7 +491,7 @@ impl TurnToolBindings {
         local_tools: &LocalTools,
         mcp: Option<&McpSession>,
     ) -> bool {
-        let name = name.strip_prefix("functions.").unwrap_or(name);
+        let name = canonical_tool_name(name);
         match self.routes.get(name) {
             Some(TurnToolRoute::Native(entry)) => registry.is_current(entry),
             Some(TurnToolRoute::Local(tool)) => local_tools
@@ -562,7 +553,7 @@ pub struct ToolContext {
     pub tool_use_id: Option<String>,
     /// The model call this context serves, shared by nested calls. `None`
     /// outside a model call and for calls a batch started.
-    pub call: Option<Arc<crate::call_scope::CallScope>>,
+    pub call: Option<Arc<crate::calls::CallScope>>,
     pub answers: Option<AnswerRouter>,
     pub loaded_instructions: LoadedInstructions,
     pub cancel: CancelToken,
@@ -577,7 +568,7 @@ pub struct ToolContext {
     /// Compact applies model presentation limits and offload.
     pub output_mode: ToolOutputMode,
     pub permissions: Arc<PermissionManager>,
-    pub timeouts: makima_providers::Timeouts,
+    pub timeouts: makima_domain::Timeouts,
     pub file_tracker: Arc<FileReadTracker>,
     pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
     pub root_context: Option<Arc<RootContext>>,
@@ -704,14 +695,11 @@ impl ToolContext {
     }
 
     pub fn resolve_path(&self, path: &str) -> Result<String, String> {
-        resolve_path_from(path, &self.cwd)
+        paths::resolve_path(path, &self.cwd)
     }
 
     pub fn resolve_search_path(&self, path: Option<&str>) -> Result<String, String> {
-        match path {
-            Some(path) => self.resolve_path(path),
-            None => Ok(self.cwd.to_string_lossy().into_owned()),
-        }
+        paths::resolve_search_path(path, &self.cwd)
     }
 }
 
@@ -720,237 +708,6 @@ pub enum ToolLive {
     Buf(Arc<SharedBuf>),
     Annotation(String),
     Usage(String),
-}
-
-pub(crate) fn resolve_path(path: &str) -> Result<String, String> {
-    let cwd = env::current_dir().map_err(|error| format!("cwd error: {error}"))?;
-    resolve_path_from(path, &cwd)
-}
-
-fn resolve_path_from(path: &str, cwd: &Path) -> Result<String, String> {
-    let expanded = if let Some(rest) = path.strip_prefix("~/") {
-        let home = HOME.as_deref().ok_or("cannot expand ~: HOME not set")?;
-        home.join(rest).to_string_lossy().into_owned()
-    } else if path == "~" {
-        let home = HOME.as_deref().ok_or("cannot expand ~: HOME not set")?;
-        home.to_string_lossy().into_owned()
-    } else {
-        path.to_string()
-    };
-
-    if Path::new(&expanded).is_relative() {
-        Ok(cwd.join(&expanded).to_string_lossy().into_owned())
-    } else {
-        Ok(expanded)
-    }
-}
-
-pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
-    match path {
-        Some(p) => resolve_path(p),
-        None => env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| format!("cwd error: {e}")),
-    }
-}
-
-static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
-static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(makima_storage::paths::home);
-
-pub(crate) fn relative_path(path: &str) -> String {
-    let p = Path::new(path);
-    if let Some(cwd) = CWD.as_deref()
-        && let Ok(rel) = p.strip_prefix(cwd)
-    {
-        return format_rel("", ".", rel);
-    }
-    if let Some(home) = HOME.as_deref()
-        && let Ok(rel) = p.strip_prefix(home)
-    {
-        return format_rel("~/", "~", rel);
-    }
-    path.to_string()
-}
-
-fn format_rel(prefix: &str, fallback: &str, rel: &Path) -> String {
-    let s = rel.to_string_lossy();
-    if s.is_empty() {
-        fallback.into()
-    } else {
-        format!("{prefix}{s}")
-    }
-}
-
-/// Convenience wrapper that always respects gitignore.
-pub fn walk_builder(root: &str, patterns: &[&str]) -> Result<WalkBuilder, String> {
-    walk_builder_opts(root, patterns, true)
-}
-
-/// `.git` is always excluded, even when `gitignore` is false.
-pub fn walk_builder_opts(
-    root: &str,
-    patterns: &[&str],
-    gitignore: bool,
-) -> Result<WalkBuilder, String> {
-    let mut ob = ignore::overrides::OverrideBuilder::new(root);
-
-    for p in patterns {
-        ob.add(p)
-            .map_err(|e| format!("invalid glob pattern: {e}"))?;
-    }
-
-    let overrides = ob
-        .build()
-        .map_err(|e| format!("invalid glob pattern: {e}"))?;
-
-    let mut wb = WalkBuilder::new(root);
-    wb.hidden(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git");
-    if !patterns.is_empty() {
-        wb.overrides(overrides);
-    }
-    if !gitignore {
-        wb.ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false);
-    }
-    Ok(wb)
-}
-
-pub fn mtime(path: &Path) -> SystemTime {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-pub const LINE_TRUNCATED_PREFIX: &str = "[line truncated";
-pub const LEGACY_LINE_TRUNCATED_MARKER: &str = "[line truncated]";
-pub const FILE_TRUNCATED_MARKER: &str = "[file truncated]";
-
-pub fn format_line_truncated_marker(hidden_bytes: usize) -> String {
-    format!("{LINE_TRUNCATED_PREFIX}, +{hidden_bytes} bytes]")
-}
-
-pub fn truncate_line(line: &str, max_bytes: usize) -> String {
-    if line.len() <= max_bytes {
-        return line.to_owned();
-    }
-    // The hidden count is at most the whole line, so its marker is the widest
-    // one this cut can need.
-    let reserve = format_line_truncated_marker(line.len()).len();
-    let boundary = line.floor_char_boundary(max_bytes.saturating_sub(reserve));
-    format!(
-        "{}{}",
-        &line[..boundary],
-        format_line_truncated_marker(line.len() - boundary)
-    )
-}
-
-/// Which tool output a line-ending truncation marker came from, so a
-/// mutation guard can reject pasted markers with the right recovery advice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TruncationMarker {
-    ReadLine,
-    PreviewCut,
-}
-
-impl TruncationMarker {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ReadLine => "read",
-            Self::PreviewCut => "preview",
-        }
-    }
-}
-
-pub fn trailing_truncation_marker(line: &str) -> Option<TruncationMarker> {
-    let line = line.trim_end();
-    if line.ends_with(LEGACY_LINE_TRUNCATED_MARKER) {
-        return Some(TruncationMarker::ReadLine);
-    }
-    let counted = line.strip_suffix(" bytes]")?;
-    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some((head, hidden)) = counted.rsplit_once(", +")
-        && head.ends_with(LINE_TRUNCATED_PREFIX)
-        && all_digits(hidden)
-    {
-        return Some(TruncationMarker::ReadLine);
-    }
-    let (_, cut) = counted.rsplit_once(offload::LINE_CUT_PREFIX)?;
-    let (end, counts) = cut.split_once(' ')?;
-    let (kept, of) = counts.split_once(" of ")?;
-    (matches!(end, "first" | "last") && all_digits(kept) && all_digits(of))
-        .then_some(TruncationMarker::PreviewCut)
-}
-
-/// For strings that stored rules match against, such as MCP permission
-/// scopes: a fixed suffix keeps them stable across inputs of any length.
-pub fn truncate_scope(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let boundary =
-        text.floor_char_boundary(max_bytes.saturating_sub(LEGACY_LINE_TRUNCATED_MARKER.len()));
-    format!("{}{}", &text[..boundary], LEGACY_LINE_TRUNCATED_MARKER)
-}
-
-pub fn truncate_file(
-    text: &str,
-    max_lines: usize,
-    max_bytes: usize,
-    remaining_lines: Option<usize>,
-) -> String {
-    let mut result = String::new();
-    let mut truncated = remaining_lines.is_some_and(|lines| lines > 0);
-    let mut emitted = 0;
-    for (index, line) in text.split('\n').enumerate() {
-        if index >= max_lines
-            || result.len() + line.len() + usize::from(!result.is_empty()) > max_bytes
-        {
-            truncated = true;
-            break;
-        }
-        if !result.is_empty() {
-            result.push('\n');
-        }
-        result.push_str(line);
-        emitted += 1;
-    }
-    if truncated {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-        }
-        let cut_here = text.split('\n').count() - emitted;
-        result.push_str(&format_file_truncated_marker(
-            remaining_lines.map(|lines| lines + cut_here),
-        ));
-    }
-    result
-}
-
-pub fn format_file_truncated_marker(remaining_lines: Option<usize>) -> String {
-    match remaining_lines {
-        Some(lines) => format!("[file truncated, {lines} lines remaining]"),
-        None => FILE_TRUNCATED_MARKER.to_owned(),
-    }
-}
-
-pub fn truncate_output(text: String, max_lines: usize, max_bytes: usize) -> String {
-    truncate_file(&text, max_lines, max_bytes, None)
-}
-
-pub fn is_builtin_tool(name: &str) -> bool {
-    makima_config::DEFAULT_BUILTINS.contains(&name) || makima_config::EDIT_SUB_TOOLS.contains(&name)
-}
-
-pub fn all_builtin_tool_names() -> Vec<&'static str> {
-    makima_config::DEFAULT_BUILTINS
-        .iter()
-        .chain(makima_config::EDIT_SUB_TOOLS.iter())
-        .copied()
-        .collect()
 }
 
 use makima_providers::{Message, ProviderEvent, StreamResponse};
@@ -974,12 +731,11 @@ impl Provider for NullProvider {
     }
 }
 
-pub fn interpreter_ctx(
+/// A context for running tools outside any agent turn: no model, no session.
+fn modelless_ctx(
     mode: &AgentMode,
     event_tx: &EventSender,
-    cancel: CancelToken,
     permissions: Arc<PermissionManager>,
-    file_tracker: Arc<FileReadTracker>,
     registry: Arc<ToolRegistry>,
     cwd: PathBuf,
 ) -> ToolContext {
@@ -988,6 +744,7 @@ pub fn interpreter_ctx(
         Arc::new(Model::from_info(
             NO_MODEL,
             &ModelInfo::id_only(NO_MODEL.into()),
+            &ModelTiers::default(),
         ))
     });
     let modes = Arc::new(crate::ModeRegistry::builtin());
@@ -1009,7 +766,7 @@ pub fn interpreter_ctx(
         call: None,
         answers: None,
         loaded_instructions: LoadedInstructions::new(),
-        cancel,
+        cancel: CancelToken::none(),
         mcp: None,
         deadline: Deadline::default(),
         config: AgentConfig::default(),
@@ -1018,8 +775,8 @@ pub fn interpreter_ctx(
         tool_output_lines: ToolOutputLines::default(),
         output_mode: ToolOutputMode::Full,
         permissions,
-        timeouts: makima_providers::Timeouts::default(),
-        file_tracker,
+        timeouts: makima_domain::Timeouts::default(),
+        file_tracker: Arc::new(FileReadTracker::new()),
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         root_context: None,
         modes,
@@ -1051,16 +808,14 @@ pub fn interpreter_ctx(
     }
 }
 
-/// Minimal ToolContext for CLI one-shot tool execution (e.g. `makima index`).
-/// Allows everything, sends events to a dummy channel, uses no model.
+/// For CLI one-shot tool execution (e.g. `makima index`).
 pub fn cli_tool_ctx(cwd: PathBuf) -> ToolContext {
     let (tx, _rx) = flume::unbounded::<crate::Envelope>();
     let event_tx = crate::EventSender::new(tx);
     let project_config = makima_config::ProjectConfig::discover(&cwd);
-    interpreter_ctx(
+    modelless_ctx(
         &AgentMode::Build,
         &event_tx,
-        CancelToken::none(),
         Arc::new(PermissionManager::new(
             makima_config::PermissionsConfig {
                 default: makima_config::DefaultEffect::Allow,
@@ -1071,14 +826,15 @@ pub fn cli_tool_ctx(cwd: PathBuf) -> ToolContext {
             project_config,
             Arc::default(),
         )),
-        Arc::new(FileReadTracker::new()),
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(ToolRegistry::global()),
         cwd,
     )
 }
 
 pub mod test_support {
     use std::borrow::Cow;
+    use std::env;
+    use std::path::Path;
 
     use crate::{Envelope, EventSender, ToolOutput};
 
@@ -1200,12 +956,10 @@ pub mod test_support {
                 &fallback_tx
             }
         };
-        let mut ctx = interpreter_ctx(
+        let mut ctx = modelless_ctx(
             mode,
             event_tx,
-            CancelToken::none(),
             Arc::clone(&TEST_PERMISSIONS),
-            Arc::new(FileReadTracker::new()),
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
@@ -1218,14 +972,14 @@ pub mod test_support {
         mode: &AgentMode,
         event_tx: Option<&EventSender>,
         tool_use_id: Option<&str>,
-        session_id: makima_storage::id::MakimaId,
+        session_id: makima_domain::id::MakimaId,
     ) -> ToolContext {
         let mut ctx = stub_ctx_with(mode, event_tx, tool_use_id);
         set_session(&mut ctx, session_id);
         ctx
     }
 
-    pub fn set_session(ctx: &mut ToolContext, session_id: makima_storage::id::MakimaId) {
+    pub fn set_session(ctx: &mut ToolContext, session_id: makima_domain::id::MakimaId) {
         ctx.session_id = Some(SessionRef::from(session_id));
     }
 
@@ -1240,12 +994,10 @@ pub mod test_support {
     ) -> ToolContext {
         let (tx, _rx) = flume::unbounded::<crate::Envelope>();
         let event_tx = EventSender::new(tx);
-        let mut ctx = interpreter_ctx(
+        let mut ctx = modelless_ctx(
             mode,
             &event_tx,
-            CancelToken::none(),
             permissions,
-            Arc::new(FileReadTracker::new()),
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
@@ -1302,14 +1054,15 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs::{self, File};
+    use std::time::SystemTime;
 
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
 
-    const LINE_LIMIT: usize = 500;
     const PINNED_TOOL: &str = "pinned";
 
     #[test]
@@ -1386,78 +1139,6 @@ mod tests {
         assert_eq!(timeout_annotation(secs), expected);
     }
 
-    #[test_case("short",                            "short"                             ; "short_passthrough")]
-    #[test_case(&"x".repeat(LINE_LIMIT),       &"x".repeat(LINE_LIMIT)        ; "exact_boundary")]
-    #[test_case(&"x".repeat(1000), &format!("{}{}", "x".repeat(471), format_line_truncated_marker(529)) ; "ascii_reports_hidden_bytes")]
-    #[test_case(&"é".repeat(500), &format!("{}{}", "é".repeat(235), format_line_truncated_marker(530)) ; "multibyte_reports_hidden_bytes")]
-    fn truncate_line_cases(input: &str, expected: &str) {
-        let result = truncate_line(input, LINE_LIMIT);
-        assert_eq!(result, expected);
-        assert!(result.len() <= LINE_LIMIT);
-    }
-
-    #[test_case("plain line", None ; "no_marker")]
-    #[test_case(&format!("abc{}", format_line_truncated_marker(42)), Some(TruncationMarker::ReadLine) ; "current_marker")]
-    #[test_case("abc[line truncated]", Some(TruncationMarker::ReadLine) ; "legacy_marker")]
-    #[test_case("abc[line truncated, +42 bytes] tail", None ; "marker_mid_line")]
-    #[test_case("abc[line truncated, +x bytes]", None ; "non_numeric_count")]
-    #[test_case("abc[line truncated, + bytes]", None ; "empty_count")]
-    #[test_case("abc[line truncated, +42 bytes]  ", Some(TruncationMarker::ReadLine) ; "trailing_whitespace")]
-    #[test_case(&format!("abc{}", offload::format_line_cut(3, 900, true)), Some(TruncationMarker::PreviewCut) ; "preview_head_cut")]
-    #[test_case(&format!("abc{}", offload::format_line_cut(3, 900, false)), Some(TruncationMarker::PreviewCut) ; "preview_tail_cut")]
-    #[test_case("abc[line cut: middle 3 of 900 bytes]", None ; "preview_unknown_end")]
-    fn trailing_truncation_marker_cases(line: &str, expected: Option<TruncationMarker>) {
-        assert_eq!(trailing_truncation_marker(line), expected);
-    }
-
-    #[test_case("short", "short" ; "short_passthrough")]
-    #[test_case(&"x".repeat(LINE_LIMIT + 500), &format!("{}{}", "x".repeat(LINE_LIMIT - LEGACY_LINE_TRUNCATED_MARKER.len()), LEGACY_LINE_TRUNCATED_MARKER) ; "long_keeps_fixed_suffix")]
-    fn truncate_scope_cases(input: &str, expected: &str) {
-        assert_eq!(truncate_scope(input, LINE_LIMIT), expected);
-    }
-
-    #[test]
-    fn truncate_file_counts_byte_cut_lines_when_none_remained() {
-        let result = truncate_file("aaaa\nbbbb\ncccc", usize::MAX, 9, Some(0));
-        assert!(
-            result.ends_with(&format_file_truncated_marker(Some(1))),
-            "{result}"
-        );
-        assert_eq!(truncate_file("aaaa", usize::MAX, 9, Some(0)), "aaaa");
-    }
-
-    #[test]
-    fn truncate_file_counts_byte_cut_lines_as_remaining() {
-        let result = truncate_file("aaaa\nbbbb\ncccc\ndddd", usize::MAX, 9, Some(3));
-        assert_eq!(
-            result,
-            format!("aaaa\nbbbb\n\n{}", format_file_truncated_marker(Some(5)))
-        );
-    }
-
-    #[test]
-    fn truncate_file_includes_remaining_line_count() {
-        let result = truncate_file("a\nb\nc", 2, usize::MAX, Some(7));
-        assert!(result.ends_with(&format_file_truncated_marker(Some(8))));
-    }
-
-    #[test]
-    fn truncate_output_respects_line_and_byte_limits() {
-        const MAX_LINES: usize = 2000;
-        const MAX_BYTES: usize = 50 * 1024;
-
-        let many_lines: String = (0..MAX_LINES + 500)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let result = truncate_output(many_lines, MAX_LINES, MAX_BYTES);
-        assert!(result.ends_with(FILE_TRUNCATED_MARKER));
-
-        let many_bytes = "x".repeat(MAX_BYTES + 1000);
-        let result = truncate_output(many_bytes, MAX_LINES, MAX_BYTES);
-        assert!(result.ends_with(FILE_TRUNCATED_MARKER));
-    }
-
     #[test]
     fn grep_search_finds_filters_and_skips_binary() {
         let dir = TempDir::new().unwrap();
@@ -1468,7 +1149,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"a.txt"));
         assert!(paths.contains(&"b.rs"));
@@ -1477,13 +1158,13 @@ mod tests {
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
         params.include = Some("*.rs".into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "b.rs");
 
         let mut params = grep::GrepParams::new("zzzznotfound".into());
         params.path = Some(dir_str);
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert!(entries.is_empty());
     }
 
@@ -1495,7 +1176,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("fn main".into());
         params.path = Some(file.to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "demo.rs");
     }
@@ -1505,7 +1186,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut params = grep::GrepParams::new("[invalid".into());
         params.path = Some(dir.path().to_string_lossy().into());
-        let err = grep::grep_search(params).unwrap_err();
+        let err = grep::grep_search(params, dir.path()).unwrap_err();
         assert!(err.contains(grep::INVALID_REGEX), "got: {err}");
     }
 
@@ -1516,7 +1197,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("(?s)foo.*\\n}".into());
         params.path = Some(dir.path().to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
         let lines = &entries[0].groups[0].lines;
         assert!(lines.iter().any(|l| l.text.contains("foo") && l.is_match));
@@ -1535,7 +1216,7 @@ mod tests {
         params.path = Some(dir.path().to_string_lossy().into());
         params.context_before = 1;
         params.context_after = 1;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries[0].groups.len(), 2);
 
         let g0 = &entries[0].groups[0].lines;
@@ -1565,7 +1246,7 @@ mod tests {
             let mut params = grep::GrepParams::new("needle".into());
             params.path = Some(path_str.clone());
             params.limit = 1000;
-            let (_, entries) = grep::grep_search(params).unwrap();
+            let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
 
             let flat: Vec<(String, usize, bool)> = entries
                 .iter()
@@ -1595,75 +1276,10 @@ mod tests {
         let mut params = grep::GrepParams::new("hit".into());
         params.path = Some(root.to_string_lossy().into());
         params.limit = 3;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
 
         let total_groups: usize = entries.iter().map(|e| e.groups.len()).sum();
         assert_eq!(total_groups, 3);
-    }
-
-    #[test]
-    fn walk_builder_excludes_dot_git_shows_dotfiles_and_filters_globs() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-
-        fs::create_dir_all(root.join(".git/objects")).unwrap();
-        fs::write(root.join(".git/config"), "stuff").unwrap();
-        fs::write(root.join(".git/objects/abc123"), "blob").unwrap();
-        fs::write(root.join(".env"), "SECRET=42").unwrap();
-        fs::write(root.join("lib.rs"), "pub fn foo() {}").unwrap();
-        fs::write(root.join("main.py"), "print('hi')").unwrap();
-
-        let root_str = root.to_string_lossy();
-        let collect = |patterns: &[&str]| -> Vec<String> {
-            walk_builder(&root_str, patterns)
-                .unwrap()
-                .build()
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-                .map(|e| {
-                    e.path()
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect()
-        };
-
-        let all = collect(&[]);
-        assert!(all.contains(&"lib.rs".into()));
-        assert!(all.contains(&".env".into()), "dotfiles must be shown");
-        assert!(
-            !all.iter().any(|p| p.starts_with(".git")),
-            ".git must be excluded"
-        );
-
-        let rs_only = collect(&["*.rs"]);
-        assert!(rs_only.contains(&"lib.rs".into()));
-        assert!(!rs_only.contains(&"main.py".into()), "glob must filter");
-        assert!(!rs_only.iter().any(|p| p.starts_with(".git")));
-    }
-
-    #[test]
-    fn relative_path_cases() {
-        let cwd = env::current_dir().unwrap();
-        let home = makima_storage::paths::home().unwrap();
-
-        let cases: &[(&str, &str)] = &[
-            (&format!("{}/src/main.rs", cwd.display()), "src/main.rs"),
-            (&cwd.to_string_lossy(), "."),
-            (
-                &format!("{}/.config/something.toml", home.display()),
-                "~/.config/something.toml",
-            ),
-            ("/etc/hosts", "/etc/hosts"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(relative_path(input), *expected, "input: {input}");
-        }
-
-        let no_partial = format!("{}sibling/file.txt", home.display());
-        assert_eq!(relative_path(&no_partial), no_partial);
     }
 
     #[test]
@@ -1680,102 +1296,5 @@ mod tests {
             ctx.resolve_search_path(None).unwrap(),
             dir.path().to_string_lossy()
         );
-    }
-
-    #[test]
-    fn resolve_path_cases() {
-        let cwd = env::current_dir().unwrap();
-        let home = makima_storage::paths::home().unwrap();
-
-        assert_eq!(
-            resolve_path("~/foo/bar").unwrap(),
-            home.join("foo/bar").to_string_lossy()
-        );
-        assert_eq!(resolve_path("~").unwrap(), home.to_string_lossy());
-        assert_eq!(
-            resolve_path("src/main.rs").unwrap(),
-            cwd.join("src/main.rs").to_string_lossy()
-        );
-
-        // `/etc/hosts` is absolute on Unix (passed through unchanged) but
-        // root-relative on Windows (no drive prefix, so `is_relative()` is
-        // true and it gets joined with cwd, producing e.g. `C:\etc\hosts`).
-        #[cfg(windows)]
-        {
-            #[allow(clippy::join_absolute_paths)]
-            let expected = cwd.join("/etc/hosts");
-            assert_eq!(
-                resolve_path("/etc/hosts").unwrap(),
-                expected.to_string_lossy()
-            );
-        }
-        #[cfg(not(windows))]
-        assert_eq!(resolve_path("/etc/hosts").unwrap(), "/etc/hosts");
-    }
-
-    #[test]
-    fn walk_builder_opts_gitignore_false_includes_ignored() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-
-        fs::create_dir(root.join(".git")).unwrap();
-        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        fs::write(root.join("test.log"), "log data").unwrap();
-        fs::write(root.join("test.txt"), "text data").unwrap();
-
-        let root_str = root.to_string_lossy();
-
-        let collect = |wb: WalkBuilder| -> Vec<String> {
-            wb.build()
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-                .map(|e| e.into_path().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-        };
-
-        let with_ignored = collect(walk_builder_opts(&root_str, &[], false).unwrap());
-        assert!(
-            with_ignored.iter().any(|p| p.ends_with("test.log")),
-            "gitignore=false should include test.log, got: {with_ignored:?}"
-        );
-        assert!(
-            with_ignored.iter().any(|p| p.ends_with("test.txt")),
-            "gitignore=false should include test.txt, got: {with_ignored:?}"
-        );
-
-        let without_ignored = collect(walk_builder_opts(&root_str, &[], true).unwrap());
-        assert!(
-            !without_ignored.iter().any(|p| p.ends_with("test.log")),
-            "gitignore=true should exclude test.log, got: {without_ignored:?}"
-        );
-        assert!(
-            without_ignored.iter().any(|p| p.ends_with("test.txt")),
-            "gitignore=true should include test.txt, got: {without_ignored:?}"
-        );
-
-        assert!(
-            !with_ignored.iter().any(|p| p.contains(".git/")),
-            ".git/ must be excluded even with gitignore=false, got: {with_ignored:?}"
-        );
-    }
-
-    #[test]
-    fn walk_builder_invalid_pattern_returns_error() {
-        let tmp = TempDir::new().unwrap();
-        let root_str = tmp.path().to_string_lossy();
-        let err = walk_builder(&root_str, &["["]).unwrap_err();
-        assert!(
-            err.contains("invalid glob pattern"),
-            "expected 'invalid glob pattern', got: {err}"
-        );
-    }
-
-    #[test]
-    fn all_builtin_names_no_duplicates() {
-        let names = all_builtin_tool_names();
-        let mut seen = std::collections::HashSet::new();
-        for name in &names {
-            assert!(seen.insert(name), "duplicate builtin tool name: {name}");
-        }
     }
 }

@@ -1,6 +1,8 @@
 -- The shared truncate/expand body that tool plugins render through.
 --
--- Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
+-- A view that can collapse wires its buf's click to `toggle`; a caller with
+-- its own click targets registers its handler after `new`, which replaces
+-- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
 -- click landed outside it (the header). The handler lives on the buf
 -- itself, so any wrapper of the same buf (a batch child's foreign handle)
 -- reaches the same toggle. Expansion is never stored: the UI records
@@ -8,6 +10,8 @@
 -- stays a pure flag flip + re-render, deterministic across replays.
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
+local tool_text = require("makima.tool_text")
+
 local ToolView = {}
 ToolView.__index = ToolView
 
@@ -112,7 +116,23 @@ function ToolView.new(buf, opts)
   self.all_skipped = 0
   self.expanded = false
   self.ring_map = {}
+  if self.max ~= math.huge then
+    buf:on("click", function()
+      self:toggle()
+    end)
+  end
   return self
+end
+
+-- Options for a view sized by the `[tool_output_lines]` setting {key} of
+-- {ctx}, kept from the head. Fields of {extra} win.
+function ToolView.tool_opts(ctx, key, extra)
+  local tol = ctx and ctx:tool_output_lines()
+  local opts = { max_lines = tol and tol[key], keep = "head" }
+  for name, value in pairs(extra or {}) do
+    opts[name] = value
+  end
+  return opts
 end
 
 function ToolView:set_header(lines)
@@ -194,24 +214,26 @@ function ToolView:set_highlight(content, ext)
   end
 
   makima.async.run(function()
-    local highlighted = makima.ui.highlight(content, ext)
-    if not highlighted then
-      return
-    end
-    for idx, hl_line in ipairs(highlighted) do
-      if not self.all_lines[idx] then
-        break
-      end
-      local spans = { format_line_nr(fmt, idx) }
-      for _, seg in ipairs(hl_line) do
-        spans[#spans + 1] = seg
-      end
-      self:update_line(idx, spans)
-    end
-    self:flush()
+    self:highlight(content, ext, function(idx, hl_line)
+      return idx, { format_line_nr(fmt, idx), table.unpack(hl_line) }
+    end)
   end)
 
   return true
+end
+
+-- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
+-- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
+-- that highlighted row {i} replaces and the new line, or nil to leave it;
+-- lines past the expansion cap are not kept, so they stay as they are.
+function ToolView:highlight(text, ext, line_for, hl_opts)
+  for i, spans in ipairs(makima.ui.highlight(text, ext, hl_opts) or {}) do
+    local idx, line = line_for(i, spans)
+    if idx and self.all_lines[idx] then
+      self:update_line(idx, line)
+    end
+  end
+  self:flush()
 end
 
 -- Content rows on screen, for callers with their own per-row click targets. A
@@ -293,9 +315,6 @@ function ToolView.restore_lines(lines, opts)
     view:append(line)
   end
   view:finish()
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf
 end
 
@@ -310,8 +329,8 @@ end
 -- live.
 function ToolView.restore_markdown(output, is_error, opts)
   if not is_error then
-    local ok, md_lines = pcall(makima.ui.markdown, output, opts.width)
-    if ok then
+    local md_lines = tool_text.markdown(output, opts.width)
+    if md_lines then
       return ToolView.restore_lines(md_lines, opts)
     end
   end

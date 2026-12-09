@@ -3,13 +3,14 @@
 //! assertions prove the whole host ran disk-free: nothing may create that
 //! path on the real filesystem.
 
+use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use makima_agent::AgentMode;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::tools::test_support::stub_ctx;
+use makima_lua::test_support::{HANG_GUARD, PluginHostTestExt, poll_until};
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::{CommandArgumentContext, CommandArgumentItem, CommandArgumentLifecycle};
 
@@ -17,8 +18,6 @@ const NOTE_PATH: &str = "note.md";
 const NOTE_BODY: &str = "hello-makima";
 const WROTE_PREFIX: &str = "wrote note.md";
 const PROJECTS_DIR: &str = "projects";
-const SPLASH_DEADLINE: Duration = Duration::from_secs(30);
-const SPLASH_BACKOFF: Duration = Duration::from_millis(100);
 
 fn exec(reg: &Arc<ToolRegistry>, tool: &str, input: serde_json::Value) -> String {
     let mut ctx = stub_ctx(&AgentMode::Build);
@@ -101,7 +100,7 @@ fn splash_host_boots_disk_free() {
     );
 
     let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(!frame.is_empty(), "rows must be non-empty");
 
     assert!(
@@ -162,47 +161,13 @@ fn selection_content(guard: &makima_lua::test_support::PluginHostGuard) -> Optio
 }
 
 fn wait_for_selection(guard: &makima_lua::test_support::PluginHostGuard, needle: &str) -> String {
-    let deadline = Instant::now() + SPLASH_DEADLINE;
-    loop {
-        if let Some(content) = selection_content(guard)
-            && content.contains(needle)
-        {
-            return content;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "selection file never contained '{needle}'"
-        );
-        std::thread::sleep(SPLASH_BACKOFF);
-    }
-}
-
-fn pull_frame(handle: &makima_lua::EventHandle, needle: Option<&str>) -> makima_lua::SplashFrame {
-    let deadline = Instant::now() + SPLASH_DEADLINE;
-    loop {
-        let reply = handle
-            .request_splash_frame(80, 20, 10.0, 1.0)
-            .expect("splash host disconnected before serving a frame");
-        // Wait on the host's reply instead of re-polling on the 100 ms UI-latency
-        // pull timeout: under CI contention the Lua host thread misses those
-        // windows for seconds at a stretch, and a timer-based poll burns the
-        // whole deadline before the host ever answers.
-        // A disconnected reply is the host declining to answer (a superseded
-        // pull, or a render killed at its deadline on a starved thread): retry.
-        if let Ok(Some(frame)) =
-            reply.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
-            if needle.is_none_or(|n| all.contains(n)) {
-                return frame;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "splash frame never matched {needle:?}"
-        );
-        std::thread::sleep(SPLASH_BACKOFF);
-    }
+    guard
+        .backend()
+        .wait_for_file(&selection_path(), HANG_GUARD, |bytes| {
+            let content = String::from_utf8(bytes.to_vec()).unwrap();
+            content.contains(needle).then_some(content)
+        })
+        .unwrap_or_else(|| panic!("selection file never contained '{needle}'"))
 }
 
 fn frame_text(frame: &makima_lua::SplashFrame) -> String {
@@ -255,7 +220,7 @@ fn splash_picker_repairs_unknown_selection() {
 
     // The first frame rolls the stale selection back to the fallback and
     // serves it, then the repair task rewrites the file.
-    let frame = pull_frame(&handle, Some("makima"));
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(!frame.rows.is_empty(), "fallback frame has rows");
     let content = wait_for_selection(&guard, SELECTION_DEFAULT);
     assert!(content.contains("name"), "repaired file: {content}");
@@ -273,7 +238,7 @@ fn splash_picker_repairs_malformed_selection() {
         None,
     );
 
-    let frame = pull_frame(&handle, Some("makima"));
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(!frame.rows.is_empty());
     let content = wait_for_selection(&guard, SELECTION_DEFAULT);
     assert!(content.contains("name"), "repaired file: {content}");
@@ -291,7 +256,7 @@ fn splash_picker_default_runs_chain_below() {
         Some(WRAPPER_SOURCE),
     );
 
-    let frame = pull_frame(&handle, Some("www"));
+    let frame = handle.wait_for_splash_frame(Some("www"));
     assert!(
         !frame_text(&frame).contains("makima"),
         "picker must not bypass the chain below it"
@@ -308,7 +273,7 @@ fn splash_picker_renders_user_contribution() {
         Some(CONTRIBUTION_SOURCE),
     );
 
-    let frame = pull_frame(&handle, Some("sss"));
+    let frame = handle.wait_for_splash_frame(Some("sss"));
     assert!(
         !frame_text(&frame).contains("makima"),
         "the contributed splash draws the screen"
@@ -331,9 +296,9 @@ fn splash_picker_command_persists_selection() {
     let switched = run_command(&guard.host().command_registry(), "/splash matrix", 0, None);
     let content = wait_for_selection(&guard, SELECTION_MATRIX);
     assert!(content.contains("name"), "persisted file: {content}");
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(!frame.rows.is_empty(), "committed splash serves frames");
     assert!(
         selection_content(&guard)
@@ -361,7 +326,7 @@ fn splash_picker_accept_survives_late_highlight() {
 
     // The seeded matrix serves the first frame, so a frame pull can be in
     // flight when the lifecycle events arrive.
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(
         !frame.rows.is_empty(),
         "seeded splash serves the first frame"
@@ -401,18 +366,18 @@ fn splash_picker_command_switches_to_default() {
 
     // Negative marker: the rain alphabet (A-Z, 0-9) and the corner version
     // text cannot spell the starfield logo.
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(
         !frame_text(&frame).contains("makima"),
         "the committed matrix splash serves frames before the switch"
     );
 
     let switched = run_command(&guard.host().command_registry(), "/splash default", 0, None);
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     // The fallback path must serve the starfield through the chain below the
     // picker; a failing delegation rolls the selection back to matrix.
-    let frame = pull_frame(&handle, Some("makima"));
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(!frame.rows.is_empty(), "the default splash serves frames");
     let content = wait_for_selection(&guard, SELECTION_DEFAULT);
     assert!(
@@ -443,7 +408,7 @@ makima.store.register("splash", "vortex", {
         Some(SOURCE),
     );
 
-    pull_frame(&handle, Some("sss"));
+    handle.wait_for_splash_frame(Some("sss"));
     assert!(
         selection_content(&guard)
             .unwrap()
@@ -473,14 +438,14 @@ makima.store.register("splash", "matrix", {
     fs.seed(&selection_path(), SELECTION_MATRIX_JSON.as_bytes().to_vec());
     let (handle, guard) =
         makima_lua::test_support::spawn_host_with_fs_for_tests(&["splashes"], fs, Some(SOURCE));
-    pull_frame(&handle, Some(SELECTION_MATRIX));
+    handle.wait_for_splash_frame(Some(SELECTION_MATRIX));
     let switched = run_command(&guard.host().command_registry(), "/splash default", 0, None);
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     let frame = handle
         .request_splash_frame(80, 20, 10.0, 1.0)
         .unwrap()
-        .recv_timeout(SPLASH_DEADLINE)
+        .recv_timeout(HANG_GUARD)
         .unwrap();
     assert!(
         frame.is_none(),
@@ -491,7 +456,7 @@ makima.store.register("splash", "matrix", {
             .unwrap()
             .contains(SELECTION_DEFAULT)
     );
-    pull_frame(&handle, Some("makima"));
+    handle.wait_for_splash_frame(Some("makima"));
     assert!(
         selection_content(&guard)
             .unwrap()
@@ -547,7 +512,7 @@ fn splash_picker_rollback_serves_reloaded_contribution() {
     // undirty: the previous selection must keep its cached renderer until
     // the registry changes again.
     guard.host().load_source("second", SECOND_SOURCE).unwrap();
-    let frame = pull_frame(&handle, Some("sss"));
+    let frame = handle.wait_for_splash_frame(Some("sss"));
     assert!(
         !frame.rows.is_empty(),
         "the committed vortex splash serves before the switch"
@@ -555,7 +520,7 @@ fn splash_picker_rollback_serves_reloaded_contribution() {
     let switched = run_command(&guard.host().command_registry(), "/splash other", 0, None);
     let content = wait_for_selection(&guard, "other");
     assert!(content.contains("name"), "persisted file: {content}");
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
     // Reload vortex with a fresh closure ("n") and drop the committed
     // splash: the rollback must re-resolve the previous selection, not serve
@@ -567,7 +532,7 @@ fn splash_picker_rollback_serves_reloaded_contribution() {
         .unwrap();
     guard.host().unload("second").unwrap();
 
-    let frame = pull_frame(&handle, Some("nnn"));
+    let frame = handle.wait_for_splash_frame(Some("nnn"));
     assert!(!frame.rows.is_empty(), "the reloaded vortex splash serves");
     let content = wait_for_selection(&guard, SELECTION_STALE);
     assert!(content.contains("name"), "repaired file: {content}");
@@ -606,8 +571,8 @@ fn splash_picker_sees_contribution_loaded_after_picker() {
     let switched = run_command(&guard.host().command_registry(), "/splash late", 0, None);
     let content = wait_for_selection(&guard, "late");
     assert!(content.contains("name"), "persisted file: {content}");
-    assert_eq!(switched.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
-    let frame = pull_frame(&handle, Some("lll"));
+    assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
+    let frame = handle.wait_for_splash_frame(Some("lll"));
     assert!(
         !frame.rows.is_empty(),
         "the late contribution serves frames"
@@ -625,7 +590,7 @@ fn splash_picker_re_resolves_after_contribution_unloads() {
     );
 
     // The seeded selection is the user contribution; the first frame serves it.
-    let frame = pull_frame(&handle, Some("sss"));
+    let frame = handle.wait_for_splash_frame(Some("sss"));
     assert!(
         !frame_text(&frame).contains("makima"),
         "the committed contribution draws"
@@ -635,7 +600,7 @@ fn splash_picker_re_resolves_after_contribution_unloads() {
 
     // The picker must drop the stale renderer, find the name unknown, roll
     // back to the fallback, and repair the persisted selection.
-    let frame = pull_frame(&handle, Some("makima"));
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(!frame.rows.is_empty(), "fallback frame after unload");
     let content = wait_for_selection(&guard, SELECTION_DEFAULT);
     assert!(content.contains("name"), "repaired file: {content}");
@@ -665,7 +630,7 @@ fn splash_picker_startup_option_selects_load_time_contribution() {
         splash_opts("vortex"),
     );
 
-    let frame = pull_frame(&handle, Some("sss"));
+    let frame = handle.wait_for_splash_frame(Some("sss"));
     assert!(
         !frame.rows.is_empty(),
         "the load-time contribution serves before the first frame"
@@ -684,7 +649,7 @@ fn splash_picker_startup_option_typo_keeps_fallback() {
         splash_opts("nope"),
     );
 
-    let frame = pull_frame(&handle, Some("makima"));
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(!frame.rows.is_empty(), "the fallback splash serves frames");
     assert!(
         selection_content(&guard).is_none(),
@@ -704,7 +669,7 @@ fn splash_picker_splash_select_commits_and_persists() {
     handle.fire_autocmd("SplashSelect", serde_json::json!({ "name": "matrix" }));
     let content = wait_for_selection(&guard, SELECTION_MATRIX);
     assert!(content.contains("name"), "persisted file: {content}");
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(
         !frame_text(&frame).contains("makima"),
         "the selected splash serves frames"
@@ -722,7 +687,7 @@ fn splash_picker_splash_select_transient_keeps_file() {
     );
 
     // matrix (persisted) is committed from the seeded file.
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(
         !frame_text(&frame).contains("makima"),
         "the seeded selection draws before the switch"
@@ -732,7 +697,7 @@ fn splash_picker_splash_select_transient_keeps_file() {
         "SplashSelect",
         serde_json::json!({ "name": "voronoi", "persist": false }),
     );
-    let frame = pull_frame(&handle, None);
+    let frame = handle.wait_for_splash_frame(None);
     assert!(
         !frame_text(&frame).contains("makima"),
         "the transient selection serves frames"
@@ -754,7 +719,7 @@ fn splash_picker_splash_select_rejects_bad_data() {
     );
 
     handle.fire_autocmd("SplashSelect", serde_json::json!({}));
-    let frame = pull_frame(&handle, Some("makima"));
+    let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(!frame.rows.is_empty(), "the fallback splash serves frames");
     assert!(
         selection_content(&guard).is_none(),
@@ -764,7 +729,6 @@ fn splash_picker_splash_select_rejects_bad_data() {
 
 const TIMER_TICKS_REL: &str = "timer_ticks";
 const TIMER_FOREVER_REL: &str = "timer_forever";
-const TIMER_QUIESCENCE: Duration = Duration::from_millis(300);
 
 const TIMER_SELF_STOP_SOURCE: &str = r##"
 local base = makima.env.state_dir()
@@ -820,14 +784,14 @@ fn ticks_file(guard: &makima_lua::test_support::PluginHostGuard, rel: &str) -> O
 }
 
 fn wait_for_ticks(guard: &makima_lua::test_support::PluginHostGuard, rel: &str, n: u64) {
-    let deadline = Instant::now() + SPLASH_DEADLINE;
-    loop {
-        if ticks_file(guard, rel).is_some_and(|v| v >= n) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timer never reached tick {n}");
-        std::thread::sleep(SPLASH_BACKOFF);
-    }
+    let path = makima_lua::test_support::test_state_path(rel);
+    guard
+        .backend()
+        .wait_for_file(&path, HANG_GUARD, |bytes| {
+            let ticks: u64 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+            (ticks >= n).then_some(())
+        })
+        .unwrap_or_else(|| panic!("timer never reached tick {n}"));
 }
 
 #[test]
@@ -841,7 +805,10 @@ fn timer_fires_repeatedly_until_deleted() {
         .load_source("tick", TIMER_SELF_STOP_SOURCE)
         .unwrap();
     wait_for_ticks(&guard, TIMER_TICKS_REL, 3);
-    std::thread::sleep(TIMER_QUIESCENCE);
+    assert!(
+        !guard.host().timers_scheduled_for_test(),
+        "del must drop the schedule"
+    );
     assert_eq!(
         ticks_file(&guard, TIMER_TICKS_REL),
         Some(3),
@@ -862,8 +829,11 @@ fn timer_unload_drops_schedules() {
     wait_for_ticks(&guard, TIMER_FOREVER_REL, 2);
     guard.host().unload("tick").unwrap();
 
+    assert!(
+        !guard.host().timers_scheduled_for_test(),
+        "unload must drop the schedule"
+    );
     let frozen = ticks_file(&guard, TIMER_FOREVER_REL).unwrap();
-    std::thread::sleep(TIMER_QUIESCENCE);
     assert_eq!(
         ticks_file(&guard, TIMER_FOREVER_REL),
         Some(frozen),
@@ -898,20 +868,18 @@ fn hint_text(reader: &makima_lua::HintReader) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The readout repaints on the perf plugin's wall-clock timer and the hint
+/// store has no change signal, so this polls.
 fn wait_for_hint(reader: &makima_lua::HintReader, want: bool) -> Option<String> {
-    let start = Instant::now();
-    loop {
+    let what = if want {
+        "fps readout to appear"
+    } else {
+        "fps readout to clear"
+    };
+    poll_until(what, || {
         let text = hint_text(reader);
-        if text.is_some() == want {
-            return text;
-        }
-        assert!(
-            start.elapsed() < SPLASH_DEADLINE,
-            "fps readout never {}",
-            if want { "appeared" } else { "cleared" }
-        );
-        std::thread::sleep(SPLASH_BACKOFF);
-    }
+        (text.is_some() == want).then_some(text)
+    })
 }
 
 #[test]
@@ -925,7 +893,7 @@ fn splash_fps_overlay_toggles_through_store_and_readout() {
     // them, or the readout would show a dead pipeline (regression: PerfInfo
     // was never seeded, so fps stayed 0 no matter what the splash did).
     for _ in 0..3 {
-        pull_frame(&handle, None);
+        handle.wait_for_splash_frame(None);
     }
     guard
         .host()
@@ -938,7 +906,7 @@ fn splash_fps_overlay_toggles_through_store_and_readout() {
 
     let toggle = || {
         let toggled = run_command(&guard.host().command_registry(), "/splash-fps", 0, None);
-        assert_eq!(toggled.recv_timeout(SPLASH_DEADLINE).unwrap(), Ok(()));
+        assert_eq!(toggled.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
     };
 
     toggle();

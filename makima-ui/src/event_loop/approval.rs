@@ -6,17 +6,18 @@ use makima_agent::actor::{
     PreparedOperationTicket, PreparedTransaction, PreparedTurn, TurnTicket,
 };
 use makima_agent::config_change::prepare_selection;
-use makima_agent::session_checkpoint::stored_agent_config;
-use makima_agent::session_options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
+use makima_agent::session::checkpoint::stored_agent_config;
+use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
 use makima_agent::{
     AgentId, AgentInput, AgentMode, AgentRef, CancelToken, EffectiveAgentConfig, EventSender,
 };
+use makima_domain::id::MakimaId;
 use makima_providers::{Message, ModelSelection, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::ParentLink;
 use makima_storage::sessions::{HistorySnapshot, StoredRule};
 
+use super::config::ConfigTarget;
 use super::{
     EventLoop, InternalEvent, SESSION_OP_TIMEOUT, SessionLockState, SessionRuntime,
     bounded_session_op,
@@ -168,7 +169,7 @@ impl SessionRuntime {
         let permissions = self.app.permissions.snapshot();
         if self.session_lock.is_none()
             || source.agent_id != prepared.target.id()
-            || !Arc::ptr_eq(&source.config.identity, &prepared.source.config.identity)
+            || source.config.identity != prepared.source.config.identity
             || source.config.generation != prepared.source.config.generation
             || !Arc::ptr_eq(&source.config.config, &prepared.source.config.config)
             || !self.app.plan_approval_matches(
@@ -246,7 +247,7 @@ impl EventLoop<'_> {
         deadline: impl Future<Output = ()> + Send + 'static,
     ) {
         if let Err(error) = self
-            .target_actor(idx, &prepared.target)
+            .target_actor(idx, ConfigTarget::Live(&prepared.target))
             .and_then(|_| self.sessions[idx].check_plan_approval(&prepared))
         {
             return self.sessions[idx].abort_plan_approval(error);
@@ -517,7 +518,7 @@ impl EventLoop<'_> {
                 .prepare_idle_subtree(selected)
                 .map_err(idle_error_message)?;
             let target = manager.lookup(selected).map_err(idle_error_message)?;
-            let actor = self.target_actor(idx, &target)?;
+            let actor = self.target_actor(idx, ConfigTarget::Live(&target))?;
             let template = makima_lua::orchestration::OrchestrationServices::template(
                 &*self.orchestration,
                 &target,

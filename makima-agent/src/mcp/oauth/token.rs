@@ -1,5 +1,3 @@
-use std::io::Read;
-
 use isahc::HttpClient;
 use isahc::http::Request;
 use makima_storage::auth::{OAuthTokens, now_millis};
@@ -71,30 +69,7 @@ async fn token_request(
         .body(body.into_bytes())
         .map_err(|e| OAuthError::Other(e.to_string()))?;
 
-    let mut response = smol::unblock({
-        let client = client.clone();
-        move || {
-            client
-                .send(req)
-                .map_err(|e| OAuthError::Network(e.to_string()))
-        }
-    })
-    .await?;
-
-    if !response.status().is_success() {
-        let mut body_str = String::new();
-        let _ = response.body_mut().read_to_string(&mut body_str);
-        return Err(OAuthError::ServerRejected {
-            status: response.status().as_u16(),
-            body: body_str,
-        });
-    }
-
-    let mut body_str = String::new();
-    response
-        .body_mut()
-        .read_to_string(&mut body_str)
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
+    let body_str = super::send_for_body(client, req).await?;
 
     parse_token_response(&body_str)
 }

@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
@@ -15,35 +14,33 @@ use crate::gen_providers::{builtin_registry, example_specs};
 const EXAMPLE_SPECS: usize = 2;
 
 fn write_table_with_min(out: &mut String, fields: &[ConfigField]) {
-    writeln!(out, "| Field | Type | Default | Min | Description |").unwrap();
-    writeln!(out, "|-------|------|---------|-----|-------------|").unwrap();
+    doc_line!(out, "| Field | Type | Default | Min | Description |");
+    doc_line!(out, "|-------|------|---------|-----|-------------|");
     for f in fields {
         let default = f.default.format_default();
         let min = f.min.map_or("-".to_string(), |v| v.to_string());
-        writeln!(
+        doc_line!(
             out,
             "| `{name}` | {ty} | `{default}` | {min} | {desc} |",
             name = f.name,
             ty = escape_pipes(f.ty),
             desc = f.description,
-        )
-        .unwrap();
+        );
     }
 }
 
 fn write_table_no_min(out: &mut String, fields: &[ConfigField]) {
-    writeln!(out, "| Field | Type | Default | Description |").unwrap();
-    writeln!(out, "|-------|------|---------|-------------|").unwrap();
+    doc_line!(out, "| Field | Type | Default | Description |");
+    doc_line!(out, "|-------|------|---------|-------------|");
     for f in fields {
         let default = f.default.format_default();
-        writeln!(
+        doc_line!(
             out,
             "| `{name}` | {ty} | `{default}` | {desc} |",
             name = f.name,
             ty = escape_pipes(f.ty),
             desc = f.description,
-        )
-        .unwrap();
+        );
     }
 }
 
@@ -64,36 +61,35 @@ fn lua_section_name(heading: &str) -> String {
 
 fn write_section(out: &mut String, heading: &str, fields: &[ConfigField]) {
     let lua_name = lua_section_name(heading);
-    writeln!(out, "### `{lua_name}`\n").unwrap();
+    doc_line!(out, "### `{lua_name}`\n");
     if has_any_min(fields) {
         write_table_with_min(out, fields);
     } else {
         write_table_no_min(out, fields);
     }
-    writeln!(out).unwrap();
+    doc_line!(out);
 }
 
 fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
     for (plugin, options) in specs {
-        writeln!(out, "### `plugins.{plugin}`\n").unwrap();
-        writeln!(out, "| Field | Type | Default | Min | Description |").unwrap();
-        writeln!(out, "|-------|------|---------|-----|-------------|").unwrap();
+        doc_line!(out, "### `plugins.{plugin}`\n");
+        doc_line!(out, "| Field | Type | Default | Min | Description |");
+        doc_line!(out, "|-------|------|---------|-----|-------------|");
         for o in options {
             let default = o
                 .default
                 .as_ref()
                 .map_or("-".to_string(), |d| format!("`{d}`"));
             let min = o.min.map_or("-".to_string(), |m| m.to_string());
-            writeln!(
+            doc_line!(
                 out,
                 "| `{name}` | {ty} | {default} | {min} | {desc} |",
                 name = o.name,
                 ty = o.ty,
                 desc = o.desc,
-            )
-            .unwrap();
+            );
         }
-        writeln!(out).unwrap();
+        doc_line!(out);
     }
 }
 
@@ -109,29 +105,27 @@ fn collect_plugin_options() -> PluginOptionSpecs {
 }
 
 fn write_theme_section(out: &mut String) {
-    writeln!(out, "### `ui.theme`\n").unwrap();
-    writeln!(
+    doc_line!(out, "### `ui.theme`\n");
+    doc_line!(
         out,
         "Name of the color theme to load at startup, overriding the theme you \
          last picked interactively. If unset, Makima keeps your last selection \
          (the built-in default on first run). An unknown name is ignored with \
          a warning.\n"
-    )
-    .unwrap();
+    );
     let names = makima_ui::BUNDLED_THEMES
         .iter()
         .map(|t| format!("`{}`", t.name))
         .collect::<Vec<_>>()
         .join(", ");
-    writeln!(out, "Available themes: {names}.\n").unwrap();
-    writeln!(
+    doc_line!(out, "Available themes: {names}.\n");
+    doc_line!(
         out,
         "You can add your own themes too. Drop a `<name>.toml` file into \
          `themes/` inside your Makima config directory, for example \
          `~/.config/makima/themes/`. If it reuses a built-in name, yours wins.\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "Themes use 24-bit colors, but not every terminal can show them. Makima \
          checks the environment, terminfo, and the terminal itself, and when \
@@ -139,9 +133,8 @@ fn write_theme_section(out: &mut String) {
          classic terminal colors. If detection gets it wrong, set \
          `MAKIMA_TRUECOLOR=1` to force truecolor or `MAKIMA_TRUECOLOR=0` to force \
          the fallback.\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "A theme TOML file can define optional `italic` and `bold_italic` keys \
          inside its `[ui]` table. These are theme styles, not fields in the \
@@ -153,88 +146,80 @@ fn write_theme_section(out: &mut String) {
          italic. An explicit `[ui].bold_italic` takes precedence and receives \
          both bold and italic modifiers, even when it only specifies a color.\n\n\
          ```toml\n[ui]\nitalic = {{ fg = \"yellow\" }}\nbold_italic = {{ fg = \"orange\" }}\n```\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "The input caret uses `cursor` when the terminal has focus and \
          `cursor_unfocused` when focus is lost. `cursor_unfocused` defaults \
          to `cursor`, so themes only need it when the two should differ. \
          Terminals that do not report focus events keep the focused caret. \
          A theme without a `cursor` entry keeps a reversed caret.\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "Theme files can also carry an optional `[completion]` table that \
          recolors the `@` reference popup per candidate kind. Each key takes \
          the same style definition as other UI styles: `fg` and `bg` (a \
          palette color name or a `#rrggbb` value) plus a `modifiers` array \
          (`\"bold\"`, `\"italic\"`, `\"underlined\"`).\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "| Key | Meaning | Falls back to |\n|---|---|---|\n\
          | `file` | File and directory candidates | `accent` |\n\
          | `skill` | Skill references | `accent` |\n\
          | `subagent` | Subagent references | `accent` |\n\
          | `model` | Model references | `accent` |\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "Kinds registered by your own completion sources (via \
         `makima.api.register_completion_source`) fall back to the plain item \
         style until your theme defines them.\n"
-    )
-    .unwrap();
+    );
 }
 
 fn write_tool_output_section(out: &mut String) {
-    writeln!(out, "### `ui.tool_output_lines`\n").unwrap();
-    writeln!(
+    doc_line!(out, "### `ui.tool_output_lines`\n");
+    doc_line!(
         out,
         "How many lines of output to show per tool in the UI. \
          All values are `usize` with a minimum of {MIN_TOOL_OUTPUT_LINES}.\n"
-    )
-    .unwrap();
-    writeln!(out, "| Field | Default |").unwrap();
-    writeln!(out, "|-------|---------|").unwrap();
+    );
+    doc_line!(out, "| Field | Default |");
+    doc_line!(out, "|-------|---------|");
     for (name, default) in ToolOutputLines::FIELD_DEFAULTS {
-        writeln!(out, "| `{name}` | {default} |",).unwrap();
+        doc_line!(out, "| `{name}` | {default} |",);
     }
-    writeln!(out).unwrap();
+    doc_line!(out);
 }
 
 fn write_bell_section(out: &mut String) {
-    writeln!(out, "### `ui.bell`\n").unwrap();
-    writeln!(
+    doc_line!(out, "### `ui.bell`\n");
+    doc_line!(
         out,
         "Ring the terminal bell (`\\x07`) on these events. All values are \
          `bool`, defaulting to `true`. Disable any of them to silence just \
          that event.\n"
-    )
-    .unwrap();
-    writeln!(out, "| Field | Default |").unwrap();
-    writeln!(out, "|-------|---------|").unwrap();
+    );
+    doc_line!(out, "| Field | Default |");
+    doc_line!(out, "|-------|---------|");
     for (name, default) in BellConfig::FIELD_DEFAULTS {
-        writeln!(out, "| `{name}` | {default} |",).unwrap();
+        doc_line!(out, "| `{name}` | {default} |",);
     }
-    writeln!(out).unwrap();
+    doc_line!(out);
 }
 
 fn write_net_section(out: &mut String) {
     write_section(out, "[net]", NetConfig::FIELDS);
-    writeln!(
+    doc_line!(
         out,
         "`makima.net.request` refuses private, loopback and metadata addresses, \
          because the model picks the URLs. List a host here to let it through. \
          Providers use `makima.net.send`, which has no such guard, so a local \
          model server needs no entry:\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "\
 ```lua
@@ -244,9 +229,8 @@ makima.setup({{
     }},
 }})
 ```\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "An entry with no port covers every port. A name you list is allowed \
          whatever it resolves to. A name you did not list stays blocked when \
@@ -255,23 +239,21 @@ makima.setup({{
          Every redirect hop is checked against the same list. \
          [Permissions](/docs/permissions/#network-addresses) covers what the \
          guard protects.\n"
-    )
-    .unwrap();
+    );
 }
 
 /// `paths` is a `Vec<String>`, which the `ConfigValue` table cannot describe,
 /// so this section is prose like `net.allowed_private_hosts`.
 fn write_trust_section(out: &mut String) {
-    writeln!(out, "### `trust`\n").unwrap();
-    writeln!(
+    doc_line!(out, "### `trust`\n");
+    doc_line!(
         out,
         "Answers the folder trust question in advance. Read from the global \
          `~/.config/makima/init.lua` only, since a project file that could set \
          it would be trusting itself:\n"
-    )
-    .unwrap();
-    writeln!(out, "{POLICY_EXAMPLE}\n").unwrap();
-    writeln!(
+    );
+    doc_line!(out, "{POLICY_EXAMPLE}\n");
+    doc_line!(
         out,
         "`paths` is a list of globs matched against the project root, empty by \
          default. `prompt` is a bool, `true` by default. Setting it to `false` \
@@ -279,15 +261,14 @@ fn write_trust_section(out: &mut String) {
          `paths` entry matches. \
          [Folder Trust](/docs/folder-trust/#trust-policy) covers glob syntax \
          and which run modes apply the policy.\n"
-    )
-    .unwrap();
+    );
 }
 
 pub fn generate() -> String {
     let mut out = String::with_capacity(4096);
     let examples = example_specs(&builtin_registry(), EXAMPLE_SPECS);
 
-    writeln!(
+    doc_line!(
         out,
         "\
 +++
@@ -358,12 +339,11 @@ All fields are optional. Typos in field names cause an error right away.
         default_model = examples[0],
         allowed_provider = examples[0].split_once('/').expect("a provider/model spec").0,
         allowed_model = examples[1],
-    )
-    .unwrap();
+    );
 
-    writeln!(out, "### Top-level\n").unwrap();
+    doc_line!(out, "### Top-level\n");
     write_table_no_min(&mut out, TOP_LEVEL_FIELDS);
-    writeln!(out).unwrap();
+    doc_line!(out);
 
     write_section(&mut out, "[ui]", UiConfig::FIELDS);
     write_theme_section(&mut out);
@@ -375,8 +355,8 @@ All fields are optional. Typos in field names cause an error right away.
     write_net_section(&mut out);
     write_trust_section(&mut out);
 
-    writeln!(out, "## Plugins\n").unwrap();
-    writeln!(
+    doc_line!(out, "## Plugins\n");
+    doc_line!(
         out,
         "The `plugins` table turns plugins on or off and passes options to \
          them. All bundled plugins are on by default. Set \
@@ -396,9 +376,8 @@ All fields are optional. Typos in field names cause an error right away.
          Makima stops at startup and shows you the new form.\n\n\
          This table is for bundled plugins only. Your own plugins go in \
          `~/.config/makima/lua/`, see [Plugins](/docs/plugins/).\n"
-    )
-    .unwrap();
-    writeln!(
+    );
+    doc_line!(
         out,
         "\
 ```lua
@@ -409,20 +388,18 @@ makima.setup({{
     }},
 }})
 ```\n"
-    )
-    .unwrap();
+    );
 
     write_plugin_options(&mut out, &collect_plugin_options());
 
-    writeln!(out, "## Validation\n").unwrap();
-    writeln!(
+    doc_line!(out, "## Validation\n");
+    doc_line!(
         out,
         "If a value is below its minimum, Makima shows a `ConfigError` with the field name, \
          value, and minimum."
-    )
-    .unwrap();
+    );
 
-    writeln!(
+    doc_line!(
         out,
         "
 ## Directory layout
@@ -457,8 +434,7 @@ The `memory` tool and `/memory` command store small Markdown notes under the sta
 (Linux/macOS: `~/.local/state/makima/…`; Windows: `%APPDATA%\\makima\\…`). Use them for non-obvious gotchas and decisions that should survive across sessions. They are separate from skills and from `AGENTS.md`.
 
 Related pages: [Skills](/docs/skills/), [CLI](/docs/cli/), [Providers](/docs/providers/#providers-toml)."
-    )
-    .unwrap();
+    );
 
     out
 }

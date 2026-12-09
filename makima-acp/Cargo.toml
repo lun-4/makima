@@ -7,6 +7,7 @@ edition.workspace = true
 makima-agent = { workspace = true }
 makima-commands = { workspace = true }
 makima-config = { workspace = true }
+makima-domain = { workspace = true }
 makima-providers = { workspace = true }
 makima-storage = { workspace = true }
 makima-lua = { workspace = true }

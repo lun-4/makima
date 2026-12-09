@@ -1,4 +1,5 @@
 local fr = require("makima.fuzzy_replace")
+local text_lines = require("makima.lines")
 local th = require("makima.test_helpers")
 
 local case = th.case
@@ -414,6 +415,20 @@ case("line_endings_follow_the_majority_when_mixed", function()
   eq(edit_lines("a\r\nb\r\nc\r\nd\n", 1, 1, "X"), "X\r\nb\r\nc\r\nd\r\n")
   eq(edit_lines("a\r\nb\nc\nd\n", 1, 1, "X"), "X\nb\nc\nd\n")
   eq(edit_lines("a\r\nb\n", 1, 1, "X"), "X\nb\n")
+end)
+
+-- `read` numbers a file with `lines.of(content, { strip_cr = true })`; line N
+-- there must be the line `edit_lines` replaces as line N, CRLF or not.
+case("edit_lines_numbers_lines_as_read_shows_them", function()
+  for _, content in ipairs({ "a\r\nb\r\nc\r\n", "a\nb\nc", "a\r\n\r\nc\r\n", "a\nb\r\nc\n" }) do
+    local shown = text_lines.of(content, { strip_cr = true })
+    for n = 1, #shown do
+      local expected = table.clone(shown)
+      table.remove(expected, n)
+      local kept = text_lines.of(edit_lines(content, n, n, ""), { strip_cr = true })
+      eq(table.concat(kept, "|"), table.concat(expected, "|"), ("line %d of %q"):format(n, content))
+    end
+  end
 end)
 
 -- Long-line protection: a line over the cap may have been shown cut, so

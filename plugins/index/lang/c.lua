@@ -2,6 +2,7 @@ return function(U)
   local get_text = U.get_text
   local find_child = U.find_child
   local compact_ws = U.compact_ws
+  local trim = U.trim
   local truncate = U.truncate
   local new_entry = U.new_entry
   local new_import_entry = U.new_import_entry
@@ -62,7 +63,7 @@ return function(U)
   local function field_format(child, source)
     local raw = get_text(child, source)
     raw = raw:gsub(";%s*$", "")
-    return compact_ws(raw):match("^%s*(.-)%s*$")
+    return trim(compact_ws(raw))
   end
 
   local function extract_struct(node, source)

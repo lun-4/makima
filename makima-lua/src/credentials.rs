@@ -160,8 +160,8 @@ async fn lock(lua: Lua, this: UserDataRef<Store>, r#fn: Function) -> LuaResult<M
     drop(this);
     let lock_name = Arc::clone(&name);
     let lock = unblock(move || lock_tokens(&dir, &lock_name)).await;
-    if lock.is_none() {
-        warn!(store = %name, "credential lock not acquired, running unlocked");
+    if let Err(error) = &lock {
+        warn!(store = %name, %error, "credential lock not acquired, running unlocked");
     }
     let values = r#fn.call_async::<MultiValue>(()).await;
     drop(lock);
@@ -227,8 +227,8 @@ async fn run_refresh(lua: &Lua, name: &Arc<str>, refresh: Function) -> RefreshRe
     let dir = host_state_dir(lua)?;
     let (lock_dir, lock_name) = (dir.clone(), Arc::clone(name));
     let lock = unblock(move || lock_tokens(&lock_dir, &lock_name)).await;
-    if lock.is_none() {
-        warn!(store = %name, "credential lock not acquired, refreshing unlocked");
+    if let Err(error) = &lock {
+        warn!(store = %name, %error, "credential lock not acquired, refreshing unlocked");
     }
     let (read_dir, read_name) = (dir.clone(), Arc::clone(name));
     let current = unblock(move || load_credentials(&read_dir, &read_name)).await;

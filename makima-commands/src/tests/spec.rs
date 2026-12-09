@@ -1,0 +1,148 @@
+use super::*;
+use crate::spec::{MALFORMED_MODEL_OPTIONS, MIXED_QUOTED_MODEL_SYNTAX, MODEL_OPTION_KEY_VALUE};
+use makima_domain::{MODEL_FAST_KEY, MODEL_THINKING_KEY, ModelSelectionError, parse_thinking};
+use test_case::test_case;
+
+const UNKNOWN_OPTION_KEY: &str = "unknown";
+
+#[test_case("openai/gpt-5{thinking=high,fast=false}"; "embedded")]
+#[test_case("openai/gpt-5{thinking=high, fast=false}"; "embedded_spaced")]
+#[test_case("openai/gpt-5 thinking=high fast=false"; "trailing")]
+#[test_case("\"openai/gpt-5\" thinking=high fast=false"; "quoted_spec_trailing_options")]
+#[test_case("'openai/gpt-5' thinking=high fast=false"; "single_quoted_spec_trailing_options")]
+#[test_case("\"openai/\"'gpt-5' thinking=high fast=false"; "concatenated_quoted_spec_trailing_options")]
+#[test_case("openai/\"gpt-5\" thinking=high fast=false"; "partially_quoted_spec_trailing_options")]
+fn model_selection_braces_and_trailing_options_agree(input: &str) {
+    assert_eq!(
+        parse_model_selection(input).unwrap(),
+        ModelSelection {
+            spec: Some(Arc::from("openai/gpt-5")),
+            thinking: Some(makima_domain::ThinkingConfig::Effort(
+                makima_domain::Effort::High
+            )),
+            fast: Some(false),
+        }
+    );
+}
+
+#[test_case("\"openai/gpt-5\"{thinking=high}", MIXED_QUOTED_MODEL_SYNTAX.into(); "quoted_spec_with_options")]
+#[test_case("openai/\"gpt-5\"{thinking=high}", MIXED_QUOTED_MODEL_SYNTAX.into(); "partially_quoted_spec")]
+#[test_case("\\a/b{thinking=high fast=true}", MIXED_QUOTED_MODEL_SYNTAX.into(); "escaped_spec_with_split_options")]
+#[test_case("openai/gpt-5{fast=true} fast=false", duplicate(MODEL_FAST_KEY); "duplicate_fast")]
+#[test_case("openai/gpt-5{thinking=high} thinking=off", duplicate(MODEL_THINKING_KEY); "duplicate_thinking")]
+#[test_case("fast=true fast=false", duplicate(MODEL_FAST_KEY); "duplicate_options_only")]
+#[test_case("thinking=off thinking=high", duplicate(MODEL_THINKING_KEY); "duplicate_thinking_only")]
+#[test_case("unknown=true", unknown_option(); "unknown_options_only")]
+#[test_case("fast=maybe", ModelSelectionError::InvalidFast.to_string(); "invalid_bool")]
+#[test_case("thinking=unknown", parse_thinking("unknown").unwrap_err().to_string(); "invalid_thinking")]
+#[test_case("openai/gpt-5{unknown=true}", unknown_option(); "unknown")]
+#[test_case("openai/gpt-5{fast=true", MALFORMED_MODEL_OPTIONS.into(); "unclosed")]
+#[test_case("openai/gpt-5{}", MALFORMED_MODEL_OPTIONS.into(); "empty")]
+#[test_case("openai/gpt-5{fast=true,}", MALFORMED_MODEL_OPTIONS.into(); "trailing_comma")]
+#[test_case("openai/gpt-5{fast=true}{thinking=high}", MALFORMED_MODEL_OPTIONS.into(); "multiple_blocks")]
+#[test_case("openai/gpt-5{fast}", MODEL_OPTION_KEY_VALUE.into(); "missing_option_value")]
+fn model_selection_rejects_duplicate_and_malformed_options(input: &str, expected: String) {
+    assert_eq!(
+        parse_model_selection(input).unwrap_err(),
+        CommandError::Producer(Arc::from(expected))
+    );
+}
+
+fn duplicate(key: &str) -> String {
+    ModelSelectionError::Duplicate(key.into()).to_string()
+}
+
+fn unknown_option() -> String {
+    ModelSelectionError::Unknown(UNKNOWN_OPTION_KEY.into()).to_string()
+}
+
+#[test_case("\"openai/gpt-5{thinking=high}\"", "openai/gpt-5{thinking=high}"; "quoted_options_literal")]
+#[test_case("\"fast=true\"", "fast=true"; "quoted_option_literal")]
+#[test_case("\"openai/\"'gpt-5'", "openai/gpt-5"; "concatenated_quotes")]
+#[test_case("'openai/gpt-5'", "openai/gpt-5"; "single_quoted_spec")]
+#[test_case("\"openai/gpt-5\"", "openai/gpt-5"; "double_quoted_spec")]
+fn fully_quoted_model_token_preserves_literal(input: &str, expected: &str) {
+    let selection = parse_model_selection(input).unwrap();
+    assert_eq!(selection.spec.as_deref(), Some(expected));
+    assert_eq!(selection.thinking, None);
+    assert_eq!(selection.fast, None);
+}
+
+#[test]
+fn builtin_argument_descriptors_carry_completion_metadata() {
+    let model = BUILTIN_COMMANDS
+        .iter()
+        .find(|command| command.id == BuiltinId::Model)
+        .unwrap()
+        .spec();
+    let theme = BUILTIN_COMMANDS
+        .iter()
+        .find(|command| command.id == BuiltinId::Theme)
+        .unwrap()
+        .spec();
+    assert!(matches!(model.arguments, CommandArguments::Positional(_)));
+    assert_eq!(
+        model
+            .arguments
+            .positional()
+            .unwrap()
+            .first()
+            .unwrap()
+            .completion,
+        CompletionPolicy::Replace
+    );
+    assert_eq!(
+        theme
+            .arguments
+            .positional()
+            .unwrap()
+            .first()
+            .unwrap()
+            .completion,
+        CompletionPolicy::Replace
+    );
+
+    let btw = BUILTIN_COMMANDS
+        .iter()
+        .find(|command| command.id == BuiltinId::Btw)
+        .unwrap()
+        .spec();
+    assert_eq!(btw.arguments, CommandArguments::Raw { required: true });
+}
+
+#[test]
+fn typed_usage_hint_fallback_preserves_explicit_hints() {
+    let typed = CommandSpec {
+        name: Arc::from("/typed"),
+        aliases: Arc::from([]),
+        arguments: CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("source", ArgumentKind::File),
+            PositionalArgument::optional("paths", ArgumentKind::Directory),
+        ])),
+        docs: CommandDocs {
+            summary: Arc::from("typed"),
+            argument_hint: None,
+        },
+        required_capabilities: TargetCapabilities::NONE,
+    };
+    assert_eq!(typed.argument_hint().as_deref(), Some("<source> [paths]"));
+
+    let explicit = CommandSpec {
+        docs: CommandDocs {
+            argument_hint: Some(Arc::from("<custom>")),
+            ..typed.docs.clone()
+        },
+        ..typed
+    };
+    assert_eq!(explicit.argument_hint().as_deref(), Some("<custom>"));
+    assert_eq!(
+        BUILTIN_COMMANDS
+            .iter()
+            .find(|command| command.id == BuiltinId::Cd)
+            .unwrap()
+            .spec()
+            .argument_hint()
+            .as_deref(),
+        Some("[path]")
+    );
+}

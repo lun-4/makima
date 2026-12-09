@@ -6,7 +6,6 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 
-use makima_providers::model_registry;
 use makima_providers::{
     CompleteModelSelection, ModelCapabilities, ModelOption, ModelSelection, ModelTier,
     ProviderRegistry,
@@ -263,7 +262,7 @@ impl ModelPicker {
         ];
         for spec in pinned.into_iter().flatten() {
             if !entries.iter().any(|entry| entry.spec == spec) {
-                entries.push(fallback_model_entry(spec));
+                entries.push(fallback_model_entry(spec, &self.providers));
             }
         }
         entries
@@ -662,9 +661,9 @@ impl Overlay for ModelPicker {
     }
 }
 
-fn fallback_model_entry(spec: &str) -> ModelEntry {
+fn fallback_model_entry(spec: &str, providers: &ProviderRegistry) -> ModelEntry {
     let (provider, id) = spec.split_once('/').unwrap_or(("Model", spec));
-    let override_tiers = model_registry::override_tiers(spec);
+    let override_tiers = providers.tiers().override_tiers(spec);
     ModelEntry {
         spec: spec.to_owned(),
         id: id.to_owned(),
@@ -696,7 +695,7 @@ fn parse_model_entry(spec: &str, providers: &ProviderRegistry) -> Option<ModelEn
     let (provider_str, model_id) = spec.split_once('/')?;
     let provider_display = providers.display_name(provider_str)?.to_string();
 
-    let override_tiers = model_registry::override_tiers(spec);
+    let override_tiers = providers.tiers().override_tiers(spec);
     let (tier, free) = match providers.model(spec) {
         Ok(m) => (m.tier.to_string(), m.free),
         Err(_) => (String::new(), false),
@@ -730,12 +729,10 @@ mod tests {
     use makima_providers::test_util::offline_ids;
     use makima_providers::{
         CompleteModelSelection, Effort, ModelCapabilities, ModelOption, ModelSelection, ModelTier,
-        ProviderRegistry, ThinkingConfig, ThinkingSupport, model_registry,
+        ProviderRegistry, ThinkingConfig, ThinkingSupport,
     };
-    use makima_storage::StateDir;
     use ratatui::{Terminal, backend::TestBackend, layout::Position};
-    use std::sync::{Arc, Mutex, MutexGuard};
-    use tempfile::TempDir;
+    use std::sync::Arc;
     use test_case::test_case;
 
     const ANTHROPIC: &str = "anthropic";
@@ -906,42 +903,6 @@ mod tests {
 
     fn picker(models: Arc<ArcSwapOption<Vec<String>>>) -> ModelPicker {
         ModelPicker::new(models, test_providers(), cache())
-    }
-
-    static MODEL_REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    struct ModelRegistryTestGuard {
-        _lock: MutexGuard<'static, ()>,
-        _temp_dir: TempDir,
-        state_dir: StateDir,
-        previous_strong: Option<String>,
-    }
-
-    impl ModelRegistryTestGuard {
-        fn new() -> Self {
-            let lock = MODEL_REGISTRY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous_strong = model_registry::tier_override(ModelTier::Strong);
-            let temp_dir = tempfile::tempdir().unwrap();
-            let state_dir = StateDir::from_path(temp_dir.path().to_path_buf());
-            Self {
-                _lock: lock,
-                _temp_dir: temp_dir,
-                state_dir,
-                previous_strong,
-            }
-        }
-    }
-
-    impl Drop for ModelRegistryTestGuard {
-        fn drop(&mut self) {
-            if let Some(previous) = self.previous_strong.take() {
-                model_registry::set_and_persist(previous, ModelTier::Strong, &self.state_dir);
-            } else {
-                model_registry::unset_and_persist(FALLBACK, ModelTier::Strong, &self.state_dir);
-            }
-        }
     }
 
     fn current(spec: &str) -> CompleteModelSelection {
@@ -1263,19 +1224,17 @@ mod tests {
 
     #[test]
     fn fallback_model_tier_shortcut_can_unassign_after_refresh() {
-        let registry_guard = ModelRegistryTestGuard::new();
         let models = models(&[CURRENT]);
-        let mut picker = picker(Arc::clone(&models));
+        let providers = test_providers();
+        let mut picker = ModelPicker::new(Arc::clone(&models), Arc::clone(&providers), cache());
         open(&mut picker, FALLBACK);
         assert!(matches!(
             picker.handle_key(key(KeyCode::Char('!'))),
             ModelPickerAction::AssignTier(spec, ModelTier::Strong) if spec == FALLBACK
         ));
-        model_registry::set_and_persist(
-            FALLBACK.to_owned(),
-            ModelTier::Strong,
-            &registry_guard.state_dir,
-        );
+        providers
+            .tiers()
+            .assign(FALLBACK.to_owned(), ModelTier::Strong);
         assert_eq!(picker.refresh(), Dirty::YES);
         assert_eq!(picker.highlighted_spec(), Some(FALLBACK));
         assert!(matches!(

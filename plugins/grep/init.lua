@@ -60,11 +60,6 @@ local function count_matches(entries)
   return string.format("%d matches in %d %s", matches, #entries, f)
 end
 
-local function grep_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.grep) or 10, keep = "head" }
-end
-
 local function dim_spans(spans)
   local result = {}
   for _, span in ipairs(spans) do
@@ -85,17 +80,14 @@ local function apply_grep_highlights(hl_tasks, view)
       texts[#texts + 1] = fl.text
     end
 
-    local highlighted = makima.ui.highlight(table.concat(texts, "\n"), task.ext, { independent = true })
-    if highlighted then
-      for i, fl in ipairs(task.lines) do
-        local hl_spans = highlighted[i]
-        if hl_spans then
-          local nr_span = view.all_lines[fl.idx][1]
-          local spans = fl.is_match and hl_spans or dim_spans(hl_spans)
-          view:update_line(fl.idx, { nr_span, table.unpack(spans) })
-        end
+    view:highlight(table.concat(texts, "\n"), task.ext, function(i, spans)
+      local fl = task.lines[i]
+      local line = fl and view.all_lines[fl.idx]
+      if not line then
+        return nil
       end
-    end
+      return fl.idx, { line[1], table.unpack(fl.is_match and spans or dim_spans(spans)) }
+    end, { independent = true })
   end
 end
 
@@ -103,7 +95,7 @@ end
 -- truncation marker), shown as-is so the view ends where the model's did.
 local function build_grep_view(entries, ctx, trailer)
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, grep_view_opts(ctx))
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "grep"))
 
   local max_nr = 0
   for _, entry in ipairs(entries) do
@@ -153,11 +145,6 @@ local function build_grep_view(entries, ctx, trailer)
   view:finish()
 
   apply_grep_highlights(hl_tasks, view)
-  view:flush()
-
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf
 end
 

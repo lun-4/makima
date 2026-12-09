@@ -1,8 +1,7 @@
+use makima_providers::PreparedProvider;
 use std::sync::Arc;
 
-use makima_agent::actor::{
-    AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch, PreparedModel,
-};
+use makima_agent::actor::{AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch};
 use makima_domain::ModelSelection;
 use makima_providers::model::FastSupport;
 
@@ -29,7 +28,7 @@ fn set_fast_support(
         index,
         ConfigPatch {
             fast: Some(false),
-            model: Some(PreparedModel { model, provider }),
+            model: Some(PreparedProvider { model, provider }),
             ..Default::default()
         },
     )
@@ -38,9 +37,12 @@ fn set_fast_support(
 fn settled_fast(event_loop: &EventLoop<'_>, index: usize) -> bool {
     let runtime = &event_loop.sessions[index];
     let (manager, root) = runtime.handles.manager_and_root();
-    let mut ticket =
-        super::reserve_config_change(&manager.lookup(root).unwrap(), &runtime.coordinator, None)
-            .unwrap();
+    let mut ticket = super::reserve_config_change(
+        super::ConfigTarget::Live(&manager.lookup(root).unwrap()),
+        &runtime.coordinator,
+        None,
+    )
+    .unwrap();
     let config = smol::block_on(ticket.wait_predecessor()).unwrap();
     let stored = AppSession::load(runtime.id(), &event_loop.ctx.storage).unwrap();
     let folded = stored.latest_state().unwrap();
@@ -164,11 +166,11 @@ fn explicit_root_approval_supersedes_saved_fast(fast_only: bool, pending: bool, 
                     .reserve_prepared_operation(None)
                     .unwrap()
                     .commit_when_ready(Some(ConfigChange::Refresh {
-                        expected: PreparedModel {
+                        expected: PreparedProvider {
                             model: current.model.clone(),
                             provider: Arc::clone(&current.provider),
                         },
-                        replacement: PreparedModel {
+                        replacement: PreparedProvider {
                             model,
                             provider: Arc::clone(&current.provider),
                         },

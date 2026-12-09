@@ -1,5 +1,4 @@
 use makima_domain::LockExt;
-use std::mem;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -16,7 +15,7 @@ use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Nucleo, Utf32String};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
@@ -25,6 +24,7 @@ use crate::components::coherent_completion::{Publication, Published};
 use crate::components::file_completion::{
     CompletionGridItem, CompletionGridState, render_completion_grid,
 };
+use crate::components::list_view::{accent_match, highlighted_spans};
 use crate::{
     repaint::{Cadence, Dirty},
     theme,
@@ -561,6 +561,18 @@ impl CommandPalette {
         item: makima_lua::CommandArgumentItem,
     ) {
         self.set_argument_completions(range, vec![item]);
+    }
+
+    /// Blocks until the background matcher has answered, so a fixture starts
+    /// from a palette that owes no `PENDING` frame.
+    #[cfg(test)]
+    pub(crate) fn settle_matcher(&mut self) {
+        let timeout = u64::try_from(MATCHER_SETTLE_TIMEOUT.as_millis()).unwrap();
+        assert!(
+            !self.nucleo.tick(timeout).running,
+            "command matcher did not settle"
+        );
+        let _ = self.tick_commands();
     }
 
     #[cfg(test)]
@@ -1410,9 +1422,7 @@ impl CommandPalette {
             return vec![Span::styled(desc.to_string(), desc_style)];
         };
         let t = theme::current();
-        let target_style = desc_style
-            .fg(t.accent.fg.unwrap_or_default())
-            .add_modifier(Modifier::BOLD);
+        let target_style = accent_match(desc_style, &t);
         vec![
             Span::styled(desc.to_string(), desc_style),
             Span::styled(ALIAS_NOTE, desc_style),
@@ -1738,33 +1748,8 @@ impl CommandPalette {
         if indices.is_empty() {
             return vec![Span::styled(text.to_string(), base)];
         }
-
-        let t = theme::current();
-        let highlight = base
-            .fg(t.accent.fg.unwrap_or_default())
-            .add_modifier(Modifier::BOLD);
-
-        let mut spans = Vec::new();
-        let mut in_match = false;
-        let mut run = String::new();
-
-        for (i, ch) in text.chars().enumerate() {
-            let is_match = indices.binary_search(&(i as u32)).is_ok();
-            if is_match != in_match && !run.is_empty() {
-                spans.push(Span::styled(
-                    mem::take(&mut run),
-                    if in_match { highlight } else { base },
-                ));
-            }
-            in_match = is_match;
-            run.push(ch);
-        }
-
-        if !run.is_empty() {
-            spans.push(Span::styled(run, if in_match { highlight } else { base }));
-        }
-
-        spans
+        let matched = accent_match(base, &theme::current());
+        highlighted_spans(text, indices, base, matched, usize::MAX).0
     }
 }
 

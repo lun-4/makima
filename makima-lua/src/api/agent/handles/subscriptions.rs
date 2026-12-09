@@ -8,7 +8,7 @@ use super::authority::authorize;
 use crate::agent_autocmd::{
     AGENT_CLOSED_EVENT, AGENT_IDLE_EVENT, CONFIG_CHANGED_EVENT, TURN_END_EVENT, TURN_START_EVENT,
 };
-use crate::agent_errors::TRUSTED_SUBSCRIPTION_REQUIRED;
+use crate::agent_errors::AgentApiError;
 use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, try_pair};
@@ -27,7 +27,10 @@ fn subscribe(
     handler: Function,
     event: &str,
 ) -> mlua::Result<Pair<LuaAgentSubscription>> {
-    try_pair!(ctx.trusted(lua).map_err(|_| TRUSTED_SUBSCRIPTION_REQUIRED));
+    try_pair!(
+        ctx.trusted(lua)
+            .map_err(|_| AgentApiError::TrustedSubscriptionRequired.message())
+    );
     try_pair!(authorize(lua, ctx, agent));
     let (plugin, _) = try_pair!(current_plugin(lua).ok_or("no active plugin identity"));
     let entry = AutocmdEntry::new(

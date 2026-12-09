@@ -10,20 +10,19 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
 use smol::Task;
-use unicode_width::UnicodeWidthStr;
 
-use makima_config::ModelPolicy;
-use makima_providers::login::{
-    ChoiceOption, InteractionRequest, InteractionService, LoginOutcome, LoginRequest, drive_login,
-};
+use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
+use makima_domain::ModelPolicy;
+use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{AgentError, ProviderRegistry};
 use makima_storage::StateDir;
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem, click_search_buffer};
-use crate::components::modal::Modal;
+use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_view::SearchLine;
+use crate::components::modal::{Modal, ModalSize};
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -343,9 +342,7 @@ impl LoginPicker {
         let area = self.input_area;
         match &mut self.step {
             Step::Choice { picker, .. } => picker.click_input(pos),
-            Step::Input { input, .. } => {
-                click_search_buffer(input, area, pos, super::CHEVRON.width() as u16)
-            }
+            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
             _ => false,
         }
     }
@@ -448,8 +445,7 @@ fn placeholder_line(text: &str) -> Line<'static> {
 fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect) {
     let modal = Modal {
         title: TITLE,
-        width_percent: 65,
-        max_height_percent: 45,
+        size: ModalSize::NOTES,
     };
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let (popup, inner) = modal.render(frame, area, height);
@@ -463,22 +459,11 @@ fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rec
 }
 
 fn input_line_with_cursor(input: &TextBuffer, secret: bool) -> Line<'static> {
-    let t = theme::current();
     let value = match secret {
         true => SECRET_MASK.repeat(input.value().chars().count()),
         false => input.value(),
     };
-    let cursor_byte = TextBuffer::char_to_byte(&value, input.x());
-    let (before, rest) = value.split_at(cursor_byte);
-    let mut chars = rest.chars();
-    let cursor_char = chars.next().unwrap_or(' ');
-    let after = chars.as_str();
-    Line::from(vec![
-        super::chevron_span(),
-        Span::raw(before.to_string()),
-        Span::styled(cursor_char.to_string(), t.cursor),
-        Span::raw(after.to_string()),
-    ])
+    SearchLine::chevron().line(&value, input.x())
 }
 
 pub enum LoginPickerAction {
@@ -490,6 +475,7 @@ pub enum LoginPickerAction {
 
 #[cfg(test)]
 mod tests {
+    use makima_lua::test_support::PluginHostTestExt;
     use std::time::Duration;
 
     use crossterm::event::KeyModifiers;
@@ -498,6 +484,7 @@ mod tests {
     use makima_lua::PluginHost;
     use makima_lua::test_support::InMemoryFs;
     use makima_lua::ui_sink::HostUi;
+    use makima_providers::ModelTiers;
     use makima_storage::auth::load_credentials;
     use makima_storage::model::read_model;
     use serde_json::json;
@@ -577,7 +564,7 @@ mod tests {
             .unwrap();
             host.load_source("fake_plugin", SOURCE).unwrap();
             let registry = host
-                .provider_registry(makima_providers::Timeouts::default())
+                .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
                 .unwrap();
             let storage = StateDir::from_path(state.path().to_path_buf());
             let (opened_tx, opened) = flume::unbounded();

@@ -1,3 +1,6 @@
+use makima_agent::SubmitWhen;
+use makima_lua::test_support::PluginHostTestExt;
+use makima_providers::PreparedProvider;
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -9,8 +12,8 @@ use std::{
 use makima_agent::CompactionOutcome;
 use makima_agent::{
     ActorBackend, AgentContextSnapshot, AgentInput, AgentManagerHandle, AgentMode, BackendResult,
-    ConfigChange, ConfigPatch, ControlWork, DoneReason, PreparedModel, RunSettings, ToolOutput,
-    TurnContext, TurnOutcome, WorkKind,
+    ConfigChange, ConfigPatch, DoneReason, RunSettings, ToolOutput, TurnContext, TurnOutcome,
+    WorkKind,
     actor::{
         ActorEvent, ActorHistory, DeliveryStatus, EffectiveAgentConfig, graph_quiescence_barrier,
     },
@@ -18,6 +21,8 @@ use makima_agent::{
     tools::{ToolContext, ToolRegistry, TurnToolBindings},
 };
 use makima_commands::CommandInvocation;
+use makima_domain::id::{MakimaId, SessionRef};
+use makima_lua::test_support::bounded;
 use makima_lua::{
     PluginHost,
     orchestration::{OrchestrationServices, TrustedTarget},
@@ -28,7 +33,6 @@ use makima_providers::{
     RequestOptions, Role, StreamResponse, TokenUsage,
     provider::{BoxFuture, Provider},
 };
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::paths::canonicalize_clean;
 use serde_json::{Value, json};
 
@@ -238,7 +242,7 @@ impl Provider for GatedProvider {
                     reply,
                 })
                 .unwrap();
-            common::bounded(response.recv_async()).await.unwrap()
+            bounded(response.recv_async()).await.unwrap()
         })
     }
 }
@@ -353,7 +357,12 @@ impl Fixture {
         host.wait_for_worker_barrier_for_test();
         root.actor()
             .unwrap()
-            .admit_turn(ordinary_input(INITIAL), None, INITIAL.into())
+            .submit(
+                ordinary_input(INITIAL),
+                None,
+                INITIAL.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         ready.recv_timeout(SHUTDOWN_TIMEOUT).unwrap();
         context = held_context.lock().unwrap().take().unwrap();
@@ -378,7 +387,7 @@ impl Fixture {
     }
 
     async fn request(&self) -> Request {
-        common::bounded(self.requests.recv_async()).await.unwrap()
+        bounded(self.requests.recv_async()).await.unwrap()
     }
 
     async fn request_for(&self, prompt: &str) -> Request {
@@ -480,7 +489,7 @@ fn runtime_gate_controls_real_transition() {
         assert!(request.contains(STEERING));
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
         request.respond(common::canned_reply(REPLY));
-        let result = decode_output(common::bounded(wait).await.output.unwrap());
+        let result = decode_output(bounded(wait).await.output.unwrap());
         assert_eq!(result["status"], "done");
         assert_eq!(result["result"]["turn_id"], task["turn_id"]);
         assert_eq!(result["result"]["text"], REPLY);
@@ -554,7 +563,7 @@ fn lua_mixed_sender_submission_preserves_authority(trusted_starts: bool) {
             AgentMode::Build
         );
         request.respond(common::canned_reply(REPLY));
-        let result = common::bounded(ticket.wait_result()).await;
+        let result = bounded(ticket.wait_result()).await;
         assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
         assert_eq!(result.provenance, provenance);
         assert!(root.actor().is_ok());
@@ -578,7 +587,12 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
         let root = fixture.manager.root().unwrap();
         let actor = ActorProbe::child(&fixture.manager, root.id()).actor;
         let queued = actor
-            .admit_turn(ordinary_input(QUEUED), None, QUEUED.into())
+            .submit(
+                ordinary_input(QUEUED),
+                None,
+                QUEUED.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let change = smol::spawn(
             actor
@@ -644,10 +658,10 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
                 break;
             }
         }
-        common::bounded(change).await.unwrap();
+        bounded(change).await.unwrap();
         for ticket in [queued, after] {
             assert!(matches!(
-                common::bounded(ticket.wait()).await,
+                bounded(ticket.wait()).await,
                 TurnOutcome::Completed { .. }
             ));
         }
@@ -689,7 +703,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
         let child_ticket = child_actor.latest_ticket().unwrap();
         request.respond(common::canned_tool_use(TASK_WAIT, wait_input(&child)));
         let child_request = fixture.request_for(PROMPTS[1]).await;
-        common::bounded(async {
+        bounded(async {
             while fixture.tool("alignment_wait_entered", json!({})) != json!(true) {
                 smol::future::yield_now().await;
             }
@@ -709,7 +723,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
                 .reserve_prepared_operation(None)
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::clone(&fixture.context.provider),
                         model: Model::from_spec(UPDATED_MODEL).unwrap(),
                     }),
@@ -726,19 +740,19 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
             )
             .unwrap();
         assert_ne!(after.turn_id(), original.turn_id());
-        let cancelled = common::bounded(original.wait_result()).await;
+        let cancelled = bounded(original.wait_result()).await;
         assert!(matches!(cancelled.outcome, TurnOutcome::Cancelled { .. }));
         assert!(child_ticket.peek_result().is_none());
         assert!(!child_request.reply.is_disconnected());
         assert!(child_actor.snapshot().active_turn.is_some());
-        common::bounded(change).await.unwrap();
+        bounded(change).await.unwrap();
         let resumed = fixture.request_for(PROMPTS[0]).await;
         assert_eq!(resumed.model, UPDATED_MODEL);
         assert!(resumed.contains(AFTER_CUT));
         assert!(!resumed.contains(BEFORE_CUT));
         child_request.respond(common::canned_reply(REPLY));
         assert!(matches!(
-            common::bounded(child_ticket.wait()).await,
+            bounded(child_ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         resumed.respond(common::canned_reply(REPLY));
@@ -748,11 +762,11 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
         assert!(reported.contains(AFTER_CUT));
         reported.respond(common::canned_reply(REPLY));
         assert!(matches!(
-            common::bounded(after.wait()).await,
+            bounded(after.wait()).await,
             TurnOutcome::Completed { .. }
         ));
         assert_eq!(
-            common::bounded(original.wait_result()).await.outcome,
+            bounded(original.wait_result()).await.outcome,
             cancelled.outcome
         );
         assert_eq!(
@@ -763,7 +777,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
             child_actor.effective_config().unwrap().model.spec(),
             common::default_model().spec()
         );
-        let drained = common::bounded(graph_quiescence_barrier(&[child_actor, actor]))
+        let drained = bounded(graph_quiescence_barrier(&[child_actor, actor]))
             .await
             .unwrap();
         assert!(drained.iter().all(|probe| probe.is_quiescent()));
@@ -785,7 +799,12 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
         let actor = ActorProbe::child(&fixture.manager, root.id()).actor;
         let first = actor.latest_ticket().unwrap();
         let exact = actor
-            .admit_turn(ordinary_input(EXACT), None, EXACT.into())
+            .submit(
+                ordinary_input(EXACT),
+                None,
+                EXACT.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
         let before = actor
             .submit(
@@ -802,7 +821,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 .reserve_prepared_operation(None)
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
-                    model: Some(PreparedModel {
+                    model: Some(PreparedProvider {
                         provider: Arc::clone(&fixture.context.provider),
                         model: Model::from_spec(UPDATED_MODEL).unwrap(),
                     }),
@@ -845,10 +864,10 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
             }
             request.respond(common::canned_reply(REPLY));
         }
-        common::bounded(change).await.unwrap();
+        bounded(change).await.unwrap();
         for ticket in [first, exact, before, after] {
             assert!(matches!(
-                common::bounded(ticket.wait()).await,
+                bounded(ticket.wait()).await,
                 TurnOutcome::Completed { .. }
             ));
         }
@@ -865,9 +884,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 .spec(),
             common::default_model().spec()
         );
-        let drained = common::bounded(graph_quiescence_barrier(&[actor]))
-            .await
-            .unwrap();
+        let drained = bounded(graph_quiescence_barrier(&[actor])).await.unwrap();
         assert!(drained.iter().all(|probe| probe.is_quiescent()));
         assert!(fixture.requests.is_empty());
         fixture.close(&task);
@@ -935,7 +952,7 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
         response.usage = REQUEST_USAGE;
         request.respond(response);
         probe.idle_after_end().await;
-        let result = common::bounded(probe.actor.latest_ticket().unwrap().wait_result()).await;
+        let result = bounded(probe.actor.latest_ticket().unwrap().wait_result()).await;
         assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
         assert_eq!(result.outcome.num_turns(), 2);
         assert_eq!(
@@ -978,7 +995,7 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
             fixture.tool(TASK_WAIT, wait_input(&successor))["result"]["text"],
             REPLY
         );
-        let drained = common::bounded(graph_quiescence_barrier(&[probe.actor.clone()]))
+        let drained = bounded(graph_quiescence_barrier(&[probe.actor.clone()]))
             .await
             .unwrap();
         assert!(drained.iter().all(|probe| probe.is_quiescent()));
@@ -1013,7 +1030,7 @@ fn lua_shared_turn_failure_never_completes_omitted_steering(budget: bool) {
                 }))
                 .unwrap();
         }
-        let result = common::bounded(ticket.wait_result()).await;
+        let result = bounded(ticket.wait_result()).await;
         let TurnOutcome::Failed { failure, .. } = &result.outcome else {
             panic!(
                 "omitted steering must not be reported completed: {:?}",
@@ -1033,9 +1050,7 @@ fn lua_shared_turn_failure_never_completes_omitted_steering(budget: bool) {
         assert_eq!(waited["result"]["status"], "failed");
         assert_eq!(waited["result"]["turn_id"], task["turn_id"]);
         assert_eq!(fixture.tool(TASK_WAIT, wait_input(&task)), waited);
-        let drained = common::bounded(graph_quiescence_barrier(&[actor]))
-            .await
-            .unwrap();
+        let drained = bounded(graph_quiescence_barrier(&[actor])).await.unwrap();
         assert!(drained.iter().all(|probe| probe.is_quiescent()));
         assert!(fixture.requests.is_empty());
         fixture.close(&task);
@@ -1126,15 +1141,6 @@ impl ActorBackend for ManagedDriver {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -1179,7 +1185,7 @@ impl ActorProbe {
     }
 
     async fn idle_after_end(&mut self) {
-        common::bounded(async {
+        bounded(async {
             let mut ended = false;
             loop {
                 let event = self.events.recv_async().await.unwrap();
@@ -1214,9 +1220,7 @@ impl ActorProbe {
 
 async fn graph_probe(probes: &mut [&mut ActorProbe; 3]) -> [usize; 3] {
     let actors: Vec<_> = probes.iter().map(|probe| probe.actor.clone()).collect();
-    let drained = common::bounded(graph_quiescence_barrier(&actors))
-        .await
-        .unwrap();
+    let drained = bounded(graph_quiescence_barrier(&actors)).await.unwrap();
     assert!(drained.iter().all(|probe| probe.is_quiescent()));
     std::array::from_fn(|index| probes[index].executed_deliveries())
 }
@@ -1254,9 +1258,14 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         let driver = root
             .actor()
             .unwrap()
-            .admit_turn(ordinary_input(INITIAL), None, INITIAL.into())
+            .submit(
+                ordinary_input(INITIAL),
+                None,
+                INITIAL.into(),
+                SubmitWhen::Queue.into(),
+            )
             .unwrap();
-        common::bounded(spawned.recv_async()).await.unwrap();
+        bounded(spawned.recv_async()).await.unwrap();
         let mut a = ActorProbe::child(&manager, root.id());
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
@@ -1309,8 +1318,8 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         request.respond(common::canned_reply(REPLY));
         a.idle_after_end().await;
         let original_a = a.actor.latest_ticket().unwrap();
-        let original_a_result = common::bounded(original_a.wait_result()).await;
-        let original_b_result = common::bounded(original_b.wait_result()).await;
+        let original_a_result = bounded(original_a.wait_result()).await;
+        let original_b_result = bounded(original_b.wait_result()).await;
 
         leaf.respond(common::canned_reply(REPLY));
         c.idle_after_end().await;
@@ -1336,8 +1345,8 @@ fn automatic_graph_continuations(extra_continuation: bool) {
             original_b.peek(),
             Some(TurnOutcome::Cancelled { .. })
         ));
-        let retained_a = common::bounded(original_a.wait_result()).await;
-        let retained_b = common::bounded(original_b.wait_result()).await;
+        let retained_a = bounded(original_a.wait_result()).await;
+        let retained_b = bounded(original_b.wait_result()).await;
         assert_eq!(retained_a.outcome, original_a_result.outcome);
         assert_eq!(retained_a.text, original_a_result.text);
         assert_eq!(retained_b.outcome, original_b_result.outcome);
@@ -1347,7 +1356,12 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         if extra_continuation {
             let leaf_turn = c
                 .actor
-                .admit_turn(ordinary_input(STEERING), None, STEERING.into())
+                .submit(
+                    ordinary_input(STEERING),
+                    None,
+                    STEERING.into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             let request = fixture.request().await;
             assert!(request.contains(PROMPTS[2]));
@@ -1362,7 +1376,7 @@ fn automatic_graph_continuations(extra_continuation: bool) {
             assert!(leaf_turn.peek_result().is_none());
             request.respond(common::canned_reply(REPLY));
             c.idle_after_end().await;
-            common::bounded(leaf_turn.wait()).await;
+            bounded(leaf_turn.wait()).await;
             for probe in [&mut b, &mut a] {
                 let request = fixture.request().await;
                 assert!(request.messages.iter().any(Message::is_observation));
@@ -1375,7 +1389,7 @@ fn automatic_graph_continuations(extra_continuation: bool) {
                 request.respond(common::canned_reply(REPLY));
                 probe.idle_after_end().await;
             }
-            let drained = common::bounded(barrier).await.unwrap();
+            let drained = bounded(barrier).await.unwrap();
             assert!(drained.iter().all(|probe| probe.is_quiescent()));
             let extra = graph_probe(&mut [&mut c, &mut b, &mut a]).await;
             assert_ne!(
@@ -1385,10 +1399,8 @@ fn automatic_graph_continuations(extra_continuation: bool) {
             assert_eq!(extra, [0, 2, 3]);
         }
         release.send(()).unwrap();
-        common::bounded(driver.wait()).await;
-        let drained = common::bounded(manager.drain_graph_for_test())
-            .await
-            .unwrap();
+        bounded(driver.wait()).await;
+        let drained = bounded(manager.drain_graph_for_test()).await.unwrap();
         assert_eq!(drained.len(), 4);
         assert!(drained.iter().all(|(_, probe)| probe.is_quiescent()));
         assert_eq!(
@@ -1431,7 +1443,7 @@ fn task_send_after_settlement_starts_successor(state: SettledState) {
             SettledState::Done => request.respond(common::canned_reply(REPLY)),
             SettledState::Cancelled => {
                 actor.cancel_local(0);
-                common::bounded(original.wait_result()).await;
+                bounded(original.wait_result()).await;
                 drop(request);
             }
             SettledState::Failed => request
@@ -1441,7 +1453,7 @@ fn task_send_after_settlement_starts_successor(state: SettledState) {
                 }))
                 .unwrap(),
         }
-        let result = common::bounded(original.wait_result()).await;
+        let result = bounded(original.wait_result()).await;
         assert!(match state {
             SettledState::Done => matches!(result.outcome, TurnOutcome::Completed { .. }),
             SettledState::Cancelled => matches!(result.outcome, TurnOutcome::Cancelled { .. }),

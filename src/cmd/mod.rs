@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
 use makima_config::{Config, PermissionsConfig, load_permissions};
@@ -98,9 +99,13 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
     match cli.command.take() {
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
-            makima_providers::model_registry::load_from_storage(&storage);
-            let (_host, providers, config) =
-                subcmd::provider_host(&startup_cwd()?, cli.no_plugins, cli.no_jit, trust_mode)?;
+            let (_host, providers, config) = subcmd::provider_host(
+                &startup_cwd()?,
+                cli.no_plugins,
+                cli.no_jit,
+                trust_mode,
+                model_tiers::load(&storage),
+            )?;
             match action {
                 AuthAction::Login { provider } => subcmd::auth_login(
                     provider.as_deref(),
@@ -154,8 +159,6 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             yolo,
             automode,
         }) => {
-            // The subcommand's copies fold into the global flags so every mode
-            // reads them from one place.
             cli.yolo |= yolo;
             cli.automode |= automode;
             acp::run(&cli, startup_cwd()?, model, trust_mode)?;

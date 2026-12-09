@@ -8,6 +8,7 @@ local compat = require("providers.openai_compat")
 local http = require("providers.http")
 local responses = require("providers.responses")
 local thinking = require("providers.thinking")
+local util = require("providers.util")
 
 local M = {}
 
@@ -22,7 +23,6 @@ local DEFAULT_HOST = "github.com"
 local TOKEN_ENVS = { "GH_COPILOT_TOKEN", "COPILOT_GITHUB_TOKEN" }
 local GRAPHQL_QUERY = "query { viewer { copilotEndpoints { api } } }"
 local API_VERSION = "2025-10-01"
-local ANTHROPIC_VERSION = "2023-06-01"
 local EDITOR = "Makima/"
 local INTERACTION = "conversation-agent"
 local INITIATOR = "agent"
@@ -100,10 +100,6 @@ M.def = {
   },
 }
 
-local function trim(text)
-  return text:match("^%s*(.-)%s*$")
-end
-
 local function push_unique(list, value)
   if not table.find(list, value) then
     list[#list + 1] = value
@@ -136,7 +132,7 @@ end
 -- saved one. Nil when there is none, or nil plus a read error.
 function M.token(ctx)
   for _, name in ipairs(TOKEN_ENVS) do
-    local token = trim(makima.uv.os_getenv(name) or "")
+    local token = util.trim(makima.uv.os_getenv(name))
     if token ~= "" then
       return { token = token, host = DEFAULT_HOST, env = name }
     end
@@ -163,8 +159,8 @@ end
 -- The Copilot client's `hosts.json` and `apps.json`, then the gh CLI's
 -- `hosts.yml`, decoded. YAML is a superset of JSON, so one parser reads all.
 function M.config_files()
-  local base = makima.uv.os_getenv("XDG_CONFIG_HOME")
-  if not base or base == "" then
+  local base = util.env("XDG_CONFIG_HOME")
+  if not base then
     local home = makima.uv.os_homedir()
     if not home then
       return {}
@@ -461,11 +457,10 @@ local function stream(state, model, ctx, request, emit)
   end
   request.fast = false
   if data.route == "messages" then
-    local extra = { ["anthropic-version"] = ANTHROPIC_VERSION }
     return http.post_stream(
       ctx,
       auth.endpoint .. MESSAGES_PATH,
-      headers(state, auth, true, extra),
+      headers(state, auth, true, anthropic.headers()),
       anthropic.build_request(request),
       anthropic.stream,
       emit

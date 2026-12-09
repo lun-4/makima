@@ -1,7 +1,5 @@
-use crate::{
-    id::AgentId,
-    session_state::{StoredAgentLifecycle, StoredAgentRecord},
-};
+use crate::session_state::{StoredAgentLifecycle, StoredAgentRecord};
+use makima_domain::id::AgentId;
 
 pub fn test_record(id: AgentId, parent: Option<AgentId>) -> StoredAgentRecord {
     StoredAgentRecord {

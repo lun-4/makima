@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use makima_agent::types::InlineStyle;
@@ -12,8 +11,7 @@ use crate::runtime::{TaskHandle, lock_cell};
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
 pub(crate) struct BufferStore {
-    buffers: HashMap<u32, Arc<SharedBuf>>,
-    next_id: u32,
+    buffers: Vec<Arc<SharedBuf>>,
     live_buf: Option<Arc<SharedBuf>>,
     slots: Vec<HandlerSlot>,
 }
@@ -45,8 +43,7 @@ fn track_slot(lua: &Lua, slot: HandlerSlot) {
 impl BufferStore {
     pub fn new() -> Self {
         Self {
-            buffers: HashMap::new(),
-            next_id: 1,
+            buffers: Vec::new(),
             live_buf: None,
             slots: Vec::new(),
         }
@@ -54,10 +51,8 @@ impl BufferStore {
 
     pub fn create(&mut self) -> BufHandle {
         let buf = Arc::new(SharedBuf::new());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.buffers.insert(id, Arc::clone(&buf));
-        BufHandle { id, buf }
+        self.buffers.push(Arc::clone(&buf));
+        BufHandle { buf }
     }
 
     pub fn create_live(&mut self) -> BufHandle {
@@ -66,23 +61,6 @@ impl BufferStore {
             self.live_buf = Some(Arc::clone(&handle.buf));
         }
         handle
-    }
-
-    #[cfg(test)]
-    pub fn append_line(&mut self, id: u32, line: SnapshotLine) {
-        if let Some(buf) = self.buffers.get(&id) {
-            buf.append(line);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn len(&self, id: u32) -> usize {
-        self.buffers.get(&id).map_or(0, |b| b.len())
-    }
-
-    #[cfg(test)]
-    pub fn take(&mut self, id: u32) -> Option<makima_agent::BufferSnapshot> {
-        self.buffers.remove(&id).map(|b| b.take())
     }
 
     pub fn track(&mut self, slot: HandlerSlot) {
@@ -107,8 +85,6 @@ impl BufferStore {
 /// `on_live_buf`) routes clicks to the one handler the owner registered.
 #[derive(Clone)]
 pub(crate) struct BufHandle {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub id: u32,
     pub buf: Arc<SharedBuf>,
 }
 
@@ -117,7 +93,7 @@ impl BufHandle {
     /// delivered through `on_live_buf`. Clicks still reach the owner's
     /// handler.
     pub(crate) fn foreign(buf: Arc<SharedBuf>) -> Self {
-        Self { id: 0, buf }
+        Self { buf }
     }
 
     pub(crate) fn click_fn(&self) -> Option<Function> {
@@ -510,56 +486,13 @@ mod tests {
     use test_case::test_case;
 
     #[test]
-    fn take_removes_buffer_from_store() {
-        let mut store = BufferStore::new();
-        let id = store.create().id;
-        store.append_line(
-            id,
-            SnapshotLine {
-                spans: vec![SnapshotSpan {
-                    text: "hello".into(),
-                    style: SpanStyle::Default,
-                }],
-            },
-        );
-        let snap = store.take(id);
-        assert!(snap.is_some());
-        assert_eq!(snap.unwrap().lines.len(), 1);
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
-    fn take_nonexistent_id_returns_none() {
-        let mut store = BufferStore::new();
-        assert!(store.take(999).is_none());
-    }
-
-    #[test]
-    fn append_to_nonexistent_id_is_noop() {
-        let mut store = BufferStore::new();
-        store.append_line(42, SnapshotLine { spans: vec![] });
-        assert_eq!(store.len(42), 0);
-    }
-
-    #[test]
     fn clear_frees_all_buffers() {
         let mut store = BufferStore::new();
-        let a = store.create().id;
-        let b = store.create().id;
-        store.append_line(a, SnapshotLine { spans: vec![] });
-        store.append_line(b, SnapshotLine { spans: vec![] });
+        let a = store.create();
+        let b = store.create();
         store.clear();
-        assert!(store.take(a).is_none());
-        assert!(store.take(b).is_none());
-    }
-
-    #[test]
-    fn clear_does_not_reset_next_id() {
-        let mut store = BufferStore::new();
-        store.create();
-        store.create();
-        store.clear();
-        assert_eq!(store.create().id, 3);
+        assert_eq!(Arc::strong_count(&a.buf), 1);
+        assert_eq!(Arc::strong_count(&b.buf), 1);
     }
 
     #[test_case("#ff0000", Some((255, 0, 0))   ; "red")]
@@ -686,12 +619,8 @@ mod tests {
     #[test]
     fn buf_handle_line_and_len_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -704,8 +633,7 @@ mod tests {
         let len: usize = lua.load("return buf:len()").eval().unwrap();
         assert_eq!(len, 2);
 
-        let store = lua.app_data_ref::<BufferStore>().unwrap();
-        assert_eq!(store.len(id), 2);
+        assert_eq!(buf.len(), 2);
     }
 
     #[test]
@@ -727,12 +655,8 @@ mod tests {
     #[test]
     fn buf_handle_line_with_inline_style_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -741,8 +665,7 @@ mod tests {
             .exec()
             .unwrap();
 
-        let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-        let snap = store.take(id).unwrap();
+        let snap = buf.take();
         assert_eq!(snap.lines.len(), 1);
         assert_eq!(snap.lines[0].spans[0].text, "ERROR");
         match &snap.lines[0].spans[0].style {
@@ -755,21 +678,11 @@ mod tests {
     }
 
     #[test]
-    fn create_live_and_take() {
-        let mut store = BufferStore::new();
-        let handle = store.create_live();
-        let id = handle.id;
-        store.append_line(id, SnapshotLine { spans: vec![] });
-        assert!(store.take(id).is_some());
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
     fn create_live_second_call_does_not_overwrite_first() {
         let mut store = BufferStore::new();
         let handle1 = store.create_live();
         let handle2 = store.create_live();
-        assert_ne!(handle1.id, handle2.id);
+        assert!(!Arc::ptr_eq(&handle1.buf, &handle2.buf));
         handle1.buf.append(SnapshotLine { spans: vec![] });
         let live = store.live_buf().unwrap();
         assert_eq!(live.len(), 1);
@@ -794,7 +707,7 @@ mod tests {
                 style: SpanStyle::Default,
             }],
         });
-        assert_eq!(store.len(handle.id), 1);
+        assert_eq!(handle.buf.len(), 1);
         assert_eq!(store.live_buf().unwrap().len(), 1);
     }
 

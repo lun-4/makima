@@ -1,6 +1,9 @@
 use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, GraphLifecycle, ManagerError, ResidentAgent,
 };
+use crate::SubmitWhen;
+use crate::actor::ActorCheckpoint;
+use crate::test_util::HANG_GUARD;
 use crate::{
     AgentId, AgentInput, AgentMode, DoneReason, History, RunSettings, TurnCancellationReason,
     TurnId, TurnOutcome, TurnProvenance, TurnResult, TurnTicket,
@@ -10,18 +13,16 @@ use crate::{
     tools::offload::OffloadStore,
 };
 use futures_lite::future::or;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::{Message, Model, provider::unconfigured};
 use makima_storage::{
-    id::{MakimaId, SessionRef},
-    session_state::{
-        MAX_INLINE_TURN_RESULT_BYTES, StateChange, StoredOffloadRef, StoredPayload,
-        StoredTurnResult,
-    },
+    session_state::MAX_INLINE_TURN_RESULT_BYTES, session_state::StateChange,
+    session_state::StoredOffloadRef, session_state::StoredPayload, session_state::StoredTurnResult,
     test_util::test_record,
 };
 use serde_json::json;
 use smol::Timer;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(unix)]
 use std::{fs, os::unix::fs::symlink};
 use tempfile::TempDir;
@@ -30,7 +31,6 @@ use test_case::test_case;
 const MODEL: &str = "test/model";
 const HISTORY_TEXT: &str = "retained conversation";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const POP_GATE_TIMEOUT: &str = "turn did not reach the pop gate";
 #[cfg(unix)]
 const REPLACEMENT: &str = "replacement";
@@ -189,13 +189,7 @@ impl Fixture {
     }
 
     async fn shutdown(&self) {
-        assert!(
-            self.manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(self.manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     }
 }
 
@@ -244,9 +238,9 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
         fixture.activate().await;
         let agent = fixture.manager.reference(fixture.agent_id());
         let actor = fixture.manager.actor(fixture.agent_id()).unwrap();
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let pending = actor
-            .admit_turn(
+            .submit(
                 AgentInput {
                     message: HISTORY_TEXT.into(),
                     images: Vec::new(),
@@ -255,10 +249,11 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
                 },
                 None,
                 HISTORY_TEXT.into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         or(async { popped.recv_async().await.unwrap() }, async {
-            Timer::after(SHUTDOWN_TIMEOUT).await;
+            Timer::after(HANG_GUARD).await;
             panic!("{POP_GATE_TIMEOUT}");
         })
         .await;

@@ -11,13 +11,15 @@
 
 use makima_domain::LockExt;
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 use serde::Deserialize;
 
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::{InUnloadOrder, PluginRegistry};
 use crate::api::util::command::{
     CommandArgumentItem, CommandCompletionCallbacks, CommandHandlerMap,
 };
@@ -34,7 +36,7 @@ const TRAILING_PUNCTUATION: &[char] = &[
 /// An `@` at `at_byte` begins a token only if it starts the text or the byte
 /// immediately before it is whitespace. Shared by the popup (via `makima-ui`)
 /// and the expander parser so both agree on what counts as a reference.
-pub fn at_is_token_start(text: &str, at_byte: usize) -> bool {
+pub(crate) fn at_is_token_start(text: &str, at_byte: usize) -> bool {
     text[..at_byte]
         .chars()
         .next_back()
@@ -65,21 +67,38 @@ pub struct CompletionCtx {
     pub models: Vec<String>,
 }
 
-/// `plugin -> prefix -> get_items fn`. One source per prefix per plugin;
-/// re-registering a prefix drops the previous function. A newtype so its
-/// `app_data` slot is distinct from `ExpanderStore` (both hold the same shape).
-#[derive(Default)]
-pub(crate) struct CompletionStore(pub(crate) HashMap<Arc<str>, HashMap<String, Function>>);
+pub(crate) struct Sources;
+pub(crate) struct Expanders;
 
-#[derive(Default)]
-pub(crate) struct PendingCompletionStore(pub(crate) HashMap<String, Function>);
+/// `plugin -> prefix -> fn`; re-registering a prefix drops the previous
+/// function. {K} gives sources and expanders their own `app_data` slot.
+pub(crate) struct PrefixFns<K>(
+    pub(crate) HashMap<Arc<str>, HashMap<String, Function>>,
+    PhantomData<K>,
+);
 
-/// `plugin -> prefix -> expander fn`. Aliases are separate prefix entries.
-#[derive(Default)]
-pub(crate) struct ExpanderStore(pub(crate) HashMap<Arc<str>, HashMap<String, Function>>);
+impl<K> Default for PrefixFns<K> {
+    fn default() -> Self {
+        Self(HashMap::new(), PhantomData)
+    }
+}
 
-#[derive(Default)]
-pub(crate) struct PendingExpanderStore(pub(crate) HashMap<String, Function>);
+impl<K: 'static> PluginRegistry for PrefixFns<K>
+where
+    Self: InUnloadOrder,
+{
+    type Released = Option<HashMap<String, Function>>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Self::Released {
+        self.0.remove(plugin)
+    }
+}
+
+/// `get_items` functions by prefix.
+pub(crate) type CompletionStore = PrefixFns<Sources>;
+/// Expanders by prefix; aliases are separate prefix entries.
+pub(crate) type ExpanderStore = PrefixFns<Expanders>;
+pub(crate) type PendingPrefixFns = Arc<Mutex<HashMap<String, Function>>>;
 
 fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
     if lua.app_data_ref::<T>().is_none() {
@@ -106,12 +125,12 @@ fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
 fn register_completion_source(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
-    #[ctx] pending: Arc<Mutex<PendingCompletionStore>>,
+    #[ctx] pending: PendingPrefixFns,
     prefix: String,
     spec: Table,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {
@@ -120,7 +139,7 @@ fn register_completion_source(
             .app_data_mut::<CompletionStore>()
             .ok_or_else(|| mlua::Error::runtime("completion store not available"))?;
         if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending.lock_unpoisoned().0.insert(prefix, get_items);
+            pending.lock_unpoisoned().insert(prefix, get_items);
         } else {
             store.0.entry(plugin).or_default().insert(prefix, get_items);
         }
@@ -151,12 +170,12 @@ fn register_completion_source(
 fn register_expander(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
-    #[ctx] pending: Arc<Mutex<PendingExpanderStore>>,
+    #[ctx] pending: PendingPrefixFns,
     prefix: String,
     f: Function,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {
@@ -164,7 +183,7 @@ fn register_expander(
             .app_data_mut::<ExpanderStore>()
             .ok_or_else(|| mlua::Error::runtime("expander store not available"))?;
         if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending.lock_unpoisoned().0.insert(prefix, f);
+            pending.lock_unpoisoned().insert(prefix, f);
         } else {
             store.0.entry(plugin).or_default().insert(prefix, f);
         }
@@ -179,7 +198,7 @@ lua_table! {
     /// and expanders (submit-time token replacement) keyed by prefix. The
     /// built-in `skill`, `task`, and `model` plugins provide the defaults; you
     /// can add your own kinds the same way.
-    extend "makima.api" => pub(crate) fn add_completion_fns(plugin: Arc<str>, pending_sources: Arc<Mutex<PendingCompletionStore>>, pending_expanders: Arc<Mutex<PendingExpanderStore>>), DOCS [
+    extend "makima.api" => pub(crate) fn add_completion_fns(plugin: Arc<str>, pending_sources: PendingPrefixFns, pending_expanders: PendingPrefixFns), DOCS [
         register_completion_source(plugin, pending_sources), register_expander(plugin, pending_expanders),
     ]
 }
@@ -202,9 +221,7 @@ pub struct ActiveAtToken {
     pub value: String,
     /// Byte range in the source text, including `@` and any quote delimiters.
     pub range: std::ops::Range<usize>,
-    /// Opening quote when the value is quoted.
     pub quote: Option<char>,
-    /// Whether this token is safe to submit.
     pub status: AtTokenStatus,
 }
 
@@ -794,18 +811,6 @@ pub(crate) async fn run_command_argument_lifecycle(
     }
 }
 
-/// Drop everything `plugin` registered. Called from `clear_plugin` so an
-/// unloaded plugin's sources and expanders go away with it.
-pub(crate) fn clear_plugin(lua: &Lua, plugin: &str) {
-    let plugin: Arc<str> = Arc::from(plugin);
-    if let Some(mut store) = lua.app_data_mut::<CompletionStore>() {
-        store.0.remove(&plugin);
-    }
-    if let Some(mut store) = lua.app_data_mut::<ExpanderStore>() {
-        store.0.remove(&plugin);
-    }
-}
-
 /// Ensure the stores exist before plugins load. Idempotent.
 pub(crate) fn install(lua: &Lua) {
     install_store::<CompletionStore>(lua);
@@ -1307,7 +1312,7 @@ mod tests {
         assert!(
             !smol::block_on(collect_completion_items(&lua, &CompletionCtx::default())).is_empty()
         );
-        clear_plugin(&lua, "test");
+        crate::api::registry::unload_plugin(&lua, "test");
         assert!(
             smol::block_on(collect_completion_items(&lua, &CompletionCtx::default())).is_empty()
         );

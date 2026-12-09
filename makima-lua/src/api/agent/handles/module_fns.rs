@@ -6,7 +6,7 @@ use mlua::{Lua, Table, UserDataRef, Value as LuaValue};
 
 use super::authority::{authorize, context_graph, lookup, observe, scope};
 use super::{AgentOwners, LuaAgent, LuaAgentRef, compaction_guard};
-use crate::agent_errors::{DELEGATED_FOCUS, FOREIGN_AGENT_REFERENCE, NO_FOCUSED_AGENT};
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaSession, build_session};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -27,9 +27,11 @@ pub(crate) fn current(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<
 /// Resolves the agent that has UI focus now, pinned against later focus changes.
 pub(crate) fn focused_agent_ref(lua: &Lua) -> Result<LuaAgentRef, String> {
     if in_delegated_tool(lua) {
-        return Err(DELEGATED_FOCUS.into());
+        return Err(AgentApiError::DelegatedFocus.into());
     }
-    let held = resolve_target(lua, None)?.ok_or(NO_FOCUSED_AGENT)?.target;
+    let held = resolve_target(lua, None)?
+        .ok_or(AgentApiError::NoFocusedAgent)?
+        .target;
     Ok(LuaAgentRef {
         manager: held.manager(),
         id: held.id(),
@@ -75,7 +77,7 @@ fn get(lua: &Lua, ctx: UserDataRef<LuaCtx>, reference: LuaValue) -> mlua::Result
         LuaValue::UserData(reference) => {
             let reference = reference.borrow::<LuaAgentRef>()?;
             if ctx.trusted(lua).is_err() && !manager.same_manager(&reference.manager) {
-                return Ok(err_pair(FOREIGN_AGENT_REFERENCE));
+                return Ok(err_pair(AgentApiError::ForeignAgentReference));
             }
             (reference.manager.clone(), reference.id)
         }
@@ -210,7 +212,7 @@ async fn spawn(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> mlua::Result<
     };
     let id = session.agent_id;
     let agent = try_pair!(lookup(session.agent.manager(), id, &lua));
-    let _ = retain_session(&lua, session, owner);
+    retain_session(&lua, session, owner);
     Ok((Some(agent), None))
 }
 
@@ -218,28 +220,16 @@ pub(in crate::api::agent) fn retain_session(
     lua: &Lua,
     session: LuaSession,
     owner: Option<Arc<str>>,
-) -> impl FnOnce() + Send + 'static {
+) {
     let id = session.agent_id;
     let actor = Arc::clone(&session.actor);
     let events = actor.subscribe_events();
     let identity = actor.identity();
-    let existing = lua
-        .app_data_ref::<AgentOwners>()
-        .map(|owners| owners.clone());
-    let owners = existing.unwrap_or_else(|| {
-        let owners = AgentOwners::default();
-        lua.set_app_data(owners.clone());
-        owners
-    });
+    let owners = AgentOwners::of(lua);
     owners.insert(session, owner);
     if actor.close_emitted() {
         owners.retire_incarnation(id, &identity);
     }
-    let cleanup = {
-        let owners = owners.clone();
-        let identity = identity.clone();
-        move || owners.retire_incarnation(id, &identity)
-    };
     smol::spawn(async move {
         while let Ok(event) = events.recv_async().await {
             if matches!(event, ActorEvent::Close { .. }) {
@@ -249,5 +239,16 @@ pub(in crate::api::agent) fn retain_session(
         }
     })
     .detach();
-    cleanup
+}
+
+/// Retires {session}'s incarnation from the owners when called, for a
+/// caller that may abandon the session after [`retain_session`].
+pub(in crate::api::agent) fn session_retirement(
+    lua: &Lua,
+    session: &LuaSession,
+) -> impl FnOnce() + Send + 'static {
+    let owners = AgentOwners::of(lua);
+    let id = session.agent_id;
+    let identity = session.actor.identity();
+    move || owners.retire_incarnation(id, &identity)
 }

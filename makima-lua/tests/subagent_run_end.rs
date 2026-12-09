@@ -7,15 +7,19 @@
 //!    the reply back to the main agent (SubagentHistory must be emitted, not
 //!    only on explicit close).
 
+use makima_lua::test_support::PluginHostTestExt;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use makima_agent::cancel::{CancelMap, CancelToken, CancelTrigger};
 use makima_agent::tools::ToolContext;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentEvent, AgentLimits, AgentManagerHandle, AgentRef};
+use makima_agent::tools::test_support::stub_ctx;
+use makima_agent::{AgentEvent, AgentLimits, AgentManagerHandle, AgentMode, AgentRef};
 use makima_commands::{CommandInvocation, CommandRegistry};
+use makima_domain::id::SessionRef;
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{OrchestrationServices, TrustedTarget};
 use makima_lua::test_support::run_command;
@@ -24,12 +28,11 @@ use makima_providers::{
     AgentError, Invocation, Message, Model, ProviderEvent, RequestDelivery, RequestOptions, Role,
     StreamResponse,
 };
-use makima_storage::id::SessionRef;
 use serde_json::{Value, json};
 
 mod common;
 use common::{
-    ctx_with_canned_provider, ctx_with_provider, exec_tool, production_like_ctx, with_request_tools,
+    ctx_with_canned_provider, ctx_with_provider, exec_tool, test_providers, with_request_tools,
 };
 
 const PROVIDER_FAILURE: &str = "deterministic provider failure";
@@ -144,7 +147,7 @@ fn load_probe_host(ctx: &ToolContext) -> (Arc<ToolRegistry>, PluginHost) {
         "probe",
         &PROBE_SRC.replace(
             "@TURN_WAIT_TIMEOUT@",
-            makima_lua::agent_errors::TURN_WAIT_TIMEOUT,
+            makima_lua::agent_errors::AgentApiError::TurnWaitTimeout.message(),
         ),
     )
     .unwrap();
@@ -594,7 +597,10 @@ fn prompt_timeout_ticket_cancels_in_flight_provider_request() {
     )
     .expect("timed prompt did not resolve");
 
-    assert_eq!(result["error"], makima_lua::agent_errors::TURN_WAIT_TIMEOUT);
+    assert_eq!(
+        result["error"],
+        makima_lua::agent_errors::AgentApiError::TurnWaitTimeout.message()
+    );
     assert_eq!(result["timed_out"], true);
     assert_eq!(result["result"]["status"], "cancelled");
     dropped_rx
@@ -647,4 +653,16 @@ fn subagent_completion_surfaces_reply_to_parent() {
         found,
         "a completed subagent's reply must reach the parent as SubagentHistory"
     );
+}
+
+/// A real tool context that mimics production for no-run tests: a live parent
+/// cancel plus a real subagent-cancel map. Uses the stock stub provider (the
+/// subagent never runs, so no provider is needed).
+fn production_like_ctx() -> (ToolContext, CancelTrigger) {
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let (run_trigger, run_cancel) = CancelToken::new();
+    ctx.cancel = run_cancel;
+    ctx.subagent_cancels = Arc::new(CancelMap::new());
+    ctx.providers = test_providers();
+    (ctx, run_trigger)
 }

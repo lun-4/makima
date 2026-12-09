@@ -1,7 +1,8 @@
 use arc_swap::ArcSwapOption;
+use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::session_coordinator::ConfigMutation;
+use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
     AgentActorHandle, AgentReactivator, AgentRef,
     agent::LoadedInstructions,
@@ -33,7 +34,7 @@ struct RootTarget {
 struct ChildTarget {
     target: TrustedTarget,
     history_key: String,
-    actor_identity: Arc<()>,
+    actor_identity: ActorIdentity,
 }
 
 #[derive(Default)]
@@ -243,10 +244,9 @@ impl OrchestrationServices for AgentOrchestration {
         Ok(())
     }
 
-    fn unregister_child_target(&self, target: &AgentRef, identity: &Arc<()>) {
+    fn unregister_child_target(&self, target: &AgentRef, identity: &ActorIdentity) {
         self.targets.lock_unpoisoned().children.retain(|entry| {
-            !same_agent(&entry.target.target, target)
-                || !Arc::ptr_eq(&entry.actor_identity, identity)
+            !same_agent(&entry.target.target, target) || entry.actor_identity != *identity
         });
     }
 

@@ -8,7 +8,8 @@ use makima_agent::cancel::CancelToken;
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
 
-use crate::agent_errors::TRUSTED_TIMER_REQUIRED;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::{PluginRegistry, release_keys};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::runtime::{ASYNC_RUN_DEFAULT_DEADLINE, MAX_LUA_SECONDS, PendingAsyncTask, TaskCall};
 
@@ -48,7 +49,7 @@ impl TimerStore {
         }
     }
 
-    pub fn candidate(lua: &Lua, _plugin: &str) -> LuaResult<Self> {
+    pub fn candidate(lua: &Lua) -> LuaResult<Self> {
         let live = lua
             .app_data_ref::<TimerStore>()
             .ok_or_else(|| mlua::Error::runtime("timer store not initialized"))?;
@@ -104,18 +105,6 @@ impl TimerStore {
         self.entries.remove(&id).map(|e| e.key)
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
-        let ids: Vec<u64> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.plugin.as_ref() == plugin)
-            .map(|(id, _)| *id)
-            .collect();
-        ids.into_iter()
-            .map(|id| self.entries.remove(&id).expect("collected id present").key)
-            .collect()
-    }
-
     pub fn next_deadline(&self) -> Option<Instant> {
         self.entries.values().map(|e| e.next_fire).min()
     }
@@ -135,6 +124,26 @@ impl TimerStore {
             }
         }
         out
+    }
+}
+
+impl PluginRegistry for TimerStore {
+    type Released = Vec<RegistryKey>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
+        let ids: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.plugin.as_ref() == plugin)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .map(|id| self.entries.remove(&id).expect("collected id present").key)
+            .collect()
+    }
+
+    fn settle(lua: &Lua, keys: Vec<RegistryKey>) {
+        release_keys(lua, keys);
     }
 }
 
@@ -205,7 +214,7 @@ pub(crate) fn due_tasks(lua: &Lua) -> Vec<PendingAsyncTask> {
 
 pub(crate) fn require_trusted_authority(lua: &Lua) -> Result<(), String> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Err(TRUSTED_TIMER_REQUIRED.into());
+        return Err(AgentApiError::TrustedTimerRequired.into());
     }
     crate::runtime::validate_plugin_effect(lua)
 }
@@ -294,7 +303,7 @@ fn del(
             .and_then(|mut store| store.del(id))
     };
     if let Some(key) = key {
-        lua.remove_registry_value(key).ok();
+        release_keys(lua, [key]);
     }
     Ok(())
 }

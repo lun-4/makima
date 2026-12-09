@@ -15,11 +15,11 @@ use makima_agent::tools::{
 };
 use makima_agent::{AgentEvent, AgentRef, MovedBy, SessionMailbox};
 use makima_config::{AgentConfig, ToolOutputLines};
+use makima_domain::id::SessionRef;
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
-use makima_storage::id::SessionRef;
 use mlua::{LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods, Value as LuaValue};
 
-use crate::agent_errors::INVOCATION_EXPIRED;
+use crate::agent_errors::AgentApiError;
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
@@ -320,11 +320,12 @@ impl LuaCtx {
                     .managed_turn
                     .as_ref()
                     .ok_or("state requires a managed invocation")?;
-                let active = crate::runtime::current_managed_turn(lua).ok_or(INVOCATION_EXPIRED)?;
+                let active = crate::runtime::current_managed_turn(lua)
+                    .ok_or(AgentApiError::InvocationExpired)?;
                 if !current.same_authority(&active)
                     || agent.execution_agent_id != Some(current.agent_id())
                 {
-                    return Err(INVOCATION_EXPIRED.into());
+                    return Err(AgentApiError::InvocationExpired.into());
                 }
                 self.state_access
                     .clone()
@@ -374,15 +375,15 @@ impl LuaCtx {
         let owner = lock_cell(&task)
             .plugin_owner
             .clone()
-            .ok_or(INVOCATION_EXPIRED)?;
+            .ok_or(AgentApiError::InvocationExpired)?;
         owner.claim_effect(|| {
             let cell = lock_cell(&task);
             if !cell.is_live() {
-                return Err(INVOCATION_EXPIRED.into());
+                return Err(AgentApiError::InvocationExpired.into());
             }
             cell.validate_plugin_effect()?;
             makima_agent::cancel::CancelToken::with_effect(&[&cell.cancel, &self.cancel], effect)
-                .ok_or_else(|| INVOCATION_EXPIRED.to_owned())?
+                .ok_or_else(|| AgentApiError::InvocationExpired.message().to_owned())?
         })
     }
 
@@ -425,18 +426,18 @@ impl LuaCtx {
                 &cancel_registration,
             );
             if !request.same_request(publication) {
-                return Err(Arc::from(INVOCATION_EXPIRED));
+                return Err(Arc::from(AgentApiError::InvocationExpired.message()));
             }
             // Writer guard -> plugin gate -> task scope -> cancellation guard -> request CAS.
             let claim = || {
                 let task = task
                     .upgrade()
-                    .ok_or_else(|| Arc::<str>::from(INVOCATION_EXPIRED))?;
+                    .ok_or_else(|| Arc::<str>::from(AgentApiError::InvocationExpired.message()))?;
                 let cell = lock_cell(&task);
                 if !cancel.claim_publication_if(publication, || {
                     cell.is_live() && cell.plugin_origin == plugin_origin
                 }) {
-                    return Err(Arc::from(INVOCATION_EXPIRED));
+                    return Err(Arc::from(AgentApiError::InvocationExpired.message()));
                 }
                 Ok(())
             };
@@ -622,9 +623,8 @@ impl UserData for LuaCtx {
         });
 
         // The session that called this tool, which under concurrent
-        // sessions is not always the focused one
-        // reports. Nil without an error when the run has no session, as in
-        // the `makima index` one-shot.
+        // sessions is not always the focused one. Nil without an error when
+        // the run has no session, as in the `makima index` one-shot.
         methods.add_method("session_id", |lua, this, ()| {
             let Some(session_id) = this.session_id() else {
                 return Ok(this.cap_err_pair("session_id"));
@@ -928,7 +928,7 @@ fn validate_task_origin(
     {
         let cell = lock_cell(origin);
         if !cell.scope_alive || (!cleanup && !cell.is_live()) {
-            return Err(INVOCATION_EXPIRED.into());
+            return Err(AgentApiError::InvocationExpired.into());
         }
         if !cleanup {
             cell.validate_plugin_effect()?;
@@ -977,7 +977,10 @@ mod tests {
         drop(sibling);
         assert!(ctx.validate_origin(&lua).is_ok());
         drop(scope);
-        assert_eq!(ctx.validate_origin(&lua).unwrap_err(), INVOCATION_EXPIRED);
+        assert_eq!(
+            ctx.validate_origin(&lua).unwrap_err(),
+            AgentApiError::InvocationExpired.message()
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1046,7 +1049,7 @@ mod tests {
                         .unwrap()
                         .unwrap_err()
                         .as_ref(),
-                    INVOCATION_EXPIRED
+                    AgentApiError::InvocationExpired.message()
                 );
                 assert!(publication.is_cancelled());
             } else {
@@ -1070,7 +1073,10 @@ mod tests {
         drop(ctx.publication_claim(&lua, &aborted).unwrap());
         let claim = ctx.publication_claim(&lua, &publication).unwrap();
         let other = CheckpointPublication::default();
-        assert_eq!(claim(&other).unwrap_err().as_ref(), INVOCATION_EXPIRED);
+        assert_eq!(
+            claim(&other).unwrap_err().as_ref(),
+            AgentApiError::InvocationExpired.message()
+        );
         assert!(!other.is_cancelled());
         assert!(!publication.is_cancelled());
         if claim_first {
@@ -1084,13 +1090,13 @@ mod tests {
         } else {
             assert_eq!(
                 claim(&publication).unwrap_err().as_ref(),
-                INVOCATION_EXPIRED
+                AgentApiError::InvocationExpired.message()
             );
         }
     }
 
     const FOREIGN_CONTEXT_MSG: &str = "context belongs to another invocation";
-    const EXPIRED_CONTEXT_MSG: &str = INVOCATION_EXPIRED;
+    const EXPIRED_CONTEXT_MSG: &str = AgentApiError::InvocationExpired.message();
     const READ_PATH: &str = "/missing/ctx-lifetime-test";
 
     #[test]

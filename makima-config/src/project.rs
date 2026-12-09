@@ -8,7 +8,8 @@ use makima_storage::trusted_folders::{CanonicalFolder, TrustDecision, TrustedFol
 use strum::VariantArray;
 use tracing::warn;
 
-use crate::{PROJECT_DIR, TrustConfig};
+use crate::TrustConfig;
+use crate::locations::{ENV_FILE, INIT_FILE, MCP_FILE, PERMISSIONS_FILE, PROJECT_DIR};
 
 const SKIPPED: &str = "shared project config was skipped for this process";
 const TRUST_NOT_SAVED: &str =
@@ -54,10 +55,10 @@ impl GatedFile {
     /// compared against would silently never match.
     pub const fn file_name(self) -> &'static str {
         match self {
-            GatedFile::Env => ".env",
-            GatedFile::Permissions => "permissions.toml",
-            GatedFile::InitLua => "init.lua",
-            GatedFile::Mcp => "mcp.toml",
+            GatedFile::Env => ENV_FILE,
+            GatedFile::Permissions => PERMISSIONS_FILE,
+            GatedFile::InitLua => INIT_FILE,
+            GatedFile::Mcp => MCP_FILE,
         }
     }
 
@@ -434,6 +435,31 @@ pub fn policy_grant<'policy>(
     policy.matched_pattern(question.folder.path())
 }
 
+/// Answers {decision}'s unanswered question with a yes when a `trust.paths`
+/// pattern in {policy} matches, recorded through [`apply_answer`] like any
+/// other yes. Returns the decision and the pattern that matched.
+///
+/// `unanswered` and not `question`: a recorded `Never` is a stored decision,
+/// and granting over it would wipe the rejection out of the store.
+pub fn apply_policy(
+    storage: &StateDir,
+    decision: ProjectDecision,
+    policy: &TrustConfig,
+) -> (ProjectDecision, Option<String>) {
+    let Some(pattern) = decision
+        .state
+        .unanswered()
+        .and_then(|question| policy_grant(question, policy))
+        .map(str::to_owned)
+    else {
+        return (decision, None);
+    };
+    (
+        apply_answer(storage, decision, TrustAnswer::Trust),
+        Some(pattern),
+    )
+}
+
 /// Records a permanent no. The counterpart to [`grant`]; "not now" records
 /// nothing and so goes through neither.
 pub fn deny(storage: &StateDir, question: &TrustQuestion) -> Result<(), String> {
@@ -590,7 +616,7 @@ fn git_checkout_boundary(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use makima_storage::trusted_folders::TrustStatus;
+    use makima_storage::trusted_folders::{DOCUMENT_FILE, LOCK_FILE, TrustStatus};
 
     use crate::TrustFileConfig;
     use test_case::test_case;
@@ -600,12 +626,8 @@ mod tests {
     const INIT_SOURCE: &str = "return {}";
     const MCP_SOURCE: &str = "[servers]\n";
     const PERMISSIONS_SOURCE: &str = "[bash]\n";
-    const INIT_FILE: &str = ".makima/init.lua";
-    const MCP_FILE: &str = ".makima/mcp.toml";
-    const CONFIG_FILE: &str = ".makima/config.toml";
-    const PERMISSIONS_FILE: &str = ".makima/permissions.toml";
-    const INIT_NAME: &str = "init.lua";
-    const PERMISSIONS_NAME: &str = "permissions.toml";
+    /// Makima stopped reading it, so it must never be named as gated.
+    const INERT_FILE: &str = "config.toml";
     const DECLINE: &[u8] = b"n\n";
     /// A run with no question to answer; whatever is passed is never reached.
     const ANSWER_UNUSED: Option<TrustAnswer> = None;
@@ -613,8 +635,6 @@ mod tests {
     const CANNOT_ASK: Option<TrustAnswer> = None;
     const PROJECTS_DIR: &str = "projects";
     const PROJECT_STATE_DIR: &str = "project-cbf29ce484222325";
-    const TRUST_FILE: &str = "trusted-folders.json";
-    const TRUST_LOCK: &str = "trusted-folders.lock";
     const UNREADABLE_STORE: &str = "broken";
     const GIT_DIR: &str = ".git";
     const GIT_FILE_POINTER: &str = "gitdir: ../main/.git/worktrees/linked\n";
@@ -675,7 +695,11 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(GIT_DIR)).unwrap();
         fs::create_dir(project.path().join(PROJECT_DIR)).unwrap();
-        fs::write(project.path().join(INIT_FILE), INIT_SOURCE).unwrap();
+        fs::write(
+            project.path().join(GatedFile::InitLua.to_string()),
+            INIT_SOURCE,
+        )
+        .unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         (state, project, storage)
     }
@@ -811,8 +835,8 @@ mod tests {
     #[test]
     fn the_question_names_the_files_it_would_load() {
         let (_state, project, _storage) = setup();
-        fs::write(project.path().join(MCP_FILE), MCP_SOURCE).unwrap();
-        fs::write(project.path().join(CONFIG_FILE), "").unwrap();
+        fs::write(project.path().join(GatedFile::Mcp.to_string()), MCP_SOURCE).unwrap();
+        fs::write(project.path().join(PROJECT_DIR).join(INERT_FILE), "").unwrap();
 
         let mut output = Vec::new();
         confirm_trust(
@@ -823,10 +847,10 @@ mod tests {
         .unwrap();
         let prompt = String::from_utf8(output).unwrap();
 
-        assert!(prompt.contains(INIT_FILE));
-        assert!(prompt.contains(MCP_FILE));
+        assert!(prompt.contains(&GatedFile::InitLua.to_string()));
+        assert!(prompt.contains(&GatedFile::Mcp.to_string()));
         assert!(
-            !prompt.contains(CONFIG_FILE),
+            !prompt.contains(INERT_FILE),
             "config.toml is inert, so the question must not claim powers for it: {prompt:?}"
         );
         assert!(prompt.contains(TRUST_QUESTION));
@@ -835,8 +859,8 @@ mod tests {
             "the question has to say where the full rules live: {prompt:?}"
         );
 
-        fs::remove_file(project.path().join(INIT_FILE)).unwrap();
-        fs::remove_file(project.path().join(MCP_FILE)).unwrap();
+        fs::remove_file(project.path().join(GatedFile::InitLua.to_string())).unwrap();
+        fs::remove_file(project.path().join(GatedFile::Mcp.to_string())).unwrap();
 
         assert!(
             trust_question_lines(&question_at(project.path()))
@@ -904,7 +928,11 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         fs::create_dir(project.path().join(GIT_DIR)).unwrap();
         fs::create_dir(project.path().join(PROJECT_DIR)).unwrap();
-        fs::write(project.path().join(INIT_FILE), INIT_SOURCE).unwrap();
+        fs::write(
+            project.path().join(GatedFile::InitLua.to_string()),
+            INIT_SOURCE,
+        )
+        .unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         record_prior(prior, &storage, state.path(), &folder);
@@ -921,7 +949,7 @@ mod tests {
         );
         // Without a store behind it there is no answer to widen, so a gated
         // file written during the run cannot enrol the folder by the back door.
-        record_written_file(&decision.project_config, PERMISSIONS_NAME);
+        record_written_file(&decision.project_config, PERMISSIONS_FILE);
         assert_eq!(
             TrustedFolders::new(&storage).status(&folder).unwrap(),
             before
@@ -1039,7 +1067,7 @@ mod tests {
         let question = question_at(project.path());
         assert_eq!(question.present, vec![GatedFile::InitLua]);
 
-        fs::write(project.path().join(MCP_FILE), MCP_SOURCE).unwrap();
+        fs::write(project.path().join(GatedFile::Mcp.to_string()), MCP_SOURCE).unwrap();
         grant(&storage, &question).unwrap();
 
         match resolve_recorded(&storage, project_at(project.path())).state {
@@ -1073,14 +1101,22 @@ mod tests {
     #[test]
     fn a_gated_file_added_after_the_answer_asks_again() {
         let (_state, project, storage) = setup();
-        fs::remove_file(project.path().join(INIT_FILE)).unwrap();
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
+        fs::remove_file(project.path().join(GatedFile::InitLua.to_string())).unwrap();
+        fs::write(
+            project.path().join(GatedFile::Permissions.to_string()),
+            PERMISSIONS_SOURCE,
+        )
+        .unwrap();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         TrustedFolders::new(&storage)
-            .add(&folder, &[PERMISSIONS_NAME])
+            .add(&folder, &[PERMISSIONS_FILE])
             .unwrap();
 
-        fs::write(project.path().join(INIT_FILE), INIT_SOURCE).unwrap();
+        fs::write(
+            project.path().join(GatedFile::InitLua.to_string()),
+            INIT_SOURCE,
+        )
+        .unwrap();
         let answered = answer_question(
             &storage,
             project_at(project.path()),
@@ -1107,12 +1143,16 @@ mod tests {
         let (_state, project, storage) = setup();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         TrustedFolders::new(&storage)
-            .add(&folder, &[INIT_NAME])
+            .add(&folder, &[INIT_FILE])
             .unwrap();
 
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
+        fs::write(
+            project.path().join(GatedFile::Permissions.to_string()),
+            PERMISSIONS_SOURCE,
+        )
+        .unwrap();
         let written = project_at(project.path()).with_trust(true);
-        record_written_file_in(&storage, &written, PERMISSIONS_NAME);
+        record_written_file_in(&storage, &written, PERMISSIONS_FILE);
 
         let answered = answer_question(&storage, project_at(project.path()), ANSWER_UNUSED);
 
@@ -1128,9 +1168,13 @@ mod tests {
         let (_state, project, storage) = setup();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
 
-        fs::write(project.path().join(PERMISSIONS_FILE), PERMISSIONS_SOURCE).unwrap();
+        fs::write(
+            project.path().join(GatedFile::Permissions.to_string()),
+            PERMISSIONS_SOURCE,
+        )
+        .unwrap();
         let written = project_at(project.path()).with_trust(true);
-        record_written_file_in(&storage, &written, PERMISSIONS_NAME);
+        record_written_file_in(&storage, &written, PERMISSIONS_FILE);
 
         assert_eq!(
             TrustedFolders::new(&storage).status(&folder).unwrap(),
@@ -1145,10 +1189,14 @@ mod tests {
         let (_state, project, storage) = setup();
         let folder = CanonicalFolder::resolve(project.path()).unwrap();
         TrustedFolders::new(&storage)
-            .add(&folder, &[INIT_NAME])
+            .add(&folder, &[INIT_FILE])
             .unwrap();
 
-        fs::write(project.path().join(INIT_FILE), "return { changed = true }").unwrap();
+        fs::write(
+            project.path().join(GatedFile::InitLua.to_string()),
+            "return { changed = true }",
+        )
+        .unwrap();
         let answered = answer_question(&storage, project_at(project.path()), ANSWER_UNUSED);
 
         assert!(answered.config.is_trusted());
@@ -1164,7 +1212,7 @@ mod tests {
         if store_trust {
             TrustedFolders::new(&storage).add(&folder, &[]).unwrap();
         } else {
-            fs::write(state.path().join(TRUST_FILE), UNREADABLE_STORE).unwrap();
+            fs::write(state.path().join(DOCUMENT_FILE), UNREADABLE_STORE).unwrap();
         }
         fs::remove_dir_all(project.path().join(PROJECT_DIR)).unwrap();
 
@@ -1187,7 +1235,7 @@ mod tests {
     #[test]
     fn corrupt_state_skips_config_but_a_failed_save_keeps_session_trust() {
         let (state, project, storage) = setup();
-        fs::write(state.path().join(TRUST_FILE), UNREADABLE_STORE).unwrap();
+        fs::write(state.path().join(DOCUMENT_FILE), UNREADABLE_STORE).unwrap();
 
         let answered = answer_question(
             &storage,
@@ -1197,8 +1245,8 @@ mod tests {
         assert!(!answered.config.is_trusted());
         assert!(answered.warning.contains(SKIPPED), "{:?}", answered.warning);
 
-        fs::remove_file(state.path().join(TRUST_FILE)).unwrap();
-        fs::create_dir(state.path().join(TRUST_LOCK)).unwrap();
+        fs::remove_file(state.path().join(DOCUMENT_FILE)).unwrap();
+        fs::create_dir(state.path().join(LOCK_FILE)).unwrap();
 
         // Invariant 5's one documented exception: the grant the user just gave
         // holds for this process, and the failure to save it is reported.

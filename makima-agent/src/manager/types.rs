@@ -143,6 +143,12 @@ pub struct ResidentInitialization {
 }
 
 impl ResidentInitialization {
+    /// Sets the restored child's result routing; see
+    /// [`AgentActorHandle::configure_parent_delivery`] for a fresh one.
+    pub fn configure_parent_delivery(&self, auto_deliver: bool) -> Result<(), ActorError> {
+        self.actor.configure_restored_parent_delivery(auto_deliver)
+    }
+
     /// Owns durable initialization and activation completion even if its waiter is dropped.
     /// Complete fallible host registration first. `work` must not invalidate the actor;
     /// its publication must remain bound to the caller's cancellation authority.
@@ -175,49 +181,11 @@ pub struct AgentNodeSnapshot {
     pub metadata: AgentMetadata,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SubmitWhen {
-    /// Joins compatible work or admits a new turn.
-    #[default]
-    Join,
-    /// Admits a distinct turn behind existing work.
-    Queue,
-    /// Admits a distinct turn only when the actor is idle.
-    Idle,
-}
-
 #[derive(Clone, Default)]
 pub struct SubmitOptions {
-    pub when: SubmitWhen,
     pub admission: TurnAdmissionOptions,
     pub presentation: Option<EventSender>,
     pub correlation: String,
-}
-
-impl SubmitOptions {
-    pub(crate) fn submit_to(
-        mut self,
-        actor: &AgentActorHandle,
-        input: AgentInput,
-    ) -> Result<(TurnTicket, u64), ActorError> {
-        match self.when {
-            SubmitWhen::Join => {
-                actor.submit_presented(input, self.presentation, self.correlation, self.admission)
-            }
-            SubmitWhen::Queue | SubmitWhen::Idle => {
-                if self.admission.existing_only {
-                    return Err(ActorError::Busy);
-                }
-                self.admission.idle_only |= self.when == SubmitWhen::Idle;
-                actor.admit_turn_presented(
-                    input,
-                    self.presentation,
-                    self.correlation,
-                    self.admission,
-                )
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -299,7 +267,12 @@ impl AgentRef {
         options: SubmitOptions,
     ) -> Result<(TurnTicket, u64), SubmitError> {
         let actor = self.manager.resident_actor(self.agent_id)?;
-        Ok(options.submit_to(&actor, input)?)
+        Ok(actor.submit_presented(
+            input,
+            options.presentation,
+            options.correlation,
+            options.admission,
+        )?)
     }
 
     pub fn snapshot(&self) -> Result<AgentNodeSnapshot, super::ManagerError> {

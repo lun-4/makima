@@ -54,14 +54,7 @@ makima.api.register_prompt_hint({
 
 local function render_content(content, path, ctx)
   local buf = makima.ui.buf()
-  local tol = ctx:tool_output_lines()
-  local view = ToolView.new(buf, {
-    max_lines = (tol and tol.other) or 20,
-    keep = "head",
-  })
-  buf:on("click", function()
-    view:toggle()
-  end)
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "other"))
 
   local ext = path:match("%.([^%.]+)$") or "md"
   if not view:set_highlight(content, ext) then

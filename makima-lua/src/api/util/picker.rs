@@ -98,7 +98,6 @@ impl PickerCallbacks {
         self.0.lock().unwrap().insert(id, entry);
     }
 
-    /// Drops the entry when the dialog is done.
     pub fn remove(&self, id: u64) {
         self.0.lock().unwrap().remove(&id);
     }
@@ -113,7 +112,6 @@ impl PickerCallbacks {
         entry.on_change.clone().map(|func| (func, item, index + 1))
     }
 
-    /// The `on_timeout` callback for dialog `id`.
     pub fn timeout_callback(&self, id: u64) -> Option<Function> {
         let mut map = self.0.lock().unwrap();
         map.get_mut(&id)?.on_timeout.clone()

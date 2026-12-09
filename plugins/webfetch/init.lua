@@ -1,3 +1,7 @@
+local ToolView = require("makima.tool_view")
+local output_limits = require("makima.output_limits")
+local trim = require("makima.lines").trim
+
 local VALID_FORMATS = { markdown = true, text = true, html = true }
 local DEFAULT_FORMAT = "markdown"
 local SKIP_TAGS = { script = true, style = true, noscript = true }
@@ -57,11 +61,8 @@ local function strip_html(html)
   end
 
   local result = table.concat(out)
-  return result:match("^%s*(.-)%s*$")
+  return trim(result)
 end
-
-local ToolView = require("makima.tool_view")
-local output_limits = require("makima.output_limits")
 
 local opts = makima.api.register_options(output_limits.extend({
   max_response_bytes = {
@@ -70,11 +71,6 @@ local opts = makima.api.register_options(output_limits.extend({
     desc = "Stop reading a response after this many bytes.",
   },
 }))
-
-local function web_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.web) or 3, keep = "head" }
-end
 
 makima.api.register_tool({
   name = "webfetch",
@@ -106,7 +102,7 @@ makima.api.register_tool({
   end,
 
   restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, web_view_opts(ctx))
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
   end,
 
   handler = function(input, ctx)
@@ -163,7 +159,7 @@ makima.api.register_tool({
     return {
       llm_output = llm_output,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = ToolView.restore(body, web_view_opts(ctx)),
+      body = ToolView.restore(body, ToolView.tool_opts(ctx, "web")),
     }
   end,
 })

@@ -1,7 +1,7 @@
 use makima_domain::LockExt;
 use std::sync::{Arc, Mutex};
 
-use crate::agent_errors::OUTPUT_SCHEMA_NOT_OBJECT;
+use crate::agent_errors::AgentApiError;
 use makima_agent::{
     TurnOutput,
     tools::{LocalTool, ToolAudience, local_tool},
@@ -32,7 +32,7 @@ pub(super) struct StructuredOutput {
 impl StructuredOutput {
     pub(super) fn compile(schema: Value) -> Result<Arc<Self>, String> {
         if schema.get("type").and_then(Value::as_str) != Some("object") {
-            return Err(OUTPUT_SCHEMA_NOT_OBJECT.into());
+            return Err(AgentApiError::OutputSchemaNotObject.into());
         }
         let validator = jsonschema::validator_for(&schema)
             .map_err(|error| format!("invalid output_schema: {error}"))?;
@@ -127,6 +127,7 @@ impl StructuredOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_agent::SubmitWhen;
 
     #[test]
     fn validates_reports_recovers_and_resets_between_turns() {
@@ -185,15 +186,6 @@ mod tests {
                     ))
                 })
             }
-            fn run_control<'a>(
-                &'a mut self,
-                _history: ActorHistory<'a>,
-                _context: TurnContext,
-                _control: &'a makima_agent::actor::ControlWork,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>>
-            {
-                Box::pin(async { BackendResult::ControlDone })
-            }
             fn run_compact<'a>(
                 &'a mut self,
                 _history: ActorHistory<'a>,
@@ -210,10 +202,11 @@ mod tests {
         let (actor, task) =
             AgentActorHandle::spawn(AgentId::generate(), Vec::new(), None, Box::new(Backend));
         let ticket = actor
-            .admit_turn(
+            .submit(
                 AgentInput::new("report".into(), Vec::new()),
                 None,
                 "report".into(),
+                SubmitWhen::Queue.into(),
             )
             .unwrap();
         let reports = StructuredOutput::compile(json!({"type":"object"})).unwrap();

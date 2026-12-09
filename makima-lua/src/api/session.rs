@@ -3,16 +3,13 @@
 //! directly to the agent mailbox so synchronous callbacks can use it.
 
 use makima_agent::SessionMailbox;
+use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::parse_thinking;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::MakimaId;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
-use crate::agent_errors::{
-    DELEGATED_FOREIGN_SESSION, DELEGATED_HOST_MUTATION, DELEGATED_SESSION_LIFECYCLE,
-    SESSION_REQUIRED_ERR,
-};
+use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
 use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::json_to_lua;
@@ -53,7 +50,7 @@ fn required_session(opts: Option<&Table>) -> LuaResult<Result<MakimaId, String>>
         .transpose()?
         .flatten()
     else {
-        return Ok(Err(SESSION_REQUIRED_ERR.to_owned()));
+        return Ok(Err(AgentApiError::SessionRequired.message().to_owned()));
     };
     Ok(raw.parse::<MakimaId>().map_err(|error| error.to_string()))
 }
@@ -113,7 +110,7 @@ async fn focus(
     id: String,
 ) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_SESSION_LIFECYCLE));
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
     roundtrip(lua, tx, SessionRequest::Focus { id }).await
 }
@@ -132,7 +129,7 @@ async fn delete(
     id: String,
 ) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_SESSION_LIFECYCLE));
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
     roundtrip(lua, tx, SessionRequest::Delete { id }).await
 }
@@ -198,7 +195,7 @@ async fn new(
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_SESSION_LIFECYCLE));
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
     let (prompt, focus) = match opts {
         Some(opts) => (opts.get("prompt")?, opts.get("focus").unwrap_or(false)),
@@ -223,7 +220,7 @@ fn notify(_lua: &Lua, text: String, opts: Table) -> LuaResult<Pair<bool>> {
         return Ok(err_pair(BLANK_NOTIFY_ERR));
     }
     let Some(raw_id) = opts.get::<Option<String>>("session")? else {
-        return Ok(err_pair(SESSION_REQUIRED_ERR));
+        return Ok(err_pair(AgentApiError::SessionRequired));
     };
     let session_id: MakimaId = match raw_id.parse() {
         Ok(id) => id,
@@ -275,7 +272,7 @@ async fn set_title(
 #[lua_fn]
 async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
     if lua.app_data_ref::<NoPreferences>().is_some() {
@@ -304,7 +301,7 @@ async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> 
 #[lua_fn]
 async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
     if lua.app_data_ref::<NoPreferences>().is_some() {
@@ -333,7 +330,7 @@ fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
 /// Delegated tools may change only the session their turn belongs to.
 fn delegated_tool_denial(lua: &Lua, session: MakimaId) -> Option<&'static str> {
     let tool = crate::runtime::delegated_tool(lua)?;
-    (tool.session != Some(session)).then_some(DELEGATED_FOREIGN_SESSION)
+    (tool.session != Some(session)).then_some(AgentApiError::DelegatedForeignSession.message())
 }
 
 lua_table! {
@@ -359,7 +356,7 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use makima_agent::session_coordinator::{
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
@@ -487,7 +484,10 @@ mod tests {
         let (value, error): (Value, Option<String>) =
             smol::block_on(lua.load(code).eval_async()).unwrap();
         assert!(value.is_nil());
-        assert_eq!(error.as_deref(), Some(SESSION_REQUIRED_ERR));
+        assert_eq!(
+            error.as_deref(),
+            Some(AgentApiError::SessionRequired.message())
+        );
         assert!(rx.is_empty());
     }
 
@@ -539,7 +539,10 @@ mod tests {
             .load("return session.notify('built', {})")
             .eval()
             .unwrap();
-        assert_eq!(missing.as_deref(), Some(SESSION_REQUIRED_ERR));
+        assert_eq!(
+            missing.as_deref(),
+            Some(AgentApiError::SessionRequired.message())
+        );
 
         let id = MakimaId::generate();
         lua.globals().set("session_id", id.to_string()).unwrap();

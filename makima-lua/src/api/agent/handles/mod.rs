@@ -10,8 +10,8 @@ use makima_domain::LockExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use makima_agent::actor::ActorLifecycle;
-use makima_agent::agent::compaction::{CompactionInvocation, REENTRANT_COMPACTION_ERROR};
+use makima_agent::actor::{ActorIdentity, ActorLifecycle};
+use makima_agent::agent::compaction::{CompactionError, CompactionInvocation};
 use makima_agent::manager::RetainedTurn;
 use makima_agent::{
     AgentActorHandle, AgentId, AgentManagerHandle, AgentRef, CompactionHandle, TurnTicket,
@@ -27,12 +27,12 @@ use crate::api::util::pair::Pair;
 pub(crate) use agent_methods::{AGENT_DOCS, close_at_scope_end};
 pub(super) use authority::authorize as authorize_agent;
 pub(crate) use authority::lookup as lookup_agent;
-pub(super) use module_fns::retain_session;
 pub(crate) use module_fns::{current, focused_agent_ref};
 pub(super) use module_fns::{
     get__doc, get__register, list__doc, list__register, root__doc, root__register, spawn__doc,
     spawn__register,
 };
+pub(super) use module_fns::{retain_session, session_retirement};
 pub(crate) use projection::{origin_json, result_json, selection_json};
 pub(crate) use subscriptions::SUBSCRIPTION_DOCS;
 pub(crate) use tickets::{COMPACTION_DOCS, TURN_DOCS};
@@ -67,7 +67,7 @@ pub(crate) fn compaction_guard(ctx: &LuaCtx, reentrant: Option<AgentId>) -> mlua
         return Err(mlua::Error::external(CompactionCancelled));
     }
     if reentrant == Some(invocation.agent_id()) {
-        return Err(mlua::Error::runtime(REENTRANT_COMPACTION_ERROR));
+        return Err(mlua::Error::runtime(CompactionError::Reentrant));
     }
     Ok(())
 }
@@ -156,6 +156,15 @@ impl AgentOwner {
     }
 }
 impl AgentOwners {
+    fn of(lua: &Lua) -> Self {
+        if let Some(owners) = lua.app_data_ref::<AgentOwners>() {
+            return owners.clone();
+        }
+        let owners = AgentOwners::default();
+        lua.set_app_data(owners.clone());
+        owners
+    }
+
     /// Record a spawned child, keeping its session alive until it is retired.
     fn insert(&self, session: LuaSession, plugin: Option<Arc<str>>) {
         let id = session.agent_id;
@@ -190,12 +199,12 @@ impl AgentOwners {
         drop(previous);
     }
 
-    fn retire_incarnation(&self, id: AgentId, identity: &Arc<()>) {
+    fn retire_incarnation(&self, id: AgentId, identity: &ActorIdentity) {
         let retired = self.0.lock_unpoisoned().get_mut(&id).and_then(|owner| {
             owner
                 .actor
                 .upgrade()
-                .filter(|actor| Arc::ptr_eq(&actor.identity(), identity))
+                .filter(|actor| actor.identity() == *identity)
                 .and_then(|_| owner.take_hold())
         });
         Self::drop_settled(retired);
@@ -284,6 +293,8 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::PluginHostTestExt;
+    use makima_agent::SubmitWhen;
     use makima_domain::LockExt;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -307,9 +318,7 @@ mod tests {
 
     use super::*;
     use crate::UiAction;
-    use crate::agent_errors::{
-        BLANK_POST, SHOW_SILENT_AGENT, SHOW_TOOL_AGENT, UNKNOWN_POST_LEVEL, UNKNOWN_POST_OPTION,
-    };
+    use crate::agent_errors::AgentApiError;
     use crate::api::agent::structured_output::{StructuredOutput, TOOL_NAME};
     use crate::api::agent::tests::{
         HangingProvider, StreamOnceProvider, canned_reply_with_usage, session_with_provider,
@@ -322,12 +331,10 @@ mod tests {
         OrchestrationServices, OrchestrationServicesSlot, TrustedTarget, revoke_plugin,
     };
     use crate::runtime::{TaskScope, lock_cell};
-    use crate::test_support::spawn_host_for_tests;
+    use crate::test_support::{HANG_GUARD, spawn_host_for_tests};
 
     pub(super) const REPLY: &str = "retained reply";
     pub(super) const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
     const PLUGIN: &str = "agent-test";
     const EDITOR_PATH: &str = "plan.md";
 
@@ -584,7 +591,7 @@ mod tests {
                             let (_, state, fixture, _) =
                                 session_with_provider_for_agent(Arc::clone(&context.provider), id);
                             fixtures.push(fixture);
-                            Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                            Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                         },
                     )
                     .await
@@ -603,10 +610,20 @@ mod tests {
                 assert!(open(actor), "every node starts open");
             }
             let active = leaf_actor
-                .admit_turn(turn_input(), None, "active".into())
+                .submit(
+                    turn_input(),
+                    None,
+                    "active".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             let queued = leaf_actor
-                .admit_turn(turn_input(), None, "queued".into())
+                .submit(
+                    turn_input(),
+                    None,
+                    "queued".into(),
+                    SubmitWhen::Queue.into(),
+                )
                 .unwrap();
             // Cancelling the parent must spare its descendants.
             assert!(parent.cancel().is_ok());
@@ -658,7 +675,7 @@ mod tests {
                         let (_, state, session, _) =
                             session_with_provider_for_agent(Arc::clone(&context.provider), id);
                         fixtures.push(session);
-                        Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                        Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                     })
                     .await
                     .unwrap()
@@ -786,7 +803,7 @@ mod tests {
                 let (_, state, session, _) =
                     session_with_provider_for_agent(Arc::clone(&rooted.provider), id);
                 fixture = Some(session);
-                Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
             })
             .await
             .unwrap();
@@ -954,7 +971,7 @@ mod tests {
                     )
                     .with_mode_def(Some(context.modes.current(&AgentMode::Build)));
                     Ok(makima_agent::manager::ResidentAgent {
-                        backend: Box::new(LuaActorBackend::new(state)),
+                        backend: Box::new(LuaActorBackend::new(state, None, None)),
                         config,
                         shared_messages: None,
                         start: None,
@@ -964,7 +981,7 @@ mod tests {
                 .await
                 .unwrap();
             let replacement_actor = replacement.actor().unwrap();
-            assert!(!Arc::ptr_eq(&old_identity, &replacement_actor.identity()));
+            assert_ne!(old_identity, replacement_actor.identity());
             let record = root.manager.journal().agent(id).unwrap();
             if controlled {
                 old.close_controlled();
@@ -973,10 +990,10 @@ mod tests {
             drop(old);
             assert_eq!(root.manager.journal().agent(id).unwrap(), record);
             assert!(root.manager.is_live(id));
-            assert!(Arc::ptr_eq(
-                &root.manager.actor(id).unwrap().identity(),
-                &replacement_actor.identity()
-            ));
+            assert_eq!(
+                root.manager.actor(id).unwrap().identity(),
+                replacement_actor.identity()
+            );
             root.shutdown();
         });
     }
@@ -1018,12 +1035,12 @@ mod tests {
             return err
         "#,
         );
-        assert_eq!(error, SHOW_SILENT_AGENT);
+        assert_eq!(error, AgentApiError::ShowSilentAgent.message());
         assert!(posts.is_empty());
     }
 
     #[test_case("nil", None ; "hidden_by_default")]
-    #[test_case("true", Some(SHOW_TOOL_AGENT) ; "explicit_show_refused")]
+    #[test_case("true", Some(AgentApiError::ShowToolAgent.message()) ; "explicit_show_refused")]
     fn tool_spawned_children_keep_their_tool_row(show: &str, expected: Option<&str>) {
         const TOOL_USE_ID: &str = "call_review";
         let (error, posts) = run_trusted_with(
@@ -1084,7 +1101,7 @@ mod tests {
                         let (_, state, _, _) =
                             session_with_provider(Arc::clone(&context.provider), None);
                         Ok(makima_agent::manager::ResidentAgent {
-                            backend: Box::new(LuaActorBackend::new(state)),
+                            backend: Box::new(LuaActorBackend::new(state, None, None)),
                             config: EffectiveAgentConfig::new(
                                 RunSettings {
                                     provider: Arc::clone(&context.provider),
@@ -1194,9 +1211,9 @@ mod tests {
         );
     }
 
-    #[test_case("'  '", "nil", BLANK_POST ; "blank_text")]
-    #[test_case("'text'", "{ level = 'fatal' }", UNKNOWN_POST_LEVEL ; "unknown_level")]
-    #[test_case("'text'", "{ colour = 'red' }", UNKNOWN_POST_OPTION ; "unknown_option")]
+    #[test_case("'  '", "nil", AgentApiError::BlankPost.message() ; "blank_text")]
+    #[test_case("'text'", "{ level = 'fatal' }", AgentApiError::UnknownPostLevel.message() ; "unknown_level")]
+    #[test_case("'text'", "{ colour = 'red' }", AgentApiError::UnknownPostOption.message() ; "unknown_option")]
     fn invalid_posts_return_errors(text: &str, opts: &str, expected: &str) {
         let (error, posts) = run_trusted(&format!(
             r#"
@@ -1233,7 +1250,7 @@ mod tests {
                     let (_, state, session, _) =
                         session_with_provider_for_agent(Arc::clone(&context.provider), id);
                     root_fixture = Some(session);
-                    Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                 })
                 .await
                 .unwrap();
@@ -1317,7 +1334,7 @@ mod tests {
                     let (_, state, session, _) =
                         session_with_provider_for_agent(Arc::clone(&context.provider), id);
                     root_fixture = Some(session);
-                    Ok::<_, String>(Box::new(LuaActorBackend::new(state)))
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(state, None, None)))
                 })
                 .await
                 .unwrap();
@@ -1352,7 +1369,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(scope.scope_cleanups(), 1);
+            assert_eq!(crate::runtime::test_util::scope_cleanups(&scope), 1);
             drop(scope);
             manager.shutdown(RETIRE_TIMEOUT).await;
             drop(root_fixture);
@@ -1437,7 +1454,7 @@ mod tests {
                         session_with_provider_for_agent(Arc::clone(&params.provider), agent_id);
                     assert_eq!(root_state.params.get().unwrap().agent_id, agent_id);
                     managed_fixture = Some((actor, Arc::clone(&root_state), session, events));
-                    Ok::<_, String>(Box::new(LuaActorBackend::new(root_state)))
+                    Ok::<_, String>(Box::new(LuaActorBackend::new(root_state, None, None)))
                 })
                 .await
                 .unwrap();

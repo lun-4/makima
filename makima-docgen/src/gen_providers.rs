@@ -1,10 +1,11 @@
-use std::fmt::Write;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
 use makima_providers::login::AuthSpec;
-use makima_providers::{ModelInfo, ModelTier, ProviderDocs, ProviderListing, ProviderRegistry};
+use makima_providers::{
+    ModelInfo, ModelTier, ModelTiers, ProviderDocs, ProviderListing, ProviderRegistry,
+};
 
 const FRONT_MATTER: &str = r#"+++
 title = "Providers"
@@ -76,7 +77,7 @@ const AGENT_TIERS: [ModelTier; 3] = [ModelTier::Weak, ModelTier::Medium, ModelTi
 pub(crate) fn builtin_registry() -> Arc<ProviderRegistry> {
     let host =
         PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins");
-    host.provider_registry(makima_providers::Timeouts::default())
+    host.provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
         .expect("building provider registry")
 }
 
@@ -133,11 +134,11 @@ fn write_model_table(
         .iter()
         .filter_map(|tier| registry.spec_for_tier(id, *tier))
         .collect();
-    let _ = writeln!(
+    doc_line!(
         out,
         "| Tier | Model | Pricing (in/out per 1M tokens) | Limits |"
     );
-    let _ = writeln!(
+    doc_line!(
         out,
         "|------|-------|-------------------------------|--------|"
     );
@@ -149,7 +150,7 @@ fn write_model_table(
             } else {
                 model.id.clone()
             };
-            let _ = writeln!(
+            doc_line!(
                 out,
                 "| {tier} | {name} | {} | {} |",
                 format_pricing(model),
@@ -157,23 +158,24 @@ fn write_model_table(
             );
         }
     }
-    let _ = writeln!(out);
+    doc_line!(out);
 }
 
 fn write_auth(out: &mut String, id: &str, auth: &AuthSpec) {
     if !auth.methods.is_empty() {
         let methods: Vec<&str> = auth.methods.iter().map(|m| m.label.as_str()).collect();
-        let _ = writeln!(
+        doc_line!(
             out,
             "- **Login**: `makima auth login {id}` ({})",
             methods.join(", ")
         );
     }
     for alias in &auth.aliases {
-        let _ = writeln!(
+        doc_line!(
             out,
             "- **Login alias**: `makima auth login {}`, {}",
-            alias.id, alias.label
+            alias.id,
+            alias.label
         );
     }
     for field in &auth.config {
@@ -183,10 +185,11 @@ fn write_auth(out: &mut String, id: &str, auth: &AuthSpec) {
         } else {
             format!(": {choices}")
         };
-        let _ = writeln!(
+        doc_line!(
             out,
             "- **`{}`** in `providers.toml`: {}{suffix}",
-            field.key, field.prompt
+            field.key,
+            field.prompt
         );
     }
 }
@@ -199,17 +202,17 @@ fn write_section(
 ) {
     // Picker labels such as "Custom provider..." end in an ellipsis.
     let heading = listing.display_name.trim_end_matches(ELLIPSIS);
-    let _ = writeln!(out, "### {heading}\n");
-    let _ = writeln!(out, "- **Id**: `{}`", listing.id);
+    doc_line!(out, "### {heading}\n");
+    doc_line!(out, "- **Id**: `{}`", listing.id);
     if !docs.env.is_empty() {
-        let _ = writeln!(
+        doc_line!(
             out,
             "- **Env vars**: {}",
             code_list(docs.env.iter().map(String::as_str))
         );
     }
     if let Some(endpoint) = &docs.endpoint {
-        let _ = writeln!(out, "- **API**: `{endpoint}`");
+        doc_line!(out, "- **API**: `{endpoint}`");
     }
     write_auth(out, listing.id, listing.auth);
     // Rendered from the schedule, so the docs cannot drift from what is billed.
@@ -218,19 +221,19 @@ fn write_section(
         .iter()
         .find_map(|model| model.pricing_schedule.as_ref())
     {
-        let _ = writeln!(
+        doc_line!(
             out,
             "- **Peak pricing**: the prices below are off-peak; each turn is billed as it happens, at {schedule}"
         );
     }
-    let _ = writeln!(out);
+    doc_line!(out);
     if listing.models.iter().any(|model| model.tier.is_some()) {
         write_model_table(out, registry, listing.id, &listing.models);
     } else if !docs.env.is_empty() {
-        let _ = writeln!(out, "{NO_CATALOG}\n");
+        doc_line!(out, "{NO_CATALOG}\n");
     }
     if let Some(notes) = &docs.notes {
-        let _ = writeln!(out, "{notes}\n");
+        doc_line!(out, "{notes}\n");
     }
 }
 
@@ -238,25 +241,25 @@ pub fn generate() -> String {
     let registry = builtin_registry();
     let mut out = String::with_capacity(16 * 1024);
 
-    let _ = writeln!(out, "{FRONT_MATTER}\n");
-    let _ = writeln!(out, "# Providers\n");
-    let _ = writeln!(out, "{INTRO}\n");
-    let _ = writeln!(out, "{MODEL_PICKER}\n{TIER_PICKER_NOTE}\n");
-    let _ = writeln!(out, "{AUTH_RELOADING}\n");
-    let _ = writeln!(out, "{SETTINGS}\n");
-    let _ = writeln!(out, "## Built-in Providers\n");
+    doc_line!(out, "{FRONT_MATTER}\n");
+    doc_line!(out, "# Providers\n");
+    doc_line!(out, "{INTRO}\n");
+    doc_line!(out, "{MODEL_PICKER}\n{TIER_PICKER_NOTE}\n");
+    doc_line!(out, "{AUTH_RELOADING}\n");
+    doc_line!(out, "{SETTINGS}\n");
+    doc_line!(out, "## Built-in Providers\n");
     for listing in registry.listings() {
         if let Some(docs) = listing.docs {
             write_section(&mut out, &registry, &listing, docs);
         }
     }
-    let _ = writeln!(out, "{MODEL_IDENTIFIERS}\n");
-    let _ = writeln!(out, "```");
+    doc_line!(out, "{MODEL_IDENTIFIERS}\n");
+    doc_line!(out, "```");
     for spec in example_specs(&registry, EXAMPLE_COUNT) {
-        let _ = writeln!(out, "{spec}");
+        doc_line!(out, "{spec}");
     }
-    let _ = writeln!(out, "```\n");
-    let _ = writeln!(out, "{NEWER_MODELS}");
+    doc_line!(out, "```\n");
+    doc_line!(out, "{NEWER_MODELS}");
 
     out
 }

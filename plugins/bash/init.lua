@@ -2,6 +2,8 @@ local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
 local bh = require("bash_helpers")
 local partial = require("makima.partial")
+local tool_text = require("makima.tool_text")
+local trim = require("makima.lines").trim
 
 local RTK_REWRITE_TIMEOUT_MS = 2000
 local RTK_UNSUPPORTED_FLAGS = {
@@ -18,7 +20,6 @@ local RTK_UNSUPPORTED_FLAGS = {
   " -fls ",
   " -fprintf ",
 }
-local SEPARATOR = "──────"
 local SHELL = makima.env.shell()
 local IS_BASH = SHELL == "bash"
 
@@ -84,7 +85,7 @@ local function build_header_lines(command, annotation)
   else
     header[#header + 1] = command
   end
-  header[#header + 1] = { { SEPARATOR, "dim" } }
+  header[#header + 1] = { { tool_text.SEPARATOR, "dim" } }
   if annotation then
     header[#header + 1] = annotation
   end
@@ -131,7 +132,7 @@ local function rtk_rewrite(command, ctx, rtk)
     return nil
   end
 
-  local cmd = command:match("^%s*(.-)%s*$")
+  local cmd = trim(command)
   if cmd:match("^cargo ") and cmd:find(" -- ", 1, true) then
     return nil
   end
@@ -147,8 +148,8 @@ local function rtk_rewrite(command, ctx, rtk)
     return nil
   end
 
-  local rewritten = (result.stdout or ""):match("^%s*(.-)%s*$")
-  if rewritten == "" or rewritten == command:match("^%s*(.-)%s*$") then
+  local rewritten = trim(result.stdout or "")
+  if rewritten == "" or rewritten == trim(command) then
     return nil
   end
   if rtk_find_unsupported(rewritten) then
@@ -165,17 +166,12 @@ local function append_line(output, line)
 end
 
 local function create_bash_view(command, ctx, annotation)
-  local tol = ctx:tool_output_lines()
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, {
-    max_lines = (tol and tol.bash) or 5,
-    keep = "tail",
-    max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
-  })
+  local view = ToolView.new(
+    buf,
+    ToolView.tool_opts(ctx, "bash", { keep = "tail", max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES })
+  )
   view:set_header(build_header_lines(command, annotation))
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf, view
 end
 
@@ -219,7 +215,7 @@ local WALK_THROUGH_TYPES = {
 }
 
 local function node_text(node, source)
-  return makima.treesitter.get_node_text(node, source):match("^%s*(.-)%s*$")
+  return trim(makima.treesitter.get_node_text(node, source))
 end
 
 -- Anything we don't walk through becomes one scope, its own text. That covers

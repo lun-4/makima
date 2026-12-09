@@ -1,3 +1,4 @@
+local anthropic = require("providers.anthropic")
 local claude_agent = require("providers.claude_agent")
 local t = require("makima.test_helpers")
 
@@ -70,7 +71,7 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
     {
       id = "claude-opus-5-5",
       tier = "strong",
-      context_window = claude_agent.DEFAULT_CONTEXT,
+      context_window = anthropic.CONTEXT_WINDOW,
       supports_thinking = true,
       supports_vision = true,
     }
@@ -80,7 +81,7 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
   t.eq(older.tier, nil)
   t.eq(claude_agent.describe({ value = "sonnet" }).id, "sonnet")
   local long = claude_agent.describe({ value = "sonnet[1m]", resolved_model = "claude-sonnet-5-5[1m]" })
-  t.eq(long.context_window, claude_agent.LONG_CONTEXT)
+  t.eq(long.context_window, anthropic.LONG_CONTEXT_WINDOW)
   t.eq(long.tier, nil)
   t.eq(claude_agent.describe({ value = "haiku", supports_adaptive_thinking = false }).supports_thinking, false)
   t.eq(claude_agent.describe({ value = "opus", context_window = 1000000 }).context_window, 1000000)

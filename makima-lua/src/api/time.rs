@@ -10,8 +10,8 @@
 use std::fmt::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
-use makima_storage::id::MakimaId;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 use crate::api::util::pair::{Pair, try_pair};

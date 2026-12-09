@@ -1,21 +1,25 @@
-use std::future::Future;
+use makima_lua::test_support::PluginHostTestExt;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flume::RecvTimeoutError;
 use futures_lite::future;
 use makima_agent::tools::ToolRegistry;
 use makima_config::providers::{ProviderDef, ProvidersConfig};
+use makima_domain::Timeouts;
 use makima_lua::PluginHost;
+use makima_lua::test_support::HANG_GUARD;
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::poll_until;
 use makima_providers::{
     AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Invocation,
-    InvocationPurpose, Message, PreparedProvider, ProviderEvent, ProviderRegistry, RequestDelivery,
-    RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason, Timeouts, UsageLimit,
-    UsageWindow,
+    InvocationPurpose, Message, ModelTiers, PreparedProvider, ProviderEvent, ProviderRegistry,
+    RequestDelivery, RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason,
+    UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use test_case::test_case;
@@ -28,8 +32,6 @@ const MODEL: &str = "fake-1";
 const SPEC: &str = "fake/fake-1";
 const DISPLAY_NAME: &str = "Fake Provider";
 const CONTEXT_WINDOW: u32 = 4242;
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const BOUND: Duration = Duration::from_secs(30);
 const CONVERSATION: &str = "conv-1";
 const OPERATION: &str = "op-1";
 const AGENT: &str = "agent-1";
@@ -168,16 +170,9 @@ const ECHO_INSTANCE: &str = r#"
     }
 "#;
 
-async fn bounded<T>(fut: impl Future<Output = T>) -> T {
-    future::or(fut, async {
-        smol::Timer::after(BOUND).await;
-        panic!("timed out after {BOUND:?}");
-    })
-    .await
-}
-
 fn registry(host: &PluginHost) -> Arc<ProviderRegistry> {
-    host.provider_registry(Timeouts::default()).unwrap()
+    host.provider_registry(Timeouts::default(), ModelTiers::default())
+        .unwrap()
 }
 
 fn prepare_fake(instance: &str) -> (PluginHost, PreparedProvider) {
@@ -188,7 +183,9 @@ fn prepare_fake_with(instance: &str, timeouts: Timeouts) -> (PluginHost, Prepare
     let host = host();
     host.load_source(PLUGIN, &spec_source(PROVIDER, "", instance))
         .unwrap();
-    let providers = host.provider_registry(timeouts).unwrap();
+    let providers = host
+        .provider_registry(timeouts, ModelTiers::default())
+        .unwrap();
     let model = providers.model(SPEC).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
     (host, prepared)
@@ -571,7 +568,7 @@ fn the_named_retry_class_is_the_budget(class: &str, expected: Option<RetryKind>)
 }
 
 /// The configured stream timeout is the default for provider requests; with
-/// the 300 s send default this would run into `BOUND` instead.
+/// the 300 s send default this would run into `HANG_GUARD` instead.
 #[test]
 fn configured_stream_timeout_reaches_send() {
     let listener = TcpListener::bind(LOOPBACK).unwrap();
@@ -580,7 +577,7 @@ fn configured_stream_timeout_reaches_send() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream.write_all(STALLED_HEAD).unwrap();
-        let _ = release_rx.recv_timeout(BOUND);
+        let _ = release_rx.recv_timeout(HANG_GUARD);
     });
     let instance = format!(
         r#"return {{ stream = function(ctx)
@@ -605,13 +602,6 @@ fn configured_stream_timeout_reaches_send() {
         matches!(&error, AgentError::Transport { message, .. } if message.contains(IDLE_TIMEOUT)),
         "{error:?}"
     );
-}
-
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + BOUND;
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-    }
 }
 
 /// The Lua thread runs one task at a time, so `rotate_key` reporting `parked`
@@ -660,22 +650,22 @@ fn dropping_the_stream_cancels_the_call_and_closes_the_emitter() {
         async { events_rx.recv_async().await.ok() },
     )));
     assert!(matches!(first, Some(ProviderEvent::TextDelta { .. })));
-    wait_until("the stream to park", || {
-        smol::block_on(bounded(provider.rotate_key()))
+    poll_until("the stream to park", || {
+        smol::block_on(bounded(provider.rotate_key())).then_some(())
     });
 
     drop(call);
     drop(events_tx);
     assert!(
         matches!(
-            events_rx.recv_timeout(BOUND),
+            events_rx.recv_timeout(HANG_GUARD),
             Err(RecvTimeoutError::Disconnected)
         ),
         "the emitter must not keep the event channel open"
     );
-    wait_until("on_cancel", || {
+    poll_until("on_cancel", || {
         let usage = smol::block_on(bounded(provider.fetch_usage())).unwrap();
-        usage.and_then(|usage| usage.plan).as_deref() == Some("true")
+        (usage.and_then(|usage| usage.plan).as_deref() == Some("true")).then_some(())
     });
 }
 

@@ -335,7 +335,9 @@ impl McpTransport for HttpTransport {
             };
 
             let client = self.client.clone();
-            let _ = smol::unblock(move || client.send(req)).await;
+            if let Err(error) = smol::unblock(move || client.send(req)).await {
+                warn!(server = %self.name, %error, "MCP session close request failed");
+            }
         })
     }
 

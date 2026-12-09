@@ -4,7 +4,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
-use makima_agent::{command, tools::ToolRegistry};
+use makima_agent::{command, model_tiers, tools::ToolRegistry};
 use makima_config::load_env_files;
 use makima_config::project::{self, TrustMode};
 use makima_lua::PluginHost;
@@ -12,7 +12,7 @@ use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
-use crate::setup;
+use crate::{logging, setup};
 
 pub fn run(
     cli: &Cli,
@@ -21,7 +21,6 @@ pub fn run(
     trust_mode: TrustMode,
 ) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
-    makima_providers::model_registry::load_from_storage(&storage);
 
     let trust = project::resolve(&storage, &cwd, trust_mode);
     load_env_files(&trust.project_config);
@@ -34,7 +33,7 @@ pub fn run(
     )
     .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(
-        Arc::clone(ToolRegistry::global_arc()),
+        Arc::clone(ToolRegistry::global()),
         command_registry.clone(),
         !cli.no_jit,
         HostUi::Sink(Box::new(HeadlessUi)),
@@ -51,16 +50,15 @@ pub fn run(
         .load_configured_builtins(&config)
         .context("load builtin plugins")?;
 
-    let timeouts = makima_providers::Timeouts::from(&config.provider);
+    let timeouts = makima_domain::Timeouts::from(&config.provider);
     let providers = plugin_host
-        .provider_registry(timeouts)
+        .provider_registry(timeouts, model_tiers::load(&storage))
         .context("build provider registry")?;
 
     let model_arg = model_arg.as_deref().or(cli.model.as_deref());
     let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
 
-    setup::init_logging(&config.storage);
-    setup::install_panic_log_hook();
+    logging::init(&config.storage);
     for warning in super::unmatched_permission_rules(&config.permissions) {
         eprintln!("warning: {warning}");
     }

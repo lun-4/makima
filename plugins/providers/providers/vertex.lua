@@ -6,6 +6,7 @@
 local compat = require("providers.openai_compat")
 local gemini = require("providers.gemini")
 local http = require("providers.http")
+local util = require("providers.util")
 
 local M = {}
 
@@ -85,14 +86,6 @@ M.def = {
   },
 }
 
-local function env(name)
-  return makima.uv.os_getenv(name)
-end
-
-local function nonempty(value)
-  return type(value) == "string" and value ~= "" and value or nil
-end
-
 -- The credentials of an `authorized_user` ADC file, or nil plus an error.
 function M.parse_adc(content)
   local file = makima.json.decode(content)
@@ -119,18 +112,18 @@ function M.parse_adc(content)
 end
 
 local function default_adc_path()
-  if env("OS") == WINDOWS then
-    local appdata = env("APPDATA")
+  if util.env("OS") == WINDOWS then
+    local appdata = util.env("APPDATA")
     return appdata and appdata .. "/" .. ADC_FILE
   end
-  local home = env("HOME")
+  local home = util.env("HOME")
   return home and home .. UNIX_CONFIG_DIR .. ADC_FILE
 end
 
 -- The file `GOOGLE_APPLICATION_CREDENTIALS` names, which must exist, then
 -- gcloud's default file, then `{ metadata = true }` for the metadata server.
 function M.source()
-  local path = env("GOOGLE_APPLICATION_CREDENTIALS")
+  local path = util.env("GOOGLE_APPLICATION_CREDENTIALS")
   if path then
     if not makima.fs.metadata(path) then
       return nil, http.config_error("GOOGLE_APPLICATION_CREDENTIALS does not exist: " .. path)
@@ -158,14 +151,14 @@ function M.settings(config)
   if not source then
     return nil, err
   end
-  local project = nonempty(env("GOOGLE_CLOUD_PROJECT"))
-    or nonempty(env("GCLOUD_PROJECT"))
-    or nonempty(config.project)
-    or nonempty(source.quota_project)
+  local project = util.env("GOOGLE_CLOUD_PROJECT")
+    or util.env("GCLOUD_PROJECT")
+    or util.nonempty(config.project)
+    or util.nonempty(source.quota_project)
   if not project then
     return nil, http.config_error(M.PROJECT_ERROR)
   end
-  local location = nonempty(env("GOOGLE_CLOUD_LOCATION")) or nonempty(config.location) or DEFAULT_LOCATION
+  local location = util.env("GOOGLE_CLOUD_LOCATION") or util.nonempty(config.location) or DEFAULT_LOCATION
   return { source = source, project = project, location = location }
 end
 

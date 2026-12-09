@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -17,7 +17,7 @@ use tracing::warn;
 use crate::error::AgentError;
 use crate::login::{AuthSpec, AuthStatus, InteractionService};
 use crate::model::{Model, ModelError, ModelInfo, ModelTier};
-use crate::model_registry;
+use crate::model_tiers::ModelTiers;
 use crate::provider::{BoxFuture, ModelBatch, Provider};
 
 pub trait ProviderBackend: Send + Sync {
@@ -97,17 +97,17 @@ pub struct ProviderListing<'a> {
     pub docs: Option<&'a ProviderDocs>,
 }
 
-pub(crate) struct Entry {
-    pub(crate) display_name: Arc<str>,
-    pub(crate) backend: Arc<dyn ProviderBackend>,
-    pub(crate) auth: AuthSpec,
+pub struct Entry {
+    pub display_name: Arc<str>,
+    pub backend: Arc<dyn ProviderBackend>,
+    pub auth: AuthSpec,
     docs: Option<ProviderDocs>,
     models: RwLock<Arc<[ModelInfo]>>,
 }
 
 impl Entry {
     /// Whether the provider serves any model, curated or discovered.
-    pub(crate) fn offers_models(&self) -> bool {
+    pub fn offers_models(&self) -> bool {
         !self.models().is_empty() || self.backend.discover(false).is_some()
     }
 
@@ -153,10 +153,11 @@ impl Entry {
 pub struct ProviderRegistry {
     entries: Vec<(Arc<str>, Entry)>,
     positions: HashMap<Arc<str>, usize>,
+    tiers: ModelTiers,
 }
 
 impl ProviderRegistry {
-    pub fn new(providers: Vec<RegisteredProvider>) -> Self {
+    pub fn new(providers: Vec<RegisteredProvider>, tiers: ModelTiers) -> Self {
         let entries: Vec<_> = providers
             .into_iter()
             .map(|provider| {
@@ -175,10 +176,19 @@ impl ProviderRegistry {
             .enumerate()
             .map(|(position, (id, _))| (Arc::clone(id), position))
             .collect();
-        Self { entries, positions }
+        Self {
+            entries,
+            positions,
+            tiers,
+        }
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Arc<str>, &Entry)> {
+    /// The user's tier assignments every model this registry resolves reads.
+    pub fn tiers(&self) -> &ModelTiers {
+        &self.tiers
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&Arc<str>, &Entry)> {
         self.entries.iter().map(|(id, entry)| (id, entry))
     }
 
@@ -203,7 +213,7 @@ impl ProviderRegistry {
 
     /// A provider id, or else the first alias named {name}, with the
     /// alias's preset method.
-    pub(crate) fn login_target(&self, name: &str) -> Option<(&Arc<str>, &Entry, Option<&str>)> {
+    pub fn login_target(&self, name: &str) -> Option<(&Arc<str>, &Entry, Option<&str>)> {
         if let Some((id, entry)) = self.get_key_value(name) {
             return Some((id, entry, None));
         }
@@ -218,7 +228,11 @@ impl ProviderRegistry {
         let entry = self
             .get(provider)
             .ok_or_else(|| ModelError::UnsupportedProvider(provider.to_string()))?;
-        Ok(Model::from_info(provider, &entry.resolved(model_id)))
+        Ok(Model::from_info(
+            provider,
+            &entry.resolved(model_id),
+            &self.tiers,
+        ))
     }
 
     /// User overrides first, then the first descriptor declaring the tier
@@ -226,11 +240,13 @@ impl ProviderRegistry {
     pub fn spec_for_tier(&self, provider: &str, tier: ModelTier) -> Option<String> {
         let entry = self.get(provider)?;
         let prefix = format!("{provider}/");
-        model_registry::tier_override(tier)
+        self.tiers
+            .tier_override(tier)
             .filter(|spec| spec.starts_with(&prefix))
             .or_else(|| {
                 entry.tier_specs(provider, tier).into_iter().find(|spec| {
-                    model_registry::override_tiers(spec)
+                    self.tiers
+                        .override_tiers(spec)
                         .iter()
                         .all(|claimed| *claimed == tier)
                 })
@@ -238,7 +254,7 @@ impl ProviderRegistry {
     }
 
     pub fn spec_for_tier_any(&self, tier: ModelTier) -> Option<String> {
-        model_registry::tier_override(tier).or_else(|| {
+        self.tiers.tier_override(tier).or_else(|| {
             self.entries
                 .iter()
                 .find_map(|(provider, _)| self.spec_for_tier(provider, tier))
@@ -446,7 +462,10 @@ mod tests {
         discovered: Option<Result<Vec<ModelInfo>, String>>,
     ) -> (ProviderRegistry, Arc<FakeBackend>) {
         let backend = backend(discovered);
-        let registry = ProviderRegistry::new(vec![registered(id, Arc::clone(&backend))]);
+        let registry = ProviderRegistry::new(
+            vec![registered(id, Arc::clone(&backend))],
+            ModelTiers::default(),
+        );
         (registry, backend)
     }
 
@@ -497,18 +516,20 @@ mod tests {
     fn first_descriptor_is_tier_default_and_override_wins() {
         let (registry, _) = registry_with(FAKE, None);
         let first = format!("{FAKE}/{STRONG_FIRST}");
-        // Tier overrides are process-global, so the assigned model must be one
-        // no other test resolves, or a test running beside this one would see
-        // its declared tier replaced.
         let claimed = format!("{FAKE}/{OVERRIDE_HOLDER}");
         assert_eq!(registry.spec_for_tier(FAKE, ModelTier::Strong), Some(first));
 
-        let state = tempfile::tempdir().unwrap();
-        let dir = makima_storage::StateDir::from_path(state.path().to_path_buf());
-        model_registry::set_and_persist(claimed.clone(), ModelTier::Compaction, &dir);
-        let compaction = registry.spec_for_tier(FAKE, ModelTier::Compaction);
-        model_registry::unset_and_persist(&claimed, ModelTier::Compaction, &dir);
-        assert_eq!(compaction, Some(claimed));
+        registry
+            .tiers()
+            .assign(claimed.clone(), ModelTier::Compaction);
+        assert_eq!(
+            registry.spec_for_tier(FAKE, ModelTier::Compaction),
+            Some(claimed.clone())
+        );
+        assert_eq!(
+            registry.model(&claimed).unwrap().tier,
+            ModelTier::Compaction
+        );
     }
 
     #[test_case(&[], STRONG_FIRST ; "default when allowed")]
@@ -523,10 +544,13 @@ mod tests {
 
     #[test]
     fn providers_keep_registration_order() {
-        let registry = ProviderRegistry::new(vec![
-            registered(REGISTERED_FIRST, backend(None)),
-            registered(REGISTERED_SECOND, backend(None)),
-        ]);
+        let registry = ProviderRegistry::new(
+            vec![
+                registered(REGISTERED_FIRST, backend(None)),
+                registered(REGISTERED_SECOND, backend(None)),
+            ],
+            ModelTiers::default(),
+        );
         let ids: Vec<_> = registry.listings().map(|listing| listing.id).collect();
         assert_eq!(ids, [REGISTERED_FIRST, REGISTERED_SECOND]);
         assert_eq!(

@@ -47,6 +47,7 @@ impl Default for Typewriter {
 }
 
 impl Typewriter {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::with_speed(DEFAULT_MS_PER_CHAR)
     }

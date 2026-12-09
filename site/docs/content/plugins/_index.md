@@ -158,11 +158,6 @@ local opts = makima.api.register_options(output_limits.extend({
   search_result_limit = { default = 100, min = 10, desc = "Max files returned per search in compact mode." },
 }))
 
-local function glob_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.grep) or 3, keep = "head" }
-end
-
 makima.api.register_tool({
   name = "glob",
   kind = "search",
@@ -192,7 +187,7 @@ makima.api.register_tool({
   end,
 
   restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, glob_view_opts(ctx))
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "grep"))
   end,
 
   handler = function(input, ctx)
@@ -230,14 +225,11 @@ makima.api.register_tool({
     local llm_output = text
 
     local buf = makima.ui.buf()
-    local view = ToolView.new(buf, glob_view_opts(ctx))
+    local view = ToolView.new(buf, ToolView.tool_opts(ctx, "grep"))
     for _, line in ipairs(lines) do
       view:append(line)
     end
     view:finish()
-    buf:on("click", function()
-      view:toggle()
-    end)
 
     return {
       llm_output = llm_output,

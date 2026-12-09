@@ -13,7 +13,7 @@ use bitflags::bitflags;
 use makima_config::Permission;
 use serde_json::{Value, json};
 
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 
 use crate::template::Vars;
 use crate::{BufferSnapshot, ToolOutput};
@@ -380,12 +380,8 @@ impl ToolRegistry {
     }
 
     /// The process-wide registry. Every tool in it comes from a Lua plugin
-    /// or an MCP server; Rust itself registers nothing.
-    pub fn global() -> &'static Self {
-        Self::global_arc()
-    }
-
-    pub fn global_arc() -> &'static Arc<Self> {
+    /// or an MCP server.
+    pub fn global() -> &'static Arc<Self> {
         static GLOBAL: LazyLock<Arc<ToolRegistry>> =
             LazyLock::new(|| Arc::new(ToolRegistry::new()));
         &GLOBAL
@@ -423,39 +419,6 @@ impl ToolRegistry {
         });
         if let Some(existing) = conflict {
             return Err(RegistryError::NameConflict { name, existing });
-        }
-        Ok(())
-    }
-
-    /// All-or-nothing: a name clash rolls back the whole batch so an MCP server
-    /// never ends up half-registered.
-    pub fn register_many(
-        &self,
-        entries: impl IntoIterator<Item = (Arc<dyn Tool>, ToolSource)>,
-    ) -> Result<(), RegistryError> {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let mut conflict = None;
-        self.tools.rcu(|current| {
-            conflict = None;
-            let mut next = Vec::clone(current);
-            for (tool, source) in &entries {
-                let name = tool.name();
-                if let Some(existing) = next.iter().find(|t| t.name() == name) {
-                    conflict = Some(RegistryError::NameConflict {
-                        name: name.to_owned(),
-                        existing: existing.source.as_log_field().into_owned(),
-                    });
-                    return Vec::clone(current);
-                }
-                next.push(RegisteredTool {
-                    tool: Arc::clone(tool),
-                    source: source.clone(),
-                });
-            }
-            next
-        });
-        if let Some(e) = conflict {
-            return Err(e);
         }
         Ok(())
     }

@@ -1,17 +1,16 @@
+use makima_providers::PreparedProvider;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use makima_agent::ModeId;
-use makima_agent::actor::{
-    AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch, PreparedModel,
-};
-use makima_agent::session_checkpoint::stored_agent_config;
-use makima_agent::session_options::SessionOptionError;
+use makima_agent::actor::{AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch};
+use makima_agent::session::checkpoint::stored_agent_config;
+use makima_agent::session::options::SessionOptionError;
+use makima_domain::id::MakimaId;
 use makima_domain::{Effort, ModelSelection, ThinkingConfig};
 use makima_providers::model::FastSupport;
 use makima_providers::{RequestOptions, ThinkingSupport};
-use makima_storage::id::MakimaId;
 use test_case::test_case;
 
 use super::{
@@ -32,9 +31,12 @@ pub(super) fn apply_source_patch(
 ) -> ConfigCommit {
     let runtime = &event_loop.sessions[index];
     let (manager, root) = runtime.handles.manager_and_root();
-    let ticket =
-        super::reserve_config_change(&manager.lookup(root).unwrap(), &runtime.coordinator, None)
-            .unwrap();
+    let ticket = super::reserve_config_change(
+        super::ConfigTarget::Live(&manager.lookup(root).unwrap()),
+        &runtime.coordinator,
+        None,
+    )
+    .unwrap();
     let commit = smol::block_on(ticket.commit_change(ConfigChange::Patch(patch))).unwrap();
     assert_eq!(
         super::root_stored_config(event_loop, index),
@@ -119,7 +121,7 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
             ConfigPatch {
                 thinking: Some(ThinkingConfig::Effort(Effort::High)),
                 fast: Some(true),
-                model: Some(PreparedModel {
+                model: Some(PreparedProvider {
                     model: capable_model(SOURCE_MODEL),
                     provider: Arc::new(RecordingProvider {
                         requests: record.clone(),
@@ -137,7 +139,7 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
             if required {
                 model.thinking_support = Some(ThinkingSupport::Required);
             }
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),

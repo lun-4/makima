@@ -129,6 +129,7 @@ pub fn incremental_canonicalize(path: &Path) -> Option<PathBuf> {
 /// spelling one layer expands and another does not is two names for one file.
 pub fn expand_tilde(path: &Path) -> PathBuf {
     match (path.strip_prefix("~"), home()) {
+        (Ok(rest), Some(home)) if rest.as_os_str().is_empty() => home,
         (Ok(rest), Some(home)) => home.join(rest),
         _ => path.to_path_buf(),
     }
@@ -145,15 +146,6 @@ pub fn canonical_key(path: &Path) -> PathBuf {
     let expanded = expand_tilde(path);
     let abs = std::path::absolute(&expanded).unwrap_or(expanded);
     incremental_canonicalize(&abs).unwrap_or_else(|| normalize_path(&abs))
-}
-
-/// {path} with its parent resolved by `canonical_key` and its final name kept,
-/// so a symlink at the destination stays visible to no-follow checks.
-pub fn canonical_parent(path: &Path) -> PathBuf {
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => canonical_key(parent).join(name),
-        _ => path.to_path_buf(),
-    }
 }
 
 /// Strip the `\\?\` prefix that Windows `canonicalize` adds, using the
@@ -246,7 +238,8 @@ pub fn init_at(root: PathBuf) -> Result<(), PathsInitError> {
 pub fn init_shared_for_test() -> &'static Path {
     static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
     let root = ROOT.get_or_init(|| tempfile::tempdir().expect("test state dir"));
-    let _ = init_at(root.path().to_path_buf());
+    init_at(root.path().to_path_buf())
+        .expect("a test in this process initialized storage paths elsewhere");
     root.path()
 }
 

@@ -722,7 +722,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cba78a5abb515610e10af297615434b019755b5d7be14e559ff5340dff50c4"
 dependencies = [
  "castaway",
- "get-size2 0.11.1",
+ "get-size2",
  "itoa",
  "ryu",
 ]
@@ -1631,16 +1631,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs4"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
-dependencies = [
- "rustix 1.1.4",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1767,12 +1757,6 @@ dependencies = [
  "quote",
  "syn 3.0.3",
 ]
-
-[[package]]
-name = "get-size2"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "823645bc6404ae2915707777061a47d3a031a9ee0bff51b34ec973df3d8d2990"
 
 [[package]]
 name = "get-size2"
@@ -2869,6 +2853,7 @@ dependencies = [
  "makima-agent",
  "makima-commands",
  "makima-config",
+ "makima-domain",
  "makima-lua",
  "makima-providers",
  "makima-storage",
@@ -2892,6 +2877,7 @@ dependencies = [
  "bitflags 2.13.1",
  "event-listener",
  "flume 0.11.1",
+ "futures",
  "futures-lite",
  "getrandom 0.3.4",
  "grep-regex",
@@ -2944,6 +2930,7 @@ dependencies = [
  "dotenvy",
  "globset",
  "makima-config-macro",
+ "makima-domain",
  "makima-storage",
  "serde",
  "serde_json",
@@ -2973,6 +2960,7 @@ dependencies = [
  "makima-agent",
  "makima-commands",
  "makima-config",
+ "makima-domain",
  "makima-lua",
  "makima-providers",
  "makima-ui",
@@ -2988,11 +2976,14 @@ dependencies = [
 name = "makima-domain"
 version = "0.6.0"
 dependencies = [
+ "bs58",
+ "globset",
  "serde",
  "serde_json",
  "strum 0.27.2",
  "test-case",
  "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
@@ -3012,7 +3003,6 @@ dependencies = [
 name = "makima-interpreter"
 version = "0.6.0"
 dependencies = [
- "get-size2 0.10.1",
  "monty",
  "monty-types",
  "serde_json",
@@ -3150,9 +3140,7 @@ dependencies = [
  "futures",
  "image",
  "jiff 0.2.35",
- "makima-config",
  "makima-domain",
- "makima-storage",
  "serde",
  "serde_json",
  "smol",
@@ -3167,12 +3155,10 @@ dependencies = [
 name = "makima-storage"
 version = "0.6.0"
 dependencies = [
- "bs58",
  "etcetera",
  "event-listener",
  "flume 0.11.1",
  "fs2",
- "fs4",
  "getrandom 0.3.4",
  "imbl",
  "isahc",
@@ -3185,7 +3171,6 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
- "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -4861,7 +4846,7 @@ dependencies = [
  "bitflags 2.13.1",
  "char_str",
  "compact_str 0.10.0",
- "get-size2 0.11.1",
+ "get-size2",
  "is-macro",
  "memchr",
  "ruff_python_trivia",
@@ -4907,7 +4892,7 @@ dependencies = [
  "bitflags 2.13.1",
  "bstr",
  "drop_bomb",
- "get-size2 0.11.1",
+ "get-size2",
  "hashbrown 0.17.1",
  "memchr",
  "ruff_python_ast",
@@ -4963,7 +4948,7 @@ version = "0.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb9ffcbeaefe5f3a7bef2c80dbf591a0fa1f9ec22c5ce7bf4f4c2397104e6496"
 dependencies = [
- "get-size2 0.11.1",
+ "get-size2",
 ]
 
 [[package]]

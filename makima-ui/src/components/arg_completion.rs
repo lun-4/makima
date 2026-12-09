@@ -485,7 +485,7 @@ mod tests {
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
         ActorBackend, AgentInput, AgentManagerHandle, BackendResult, CompactionOutcome,
-        ControlWork, TurnContext, WorkKind,
+        TurnContext, WorkKind,
     };
     use makima_commands::{
         ArgumentKind, CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture,
@@ -669,15 +669,6 @@ mod tests {
             Box::pin(std::future::pending())
         }
 
-        fn run_control<'a>(
-            &'a mut self,
-            _: ActorHistory<'a>,
-            _: TurnContext,
-            _: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::ControlDone })
-        }
-
         fn run_compact<'a>(
             &'a mut self,
             _: ActorHistory<'a>,
@@ -699,7 +690,7 @@ mod tests {
             smol::block_on(manager.create_root(Vec::new(), None, Box::new(IdleBackend))).unwrap();
         let mut template = makima_agent::tools::cli_tool_ctx(std::env::current_dir().unwrap());
         template.model_policy = Arc::new(
-            makima_config::ModelPolicy::new(
+            makima_domain::ModelPolicy::new(
                 &["openai/gpt-5".into(), THINKING_ONLY_MODEL.into()],
                 &[],
             )

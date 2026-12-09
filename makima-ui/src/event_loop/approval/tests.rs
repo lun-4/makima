@@ -1,3 +1,5 @@
+use makima_agent::SubmitWhen;
+use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,15 +9,16 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use makima_agent::actor::{
     ActorEvent, ActorStatus, AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch,
-    PreparedModel, TranscriptRequest,
+    TranscriptRequest,
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::manager::ManagerError;
 use makima_agent::session::SessionEvent;
-use makima_agent::session_options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
+use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentInput, AgentMode, ModeId};
+use makima_domain::id::{AgentId, SessionRef};
 use makima_domain::{Effort, ModelSelection, ThinkingConfig as DomainThinkingConfig};
 use makima_lua::PluginHost;
 use makima_providers::model::FastSupport;
@@ -27,7 +30,6 @@ use makima_providers::{
     StreamResponse, ThinkingSupport, TokenUsage,
 };
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
-use makima_storage::id::{AgentId, SessionRef};
 use makima_storage::model::{read_model, read_recents};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_lock;
@@ -35,11 +37,10 @@ use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateR
 use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
+use super::super::config::{ConfigTarget, reserve_config_change};
+use super::super::lock::{mark_runtime_lock_lost, start_runtime_heartbeat_with};
 use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
-use super::super::{
-    EventLoop, InternalEvent, LOCK_LOST_MSG, PreparedProvider, reserve_config_change,
-    start_runtime_heartbeat_with,
-};
+use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG};
 use super::ApprovalStep;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -50,6 +51,7 @@ use crate::model_capabilities::test_support::seeded;
 use crate::plan_approval::{
     APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, idle_error_message, read_plan,
 };
+use makima_providers::PreparedProvider;
 
 mod options;
 mod pending_fast;
@@ -325,7 +327,7 @@ impl Provider for ChildProvider {
 fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<bool>) {
     with_event_loop(|event_loop| {
         let (index, path, requests, host) =
-            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global_arc()));
+            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global()));
         let names = child_names();
         host.load_source(
             &names.plugin,
@@ -404,10 +406,11 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
             let frozen = Arc::clone(&source.source.history.messages);
             let calls = provider.root_requests.load(Ordering::SeqCst);
             let ticket = child
-                .admit_turn(
+                .submit(
                     AgentInput::new(CHILD_PROMPT.into(), Vec::new()),
                     None,
                     CHILD_PROMPT.into(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             entry.recv_timeout(WAIT).unwrap();
@@ -595,7 +598,7 @@ fn managed_child_approval(
     const CHECKPOINT_FLASH: &str = "history checkpoint failed: child approval checkpoint failed";
     with_event_loop(|event_loop| {
         let (index, path, requests, host) =
-            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global_arc()));
+            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global()));
         let names = child_names();
         host.load_source(&names.plugin, &child_tool(&names.tool, false))
             .unwrap();
@@ -607,8 +610,12 @@ fn managed_child_approval(
         let root_actor = manager.actor(root).unwrap();
         let mode = AgentMode::Build;
         let target = manager.lookup(root).unwrap();
-        let reservation =
-            reserve_config_change(&target, &event_loop.sessions[index].coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&target),
+            &event_loop.sessions[index].coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(reservation.commit_change(ConfigChange::Mode {
             mode: mode.clone(),
             mode_def: Some(host.event_handle().mode_registry().current(&mode)),
@@ -769,7 +776,7 @@ fn managed_child_approval(
         ) {
             let mode = AgentMode::Plan(path.clone());
             let reservation = reserve_config_change(
-                &manager.lookup(root).unwrap(),
+                ConfigTarget::Live(&manager.lookup(root).unwrap()),
                 &event_loop.sessions[index].coordinator,
                 None,
             )
@@ -995,7 +1002,7 @@ fn managed_child_approval(
                 .as_mut()
                 .unwrap()
                 .committing = true;
-            super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+            mark_runtime_lock_lost(&mut event_loop.sessions[index]);
             assert!(publication.is_cancelled());
             let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
                 prepared.operation,
@@ -1027,7 +1034,7 @@ fn managed_child_approval(
             checkpoint_entry.recv_timeout(WAIT).unwrap();
             if escape || lose_lock {
                 if lose_lock {
-                    super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+                    mark_runtime_lock_lost(&mut event_loop.sessions[index]);
                 } else {
                     event_loop.sessions[index].end_plan_approval();
                 }
@@ -1291,7 +1298,7 @@ fn setup_with_registry(
         .app
         .stage_plan_selection(implementation_selection());
     event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-        Ok(PreparedModel {
+        Ok(PreparedProvider {
             model: capable_model(&model.spec()),
             provider: Arc::new(RecordingProvider {
                 requests: requests.clone(),
@@ -1406,7 +1413,7 @@ fn apply_patch(actor: &AgentActorHandle, patch: ConfigPatch) -> ConfigCommit {
 
 fn model_patch(spec: &str, provider: Arc<dyn Provider>) -> ConfigPatch {
     ConfigPatch {
-        model: Some(PreparedModel {
+        model: Some(PreparedProvider {
             model: Model::from_spec(spec).unwrap(),
             provider,
         }),
@@ -1760,7 +1767,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
                 && !requests.is_empty()
         });
         let runtime = &event_loop.sessions[index];
-        assert!(!Arc::ptr_eq(&identity, &runtime.handles.identity()));
+        assert_ne!(identity, runtime.handles.identity());
         assert!(!Arc::ptr_eq(&permissions, &runtime.app.permissions));
         assert_ne!(runtime.app.command_target.id(), command_target);
         assert_eq!(runtime.app.root_mode(), Mode::Build);
@@ -1800,7 +1807,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
         let (record, recorded) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),
@@ -1830,10 +1837,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
             Some(makima_agent::TurnOutcome::Cancelled { turn_id, .. }) if turn_id == turn
         ));
         assert_eq!(event_loop.sessions[index].id(), id);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &event_loop.sessions[index].handles.identity()
-        ));
+        assert_eq!(identity, event_loop.sessions[index].handles.identity());
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Build);
         assert_eq!(
             event_loop.sessions[index].app.root_config().model.spec(),
@@ -2053,8 +2057,12 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         event_loop.sessions[index].app.state.plan = PlanState::Ready(relative.clone());
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let mode = AgentMode::Plan(relative);
-        let reservation =
-            reserve_config_change(&manager.lookup(root).unwrap(), &coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&manager.lookup(root).unwrap()),
+            &coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(
             reservation.commit_change(ConfigChange::Mode {
                 mode: mode.clone(),
@@ -2228,7 +2236,7 @@ fn cancel_during_provider_preparation_ignores_late_result(clear_context: bool) {
             entered.send(()).unwrap();
             gate.recv().unwrap();
             completed.send(()).unwrap();
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),

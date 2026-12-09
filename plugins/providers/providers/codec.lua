@@ -9,6 +9,7 @@ local ARRAY_MARK = getmetatable(makima.json.decode("[]"))
 local UNMAPPED_STATUS = 400
 local TOO_MANY_REQUESTS = 429
 local FIRST_SERVER_ERROR = 500
+local RETRY = makima.api.provider_contract().retry
 local EMPTY_FRAME_MESSAGE = "provider sent an error frame with no detail"
 local TOOL_ID_HEX_BYTES = 4
 local ERROR_STATUS = {
@@ -111,9 +112,9 @@ end
 -- Any other status is not retried.
 function M.status_retry(status)
   if status == TOO_MANY_REQUESTS then
-    return "rate_limit"
+    return RETRY.rate_limit
   elseif status >= FIRST_SERVER_ERROR then
-    return "transient"
+    return RETRY.transient
   end
 end
 

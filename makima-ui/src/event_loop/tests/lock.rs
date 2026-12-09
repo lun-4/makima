@@ -1,0 +1,570 @@
+use super::*;
+
+#[test]
+fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
+    with_event_loop(|event_loop| {
+        let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+        event_loop.ctx.prepare_provider = prepare;
+        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(
+            SessionRequest::New {
+                prompt: None,
+                focus: true,
+            },
+            reply_tx,
+        );
+        started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+        let _ = event_loop.tick();
+        assert!(reply_rx.is_empty());
+        assert_eq!(event_loop.sessions.len(), 1);
+
+        release.send(()).unwrap();
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        reply_rx.try_recv().unwrap().unwrap();
+        assert_eq!(event_loop.sessions.len(), 2);
+        assert_eq!(event_loop.focused, 1);
+        assert_eq!(
+            event_loop.sessions[1].app.root_config().model.spec(),
+            PREPARED_MODEL
+        );
+    });
+}
+
+#[test]
+fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
+    with_event_loop(|event_loop| {
+        let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
+        event_loop.ctx.prepare_provider = prepare;
+        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+        let deleted = event_loop.sessions[0].id();
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        event_loop.handle_session_request(
+            SessionRequest::Delete {
+                id: deleted.to_string(),
+            },
+            reply_tx,
+        );
+        started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
+        let _ = event_loop.tick();
+        assert!(reply_rx.is_empty());
+        assert_eq!(event_loop.sessions[0].id(), deleted);
+
+        release.send(()).unwrap();
+        pump_until(event_loop, |_| !reply_rx.is_empty());
+        reply_rx.try_recv().unwrap().unwrap();
+        assert_eq!(event_loop.sessions.len(), 1);
+        assert_ne!(event_loop.sessions[0].id(), deleted);
+        assert_eq!(
+            event_loop.sessions[0].app.root_config().model.spec(),
+            PREPARED_MODEL
+        );
+    });
+}
+
+#[test]
+fn lost_session_lock_stops_without_saving() {
+    let harness = RuntimeHarness::new();
+    let mut runtime = harness.runtime(harness.session());
+    let path = session_lock::lock_path(&harness.ctx().sessions_dir, &runtime.id());
+    std::fs::write(&path, format!("{} replacement", std::process::id())).unwrap();
+
+    let lease = match runtime.session_lock.take().unwrap() {
+        SessionLockState::Held(mut lease) => {
+            assert_eq!(lease.heartbeat().unwrap(), session_lock::LockBeat::Lost);
+            lease
+        }
+        SessionLockState::InFlight(_) => {
+            panic!("heartbeat was already in flight")
+        }
+    };
+    apply_heartbeat_completion(
+        &mut runtime,
+        HeartbeatCompletion {
+            result: Ok(session_lock::LockBeat::Lost),
+            lease: Some(lease),
+        },
+    );
+
+    assert!(runtime.lock_lost);
+    assert!(runtime.lifetime_cancel.is_cancelled());
+    assert!(runtime.session_lock.is_none());
+    assert_eq!(runtime.app.exit_request, ExitRequest::Error);
+    release_runtime(runtime);
+}
+
+#[test]
+fn prepared_replacement_cannot_reset_lock_lost_or_save() {
+    let harness = RuntimeHarness::new();
+    let mut session = harness.session();
+    let id = session.id;
+    let path = session_lock::lock_path(&harness.ctx().sessions_dir, &id);
+    session.push_message(Message::user("kept".into()));
+    session.push_message(Message::user("truncated".into()));
+    session.save(&harness.ctx().storage).unwrap();
+    let stored_before = AppSession::load(id, &harness.ctx().storage).unwrap();
+    let mut runtime = harness.runtime(session.clone());
+    let lease = match runtime.session_lock.take().unwrap() {
+        SessionLockState::Held(lease) => lease,
+        SessionLockState::InFlight(_) => {
+            panic!("heartbeat was already in flight")
+        }
+    };
+    std::fs::write(&path, format!("{} replacement", std::process::id())).unwrap();
+    runtime.lock_lost = true;
+    session.truncate_messages(1);
+    session.model = runtime.app.root_config().model.spec();
+    let error = harness
+        .ctx()
+        .prepare_replacement_runtime(session, None, &runtime)
+        .err()
+        .expect("lost lease rejects preparation");
+    assert_eq!(error, LOCK_LOST_REPLACEMENT_ERR);
+    assert!(runtime.lock_lost);
+    assert!(runtime.session_lock.is_none());
+    assert_eq!(
+        serde_json::to_value(
+            AppSession::load(id, &harness.ctx().storage)
+                .unwrap()
+                .messages()
+        )
+        .unwrap(),
+        serde_json::to_value(stored_before.messages()).unwrap()
+    );
+    lease.release().unwrap();
+    release_runtime(runtime);
+}
+
+#[test]
+fn heartbeat_tick_then_delayed_notification_keeps_lock_held() {
+    with_event_loop(|event_loop| {
+        let id = event_loop.sessions[0].id();
+        let generation = event_loop.sessions[0].generation;
+        let (entered, entry) = flume::bounded(1);
+        let (release, gate) = flume::bounded(1);
+        start_runtime_heartbeat_with(
+            &mut event_loop.sessions[0],
+            &event_loop.internal_tx,
+            move |lease| {
+                entered.send(()).unwrap();
+                gate.recv().unwrap();
+                (lease, Ok(session_lock::LockBeat::Held))
+            },
+        );
+        entry.recv_timeout(HANG_GUARD).unwrap();
+        release.send(()).unwrap();
+        let event = event_loop.internal_rx.recv_timeout(HANG_GUARD).unwrap();
+        assert!(matches!(event, InternalEvent::SessionHeartbeat(value) if value == generation));
+        event_loop.last_heartbeat = Instant::now();
+        let _ = event_loop.tick();
+        assert!(matches!(
+            event_loop.sessions[0].session_lock,
+            Some(SessionLockState::Held(_))
+        ));
+        assert!(
+            session_lock::claim(&event_loop.sessions_dir, &id)
+                .unwrap()
+                .is_none()
+        );
+        event_loop.handle_internal(event);
+        event_loop.handle_internal(InternalEvent::SessionHeartbeat(generation));
+        assert!(matches!(
+            event_loop.sessions[0].session_lock,
+            Some(SessionLockState::Held(_))
+        ));
+        assert!(!event_loop.sessions[0].lock_lost);
+        assert!(
+            session_lock::claim(&event_loop.sessions_dir, &id)
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn heartbeat_runs_off_thread_and_only_one_is_in_flight() {
+    let harness = RuntimeHarness::new();
+    let mut runtime = harness.runtime(harness.session());
+    let (internal_tx, internal_rx) = flume::unbounded();
+    let (entered_tx, entered_rx) = flume::bounded(1);
+    let (release_tx, release_rx) = flume::bounded(1);
+
+    start_runtime_heartbeat_with(&mut runtime, &internal_tx, move |lease| {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        (lease, Ok(session_lock::LockBeat::Held))
+    });
+    entered_rx.recv().unwrap();
+    assert!(matches!(
+        runtime.session_lock,
+        Some(SessionLockState::InFlight(_))
+    ));
+
+    let second_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second_probe = Arc::clone(&second_ran);
+    start_runtime_heartbeat_with(&mut runtime, &internal_tx, move |lease| {
+        second_probe.store(true, Ordering::SeqCst);
+        (lease, Ok(session_lock::LockBeat::Held))
+    });
+    assert!(!second_ran.load(Ordering::SeqCst));
+
+    release_tx.send(()).unwrap();
+    let InternalEvent::SessionHeartbeat(generation) = internal_rx.recv().unwrap() else {
+        panic!("expected heartbeat completion");
+    };
+    assert_eq!(generation, runtime.generation);
+    let Some(SessionLockState::InFlight(task)) = runtime.session_lock.take() else {
+        panic!("expected in-flight heartbeat task");
+    };
+    let completion = collect_heartbeat(task, None).unwrap();
+    apply_heartbeat_completion(&mut runtime, completion);
+    assert!(matches!(
+        runtime.session_lock,
+        Some(SessionLockState::Held(_))
+    ));
+    release_runtime(runtime);
+}
+
+#[test]
+fn graceful_cleanup_joins_in_flight_heartbeat_and_releases_lock() {
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let id = session.id;
+    let mut runtime = harness.runtime(session.clone());
+    let (internal_tx, _internal_rx) = flume::unbounded();
+    let (entered_tx, entered_rx) = flume::bounded(1);
+    let (release_tx, release_rx) = flume::bounded(1);
+    start_runtime_heartbeat_with(&mut runtime, &internal_tx, move |lease| {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        (lease, Ok(session_lock::LockBeat::Held))
+    });
+    entered_rx.recv().unwrap();
+
+    let error = harness
+        .ctx()
+        .prepare_replacement_runtime(session, None, &runtime)
+        .err()
+        .expect("in-flight lease rejects preparation");
+    assert_eq!(error, LOCK_UNAVAILABLE_REPLACEMENT_ERR);
+    assert!(matches!(
+        runtime.session_lock,
+        Some(SessionLockState::InFlight(_))
+    ));
+
+    let state = runtime.session_lock.take();
+    let (cleanup_started_tx, cleanup_started_rx) = flume::bounded(1);
+    let (cleanup_done_tx, cleanup_done_rx) = flume::bounded(1);
+    let cleanup = std::thread::spawn(move || {
+        cleanup_started_tx.send(()).unwrap();
+        let result = settle_lock_state(state, HANG_GUARD);
+        cleanup_done_tx.send(result).unwrap();
+    });
+    cleanup_started_rx.recv().unwrap();
+    assert!(cleanup_done_rx.try_recv().is_err());
+
+    release_tx.send(()).unwrap();
+    let LockSettlement::Held(lease) = cleanup_done_rx.recv().unwrap() else {
+        panic!("heartbeat cleanup did not retain held lease");
+    };
+    cleanup.join().unwrap();
+    assert!(
+        session_lock::claim(&harness.ctx().sessions_dir, &id)
+            .unwrap()
+            .is_none(),
+        "settlement released the held lease"
+    );
+    lease.release().unwrap();
+    assert!(!session_lock::open_elsewhere(
+        &harness.ctx().sessions_dir,
+        &id
+    ));
+    session_lock::claim(&harness.ctx().sessions_dir, &id)
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+    release_runtime(runtime);
+}
+
+#[test]
+fn shutdown_retains_held_lock_through_storage_drain() {
+    const FINAL_MESSAGE: &str = "final checkpoint";
+
+    let mut harness = RuntimeHarness::new();
+    let mut runtime = harness.runtime(harness.session());
+    let id = runtime.id();
+    runtime.app.input_box.set_input(FINAL_MESSAGE.into());
+    let LockSettlement::Held(lease) =
+        settle_lock_state(runtime.session_lock.take(), RUNTIME_SHUTDOWN_TIMEOUT)
+    else {
+        panic!("runtime must retain its held lease");
+    };
+    runtime.app.persist_input();
+
+    let writer = runtime.checkpoint.clone();
+    let manager = runtime.handles.manager_and_root().0;
+    drop(runtime);
+    shutdown_manager(&manager);
+    let ctx = harness.ctx.take().unwrap();
+    let storage = ctx.storage.clone();
+    let sessions_dir = storage.path().join(SESSIONS_DIR);
+    drop(ctx);
+    assert!(
+        session_lock::claim(&sessions_dir, &id).unwrap().is_none(),
+        "lock released before storage drain"
+    );
+    smol::block_on(writer.drain()).ok();
+    assert!(
+        session_lock::claim(&sessions_dir, &id).unwrap().is_none(),
+        "lock released by storage drain"
+    );
+
+    lease.release().unwrap();
+    let claimed = session_lock::claim(&sessions_dir, &id)
+        .unwrap()
+        .expect("lock claim succeeds after release");
+    claimed.release().unwrap();
+    let stored = AppSession::load(id, &storage).unwrap();
+    assert_eq!(stored.meta.input_draft.as_deref(), Some(FINAL_MESSAGE));
+}
+
+#[test]
+fn shutdown_does_not_checkpoint_after_in_flight_heartbeat_loses_lock() {
+    const BASELINE: &str = "stored before heartbeat";
+    const UNSAVED: &str = "must not reach storage";
+
+    let mut harness = RuntimeHarness::new();
+    let mut session = harness.session();
+    let id = session.id;
+    session.push_message(Message::user(BASELINE.into()));
+    session.save(&harness.ctx().storage).unwrap();
+    let mut runtime = harness.runtime(session);
+    runtime.app.input_box.set_input(UNSAVED.into());
+    let (internal_tx, _internal_rx) = flume::unbounded();
+    let (entered_tx, entered_rx) = flume::bounded(1);
+    let (heartbeat_release_tx, heartbeat_release_rx) = flume::bounded(1);
+    start_runtime_heartbeat_with(&mut runtime, &internal_tx, move |lease| {
+        entered_tx.send(()).unwrap();
+        heartbeat_release_rx.recv().unwrap();
+        (lease, Ok(session_lock::LockBeat::Lost))
+    });
+    entered_rx.recv().unwrap();
+
+    let state = runtime.session_lock.take();
+    let (cleanup_done_tx, cleanup_done_rx) = flume::bounded(1);
+    let cleanup = std::thread::spawn(move || {
+        cleanup_done_tx
+            .send(settle_lock_state(state, HANG_GUARD))
+            .unwrap();
+    });
+    assert!(cleanup_done_rx.try_recv().is_err());
+    heartbeat_release_tx.send(()).unwrap();
+    assert!(matches!(
+        cleanup_done_rx.recv().unwrap(),
+        LockSettlement::Lost
+    ));
+    cleanup.join().unwrap();
+
+    let writer = runtime.checkpoint.clone();
+    let manager = runtime.handles.manager_and_root().0;
+    drop(runtime);
+    shutdown_manager(&manager);
+    let ctx = harness.ctx.take().unwrap();
+    let storage = ctx.storage.clone();
+    drop(ctx);
+    smol::block_on(writer.drain()).ok();
+
+    let stored = AppSession::load(id, &storage).unwrap();
+    assert_eq!(stored.messages().len(), 1);
+    assert_eq!(stored.messages()[0].user_text(), Some(BASELINE));
+    assert!(stored.meta.input_draft.is_none());
+}
+
+#[test]
+fn shutdown_does_not_checkpoint_when_in_flight_heartbeat_times_out() {
+    const BASELINE: &str = "stored before heartbeat";
+    const UNSAVED: &str = "must not reach storage";
+
+    let mut harness = RuntimeHarness::new();
+    let mut session = harness.session();
+    let id = session.id;
+    session.push_message(Message::user(BASELINE.into()));
+    session.save(&harness.ctx().storage).unwrap();
+    let mut runtime = harness.runtime(session);
+    runtime.app.input_box.set_input(UNSAVED.into());
+    let (internal_tx, _internal_rx) = flume::unbounded();
+    let (entered_tx, entered_rx) = flume::bounded(1);
+    let (heartbeat_release_tx, heartbeat_release_rx) = flume::bounded(1);
+    start_runtime_heartbeat_with(&mut runtime, &internal_tx, move |lease| {
+        entered_tx.send(()).unwrap();
+        heartbeat_release_rx.recv().unwrap();
+        (lease, Ok(session_lock::LockBeat::Held))
+    });
+    entered_rx.recv().unwrap();
+
+    let outcome = settle_lock_state(runtime.session_lock.take(), Duration::ZERO);
+    assert!(matches!(&outcome, LockSettlement::TimedOut));
+    heartbeat_release_tx.send(()).unwrap();
+    smol::block_on(async {
+        while session_lock::open_elsewhere(&harness.ctx().sessions_dir, &id) {
+            smol::future::yield_now().await;
+        }
+    });
+
+    let writer = runtime.checkpoint.clone();
+    let manager = runtime.handles.manager_and_root().0;
+    drop(runtime);
+    shutdown_manager(&manager);
+    let ctx = harness.ctx.take().unwrap();
+    let storage = ctx.storage.clone();
+    drop(ctx);
+    smol::block_on(writer.drain()).ok();
+
+    let stored = AppSession::load(id, &storage).unwrap();
+    assert_eq!(stored.messages().len(), 1);
+    assert_eq!(stored.messages()[0].user_text(), Some(BASELINE));
+    assert!(stored.meta.input_draft.is_none());
+}
+
+#[test]
+fn stale_heartbeat_signal_cannot_poison_replacement() {
+    let harness = RuntimeHarness::new();
+    let stale = harness.runtime(harness.session());
+    let stale_generation = stale.generation;
+    let replacement = harness.runtime(harness.session());
+    let replacement_generation = replacement.generation;
+    let replacement_id = replacement.id();
+    let mut runtimes = vec![replacement];
+
+    assert!(
+        runtimes
+            .iter_mut()
+            .find(|runtime| runtime.generation == stale_generation)
+            .is_none()
+    );
+    assert_eq!(runtimes[0].generation, replacement_generation);
+    assert_eq!(runtimes[0].id(), replacement_id);
+    assert!(!runtimes[0].lock_lost);
+    assert!(matches!(
+        runtimes[0].session_lock,
+        Some(SessionLockState::Held(_))
+    ));
+    release_runtime(stale);
+    release_runtime(runtimes.pop().unwrap());
+}
+
+#[test]
+fn startup_rollback_releases_previously_claimed_locks() {
+    let harness = RuntimeHarness::new();
+    let first = harness.runtime(harness.session());
+    let second = harness.runtime(harness.session());
+    let first_id = first.id();
+    let second_id = second.id();
+
+    rollback_startup_runtimes(vec![first, second]);
+
+    assert!(!session_lock::open_elsewhere(
+        &harness.ctx().sessions_dir,
+        &first_id
+    ));
+    assert!(!session_lock::open_elsewhere(
+        &harness.ctx().sessions_dir,
+        &second_id
+    ));
+}
+
+#[test]
+fn same_id_replacement_transfers_the_exact_lock_without_io() {
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let id = session.id;
+    let mut runtime = harness.runtime(session.clone());
+    let path = session_lock::lock_path(&harness.ctx().sessions_dir, &id);
+    let owner_before = std::fs::read(&path).unwrap();
+    let prepared = harness
+        .ctx()
+        .prepare_replacement_runtime(session, None, &runtime)
+        .unwrap();
+
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+
+    assert!(old.session_lock.is_none());
+    assert!(runtime.session_lock.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), owner_before);
+    release_runtime(old);
+    release_runtime(runtime);
+}
+
+#[test]
+fn different_id_activation_releases_old_lock_only_after_swap() {
+    let harness = RuntimeHarness::new();
+    let mut runtime = harness.runtime(harness.session());
+    let old_id = runtime.id();
+    let old_path = session_lock::lock_path(&harness.ctx().sessions_dir, &old_id);
+    let target = harness.session();
+    let target_id = target.id;
+    let target_path = session_lock::lock_path(&harness.ctx().sessions_dir, &target_id);
+    let prepared = harness.ctx().prepare_runtime(target).unwrap();
+
+    let mut old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+
+    assert_eq!(runtime.id(), target_id);
+    assert!(runtime.session_lock.is_some());
+    assert!(target_path.exists());
+    assert!(old.session_lock.is_some());
+    assert!(old_path.exists());
+    release_lock_state(old.session_lock.take()).unwrap();
+    assert!(!session_lock::open_elsewhere(
+        &harness.ctx().sessions_dir,
+        &old_id
+    ));
+    assert!(
+        session_lock::claim(&harness.ctx().sessions_dir, &old_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(target_path.exists());
+    release_runtime(old);
+    release_runtime(runtime);
+}
+
+#[test]
+fn different_id_claim_failure_preserves_the_complete_runtime() {
+    let harness = RuntimeHarness::new();
+    let runtime = harness.runtime(harness.session());
+    let old_id = runtime.id();
+    let old_target = runtime.app.command_target.id();
+    let (old_manager, old_root) = runtime.handles.manager_and_root();
+    let old_provider = harness.ctx().model_slot.load().provider.identity();
+    let old_target_count = harness.target_count();
+    let old_lock_path = session_lock::lock_path(&harness.ctx().sessions_dir, &old_id);
+    let old_owner = std::fs::read(&old_lock_path).unwrap();
+    let target = harness.session();
+    let target_id = target.id;
+    let target_path = session_lock::lock_path(&harness.ctx().sessions_dir, &target_id);
+    std::fs::write(&target_path, "4294967294").unwrap();
+    let error = harness
+        .ctx()
+        .prepare_runtime(target)
+        .err()
+        .expect("foreign target lock must reject preparation")
+        .to_string();
+    assert!(error.contains(session_lock::OPEN_ELSEWHERE_MSG));
+    assert_eq!(runtime.id(), old_id);
+    assert_eq!(runtime.app.command_target.id(), old_target);
+    assert_eq!(
+        runtime.handles.manager_and_root().0.generation(),
+        old_manager.generation()
+    );
+    assert_eq!(runtime.handles.manager_and_root().1, old_root);
+    assert_eq!(
+        harness.ctx().model_slot.load().provider.identity(),
+        old_provider
+    );
+    assert_eq!(harness.target_count(), old_target_count);
+    assert_eq!(std::fs::read(&old_lock_path).unwrap(), old_owner);
+    assert_eq!(std::fs::read_to_string(&target_path).unwrap(), "4294967294");
+    std::fs::remove_file(target_path).unwrap();
+    release_runtime(runtime);
+}

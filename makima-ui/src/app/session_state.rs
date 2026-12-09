@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use makima_agent::ModeId;
-use makima_agent::actor::EffectiveAgentConfig;
 #[cfg(test)]
-use makima_agent::actor::{AgentContextSnapshot, PreparedModel};
+use makima_agent::actor::AgentContextSnapshot;
+use makima_agent::actor::EffectiveAgentConfig;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::plan_state;
 #[cfg(test)]
 use makima_agent::{AgentMode, ModeRegistry, RunSettings, SessionDefaults};
 #[cfg(test)]
-use makima_agent::{modes, session_defaults};
+use makima_agent::{modes, session::defaults as session_defaults};
 #[cfg(test)]
 use makima_providers::Model;
+#[cfg(test)]
+use makima_providers::PreparedProvider;
 #[cfg(test)]
 use makima_providers::provider::Provider;
 #[cfg(test)]
@@ -160,7 +162,7 @@ impl SessionState {
             selected.model = model.spec();
             return EffectiveAgentConfig::from_stored(
                 &selected,
-                PreparedModel {
+                PreparedProvider {
                     provider,
                     model: model.clone(),
                 },
@@ -235,13 +237,14 @@ mod tests {
     use super::*;
     use crate::components::test_model;
     use makima_agent::ModeDef;
-    use makima_agent::session_options::FAST_PENDING_MODEL_OPTION_ID;
+    use makima_agent::session::options::FAST_PENDING_MODEL_OPTION_ID;
+    use makima_domain::id::AgentId;
+    use makima_domain::{Effort, StoredThinking};
     use makima_providers::ThinkingConfig;
     use makima_providers::model::FastSupport;
-    use makima_storage::id::AgentId;
     use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
     use makima_storage::session_state::{StateChange, StoredStateRecord};
-    use makima_storage::sessions::{Effort, Prefs, StoredThinking, write_prefs};
+    use makima_storage::sessions::{Prefs, write_prefs};
     use test_case::test_case;
 
     fn resumed(session: AppSession) -> SessionState {

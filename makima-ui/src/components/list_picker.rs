@@ -13,8 +13,10 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
-use crate::components::modal::{CHROME_LINES, Modal};
+use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
+use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::truncate::{self, ELLIPSIS};
 use crate::repaint::Cadence;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -25,13 +27,9 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
-const NO_MATCHES: &str = "No matches";
-const MIN_WIDTH_PERCENT: u16 = 65;
-const MAX_HEIGHT_PERCENT: u16 = 80;
 const SEARCH_ROW: u16 = 1;
-pub(super) const SEARCH_PREFIX_WIDTH: u16 = 2;
 const DETAIL_RIGHT_PAD: u16 = 1;
 const LABEL_PREFIX_WIDTH: usize = 2;
 const DEPTH_INDENT_WIDTH: usize = 2;
@@ -643,7 +641,6 @@ impl<T: PickerItem> ListPicker<T> {
             }
             return PickerAction::Consumed;
         }
-        // Any other key clears a pending delete confirm.
         self.confirming_delete = None;
         if key::DELETE_WORD.matches(key) {
             s.search.remove_word_before_cursor();
@@ -772,7 +769,7 @@ impl<T: PickerItem> ListPicker<T> {
         let Some(s) = self.state.as_mut() else {
             return false;
         };
-        let clicked = click_search_buffer(&mut s.search, s.input_area, pos, SEARCH_PREFIX_WIDTH);
+        let clicked = SearchLine::chevron().click(&mut s.search, s.input_area, pos);
         if clicked {
             self.confirming_delete = None;
         }
@@ -982,8 +979,7 @@ fn render_ready<T: PickerItem>(
     let error_rows = error_text.is_some() as u16;
     let modal = Modal {
         title,
-        width_percent: MIN_WIDTH_PERCENT,
-        max_height_percent: MAX_HEIGHT_PERCENT,
+        size: ModalSize::PICKER,
     };
     let (popup, inner) = modal.render(
         frame,
@@ -1049,7 +1045,7 @@ fn render_ready<T: PickerItem>(
         now,
     );
     s.input_area = search_area;
-    render_search(frame, search_area, &s.search);
+    SearchLine::chevron().render(frame, search_area, &s.search);
 
     if footer_rows > 0 {
         frame.render_widget(Paragraph::new(footer), areas[area_idx]);
@@ -1137,22 +1133,6 @@ fn find_scroll_offset_for_bottom<T: PickerItem>(
     find_scroll_offset_for(filtered, items, len - 1, viewport_height)
 }
 
-/// Keep the rightmost `max_width` display cells. Ages are ASCII, but the
-/// helper stays display-width aware so it can be reused safely.
-fn tail_by_width(text: &str, max_width: usize) -> String {
-    let mut width = 0;
-    let mut start = text.len();
-    for (idx, ch) in text.char_indices().rev() {
-        let cw = ch.width().unwrap_or(0);
-        if width + cw > max_width {
-            break;
-        }
-        width += cw;
-        start = idx;
-    }
-    text[start..].to_string()
-}
-
 fn join_right(head: &[String], age: &str) -> String {
     if head.is_empty() {
         age.to_string()
@@ -1162,38 +1142,10 @@ fn join_right(head: &[String], age: &str) -> String {
 }
 
 fn elide_left(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if text.width() <= max_width {
-        return text.to_string();
-    }
     if max_width < AGE_ELLIPSIS_MIN_WIDTH {
-        return tail_by_width(text, max_width);
+        return truncate::tail(text, max_width).to_string();
     }
-    format!("\u{2026}{}", tail_by_width(text, max_width - 1))
-}
-
-fn truncate_label(label: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if label.width() <= max_width {
-        return label.to_string();
-    }
-    let target = max_width.saturating_sub(1);
-    let mut width = 0;
-    let mut result = String::with_capacity(label.len());
-    for ch in label.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if width + cw > target {
-            break;
-        }
-        width += cw;
-        result.push(ch);
-    }
-    result.push('\u{2026}');
-    result
+    truncate::ellipsize_start(text, max_width, ELLIPSIS).into_owned()
 }
 
 fn label_spans(
@@ -1205,30 +1157,15 @@ fn label_spans(
     prefix_width: usize,
 ) -> (Vec<Span<'static>>, usize) {
     let prefix = " ".repeat(prefix_width);
-    let truncated = truncate_label(label, max_width);
+    let truncated = truncate::ellipsize_end(label, max_width, ELLIPSIS);
     let Some(indices) = indices.filter(|i| !i.is_empty()) else {
         return (
             vec![Span::styled(format!("{prefix}{truncated}"), base)],
             prefix_width + truncated.width(),
         );
     };
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(prefix, base)];
-    let mut run = String::new();
-    let mut in_match = false;
-    for (pos, ch) in truncated.chars().enumerate() {
-        let is_match = indices.binary_search(&(pos as u32)).is_ok();
-        if is_match != in_match && !run.is_empty() {
-            spans.push(Span::styled(
-                mem::take(&mut run),
-                if in_match { match_style } else { base },
-            ));
-        }
-        in_match = is_match;
-        run.push(ch);
-    }
-    if !run.is_empty() {
-        spans.push(Span::styled(run, if in_match { match_style } else { base }));
-    }
+    let mut spans = vec![Span::styled(prefix, base)];
+    spans.extend(highlighted_spans(&truncated, indices, base, match_style, usize::MAX).0);
     (spans, prefix_width + truncated.width())
 }
 
@@ -1246,11 +1183,7 @@ fn render_list<T: PickerItem>(
     now: &ClockSample,
 ) -> Vec<(Rect, usize)> {
     if filtered.is_empty() {
-        let line = Line::from(Span::styled(
-            format!("  {NO_MATCHES}"),
-            theme::current().item_desc,
-        ));
-        frame.render_widget(Paragraph::new(vec![line]), area);
+        frame.render_widget(Paragraph::new(no_matches_line()), area);
         return Vec::new();
     }
 
@@ -1392,7 +1325,7 @@ fn render_list<T: PickerItem>(
         let line = if !right.is_empty() {
             let right_budget = (area.width as usize)
                 .saturating_sub(trailing_gap + 1 + DETAIL_RIGHT_PAD as usize + checkbox_w);
-            let right = truncate_label(&right, right_budget);
+            let right = truncate::ellipsize_end(&right, right_budget, ELLIPSIS).into_owned();
             let right_w = right.width();
             let max_label = (area.width as usize).saturating_sub(
                 right_w + trailing_gap + 1 + DETAIL_RIGHT_PAD as usize + checkbox_w,
@@ -1454,51 +1387,10 @@ fn render_list<T: PickerItem>(
     row_hits
 }
 
-pub(super) fn click_search_buffer(
-    search: &mut TextBuffer,
-    area: Rect,
-    pos: Position,
-    prefix_width: u16,
-) -> bool {
-    if !area.contains(pos) {
-        return false;
-    }
-    let column = pos.x.saturating_sub(area.x + prefix_width) as usize;
-    let query = search.value();
-    let mut width = 0;
-    let mut offset = query.len();
-    for (index, ch) in query.char_indices() {
-        width += ch.width().unwrap_or(0);
-        if width > column {
-            offset = index;
-            break;
-        }
-    }
-    search.set_cursor_byte_offset(offset);
-    true
-}
-
-fn render_search(frame: &mut Frame, area: Rect, search: &TextBuffer) {
-    let query = search.value();
-    let cursor_x = search.x();
-    let chars: Vec<char> = query.chars().collect();
-    let before: String = chars[..cursor_x].iter().collect();
-    let cursor_char = chars.get(cursor_x).copied().unwrap_or(' ');
-    let after_start = cursor_x.saturating_add(1).min(chars.len());
-    let after: String = chars[after_start..].iter().collect();
-
-    let line = Line::from(vec![
-        super::chevron_span(),
-        Span::styled(before, Style::default()),
-        Span::styled(cursor_char.to_string(), theme::current().cursor),
-        Span::styled(after, Style::default()),
-    ]);
-    frame.render_widget(Paragraph::new(vec![line]), area);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthChar;
 
     fn fixed_clock() -> ClockSample {
         ClockSample {
@@ -1544,7 +1436,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(picker.content_len(), Some(u16::MAX));
-        assert_eq!(picker.scrollbar_hit.unwrap().content_len, u16::MAX);
+        assert!(picker.scrollbar_hit.is_some());
         assert_eq!(ready_state(&picker).items.len(), count);
     }
 
@@ -2588,13 +2480,6 @@ mod tests {
         assert!(matches!(action, PickerAction::Toggle(1, false)));
     }
 
-    #[test_case("short", 10 => "short" ; "no_truncation_needed")]
-    #[test_case("abcdefghijklmno", 10 => "abcdefghi\u{2026}" ; "long_ascii_truncated")]
-    #[test_case("ab\u{4e16}\u{754c}cde", 6 => "ab\u{4e16}\u{2026}" ; "wide_chars_truncated")]
-    fn truncate_label_cases(label: &str, max_width: usize) -> String {
-        truncate_label(label, max_width)
-    }
-
     #[test]
     fn detail_right_edge_consistent_for_long_and_short_labels() {
         let width: u16 = 40;
@@ -2606,7 +2491,7 @@ mod tests {
             let max_label = width
                 .saturating_sub(detail.width() as u16 + trailing as u16 + 1 + DETAIL_RIGHT_PAD)
                 as usize;
-            let t = truncate_label(label, max_label);
+            let t = truncate::ellipsize_end(label, max_label, ELLIPSIS);
             let pad = (width as usize).saturating_sub(
                 t.width() + trailing + detail.width() + DETAIL_RIGHT_PAD as usize + 1,
             );

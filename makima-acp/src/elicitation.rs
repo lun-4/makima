@@ -6,6 +6,9 @@ use agent_client_protocol_schema::{
 };
 use serde_json::Value;
 
+/// The answer the `question` tool reads as "the user dismissed it".
+pub const DISMISSED: &str = r#"{"dismissed":true}"#;
+
 const FORM_TITLE: &str = "Makima question";
 const FORM_MESSAGE: &str = "Makima needs your input";
 
@@ -74,7 +77,7 @@ pub fn build_form(
 /// Encodes the client's answer for the awaiting `question` tool: a dense
 /// answers array on `accept`, a dismiss marker on `decline`/`cancel`.
 pub fn response_payload(response: CreateElicitationResponse) -> String {
-    let payload = match response.action {
+    match response.action {
         ElicitationAction::Accept(accept) => {
             let mut answers: Vec<Vec<String>> = Vec::new();
             if let Some(content) = accept.content {
@@ -91,11 +94,10 @@ pub fn response_payload(response: CreateElicitationResponse) -> String {
                     })
                     .collect();
             }
-            serde_json::json!({ "answers": answers })
+            serde_json::json!({ "answers": answers }).to_string()
         }
-        _ => serde_json::json!({ "dismissed": true }),
-    };
-    payload.to_string()
+        _ => DISMISSED.to_owned(),
+    }
 }
 
 #[cfg(test)]

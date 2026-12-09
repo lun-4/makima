@@ -2,7 +2,7 @@ use makima_agent::{AgentId, AgentManagerHandle, AgentRef, CurrentManagedTurn};
 use mlua::Lua;
 
 use super::{AgentOwners, LuaAgent, session_state};
-use crate::agent_errors::{MANAGED_AUTHORITY_INACTIVE, NOT_DESCENDANT_OF_CALLER, OTHER_RUNTIME};
+use crate::agent_errors::AgentApiError;
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::orchestration;
 use crate::runtime::current_managed_turn;
@@ -25,9 +25,9 @@ pub(super) fn context_graph(
         .agent()
         .and_then(|agent| agent.managed_turn.as_ref())
         .ok_or_else(|| "current/root/list require a managed graph".to_owned())?;
-    let active = current_managed_turn(lua).ok_or(MANAGED_AUTHORITY_INACTIVE)?;
+    let active = current_managed_turn(lua).ok_or(AgentApiError::ManagedAuthorityInactive)?;
     if !current.same_authority(&active) {
-        return Err(MANAGED_AUTHORITY_INACTIVE.into());
+        return Err(AgentApiError::ManagedAuthorityInactive.into());
     }
     current
         .validate_active()
@@ -45,7 +45,7 @@ fn observe_trusted_target(lua: &Lua, ctx: &LuaCtx, target: &AgentRef) -> Result<
     let trusted = ctx.trusted(lua)?;
     if !trusted.target.same_manager(target) {
         return orchestration::services(lua)
-            .ok_or(crate::agent_errors::NO_ORCHESTRATION_SERVICES)?
+            .ok_or(crate::agent_errors::AgentApiError::NoOrchestrationServices)?
             .validate_target(target);
     }
     let subject = trusted
@@ -84,7 +84,7 @@ pub(super) fn scope(
             trusted_target(lua, ctx, &manager.reference(target))?;
             Ok(None)
         }
-        _ => Err(MANAGED_AUTHORITY_INACTIVE.into()),
+        _ => Err(AgentApiError::ManagedAuthorityInactive.into()),
     }
 }
 
@@ -100,7 +100,7 @@ pub(in crate::api::agent) fn authorize(
     retire_closed(lua);
     let (manager, _) = context_graph(lua, ctx)?;
     if !manager.same_manager(&agent.manager) {
-        return Err(OTHER_RUNTIME.into());
+        return Err(AgentApiError::OtherRuntime.into());
     }
     scope(lua, ctx, agent.id)
 }
@@ -117,11 +117,11 @@ pub(super) fn observe(
     retire_closed(lua);
     let (manager, _) = context_graph(lua, ctx)?;
     if !manager.same_manager(&agent.manager) {
-        return Err(OTHER_RUNTIME.into());
+        return Err(AgentApiError::OtherRuntime.into());
     }
-    let current = current_managed_turn(lua).ok_or("managed authority expired")?;
+    let current = current_managed_turn(lua).ok_or(AgentApiError::ManagedAuthorityExpired)?;
     if !agent.ancestors.contains(&current.agent_id()) {
-        return Err(NOT_DESCENDANT_OF_CALLER.into());
+        return Err(AgentApiError::NotDescendantOfCaller.into());
     }
     Ok(Some(current))
 }
@@ -175,6 +175,7 @@ pub(crate) fn lookup(
 
 #[cfg(test)]
 mod tests {
+    use makima_agent::SubmitWhen;
     use std::future::Future;
     use std::pin::Pin;
 
@@ -190,18 +191,18 @@ mod tests {
     use makima_agent::tools::test_support::stub_ctx;
     use makima_agent::{
         ActorBackend, ActorEvent, AgentId, AgentInput, AgentLimits, AgentManagerHandle, AgentMode,
-        BackendResult, ControlWork, HistorySnapshot, ManagerError, TurnCancellationReason,
-        TurnContext, TurnId, TurnOutcome, TurnProvenance, TurnResult, WorkKind,
+        BackendResult, HistorySnapshot, ManagerError, TurnCancellationReason, TurnContext, TurnId,
+        TurnOutcome, TurnProvenance, TurnResult, WorkKind,
     };
     use makima_commands::{
         CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture, CommandHost,
         CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, HostRequest, HostResponse,
         ProducerPrecedence, Registration, TargetCapabilities,
     };
-    use makima_domain::TokenUsage as StoredTokenUsage;
+    use makima_domain::StoredTokenUsage;
+    use makima_domain::id::MakimaId;
     use makima_providers::provider::Provider;
     use makima_providers::{Message, TokenUsage};
-    use makima_storage::id::MakimaId;
     use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAgentRecord};
     use mlua::Lua;
     use smol::Timer;
@@ -661,15 +662,6 @@ mod tests {
             })
         }
 
-        fn run_control<'a>(
-            &'a mut self,
-            history: ActorHistory<'a>,
-            context: TurnContext,
-            control: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            self.backend.run_control(history, context, control)
-        }
-
         fn run_compact<'a>(
             &'a mut self,
             history: ActorHistory<'a>,
@@ -721,7 +713,7 @@ mod tests {
                         session_with_provider_for_agent(Arc::clone(&context.provider), agent_id);
                     root_fixture = Some(fixture);
                     Ok::<_, String>(Box::new(SettlementGate {
-                        backend: LuaActorBackend::new(root_state),
+                        backend: LuaActorBackend::new(root_state, None, None),
                         entered: entered_tx,
                         release: release_rx,
                     }))
@@ -733,7 +725,7 @@ mod tests {
             let id = target.id();
             let events = actor.subscribe_events();
             let ticket = actor
-                .admit_turn(
+                .submit(
                     AgentInput {
                         message: REPLY.into(),
                         images: Vec::new(),
@@ -742,6 +734,7 @@ mod tests {
                     },
                     None,
                     String::new(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             race(

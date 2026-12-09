@@ -86,7 +86,9 @@ use makima_commands::{
     classify_input,
 };
 use makima_config::project::{self, GatedFile, TrustQuestion};
-use makima_config::{ModelPolicy, ToolKey, UiConfig};
+use makima_config::{ToolKey, UiConfig};
+use makima_domain::ModelPolicy;
+use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
@@ -97,7 +99,7 @@ use makima_lua::{
 use makima_providers::Model;
 use makima_providers::{
     ContentBlock, Message, ModelCapabilities, ModelSelection, ProviderRegistry, ThinkingConfig,
-    add_cost, format_tokens,
+    format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -107,7 +109,7 @@ use crate::theme::ThemesProvider;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
 #[cfg(test)]
-use makima_agent::session_writer::SessionWriter;
+use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::Position;
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
@@ -161,7 +163,7 @@ impl makima_providers::provider::Provider for DetachedProvider {
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
         _opts: makima_providers::RequestOptions,
-        _session_id: Option<&'a makima_storage::id::SessionRef>,
+        _session_id: Option<&'a makima_domain::id::SessionRef>,
         _invocation: &'a makima_providers::Invocation,
         _delivery: makima_providers::RequestDelivery,
     ) -> makima_providers::provider::BoxFuture<
@@ -466,7 +468,7 @@ pub struct App {
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) coordinator: Option<makima_agent::session_coordinator::SessionCoordinatorHandle>,
+    pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: EventHandle,
     tool_filter: ToolFilter,
@@ -490,7 +492,7 @@ pub(crate) struct PreparedApp {
 }
 
 impl PreparedApp {
-    pub(crate) fn session_id(&self) -> makima_storage::id::MakimaId {
+    pub(crate) fn session_id(&self) -> makima_domain::id::MakimaId {
         self.app.session_projection().id
     }
 
@@ -1605,13 +1607,13 @@ impl App {
                 if self.coordinator.is_none() {
                     self.permissions.set_yolo(enabled);
                     self.apply_toggled_option(
-                        makima_agent::session_options::YOLO_OPTION_ID,
+                        makima_agent::session::options::YOLO_OPTION_ID,
                         enabled,
                     );
                     vec![]
                 } else {
                     vec![Action::SetSessionOption {
-                        id: makima_agent::session_options::YOLO_OPTION_ID,
+                        id: makima_agent::session::options::YOLO_OPTION_ID,
                         enabled,
                     }]
                 }
@@ -2827,7 +2829,7 @@ impl App {
             return Vec::new();
         };
         let run_id = self.run_id;
-        let (turn_id, fence) = match target.manager().local_cancel(target.id(), run_id) {
+        let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
             Ok(cut) => cut,
             Err(error) => {
                 self.flash(error.to_string());
@@ -2851,7 +2853,7 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         self.status = Status::Idle;
-        vec![Action::CancelAgent { turn_id, run_id }]
+        vec![Action::CancelAgent]
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
@@ -3489,7 +3491,7 @@ impl App {
     /// Without a coordinator there is nothing to await, so it applies at once.
     fn toggle_coordinator_option(&mut self, id: &'static str, current: bool) -> Vec<Action> {
         if self.coordinator.is_none() {
-            if id == makima_agent::session_options::YOLO_OPTION_ID {
+            if id == makima_agent::session::options::YOLO_OPTION_ID {
                 self.permissions.set_yolo(!current);
             }
             self.apply_toggled_option(id, !current);
@@ -3502,7 +3504,7 @@ impl App {
     /// it (or immediately when there is no coordinator); the commit itself
     /// already projected YOLO onto the permissions.
     pub(crate) fn apply_toggled_option(&mut self, id: &str, enabled: bool) {
-        use makima_agent::session_options::YOLO_OPTION_ID;
+        use makima_agent::session::options::YOLO_OPTION_ID;
         let message = match id {
             YOLO_OPTION_ID => {
                 if enabled {
@@ -3617,7 +3619,7 @@ impl App {
                 vec![Action::Btw(question.to_string(), images)]
             }
             BuiltinOperation::ToggleYolo => self.toggle_coordinator_option(
-                makima_agent::session_options::YOLO_OPTION_ID,
+                makima_agent::session::options::YOLO_OPTION_ID,
                 self.permissions.is_yolo(),
             ),
             BuiltinOperation::Exit => self.quit(),
@@ -4039,10 +4041,6 @@ impl App {
         (snapshot.generation, dirty)
     }
 
-    pub fn tick(&mut self) -> Dirty {
-        self.tick_at(Instant::now())
-    }
-
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = std::mem::take(&mut self.pending_dirty)
@@ -4132,12 +4130,6 @@ impl App {
     fn terminalize_turn(&mut self, message: &str) {
         self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
         self.sync_task_picker();
-    }
-
-    pub fn flush_all_chats(&mut self) {
-        for chat in &mut self.chats {
-            chat.flush();
-        }
     }
 
     fn route_paste(&mut self, text: &str) {

@@ -44,7 +44,6 @@ pub enum ProviderUsageFetchResult {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderUsageResolution {
-    Completed(ProviderUsageFetchResult),
     CompletedWithIdentity {
         provider: ProviderIdentity,
         result: ProviderUsageFetchResult,
@@ -83,16 +82,6 @@ pub enum ProviderUsageOutput<W> {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProviderUsageCoordinatorState {
-    Idle,
-    Fetching {
-        active: ProviderUsageFetchId,
-        follow_up_queued: bool,
-    },
-    Shutdown,
-}
-
 struct ActiveFetch<W> {
     fetch: ProviderUsageFetch,
     waiters: Vec<W>,
@@ -119,23 +108,6 @@ impl<W> ProviderUsageCoordinator<W> {
             pending: None,
             next_fetch_id: FIRST_FETCH_ID,
             shutdown: false,
-        }
-    }
-
-    pub fn provider(&self) -> &ProviderIdentity {
-        &self.provider
-    }
-
-    pub fn state(&self) -> ProviderUsageCoordinatorState {
-        if self.shutdown {
-            return ProviderUsageCoordinatorState::Shutdown;
-        }
-        match &self.active {
-            Some(active) => ProviderUsageCoordinatorState::Fetching {
-                active: active.fetch.id,
-                follow_up_queued: self.pending.is_some(),
-            },
-            None => ProviderUsageCoordinatorState::Idle,
         }
     }
 
@@ -299,10 +271,39 @@ impl<W> ProviderUsageCoordinator<W> {
 mod tests {
     use super::{
         ProviderAuthGeneration, ProviderIdentity, ProviderInstanceGeneration,
-        ProviderUsageCoordinator, ProviderUsageCoordinatorState, ProviderUsageFetch,
-        ProviderUsageFetchId, ProviderUsageFetchResult, ProviderUsageInput, ProviderUsageOutput,
+        ProviderUsageCoordinator, ProviderUsageFetch, ProviderUsageFetchId,
+        ProviderUsageFetchResult, ProviderUsageInput, ProviderUsageOutput,
         ProviderUsageRequestKind, ProviderUsageResolution,
     };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum ProviderUsageCoordinatorState {
+        Idle,
+        Fetching {
+            active: ProviderUsageFetchId,
+            follow_up_queued: bool,
+        },
+        Shutdown,
+    }
+
+    impl<W> ProviderUsageCoordinator<W> {
+        fn provider(&self) -> &ProviderIdentity {
+            &self.provider
+        }
+
+        fn state(&self) -> ProviderUsageCoordinatorState {
+            if self.shutdown {
+                return ProviderUsageCoordinatorState::Shutdown;
+            }
+            match &self.active {
+                Some(active) => ProviderUsageCoordinatorState::Fetching {
+                    active: active.fetch.id,
+                    follow_up_queued: self.pending.is_some(),
+                },
+                None => ProviderUsageCoordinatorState::Idle,
+            }
+        }
+    }
 
     const INSTANCE: ProviderInstanceGeneration = ProviderInstanceGeneration(1);
     const NEXT_INSTANCE: ProviderInstanceGeneration = ProviderInstanceGeneration(2);

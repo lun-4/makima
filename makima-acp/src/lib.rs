@@ -11,9 +11,11 @@ use makima_agent::agent::PromptSlotSource;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_commands::CommandRegistry;
-use makima_config::{ModelPolicy, SessionDefaults, TrustConfig, project::TrustMode};
+use makima_config::{SessionDefaults, TrustConfig, project::TrustMode};
+use makima_domain::ModelPolicy;
+use makima_domain::Timeouts;
+use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
-use makima_providers::{ProviderRegistry, Timeouts};
 
 pub struct AcpParams {
     pub model: Model,

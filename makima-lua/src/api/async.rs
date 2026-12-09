@@ -456,7 +456,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::runtime::{CANCELLED_MSG, TaskCell, TaskScope, block_on_or_fail};
+    use crate::runtime::{CANCELLED_MSG, TaskCell, TaskScope};
+    use crate::test_support::block_on_bounded;
 
     const ERR_TOO_FEW_ARGS: &str =
         "makima.async.await requires at least 2 arguments: argc, fun, ...";
@@ -821,7 +822,7 @@ mod tests {
             "#
         );
 
-        let vals: Vec<Value> = block_on_or_fail(or(
+        let vals: Vec<Value> = block_on_bounded(or(
             scope.scope_future(lua.load(&code).eval_async::<MultiValue>()),
             async {
                 trigger.cancel();
@@ -867,7 +868,7 @@ mod tests {
             return hook_fired, ok, tostring(err)
         "#;
 
-        let vals: Vec<Value> = block_on_or_fail(or(
+        let vals: Vec<Value> = block_on_bounded(or(
             scope.scope_future(lua.load(code).eval_async::<MultiValue>()),
             async {
                 trigger.cancel();

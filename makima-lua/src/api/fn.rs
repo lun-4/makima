@@ -12,10 +12,12 @@ use makima_agent::shell::{ResolvedShell, command};
 use makima_config::Shell;
 use makima_domain::LockExt;
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_storage::paths::expand_tilde;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 
 use crate::api::env::resolved_shell;
-use crate::api::fs::expand_tilde;
+
+use crate::api::registry::release_keys;
 use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
@@ -152,7 +154,7 @@ impl JobStore {
             }
         }
 
-        if let Some(dir) = cwd.as_deref().map(expand_tilde) {
+        if let Some(dir) = cwd.as_deref().map(|dir| expand_tilde(Path::new(dir))) {
             if !dir.is_dir() {
                 return Err(format!("cwd is not a directory: {}", dir.display()));
             }
@@ -204,11 +206,10 @@ impl JobStore {
             .name("job-wait".into())
             .spawn(move || {
                 let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
+                for reader in [stdout_handle, stderr_handle].into_iter().flatten() {
+                    if reader.join().is_err() {
+                        tracing::warn!("plugin job output reader panicked");
+                    }
                 }
                 let _ = event_tx.send(JobEvent::Exit(code));
             })
@@ -355,7 +356,7 @@ impl JobStore {
                 .into_iter()
                 .flatten()
             {
-                lua.remove_registry_value(key).ok();
+                release_keys(lua, [key]);
             }
         }
     }
@@ -406,23 +407,30 @@ fn kill_job(meta: &mut JobMeta) {
     let pid = meta.pid;
     #[cfg(unix)]
     {
+        use rustix::io::Errno;
         use rustix::process::{Pid, Signal, kill_process_group};
         let raw = match i32::try_from(pid) {
             Ok(raw) => raw,
             Err(_) => return,
         };
-        if let Some(pid) = Pid::from_raw(raw) {
-            let _ = kill_process_group(pid, Signal::KILL);
+        if let Some(group) = Pid::from_raw(raw)
+            && let Err(error) = kill_process_group(group, Signal::KILL)
+            && error != Errno::SRCH
+        {
+            tracing::warn!(pid, %error, "failed to kill plugin job process group");
         }
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        if let Err(error) = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            tracing::warn!(pid, %error, "failed to start taskkill for plugin job");
+        }
     }
 }
 
@@ -731,8 +739,8 @@ mod tests {
     use super::*;
     use crate::api::util::command::{NO_UI_ERR, WinView};
 
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const HANG_GUARD: Duration = Duration::from_secs(30);
+    use crate::test_support::{HANG_GUARD, poll_until};
+
     const TEST_PLUGIN: &str = "test-plugin";
 
     fn make_store() -> JobStore {
@@ -772,11 +780,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_for_group_exit(pid: u32) -> bool {
-        (0..500).any(|_| {
-            thread::sleep(Duration::from_millis(10));
-            !group_alive(pid)
-        })
+    fn wait_for_group_exit(pid: u32) {
+        poll_until("process group exit", || (!group_alive(pid)).then_some(()));
     }
 
     #[cfg(unix)]
@@ -800,10 +805,7 @@ mod tests {
 
         drop(store);
 
-        assert!(
-            wait_for_group_exit(pid),
-            "dropping the store must not orphan the process group"
-        );
+        wait_for_group_exit(pid);
     }
 
     #[test]
@@ -921,7 +923,7 @@ mod tests {
         assert!(group_alive(pid));
 
         store.kill(id, Some(1), TEST_PLUGIN);
-        assert!(wait_for_group_exit(pid));
+        wait_for_group_exit(pid);
         store.finish(&lua, id);
     }
 
@@ -963,10 +965,10 @@ mod tests {
 
         assert!(store.is_empty(&task));
         assert!(!store.is_empty(&plugin));
-        assert!(wait_for_group_exit(task_pid));
+        wait_for_group_exit(task_pid);
         assert!(group_alive(plugin_pid));
         store.kill_owner(&lua, &plugin);
-        assert!(wait_for_group_exit(plugin_pid));
+        wait_for_group_exit(plugin_pid);
     }
 
     #[test]
@@ -992,19 +994,8 @@ mod tests {
         let id = start_echo(&mut store);
         let rx = store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap();
 
-        let mut got_exit = false;
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        while std::time::Instant::now() < deadline {
-            match rx.get().recv_timeout(Duration::from_millis(200)) {
-                Ok(JobEvent::Exit(_)) => {
-                    got_exit = true;
-                    break;
-                }
-                Ok(_) => continue,
-                Err(flume::RecvTimeoutError::Timeout) => continue,
-                Err(flume::RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        let got_exit = std::iter::from_fn(|| rx.get().recv_timeout(HANG_GUARD).ok())
+            .any(|event| matches!(event, JobEvent::Exit(_)));
         assert!(got_exit, "should receive exit event for completed job");
     }
 
@@ -1026,36 +1017,20 @@ mod tests {
             .unwrap();
 
         let mut buf = Vec::new();
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        loop {
+        poll_until("exit event for completed job", || {
             store.drain_events(&task_owner(1), &mut buf);
-            if buf
-                .iter()
+            buf.iter()
                 .any(|(jid, e)| *jid == id && matches!(e, JobEvent::Exit(_)))
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("should receive exit event for completed job");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+                .then_some(())
+        });
         assert!(buf.iter().all(|(job_id, _)| *job_id != plugin_id));
 
-        let deadline = std::time::Instant::now() + HANG_GUARD;
-        loop {
+        poll_until("plugin job exit event", || {
             store.drain_plugin_events(&mut buf);
-            if buf
-                .iter()
+            buf.iter()
                 .any(|(job_id, event)| *job_id == plugin_id && matches!(event, JobEvent::Exit(_)))
-            {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("should receive plugin job exit event");
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+                .then_some(())
+        });
         assert!(buf.iter().all(|(job_id, _)| *job_id != id));
     }
 

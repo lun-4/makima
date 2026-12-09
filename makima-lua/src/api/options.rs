@@ -7,6 +7,7 @@ use makima_lua_macro::lua_fn;
 use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+use crate::api::registry::PluginRegistry;
 use crate::api::util::convert::json_to_lua;
 
 /// The user's `plugins.<name>` table from `makima.setup`, passed through opaquely.
@@ -17,6 +18,14 @@ pub(crate) type PluginOpts = Arc<JsonMap<String, JsonValue>>;
 /// declared.
 pub type PluginOptionSpecs = BTreeMap<Arc<str>, Vec<OptionSpec>>;
 pub(crate) type PendingPluginOptionSpecs = Arc<Mutex<Option<Vec<OptionSpec>>>>;
+
+impl PluginRegistry for PluginOptionSpecs {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.remove(plugin);
+    }
+}
 
 const SPEC_KEYS: &[&str] = &["default", "type", "min", "desc"];
 /// `plugins.<name>.enabled` is consumed by the config layer and never reaches

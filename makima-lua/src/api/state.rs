@@ -15,6 +15,7 @@ use makima_agent::{
 use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, UserDataRef, Value};
 use serde_json::Value as JsonValue;
 
+use crate::api::registry::PluginRegistry;
 use crate::{
     api::util::{
         convert::{state_value_from_lua, state_value_to_lua},
@@ -52,21 +53,20 @@ pub(crate) struct PendingState(Arc<Mutex<BTreeMap<String, Arc<Definition>>>>);
 #[derive(Default)]
 pub(crate) struct StateStore(BTreeMap<String, Arc<Definition>>);
 
-pub(crate) fn activate(lua: &Lua, plugin: &str, pending: &PendingState) {
-    let definitions = pending.0.lock_unpoisoned().clone();
-    if let Some(mut store) = lua.app_data_mut::<StateStore>() {
-        store
-            .0
+impl PluginRegistry for StateStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.0
             .retain(|_, definition| definition.plugin.as_ref() != plugin);
-        store.0.extend(definitions);
     }
 }
 
-pub(crate) fn unload(lua: &Lua, plugin: &str) {
+pub(crate) fn activate(lua: &Lua, plugin: &str, pending: &PendingState) {
+    let definitions = pending.0.lock_unpoisoned().clone();
     if let Some(mut store) = lua.app_data_mut::<StateStore>() {
-        store
-            .0
-            .retain(|_, definition| definition.plugin.as_ref() != plugin);
+        store.clear_plugin(plugin);
+        store.0.extend(definitions);
     }
 }
 

@@ -7,11 +7,11 @@
 -- once it is a day old, or whenever the user asks.
 
 local anthropic = require("providers.anthropic")
-local anthropic_provider = require("providers.anthropic_provider")
 local chat = require("providers.chat_completions")
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
 local thinking = require("providers.thinking")
+local util = require("providers.util")
 
 local M = {}
 
@@ -272,7 +272,7 @@ end
 -- The first of {names} that is set, else the first: where a key comes from.
 function M.env_name(names)
   for _, name in ipairs(names) do
-    if (makima.uv.os_getenv(name) or "") ~= "" then
+    if util.env(name) then
       return name
     end
   end
@@ -321,16 +321,15 @@ end
 
 -- Streams {request} through {client} in its protocol, with {extra} headers.
 function M.stream(client, ctx, request, emit, extra)
-  local headers = table.clone(extra or {})
   if client.protocol == M.MESSAGES then
-    headers["anthropic-version"] = anthropic_provider.API_VERSION
+    local headers = client.headers(anthropic.headers(extra))
     local body = anthropic.build_request(request)
-    return http.post_stream(ctx, client.base .. MESSAGES_PATH, client.headers(headers), body, anthropic.stream, emit)
+    return http.post_stream(ctx, client.base .. MESSAGES_PATH, headers, body, anthropic.stream, emit)
   end
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
   body.reasoning_effort =
     thinking.effort(request.thinking, thinking.dialects.prefer_high, thinking.max_budget(request.model))
-  return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(headers), body, chat.stream, emit)
+  return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(extra), body, chat.stream, emit)
 end
 
 -- The status of {entry}'s key, without the network.

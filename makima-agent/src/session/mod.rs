@@ -1,27 +1,32 @@
+use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
-use makima_storage::{
-    id::MakimaId,
-    session_lock,
-    sessions::{SessionRecord, StoredThinking, normalize_title},
-};
+use makima_domain::StoredThinking;
+use makima_domain::id::MakimaId;
+use makima_domain::title::normalize_title;
+use makima_storage::{session_lock, sessions::SessionRecord};
 
-use crate::actor::PreparedModel;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session_writer::{SessionWriter, StoredSession};
+use crate::session::writer::{SessionWriter, StoredSession};
 use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
 
 mod answers;
+pub mod checkpoint;
+pub mod coordinator;
+pub mod defaults;
 mod events;
 mod open;
+pub mod options;
+pub mod recovery;
+pub mod writer;
 
-pub use crate::session_recovery::{OpenSessionError, SessionSource};
 pub use answers::{AnswerError, AnswerKey, AnswerRouter, PendingAnswer};
 pub use events::{SessionEvent, SessionEventPump, SessionSubscription};
 pub use open::{
     Durability, FrontendObserver, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
     SessionHandle, SessionPersistence, SessionReuse, open, prepare,
 };
+pub use recovery::{OpenSessionError, SessionSource};
 
 /// A fresh session and optional runtime configuration carried over on reset.
 pub struct ResetSeed {
@@ -54,7 +59,7 @@ impl ResetSeed {
     /// starts with thinking off, and one without fast support with fast off.
     pub fn with_defaults(
         mut self,
-        model: Option<PreparedModel>,
+        model: Option<PreparedProvider>,
         thinking: Option<StoredThinking>,
     ) -> Self {
         if let Some((config, _)) = &mut self.config {
@@ -140,7 +145,7 @@ mod tests {
         target: FastSupport,
         expected: bool,
     ) {
-        let prepared = PreparedModel {
+        let prepared = PreparedProvider {
             model: model(target),
             provider: unconfigured(),
         };

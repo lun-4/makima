@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use makima_agent::AgentId;
 use makima_agent::agent::compaction::{
-    COMPACTION_CANCELLED_ERROR, CompactionCall, CompactionError, CompactionReplacement,
-    CompactionStrategy,
+    CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy,
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
+use crate::api::registry::PluginRegistry;
 use crate::runtime::{Request, loading_plugin_is, require_plugin_load};
 
 pub const RESERVED_STRATEGY_ERROR: &str =
@@ -29,7 +29,7 @@ pub const FALLBACK_STRATEGY: &str = "summary";
 
 /// Raised by every agent-API call made with the ctx of a cancelled compaction.
 #[derive(Debug, thiserror::Error)]
-#[error("{}", COMPACTION_CANCELLED_ERROR)]
+#[error("{}", CompactionError::Cancelled)]
 pub(crate) struct CompactionCancelled;
 
 /// Rust callbacks can only raise error userdata, so agent-API entry points go
@@ -134,12 +134,14 @@ pub(crate) fn raise_cancelled_for_methods(
     Ok(())
 }
 
+/// [`raise_cancelled_as_table`] for every function of a module table.
+pub(crate) fn raise_cancelled_in_module(lua: &Lua, module: &mlua::Table) -> LuaResult<()> {
+    let patch = cancelled_errors(lua)?.patch.clone();
+    patch.call(module)
+}
+
 /// [`raise_cancelled_as_table`] for the functions {names} of {table}.
-pub(crate) fn wrap_cancelled_functions(
-    lua: &Lua,
-    table: &mlua::Table,
-    names: &[&str],
-) -> LuaResult<()> {
+fn wrap_cancelled_functions(lua: &Lua, table: &mlua::Table, names: &[&str]) -> LuaResult<()> {
     let wrap = cancelled_errors(lua)?.wrap.clone();
     for name in names {
         let function: Function = table.get(*name)?;
@@ -259,12 +261,6 @@ impl StrategyStore {
         Arc::clone(&self.reserves)
     }
 
-    pub(crate) fn clear_plugin(&mut self, plugin: &str) {
-        self.strategies
-            .retain(|_, strategy| *strategy.owner != *plugin);
-        self.publish_reserves();
-    }
-
     fn publish_reserves(&self) {
         *self.reserves.lock_unpoisoned() = self
             .strategies
@@ -278,6 +274,16 @@ impl StrategyStore {
             .get(name)
             .filter(|strategy| *strategy.owner != *plugin)
             .map(|strategy| Arc::clone(&strategy.owner))
+    }
+}
+
+impl PluginRegistry for StrategyStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.strategies
+            .retain(|_, strategy| *strategy.owner != *plugin);
+        self.publish_reserves();
     }
 }
 

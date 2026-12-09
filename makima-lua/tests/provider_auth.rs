@@ -1,27 +1,24 @@
 use std::fs;
-use std::future::Future;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
 
 use flume::{Receiver, Sender};
-use futures_lite::future;
+use makima_agent::login::{LoginOutcome, LoginRequest, auth_status, drive_login, logout};
 use makima_agent::tools::ToolRegistry;
 use makima_config::providers::ProvidersConfig;
 use makima_lua::PluginHost;
+use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
-use makima_lua::ui_sink::HostUi;
-use makima_providers::login::{
-    AuthState, InteractionRequest, InteractionService, LoginOutcome, LoginRequest, auth_status,
-    drive_login, logout,
-};
+use makima_lua::test_support::bounded;
+use makima_lua::test_support::spawn_host;
+use makima_providers::login::{AuthState, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
-    AgentError, Invocation, InvocationPurpose, Message, ProviderRegistry, RequestDelivery,
-    RequestOptions, RetryKind,
+    AgentError, Invocation, InvocationPurpose, Message, ModelTiers, ProviderRegistry,
+    RequestDelivery, RequestOptions, RetryKind,
 };
 use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, save_credentials};
@@ -40,8 +37,6 @@ const KEY: &str = "sk-from-login";
 const ANSWERED_URL: &str = "http://example.test";
 const RETURNED_MODEL: &str = "fake-2";
 const NO_URL: &str = "none";
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const BOUND: Duration = Duration::from_secs(30);
 const BUNDLED_PLUGIN: &str = "providers";
 const BUNDLED_SOURCE: &str = include_str!("../../plugins/providers/init.lua");
 const PLAN_PROVIDER: &str = "zai";
@@ -163,20 +158,16 @@ impl Fixture {
         if let Some(content) = providers {
             fs::write(config_dir().join(PROVIDERS_FILE), content).unwrap();
         }
-        let host = PluginHost::with_session_provider_preparer(
+        let host = spawn_host(
             Arc::new(ToolRegistry::new()),
-            Default::default(),
-            true,
             Arc::new(InMemoryFs::new()),
             Some(state.path().to_path_buf()),
             None,
-            HostUi::Frontend,
-        )
-        .unwrap();
+        );
         host.load_source(plugin, source).unwrap();
         Self {
             registry: host
-                .provider_registry(makima_providers::Timeouts::default())
+                .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
                 .unwrap(),
             _host: host,
             storage: StateDir::from_path(state.path().to_path_buf()),
@@ -206,7 +197,7 @@ impl Fixture {
                 &registry,
                 ui,
                 &storage,
-                &makima_config::ModelPolicy::default(),
+                &makima_domain::ModelPolicy::default(),
                 request,
             )))
         });
@@ -225,14 +216,6 @@ impl Fixture {
             })
             .collect()
     }
-}
-
-async fn bounded<T>(fut: impl Future<Output = T>) -> T {
-    future::or(fut, async {
-        smol::Timer::after(BOUND).await;
-        panic!("timed out after {BOUND:?}");
-    })
-    .await
 }
 
 fn scripted(answers: &[&str]) -> (Sender<String>, Receiver<String>) {
@@ -287,7 +270,9 @@ fn login_suspends_on_interaction() {
         secret: true,
         default: None,
     };
-    let asks: Vec<_> = (0..3).map(|_| asked.recv_timeout(BOUND).unwrap()).collect();
+    let asks: Vec<_> = (0..3)
+        .map(|_| asked.recv_timeout(HANG_GUARD).unwrap())
+        .collect();
     assert_eq!(asks.last(), Some(&key_prompt));
 
     let other = fixture

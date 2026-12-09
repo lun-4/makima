@@ -7,8 +7,8 @@ use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
+use makima_domain::Timeouts;
 use makima_lua_macro::{lua_class, lua_fn};
-use makima_providers::Timeouts;
 use makima_storage::auth::PLUGIN_STORES_DIR;
 use mlua::{Function, Lua, Result as LuaResult, UserDataFields};
 use tracing::warn;

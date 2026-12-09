@@ -12,7 +12,8 @@ use std::time::Duration;
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::release_keys;
 use crate::api::timer::require_trusted_authority;
 use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -81,7 +82,7 @@ fn defer_fn(
         cancel: Arc::clone(&cancel),
     }) {
         // Reclaim the registry slot, the runtime never got the callback.
-        let _ = lua.remove_registry_value(rejected.func);
+        release_keys(lua, [rejected.func]);
         return Ok(err_pair("defer queue closed"));
     }
     Ok((Some(Timer { cancel }), None))
@@ -227,7 +228,7 @@ fn deliver_notice(
 #[lua_fn]
 fn set_notify_handler(lua: &Lua, #[ctx] plugin: Arc<str>, handler: Value) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     install_notify_handler(lua, plugin, handler)?;
@@ -257,7 +258,7 @@ pub(crate) fn install_notify_handler(lua: &Lua, plugin: Arc<str>, handler: Value
         .ok_or_else(|| mlua::Error::runtime("notify handler slot not initialized"))?;
     let old = std::mem::replace(&mut *locked(&slot), new_key);
     if let Some((_, key)) = old {
-        let _ = lua.remove_registry_value(key);
+        release_keys(lua, [key]);
     }
     Ok(())
 }
@@ -273,7 +274,7 @@ pub(crate) fn clear_notify_handler(lua: &Lua, plugin: &str) {
         return;
     };
     if let Some((_, key)) = locked(&slot).take_if(|(owner, _)| &**owner == plugin) {
-        let _ = lua.remove_registry_value(key);
+        release_keys(lua, [key]);
     }
 }
 

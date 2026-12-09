@@ -8,6 +8,10 @@ local thinking = require("providers.thinking")
 local M = {}
 
 M.LONG_CONTEXT_BETA = "context-1m-2025-08-07"
+M.API_VERSION = "2023-06-01"
+M.CONTEXT_WINDOW = 200000
+M.LONG_CONTEXT_WINDOW = 1000000
+M.MAX_OUTPUT_TOKENS = 128000
 
 local FALLBACK_MAX_TOKENS = 32000
 local EMPTY_TEXT = "(empty)"
@@ -26,6 +30,13 @@ local DELTA_USAGE_FIELDS = {
   "cache_creation_input_tokens",
   "cache_read_input_tokens",
 }
+
+-- {extra} plus the API version header every Messages API request carries.
+function M.headers(extra)
+  local headers = table.clone(extra or {})
+  headers["anthropic-version"] = M.API_VERSION
+  return headers
+end
 
 local function wire_block(block)
   if block.type == "text" then

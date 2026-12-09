@@ -17,7 +17,7 @@ use crate::agent::CompactSettlements;
 use crate::cancel::CancelToken;
 use crate::types::TurnId;
 use crate::{AgentInput, ExtractedCommand};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 /// Neutral projection of one queued item, enough for the TUI to draw the
 /// queue panel without importing UI types.
@@ -32,7 +32,6 @@ impl From<&ActorWork> for QueueProjection {
     fn from(work: &ActorWork) -> Self {
         match work {
             ActorWork::Compact { instructions, .. } => Self::Compact(instructions.clone()),
-            ActorWork::Control(control) => Self::Control(control.name.clone()),
             ActorWork::HistoryEdit(_) => Self::Control("rewind".into()),
             ActorWork::Turn(admission) => Self::Turn(admission.correlation.clone()),
         }
@@ -169,7 +168,7 @@ impl ActorQueue {
         match work {
             ActorWork::Turn(a) => Some(Cow::Borrowed(a.correlation.as_str())),
             ActorWork::Compact { run_id, .. } => Some(Cow::Owned(super::run_correlation(*run_id))),
-            ActorWork::Control(_) | ActorWork::HistoryEdit(_) => None,
+            ActorWork::HistoryEdit(_) => None,
         }
     }
 
@@ -375,12 +374,11 @@ impl crate::InterruptSource for InterruptQueue {
 mod tests {
     use super::ActorQueue;
     use crate::ExtractedCommand;
-    use crate::actor::{ActorWork, ControlWork};
-    use crate::types::{ActorWorkIdentity, ActorWorkKind, AgentId};
-    use makima_storage::id::MakimaId;
+    use crate::actor::{ActorIdentity, ActorWork, TurnAdmission, TurnTicket};
+    use crate::types::{ActorWorkIdentity, ActorWorkKind, AgentId, TurnId};
+    use makima_domain::id::MakimaId;
 
     const INSTRUCTIONS: &str = "retain decisions";
-    const CONTROL: &str = "boundary";
 
     fn compact(generation: u64) -> ActorWork {
         ActorWork::Compact {
@@ -416,22 +414,31 @@ mod tests {
     }
 
     #[test]
-    fn compaction_interrupt_does_not_cross_control_boundary() {
+    fn compaction_interrupt_does_not_cross_queued_turn() {
         let queue = ActorQueue::new();
-        queue.push(ActorWork::Control(ControlWork {
-            name: CONTROL.into(),
-            correlation: CONTROL.into(),
+        let turn_id = TurnId::generate();
+        queue.push(ActorWork::Turn(Box::new(TurnAdmission {
+            turn_id,
+            input: None,
+            event_sender: None,
+            correlation: String::new(),
             work: ActorWorkIdentity::new(
                 AgentId::generate(),
-                ActorWorkKind::Control { operation_id: 0 },
+                ActorWorkKind::Turn {
+                    operation_id: 0,
+                    turn_id,
+                },
                 0,
             ),
-            payload: None,
-        }));
+            generation: 1,
+            policy: None,
+            ticket: TurnTicket::new(turn_id, ActorIdentity::default()),
+            admission: None,
+        })));
         queue.push(compact(1));
         assert!(queue.pop_interrupt(1).is_none());
         assert_eq!(queue.len(), 2);
-        assert!(matches!(queue.pop(), Some(ActorWork::Control(_))));
+        assert!(matches!(queue.pop(), Some(ActorWork::Turn(_))));
         assert!(matches!(
             queue.pop_interrupt(1),
             Some((ExtractedCommand::Compact { .. }, _, _))

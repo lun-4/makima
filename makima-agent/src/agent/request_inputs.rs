@@ -1,12 +1,12 @@
 //! What one model request is made of besides its messages, assembled in one
 //! place for every request, and what a fork starts from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use makima_domain::conversation::{ConversationLink, ConversationRelation};
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Message, Model, RequestOptions};
-use makima_storage::conversation::{ConversationLink, ConversationRelation};
+use makima_providers::{Message, Model, RequestOptions, estimate_overhead_tokens};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
 };
@@ -19,7 +19,7 @@ use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
 use crate::mcp::McpSession;
 use crate::tools::{LocalTools, TOOL_NAME_FIELD, ToolActivation, TurnToolBindings, TurnToolRoute};
-use crate::{AgentError, AgentId, AgentManagerHandle};
+use crate::{AgentError, AgentId, AgentManagerHandle, CurrentManagedTurn};
 
 /// The live binding dispatch checks a call against: the route a name had
 /// when the schema was published, or the attachment that advertised it.
@@ -114,6 +114,43 @@ struct ProviderView {
 
 fn schema_name(schema: &Value) -> &str {
     schema[TOOL_NAME_FIELD].as_str().unwrap_or_default()
+}
+
+pub(super) struct ModelRequestTools {
+    pub(super) definitions: Value,
+    pub(super) attachments: Option<Arc<HashMap<String, ToolActivation>>>,
+}
+
+impl RequestInputs {
+    /// Records each advertised attachment's exposure and drops the ones whose
+    /// activation was revoked meanwhile.
+    pub(super) fn publish(&mut self, turn: Option<&CurrentManagedTurn>) -> &Value {
+        if let (Some(turn), Some(attachments)) = (turn, self.attachments.clone()) {
+            let owner = self.attachment_owner.unwrap_or_else(|| turn.agent_id());
+            self.retain_tools(|name| {
+                attachments.get(name).is_none_or(|activation| {
+                    turn.manager()
+                        .record_tool_exposure(owner, turn, name, activation)
+                })
+            });
+        }
+        &self.schemas
+    }
+}
+
+/// Keep only the tool definitions in `all` whose `name` is in `allowed`.
+/// Used for mode-scoped toolsets (`ModeDef.tools`).
+pub(super) fn filter_tools(all: &Value, allowed: &[String]) -> Value {
+    let Some(arr) = all.as_array() else {
+        return all.clone();
+    };
+    let wanted: HashSet<&str> = allowed.iter().map(String::as_str).collect();
+    Value::Array(
+        arr.iter()
+            .filter(|def| wanted.contains(schema_name(def)))
+            .cloned()
+            .collect(),
+    )
 }
 
 impl RequestInputs {
@@ -237,6 +274,12 @@ impl RequestInputs {
             vision: self.model.supports_vision(),
             options: self.options.clamped(&self.model),
         }
+    }
+
+    /// The estimated tokens the system prompt and tool schemas add to every
+    /// request.
+    pub fn overhead_tokens(&self) -> u32 {
+        estimate_overhead_tokens(&self.system, &self.schemas)
     }
 
     /// A digest of what a provider measures besides the messages: the model
@@ -528,5 +571,28 @@ mod tests {
             assert!(!seed.exact);
             assert_eq!(seed.messages.len(), history.messages.len() + 1);
         });
+    }
+
+    #[test]
+    fn filter_tools_keeps_only_allowed_names() {
+        let all = serde_json::json!([
+            {"name": "read", "description": "r"},
+            {"name": "write", "description": "w"},
+            {"name": "grep", "description": "g"},
+        ]);
+        let filtered = filter_tools(&all, &["read".to_owned(), "grep".to_owned()]);
+        let names: Vec<&str> = filtered
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert_eq!(names, ["read", "grep"]);
+    }
+
+    #[test]
+    fn filter_tools_non_array_passes_through() {
+        let all = serde_json::json!({"name": "read"});
+        assert_eq!(filter_tools(&all, &["write".to_owned()]), all);
     }
 }

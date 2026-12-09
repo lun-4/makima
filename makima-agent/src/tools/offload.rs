@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use event_listener::Event;
 use makima_config::AgentConfig;
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 #[cfg(any(unix, windows))]
 use makima_storage::remove_offload_dir_from;
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
@@ -26,14 +26,13 @@ use rustix::io::Errno;
 use thiserror::Error;
 use tracing::warn;
 
-use super::FILE_TRUNCATED_MARKER;
+use super::truncation::{FILE_TRUNCATED_MARKER, format_line_cut};
 
 #[cfg(windows)]
 mod windows;
 
 pub const MAX_OFFLOAD_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OFFLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
-pub const LINE_CUT_PREFIX: &str = "[line cut: ";
 pub const OFFLOAD_FOOTER_PREFIX: &str = "[output truncated: ";
 const CLIPPED_NOTE: &str = "; saved search results also contain clipped lines";
 const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
@@ -703,11 +702,6 @@ struct Budget {
     bytes: usize,
 }
 
-pub fn format_line_cut(kept: usize, of: usize, from_start: bool) -> String {
-    let end = if from_start { "first" } else { "last" };
-    format!("{LINE_CUT_PREFIX}{end} {kept} of {of} bytes]")
-}
-
 /// One oversized line cut to `bytes`, its marker included, keeping the start
 /// or the end. None when not even the marker fits.
 fn cut_line(line: &str, bytes: usize, from_start: bool) -> Option<String> {
@@ -808,7 +802,7 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(unix)]
-    use makima_storage::id::{MakimaId, SessionRef};
+    use makima_domain::id::{MakimaId, SessionRef};
     #[cfg(unix)]
     use makima_storage::sessions::SESSIONS_DIR;
     use tempfile::TempDir;
@@ -817,12 +811,12 @@ mod tests {
     #[cfg(unix)]
     use super::DiskBackend;
     use super::{
-        CLIPPED_NOTE, LINE_CUT_PREFIX, LimitOpts, MAX_OFFLOAD_FILE_BYTES,
-        MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError, OffloadStore, OutputLimitOptions,
-        OutputLimits, PreviewShape, READ_CLOSED, READ_TOO_LARGE, READ_UNSUPPORTED, cut_line,
-        limit_output, line_count,
+        CLIPPED_NOTE, LimitOpts, MAX_OFFLOAD_FILE_BYTES, MAX_OFFLOAD_SESSION_BYTES, OffloadBackend,
+        OffloadError, OffloadStore, OutputLimitOptions, OutputLimits, PreviewShape, READ_CLOSED,
+        READ_TOO_LARGE, READ_UNSUPPORTED, cut_line, limit_output, line_count,
     };
     use crate::tools::FILE_TRUNCATED_MARKER;
+    use crate::tools::truncation::LINE_CUT_PREFIX;
 
     const TEST_BODY: &str = "stored body";
     const TRAILER: &str = "Exit code: 3";

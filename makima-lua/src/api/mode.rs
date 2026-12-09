@@ -8,7 +8,7 @@ use makima_agent::{ModeDefSpec, ModeId, ModeRegistry};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
-use crate::agent_errors::DELEGATED_HOST_MUTATION;
+use crate::agent_errors::AgentApiError;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 
 const NO_REGISTRY_ERR: &str = "mode registry not available";
@@ -74,7 +74,7 @@ fn spec_from_table(lua: &Lua, opts: Table) -> LuaResult<ModeDefSpec> {
 #[lua_fn]
 fn define(lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let spec = spec_from_table(lua, opts)?;
@@ -113,7 +113,7 @@ fn list(lua: &Lua) -> LuaResult<Pair<Table>> {
 #[lua_fn]
 fn reset(lua: &Lua, name: Option<String>) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let reg = registry(lua)?;

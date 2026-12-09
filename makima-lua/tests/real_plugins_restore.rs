@@ -2,6 +2,9 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+use makima_agent::SubmitWhen;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
+use makima_providers::PreparedProvider;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -9,32 +12,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::CompactionOutcome;
-use makima_agent::actor::{ActorHistory, AgentContextSnapshot, PreparedModel};
+use makima_agent::actor::{ActorHistory, AgentContextSnapshot};
 use makima_agent::config_change::unresolved_model;
 use makima_agent::manager::AgentResidency;
 use makima_agent::permissions::{
     DEFAULT_DENY_GUIDANCE, PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager,
 };
 use makima_agent::session::AnswerRouter;
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
-use makima_agent::session_options::{DISABLED_VALUE, ENABLED_VALUE, YOLO_OPTION_ID};
+use makima_agent::session::options::{DISABLED_VALUE, ENABLED_VALUE, YOLO_OPTION_ID};
 use makima_agent::tools::offload::{OffloadStore, is_offload_notice};
 use makima_agent::tools::{FILE_TRUNCATED_MARKER, ToolContext, ToolRegistry, TurnToolBindings};
 use makima_agent::{
     ActorBackend, ActorLifecycle, AgentEvent, AgentId, AgentInput, AgentLimits, AgentManagerHandle,
-    BackendResult, ControlWork, DoneReason, GraphLifecycle, ManagerError, SessionMailbox,
-    TurnContext, TurnOutcome, WorkKind,
+    BackendResult, DoneReason, GraphLifecycle, ManagerError, SessionMailbox, TurnContext,
+    TurnOutcome, WorkKind,
 };
 use makima_agent::{SnapshotLine, SpanStyle, ToolOutput};
 use makima_config::{
     DefaultEffect, Effect, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
     ToolOutputLines,
 };
+use makima_domain::id::MakimaId;
+use makima_domain::id::SessionRef;
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget};
+use makima_lua::test_support::bounded;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -43,8 +49,6 @@ use makima_providers::{
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
-use makima_storage::id::MakimaId;
-use makima_storage::id::SessionRef;
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle};
 use serde_json::{Value, json};
 
@@ -299,7 +303,7 @@ fn task_retire_command(
     target: Option<TrustedTarget>,
 ) -> Result<(), String> {
     let completed = run_command(&host.command_registry(), command, 0, target);
-    smol::block_on(common::bounded(completed.recv_async())).unwrap()
+    smol::block_on(bounded(completed.recv_async())).unwrap()
 }
 
 #[test_case::test_case(false, false; "resident")]
@@ -322,10 +326,10 @@ fn task_retire_command_preserves_tombstones_across_restart(dormant: bool, closed
         .unwrap();
     };
     fixture(&host, "create");
-    smol::block_on(common::bounded(host.manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
     if closed {
         fixture(&host, "close");
-        smol::block_on(common::bounded(host.manager.drain_graph_for_test())).unwrap();
+        smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
     }
     let files = host.fs.files();
     let ids: Value =
@@ -438,7 +442,7 @@ fn task_restart_run(host: &common::RestartHost, input: Value) {
             panic!("task restart fixture timed out");
         },
     ));
-    smol::block_on(common::bounded(host.manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
 }
 
 fn task_restart_ids(host: &common::RestartHost, path: &Path) -> Value {
@@ -612,7 +616,7 @@ makima.api.register_command({
         Some(mismatched),
     );
     assert_eq!(
-        smol::block_on(common::bounded(completed.recv_async())).unwrap(),
+        smol::block_on(bounded(completed.recv_async())).unwrap(),
         Ok(())
     );
     for (host, before) in [(&target, target_before), (&foreign, foreign_before)] {
@@ -656,7 +660,7 @@ fn task_policy_size_rejection_never_admits_orphan_work() {
 
 fn retirement_backend() -> common::MockBackend {
     common::MockBackend::STRICT
-        .with_noop_controls()
+        .with_noop_compact()
         .with_turn(|_, context, _, _| {
             Box::pin(async move {
                 let reason = context.cancel_reason.cancelled().await;
@@ -721,10 +725,11 @@ fn task_retire_command_rejects_busy_nonleaf_and_recovers_retained_quota() {
     let ticket = leaf
         .actor()
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new("keep retirement busy".into(), Vec::new()),
             None,
             "retire busy".into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let busy = retire(leaf.id()).unwrap_err();
@@ -738,10 +743,10 @@ fn task_retire_command_rejects_busy_nonleaf_and_recovers_retained_quota() {
     );
     assert_eq!(spawn(&root).unwrap_err(), quota_error);
     leaf.cancel().unwrap();
-    smol::block_on(common::bounded(ticket.wait()));
-    smol::block_on(common::bounded(manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(ticket.wait()));
+    smol::block_on(bounded(manager.drain_graph_for_test())).unwrap();
     manager.close_subtree(leaf.id()).unwrap();
-    smol::block_on(common::bounded(manager.drain_graph_for_test())).unwrap();
+    smol::block_on(bounded(manager.drain_graph_for_test())).unwrap();
     assert_eq!(spawn(&root).unwrap_err(), quota_error);
     retire(leaf.id()).unwrap();
     assert!(ticket.peek().is_some());
@@ -2122,15 +2127,6 @@ impl ActorBackend for BashInvocationBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -2199,7 +2195,7 @@ fn exec_bash_real(
                 let model = Model::from_spec(&spec);
                 let provider = Arc::clone(&prepared_provider);
                 Box::pin(async move {
-                    Ok(PreparedModel {
+                    Ok(PreparedProvider {
                         model: model.map_err(unresolved_model)?,
                         provider,
                     })
@@ -2226,10 +2222,11 @@ fn exec_bash_real(
     let ticket = root
         .actor()
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new("run bash".into(), Vec::new()),
             None,
             "bash".into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let result = smol::block_on(futures_lite::future::race(

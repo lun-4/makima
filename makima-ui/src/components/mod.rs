@@ -5,11 +5,12 @@ mod coherent_completion;
 pub mod command;
 pub(crate) mod file_completion;
 pub(crate) mod file_picker;
-pub(crate) mod form;
+mod file_walker;
 pub(crate) mod help_modal;
 pub mod input;
 pub mod keybindings;
 pub(crate) mod list_picker;
+mod list_view;
 pub(crate) mod login_picker;
 pub(crate) mod lua_float;
 pub(crate) mod lua_picker;
@@ -30,14 +31,15 @@ pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod tool_display;
+mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::{
-    AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput, TurnId,
+    AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
 };
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelTier};
@@ -45,12 +47,13 @@ use ratatui::text::{Line, Span};
 
 use self::input::Submission;
 
+pub(crate) use list_view::{ModalScroll, apply_scroll_delta};
 pub(crate) use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(crate) const CHEVRON: &str = "❯ ";
 
-pub(crate) fn chevron_span() -> ratatui::text::Span<'static> {
-    ratatui::text::Span::styled(CHEVRON, crate::theme::current().tool_dim)
+pub(crate) fn chevron_span() -> Span<'static> {
+    Span::styled(CHEVRON, crate::theme::current().tool_dim)
 }
 
 pub(crate) trait Overlay {
@@ -84,14 +87,6 @@ pub(crate) fn hint_line<K: AsRef<str>, V: AsRef<str>>(pairs: &[(K, V)]) -> Line<
     Line::from(spans)
 }
 
-pub(crate) fn apply_scroll_delta(offset: u16, delta: i32) -> u16 {
-    if delta > 0 {
-        offset.saturating_sub(delta as u16)
-    } else {
-        offset.saturating_add(delta.unsigned_abs() as u16)
-    }
-}
-
 pub fn is_ctrl(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT)
 }
@@ -104,103 +99,10 @@ pub fn menu_navigation_blocked(key: &KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
 }
 
-pub(crate) struct ModalScroll {
-    offset: u16,
-    max_offset: u16,
-    viewport_h: u16,
-    auto_scroll: bool,
-}
-
-impl ModalScroll {
-    pub fn new() -> Self {
-        Self {
-            offset: 0,
-            max_offset: 0,
-            viewport_h: 0,
-            auto_scroll: true,
-        }
-    }
-
-    pub fn new_top() -> Self {
-        Self {
-            auto_scroll: false,
-            ..Self::new()
-        }
-    }
-
-    pub fn reset(&mut self) {
-        let auto_scroll = self.auto_scroll;
-        *self = Self::new();
-        self.auto_scroll = auto_scroll;
-    }
-
-    pub fn offset(&self) -> u16 {
-        self.offset
-    }
-
-    pub fn update_dimensions(&mut self, total: u16, viewport_h: u16) {
-        self.viewport_h = viewport_h;
-        self.max_offset = total.saturating_sub(viewport_h);
-        if self.auto_scroll {
-            self.offset = self.max_offset;
-        } else {
-            self.clamp();
-            if self.offset >= self.max_offset {
-                self.auto_scroll = true;
-            }
-        }
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.offset = apply_scroll_delta(self.offset, delta);
-        self.clamp();
-        self.auto_scroll = self.offset >= self.max_offset;
-    }
-
-    pub fn scroll_to(&mut self, offset: u16) {
-        self.offset = offset.min(self.max_offset);
-        self.auto_scroll = self.offset >= self.max_offset;
-    }
-
-    pub fn content_len(&self) -> u16 {
-        self.max_offset.saturating_add(self.viewport_h)
-    }
-
-    pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
-        use keybindings::key;
-        match key_event.code {
-            KeyCode::Up => self.scroll(1),
-            KeyCode::Down => self.scroll(-1),
-            _ if key::SCROLL_HALF_UP.matches(key_event) => self.scroll(self.half_page()),
-            _ if key::SCROLL_HALF_DOWN.matches(key_event) => self.scroll(-self.half_page()),
-            _ if key::SCROLL_LINE_UP.matches(key_event) => self.scroll(1),
-            _ if key::SCROLL_LINE_DOWN.matches(key_event) => self.scroll(-1),
-            _ if key::SCROLL_TOP.matches(key_event) => {
-                self.offset = 0;
-                self.auto_scroll = false;
-            }
-            _ if key::SCROLL_BOTTOM.matches(key_event) => {
-                self.auto_scroll = true;
-                self.offset = self.max_offset;
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    fn half_page(&self) -> i32 {
-        (self.viewport_h / 2).max(1) as i32
-    }
-
-    fn clamp(&mut self) {
-        self.offset = self.offset.min(self.max_offset);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionReplacementKind {
     Reset {
-        ended_id: makima_storage::id::MakimaId,
+        ended_id: makima_domain::id::MakimaId,
     },
     Linked,
     Planning,
@@ -228,10 +130,7 @@ pub enum Action {
         command: String,
         visible: bool,
     },
-    CancelAgent {
-        turn_id: Option<TurnId>,
-        run_id: u64,
-    },
+    CancelAgent,
     /// Move the running tool call of this chat to the background.
     MoveToBackground {
         agent: Option<makima_agent::AgentId>,
@@ -262,15 +161,12 @@ pub enum Action {
         id: &'static str,
         enabled: bool,
     },
-    /// `/cd`, adopted through the coordinator off the event-loop thread.
-    ChangeDirectory(PathBuf),
     RefreshProvider {
         slug: String,
     },
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
     RefreshModels,
-    Compact(Option<String>),
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
     EditInputInEditor,
@@ -556,12 +452,5 @@ mod tests {
             SNAPSHOT_GEN + 1
         };
         msg.snapshot_is_stale(current_gen)
-    }
-
-    #[test_case(10, 3, 7   ; "scroll_up")]
-    #[test_case(10, -3, 13 ; "scroll_down")]
-    #[test_case(0, 5, 0    ; "clamp_underflow")]
-    fn apply_scroll_delta_cases(offset: u16, delta: i32, expected: u16) {
-        assert_eq!(apply_scroll_delta(offset, delta), expected);
     }
 }

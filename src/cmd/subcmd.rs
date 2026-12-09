@@ -7,18 +7,18 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
+use makima_agent::login::{self, LoginOutcome, LoginRequest, ProviderStatus, drive_login};
 use makima_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectConfig, TrustMode};
-use makima_config::{Config, ModelPolicy, load_env_files, load_permissions};
+use makima_config::{Config, load_env_files, load_permissions};
+use makima_domain::ModelPolicy;
+use makima_domain::Timeouts;
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
-use makima_providers::login::{
-    self, AuthState, AuthStatus, InteractionRequest, InteractionService, LoginOutcome,
-    LoginRequest, ProviderStatus, drive_login,
-};
+use makima_providers::login::{AuthState, AuthStatus, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
-use makima_providers::{AgentError, ProviderRegistry, Timeouts};
+use makima_providers::{AgentError, ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_ui::AppSession;
 
@@ -273,19 +273,19 @@ pub fn provider_host(
     no_plugins: bool,
     no_jit: bool,
     trust_mode: TrustMode,
+    tiers: ModelTiers,
 ) -> Result<(PluginHost, Arc<ProviderRegistry>, Config)> {
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let mut host =
-        PluginHost::with_jit(Arc::clone(ToolRegistry::global_arc()), !no_jit, headless())
-            .context("initialize lua plugin host")?;
+    let mut host = PluginHost::with_jit(Arc::clone(ToolRegistry::global()), !no_jit, headless())
+        .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let config = load_effective_config(&host, no_plugins, &trust.project_config, &mut warnings)?;
     host.load_configured_builtins(&config)
         .context("load builtin plugins")?;
     let providers = host
-        .provider_registry(Timeouts::from(&config.provider))
+        .provider_registry(Timeouts::from(&config.provider), tiers)
         .context("build provider registry")?;
     Ok((host, providers, config))
 }
@@ -297,7 +297,8 @@ pub fn models(
     refresh: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
-    let (_host, providers, config) = provider_host(cwd, no_plugins, no_jit, trust_mode)?;
+    let (_host, providers, config) =
+        provider_host(cwd, no_plugins, no_jit, trust_mode, ModelTiers::default())?;
 
     smol::block_on(
         providers.fetch_all(&config.provider.model_policy, refresh, |batch| {
@@ -348,9 +349,8 @@ pub fn index(
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let mut host =
-        PluginHost::with_jit(Arc::clone(ToolRegistry::global_arc()), !no_jit, headless())
-            .context("initialize lua plugin host")?;
+    let mut host = PluginHost::with_jit(Arc::clone(ToolRegistry::global()), !no_jit, headless())
+        .context("initialize lua plugin host")?;
 
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let raw_config = host
@@ -372,7 +372,7 @@ pub fn index(
         .canonicalize()
         .unwrap_or_else(|_| Path::new(path).to_path_buf());
     let input = serde_json::json!({"path": abs_path.to_str().unwrap_or(path)});
-    let reg = ToolRegistry::global_arc();
+    let reg = ToolRegistry::global();
     let entry = reg
         .get("index")
         .ok_or_else(|| color_eyre::eyre::eyre!("index tool not registered"))?;
@@ -438,7 +438,7 @@ pub fn prompt(
     trust_mode: TrustMode,
 ) -> Result<()> {
     use crate::cli::PromptVariant;
-    use makima_agent::agent::{build_system_prompt, load_instruction_text};
+    use makima_agent::agent::{build_system_prompt, load_instructions};
     use makima_agent::prompt::{PromptId, assemble};
     use makima_agent::template;
     use makima_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
@@ -451,7 +451,7 @@ pub fn prompt(
     load_env_files(&trust.project_config);
 
     let vars = template::env_vars_for(cwd);
-    let reg = ToolRegistry::global_arc();
+    let reg = ToolRegistry::global();
     let mut host = PluginHost::with_jit(Arc::clone(reg), !no_jit, headless())
         .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
@@ -490,8 +490,8 @@ pub fn prompt(
         return Ok(());
     }
 
-    let cwd_str = cwd.to_string_lossy();
-    let instructions = load_instruction_text(&cwd_str);
+    let instructions =
+        load_instructions(cwd, makima_storage::paths::config_dir().ok().as_deref()).text;
     let slots = host.event_handle().collect_prompt_slots();
 
     let output = match variant {
@@ -516,6 +516,7 @@ pub fn prompt(
 mod tests {
     use super::*;
     use makima_lua::test_support::InMemoryFs;
+    use makima_lua::test_support::PluginHostTestExt;
     use makima_providers::login::ChoiceOption;
     use makima_storage::auth::{load_credentials, save_credentials};
     use makima_storage::sessions::SessionSummary;
@@ -629,7 +630,9 @@ mod tests {
         )
         .unwrap();
         host.load_source("fake_plugin", SOURCE).unwrap();
-        let registry = host.provider_registry(Timeouts::default()).unwrap();
+        let registry = host
+            .provider_registry(Timeouts::default(), ModelTiers::default())
+            .unwrap();
         save_credentials(&storage, PROVIDER, &json!({ "api_key": KEY })).unwrap();
         let status = || {
             smol::block_on(login::auth_status(&registry, &storage))

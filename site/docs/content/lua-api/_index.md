@@ -1439,6 +1439,31 @@ Requires the `fs_write` [plugin permission](#plugin-permissions).
 makima.api.save_provider_config("my-llm", { protocol = "openai", base_url = "http://localhost:8000/v1" })
 ```
 
+---
+
+### `makima.api.provider_contract()` {#makima-api-provider_contract}
+
+```lua
+makima.api.provider_contract()
+```
+
+The names the provider host reads in what a provider returns, and the
+error texts `makima.net.send` fails with, so providers never spell them
+by hand.
+
+**Returns:** table `config_kind` (the `kind` of an error only the user can fix),
+`retry` (each retry class an error may name, by name), `delivery` (the
+`request_delivery_marker` values `auto` and `manual`) and `send_errors`
+(`connect`, which starts the error of a connection never made, and
+`idle_timeout`, the error of a stalled read).
+
+**Example:**
+
+```lua
+local contract = makima.api.provider_contract()
+return { kind = contract.config_kind, message = "set OPENAI_API_KEY" }
+```
+
 
 ## makima.perf {#makima-perf}
 
@@ -8480,6 +8505,28 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
 ```
 
+### `require("makima.lines")`
+
+```lua
+-- Line and whitespace helpers the plugins share. Lines split on "\n" only, so
+-- `read`, `edit` and the matchers number line N the same way.
+
+-- {text} cut at every "\n": n newlines give n + 1 pieces, so "a\n" is
+-- { "a", "" } and "" is { "" }.
+function M.split(text)
+
+-- The lines of file {content}: a final "\n" ends the last line instead of
+-- starting an empty one, so "a\n" is { "a" } and "" is {}.
+-- Options:
+-- - `strip_cr`: drop one "\r" at the end of each line, for CRLF files.
+-- - `empty_line`: "" is { "" }, one empty line an edit can replace or
+--   insert, as a text without a final newline would be.
+function M.of(content, opts)
+
+-- {text} without surrounding whitespace.
+function M.trim(text)
+```
+
 ### `require("makima.list_picker")`
 
 ```lua
@@ -8744,12 +8791,46 @@ function TextInput:click(rendered, row, col)
 function Toast.show(text, opts)
 ```
 
+### `require("makima.tool_text")`
+
+```lua
+-- Text the tool plugins share with each other and with the model.
+
+local M = {}
+
+-- Marks a failed tool result wherever the model meets one: a batch child or
+-- a call `code_execution`'s `gather` kept going past.
+M.ERROR_PREFIX = "[ERROR] "
+M.CANCELLED = "cancelled"
+-- The rule under a tool's header.
+M.SEPARATOR = "──────"
+
+-- {text} rendered as Markdown wrapped at {width}, or nil when rendering fails.
+function M.markdown(text, width)
+  local ok, lines = pcall(makima.ui.markdown, text, width)
+  return ok and type(lines) == "table" and lines or nil
+end
+
+-- The Markdown lines of {text}, else {text} as one plain line.
+function M.markdown_or_plain(text, width)
+  local lines = M.markdown(text, width)
+  if not lines or #lines == 0 then
+    return { { { text, "" } } }
+  end
+  return lines
+end
+
+return M
+```
+
 ### `require("makima.tool_view")`
 
 ```lua
 -- The shared truncate/expand body that tool plugins render through.
 --
--- Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
+-- A view that can collapse wires its buf's click to `toggle`; a caller with
+-- its own click targets registers its handler after `new`, which replaces
+-- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
 -- click landed outside it (the header). The handler lives on the buf
 -- itself, so any wrapper of the same buf (a batch child's foreign handle)
 -- reaches the same toggle. Expansion is never stored: the UI records
@@ -8766,6 +8847,10 @@ function ToolView.line_nr_fmt(max_line_nr)
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
 -- max_line_bytes (optional) per-line byte cap applied at render time.
 function ToolView.new(buf, opts)
+
+-- Options for a view sized by the `[tool_output_lines]` setting {key} of
+-- {ctx}, kept from the head. Fields of {extra} win.
+function ToolView.tool_opts(ctx, key, extra)
 function ToolView:set_header(lines)
 function ToolView:clear()
 function ToolView:append(line)
@@ -8774,6 +8859,12 @@ function ToolView:append_text(text)
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
 function ToolView:set_highlight(content, ext)
+
+-- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
+-- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
+-- that highlighted row {i} replaces and the new line, or nil to leave it;
+-- lines past the expansion cap are not kept, so they stay as they are.
+function ToolView:highlight(text, ext, line_for, hl_opts)
 
 -- Content rows on screen, for callers with their own per-row click targets. A
 -- single hidden line is drawn as itself instead of a notice, so it counts as

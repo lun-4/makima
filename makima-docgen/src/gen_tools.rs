@@ -7,7 +7,6 @@ use makima_config::{PluginFileConfig, PluginsConfig};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 use std::sync::Arc;
 
 use makima_lua::{OptionType, PluginHost};
@@ -134,19 +133,22 @@ fn write_param_table(out: &mut String, params: &[Param]) {
     } else {
         "| Parameter | Type | Required | Description |\n|-----------|------|----------|-------------|"
     };
-    writeln!(out, "{header}").unwrap();
+    doc_line!(out, "{header}");
     for p in params {
         let desc = p.description.replace('|', "\\|").replace('\n', "<br>");
         let required = if p.required { "yes" } else { "no" };
         if has_defaults {
-            writeln!(
+            doc_line!(
                 out,
                 "| `{}` | {} | {} | {} | {} |",
-                p.name, p.ty, required, p.default, desc
-            )
-            .unwrap();
+                p.name,
+                p.ty,
+                required,
+                p.default,
+                desc
+            );
         } else {
-            writeln!(out, "| `{}` | {} | {} | {} |", p.name, p.ty, required, desc).unwrap();
+            doc_line!(out, "| `{}` | {} | {} | {} |", p.name, p.ty, required, desc);
         }
     }
 }
@@ -155,7 +157,7 @@ fn write_tool_entry(out: &mut String, name: &str, info: &ToolInfo, opt_in: &Hash
     let params = extract_params(&info.schema);
     let summary = first_paragraph(&info.description);
 
-    writeln!(out).unwrap();
+    doc_line!(out);
     let mut badges = String::new();
     if matches!(info.source, ToolSource::Mcp { .. }) {
         badges.push_str(" <span class=\"badge\">mcp</span>");
@@ -165,10 +167,10 @@ fn write_tool_entry(out: &mut String, name: &str, info: &ToolInfo, opt_in: &Hash
     } else if opt_in.contains(name) {
         badges.push_str(" <span class=\"badge badge-optin\">opt-in</span>");
     }
-    writeln!(out, "### `{name}`{badges} {{#{name}}}").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "{summary}").unwrap();
-    writeln!(out).unwrap();
+    doc_line!(out, "### `{name}`{badges} {{#{name}}}");
+    doc_line!(out);
+    doc_line!(out, "{summary}");
+    doc_line!(out);
     write_param_table(out, &params);
 }
 
@@ -201,12 +203,12 @@ fn redact_env_and_dates(input: &str) -> String {
 }
 
 fn write_front_matter(out: &mut String) {
-    writeln!(out, "+++").unwrap();
-    writeln!(out, "title = \"Tools\"").unwrap();
-    writeln!(out, "weight = 4").unwrap();
-    writeln!(out, "[extra]").unwrap();
-    writeln!(out, "group = \"Reference\"").unwrap();
-    writeln!(out, "+++").unwrap();
+    doc_line!(out, "+++");
+    doc_line!(out, "title = \"Tools\"");
+    doc_line!(out, "weight = 4");
+    doc_line!(out, "[extra]");
+    doc_line!(out, "group = \"Reference\"");
+    doc_line!(out, "+++");
 }
 
 fn collect_tool_info(
@@ -277,16 +279,16 @@ pub fn generate() -> String {
     let total = tools.len();
     let mut out = String::new();
     write_front_matter(&mut out);
-    writeln!(out).unwrap();
-    writeln!(out, "# Tools").unwrap();
-    writeln!(out).unwrap();
+    doc_line!(out);
+    doc_line!(out, "# Tools");
+    doc_line!(out);
     let opt_in_n = tools
         .iter()
         .filter(|(name, info)| !info.conditional && opt_in.contains(**name))
         .count();
     let conditional_n = tools.values().filter(|info| info.conditional).count();
     let default_n = total - opt_in_n - conditional_n;
-    writeln!(
+    doc_line!(
         out,
         "Makima ships with {total} built-in tools in this reference \
          ({default_n} on by default, {opt_in_n} opt-in via plugin options, \
@@ -295,8 +297,7 @@ pub fn generate() -> String {
          Tools marked **conditional** are only available when their plugin attaches them to a request. \
          For example, `goal` is offered in the main TUI chat while a \
          [session goal](/docs/commands/#goals) is active."
-    )
-    .unwrap();
+    );
 
     let mut rendered: HashSet<&str> = HashSet::new();
 
@@ -309,8 +310,8 @@ pub fn generate() -> String {
         if present.is_empty() {
             continue;
         }
-        writeln!(out).unwrap();
-        writeln!(out, "## {section_name}").unwrap();
+        doc_line!(out);
+        doc_line!(out, "## {section_name}");
         for name in present {
             let info = tools.get(name).expect("checked above");
             write_tool_entry(&mut out, name, info, &opt_in);
@@ -325,8 +326,8 @@ pub fn generate() -> String {
         .collect();
     leftovers.sort_unstable();
     if !leftovers.is_empty() {
-        writeln!(out).unwrap();
-        writeln!(out, "## Additional tools").unwrap();
+        doc_line!(out);
+        doc_line!(out, "## Additional tools");
         for name in leftovers {
             let info = tools.get(name).expect("checked above");
             write_tool_entry(&mut out, name, info, &opt_in);

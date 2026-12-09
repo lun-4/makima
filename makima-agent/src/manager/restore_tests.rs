@@ -2,7 +2,7 @@
 use crate::{
     ActorError, AgentConfig, CancelToken,
     actor::{AgentContextSnapshot, MAX_PENDING_INSTRUCTION_BYTES},
-    session_writer::SessionWriter,
+    session::writer::SessionWriter,
 };
 
 #[cfg(unix)]
@@ -20,10 +20,10 @@ use std::{
 };
 
 use futures_lite::future::{or, poll_once, yield_now};
+use makima_domain::id::MakimaId;
 use makima_providers::{Message, Model, ObservationSource, provider::unconfigured};
 use makima_providers::{TokenUsage, provider::BoxFuture};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
     StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredTurnOrigin,
@@ -35,21 +35,21 @@ use test_case::test_case;
 use super::{
     AgentLimits, AgentManagerHandle, AgentMetadata, AgentResidency, GraphLifecycle, ManagerError,
     ReactivationError, ResidentAgent, ResidentInitialization, RetainedTurn, SubmitError,
-    SubmitOptions, SubmitWhen, WakeError,
+    SubmitOptions, WakeError,
 };
 use crate::CompactionOutcome;
+use crate::SubmitWhen;
 use crate::{
-    ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, ControlWork, History,
-    HistorySnapshot, ModeDef, ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId,
-    WorkKind,
+    ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, History, HistorySnapshot, ModeDef,
+    ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId, WorkKind,
     actor::{
-        ActiveCancel, ActorHistory, ChildDelivery, EffectiveAgentConfig, TurnAdmissionOptions,
-        TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
+        ActiveCancel, ActorCheckpoint, ActorHistory, ChildDelivery, EffectiveAgentConfig,
+        TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
     },
     journal::{
         JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
     },
-    test_util::{MockBackend, poll_until},
+    test_util::{HANG_GUARD, MockBackend, poll_until},
 };
 
 type StoredSession = Session<Message, TokenUsage, crate::ToolOutput>;
@@ -58,15 +58,12 @@ const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const HISTORY_TEXT: &str = "restored history";
 const INITIALIZATION_ERROR: &str = "initialization rejected";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const RETAINED_AGENTS: usize = 4;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const DETACH_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPACT_INSTRUCTIONS: &str = "keep the API notes";
 const PUBLICATION_PLUGIN: &str = "detach-publication";
 const PUBLICATION_VERSION: u32 = 2;
 const PUBLICATION_VALUE: &str = "published candidate";
-const INITIALIZATION_CONTROL: &str = "initialization-publication";
 
 #[test]
 fn agent_ref_wake_is_shared_and_submit_requires_residency() {
@@ -164,7 +161,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
             .submit(
                 input(),
                 SubmitOptions {
-                    when: SubmitWhen::Queue,
+                    admission: SubmitWhen::Queue.into(),
                     ..Default::default()
                 },
             )
@@ -172,7 +169,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
         assert_ne!(queued.turn_id(), first.turn_id());
         assert_ne!(queued_presentation, first_presentation);
         let idle = SubmitOptions {
-            when: SubmitWhen::Idle,
+            admission: SubmitWhen::Idle.into(),
             ..Default::default()
         };
         assert!(matches!(
@@ -193,13 +190,7 @@ fn agent_ref_wake_is_shared_and_submit_requires_residency() {
             child.wake().await,
             Err(WakeError::ReactivatorUnavailable(child.id()))
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(agent.wake().await, Err(ManagerError::GraphShutdown.into()));
     });
 }
@@ -243,13 +234,7 @@ fn deferred_close_cannot_close_replacement_incarnation() {
             journal.agent(id).unwrap().lifecycle,
             StoredAgentLifecycle::Closed
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -270,7 +255,7 @@ fn publication_commit(binding: &JournalIncarnation) -> JournalCommit {
 }
 
 async fn wait_for_incarnation_cleanup(journal: &SessionJournal, binding: &JournalIncarnation) {
-    poll_until(DETACH_TIMEOUT, || {
+    poll_until(HANG_GUARD, || {
         (journal.incarnation(binding.agent) != *binding).then_some(())
     })
     .await
@@ -320,7 +305,7 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
             ManagerError::Reactivation(ReactivationError::Cancelled)
         );
         token.install().unwrap();
-        poll_until(DETACH_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             manager.lock_graph().nodes[&id]
                 .task
                 .as_ref()
@@ -354,13 +339,7 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
             &saved.latest_state().unwrap().scopes[&Some(id)].plugins[PUBLICATION_PLUGIN],
             candidate
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -424,13 +403,7 @@ fn initializer_rollback_waits_for_prepared_publication_to_finalize() {
             .unwrap();
         assert_ne!(manager.incarnation(id).unwrap(), old);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -456,7 +429,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
         assert!(report.joined.is_empty());
         assert_eq!(journal.incarnation(id), binding);
         assert!(matches!(
-            actor.admit_turn(
+            actor.submit(
                 AgentInput {
                     message: HISTORY_TEXT.into(),
                     images: Vec::new(),
@@ -465,6 +438,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
                 },
                 None,
                 HISTORY_TEXT.into(),
+                SubmitWhen::Queue.into(),
             ),
             Err(crate::ActorError::Shutdown)
         ));
@@ -472,7 +446,7 @@ fn shutdown_deadline_includes_waiting_for_prepared_publication() {
         assert_eq!(journal.incarnation(id), binding);
         drop(token);
         or(manager.wait_until_reaped(), async {
-            smol::Timer::after(DETACH_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("shutdown reaper did not finish after publication released");
         })
         .await;
@@ -630,7 +604,7 @@ fn detached_running_child_settles_retained_ticket_before_wake(publication_blocke
                 TurnAdmissionOptions::default(),
             )
             .unwrap();
-        running.recv_timeout(DETACH_TIMEOUT).unwrap();
+        running.recv_timeout(HANG_GUARD).unwrap();
         let retained = manager
             .retained_turn_ticket(&child, ticket.turn_id())
             .unwrap();
@@ -653,7 +627,7 @@ fn detached_running_child_settles_retained_ticket_before_wake(publication_blocke
         assert!(retained.peek().is_none());
         drop(publication);
         release.send(()).unwrap();
-        cleanup.recv_timeout(DETACH_TIMEOUT).unwrap();
+        cleanup.recv_timeout(HANG_GUARD).unwrap();
         wait_for_incarnation_cleanup(&journal, &binding).await;
         assert_dormant(&manager, id);
         let result = retained.wait_result().await;
@@ -706,13 +680,7 @@ fn detached_running_child_settles_retained_ticket_before_wake(publication_blocke
                 .contains_key(&ticket.turn_id())
         );
         assert_eq!(snapshot.state.iter().filter(|record| record.agent == Some(id) && matches!(&record.change, StateChange::Turn { turn, .. } if *turn == ticket.turn_id())).count(), 1);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -746,15 +714,6 @@ impl ActorBackend for GatedCleanupBackend {
                 crate::TurnCancellationReason::Shutdown,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(
@@ -989,13 +948,7 @@ fn restored_report_survives_initializer_failure_and_hydrates_once() {
         assert_checkpoint(&journal, &before);
         manager.close_subtree(parent).unwrap();
         assert_eq!(actor.inner.state.lock().unwrap().deliveries.len(), 0);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
     });
 }
@@ -1064,13 +1017,7 @@ fn report_arriving_during_initializer_is_reconciled_with_its_work_hold() {
         assert_eq!(manager.active_agent_count(), 2);
         assert_checkpoint(&journal, &queued);
         manager.close_subtree(parent).unwrap();
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
     });
 }
@@ -1107,18 +1054,6 @@ impl ActorBackend for ReportObservationBackend {
                 0,
                 crate::DoneReason::EndTurn,
             ))
-        })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            self.progress.send(None).unwrap();
-            BackendResult::ControlDone
         })
     }
 
@@ -1263,26 +1198,12 @@ fn report_arriving_during_failed_finish_with_is_observed_once_after_retry() {
         assert_eq!(manager.active_agent_count(), 0);
         manager.deliver(parent, delivery).unwrap();
         assert_checkpoint(&journal, &consumed);
-        actor
-            .push_control(
-                INITIALIZATION_CONTROL.into(),
-                INITIALIZATION_CONTROL.into(),
-                None,
-            )
-            .unwrap();
-        assert_eq!(events.recv_async().await.unwrap(), None);
         graph_quiescence_barrier(slice::from_ref(&actor))
             .await
             .unwrap();
         assert!(events.try_recv().is_err());
         assert_checkpoint(&journal, &consumed);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1329,13 +1250,7 @@ fn report_withdrawn_during_initializer_is_not_resurrected() {
         assert!(actor.inner.state.lock().unwrap().deliveries.is_empty());
         assert_checkpoint(&journal, &withdrawn);
         manager.close_subtree(parent).unwrap();
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
     });
 }
@@ -1425,7 +1340,7 @@ fn failed_work_rebind_preserves_dormant_incarnation() {
         let manager = restore(&journal, AgentLimits::default()).unwrap();
         let binding = journal.incarnation(id);
         let reservation = manager.incarnation(id).unwrap().reservation;
-        manager.0.work.remove(id).unwrap();
+        manager.0.work.remove(id);
         let error = manager
             .ensure_resident_with(id, |_| async {
                 panic!("failed work rebind must not invoke the factory")
@@ -1547,8 +1462,8 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
         let first = first.await.unwrap();
         let sibling = sibling.await.unwrap();
         assert_eq!(calls, 1);
-        assert!(Arc::ptr_eq(&identity, &first.actor().unwrap().identity()));
-        assert!(Arc::ptr_eq(&identity, &sibling.actor().unwrap().identity()));
+        assert_eq!(identity, first.actor().unwrap().identity());
+        assert_eq!(identity, sibling.actor().unwrap().identity());
         assert_eq!(manager.incarnation(id).unwrap(), incarnation);
         let again = manager
             .ensure_resident_with(id, |_| async {
@@ -1556,16 +1471,10 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
             })
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&identity, &again.actor().unwrap().identity()));
+        assert_eq!(identity, again.actor().unwrap().identity());
         assert_eq!(manager.list().len(), records.len());
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1595,13 +1504,7 @@ fn typed_factory_failure_preserves_exact_checkpoint_and_allows_retry(failure: Re
             .unwrap();
         assert!(manager.is_live(id));
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1653,22 +1556,13 @@ fn cancelled_activation_releases_waiter_and_retries_with_new_incarnation(initial
             Err(ManagerError::StaleIncarnation(id))
         );
         assert!(manager.is_live(id));
-        assert!(Arc::ptr_eq(
-            &identity,
-            &manager.actor(id).unwrap().identity()
-        ));
+        assert_eq!(identity, manager.actor(id).unwrap().identity());
         assert_checkpoint(&journal, &before);
         let current = manager.incarnation(id).unwrap();
         manager.detach_incarnation(&current).unwrap();
         assert_dormant(&manager, id);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1717,18 +1611,9 @@ fn initializer_failure_discards_hidden_actor_and_retries(close_actor: bool) {
             .ensure_resident_with(id, |_| async { Ok(resident()) })
             .await
             .unwrap();
-        assert!(!Arc::ptr_eq(
-            &failed_identity,
-            &agent.actor().unwrap().identity()
-        ));
+        assert_ne!(failed_identity, agent.actor().unwrap().identity());
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1878,19 +1763,10 @@ fn detached_activation_cannot_publish_or_roll_back_replacement(initialize: bool)
         assert_eq!(stale.await.unwrap_err(), ManagerError::StaleIncarnation(id));
         assert!(manager.is_live(id));
         assert_eq!(manager.incarnation(id).unwrap(), current);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &manager.actor(id).unwrap().identity()
-        ));
+        assert_eq!(identity, manager.actor(id).unwrap().identity());
         manager.validate_incarnation(&current).unwrap();
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -1899,52 +1775,6 @@ enum InitializationCut {
     DropWaiter,
     Shutdown,
     ShutdownWithoutDrainBudget,
-}
-
-struct InitializationBackend {
-    journal: Arc<SessionJournal>,
-    returned: Arc<AtomicBool>,
-    started: flume::Sender<(bool, bool)>,
-    stub: MockBackend,
-}
-
-impl ActorBackend for InitializationBackend {
-    fn run_turn<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        input: AgentInput,
-        kind: WorkKind,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        self.stub.run_turn(history, context, input, kind)
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        context: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            let snapshot = self.journal.checkpoint_snapshot().unwrap();
-            let published = snapshot
-                .plugin(Some(context.agent_id), PUBLICATION_PLUGIN)
-                .is_some_and(|value| value.value == Some(serde_json::json!(PUBLICATION_VALUE)));
-            self.started
-                .send((published, self.returned.load(Ordering::Acquire)))
-                .unwrap();
-            BackendResult::ControlDone
-        })
-    }
-
-    fn run_compact<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        instructions: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        self.stub.run_compact(history, context, instructions)
-    }
 }
 
 #[test_case(InitializationCut::DropWaiter; "dropped_waiter")]
@@ -1967,27 +1797,29 @@ fn finish_with_retains_claimed_publication_until_work_returns(cut: Initializatio
         let (persisted, persistence) = flume::bounded(1);
         let (release, wait) = flume::bounded(1);
         let (started, start) = flume::bounded(1);
-        let backend = InitializationBackend {
-            journal: Arc::clone(&journal),
-            returned,
-            started,
-            stub: MockBackend::STRICT,
-        };
+        let runner_journal = Arc::clone(&journal);
         let mut first = Some(Box::pin(manager.ensure_resident_with(id, |_| async move {
             let mut resident = resident();
-            resident.backend = Box::new(backend);
             resident.initialize = Some(Box::new(move |input: ResidentInitialization| {
                 Box::pin(async move {
                     let actor = input.actor.clone();
                     input
                         .finish_with(async move {
                             actor
-                                .push_control(
-                                    INITIALIZATION_CONTROL.into(),
-                                    INITIALIZATION_CONTROL.into(),
-                                    None,
-                                )
-                                .unwrap();
+                                .checkpoints()
+                                .probe(ActorCheckpoint::Drained, move || {
+                                    let published = runner_journal
+                                        .checkpoint_snapshot()
+                                        .unwrap()
+                                        .plugin(Some(id), PUBLICATION_PLUGIN)
+                                        .is_some_and(|value| {
+                                            value.value
+                                                == Some(serde_json::json!(PUBLICATION_VALUE))
+                                        });
+                                    started
+                                        .send((published, returned.load(Ordering::Acquire)))
+                                        .unwrap();
+                                });
                             let binding = work_journal.incarnation(id);
                             let token = work_journal
                                 .prepare_with(|_| publication_commit(&binding))
@@ -2020,7 +1852,7 @@ fn finish_with_retains_claimed_publication_until_work_returns(cut: Initializatio
         let shutdown_timeout = if cut == InitializationCut::ShutdownWithoutDrainBudget {
             Duration::ZERO
         } else {
-            SHUTDOWN_TIMEOUT
+            HANG_GUARD
         };
         let mut shutdown = Box::pin(manager.shutdown(shutdown_timeout));
         match cut {
@@ -2078,13 +1910,7 @@ fn finish_with_retains_claimed_publication_until_work_returns(cut: Initializatio
             }
             InitializationCut::DropWaiter => {
                 agent.validate_live().unwrap();
-                assert!(
-                    manager
-                        .shutdown(SHUTDOWN_TIMEOUT)
-                        .await
-                        .timed_out
-                        .is_empty()
-                );
+                assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
             }
         }
     });
@@ -2163,13 +1989,7 @@ fn finish_with_rejected_publication_preserves_checkpoint(claim: bool, cancel: bo
             .unwrap();
         assert_ne!(manager.incarnation(id).unwrap(), old);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2273,13 +2093,7 @@ fn close_during_finish_with_is_busy_without_mutation_and_succeeds_after_finish(i
         }
         assert_eq!(actor.lifecycle(), crate::ActorLifecycle::Closed);
         assert!(!manager.is_live(id));
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2319,13 +2133,7 @@ fn finish_with_closed_actor_rejects_activation_without_checkpoint_changes() {
         assert_dormant(&manager, id);
         assert_ne!(actor.lifecycle(), crate::ActorLifecycle::Open);
         assert_checkpoint(&journal, &before);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2383,13 +2191,7 @@ fn folded_legacy_identities_are_readable_but_exempt_from_retention_quota() {
             StoredAgentLifecycle::Retired
         );
         assert!(journal.agent(records[2].id).unwrap().legacy);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2501,19 +2303,13 @@ fn retirement_preserves_identity_and_releases_retention_capacity() {
             &journal.checkpoint_snapshot().unwrap().histories[&id],
             &before.histories[&id],
         );
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
 fn continuation_backend() -> MockBackend {
     MockBackend::STRICT
-        .with_noop_controls()
+        .with_noop_compact()
         .with_turn(|history, context, input, _| {
             Box::pin(async move {
                 assert!(input.message.is_empty());
@@ -2593,7 +2389,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
             let seen = Arc::clone(&seen);
             let journal = Arc::clone(&journal);
             MockBackend::STRICT
-                .with_noop_controls()
+                .with_noop_compact()
                 .with_turn(move |_, context, _, _| {
                     let turn = context.turn_id.unwrap();
                     seen.lock()
@@ -2630,7 +2426,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
         for ticket in tickets {
             ticket.wait().await;
         }
-        poll_until(SHUTDOWN_TIMEOUT, || {
+        poll_until(HANG_GUARD, || {
             (queued_compacts(&journal, id) == 0).then_some(())
         })
         .await
@@ -2641,13 +2437,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
             vec![(first, 1), (second, 0)]
         };
         assert_eq!(*seen.lock().unwrap(), expected);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -2718,11 +2508,12 @@ fn restored_held_input_waits_for_user_submit() {
         assert_eq!(actor.snapshot().queued, 1);
         let held = actor.turn_ticket(turn).unwrap();
         let next = actor
-            .admit_turn_with_options(
+            .submit(
                 AgentInput::new(String::new(), Vec::new()),
                 None,
                 String::new(),
                 TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: TurnProvenance {
                         origin: TurnOrigin::User,
                         ..Default::default()
@@ -2740,7 +2531,7 @@ fn restored_held_input_waits_for_user_submit() {
             crate::TurnOutcome::Completed { .. }
         ));
         assert!(!journal.snapshot().fold().unwrap().scopes[&Some(id)].input_held);
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -2821,7 +2612,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
             })
             .unwrap();
         journal.flush().await.unwrap();
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         drop(agent);
         drop(manager);
         drop(journal);
@@ -2834,7 +2625,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
             let tx = tx.clone();
             manager
                 .ensure_resident_with(id, |_| async {
-                    let backend = MockBackend::STRICT.with_noop_controls().with_turn(
+                    let backend = MockBackend::STRICT.with_noop_compact().with_turn(
                         move |_, context, input, _| {
                             tx.send((context.agent_id, input.preamble)).unwrap();
                             Box::pin(async move {
@@ -2861,8 +2652,8 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
             manager.lookup(id).unwrap().submit(
                 input,
                 SubmitOptions {
-                    when,
                     admission: TurnAdmissionOptions {
+                        when: when.clone(),
                         provenance: TurnProvenance {
                             origin: TurnOrigin::User,
                             ..Default::default()
@@ -2906,7 +2697,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         let view = journal.snapshot().fold().unwrap();
         assert!(view.scopes[&Some(target)].preambles.is_empty());
         assert!(!view.scopes[&Some(target)].input_held);
-        manager.shutdown(SHUTDOWN_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -2946,8 +2737,7 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
                     initialize: Some(Box::new(|initialization| {
                         Box::pin(async move {
                             initialization
-                                .actor
-                                .configure_restored_parent_delivery(false)
+                                .configure_parent_delivery(false)
                                 .map_err(|error| {
                                     ReactivationError::Initialization(error.to_string())
                                 })
@@ -2970,13 +2760,7 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
         }
         assert_eq!(manager.pending_continuation_count().unwrap(), 0);
         assert_eq!(actor.snapshot().queued, 0);
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -3089,13 +2873,7 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
         } else {
             assert!(matches!(exact, crate::TurnOutcome::Completed { .. }));
         }
-        assert!(
-            manager
-                .shutdown(SHUTDOWN_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 

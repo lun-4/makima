@@ -2,19 +2,19 @@ use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, ManagerError, ReactivationError, ResidentAgent,
 };
 use crate::CompactionOutcome;
+use crate::test_util::HANG_GUARD;
 use crate::{
-    ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, ControlWork,
-    DoneReason, History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId,
-    TurnOutcome, WorkKind,
+    ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
+    History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActorHistory, ChildDelivery, EffectiveAgentConfig, MAX_DELIVERY_PREVIEW_BYTES,
         MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
     },
     journal::{JournalChange, JournalCommit, SessionJournal},
-    session_recovery::{
+    session::recovery::{
         CONTINUATION_DISABLED, RecoveredSession, RecoveryCandidate, tests::for_each_durable_prefix,
     },
-    session_writer::{SessionWriter, forget},
+    session::writer::{SessionWriter, forget},
     test_util::MockBackend,
 };
 use futures_lite::future::or;
@@ -37,7 +37,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -51,7 +50,6 @@ const UNPUBLISHED: &str = "unpublished-after-checkpoint";
 const PLUGIN_VERSION: u32 = 1;
 const PRESENTATION_ID: u64 = 71;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TIMEOUT: Duration = Duration::from_secs(30);
 const FAILURE_REPORT_TIMEOUT: &str = "restored child failure report did not settle";
 const FAILURE_REPORT_MISSING: &str = "restored child failure report did not execute";
 const QUEUED_RECORD_MISSING: &str = "recovery report record is missing from the log";
@@ -63,7 +61,6 @@ type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 enum Progress {
     Turn(TurnId),
     Compacted,
-    Controlled,
     Dropped,
 }
 struct ReportBackend {
@@ -129,17 +126,6 @@ impl ActorBackend for ReportBackend {
                 0,
                 DoneReason::EndTurn,
             ))
-        })
-    }
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            self.progress.send(Progress::Controlled).unwrap();
-            BackendResult::ControlDone
         })
     }
     fn run_compact<'a>(
@@ -335,7 +321,7 @@ fn report_count(session: &StoredSession, child: AgentId, turn: TurnId) -> usize 
 #[test_case(true, true; "resident_withdrawn")]
 fn report_restart_preserves_published_prefix_and_terminal_dedup(resident: bool, withdraw: bool) {
     smol::block_on(or(scenario(resident, withdraw), async {
-        smol::Timer::after(TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("disk-backed report restart did not settle");
     }));
 }
@@ -448,11 +434,9 @@ async fn scenario(resident: bool, withdraw: bool) {
         let (actor, start) = activate(&manager, parent, &executions, &progress, None).await;
         manager.deliver(parent, Arc::clone(&delivery)).unwrap();
         assert!(actor.inner.state.lock().unwrap().deliveries.is_empty());
+        let drained = actor.next_drain();
         start.send(()).unwrap();
-        actor
-            .push_control(SUMMARY.into(), SUMMARY.into(), None)
-            .unwrap();
-        assert_eq!(events.recv_async().await.unwrap(), Progress::Controlled);
+        drained.recv_async().await.unwrap();
         manager.wait_settled().await;
         if compact {
             let epoch = journal.snapshot().histories[&parent].epoch;
@@ -480,7 +464,7 @@ async fn scenario(resident: bool, withdraw: bool) {
 #[test_case(false; "dormant")]
 fn restored_child_failure_reaches_parent_exactly_once(resident: bool) {
     smol::block_on(or(restored_child_failure_scenario(resident), async {
-        smol::Timer::after(TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("{FAILURE_REPORT_TIMEOUT}");
     }));
 }
@@ -492,7 +476,7 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
     let (session, child, turn) = smol::block_on(or(
         write_consumed_report(directory.path(), failure),
         async {
-            smol::Timer::after(TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{FAILURE_REPORT_TIMEOUT}");
         },
     ));
@@ -575,12 +559,10 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
                 let (progress, events) = flume::unbounded();
                 let (actor, start) =
                     activate(&manager, parent, &executions, &progress, failure).await;
+                let drained = actor.next_drain();
                 start.send(()).unwrap();
                 if consumed {
-                    actor
-                        .push_control(REPORT.into(), REPORT.into(), None)
-                        .unwrap();
-                    assert_eq!(events.recv_async().await.unwrap(), Progress::Controlled);
+                    drained.recv_async().await.unwrap();
                 } else {
                     wait_for_report(&journal, parent, &events).await;
                 }
@@ -616,7 +598,7 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
                 crash(manager, &events, true).await;
             },
             async {
-                smol::Timer::after(TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("{FAILURE_REPORT_TIMEOUT}");
             },
         ));
@@ -678,8 +660,7 @@ async fn complete_child(manager: &AgentManagerHandle, child: AgentId, turn: Turn
             resident.initialize = Some(Box::new(|input| {
                 Box::pin(async move {
                     input
-                        .actor
-                        .configure_restored_parent_delivery(true)
+                        .configure_parent_delivery(true)
                         .map_err(|error| ReactivationError::Initialization(error.to_string()))
                 })
             }));

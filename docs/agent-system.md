@@ -148,12 +148,12 @@ The actor API is exported from `makima-agent::actor` and re-exported from `makim
 ### Explicit turn admission
 
 ```rust
-let ticket = actor.admit_turn(input, event_sender, correlation)?;
+let ticket = actor.submit(input, event_sender, correlation, SubmitWhen::Queue.into())?;
 let turn_id = ticket.turn_id();
 let outcome = ticket.wait().await;
 ```
 
-`admit_turn` allocates a `TurnId` and ticket immediately, then places the work at the back of the actor's single FIFO. Admission and permanent closure linearize under the actor state lock. Every successful explicit admission is terminalized even when it is removed, cleared, cancelled before execution, or drained by close/shutdown.
+`SubmitWhen::Queue` allocates a `TurnId` and ticket immediately, then places the work at the back of the actor's single FIFO. Admission and permanent closure linearize under the actor state lock. Every successful explicit admission is terminalized even when it is removed, cleared, cancelled before execution, or drained by close/shutdown.
 
 Outcomes remain queryable with `outcome(turn_id)`. `wait_outcome(turn_id)` either observes the retained result or waits on the already-registered ticket without a lookup/finalization race. A late waiter returns the retained result.
 
@@ -165,7 +165,7 @@ TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, a
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 
-`admit_turn` queues a distinct turn. Idle-only admission rejects a busy actor. Controls and compact requests use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
+`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 
@@ -173,10 +173,9 @@ If the profile enables input hold and user input is pending after a failed turn 
 
 ### Backend contract
 
-`ActorBackend` has three methods:
+`ActorBackend` has two methods:
 
 - `run_turn`: execute an admitted turn against actor-owned history.
-- `run_control`: execute a standalone control with no turn identity.
 - `run_compact`: compact history with no turn identity.
 
 A turn backend returns `BackendResult::EnteredRun(outcome)` only after `Agent::run` has already attempted terminal event delivery. The actor retains that outcome but must not emit it again. A failed terminal journal flush turns that outcome into a failure that keeps the turn's usage and cost. If setup fails before entering `Agent::run`, the backend reports `SetupFailed`, optionally with its specific failure; the actor synthesizes and delivers the sole failed outcome, and the turn has no history.
@@ -378,20 +377,20 @@ Live execution resources, pending permission prompts, shell processes, and plugi
 | Manager public projections | `makima-agent/src/manager/types.rs` |
 | Work capacity and graph transitions | `makima-agent/src/manager/work.rs` |
 | Session journal and durable state fold | `makima-agent/src/journal.rs`, `makima-storage/src/session_state.rs` |
-| Session pipeline and restart continuation | `makima-agent/src/session/open.rs`, `makima-agent/src/session_recovery.rs` |
+| Session pipeline and restart continuation | `makima-agent/src/session/open.rs`, `makima-agent/src/session/recovery.rs` |
 | Plugin state and recorded instructions | `makima-agent/src/state.rs`, `makima-lua/src/api/state.rs`, `makima-agent/src/context.rs` |
 | Per-agent rewind and plan slots | `makima-agent/src/rewind.rs`, `makima-agent/src/plan_state.rs` |
 | Session format | `makima-storage/src/sessions.rs` |
-| Append-only writer and save receipts | `makima-agent/src/session_writer.rs`, `makima-agent/src/session_checkpoint.rs` |
+| Append-only writer and save receipts | `makima-agent/src/session/writer.rs`, `makima-agent/src/session/checkpoint.rs` |
 | Manager errors | `makima-agent/src/manager/manager_error.rs` |
 | TUI session setup and replacement | `makima-ui/src/event_loop.rs` |
 | Lua agent backend and API | `makima-lua/src/api/agent.rs`, `makima-lua/src/api/agent/handles/` |
 | Lua orchestration, targets and plugin authority | `makima-lua/src/orchestration.rs`, `makima-lua/src/orchestration/targets.rs` |
 | Prepared operations and durable commit | `makima-agent/src/actor/prepared.rs`, `makima-agent/src/actor/history_edit.rs` |
 | Publication state and session lock guard | `makima-storage/src/checkpoint.rs`, `makima-storage/src/session_lock.rs` |
-| Session coordinator | `makima-agent/src/session_coordinator.rs` |
+| Session coordinator | `makima-agent/src/session/coordinator.rs` |
 | Shared backend and frontend profiles | `makima-agent/src/headless.rs` |
-| Lua turn-scoped authority | `makima-lua/src/runtime.rs`, `makima-lua/src/api/util/ctx.rs` |
+| Lua turn-scoped authority | `makima-lua/src/runtime/task.rs`, `makima-lua/src/api/util/ctx.rs` |
 | Configured graph limits | `makima-config/src/lib.rs` |
 
 For the non-negotiable maintenance rules derived from this design, read [Agent invariants](agent-invariants.md).

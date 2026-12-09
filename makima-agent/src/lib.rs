@@ -2,24 +2,24 @@
 
 pub mod actor;
 pub mod agent;
-pub mod call_scope;
+pub mod calls;
 pub mod cancel;
-pub mod child_guard;
-pub use child_guard::ChildGuard;
 pub mod headless;
 pub mod journal;
-pub mod mailbox;
+pub mod login;
 pub mod manager;
 pub mod mcp;
+pub mod paths;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
 pub use mcp::protocol::PromptRole;
+pub mod model_tiers;
 pub mod modes;
 pub use actor::{
     ActorBackend, ActorError, ActorEvent, ActorLifecycle, ActorSnapshot, ActorStatus, ActorWork,
     AgentActorHandle, AgentContextSnapshot, BackendResult, CompactionHandle, CompactionStatus,
-    CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch, ControlWork, EffectiveAgentConfig,
-    HistoryChange, InterruptQueue, PendingQueueEntry, PendingSubmission, PreparedModel,
-    QueueProjection, SubmissionId, TranscriptRequest, TranscriptSnapshot, TurnAdmission,
+    CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch, EffectiveAgentConfig, HistoryChange,
+    InterruptQueue, PendingQueueEntry, PendingSubmission, QueueProjection, SubmissionId,
+    SubmissionPresentation, SubmitWhen, TranscriptRequest, TranscriptSnapshot, TurnAdmission,
     TurnAdmissionOptions, TurnContext, TurnOrigin, TurnOutput, TurnProvenance, TurnResult,
     TurnTicket, WorkKind,
 };
@@ -30,20 +30,20 @@ pub use agent::{
     USER_TOOL_INTERRUPTION, close_dangling_tool_calls, end_conversation_detached,
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
-pub use call_scope::{CallGuard, CallHome, CallScope, MoveError, MovedBy};
+pub use calls::{
+    BackgroundCallInfo, BackgroundMoveError, CallGuard, CallHome, CallScope, ChildGuard,
+    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox,
+};
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,
     SessionCancellation,
-};
-pub use mailbox::{
-    BackgroundCallInfo, BackgroundMoveError, MailboxError, PreparedSessionMailbox, SessionMailbox,
 };
 pub use makima_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
 pub use manager::{
     AgentLimits, AgentManagerHandle, AgentMetadata, AgentNodeSnapshot, AgentReactivator, AgentRef,
     CurrentManagedTurn, GraphEvents, GraphLifecycle, ManagedPromptWait, ManagerError,
-    PromptWaitError, ShutdownReport, SubmitError, SubmitOptions, SubmitWhen, TurnPermitLease,
-    WakeError, WeakAgentManagerHandle,
+    PromptWaitError, ShutdownReport, SubmitError, SubmitOptions, TurnPermitLease, WakeError,
+    WeakAgentManagerHandle,
 };
 pub use mcp::{
     McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSnapshot, McpSnapshotReader,
@@ -52,19 +52,11 @@ pub use modes::{ModeDef, ModeDefSpec, ModeError, ModeId, ModeRegistry};
 pub mod command;
 pub mod config_change;
 pub mod context;
-#[cfg(test)]
-mod context_journal_tests;
 pub mod diff;
 pub mod permissions;
 pub mod plan_state;
 pub mod prompt;
 pub mod session;
-pub mod session_checkpoint;
-pub mod session_coordinator;
-pub mod session_defaults;
-pub mod session_options;
-pub mod session_recovery;
-pub mod session_writer;
 pub mod state;
 pub use state::{
     RawStateSnapshot, StateAccess, StateChangeEvent, StateChangeReason, StateEdit, StateError,
@@ -77,6 +69,7 @@ pub mod template;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tools;
+pub mod turn_result;
 pub use tools::ToolFilter;
 pub mod types;
 
@@ -85,11 +78,11 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
+use makima_domain::id::MakimaId;
 pub use makima_domain::{POST_LEVELS, Post, PostLevel};
 pub use makima_providers::AgentError;
 use makima_providers::Message;
 pub use makima_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
-use makima_storage::id::MakimaId;
 use serde::{Deserialize, Serialize};
 pub use types::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, BufferSnapshot, DoneReason, Envelope,

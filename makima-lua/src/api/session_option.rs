@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     SessionCoordinatorError, SessionOptionCatalog, settable_builtin_definitions,
 };
-use makima_agent::session_options::{
+use makima_agent::session::options::{
     SessionOptionCategory, SessionOptionDefinition, SessionOptionError, SessionOptionOwner,
     SessionOptionState, SessionOptionValue,
 };
@@ -437,17 +437,6 @@ pub(crate) fn activate_pending(lua: &Lua, pending: &PendingSessionOptions) {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn commit_pending(
-    lua: &Lua,
-    catalog: &SessionOptionCatalog,
-    pending: &PendingSessionOptions,
-) -> Result<(), String> {
-    commit_catalog(lua, catalog, pending).await?;
-    activate_pending(lua, pending);
-    Ok(())
-}
-
 pub(crate) async fn restore(
     catalog: &SessionOptionCatalog,
     plugin: &str,
@@ -489,15 +478,25 @@ pub(crate) async fn unload(
 mod tests {
 
     use makima_agent::SessionMailbox;
-    use makima_agent::session_coordinator::{
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_domain::id::MakimaId;
     use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
-    use makima_storage::id::MakimaId;
     use test_case::test_case;
 
     use super::*;
+
+    async fn commit_pending(
+        lua: &Lua,
+        catalog: &SessionOptionCatalog,
+        pending: &PendingSessionOptions,
+    ) -> Result<(), String> {
+        commit_catalog(lua, catalog, pending).await?;
+        activate_pending(lua, pending);
+        Ok(())
+    }
 
     fn coordinator(id: MakimaId, catalog: &SessionOptionCatalog) -> SessionCoordinatorHandle {
         let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = ClaimingWriter::accept_all();

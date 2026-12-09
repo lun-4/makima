@@ -1,24 +1,27 @@
+use makima_agent::SubmitWhen;
+use makima_agent::actor::ActorCheckpoint;
 use makima_agent::test_util::poll_until;
 mod common;
 
 use common::{RestartHost, TestSession};
+use makima_agent::agent::{CANCEL_MARKER, RESTART_TOOL_INTERRUPTION};
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
     ActorLifecycle, AgentEvent, AgentId, AgentInput, TurnAdmissionOptions, TurnCancellationReason,
     TurnId, TurnOutcome, actor::ActorStatus,
 };
+use makima_domain::id::SessionRef;
 use makima_lua::test_support::{InMemoryFs, run_command};
+use makima_lua::test_support::{bounded, bounded_at};
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
     RequestOptions, Role, StreamResponse,
     provider::{BoxFuture, Provider},
 };
 use makima_storage::{
-    StateDir,
-    id::SessionRef,
-    session_state::{
-        StateChange, StoredCancellationReason, StoredDoneReason, StoredTurnOrigin, StoredTurnStatus,
-    },
+    StateDir, session_state::StateChange, session_state::StoredCancellationReason,
+    session_state::StoredDoneReason, session_state::StoredTurnOrigin,
+    session_state::StoredTurnStatus,
 };
 use serde_json::{Value, json};
 use std::{
@@ -54,8 +57,6 @@ const NON_RESUMABLE_ENTERED: &str = "non_resumable_entered";
 const COMPLETED_NON_RESUMABLE: &str = "restart_completed_non_resumable";
 const COMPLETED_NON_RESUMABLE_ENTERED: &str = "completed_non_resumable_entered";
 const COMPLETED_OUTPUT: &str = "  completed sibling\nsecond line: \"verbatim\"  \n";
-const RESTART_RESULT: &str = "This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.";
-const CANCEL_MARKER: &str = "[Cancelled by user]";
 const TASK_PARENT: &str = "parent waiting for disk-backed task";
 const TASK_CHILD: &str = "child awaited across crash";
 const TASK_SOURCE: &str = include_str!("../../plugins/task/init.lua");
@@ -256,7 +257,7 @@ fn command(host: &RestartHost, action: &str) {
         Some(host.root.clone()),
     );
     assert_eq!(
-        smol::block_on(common::bounded_at(
+        smol::block_on(bounded_at(
             &format!("command {action}"),
             finished.recv_async()
         ))
@@ -276,7 +277,7 @@ fn ids(host: &RestartHost) -> Value {
 }
 
 fn request(requests: &flume::Receiver<Request>, stage: &str) -> Request {
-    smol::block_on(common::bounded_at(stage, requests.recv_async())).unwrap()
+    smol::block_on(bounded_at(stage, requests.recv_async())).unwrap()
 }
 
 fn restored_request(
@@ -525,10 +526,11 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
     let child: AgentId = ids(&host)["parent"].as_str().unwrap().parse().unwrap();
     let actor = host.manager.actor(child).unwrap();
     let ticket = actor
-        .admit_turn(
+        .submit(
             AgentInput::new(RUNNING.into(), Vec::new()),
             None,
             RUNNING.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let parked = request(&requests, "initial child request");
@@ -592,10 +594,10 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
             .turn_ticket(turn)
             .unwrap();
         resumed.reply.send(common::canned_reply(REPLY)).unwrap();
-        let outcome = smol::block_on(common::bounded_at("resumed child ticket", ticket.wait()));
+        let outcome = smol::block_on(bounded_at("resumed child ticket", ticket.wait()));
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
     }
-    smol::block_on(common::bounded_at(
+    smol::block_on(bounded_at(
         "settle reopened graph",
         host.manager.wait_settled(),
     ));
@@ -655,14 +657,14 @@ fn child_with_only_a_queued_compact_wakes_after_crash() {
     let resumed = restored_request(&host, &requests, "compact-only child wake after crash");
     assert!(contains(&resumed, COMPACT_INSTRUCTIONS));
     resumed.reply.send(common::canned_reply(REPLY)).unwrap();
-    smol::block_on(common::bounded_at(
+    smol::block_on(bounded_at(
         "restored compaction settles",
         poll_until(RESTORED_REQUEST_TIMEOUT, || {
             (queued_compacts(&host) == 0).then_some(())
         }),
     ))
     .unwrap();
-    smol::block_on(common::bounded_at(
+    smol::block_on(bounded_at(
         "settle reopened graph",
         host.manager.wait_settled(),
     ));
@@ -722,7 +724,7 @@ fn child_with_only_held_input_wakes_and_cancels_after_crash() {
         })
         .unwrap();
     let host = host.crash_restart_host(tmp.path());
-    let actor = smol::block_on(common::bounded_at(
+    let actor = smol::block_on(bounded_at(
         "held-only child wake after crash",
         poll_until(RESTORED_REQUEST_TIMEOUT, || host.manager.actor(child).ok()),
     ))
@@ -733,13 +735,13 @@ fn child_with_only_held_input_wakes_and_cancels_after_crash() {
         .cancel_turn(child, turn, TurnCancellationReason::User)
         .unwrap();
     assert!(matches!(
-        smol::block_on(common::bounded_at("held turn cancellation", ticket.wait())),
+        smol::block_on(bounded_at("held turn cancellation", ticket.wait())),
         TurnOutcome::Cancelled {
             reason: TurnCancellationReason::User,
             ..
         }
     ));
-    smol::block_on(common::bounded_at(
+    smol::block_on(bounded_at(
         "settle reopened graph",
         host.manager.wait_settled(),
     ));
@@ -904,7 +906,7 @@ register({{
         .unwrap_or_else(|| panic!("tool handler did not write {}", marker.display()));
     }
     if graceful {
-        let done = smol::block_on(common::bounded_at("completed sibling tool event", async {
+        let done = smol::block_on(bounded_at("completed sibling tool event", async {
             loop {
                 let envelope = host.events.recv_async().await.unwrap();
                 if let AgentEvent::ToolDone(done) = envelope.event
@@ -937,7 +939,7 @@ register({{
             },
         ));
         assert!(report.timed_out.is_empty(), "{report:?}");
-        smol::block_on(common::bounded_at(
+        smol::block_on(bounded_at(
             "flush suspended journal",
             host.manager.journal().flush(),
         ))
@@ -1034,7 +1036,7 @@ register({{
             siblings,
             &[
                 (COMPLETED_NON_RESUMABLE, COMPLETED_OUTPUT, false),
-                (NON_RESUMABLE, RESTART_RESULT, true),
+                (NON_RESUMABLE, RESTART_TOOL_INTERRUPTION, true),
             ]
         );
     } else {
@@ -1193,7 +1195,7 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
         .turn_ticket(turn)
         .unwrap();
     assert!(matches!(
-        smol::block_on(common::bounded(ticket.wait())),
+        smol::block_on(bounded(ticket.wait())),
         TurnOutcome::Completed { .. }
     ));
 }
@@ -1246,7 +1248,7 @@ fn start_command(host: &RestartHost, action: &str) -> flume::Receiver<Result<(),
 
 fn finish_command(finished: flume::Receiver<Result<(), String>>, action: &str) {
     assert_eq!(
-        smol::block_on(common::bounded_at(action, finished.recv_async())).unwrap(),
+        smol::block_on(bounded_at(action, finished.recv_async())).unwrap(),
         Ok(())
     );
 }
@@ -1261,17 +1263,18 @@ fn measured_turn(
         .manager
         .actor(child)
         .unwrap()
-        .admit_turn(
+        .submit(
             AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),
             None,
             MEASURED_PROMPT.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     request(requests, "measured turn")
         .reply
         .send(reply)
         .unwrap();
-    smol::block_on(common::bounded_at("measured turn", ticket.wait()))
+    smol::block_on(bounded_at("measured turn", ticket.wait()))
 }
 
 /// Whether the journal holds a terminal record for {turn}.
@@ -1373,12 +1376,15 @@ fn crash_before_settlement_compacts_before_first_request() {
     let tmp = tempfile::tempdir().unwrap();
     let (host, requests, child) = open_checkpoint_host(tmp.path());
     let actor = host.manager.actor(child).unwrap();
-    let (retired, release) = actor.pause_after_next_finalization_retire();
+    let (retired, release) = actor
+        .checkpoints()
+        .pause(ActorCheckpoint::AfterFinalizationRetire);
     let ticket = actor
-        .admit_turn(
+        .submit(
             AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),
             None,
             MEASURED_PROMPT.into(),
+            SubmitWhen::Queue.into(),
         )
         .unwrap();
     let oversized = format!("{OVERSIZED_MARKER} {}", "x".repeat(OVERSIZED_CHARS));
@@ -1408,7 +1414,7 @@ fn crash_before_settlement_compacts_before_first_request() {
         .turn_ticket(ticket.turn_id())
         .unwrap();
     assert!(matches!(
-        smol::block_on(common::bounded(restored.wait())),
+        smol::block_on(bounded(restored.wait())),
         TurnOutcome::Completed { .. }
     ));
     assert!(has_terminal(

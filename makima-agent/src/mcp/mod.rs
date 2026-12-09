@@ -21,6 +21,7 @@ pub mod http;
 pub mod oauth;
 pub mod protocol;
 pub mod stdio;
+mod tool_search;
 pub mod transport;
 
 use makima_domain::LockExt;
@@ -28,7 +29,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -50,6 +51,10 @@ use self::config::{
 use self::error::McpError;
 use self::http::HttpTransport;
 use self::stdio::StdioTransport;
+#[cfg(test)]
+pub(crate) use self::tool_search::SEARCH_EMPTY_QUERY;
+pub use self::tool_search::TOOL_SEARCH_TOOL_NAME;
+use self::tool_search::{SearchQuery, render_results, split_loads, tool_search_definition};
 use self::transport::McpTransport;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
@@ -57,24 +62,10 @@ use crate::tools::schema::sanitize_tool_input_schema;
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
-pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
 /// Below this many deferrable tools, a search round-trip plus its
 /// prompt-cache miss cost more than a handful of upfront definitions.
 /// Overridden by `defer_tools` in mcp.toml.
 const DEFAULT_DEFER_TOOLS: usize = 10;
-/// Loads per search are capped so one broad query can't flood the context.
-const MAX_SEARCH_LOADS: usize = 5;
-const NAME_HIT_SCORE: usize = 2;
-const DESCRIPTION_HIT_SCORE: usize = 1;
-/// Overflow names shown to the model so it can re-search by exact name.
-const MAX_OVERFLOW_NAMES: usize = 20;
-const SEARCH_NO_MATCH: &str = "No deferred MCP tools matched";
-const SEARCH_OVERFLOW_PREFIX: &str = "Also matched but not loaded: ";
-/// A nested search loads nothing, so it must not promise a next request that
-/// carries the matches.
-const SEARCH_HEADER_MODEL: (&str, &str) = ("Loaded", ", callable from your next message:");
-const SEARCH_HEADER_NESTED: (&str, &str) = ("Matched", ", callable here by name:");
-pub(crate) const SEARCH_EMPTY_QUERY: &str = "query must not be empty";
 
 /// Convert internal qualified name (`server.tool`) to wire format (`server__tool`)
 /// for LLM provider APIs that reject dots in tool names.
@@ -182,7 +173,7 @@ impl ServerEntry {
                 true
             })
             .map(|info| McpToolDef {
-                qualified_name: intern(format!("{}{SEPARATOR}{}", self.name, info.name)),
+                qualified_name: Arc::from(format!("{}{SEPARATOR}{}", self.name, info.name)),
                 raw_name: info.name,
                 description: info.description,
                 input_schema: info.input_schema,
@@ -560,17 +551,10 @@ impl McpSession {
         query: &str,
         origin: CallOrigin,
     ) -> Result<String, String> {
-        let q = query.trim().to_lowercase();
-        let tokens: Vec<&str> = q
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.is_empty() {
-            return Err(SEARCH_EMPTY_QUERY.into());
-        }
-        let idx = &state.index;
+        let query = SearchQuery::parse(query)?;
         let current_tools = current.map(|state| &state.index.tools);
-        let mut matches: Vec<(bool, usize, &ToolDescriptor)> = idx
+        let candidates = state
+            .index
             .descriptors
             .iter()
             .filter(|d| !d.always_load)
@@ -587,78 +571,23 @@ impl McpSession {
                             })
                     })
                 })
-            })
-            .filter_map(|d| {
-                let name = d.wire_name().to_lowercase();
-                let haystack = build_haystack(&d.definition);
-                // The catalog shows bare tool names, so exact match must
-                // accept both `server__tool` and `tool`.
-                let exact = name == q
-                    || d.qualified_name
-                        .split_once(SEPARATOR)
-                        .is_some_and(|(_, raw)| raw.eq_ignore_ascii_case(&q));
-                let score: usize = tokens
-                    .iter()
-                    .map(|t| {
-                        if name.contains(t) {
-                            NAME_HIT_SCORE
-                        } else if haystack.contains(t) {
-                            DESCRIPTION_HIT_SCORE
-                        } else {
-                            0
-                        }
-                    })
-                    .sum();
-                (exact || score > 0).then_some((exact, score, d))
-            })
-            .collect();
-        matches.sort_by(|a, b| {
-            (b.0, b.1)
-                .cmp(&(a.0, a.1))
-                .then_with(|| a.2.wire_name().cmp(b.2.wire_name()))
-        });
-        let (hits, overflow) = matches.split_at(matches.len().min(MAX_SEARCH_LOADS));
+            });
+        let matches = query.rank(candidates);
+        let (hits, overflow) = split_loads(&matches);
         if origin.is_model() {
             let mut loaded = self.lock_loaded();
-            for (_, _, d) in hits {
-                loaded.insert(Arc::clone(&d.qualified_name));
+            for hit in hits {
+                loaded.insert(Arc::clone(&hit.descriptor.qualified_name));
             }
         }
         info!(
-            query = %q,
+            query = %query.text,
             hits = hits.len(),
             overflow = overflow.len(),
             origin = ?origin,
             "MCP tool search"
         );
-        if hits.is_empty() {
-            return Ok(format!(
-                "{SEARCH_NO_MATCH} '{query}'. Try other keywords or an exact name from the catalog."
-            ));
-        }
-        let plural = if hits.len() == 1 { "tool" } else { "tools" };
-        let (verb, tail) = if origin.is_model() {
-            SEARCH_HEADER_MODEL
-        } else {
-            SEARCH_HEADER_NESTED
-        };
-        let mut out = format!("{verb} {} {plural}{tail}", hits.len());
-        for (_, _, d) in hits {
-            out.push_str(&format!("\n- `{}`", d.wire_name()));
-        }
-        if !overflow.is_empty() {
-            let shown = overflow.len().min(MAX_OVERFLOW_NAMES);
-            let names: Vec<String> = overflow[..shown]
-                .iter()
-                .map(|(_, _, d)| format!("`{}`", d.wire_name()))
-                .collect();
-            out.push_str(&format!("\n{SEARCH_OVERFLOW_PREFIX}{}", names.join(", ")));
-            if overflow.len() > shown {
-                out.push_str(&format!(" and {} more", overflow.len() - shown));
-            }
-            out.push_str(". Search an exact tool name to load it.");
-        }
-        Ok(out)
+        Ok(render_results(query.raw, hits, overflow, origin))
     }
 
     /// Every published tool's wire name, deferred ones included. Whoever
@@ -836,16 +765,6 @@ impl McpHandle {
         self.published.load().index.tools.contains_key(name)
     }
 
-    pub fn interned_name(&self, name: &str) -> Arc<str> {
-        self.published
-            .load()
-            .index
-            .tools
-            .get_key_value(name)
-            .map(|(k, _)| Arc::clone(k))
-            .unwrap_or_else(|| Arc::from(UNKNOWN_MCP))
-    }
-
     /// Where wire names (`server__tool`, what providers send) and internal names
     /// (`server.tool`, what the index holds) meet. Returns the interned qualified
     /// name every other MCP entry point takes, or `None` when no server publishes
@@ -973,43 +892,14 @@ async fn start_inner(
     (start_with_config_inner(config, commands), config_errors)
 }
 
-/// `start` for callers with no frame to protect, who want the tools up front.
-pub async fn start_connected(
-    cwd: &Path,
-    project_config: ProjectConfig,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    let (handle, config_errors) = start(cwd, project_config).await;
-    if let Some(handle) = &handle {
-        handle.ready().await;
-    }
-    (handle, config_errors)
-}
-
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
 /// runtime server can never swap out the credentials the user configured or
 /// revive one they disabled.
-pub async fn start_with_extra(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    extra: Vec<(String, RawTransport)>,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_with_extra_inner(cwd, project_config, extra, None).await
-}
-
 pub async fn start_with_extra_and_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     extra: Vec<(String, RawTransport)>,
     registry: CommandRegistry,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_with_extra_inner(cwd, project_config, extra, Some(registry)).await
-}
-
-async fn start_with_extra_inner(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    extra: Vec<(String, RawTransport)>,
-    commands: Option<CommandRegistry>,
 ) -> (Option<McpHandle>, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
@@ -1024,7 +914,10 @@ async fn start_with_extra_inner(
             }
         }
     }
-    (start_with_config_inner(config, commands), config_errors)
+    (
+        start_with_config_inner(config, Some(registry)),
+        config_errors,
+    )
 }
 
 pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
@@ -1781,64 +1674,6 @@ pub(crate) fn tool_names(tools: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn build_haystack(definition: &Value) -> String {
-    let mut hay = definition["description"]
-        .as_str()
-        .unwrap_or_default()
-        .to_lowercase();
-    if let Some(props) = definition["input_schema"]["properties"].as_object() {
-        for key in props.keys() {
-            hay.push(' ');
-            hay.push_str(&key.to_lowercase());
-        }
-    }
-    hay
-}
-
-fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
-    // Grouping by server drops the repeated `server__` prefix, a few
-    // tokens per tool. Descriptors arrive grouped because entries are
-    // sorted and published per server.
-    let mut catalog = String::new();
-    let mut current_server = "";
-    for d in deferred {
-        let (server, raw) = d
-            .qualified_name
-            .split_once(SEPARATOR)
-            .unwrap_or((UNKNOWN_MCP, &d.qualified_name));
-        if server == current_server {
-            catalog.push_str(", ");
-        } else {
-            if !catalog.is_empty() {
-                catalog.push('\n');
-            }
-            catalog.push_str(server);
-            catalog.push_str(": ");
-            current_server = server;
-        }
-        catalog.push_str(raw);
-    }
-    json!({
-        "name": TOOL_SEARCH_TOOL_NAME,
-        "description": format!(
-            "Search and load deferred MCP tools; they are not callable until \
-             loaded, from your next message on. Keywords match tool names, \
-             descriptions, and parameter names; an exact tool name always wins.\n\
-             Deferred tools:\n{catalog}"
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Keywords or an exact tool name from the catalog"
-                }
-            },
-            "required": ["query"]
-        }
-    })
-}
-
 fn transport_url(transport: &Transport) -> Option<String> {
     match transport {
         Transport::Http { url, .. } => Some(url.clone()),
@@ -1874,959 +1709,5 @@ pub fn kill_process_groups(pids: &[u32]) {
 #[cfg(not(unix))]
 pub fn kill_process_groups(_pids: &[u32]) {}
 
-/// Dedup cache for qualified MCP tool names. The set is bounded (finite per session)
-/// and `Arc<str>` means entries get freed when the cache drops, unlike the old `Box::leak`.
-fn intern(name: String) -> Arc<str> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<str>>>> = OnceLock::new();
-    let mut map = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock_unpoisoned();
-    if let Some(existing) = map.get(&name) {
-        return Arc::clone(existing);
-    }
-    let arc: Arc<str> = Arc::from(name.as_str());
-    map.insert(name, Arc::clone(&arc));
-    arc
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use async_lock::Mutex as AsyncMutex;
-    use config::{RawServerConfig, RawStdioFields, RawTransport};
-    use makima_providers::Role;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    #[cfg(unix)]
-    use std::time::Instant;
-    use test_case::test_case;
-
-    const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-
-    #[test]
-    fn prompt_binding_rejects_replacement_before_transport_call() {
-        let session = test_support::stub_session(&[]);
-        let identity = Arc::new(());
-        let transport: Arc<dyn McpTransport> = FakeTransport::new();
-        let prompt = || PromptRef {
-            raw_name: "example".into(),
-            transport: Arc::clone(&transport),
-            identity: Arc::clone(&identity),
-        };
-        let mut first = McpPublishedState::default();
-        first.index.prompts.insert("stub.example".into(), prompt());
-        session.handle.published.store(Arc::new(first));
-        let binding = session.prompt_binding("stub.example").unwrap();
-        let mut replacement = McpPublishedState::default();
-        replacement.index.prompts.insert(
-            "stub.example".into(),
-            PromptRef {
-                raw_name: "example".into(),
-                transport,
-                identity: Arc::new(()),
-            },
-        );
-        session.handle.published.store(Arc::new(replacement));
-        assert!(!session.prompt_is_current(&binding));
-        let result = smol::block_on(session.get_bound_prompt(&binding, &HashMap::new()));
-        assert!(matches!(result, Err(McpError::UnknownPrompt { .. })));
-    }
-
-    #[test]
-    fn bound_search_survives_unrelated_publication_change() {
-        let session = test_support::stub_session(&[("stub.pinned", "pinned capability")]);
-        let published = session.published_binding();
-        let pinned = published.state.index.tools.get("stub.pinned").unwrap();
-        let mut replacement = McpPublishedState::default();
-        replacement.index.tools.insert(
-            Arc::from("stub.pinned"),
-            ToolRef {
-                raw_name: pinned.raw_name.clone(),
-                transport: Arc::clone(&pinned.transport),
-            },
-        );
-        replacement.index.tools.insert(
-            Arc::from("other.unrelated"),
-            ToolRef {
-                raw_name: "unrelated".into(),
-                transport: Arc::clone(&pinned.transport),
-            },
-        );
-        replacement.index.descriptors = Arc::from([
-            ToolDescriptor {
-                qualified_name: Arc::from("stub.pinned"),
-                always_load: false,
-                definition: json!({"name": "stub__pinned", "description": "pinned capability"}),
-            },
-            ToolDescriptor {
-                qualified_name: Arc::from("other.unrelated"),
-                always_load: false,
-                definition: json!({"name": "other__unrelated", "description": "unrelated"}),
-            },
-        ]);
-        session.handle.published.store(Arc::new(replacement));
-
-        assert!(session.published_is_current(&published));
-        let result = session
-            .search_bound_tools(&published, "pinned", CallOrigin::Model)
-            .unwrap();
-        assert!(result.contains("stub__pinned"), "got: {result}");
-        assert!(!result.contains("other__unrelated"), "got: {result}");
-
-        let mut replaced = McpPublishedState::default();
-        replaced.index.tools.insert(
-            Arc::from("stub.pinned"),
-            ToolRef {
-                raw_name: "pinned".into(),
-                transport: FakeTransport::new(),
-            },
-        );
-        replaced.index.descriptors = Arc::from([ToolDescriptor {
-            qualified_name: Arc::from("stub.pinned"),
-            always_load: false,
-            definition: json!({"name": "stub__pinned", "description": "pinned capability"}),
-        }]);
-        session.handle.published.store(Arc::new(replaced));
-        let result = session
-            .search_bound_tools(&published, "pinned", CallOrigin::Model)
-            .unwrap();
-        assert!(result.contains(SEARCH_NO_MATCH), "got: {result}");
-    }
-
-    #[test]
-    fn tool_binding_survives_unrelated_server_publication() {
-        smol::block_on(async {
-            let transport = FakeTransport::new();
-            let (mut inner, session) = setup(vec![fake_entry("pinned", transport.clone())]);
-            let published = session.published_binding();
-            let binding = session
-                .tool_bindings(&published)
-                .into_iter()
-                .find(|binding| binding.qualified_name().as_ref() == "pinned.tool")
-                .unwrap();
-
-            inner
-                .entries
-                .push(fake_entry("unrelated", FakeTransport::new()));
-            inner.generation += 1;
-            publish(&inner, &session.handle.published);
-
-            assert!(session.binding_is_current(&binding));
-            assert_eq!(
-                session.call_bound_tool(&binding, &json!({})).await.unwrap(),
-                "ok"
-            );
-        });
-    }
-
-    #[test_case(false ; "removed")]
-    #[test_case(true ; "replaced")]
-    fn published_binding_does_not_rebind(replace: bool) {
-        let session = test_support::stub_session(&[("stub.pinned", "original")]);
-        let published = session.published_binding();
-        let binding = session.tool_bindings(&published).pop().unwrap();
-        assert!(session.binding_is_current(&binding));
-        assert!(session.published_is_current(&published));
-        let replacement = if replace {
-            test_support::stub_session(&[("stub.pinned", "replacement")])
-        } else {
-            test_support::stub_session(&[])
-        };
-        session
-            .handle
-            .published
-            .store(replacement.handle.published.load_full());
-        assert!(!session.binding_is_current(&binding));
-        assert!(session.published_is_current(&published));
-    }
-
-    const MISSING_PROGRAM: &str = "/nonexistent/definitely-not-here";
-
-    fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
-        RawServerConfig {
-            enabled: true,
-            timeout: DEFAULT_TIMEOUT_MS,
-            always_load: false,
-            transport: RawTransport::Stdio(RawStdioFields {
-                command: cmd.iter().map(|s| s.to_string()).collect(),
-                environment: HashMap::new(),
-            }),
-        }
-    }
-
-    fn make_config(entries: Vec<(&str, RawServerConfig)>) -> McpConfig {
-        let mut mcp = HashMap::new();
-        let mut origins = HashMap::new();
-        for (name, cfg) in entries {
-            origins.insert(name.to_string(), PathBuf::from("/test/config.toml"));
-            mcp.insert(name.to_string(), cfg);
-        }
-        McpConfig {
-            mcp,
-            origins,
-            ..Default::default()
-        }
-    }
-
-    const TOOL_NAME: &str = "srv.tool";
-    const WIRE_TOOL_NAME: &str = "srv__tool";
-
-    /// Counts shutdowns, signals on `call_entered` the moment a `tools/call` begins, and holds
-    /// the call inside `call_gate` until tests release it. That way tests can meet an in-flight
-    /// RPC at a known point without polling.
-    struct FakeTransport {
-        name: Arc<str>,
-        shutdowns: AtomicUsize,
-        call_entered: flume::Sender<()>,
-        call_entered_rx: flume::Receiver<()>,
-        call_gate: AsyncMutex<()>,
-    }
-
-    impl FakeTransport {
-        fn new() -> Arc<Self> {
-            let (call_entered, call_entered_rx) = flume::bounded(1);
-            Arc::new(Self {
-                name: Arc::from("fake"),
-                shutdowns: AtomicUsize::new(0),
-                call_entered,
-                call_entered_rx,
-                call_gate: AsyncMutex::new(()),
-            })
-        }
-
-        fn shutdowns(&self) -> usize {
-            self.shutdowns.load(Ordering::SeqCst)
-        }
-    }
-
-    impl McpTransport for FakeTransport {
-        fn send_request<'a>(
-            &'a self,
-            method: &'a str,
-            _params: Option<Value>,
-        ) -> transport::BoxFuture<'a, Result<Value, McpError>> {
-            Box::pin(async move {
-                if method == "tools/call" {
-                    let _ = self.call_entered.try_send(());
-                    let _g = self.call_gate.lock().await;
-                    Ok(json!({ "content": [{ "type": "text", "text": "ok" }] }))
-                } else {
-                    Ok(Value::Null)
-                }
-            })
-        }
-        fn send_notification<'a>(
-            &'a self,
-            _method: &'a str,
-            _params: Option<Value>,
-        ) -> transport::BoxFuture<'a, Result<(), McpError>> {
-            Box::pin(async move { Ok(()) })
-        }
-        fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
-            self.shutdowns.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {})
-        }
-        fn server_name(&self) -> &Arc<str> {
-            &self.name
-        }
-        fn transport_kind(&self) -> &'static str {
-            "fake"
-        }
-    }
-
-    fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
-        let qualified = intern(format!("{name}{SEPARATOR}tool"));
-        ServerEntry {
-            name: name.into(),
-            config: None,
-            transport_kind: "fake",
-            origin: PathBuf::new(),
-            status: McpServerStatus::Running,
-            transport: Some(transport),
-            tools: vec![McpToolDef {
-                qualified_name: qualified,
-                raw_name: "tool".into(),
-                description: String::new(),
-                input_schema: json!({}),
-            }],
-            prompts: Vec::new(),
-        }
-    }
-
-    fn bad_stdio_config(name: &str) -> ServerConfig {
-        ServerConfig {
-            name: name.into(),
-            timeout: Duration::from_secs(1),
-            always_load: false,
-            transport: Transport::Stdio {
-                program: MISSING_PROGRAM.into(),
-                args: vec![],
-                environment: HashMap::new(),
-            },
-        }
-    }
-
-    /// Build `inner`, publish it into fresh `ArcSwap`s, and return a live `McpSession` pointing
-    /// at the same state so tests can hit both the mutation and the read path.
-    fn setup(entries: Vec<ServerEntry>) -> (McpManagerInner, McpSession) {
-        setup_with_defer(entries, 0)
-    }
-
-    fn setup_with_defer(
-        entries: Vec<ServerEntry>,
-        defer_tools: usize,
-    ) -> (McpManagerInner, McpSession) {
-        let inner = McpManagerInner {
-            entries,
-            generation: 0,
-            command_context: None,
-            command_producer: None,
-        };
-        let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
-        publish(&inner, &published);
-        let handle = McpHandle {
-            cmd_tx: flume::unbounded().0,
-            published,
-            defer_tools,
-            ready_rx: flume::bounded(0).1,
-        };
-        (inner, McpSession::new(handle, &[]))
-    }
-
-    #[test]
-    fn parse_entries_sorts_servers_by_name() {
-        let config = make_config(vec![
-            ("zeta", stdio_raw(&["z"])),
-            ("alpha", stdio_raw(&["a"])),
-            ("mid", stdio_raw(&["m"])),
-        ]);
-        let inner = parse_entries(config, None, None);
-        let names: Vec<&str> = inner.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["alpha", "mid", "zeta"]);
-    }
-
-    fn always_load_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
-        let mut raw = stdio_raw(&["echo"]);
-        raw.always_load = true;
-        let mut entry = fake_entry(name, transport);
-        entry.config = Some(parse_server(name.into(), raw).unwrap());
-        entry
-    }
-
-    #[test]
-    fn extend_tools_skips_deferral_at_or_below_threshold() {
-        let (_inner, handle) = setup_with_defer(vec![fake_entry("srv", FakeTransport::new())], 1);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(tool_names(&tools), vec![WIRE_TOOL_NAME]);
-    }
-
-    #[test]
-    fn defer_threshold_ignores_always_load_tools() {
-        let (_inner, handle) = setup_with_defer(
-            vec![
-                always_load_entry("eager", FakeTransport::new()),
-                fake_entry("lazy", FakeTransport::new()),
-            ],
-            1,
-        );
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(tool_names(&tools), vec!["eager__tool", "lazy__tool"]);
-    }
-
-    #[test]
-    fn extend_tools_defers_behind_tool_search_by_default() {
-        let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(tool_names(&tools), vec![TOOL_SEARCH_TOOL_NAME]);
-        let catalog = tools[0]["description"].as_str().unwrap();
-        assert!(catalog.contains("srv: tool"), "catalog groups by server");
-        assert!(handle.has_tool(TOOL_NAME), "deferred tools stay callable");
-    }
-
-    #[test]
-    fn extend_tools_includes_always_load_server_upfront() {
-        let (_inner, handle) = setup(vec![
-            always_load_entry("eager", FakeTransport::new()),
-            fake_entry("lazy", FakeTransport::new()),
-        ]);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        let names = tool_names(&tools);
-        assert!(names.contains(&"eager__tool"));
-        assert!(names.contains(&TOOL_SEARCH_TOOL_NAME));
-        assert!(!names.contains(&"lazy__tool"));
-    }
-
-    #[test]
-    fn search_loads_tools_into_next_extend() {
-        let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        let result = handle.search_tools("TOOL", CallOrigin::Model).unwrap();
-        assert!(result.contains(WIRE_TOOL_NAME), "got: {result}");
-
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(tool_names(&tools), vec![WIRE_TOOL_NAME]);
-    }
-
-    #[test]
-    fn search_reports_no_match_without_loading() {
-        let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        let result = handle
-            .search_tools("nonexistent-capability", CallOrigin::Model)
-            .unwrap();
-        assert!(result.contains(SEARCH_NO_MATCH), "got: {result}");
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(tool_names(&tools), vec![TOOL_SEARCH_TOOL_NAME]);
-    }
-
-    #[test]
-    fn search_caps_loads_and_reports_overflow() {
-        let transport: Arc<dyn McpTransport> = FakeTransport::new();
-        let mut entry = fake_entry("srv", Arc::clone(&transport));
-        entry.tools = (0..MAX_SEARCH_LOADS + 2)
-            .map(|i| McpToolDef {
-                qualified_name: intern(format!("srv{SEPARATOR}tool-{i}")),
-                raw_name: format!("tool-{i}"),
-                description: String::new(),
-                input_schema: json!({}),
-            })
-            .collect();
-        let (_inner, handle) = setup(vec![entry]);
-
-        let result = handle.search_tools("tool", CallOrigin::Model).unwrap();
-        let expected = format!(
-            "{SEARCH_OVERFLOW_PREFIX}`srv__tool-{}`, `srv__tool-{}`",
-            MAX_SEARCH_LOADS,
-            MAX_SEARCH_LOADS + 1
-        );
-        assert!(
-            result.contains(&expected),
-            "overflow must list names: {result}"
-        );
-    }
-
-    #[test]
-    fn search_sorts_exact_name_ahead_of_score_ties() {
-        let prefix = "tool-";
-        let transport: Arc<dyn McpTransport> = FakeTransport::new();
-        let mut entry = fake_entry("srv", Arc::clone(&transport));
-        entry.tools = (0..MAX_SEARCH_LOADS + 1)
-            .map(|i| McpToolDef {
-                qualified_name: intern(format!("srv{SEPARATOR}{prefix}{i}")),
-                raw_name: format!("{prefix}{i}"),
-                description: "tool".into(),
-                input_schema: json!({}),
-            })
-            .collect();
-        let (_inner, handle) = setup(vec![entry]);
-        let last = format!("{prefix}{MAX_SEARCH_LOADS}");
-        let result = handle.search_tools(&last, CallOrigin::Model).unwrap();
-        let overflow = result
-            .lines()
-            .find(|l| l.starts_with(SEARCH_OVERFLOW_PREFIX))
-            .expect("must overflow");
-        assert!(
-            !overflow.contains(&last),
-            "exact match must not land in overflow: {result}"
-        );
-    }
-
-    #[test]
-    fn search_matches_across_name_and_description_tokens() {
-        let tools = vec![
-            tool_def("srv", "list_issues", "Find tickets", json!({})),
-            tool_def("srv", "create_issue", "Open a ticket", json!({})),
-        ];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        let result = handle.search_tools("issue", CallOrigin::Model).unwrap();
-        let pos = |name: &str| {
-            result
-                .find(name)
-                .unwrap_or_else(|| panic!("'{name}' not in result: {result}"))
-        };
-        assert!(
-            pos("srv__create_issue") < pos("srv__list_issues"),
-            "token in both name and description should outscore name alone: {result}"
-        );
-    }
-
-    #[test]
-    fn search_scores_tokens_in_description_when_name_doesnt_match() {
-        let tools = vec![tool_def(
-            "srv",
-            "create_pr",
-            "Open a pull request on the repository",
-            json!({}),
-        )];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        let result = handle
-            .search_tools("pull request", CallOrigin::Model)
-            .unwrap();
-        assert!(result.contains("srv__create_pr"), "got: {result}");
-    }
-
-    #[test]
-    fn search_matches_schema_properties() {
-        let schema = json!({"type": "object", "properties": {"labels": {"type": "array"}}});
-        let tools = vec![tool_def("srv", "update", "Update a thing", schema)];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        let result = handle.search_tools("labels", CallOrigin::Model).unwrap();
-        assert!(result.contains("srv__update"), "got: {result}");
-    }
-
-    fn entry_with_tools(name: &str, tools: Vec<McpToolDef>) -> ServerEntry {
-        let mut entry = fake_entry(name, FakeTransport::new());
-        entry.tools = tools;
-        entry
-    }
-
-    fn tool_def(server: &str, raw: &str, description: &str, schema: Value) -> McpToolDef {
-        McpToolDef {
-            qualified_name: intern(format!("{server}{SEPARATOR}{raw}")),
-            raw_name: raw.into(),
-            description: description.into(),
-            input_schema: schema,
-        }
-    }
-
-    #[test_case("srv__tool-" ; "wire_name")]
-    #[test_case("tool-" ; "bare_name_as_shown_in_catalog")]
-    fn search_exact_name_outranks_keyword_matches(prefix: &str) {
-        let tools = (0..MAX_SEARCH_LOADS + 1)
-            .map(|i| tool_def("srv", &format!("tool-{i}"), "", json!({})))
-            .collect();
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        // Alphabetical tie-break alone would leave the last tool in overflow.
-        let last = format!("{prefix}{MAX_SEARCH_LOADS}");
-        let result = handle.search_tools(&last, CallOrigin::Model).unwrap();
-        let overflow = result
-            .lines()
-            .find(|l| l.starts_with(SEARCH_OVERFLOW_PREFIX))
-            .expect("one match past the cap must overflow");
-        assert!(
-            result.contains(&format!("srv__tool-{MAX_SEARCH_LOADS}"))
-                && !overflow.contains(&format!("tool-{MAX_SEARCH_LOADS}")),
-            "exact name must be loaded, not overflowed: {result}"
-        );
-    }
-
-    #[test]
-    fn search_ranks_name_hits_above_description_hits() {
-        let tools = vec![
-            tool_def("srv", "add_comment", "Comment on an issue", json!({})),
-            tool_def("srv", "create_issue", "Open a ticket", json!({})),
-        ];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        let result = handle.search_tools("issue", CallOrigin::Model).unwrap();
-        let pos = |name: &str| {
-            result
-                .find(name)
-                .unwrap_or_else(|| panic!("{name} must match: {result}"))
-        };
-        assert!(
-            pos("srv__create_issue") < pos("srv__add_comment"),
-            "name hit must rank above description hit: {result}"
-        );
-    }
-
-    #[test]
-    fn search_multi_word_query_matches_any_keyword() {
-        let tools = vec![tool_def(
-            "srv",
-            "create_pr",
-            "Open a pull request",
-            json!({}),
-        )];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        let result = handle
-            .search_tools("pull request", CallOrigin::Model)
-            .unwrap();
-        assert!(result.contains("srv__create_pr"), "got: {result}");
-    }
-
-    #[test]
-    fn search_matches_schema_parameter_names() {
-        let schema = json!({"type": "object", "properties": {"labels": {"type": "array"}}});
-        let tools = vec![tool_def("srv", "update", "Update a thing", schema)];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-        let result = handle.search_tools("labels", CallOrigin::Model).unwrap();
-        assert!(result.contains("srv__update"), "got: {result}");
-    }
-
-    #[test]
-    fn extend_tools_never_duplicates_existing_names() {
-        let (_inner, handle) = setup(vec![always_load_entry("eager", FakeTransport::new())]);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        handle.extend_tools(&mut tools);
-        assert_eq!(tool_names(&tools), vec!["eager__tool"]);
-    }
-
-    #[test]
-    fn new_seeds_loads_only_from_wire_names_in_history() {
-        let (_inner, session) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        let tool_use = |name: &str| ContentBlock::tool_use("t", name, json!({}));
-        let history = vec![Message {
-            role: Role::Assistant,
-            content: vec![
-                tool_use(WIRE_TOOL_NAME),
-                tool_use("read"),
-                tool_use("gone__tool"),
-            ],
-            display_text: None,
-            ..Default::default()
-        }];
-        let restored = McpSession::new(session.handle.clone(), &history);
-        let mut tools = json!([]);
-        restored.extend_tools(&mut tools);
-        assert_eq!(
-            tool_names(&tools),
-            vec![WIRE_TOOL_NAME],
-            "only wire names still in the index may load"
-        );
-    }
-
-    #[test]
-    fn mid_session_loads_never_flip_remainder_into_context() {
-        let defs = vec![
-            tool_def("srv", "alpha", "", json!({})),
-            tool_def("srv", "beta", "", json!({})),
-            tool_def("srv", "gamma", "", json!({})),
-        ];
-        let (_inner, handle) = setup_with_defer(vec![entry_with_tools("srv", defs)], 2);
-        handle.mark_loaded("srv.alpha", CallOrigin::Model);
-        handle.mark_loaded("srv.beta", CallOrigin::Model);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        let names = tool_names(&tools);
-        assert!(names.contains(&"srv__alpha") && names.contains(&"srv__beta"));
-        assert!(
-            !names.contains(&"srv__gamma"),
-            "threshold must compare the full index, not the remaining deferred count: {names:?}"
-        );
-        let catalog = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == TOOL_SEARCH_TOOL_NAME)
-            .expect("tool_search must stay while any tool is deferred");
-        let description = catalog["description"].as_str().unwrap();
-        assert!(description.contains("srv: gamma"), "got: {description}");
-    }
-
-    #[test]
-    fn mark_loaded_declares_tool_and_drops_empty_catalog() {
-        let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        handle.mark_loaded(TOOL_NAME, CallOrigin::Model);
-        let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(
-            tool_names(&tools),
-            vec![WIRE_TOOL_NAME],
-            "loaded tool must be declared; an empty catalog must not be advertised"
-        );
-    }
-
-    #[test_case(TOOL_NAME, Some(TOOL_NAME) ; "internal_name")]
-    #[test_case(WIRE_TOOL_NAME, Some(TOOL_NAME) ; "wire_name")]
-    #[test_case("read", None ; "native_name")]
-    #[test_case("gone__tool", None ; "unpublished_server")]
-    fn resolve_maps_published_names_only(name: &str, expected: Option<&str>) {
-        let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        assert_eq!(handle.resolve(name).as_deref(), expected);
-    }
-
-    /// A nested search loads nothing, so the names it reports are callable
-    /// right away and never "from your next message".
-    #[test]
-    fn nested_search_names_matches_without_promising_a_next_request() {
-        let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        let result = handle.search_tools("tool", CallOrigin::Nested).unwrap();
-        assert!(result.contains(WIRE_TOOL_NAME), "got: {result}");
-        assert!(!result.contains(SEARCH_HEADER_MODEL.0), "got: {result}");
-    }
-
-    #[test]
-    fn existing_wire_name_stays_out_of_catalog() {
-        let defs = vec![
-            tool_def("srv", "alpha", "", json!({})),
-            tool_def("srv", "beta", "", json!({})),
-        ];
-        let (_inner, handle) = setup(vec![entry_with_tools("srv", defs)]);
-        let mut tools = json!([{ "name": "srv__alpha" }]);
-        handle.extend_tools(&mut tools);
-        assert_eq!(
-            tool_names(&tools),
-            vec!["srv__alpha", TOOL_SEARCH_TOOL_NAME],
-            "colliding name must be skipped, not deferred or re-added"
-        );
-        let catalog = tools[1]["description"].as_str().unwrap();
-        assert!(catalog.contains("srv: beta"), "got: {catalog}");
-        assert!(!catalog.contains("alpha"), "got: {catalog}");
-    }
-
-    #[test]
-    fn history_seeding_handles_tool_names_with_double_underscores() {
-        let defs = vec![tool_def("srv", "do__thing", "", json!({}))];
-        let (_inner, session) = setup(vec![entry_with_tools("srv", defs)]);
-        let history = vec![Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::tool_use("t", "srv__do__thing", json!({}))],
-            display_text: None,
-            ..Default::default()
-        }];
-        let restored = McpSession::new(session.handle.clone(), &history);
-        let mut tools = json!([]);
-        restored.extend_tools(&mut tools);
-        assert_eq!(
-            tool_names(&tools),
-            vec!["srv__do__thing"],
-            "only the first __ is the server separator"
-        );
-    }
-
-    #[test]
-    fn search_ignores_always_load_tools() {
-        let (_inner, handle) = setup(vec![always_load_entry("eager", FakeTransport::new())]);
-        let result = handle.search_tools("tool", CallOrigin::Model).unwrap();
-        assert!(
-            result.contains(SEARCH_NO_MATCH),
-            "always_load tools are already declared: {result}"
-        );
-    }
-
-    #[test]
-    fn search_loads_stay_scoped_to_their_session() {
-        let (_inner, session_a) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-        let session_b = session_a.fresh();
-        session_a.search_tools("tool", CallOrigin::Model).unwrap();
-
-        let mut tools_a = json!([]);
-        session_a.extend_tools(&mut tools_a);
-        assert_eq!(tool_names(&tools_a), vec![WIRE_TOOL_NAME]);
-
-        let mut tools_b = json!([]);
-        session_b.extend_tools(&mut tools_b);
-        assert_eq!(tool_names(&tools_b), vec![TOOL_SEARCH_TOOL_NAME]);
-    }
-
-    /// `ready` carries the correctness of connecting in the background: a prompt
-    /// typed during startup must not ship before the servers settle.
-    #[test]
-    fn ready_settles_every_server_status() {
-        smol::block_on(async {
-            assert!(start_with_config(McpConfig::default()).is_none());
-
-            let mut disabled = stdio_raw(&["unused-disabled-cmd"]);
-            disabled.enabled = false;
-            let config = make_config(vec![
-                ("disabled-srv", disabled),
-                ("unparseable-srv", stdio_raw(&[])),
-                ("unspawnable-srv", stdio_raw(&[MISSING_PROGRAM])),
-            ]);
-            let handle = start_with_config(config).unwrap();
-            handle.ready().await;
-
-            let infos = handle.reader().load().infos.clone();
-            let status = |name: &str| {
-                &infos
-                    .iter()
-                    .find(|i| i.name == name)
-                    .unwrap_or_else(|| panic!("{name} must be published"))
-                    .status
-            };
-            let failed = |name: &str| matches!(status(name), McpServerStatus::Failed(_));
-            assert!(failed("unparseable-srv"));
-            assert!(failed("unspawnable-srv"));
-            assert_eq!(*status("disabled-srv"), McpServerStatus::Disabled);
-        });
-    }
-
-    /// `sleep` spawns fine and never answers `initialize`, so its connect only
-    /// ends on the request timeout, far past the shutdown one. Shutdown has to
-    /// preempt it, or quitting during startup hangs.
-    #[cfg(unix)]
-    #[test]
-    fn shutdown_preempts_an_in_flight_connect() {
-        const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
-        smol::block_on(async {
-            let config = make_config(vec![("slow-srv", stdio_raw(&["sleep", "60"]))]);
-            let handle = start_with_config(config).unwrap();
-            let started = Instant::now();
-            handle.shutdown().await;
-            assert!(started.elapsed() < MCP_SHUTDOWN_TIMEOUT, "{BLOCKED}");
-        });
-    }
-
-    /// If a refresh fails, the entry must end up empty. A zombie tool left behind would be
-    /// handed to the model on the next turn and then try to call into a dead transport.
-    #[test]
-    fn failed_refresh_clears_entry() {
-        smol::block_on(async {
-            let t = FakeTransport::new();
-            let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
-            inner.entries[0].config = Some(bad_stdio_config("srv"));
-
-            assert!(
-                refresh_server(&mut inner, &handle.published, "srv")
-                    .await
-                    .is_err()
-            );
-
-            let entry = &inner.entries[0];
-            assert_eq!(t.shutdowns(), 1);
-            assert!(entry.tools.is_empty());
-            assert!(entry.prompts.is_empty());
-            assert!(entry.transport.is_none());
-            assert!(matches!(entry.status, McpServerStatus::Failed(_)));
-        });
-    }
-
-    #[test]
-    fn disable_purges_entry_and_published_view() {
-        smol::block_on(async {
-            let t = FakeTransport::new();
-            let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
-
-            assert!(handle.has_tool(TOOL_NAME));
-            let mut tools = json!([]);
-            handle.extend_tools(&mut tools);
-            assert_eq!(tools[0]["name"], TOOL_SEARCH_TOOL_NAME);
-
-            handle_toggle(&mut inner, &handle.published, "srv", false).await;
-
-            let entry = &inner.entries[0];
-            assert_eq!(t.shutdowns(), 1);
-            assert!(entry.tools.is_empty());
-            assert!(entry.transport.is_none());
-            assert_eq!(entry.status, McpServerStatus::Disabled);
-            assert!(!handle.has_tool(TOOL_NAME));
-            let mut tools = json!([]);
-            handle.extend_tools(&mut tools);
-            assert!(tools.as_array().unwrap().is_empty());
-        });
-    }
-
-    /// Regression: the lock-free refactor fixed a case where `call_tool` held the inner read
-    /// lock across the transport await, so any in-flight call blocked every publish behind it.
-    /// The rendezvous here stays deterministic: the call signals on `call_entered`, the test
-    /// waits for that signal, then calls `publish` while the call is still parked on `call_gate`.
-    #[test]
-    fn slow_tool_call_does_not_block_publish() {
-        smol::block_on(async {
-            let t = FakeTransport::new();
-            let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
-
-            let held = t.call_gate.lock().await;
-            let entered = t.call_entered_rx.clone();
-            let call_handle = {
-                let handle = handle.clone();
-                smol::spawn(async move { handle.call_tool(TOOL_NAME, &json!({})).await.unwrap() })
-            };
-
-            entered.recv_async().await.unwrap();
-            inner.generation += 1;
-            publish(&inner, &handle.published);
-            assert_eq!(handle.reader().load().generation, 1);
-
-            drop(held);
-            call_handle.await;
-        });
-    }
-
-    #[test]
-    fn shutdown_command_drains_and_acks() {
-        smol::block_on(async {
-            let (t1, t2) = (FakeTransport::new(), FakeTransport::new());
-            let inner = McpManagerInner {
-                entries: vec![
-                    fake_entry("a", Arc::clone(&t1) as _),
-                    fake_entry("b", Arc::clone(&t2) as _),
-                ],
-                generation: 0,
-                command_context: None,
-                command_producer: None,
-            };
-            let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
-            let (cmd_tx, cmd_rx) = flume::unbounded();
-            let loop_task = smol::spawn(run(
-                inner,
-                Arc::clone(&published),
-                cmd_rx,
-                flume::bounded(0).0,
-            ));
-
-            let (ack_tx, ack_rx) = flume::bounded(1);
-            cmd_tx.send(McpCommand::Shutdown { ack: ack_tx }).unwrap();
-            ack_rx.recv_async().await.unwrap();
-            loop_task.await;
-
-            assert_eq!(t1.shutdowns(), 1);
-            assert_eq!(t2.shutdowns(), 1);
-            assert!(
-                published
-                    .load()
-                    .snapshot
-                    .infos
-                    .iter()
-                    .all(|i| i.tool_count == 0)
-            );
-        });
-    }
-
-    #[test]
-    fn command_producer_is_removed_on_every_loop_exit() {
-        smol::block_on(async {
-            let registry = CommandRegistry::new();
-            for explicit_shutdown in [true, false, true, false] {
-                let published = Arc::new(ArcSwap::from_pointee(McpPublishedState::default()));
-                let producer = registry.create_producer(ProducerPrecedence::Mcp);
-                let retained = producer.clone();
-                let inner = McpManagerInner {
-                    entries: Vec::new(),
-                    generation: 0,
-                    command_context: Some(McpCommandContext {
-                        published: Arc::clone(&published),
-                    }),
-                    command_producer: Some(producer),
-                };
-                let (cmd_tx, cmd_rx) = flume::unbounded();
-                let loop_task = smol::spawn(run(inner, published, cmd_rx, flume::bounded(0).0));
-
-                if explicit_shutdown {
-                    let (ack_tx, ack_rx) = flume::bounded(1);
-                    cmd_tx.send(McpCommand::Shutdown { ack: ack_tx }).unwrap();
-                    ack_rx.recv_async().await.unwrap();
-                } else {
-                    drop(cmd_tx);
-                }
-                loop_task.await;
-
-                assert!(matches!(
-                    retained.replace(Vec::new()),
-                    Err(makima_commands::RegistrationError::StaleProducer)
-                ));
-            }
-        });
-    }
-
-    #[test]
-    fn is_valid_tool_name_enforces_wire_format() {
-        use config::is_valid_tool_name;
-        // Valid: alphanumeric, underscore, hyphen, 1-64 chars
-        assert!(is_valid_tool_name("search"));
-        assert!(is_valid_tool_name("web_search"));
-        assert!(is_valid_tool_name("my-tool"));
-        assert!(is_valid_tool_name(&"a".repeat(64)));
-        // Invalid: empty, dots, special chars, too long
-        assert!(!is_valid_tool_name(""));
-        assert!(!is_valid_tool_name("web.search"));
-        assert!(!is_valid_tool_name("admin.delete"));
-        assert!(!is_valid_tool_name("tool!"));
-        assert!(!is_valid_tool_name("*"));
-        assert!(!is_valid_tool_name(&"a".repeat(65)));
-    }
-}
+mod tests;

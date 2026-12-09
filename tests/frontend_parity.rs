@@ -36,16 +36,17 @@ use std::time::Duration;
 
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
+use makima_domain::{Effort, StoredThinking};
 use makima_lua::ui_sink::NO_UI_ERR;
 use makima_providers::{ContentBlock, Message, Role, TokenUsage};
 use makima_storage::StateDir;
-use makima_storage::id::{AgentId, MakimaId, TurnId};
 use makima_storage::model::read_model;
 use makima_storage::plans::{
     ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot,
 };
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::{Effort, Prefs, Session, StoredThinking, read_prefs};
+use makima_storage::sessions::{Prefs, Session, read_prefs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;

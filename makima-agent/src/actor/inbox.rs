@@ -4,14 +4,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
+use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, Message};
-use makima_storage::id::MakimaId;
 
 use super::{ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnProvenance, TurnTicket};
 use crate::{AgentId, AgentInput, CurrentManagedTurn, TurnId};
-
-pub const MAX_PENDING_INSTRUCTIONS: usize = 64;
-pub const MAX_PENDING_INSTRUCTION_BYTES: usize = 256 * 1024;
 
 /// Safe-boundary input source. All methods are synchronous: draining observations
 /// and inserting them into history must be one no-await commit path.
@@ -197,10 +194,10 @@ impl ActorTurnInbox {
             }
             inputs
         };
-        #[cfg(test)]
-        if let Some(probe) = inner.after_instruction_take.lock_unpoisoned().take() {
-            probe();
-        }
+        #[cfg(any(test, feature = "test-util"))]
+        inner
+            .checkpoints
+            .hit(super::ActorCheckpoint::AfterInstructionTake);
         inputs
     }
 

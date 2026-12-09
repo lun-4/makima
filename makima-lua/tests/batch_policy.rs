@@ -1,6 +1,7 @@
 //! Tests the batch plugin's policy end-to-end: real plugin source, real
 //! `makima.async.gather`, with tool dispatch replaced by a scriptable Lua stub.
 
+use makima_lua::test_support::{EventHandleTestExt, wait_for_buf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,7 +43,6 @@ const CHILD_USAGE: &str = "12.3k↑ 456↓ $0.123";
 /// child tool mid-request. It only has to outlast the cancel that follows the
 /// first paint, and stay well inside the host's 5s abandon window.
 const PARK_SECS: f32 = 2.0;
-const PAINT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Deliberately generous: no assertion here is a race against the clock,
 /// so a slow machine costs time only when a test is already failing.
 const PAINT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -279,7 +279,9 @@ fn all_success_exact_llm_output() {
 /// The grace is a budget, not a licence to hang: a child that never yields
 /// still gets shot, so esc hands the session back instead of wedging it
 /// until the outer backstop timeout. The kill lands inside the child, so
-/// the batch survives and reports it cancelled like any other child.
+/// the batch survives and reports it cancelled like any other child. The
+/// batch is cancelled either way: whether its cancel hook ran before it
+/// returned depends on the clock, and must not decide the reply.
 #[test]
 fn runaway_child_under_cancel_still_terminates() {
     let batch = start_batch(json!([{ "tool": "spin", "parameters": {} }]));
@@ -296,7 +298,7 @@ fn runaway_child_under_cancel_still_terminates() {
         section("spin", &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
         summary_mixed(0, 1, 1)
     );
-    assert_eq!(outcome, Ok(expected));
+    assert_eq!(outcome, Err(expected));
 }
 
 /// A batch running on its own thread, with what a cancel test needs to press
@@ -357,22 +359,13 @@ fn wait_for_indicators(
     budget: Duration,
 ) -> bool {
     let wanted = SpanStyle::Named(style.to_owned());
-    let deadline = Instant::now() + budget;
-    loop {
-        let got = buf
-            .take()
-            .lines
+    wait_for_buf(buf, budget, |lines| {
+        lines
             .iter()
             .filter(|l| l.spans.first().is_some_and(|s| s.style == wanted))
-            .count();
-        if got == want {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(PAINT_POLL_INTERVAL);
-    }
+            .count()
+            == want
+    })
 }
 
 fn assert_indicators(buf: &makima_agent::SharedBuf, style: &str, want: usize, budget: Duration) {

@@ -68,6 +68,14 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
     "https://api.github.com/repos/lun-4/makima/releases/latest",
 ];
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
+const BRIDGE_PROTOCOL: (&str, &str) = (
+    "claude-agent-bridge/src/protocol.ts",
+    "export const PROTOCOL_VERSION = ",
+);
+const PROVIDER_PROTOCOL: (&str, &str) = (
+    "plugins/providers/providers/claude_agent.lua",
+    "M.PROTOCOL_VERSION = ",
+);
 const FORBIDDEN_ACP_COMMANDS: &[&str] = &[
     "/compact",
     "/new",
@@ -147,6 +155,26 @@ fn acp_is_command_agnostic_proxy() {
             );
         }
     }
+}
+
+/// The value assigned on the line of {path} that starts with {prefix}.
+fn declared_value((path, prefix): (&str, &str)) -> String {
+    let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("{path} declares no `{prefix}`"))
+        .trim()
+        .to_owned()
+}
+
+/// The bridge and the Lua provider are two ends of one socket protocol, in
+/// languages that cannot share a constant.
+#[test]
+fn claude_agent_bridge_and_provider_speak_one_protocol_version() {
+    assert_eq!(
+        declared_value(BRIDGE_PROTOCOL),
+        declared_value(PROVIDER_PROTOCOL)
+    );
 }
 
 /// Every host a bundled provider module names, less the shared ones.

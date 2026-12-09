@@ -1,0 +1,3705 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+use makima_providers::provider::{BoxFuture, Provider};
+use makima_providers::{
+    ContentBlock, ConversationLink, ConversationRelation, Invocation, Message, Model,
+    PreparedProvider, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
+    StreamResponse, TokenUsage,
+};
+use makima_storage::test_util::test_record;
+use serde_json::Value;
+use test_case::test_case;
+
+use super::*;
+
+use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission, SubmissionId};
+use crate::agent::admission::resolve_prompt_inputs;
+use crate::agent::compaction::CompactionStatus;
+use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
+use crate::agent::test_support::text_response;
+use crate::agent::{
+    CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
+    SharedMessages, TurnPromptInputs, TurnSetup,
+};
+use crate::context::ContextPolicy;
+use crate::journal::{JournalCommit, SessionJournal};
+use crate::mcp::tool_names;
+use crate::permissions::PermissionManager;
+use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
+use crate::session::AnswerRouter;
+use crate::session::writer::{Record, SessionWriter, StoredSession};
+use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
+use makima_providers::ThinkingConfig;
+use std::fs::read_to_string;
+
+const TEST_CWD: &str = "/tmp";
+const TEST_PLAN_PATH: &str = "/tmp/plan.md";
+const TEST_THINKING_BUDGET: u32 = 8192;
+const ROOT_CONTEXT_PATH: &str = "/actor-context/project/AGENTS.md";
+const ROOT_CONTEXT_LABEL: &str = "root instructions";
+const INHERITED_CONTEXT: &str = "inherited root context";
+const ADMITTED_CONTEXT: &str = "admitted root context";
+const ROOT_CONTEXT_PLUGIN: &str = "actor-context";
+
+struct MockInterruptSource {
+    commands: Mutex<VecDeque<ExtractedCommand>>,
+}
+
+impl MockInterruptSource {
+    fn new(commands: Vec<ExtractedCommand>) -> Arc<Self> {
+        Arc::new(Self {
+            commands: Mutex::new(commands.into()),
+        })
+    }
+}
+
+impl InterruptSource for MockInterruptSource {
+    fn poll(&self) -> Option<ExtractedCommand> {
+        self.commands.lock().unwrap().pop_front()
+    }
+}
+
+struct MockProvider {
+    responses: Mutex<Vec<StreamResponse>>,
+    captured_tools: Arc<Mutex<Vec<Value>>>,
+    captured_messages: Arc<Mutex<Vec<Vec<Message>>>>,
+    captured_systems: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockProvider {
+    fn new(responses: Vec<StreamResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses),
+            captured_tools: Arc::default(),
+            captured_messages: Arc::default(),
+            captured_systems: Arc::default(),
+        }
+    }
+}
+
+impl Provider for MockProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async {
+            self.captured_messages
+                .lock()
+                .unwrap()
+                .push(messages.to_vec());
+            self.captured_tools.lock().unwrap().push(tools.clone());
+            self.captured_systems
+                .lock()
+                .unwrap()
+                .push(system.to_owned());
+            let mut responses = self.responses.lock().unwrap();
+            assert!(!responses.is_empty(), "MockProvider: no more responses");
+            Ok(responses.remove(0))
+        })
+    }
+}
+
+struct MutatingModeProvider {
+    modes: Arc<crate::ModeRegistry>,
+    advertised: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Provider for MutatingModeProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        tools: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            let mut advertised = self.advertised.lock().unwrap();
+            advertised.push(tools.clone());
+            if advertised.len() == 1 {
+                self.modes
+                    .define(crate::ModeDefSpec {
+                        name: "audit".into(),
+                        restrict_write_to: Some(PathBuf::from("/tmp/new-policy")),
+                        tools: Some(vec!["write".into()]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                Ok(text_response(StopReason::MaxTokens))
+            } else {
+                Ok(text_response(StopReason::EndTurn))
+            }
+        })
+    }
+}
+
+struct ScriptedProvider {
+    results: Mutex<VecDeque<Result<StreamResponse, AgentError>>>,
+}
+
+impl Provider for ScriptedProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async {
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("ScriptedProvider: no more results")
+        })
+    }
+}
+
+/// Streams `delta` (if any), fires `cancel_after_delta` (if any),
+/// then fails with `fail` (status and retry class) or hangs until cancelled.
+#[derive(Default)]
+struct StubStreamProvider {
+    delta: Option<&'static str>,
+    cancel_after_delta: Mutex<Option<crate::cancel::CancelTrigger>>,
+    fail: Option<(u16, Option<RetryKind>)>,
+}
+
+impl Provider for StubStreamProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        ptx: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            if let Some(text) = self.delta {
+                ptx.send(ProviderEvent::TextDelta { text: text.into() })
+                    .unwrap();
+            }
+            if let Some(trigger) = self.cancel_after_delta.lock().unwrap().take() {
+                trigger.cancel();
+            }
+            match self.fail {
+                Some((status, retry)) => Err(api_error(status, retry)),
+                None => futures_lite::future::pending().await,
+            }
+        })
+    }
+}
+
+type Ended = (Arc<str>, ConversationEnd);
+
+fn api_error(status: u16, retry: Option<RetryKind>) -> AgentError {
+    AgentError::Api {
+        status,
+        message: "stub".into(),
+        retry_after: None,
+        overflow: false,
+        retry,
+    }
+}
+
+/// Cancels its first request if armed. `end_conversation` never resolves,
+/// so a caller that waited on it would hang.
+struct ConversationProbe {
+    cancel_first: Mutex<Option<crate::cancel::CancelTrigger>>,
+    /// Whether the request the probe cancels was delivered first.
+    deliver_before_cancel: bool,
+    /// Each request's invocation and message count.
+    conversations: Arc<Mutex<Vec<(Invocation, usize)>>>,
+    ended: flume::Sender<Ended>,
+}
+
+impl Provider for ConversationProbe {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        invocation: &'a Invocation,
+        delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.conversations
+            .lock()
+            .unwrap()
+            .push((invocation.clone(), messages.len()));
+        let cancel = self.cancel_first.lock().unwrap().take();
+        if cancel.is_some() && self.deliver_before_cancel {
+            assert!(delivery.mark());
+        }
+        Box::pin(async move {
+            match cancel {
+                Some(trigger) => {
+                    trigger.cancel();
+                    futures_lite::future::pending().await
+                }
+                None => Ok(text_response(StopReason::EndTurn)),
+            }
+        })
+    }
+
+    fn end_conversation(
+        &self,
+        conversation_id: &str,
+        reason: ConversationEnd,
+    ) -> BoxFuture<'_, ()> {
+        let _ = self.ended.send((conversation_id.into(), reason));
+        Box::pin(futures_lite::future::pending())
+    }
+}
+
+const PROVIDER_FAILED: &str = "provider failed";
+
+/// Marks delivery or not, optionally reports the mark and waits to be
+/// released, then fails for good.
+struct DeliveringProvider {
+    marks: bool,
+    marked: Option<flume::Sender<()>>,
+    release: Option<flume::Receiver<()>>,
+}
+
+impl Provider for DeliveringProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        if self.marks {
+            assert!(delivery.mark());
+        }
+        Box::pin(async move {
+            if let Some(marked) = &self.marked {
+                marked.send(()).unwrap();
+            }
+            if let Some(release) = &self.release {
+                let _ = release.recv_async().await;
+            }
+            Err(AgentError::Config {
+                message: PROVIDER_FAILED.into(),
+            })
+        })
+    }
+}
+
+fn default_model() -> Model {
+    Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
+}
+
+fn empty_response() -> StreamResponse {
+    assistant_response(vec![])
+}
+
+fn thinking_response() -> StreamResponse {
+    assistant_response(vec![ContentBlock::Thinking {
+        thinking: "stalled".into(),
+        signature: None,
+    }])
+}
+
+fn assistant_response(content: Vec<ContentBlock>) -> StreamResponse {
+    StreamResponse {
+        message: Message {
+            role: Role::Assistant,
+            content,
+            ..Default::default()
+        },
+        usage: TokenUsage::default(),
+        stop_reason: Some(StopReason::EndTurn),
+    }
+}
+
+/// What the actor admits for the next turn in `mode`: its mode, its tool
+/// bindings and the working directory tools run in.
+fn admit(agent: &mut Agent<'_>) {
+    let mode_def = match &agent.mode {
+        AgentMode::Custom(id) => agent.modes.get(id),
+        mode => Some(agent.modes.current(mode)),
+    };
+    let prompt_inputs = TurnPromptInputs {
+        cwd: TEST_CWD.into(),
+        instructions: Default::default(),
+        mcp_prompt: None,
+        resolved: None,
+        ready: None,
+        context: None,
+    };
+    agent.admission = Some(TurnAdmissionSnapshot {
+        mode_def: mode_def.map(Arc::new),
+        bindings: Arc::new(TurnToolBindings::capture(
+            &agent.registry,
+            &agent.local_tools,
+            agent.mcp.as_ref(),
+        )),
+        prompt_inputs: Some(Arc::new(prompt_inputs)),
+        mcp_startup_notice: None,
+    });
+}
+
+async fn run_admitted(agent: &mut Agent<'_>, turn_id: TurnId, input: AgentInput) -> TurnOutcome {
+    admit(agent);
+    agent.run(turn_id, input).await
+}
+
+fn make_agent(
+    provider: impl Provider + 'static,
+    history: &mut History,
+) -> (Agent<'_>, flume::Receiver<Envelope>) {
+    let (raw_tx, event_rx) = flume::unbounded();
+    make_agent_with_sender(provider, history, raw_tx, event_rx)
+}
+
+#[test_case(false, false, false; "standalone_completed")]
+#[test_case(false, true, false; "standalone_failed")]
+#[test_case(false, false, true; "standalone_cancelled")]
+#[test_case(true, false, false; "actor_completed")]
+#[test_case(true, true, false; "actor_failed")]
+#[test_case(true, false, true; "actor_cancelled")]
+fn terminal_delivery_is_explicitly_deferred(deferred: bool, failed: bool, cancelled: bool) {
+    smol::block_on(async {
+        let result = if failed {
+            Err(AgentError::api(400, "invalid request"))
+        } else {
+            Ok(text_response(StopReason::EndTurn))
+        };
+        let provider = ScriptedProvider {
+            results: Mutex::new(VecDeque::from([result])),
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, events) = make_agent(provider, &mut history);
+        if deferred {
+            agent = agent.with_deferred_outcome();
+        }
+        if cancelled {
+            let (trigger, token) = CancelToken::new();
+            trigger.cancel();
+            agent = agent.with_cancel(token);
+        }
+        let turn_id = TurnId::generate();
+        let outcome = run_admitted(&mut agent, turn_id, default_input()).await;
+        assert_eq!(outcome.turn_id(), turn_id);
+        assert_eq!(matches!(outcome, TurnOutcome::Failed { .. }), failed);
+        assert_eq!(matches!(outcome, TurnOutcome::Cancelled { .. }), cancelled);
+        let delivered: Vec<_> = events
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::TurnOutcome(outcome) => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        if deferred {
+            assert!(delivered.is_empty());
+        } else {
+            assert_eq!(delivered, vec![outcome]);
+        }
+    });
+}
+
+struct FinishRaceInbox {
+    pending: Mutex<Vec<AgentInput>>,
+    inject_on_finish: Mutex<bool>,
+    submitted: Mutex<bool>,
+}
+
+impl TurnInbox for FinishRaceInbox {
+    fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+        const SUBMISSION: SubmissionId = SubmissionId(1);
+        self.drain_instructions()
+            .into_iter()
+            .map(|input| {
+                let presentation = PendingSubmission {
+                    id: SUBMISSION,
+                    journal_id: None,
+                    turn_id: TurnId::generate(),
+                    text: input.message.clone(),
+                    images: input.images.clone(),
+                    already_displayed: true,
+                    mcp_startup_notice: None,
+                };
+                (presentation, input)
+            })
+            .collect()
+    }
+
+    fn drain_instructions(&self) -> Vec<AgentInput> {
+        let inputs = std::mem::take(&mut *self.pending.lock().unwrap());
+        if !inputs.is_empty() {
+            *self.submitted.lock().unwrap() = false;
+        }
+        inputs
+    }
+
+    fn drain_completions(&self) -> Vec<Message> {
+        Vec::new()
+    }
+
+    fn finish(&self) -> bool {
+        if std::mem::take(&mut *self.inject_on_finish.lock().unwrap()) {
+            let mut input = default_input();
+            input.message = STEERING_MESSAGE.into();
+            self.pending.lock().unwrap().push(input);
+            return false;
+        }
+        self.finish_instructions()
+    }
+
+    fn finish_instructions(&self) -> bool {
+        self.pending.lock().unwrap().is_empty() && *self.submitted.lock().unwrap()
+    }
+
+    fn instructions_submitted(&self) {
+        *self.submitted.lock().unwrap() = true;
+    }
+
+    fn has_unsubmitted_instructions(&self) -> bool {
+        !self.pending.lock().unwrap().is_empty() || !*self.submitted.lock().unwrap()
+    }
+}
+
+const STEERING_MESSAGE: &str = "revise the task before finishing";
+
+#[test]
+fn disconnected_presentation_preserves_all_drained_instructions_and_fails() {
+    smol::block_on(async {
+        const INSTRUCTIONS: [&str; 2] =
+            ["first accepted instruction", "second accepted instruction"];
+        let inbox = Arc::new(FinishRaceInbox {
+            pending: Mutex::new(
+                INSTRUCTIONS
+                    .into_iter()
+                    .map(|message| {
+                        let mut input = default_input();
+                        input.message = message.into();
+                        input
+                    })
+                    .collect(),
+            ),
+            inject_on_finish: Mutex::new(false),
+            submitted: Mutex::new(false),
+        });
+        let provider = MockProvider::new(Vec::new());
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(provider, &mut history);
+        drop(events);
+        let mut agent = agent.with_turn_inbox(Some(inbox.clone()));
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(!*inbox.submitted.lock().unwrap());
+        assert!(inbox.pending.lock().unwrap().is_empty());
+        drop(agent);
+        for instruction in INSTRUCTIONS {
+            assert!(history.as_slice().iter().any(|message| {
+                message.display_text.as_deref() == Some(instruction)
+                    && message
+                        .first_text_content()
+                        .is_some_and(|text| text.contains(instruction))
+            }));
+        }
+    });
+}
+
+#[test_case(false; "initial_input_waits_before_consumption")]
+#[test_case(true; "joined_input_waits_before_drain")]
+fn input_gate_precedes_consumption(joined: bool) {
+    struct InitialInbox(Arc<FinishRaceInbox>);
+
+    impl TurnInbox for InitialInbox {
+        fn instructions_submitted(&self) {}
+        fn has_unsubmitted_instructions(&self) -> bool {
+            false
+        }
+        fn take_initial_submission(&self) -> Option<PendingSubmission> {
+            let input = self.0.pending.lock().unwrap().pop()?;
+            Some(PendingSubmission {
+                id: SubmissionId(1),
+                journal_id: None,
+                turn_id: TurnId::generate(),
+                text: input.message,
+                images: input.images,
+                already_displayed: false,
+                mcp_startup_notice: None,
+            })
+        }
+        fn drain_instructions(&self) -> Vec<AgentInput> {
+            Vec::new()
+        }
+        fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+            Vec::new()
+        }
+        fn drain_completions(&self) -> Vec<Message> {
+            Vec::new()
+        }
+        fn finish(&self) -> bool {
+            true
+        }
+        fn finish_instructions(&self) -> bool {
+            true
+        }
+    }
+
+    smol::block_on(async {
+        let journal = Arc::new(crate::journal::SessionJournal::default());
+        let agent_id = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(agent_id, Arc::clone(&journal));
+        let inbox = Arc::new(FinishRaceInbox {
+            pending: Mutex::new(vec![default_input()]),
+            inject_on_finish: Mutex::new(false),
+            submitted: Mutex::new(true),
+        });
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let (agent, events) = make_agent(provider, &mut history);
+        let source: Arc<dyn TurnInbox> = if joined {
+            inbox.clone()
+        } else {
+            Arc::new(InitialInbox(Arc::clone(&inbox)))
+        };
+        let mut agent = agent.with_turn_inbox(Some(source));
+        let prepared = journal
+            .prepare(crate::journal::JournalCommit {
+                changes: vec![crate::journal::JournalChange {
+                    agent: Some(agent_id),
+                    generation: 0,
+                    change: makima_storage::session_state::StateChange::Plugin {
+                        key: STEERING_MESSAGE.into(),
+                        version: 1,
+                        value: Some(Value::Null),
+                    },
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut landing = pin!(async {
+            if joined {
+                agent.consume_instruction_inbox().await.unwrap();
+            } else {
+                run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            }
+        });
+        assert!(future::poll_once(landing.as_mut()).await.is_none());
+        assert!(
+            !events
+                .drain()
+                .any(|event| matches!(event.event, AgentEvent::QueueItemConsumed { .. }))
+        );
+        assert_eq!(inbox.pending.lock().unwrap().len(), 1);
+        assert!(journal.snapshot().histories[&agent_id].messages.is_empty());
+        drop(prepared);
+        landing.await;
+        assert!(inbox.pending.lock().unwrap().is_empty());
+    });
+}
+
+#[test_case(None; "accepted_instruction_reaches_next_request")]
+#[test_case(Some(1); "budget_failure_is_not_success")]
+fn accepted_instruction_request_coverage(max_turns: Option<u32>) {
+    smol::block_on(async {
+        let inbox = Arc::new(FinishRaceInbox {
+            pending: Mutex::new(Vec::new()),
+            inject_on_finish: Mutex::new(true),
+            submitted: Mutex::new(true),
+        });
+        let provider = MockProvider::new(vec![
+            text_response(StopReason::EndTurn),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(provider, &mut history);
+        let mut agent = agent.with_turn_inbox(Some(inbox));
+        agent.config.max_turns = max_turns;
+        let turn_id = TurnId::generate();
+        let outcome = run_admitted(&mut agent, turn_id, default_input()).await;
+        assert_eq!(outcome.turn_id(), turn_id);
+        if max_turns.is_some() {
+            assert!(matches!(outcome, TurnOutcome::Failed { failure, .. }
+                if failure.diagnostic.contains(INSTRUCTION_BUDGET_EXHAUSTED)));
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].iter().any(|message| {
+                matches!(message.role, Role::User)
+                    && message.first_text_content().is_some_and(|text| {
+                        text.contains(STEERING_MESSAGE) && text.starts_with("<user-interrupt>")
+                    })
+            }));
+        }
+        assert_eq!(
+            events
+                .drain()
+                .filter(|event| { matches!(event.event, AgentEvent::TurnOutcome(_)) })
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn interactive_reauth_waits_for_its_own_answer() {
+    smol::block_on(async {
+        let provider = ScriptedProvider {
+            results: Mutex::new(VecDeque::from([
+                Err(api_error(401, None)),
+                Ok(text_response(StopReason::EndTurn)),
+            ])),
+        };
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(provider, &mut history);
+        let answers = AnswerRouter::default();
+        let unrelated = answers.register(agent.agent_id);
+        let mut agent = agent.with_answers(Some(answers.clone()));
+        let mut run = Box::pin(run_admitted(
+            &mut agent,
+            TurnId::generate(),
+            default_input(),
+        ));
+        let ask = future::or(
+            async {
+                let _ = run.as_mut().await;
+                panic!("turn ended before authentication");
+            },
+            async {
+                loop {
+                    if let AgentEvent::AuthRequired { ask } =
+                        events.recv_async().await.unwrap().event
+                    {
+                        break ask;
+                    }
+                }
+            },
+        )
+        .await;
+        answers.answer(unrelated.key(), String::new()).unwrap();
+        assert!(future::poll_once(run.as_mut()).await.is_none());
+        answers.answer(ask, String::new()).unwrap();
+        let outcome = run.await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    });
+}
+
+/// A child report still waiting at the turn budget belongs to a successor
+/// turn; it must not be mistaken for an unsubmitted instruction.
+#[test]
+fn pending_completion_at_turn_budget_is_not_instruction_failure() {
+    struct PendingCompletionInbox;
+
+    impl TurnInbox for PendingCompletionInbox {
+        fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+            Vec::new()
+        }
+
+        fn drain_instructions(&self) -> Vec<AgentInput> {
+            Vec::new()
+        }
+        fn drain_completions(&self) -> Vec<Message> {
+            Vec::new()
+        }
+        fn finish(&self) -> bool {
+            false
+        }
+        fn finish_instructions(&self) -> bool {
+            true
+        }
+        fn instructions_submitted(&self) {}
+        fn has_unsubmitted_instructions(&self) -> bool {
+            false
+        }
+    }
+
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::MaxTokens)]),
+            &mut history,
+        );
+        let mut agent = agent.with_turn_inbox(Some(Arc::new(PendingCompletionInbox)));
+        agent.config.max_turns = Some(1);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed {
+                reason: DoneReason::MaxTurns,
+                ..
+            }
+        ));
+    });
+}
+
+/// Reports that land after a final answer: once the first `finish` refuses,
+/// one child observation becomes drainable.
+struct LateReportInbox {
+    managed_child: bool,
+    refused: Mutex<bool>,
+    report: Mutex<Option<Message>>,
+}
+
+impl LateReportInbox {
+    fn new(managed_child: bool) -> Self {
+        Self {
+            managed_child,
+            refused: Mutex::new(false),
+            report: Mutex::new(Some(Message::observation(LATE_REPORT.into()))),
+        }
+    }
+}
+
+impl TurnInbox for LateReportInbox {
+    fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+        Vec::new()
+    }
+
+    fn drain_instructions(&self) -> Vec<AgentInput> {
+        Vec::new()
+    }
+    fn drain_completions(&self) -> Vec<Message> {
+        if !*self.refused.lock().unwrap() {
+            return Vec::new();
+        }
+        self.report.lock().unwrap().take().into_iter().collect()
+    }
+    fn finish(&self) -> bool {
+        std::mem::replace(&mut *self.refused.lock().unwrap(), true)
+    }
+    fn finish_instructions(&self) -> bool {
+        true
+    }
+    fn is_managed_child(&self) -> bool {
+        self.managed_child
+    }
+    fn instructions_submitted(&self) {}
+    fn has_unsubmitted_instructions(&self) -> bool {
+        false
+    }
+}
+
+const LATE_REPORT: &str = "late child report";
+
+/// A report that arrives after the final answer of the last allowed request
+/// stays pending; the turn keeps its own reason instead of `MaxTurns`.
+#[test]
+fn late_report_at_turn_budget_keeps_done_reason() {
+    smol::block_on(async {
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let inbox = Arc::new(LateReportInbox::new(true));
+        let mut agent = agent.with_turn_inbox(Some(Arc::clone(&inbox) as Arc<dyn TurnInbox>));
+        agent.config.max_turns = Some(1);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Completed {
+                reason: DoneReason::EndTurn,
+                ..
+            }
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(inbox.report.lock().unwrap().is_some());
+    });
+}
+
+/// A subagent's single report is its last answer, so late child reports
+/// invalidate earlier captures and ask for the complete answer again.
+/// Roots consume them without restating.
+#[test_case(true; "managed_child_restates")]
+#[test_case(false; "root_does_not_restate")]
+fn late_reports_after_final_answer(managed_child: bool) {
+    smol::block_on(async {
+        let capture = Arc::new(Mutex::new(Some(serde_json::json!({"stale": true}))));
+        let invalidations = Arc::new(Mutex::new(0));
+        let called = Arc::clone(&invalidations);
+        let provider = MockProvider::new(vec![
+            text_response(StopReason::EndTurn),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent
+            .with_turn_inbox(Some(Arc::new(LateReportInbox::new(managed_child))))
+            .with_local_tool_capture(Arc::clone(&capture))
+            .with_instruction_consumed_callback(Arc::new(move || {
+                *called.lock().unwrap() += 1;
+            }));
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let texts: Vec<_> = requests[1]
+            .iter()
+            .filter_map(Message::first_text_content)
+            .collect();
+        assert!(texts.contains(&LATE_REPORT));
+        assert_eq!(texts.contains(&LATE_REPORTS_NOTE), managed_child);
+        assert_eq!(*invalidations.lock().unwrap(), usize::from(managed_child));
+        assert_eq!(capture.lock().unwrap().is_none(), managed_child);
+    });
+}
+
+#[test_case(false; "instructions_invalidate_local_capture")]
+#[test_case(true; "observations_preserve_local_capture")]
+fn steering_capture_freshness(observation_only: bool) {
+    struct FreshnessInbox {
+        instruction: Mutex<Option<AgentInput>>,
+        observation: Mutex<Option<Message>>,
+    }
+
+    impl TurnInbox for FreshnessInbox {
+        fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+            const SUBMISSION: SubmissionId = SubmissionId(1);
+            self.drain_instructions()
+                .into_iter()
+                .map(|input| {
+                    let presentation = PendingSubmission {
+                        id: SUBMISSION,
+                        journal_id: None,
+                        turn_id: TurnId::generate(),
+                        text: input.message.clone(),
+                        images: input.images.clone(),
+                        already_displayed: true,
+                        mcp_startup_notice: None,
+                    };
+                    (presentation, input)
+                })
+                .collect()
+        }
+
+        fn drain_instructions(&self) -> Vec<AgentInput> {
+            self.instruction
+                .lock()
+                .unwrap()
+                .take()
+                .into_iter()
+                .collect()
+        }
+        fn drain_completions(&self) -> Vec<Message> {
+            self.observation
+                .lock()
+                .unwrap()
+                .take()
+                .into_iter()
+                .collect()
+        }
+        fn finish(&self) -> bool {
+            true
+        }
+        fn finish_instructions(&self) -> bool {
+            true
+        }
+        fn instructions_submitted(&self) {}
+        fn has_unsubmitted_instructions(&self) -> bool {
+            false
+        }
+    }
+
+    smol::block_on(async {
+        let mut input = default_input();
+        input.message = STEERING_MESSAGE.into();
+        let inbox = Arc::new(FreshnessInbox {
+            instruction: Mutex::new((!observation_only).then_some(input)),
+            observation: Mutex::new(
+                observation_only.then(|| Message::observation(STEERING_MESSAGE.into())),
+            ),
+        });
+        let capture = Arc::new(Mutex::new(Some(serde_json::json!({"old": true}))));
+        let invalidations = Arc::new(Mutex::new(0));
+        let called = Arc::clone(&invalidations);
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent
+            .with_turn_inbox(Some(inbox))
+            .with_local_tool_capture(Arc::clone(&capture))
+            .with_instruction_consumed_callback(Arc::new(move || {
+                *called.lock().unwrap() += 1;
+            }));
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(capture.lock().unwrap().is_some(), observation_only);
+        assert_eq!(
+            *invalidations.lock().unwrap(),
+            usize::from(!observation_only)
+        );
+        assert!(requests.lock().unwrap()[0].iter().any(|message| {
+            message.first_text_content().is_some_and(|text| {
+                text.contains(STEERING_MESSAGE)
+                    && (observation_only || text.starts_with("<user-interrupt>"))
+            })
+        }));
+    });
+}
+
+#[test_case(false; "report_after_recovery")]
+#[test_case(true; "missing_report_exhausts_recovery")]
+fn completion_recovery_stays_in_one_turn_and_emits_one_outcome(exhaust: bool) {
+    const NUDGE: &str = "report required output";
+    const MISSING: &str = "missing required output";
+    smol::block_on(async {
+        let checks = Arc::new(Mutex::new(0));
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(
+            MockProvider::new((0..3).map(|_| text_response(StopReason::EndTurn)).collect()),
+            &mut history,
+        );
+        let count = Arc::clone(&checks);
+        let mut agent = agent.with_completion_check(Arc::new(move || {
+            let mut checks = count.lock().unwrap();
+            *checks += 1;
+            match *checks {
+                1 | 2 => Ok(Some(NUDGE.into())),
+                _ if exhaust => Err(MISSING.into()),
+                _ => Ok(None),
+            }
+        }));
+        let turn_id = TurnId::generate();
+        let outcome = run_admitted(&mut agent, turn_id, default_input()).await;
+        assert_eq!(outcome.turn_id(), turn_id);
+        assert_eq!(outcome.num_turns(), 3);
+        assert_eq!(matches!(outcome, TurnOutcome::Failed { .. }), exhaust);
+        drop(agent);
+        assert_eq!(*checks.lock().unwrap(), 3);
+        assert_eq!(
+            events
+                .drain()
+                .filter(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            history
+                .as_slice()
+                .iter()
+                .filter(|message| matches!(message.role, Role::User)
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { text } if text == NUDGE)))
+                .count(),
+            2
+        );
+    });
+}
+
+#[test_case(None; "unlimited_turn_budget")]
+#[test_case(Some(10); "larger_turn_budget")]
+fn completion_recovery_bounds_an_always_nudging_check(max_turns: Option<u32>) {
+    const NUDGE: &str = "report required output";
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(
+            MockProvider::new(
+                (0..=MAX_COMPLETION_RECOVERY_ATTEMPTS)
+                    .map(|_| text_response(StopReason::EndTurn))
+                    .collect(),
+            ),
+            &mut history,
+        );
+        let mut agent = agent.with_completion_check(Arc::new(|| Ok(Some(NUDGE.into()))));
+        agent.config.max_turns = max_turns;
+        let turn_id = TurnId::generate();
+        let outcome = run_admitted(&mut agent, turn_id, default_input()).await;
+        assert_eq!(outcome.turn_id(), turn_id);
+        assert_eq!(outcome.num_turns(), MAX_COMPLETION_RECOVERY_ATTEMPTS + 1);
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        drop(agent);
+        let outcomes: Vec<_> = events
+            .drain()
+            .filter_map(|event| match event.event {
+                AgentEvent::TurnOutcome(outcome) => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            &outcomes[0],
+            TurnOutcome::Failed { failure, .. }
+                if failure.diagnostic.contains(COMPLETION_RECOVERY_EXHAUSTED)
+        ));
+        assert_eq!(
+            history
+                .as_slice()
+                .iter()
+                .filter(|message| matches!(message.role, Role::User)
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { text } if text == NUDGE)))
+                .count(),
+            MAX_COMPLETION_RECOVERY_ATTEMPTS as usize
+        );
+    });
+}
+
+#[test_case(None; "recovery_budget")]
+#[test_case(Some(0); "already_exhausted_turn_budget")]
+#[test_case(Some(1); "turn_budget")]
+#[test_case(Some(3); "both_budgets")]
+fn completion_exhaustion_uses_specific_diagnostic(max_turns: Option<u32>) {
+    const NUDGE: &str = "report required output";
+    const DIAGNOSTIC: &str = "agent result does not match output_schema";
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(
+            MockProvider::new(
+                (0..=MAX_COMPLETION_RECOVERY_ATTEMPTS)
+                    .map(|_| text_response(StopReason::EndTurn))
+                    .collect(),
+            ),
+            &mut history,
+        );
+        let exhausted = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&exhausted);
+        let mut agent = agent
+            .with_completion_check(Arc::new(|| Ok(Some(NUDGE.into()))))
+            .with_completion_exhausted(Arc::new(move || {
+                *count.lock().unwrap() += 1;
+                DIAGNOSTIC.into()
+            }));
+        agent.config.max_turns = max_turns;
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert_eq!(
+            outcome.num_turns(),
+            max_turns.unwrap_or(MAX_COMPLETION_RECOVERY_ATTEMPTS + 1)
+        );
+        assert!(matches!(
+            outcome,
+            TurnOutcome::Failed { failure, .. }
+                if failure.diagnostic.contains(DIAGNOSTIC)
+        ));
+        assert_eq!(*exhausted.lock().unwrap(), 1);
+    });
+}
+
+#[test]
+fn cancellation_does_not_attempt_missing_report_recovery() {
+    smol::block_on(async {
+        let (trigger, cancel) = CancelToken::new();
+        trigger.cancel();
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let mut agent = agent
+            .with_cancel(cancel)
+            .with_completion_check(Arc::new(|| {
+                panic!("cancelled turns must not recover output")
+            }));
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        drop(agent);
+        assert_eq!(
+            events
+                .drain()
+                .filter(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test_case(1; "no_recovery_turn_available")]
+#[test_case(2; "one_recovery_turn_available")]
+#[test_case(3; "turn_and_recovery_budgets_exhausted")]
+fn completion_recovery_respects_turn_budget(max_turns: u32) {
+    const NUDGE: &str = "report required output";
+    smol::block_on(async {
+        let checks = Arc::new(Mutex::new(0));
+        let mut history = History::new(Vec::new());
+        let (agent, events) = make_agent(
+            MockProvider::new(
+                (0..max_turns)
+                    .map(|_| text_response(StopReason::EndTurn))
+                    .collect(),
+            ),
+            &mut history,
+        );
+        let count = Arc::clone(&checks);
+        let mut agent = agent.with_completion_check(Arc::new(move || {
+            *count.lock().unwrap() += 1;
+            Ok(Some(NUDGE.into()))
+        }));
+        agent.config.max_turns = Some(max_turns);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(
+            &outcome,
+            TurnOutcome::Failed { failure, .. }
+                if failure.diagnostic.contains(REQUIRED_OUTPUT_BUDGET_EXHAUSTED)
+        ));
+        assert_eq!(outcome.num_turns(), max_turns);
+        drop(agent);
+        assert_eq!(*checks.lock().unwrap(), max_turns);
+        assert_eq!(history.as_slice().len(), 2 * max_turns as usize);
+        assert!(matches!(
+            history.as_slice().last().unwrap().role,
+            Role::Assistant
+        ));
+        assert_eq!(
+            history
+                .as_slice()
+                .iter()
+                .filter(|message| matches!(message.role, Role::User)
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::Text { text } if text == NUDGE)))
+                .count(),
+            (max_turns - 1) as usize
+        );
+        assert_eq!(
+            events
+                .drain()
+                .filter(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test_case(false; "complete_output_at_turn_limit")]
+#[test_case(true; "callback_error_at_turn_limit")]
+fn completion_check_preserves_result_at_turn_limit(fail: bool) {
+    const CALLBACK_ERROR: &str = "required output check failed";
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        let mut agent = agent.with_completion_check(Arc::new(move || {
+            if fail {
+                Err(CALLBACK_ERROR.into())
+            } else {
+                Ok(None)
+            }
+        }));
+        agent.config.max_turns = Some(1);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert_eq!(outcome.num_turns(), 1);
+        if fail {
+            assert!(matches!(
+                outcome,
+                TurnOutcome::Failed { failure, .. }
+                    if failure.diagnostic.contains(CALLBACK_ERROR)
+            ));
+        } else {
+            assert!(matches!(
+                outcome,
+                TurnOutcome::Completed {
+                    reason: DoneReason::EndTurn,
+                    ..
+                }
+            ));
+        }
+        drop(agent);
+        assert_eq!(history.as_slice().len(), 2);
+        assert!(matches!(
+            history.as_slice().last().unwrap().role,
+            Role::Assistant
+        ));
+    });
+}
+
+#[test_case(""; "empty_system")]
+#[test_case("Custom system prompt"; "custom_system")]
+fn actor_turn_runs_under_committed_policy(system: &str) {
+    const MODEL_SPEC: &str = "openai/gpt-4o";
+    const MODEL_IDENTITY: &str = "# Model identity\n- Model: gpt-4o\n- Provider: openai";
+    let mut history = History::new(Vec::new());
+    let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+    let captured_systems = Arc::clone(&provider.captured_systems);
+    let params = test_params(provider);
+    let plan = AgentMode::Plan(PathBuf::from(TEST_PLAN_PATH));
+    let policy = EffectiveAgentConfig::new(
+        RunSettings {
+            provider: Arc::clone(&params.provider),
+            model: Model::from_spec(MODEL_SPEC).unwrap(),
+            fast: true,
+            workflow: true,
+            thinking: ThinkingConfig::Budget(TEST_THINKING_BUDGET),
+        },
+        plan.clone(),
+    );
+    let context = TurnContext {
+        agent_id: params.agent_id,
+        turn_id: None,
+        work: ActorWorkIdentity::new(
+            params.agent_id,
+            ActorWorkKind::Turn {
+                operation_id: 0,
+                turn_id: TurnId::generate(),
+            },
+            0,
+        ),
+        output: Default::default(),
+        provenance: Default::default(),
+        cancel: CancelToken::none(),
+        cancel_reason: ReasonedCancelToken::none(),
+        generation: 0,
+        policy: Some(Arc::new(policy)),
+        interrupt: None,
+        inbox: None,
+        managed_turn: None,
+        admission: None,
+        compactions: None,
+        measurement: None,
+        request_inputs: None,
+    };
+    let (raw_tx, _rx) = flume::unbounded();
+    let mut agent = Agent::for_actor_turn(
+        params,
+        AgentRunParams {
+            history: ActorHistory::new(&mut history),
+            system: system.into(),
+            event_tx: EventSender::new(raw_tx),
+            tools: RequestTools::default(),
+        },
+        &context,
+        LoadedInstructions::new(),
+    );
+    smol::block_on(run_admitted(
+        &mut agent,
+        TurnId::generate(),
+        default_input(),
+    ));
+    let expected_system = if system.is_empty() {
+        MODEL_IDENTITY.to_owned()
+    } else {
+        format!("{system}\n\n{MODEL_IDENTITY}")
+    };
+    assert_eq!(*captured_systems.lock().unwrap(), [expected_system]);
+    assert_eq!(agent.mode, plan);
+    assert!(agent.workflow && agent.opts.fast);
+    assert_eq!(
+        agent.opts.thinking,
+        ThinkingConfig::Budget(TEST_THINKING_BUDGET)
+    );
+}
+
+fn root_context_fixture(content: &str) -> Arc<RootContext> {
+    let mut slots = ResolvedSlots::default();
+    slots.insert(
+        PromptId::System,
+        Slot::Identity,
+        SlotEntry {
+            plugin: ROOT_CONTEXT_PLUGIN.into(),
+            name: "default".into(),
+            content: content.into(),
+        },
+    );
+    Arc::new(RootContext {
+        instructions: Instructions::from_sources(vec![InstructionSource {
+            path: ROOT_CONTEXT_PATH.into(),
+            label: ROOT_CONTEXT_LABEL.into(),
+            content: content.into(),
+        }]),
+        slots: Arc::new(slots),
+    })
+}
+
+#[test_case(false; "child_followup_preserves_inherited_context")]
+#[test_case(true; "root_admission_supersedes_inherited_context")]
+fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let mut params = test_params(MockProvider::new(Vec::new()));
+        let inherited = root_context_fixture(INHERITED_CONTEXT);
+        params.root_context = Some(Arc::clone(&inherited));
+        params.prompt_slots = Arc::clone(&inherited.slots);
+        let observed = root_context_fixture(ADMITTED_CONTEXT);
+        let slots = Arc::clone(&observed.slots);
+        let setup = TurnSetup {
+            registry: Arc::clone(&params.registry),
+            local_tools: LocalTools::default(),
+            mcp: None,
+            slots: PromptSlotSource::new(move || {
+                let (sender, receiver) = flume::bounded(1);
+                sender.send((*slots).clone()).unwrap();
+                receiver
+            }),
+            modes: Arc::clone(&params.modes),
+            instructions: root_admission,
+        };
+        let policy = EffectiveAgentConfig::new(
+            RunSettings {
+                provider: Arc::clone(&params.provider),
+                model: params.model.clone(),
+                fast: false,
+                workflow: false,
+                thinking: ThinkingConfig::default(),
+            },
+            AgentMode::Build,
+        )
+        .with_context(AgentContextSnapshot::new(TEST_CWD.into()));
+        let mut admission = setup.snapshot(&default_input(), Some(&policy));
+        if root_admission {
+            let journal = Arc::new(SessionJournal::default());
+            journal
+                .commit(JournalCommit {
+                    agents: vec![test_record(params.agent_id, None)],
+                    histories: [(params.agent_id, history.snapshot().clone())].into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let prompt = Arc::make_mut(admission.prompt_inputs.as_mut().unwrap());
+            prompt.instructions = observed.instructions.clone();
+            prompt
+                .bind_context(journal.state_access(params.agent_id, None))
+                .unwrap();
+        }
+        let admission = resolve_prompt_inputs(admission, true, ContextPolicy::Admission)
+            .await
+            .unwrap();
+        let admitted = admission.prompt_inputs.as_ref().unwrap().root_context();
+        let expected = if root_admission {
+            let admitted = admitted.unwrap();
+            assert!(!Arc::ptr_eq(&admitted, &inherited));
+            admitted
+        } else {
+            assert!(admitted.is_none());
+            Arc::clone(&inherited)
+        };
+        let context = TurnContext {
+            agent_id: params.agent_id,
+            turn_id: None,
+            work: ActorWorkIdentity::new(
+                params.agent_id,
+                ActorWorkKind::Turn {
+                    operation_id: 0,
+                    turn_id: TurnId::generate(),
+                },
+                0,
+            ),
+            output: Default::default(),
+            provenance: Default::default(),
+            cancel: CancelToken::none(),
+            cancel_reason: ReasonedCancelToken::none(),
+            generation: 0,
+            policy: Some(Arc::new(policy)),
+            interrupt: None,
+            inbox: None,
+            managed_turn: None,
+            admission: Some(admission),
+            compactions: None,
+            measurement: None,
+            request_inputs: None,
+        };
+        let (sender, _events) = flume::unbounded();
+        let agent = Agent::for_actor_turn(
+            params,
+            AgentRunParams {
+                history: ActorHistory::new(&mut history),
+                system: expected.instructions.text.clone(),
+                event_tx: EventSender::new(sender),
+                tools: RequestTools::default(),
+            },
+            &context,
+            expected.instructions.loaded.clone(),
+        );
+        assert!(Arc::ptr_eq(agent.root_context.as_ref().unwrap(), &expected));
+        let tool_context = agent.tool_context().unwrap();
+        if !root_admission {
+            assert!(Arc::ptr_eq(&tool_context.prompt_slots, &inherited.slots));
+        }
+        let effective = tool_context.root_context.unwrap();
+        assert!(Arc::ptr_eq(&effective, &expected));
+        let content = if root_admission {
+            ADMITTED_CONTEXT
+        } else {
+            INHERITED_CONTEXT
+        };
+        assert_eq!(effective.instructions.sources[0].content, content);
+        assert_eq!(
+            effective.slots.get(PromptId::System, Slot::Identity)[0].content,
+            content
+        );
+    });
+}
+
+fn test_params(provider: impl Provider + 'static) -> AgentParams {
+    AgentParams {
+        agent_id: AgentId::generate(),
+        provider: Arc::new(provider),
+        model: default_model(),
+        config: AgentConfig::default(),
+        tool_output_lines: ToolOutputLines::default(),
+        permissions: Arc::new(PermissionManager::new(
+            makima_config::PermissionsConfig {
+                default: makima_config::DefaultEffect::Allow,
+                rules: vec![],
+                ..Default::default()
+            },
+            PathBuf::from(TEST_CWD),
+            makima_config::ProjectConfig::for_project(std::path::Path::new(TEST_CWD)),
+            Arc::default(),
+        )),
+        session_id: None,
+        mailbox: None,
+        timeouts: makima_domain::Timeouts::default(),
+        file_tracker: FileReadTracker::fresh(),
+        prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
+        root_context: None,
+        modes: crate::ModeRegistry::builtin().into(),
+        subagent_cancels: Arc::new(crate::cancel::CancelMap::new()),
+        registry: Arc::new(crate::tools::ToolRegistry::new()),
+        audience: ToolAudience::MAIN,
+        question_mode: crate::tools::QuestionMode::Tui,
+        interactive_reauth: true,
+        model_policy: Arc::new(ModelPolicy::default()),
+        providers: Arc::default(),
+        file_write_locks: Arc::new(crate::tools::FileWriteLocks::new()),
+        offload: None,
+        managed_turn: None,
+    }
+}
+
+fn make_agent_with_sender(
+    provider: impl Provider + 'static,
+    history: &mut History,
+    raw_tx: flume::Sender<Envelope>,
+    event_rx: flume::Receiver<Envelope>,
+) -> (Agent<'_>, flume::Receiver<Envelope>) {
+    let agent = Agent::new(
+        test_params(provider),
+        AgentRunParams {
+            history: ActorHistory::new(history),
+            system: "system".into(),
+            event_tx: EventSender::new(raw_tx),
+            tools: RequestTools::default(),
+        },
+    );
+    (agent, event_rx)
+}
+
+fn default_input() -> AgentInput {
+    AgentInput {
+        message: "hello".into(),
+        images: Vec::new(),
+        preamble: Vec::new(),
+        prompt: None,
+    }
+}
+
+#[test]
+fn startup_notice_is_appended_to_user_turn_for_model_and_display() {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        admit(&mut agent);
+        agent.admission.as_mut().unwrap().mcp_startup_notice = Some(2);
+
+        agent.run(TurnId::generate(), default_input()).await;
+        drop(agent);
+
+        let message = history.as_slice().first().unwrap();
+        assert_eq!(
+            message.user_text(),
+            Some(
+                "hello\n[system: 2 MCP servers are not ready; MCP tools are unavailable for this turn]"
+            )
+        );
+        assert!(matches!(
+            message.content.last(),
+            Some(ContentBlock::Text { text }) if text == "[system: 2 MCP servers are not ready; MCP tools are unavailable for this turn]"
+        ));
+    });
+}
+
+#[test]
+fn internal_child_observation_reaches_provider_without_empty_user_message() {
+    smol::block_on(async {
+        const RESULT: &str = "[internal child-result data, not a user instruction] child result";
+        let source = makima_providers::ObservationSource::ChildResult {
+            agent_id: AgentId::generate().to_string(),
+            turn_id: TurnId::generate().to_string(),
+        };
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let mut input = default_input();
+        input.message.clear();
+        input.preamble = vec![Message {
+            observation_source: Some(source.clone()),
+            ..Message::observation(RESULT.into())
+        }];
+        run_admitted(&mut agent, TurnId::generate(), input).await;
+        drop(agent);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let messages = &requests[0];
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].is_observation());
+        assert_eq!(messages[0].user_text(), Some(RESULT));
+        assert_eq!(messages[0].observation_source, Some(source.clone()));
+        assert_eq!(history.as_slice()[0].observation_source, Some(source));
+        assert!(messages.iter().all(|message| !message.content.is_empty()));
+    });
+}
+
+#[test]
+fn run_ingests_preamble_then_mailbox_then_user_message() {
+    smol::block_on(async {
+        let id = makima_domain::id::MakimaId::generate();
+        let mailbox = SessionMailbox::new(id);
+        mailbox.push("mailbox".into(), false);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        agent.mailbox = Some(mailbox);
+        let mut input = default_input();
+        input.preamble = vec![Message::observation("preamble".into())];
+
+        run_admitted(&mut agent, TurnId::generate(), input).await;
+        drop(agent);
+
+        assert_eq!(history.as_slice()[0].user_text(), Some("preamble"));
+        assert_eq!(history.as_slice()[1].user_text(), Some("mailbox"));
+        assert_eq!(history.as_slice()[2].user_text(), Some("hello"));
+    });
+}
+
+#[test]
+fn queued_input_drains_preamble_and_mailbox() {
+    smol::block_on(async {
+        let id = makima_domain::id::MakimaId::generate();
+        let mailbox = SessionMailbox::new(id);
+        mailbox.push("mailbox".into(), false);
+        let mut input = default_input();
+        input.preamble = vec![Message::observation("preamble".into())];
+        let source = MockInterruptSource::new(vec![ExtractedCommand::Interrupt(vec![input])]);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        agent.mailbox = Some(mailbox);
+        let mut agent = agent.with_interrupt_source(source);
+
+        assert!(agent.handle_queued_command().await.unwrap());
+        drop(agent);
+
+        let text = history
+            .as_slice()
+            .iter()
+            .map(Message::user_text)
+            .collect::<Vec<_>>();
+        assert_eq!(text, [Some("preamble"), Some("mailbox"), Some("hello")]);
+        assert!(history.as_slice()[0].is_observation());
+        assert!(history.as_slice()[1].is_observation());
+    });
+}
+
+#[test]
+fn wake_only_run_does_not_insert_an_empty_user_turn() {
+    smol::block_on(async {
+        let id = makima_domain::id::MakimaId::generate();
+        let mailbox = SessionMailbox::new(id);
+        mailbox.push("failed".into(), true);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        agent.mailbox = Some(mailbox);
+        let mut input = default_input();
+        input.message.clear();
+
+        run_admitted(&mut agent, TurnId::generate(), input).await;
+        drop(agent);
+
+        assert_eq!(history.as_slice().len(), 2);
+        assert!(history.as_slice()[0].is_observation());
+        assert!(matches!(history.as_slice()[1].role, Role::Assistant));
+    });
+}
+
+fn drain_events(rx: &flume::Receiver<Envelope>) -> Vec<Envelope> {
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    events
+}
+
+async fn run_agent(provider: MockProvider, max_turns: Option<u32>) -> (u32, DoneReason) {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _event_rx) = make_agent(provider, &mut history);
+    agent.config.max_turns = max_turns;
+    let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+    match outcome {
+        TurnOutcome::Completed {
+            num_turns, reason, ..
+        } => (num_turns, reason),
+        other => panic!("expected completed outcome, got {other:?}"),
+    }
+}
+
+fn has_event(events: &[Envelope], predicate: impl Fn(&AgentEvent) -> bool) -> bool {
+    events.iter().any(|e| predicate(&e.event))
+}
+
+fn terminal_outcomes(events: &[Envelope]) -> Vec<&TurnOutcome> {
+    events
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            AgentEvent::TurnOutcome(outcome) => Some(outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn run_emits_same_completed_outcome_once() {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+        );
+        let turn_id = TurnId::generate();
+        let outcome = run_admitted(&mut agent, turn_id, default_input()).await;
+        let events = drain_events(&event_rx);
+        let terminal = terminal_outcomes(&events);
+        assert_eq!(terminal, [&outcome]);
+        assert_eq!(outcome.turn_id(), turn_id);
+    });
+}
+
+#[test]
+fn run_emits_same_failed_outcome_once() {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let provider = StubStreamProvider {
+            fail: Some((400, None)),
+            ..Default::default()
+        };
+        let (mut agent, event_rx) = make_agent(provider, &mut history);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        let events = drain_events(&event_rx);
+        assert_eq!(terminal_outcomes(&events), [&outcome]);
+    });
+}
+
+#[test]
+fn reused_agent_fails_then_succeeds() {
+    smol::block_on(async {
+        let provider = ScriptedProvider {
+            results: Mutex::new(VecDeque::from([
+                Err(AgentError::api(400, "bad request")),
+                Ok(text_response(StopReason::EndTurn)),
+            ])),
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(provider, &mut history);
+
+        let failed = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let completed = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+
+        assert!(matches!(failed, TurnOutcome::Failed { num_turns: 0, .. }));
+        assert!(matches!(
+            completed,
+            TurnOutcome::Completed { num_turns: 1, .. }
+        ));
+        let events = drain_events(&event_rx);
+        assert_eq!(terminal_outcomes(&events), [&failed, &completed]);
+    });
+}
+
+#[test]
+fn reused_agent_reports_per_turn_usage_and_turn_count() {
+    smol::block_on(async {
+        let mut first = text_response(StopReason::EndTurn);
+        first.usage.input = 11;
+        let mut second = text_response(StopReason::EndTurn);
+        second.usage.input = 22;
+        let mut history = History::new(Vec::new());
+        let (mut agent, _event_rx) =
+            make_agent(MockProvider::new(vec![first, second]), &mut history);
+
+        let first = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let second = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+
+        assert_eq!(first.usage().input, 11);
+        assert_eq!(second.usage().input, 22);
+        assert_eq!(first.num_turns(), 1);
+        assert_eq!(second.num_turns(), 1);
+    });
+}
+
+#[test]
+fn root_and_child_completions_write_cumulative_usage_once() {
+    const INPUTS: [u32; 3] = [11, 22, 33];
+    const TOTALS: [u32; 3] = [11, 33, 66];
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let model = default_model();
+        let mut session = StoredSession::new(&model.spec(), TEST_CWD);
+        let root = AgentId::generate();
+        let child = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(dir.path(), &session).unwrap();
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        journal
+            .commit(JournalCommit {
+                agents: vec![test_record(child, Some(root))],
+                ..Default::default()
+            })
+            .unwrap();
+
+        for (id, input) in [root, child, root].into_iter().zip(INPUTS) {
+            let mut response = text_response(StopReason::EndTurn);
+            response.usage.input = input;
+            let mut history = History::new(Vec::new()).with_journal(id, Arc::clone(&journal));
+            let mut params = test_params(MockProvider::new(vec![response]));
+            params.agent_id = id;
+            let (tx, _rx) = flume::unbounded();
+            let mut agent = Agent::new(
+                params,
+                AgentRunParams {
+                    history: ActorHistory::new(&mut history),
+                    system: String::new(),
+                    event_tx: EventSender::new(tx),
+                    tools: RequestTools::default(),
+                },
+            );
+            assert!(matches!(
+                run_admitted(&mut agent, TurnId::generate(), default_input()).await,
+                TurnOutcome::Completed { .. }
+            ));
+        }
+        journal.flush().await.unwrap();
+        let log = read_to_string(dir.path().join(format!("{}.jsonl", session.id))).unwrap();
+        let totals: Vec<_> = log
+            .lines()
+            .filter_map(|line| {
+                let Record::Usage {
+                    token_usage,
+                    usage_by_model,
+                } = serde_json::from_str(line).unwrap()
+                else {
+                    return None;
+                };
+                assert_eq!(usage_by_model.len(), 1);
+                assert_eq!(usage_by_model[&model.id], token_usage.billed(None));
+                Some(token_usage.input)
+            })
+            .collect();
+        assert_eq!(totals, TOTALS);
+        let saved = StoredSession::load_from(session.id, dir.path()).unwrap();
+        assert_eq!(
+            SessionJournal::from_session(&saved).unwrap().usage(),
+            journal.usage()
+        );
+    });
+}
+
+#[test]
+fn terminal_delivery_failure_does_not_change_outcome() {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (raw_tx, event_rx) = flume::bounded(1);
+        let (mut agent, event_rx) = make_agent_with_sender(
+            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            &mut history,
+            raw_tx,
+            event_rx,
+        );
+
+        let turn_id = TurnId::generate();
+        let outcome = run_admitted(&mut agent, turn_id, default_input()).await;
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(outcome.turn_id(), turn_id);
+        assert_eq!(outcome.num_turns(), 1);
+        assert_eq!(
+            event_rx
+                .drain()
+                .filter(|envelope| matches!(envelope.event, AgentEvent::TurnOutcome(_)))
+                .count(),
+            0,
+            "terminal delivery must not be retried after the full channel rejects it"
+        );
+    });
+}
+
+fn has_interrupt_in_history(history: &[Message]) -> bool {
+    history.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("<user-interrupt>")))
+    })
+}
+
+fn tool_call_response(tool_name: &str, tool_id: &str) -> StreamResponse {
+    StreamResponse {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                tool_id,
+                tool_name,
+                serde_json::json!({"pattern": "*.nonexistent_test_xyz", "path": "/tmp"}),
+            )],
+            ..Default::default()
+        },
+        usage: TokenUsage::default(),
+        stop_reason: Some(StopReason::ToolUse),
+    }
+}
+
+fn tool_use_response(tool_name: &str, input: Value) -> StreamResponse {
+    StreamResponse {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use("t1", tool_name, input)],
+            ..Default::default()
+        },
+        usage: TokenUsage::default(),
+        stop_reason: Some(StopReason::ToolUse),
+    }
+}
+
+/// A temporary agent closed with its creator's tool can still owe the
+/// turn a response it got; the turn's totals wait for that charge
+/// instead of settling without it.
+#[test]
+fn owed_temporary_charge_lands_in_turn_total() {
+    const TOOL: &str = "start_helper";
+    const OWED: TokenUsage = TokenUsage {
+        input: 1_000,
+        output: 100,
+        cache_read: 0,
+        cache_creation: 0,
+    };
+    smol::block_on(async {
+        let provider = ScriptedProvider {
+            results: Mutex::new(VecDeque::from([
+                Ok(tool_use_response(TOOL, serde_json::json!({}))),
+                Ok(text_response(StopReason::EndTurn)),
+            ])),
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, events) = make_agent(provider, &mut history);
+        let (owed_tx, owed) = flume::bounded(1);
+        let helper = crate::tools::local_tool(ToolAudience::MODEL, move |_, ctx| {
+            owed_tx
+                .send((Arc::clone(&ctx.ledger), ctx.ledger.owe()))
+                .unwrap();
+            Box::pin(async { Ok("started".into()) })
+        });
+        agent = agent.with_local_tools(Arc::new(HashMap::from([(TOOL.into(), helper)])));
+        agent.tools = RequestTools::assembled(
+            serde_json::json!([{"name":TOOL,"description":"fixture","input_schema":{"type":"object"}}]),
+            &agent.config,
+            &agent.model,
+        );
+        let late_charge = async {
+            let (ledger, charge) = owed.recv_async().await.unwrap();
+            let mut completed = 0;
+            while completed < 2 {
+                if let AgentEvent::TurnComplete(_) = events.recv_async().await.unwrap().event {
+                    completed += 1;
+                }
+            }
+            ledger.add(OWED, None, None);
+            drop(charge);
+        };
+        let (outcome, ()) = futures_lite::future::zip(
+            run_admitted(&mut agent, TurnId::generate(), default_input()),
+            late_charge,
+        )
+        .await;
+        assert_eq!(outcome.usage(), OWED);
+    });
+}
+
+/// The agent's hook judges calls to tools that do not exist too, so a
+/// rejection budget it keeps ends a model that repeats an unavailable
+/// name: rejections, then an abort that fails the turn.
+#[test]
+fn pre_tool_hook_budget_covers_unavailable_tools() {
+    const MISSING: &str = "no_such_tool";
+    const REJECTION: &str = "no tools now";
+    const ABORT_REASON: &str = "too many tool calls";
+    const LAST_CALL: &str = "last";
+    const REJECTED_CALLS: usize = 2;
+    smol::block_on(async {
+        let calls = (0..REJECTED_CALLS)
+            .map(|_| serde_json::json!({}))
+            .chain([serde_json::json!({ LAST_CALL: true })])
+            .map(|input| Ok(tool_use_response(MISSING, input)));
+        let provider = ScriptedProvider {
+            results: Mutex::new(calls.collect()),
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let hook = crate::tools::test_support::ScriptedPreToolHook::new(|input| {
+            if input.get(LAST_CALL).is_some() {
+                crate::tools::hook::PreToolVerdict::Abort(ABORT_REASON.into())
+            } else {
+                crate::tools::hook::PreToolVerdict::Reject(REJECTION.into())
+            }
+        });
+        agent.registry.set_pre_tool_call_hook(hook.clone());
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed { failure, .. }
+                if failure.kind == crate::TurnFailureKind::Aborted && failure.diagnostic == ABORT_REASON),
+            "{outcome:?}"
+        );
+        let judged: Vec<_> = hook.seen().into_iter().map(|(tool, _)| tool).collect();
+        assert_eq!(judged, vec![MISSING.to_owned(); REJECTED_CALLS + 1]);
+    });
+}
+
+/// The hook stops the first call and its sibling, neither runs, and the
+/// turn fails instead of asking the model again.
+#[test]
+fn pre_tool_hook_abort_fails_turn() {
+    const TOOL: &str = "report_result";
+    const ABORT_REASON: &str = "handoff only";
+    smol::block_on(async {
+        let calls = StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: ["t1", "t2"]
+                    .map(|id| ContentBlock::tool_use(id, TOOL, serde_json::json!({})))
+                    .into(),
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::ToolUse),
+        };
+        let provider = ScriptedProvider {
+            results: Mutex::new(VecDeque::from([Ok(calls)])),
+        };
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let ran = Arc::new(Mutex::new(0));
+        let recorded = Arc::clone(&ran);
+        let report = crate::tools::local_tool(ToolAudience::MODEL, move |_, _ctx| {
+            *recorded.lock().unwrap() += 1;
+            Box::pin(async { Ok("ran".into()) })
+        });
+        agent = agent.with_local_tools(Arc::new(HashMap::from([(TOOL.into(), report)])));
+        agent.tools = RequestTools::assembled(
+            serde_json::json!([{"name":TOOL,"description":"fixture","input_schema":{"type":"object"}}]),
+            &agent.config,
+            &agent.model,
+        );
+        let hook = crate::tools::test_support::ScriptedPreToolHook::new(|_| {
+            crate::tools::hook::PreToolVerdict::Abort(ABORT_REASON.into())
+        });
+        agent.registry.set_pre_tool_call_hook(hook);
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed { failure, .. }
+                if failure.kind == crate::TurnFailureKind::Aborted && failure.diagnostic == ABORT_REASON),
+            "{outcome:?}"
+        );
+        assert_eq!(*ran.lock().unwrap(), 0);
+        let results: Vec<_> = history
+            .as_slice()
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => Some((content.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, vec![(ABORT_REASON, true); 2]);
+    });
+}
+
+#[test_case(false, false, false; "text_disconnected")]
+#[test_case(true, false, false; "text_full")]
+#[test_case(false, true, false; "tool_disconnected")]
+#[test_case(true, true, false; "tool_full")]
+#[test_case(false, true, true; "retry_tool_disconnected")]
+#[test_case(true, true, true; "retry_tool_full")]
+fn retained_runs_preserve_presentation_channel_failure(full: bool, tools: bool, retry: bool) {
+    smol::block_on(async {
+        const TOOL: &str = "report_result";
+        const TEXT: &str = "response";
+        let mut results = VecDeque::new();
+        if retry {
+            results.push_back(Err(api_error(429, Some(RetryKind::RateLimit))));
+        }
+        if tools {
+            results.push_back(Ok(tool_use_response(TOOL, serde_json::json!({"ok":true}))));
+        }
+        results.push_back(Ok(text_response(StopReason::EndTurn)));
+        let provider = ScriptedProvider {
+            results: Mutex::new(results),
+        };
+        let (tx, rx) = flume::bounded(1);
+        if full {
+            tx.send(Envelope {
+                event: AgentEvent::Nudge,
+                subagent: None,
+                identity: None,
+            })
+            .unwrap();
+        }
+        let (unused_tx, unused_rx) = flume::unbounded();
+        drop(unused_tx);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _) = make_agent_with_sender(provider, &mut history, tx, unused_rx);
+        let retained_rx = if full {
+            Some(rx)
+        } else {
+            drop(rx);
+            None
+        };
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
+        agent.event_tx = agent.event_tx.with_output(ticket.output());
+        agent.timeouts.retry.base_delay = std::time::Duration::ZERO;
+        agent.timeouts.retry.max_delay = std::time::Duration::ZERO;
+        let calls = Arc::new(Mutex::new(0));
+        let recorded = Arc::clone(&calls);
+        let report = crate::tools::local_tool(ToolAudience::MODEL, move |value, _ctx| {
+            assert_eq!(value, serde_json::json!({"ok":true}));
+            *recorded.lock().unwrap() += 1;
+            Box::pin(async { Ok("recorded".into()) })
+        });
+        agent = agent.with_local_tools(Arc::new(std::collections::HashMap::from([(
+            TOOL.into(),
+            report,
+        )])));
+        agent.tools = RequestTools::assembled(
+            serde_json::json!([{"name":TOOL,"description":"fixture","input_schema":{"type":"object"}}]),
+            &agent.config,
+            &agent.model,
+        );
+        let outcome = run_admitted(&mut agent, ticket.turn_id(), default_input()).await;
+        let expected = crate::TurnFailure::from_agent_error(&AgentError::Channel);
+        assert!(matches!(&outcome, TurnOutcome::Failed { failure, .. }
+            if failure.kind == expected.kind && failure.diagnostic == expected.diagnostic));
+        assert_eq!(*calls.lock().unwrap(), 0);
+        ticket.resolve(outcome);
+        assert_eq!(
+            ticket.peek_result().unwrap().text,
+            if retry || tools { "" } else { TEXT }
+        );
+        drop(agent);
+        drop(retained_rx);
+        assert!(!history.as_slice().iter().any(|message| {
+            matches!(message.role, Role::Assistant)
+                && message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text == TEXT))
+        }));
+    });
+}
+
+#[test]
+fn mcp_definitions_refresh_per_request() {
+    smol::block_on(async {
+        let provider = MockProvider::new(vec![
+            tool_use_response(
+                crate::mcp::TOOL_SEARCH_TOOL_NAME,
+                serde_json::json!({"query": "fetch issue"}),
+            ),
+            text_response(StopReason::EndTurn),
+        ]);
+        let captured = Arc::clone(&provider.captured_tools);
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(provider, &mut history);
+        let mut agent = agent.with_mcp(Some(crate::mcp::test_support::stub_session(&[(
+            "srv.fetch_issue",
+            "Fetch a GitHub issue",
+        )])));
+        run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let first = tool_names(&captured[0]);
+        assert!(first.contains(&crate::mcp::TOOL_SEARCH_TOOL_NAME));
+        assert!(!first.contains(&"srv__fetch_issue"));
+        assert!(tool_names(&captured[1]).contains(&"srv__fetch_issue"));
+    });
+}
+
+fn small_context_model(context_window: u32, max_output_tokens: u32) -> Model {
+    let mut model = default_model();
+    model.context_window = context_window;
+    model.max_output_tokens = Some(max_output_tokens);
+    model
+}
+
+#[track_caller]
+fn assert_ends_with_cancel_marker(history: &History) {
+    let last = history.as_slice().last().unwrap();
+    assert!(matches!(last.role, Role::User));
+    assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CANCEL_MARKER));
+}
+
+/// A truncated answer buys another turn, but only until one of the two
+/// budgets runs out: the continuation limit or the caller's `max_turns`.
+#[test_case(&[StopReason::EndTurn], None, 1, DoneReason::EndTurn ; "end_turn_completes")]
+#[test_case(&[StopReason::MaxTokens, StopReason::EndTurn], None, 2, DoneReason::EndTurn ; "max_tokens_continues")]
+#[test_case(&[StopReason::MaxTokens; 4], None, 4, DoneReason::MaxTokens ; "max_tokens_gives_up_after_limit")]
+#[test_case(&[StopReason::MaxTokens, StopReason::EndTurn], Some(1), 1, DoneReason::MaxTurns ; "turn_budget_exhausted")]
+fn turn_counting(
+    stops: &[StopReason],
+    max_turns: Option<u32>,
+    expected_turns: u32,
+    expected_reason: DoneReason,
+) {
+    smol::block_on(async {
+        let responses: Vec<_> = stops.iter().map(|s| text_response(*s)).collect();
+        let provider = MockProvider::new(responses);
+        let (turns, reason) = run_agent(provider, max_turns).await;
+        assert_eq!(turns, expected_turns);
+        assert_eq!(reason, expected_reason);
+    });
+}
+
+#[test_case(Some(true),  true,  true  ; "after_tool_use_turn")]
+#[test_case(Some(false), true,  true  ; "after_text_only_turn")]
+#[test_case(None,        false, false ; "channel_empty")]
+fn interrupt_handling(queued: Option<bool>, expect_consumed: bool, expect_injected: bool) {
+    smol::block_on(async {
+        let source = if queued.is_some() {
+            Some(MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
+                vec![default_input()],
+            )]))
+        } else {
+            None
+        };
+
+        let tool_use = queued.unwrap_or(true);
+        let responses = if tool_use {
+            vec![
+                tool_call_response("glob", "t1"),
+                text_response(StopReason::EndTurn),
+            ]
+        } else {
+            vec![
+                text_response(StopReason::EndTurn),
+                text_response(StopReason::EndTurn),
+            ]
+        };
+
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        if let Some(s) = source {
+            agent = agent.with_interrupt_source(s);
+        }
+        let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let events = drain_events(&event_rx);
+
+        assert_eq!(
+            has_event(&events, |e| matches!(
+                e,
+                AgentEvent::QueueItemConsumed { .. }
+            )),
+            expect_consumed,
+        );
+        assert_eq!(
+            has_interrupt_in_history(history.as_slice()),
+            expect_injected
+        );
+    });
+}
+
+fn cancelled_token() -> CancelToken {
+    let (trigger, token) = CancelToken::new();
+    trigger.cancel();
+    token
+}
+
+/// A compaction taken from the queue runs in the turn; cancelling it
+/// through its own token cancels it alone, before its strategy runs, and
+/// the turn goes on. After a final reply that leaves the turn nothing
+/// to do, so a reply over the threshold compacts before the next turn's
+/// request instead.
+#[test_case(
+    vec![ExtractedCommand::Compact { instructions: None, op: None, cancel: None }],
+    vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn)],
+    1,
+    true
+    ; "compaction_via_interrupt_source"
+)]
+#[test_case(
+    vec![ExtractedCommand::Compact { instructions: None, op: None, cancel: Some(cancelled_token()) }],
+    vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn)],
+    0,
+    false
+    ; "cancelled_extracted_compaction_keeps_the_turn"
+)]
+#[test_case(
+    vec![ExtractedCommand::Compact { instructions: None, op: None, cancel: Some(cancelled_token()) }],
+    vec![measured_reply()],
+    0,
+    false
+    ; "cancelled_extracted_compaction_leaves_auto_compaction_to_next_turn"
+)]
+fn compaction_through_interrupt(
+    commands: Vec<ExtractedCommand>,
+    responses: Vec<StreamResponse>,
+    compactions: usize,
+    compacted: bool,
+) {
+    smol::block_on(async {
+        let source = MockInterruptSource::new(commands);
+
+        let mut history =
+            History::new((0..10).map(|i| Message::user(format!("msg {i}"))).collect());
+        let provider = MockProvider::new(responses);
+        let requests = Arc::clone(&provider.captured_messages);
+        let (agent, _event_rx) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        let mut agent = agent.with_interrupt_source(source);
+        agent.model = Arc::new(compacting_model());
+        let result = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+
+        assert!(matches!(result, TurnOutcome::Completed { .. }));
+        assert_eq!(strategy.calls.lock().unwrap().len(), compactions);
+        let last = requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            last.first().and_then(Message::first_text_content) == Some(SCRIPTED_CHECKPOINT),
+            compacted
+        );
+    });
+}
+
+/// A compaction taken from the queue after a final reply and cancelled
+/// on its own changes nothing, so the turn ends with that reply instead
+/// of asking the provider again.
+#[test]
+fn cancelled_extracted_compaction_after_final_reply_ends_the_turn() {
+    smol::block_on(async {
+        let source = MockInterruptSource::new(vec![ExtractedCommand::Compact {
+            instructions: None,
+            op: None,
+            cancel: Some(cancelled_token()),
+        }]);
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        let mut agent = agent.with_interrupt_source(source);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert!(strategy.calls.lock().unwrap().is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    });
+}
+
+#[test_case(true,  170_000, true  ; "enabled_and_over_threshold")]
+#[test_case(true,  150_000, false ; "enabled_but_below_threshold")]
+#[test_case(false, 170_000, false ; "disabled_even_over_threshold")]
+fn try_auto_compact_behavior(enabled: bool, context_size: u32, expected: bool) {
+    smol::block_on(async {
+        let mut history = History::new(vec![Message::user("go".into()), reply_text("done".into())]);
+        let (mut agent, event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        agent.model = Arc::new(small_context_model(200_000, 8_192));
+        agent.config.auto_compact = enabled;
+        agent.context_size = context_size;
+        let result = agent.try_auto_compact().await.unwrap();
+
+        assert_eq!(result, expected);
+        assert_eq!(strategy.calls.lock().unwrap().len(), usize::from(expected));
+        drop(agent);
+        assert_eq!(
+            has_event(&drain_events(&event_rx), |e| matches!(
+                e,
+                AgentEvent::CompactionStarted { .. }
+            )),
+            expected,
+        );
+    });
+}
+
+#[test]
+fn do_compact_appends_post_instructions_to_continue_message() {
+    smol::block_on(async {
+        const POST: &str = "Re-read plan.md";
+        let mut history = History::new(vec![Message::user("go".into()), reply_text("done".into())]);
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        ScriptedStrategy::install(&agent.registry);
+        agent.config.post_compaction_instructions = Some(POST.into());
+        agent
+            .do_compact(None, None, None, CompactionMode::InTurn)
+            .await
+            .unwrap();
+        drop(agent);
+
+        let last = history.as_slice().last().unwrap();
+        assert!(matches!(
+            &last.content[0],
+            ContentBlock::Text { text } if text.ends_with(POST) && text != POST
+        ));
+    });
+}
+
+const OVER_THRESHOLD: u32 = 19_000;
+const POST_COMPACTION: &str = "post compaction instructions";
+const NEXT_INPUT: &str = "next input";
+const RESTATE: &str = "restate the answer";
+const COMPACTION_RAISED: &str = "strategy gave up";
+const CONTINUE_AFTER_COMPACT_PREFIX: &str = "Continue with the next step";
+/// Over the threshold of `compacting_model` as message bytes on their own.
+const OVER_THRESHOLD_CHARS: usize = 76_000;
+/// Under that threshold alone, over it with as much system prompt.
+const HALF_THRESHOLD_CHARS: usize = 40_000;
+const SMALL_CHARS: usize = 400;
+/// A measured request well under the threshold of `compacting_model`.
+const SMALL_MEASURED: u32 = 100;
+
+fn compacting_model() -> Model {
+    small_context_model(20_000, 4_096)
+}
+
+fn reply_text(text: String) -> Message {
+    assistant_response(vec![ContentBlock::Text { text }]).message
+}
+
+fn measured_reply() -> StreamResponse {
+    let mut reply = text_response(StopReason::EndTurn);
+    reply.usage.input = OVER_THRESHOLD;
+    reply
+}
+
+fn texts(messages: &[Message]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|message| message.first_text_content().unwrap_or_default())
+        .collect()
+}
+
+fn compaction_events(events: &[Envelope]) -> (usize, Vec<CompactionStatus>) {
+    let started = events
+        .iter()
+        .filter(|envelope| matches!(envelope.event, AgentEvent::CompactionStarted { .. }))
+        .count();
+    let done = events
+        .iter()
+        .filter_map(|envelope| match &envelope.event {
+            AgentEvent::CompactionDone { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+    (started, done)
+}
+
+/// An over-threshold final reply without usage from the provider.
+fn unmeasured_reply() -> StreamResponse {
+    assistant_response(vec![ContentBlock::Text {
+        text: "x".repeat(OVER_THRESHOLD_CHARS),
+    }])
+}
+
+/// An over-threshold final reply to a request measured well under it.
+fn long_reply_to_small_request() -> StreamResponse {
+    let mut reply = unmeasured_reply();
+    reply.usage.input = SMALL_MEASURED;
+    reply
+}
+
+const RESUMABLE_TOOL: &str = "resumable_probe";
+const RESUMED_OUTPUT: &str = "resumed answer";
+
+/// A stateless tool a restart runs again.
+struct ResumableProbe;
+
+struct ResumableRun;
+
+impl crate::tools::ToolInvocation for ResumableRun {
+    fn start_header(&self) -> crate::tools::HeaderFuture {
+        crate::tools::HeaderFuture::Ready(crate::tools::HeaderResult::plain(RESUMABLE_TOOL.into()))
+    }
+
+    fn execute<'a>(self: Box<Self>, _: &'a ToolContext) -> crate::tools::ExecFuture<'a> {
+        Box::pin(async { Ok(crate::ToolOutput::Plain(RESUMED_OUTPUT.into())).into() })
+    }
+}
+
+impl crate::tools::Tool for ResumableProbe {
+    fn name(&self) -> &str {
+        RESUMABLE_TOOL
+    }
+
+    fn description(&self, _: &crate::tools::DescriptionContext) -> std::borrow::Cow<'_, str> {
+        "resumable probe".into()
+    }
+
+    fn schema(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+
+    fn resumable(&self) -> bool {
+        true
+    }
+
+    fn parse(
+        &self,
+        _: &Value,
+    ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
+        Ok(Box::new(ResumableRun))
+    }
+}
+
+/// Whether every call in {messages} has its result in the next message.
+fn results_follow_calls(messages: &[Message]) -> bool {
+    messages.iter().enumerate().all(|(index, message)| {
+        message.tool_uses().all(|(id, _, _)| {
+            messages.get(index + 1).is_some_and(|next| {
+                next.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)
+                })
+            })
+        })
+    })
+}
+
+/// How the turns after a restart with a pending call go.
+#[derive(Clone, Copy, Debug)]
+enum Restart {
+    /// One turn, under the threshold.
+    Plain,
+    /// One turn that compacts first.
+    Compacting,
+    /// A turn whose compaction fails, then one whose compaction works.
+    CompactionRetried,
+    /// A turn whose model preparation fails, then one that runs.
+    PreparationRetried,
+}
+
+const PREPARATION_FAILURE: &str = "model preparation failed";
+
+/// Fails its first model preparation, then streams through {inner}.
+struct FlakyPreparation {
+    inner: MockProvider,
+    failed: AtomicBool,
+}
+
+impl Provider for FlakyPreparation {
+    fn model_preparation(
+        &self,
+    ) -> Option<BoxFuture<'_, Result<&makima_providers::PreparedProvider, AgentError>>> {
+        (!self.failed.swap(true, Ordering::SeqCst)).then(|| {
+            Box::pin(async {
+                Err(AgentError::Config {
+                    message: PREPARATION_FAILURE.into(),
+                })
+            }) as BoxFuture<'_, _>
+        })
+    }
+
+    fn stream_message<'a>(
+        &'a self,
+        model: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        events: &'a flume::Sender<ProviderEvent>,
+        options: RequestOptions,
+        session: Option<&'a SessionRef>,
+        invocation: &'a Invocation,
+        delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        self.inner.stream_message(
+            model, messages, system, tools, events, options, session, invocation, delivery,
+        )
+    }
+}
+
+/// A session restored while a resumable call still waited for its result
+/// answers the call before anything else: no provider request and no
+/// compacted history ever has a user message between a call and its
+/// result, also when a compaction fails and the next turn retries it.
+#[test_case(Restart::Plain ; "plain_restart")]
+#[test_case(Restart::Compacting ; "pre_turn_compaction")]
+#[test_case(Restart::CompactionRetried ; "failed_compaction_then_retry")]
+#[test_case(Restart::PreparationRetried ; "failed_preparation_then_retry")]
+fn restored_pending_call_is_answered_before_new_input(restart: Restart) {
+    smol::block_on(async {
+        const PENDING_CALL: &str = "pending";
+        let calling = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                PENDING_CALL,
+                RESUMABLE_TOOL,
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        };
+        let first = match restart {
+            Restart::Plain | Restart::PreparationRetried => Message::user(NEXT_INPUT.into()),
+            Restart::Compacting | Restart::CompactionRetried => {
+                Message::user("x".repeat(OVER_THRESHOLD_CHARS))
+            }
+        };
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::restored_exact(HistorySnapshot::new(vec![
+            first,
+            reply_text(NEXT_INPUT.into()),
+            Message::user(NEXT_INPUT.into()),
+            calling.clone(),
+        ]));
+        let (mut agent, _events) = match restart {
+            Restart::PreparationRetried => make_agent(
+                FlakyPreparation {
+                    inner: provider,
+                    failed: AtomicBool::new(false),
+                },
+                &mut history,
+            ),
+            _ => make_agent(provider, &mut history),
+        };
+        agent
+            .registry
+            .register(
+                Arc::new(ResumableProbe),
+                crate::tools::ToolSource::Lua {
+                    plugin: Arc::from(RESUMABLE_TOOL),
+                },
+            )
+            .unwrap();
+        agent.model = Arc::new(compacting_model());
+        let mut histories = Vec::new();
+        if matches!(restart, Restart::PreparationRetried) {
+            let failed = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            assert!(matches!(failed, TurnOutcome::Failed { .. }));
+        }
+        if matches!(restart, Restart::CompactionRetried) {
+            let raising = ScriptedStrategy::new(Script::Raise(NEXT_INPUT.into()));
+            agent.registry.set_compaction_strategy(Arc::clone(&raising));
+            let failed = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+            assert!(matches!(failed, TurnOutcome::Failed { .. }));
+            histories.extend(raising.histories.lock().unwrap().iter().cloned());
+        }
+        let strategy = ScriptedStrategy::install(&agent.registry);
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(agent);
+        histories.extend(strategy.histories.lock().unwrap().iter().cloned());
+        assert_eq!(
+            histories.is_empty(),
+            matches!(restart, Restart::Plain | Restart::PreparationRetried)
+        );
+        let requests = requests.lock().unwrap();
+        assert!(
+            histories
+                .iter()
+                .map(|history| &history[..])
+                .chain(requests.iter().map(|request| &request[..]))
+                .all(results_follow_calls)
+        );
+        let answered = histories
+            .iter()
+            .map(|history| &history[..])
+            .chain(requests.iter().map(|request| &request[..]))
+            .any(|messages| {
+                messages.iter().flat_map(|message| &message.content).any(|block| {
+                    matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false }
+                        if tool_use_id == PENDING_CALL && content == RESUMED_OUTPUT)
+                })
+            });
+        assert!(answered);
+    });
+}
+
+/// A final reply over the threshold ends its turn intact and records the
+/// measurement of the request it answered; the next turn compacts first,
+/// with only the post-compaction instructions after the replacement,
+/// then sends its input. One settlement, from the deferred compaction.
+/// The reply itself is not in the measurement and is estimated, so a
+/// long reply alone crosses the threshold. A reply without usage records
+/// no measurement, so the next turn estimates instead.
+#[test_case(measured_reply, Some(OVER_THRESHOLD) ; "final_text_over_threshold_defers_compaction_to_next_turn")]
+#[test_case(long_reply_to_small_request, Some(SMALL_MEASURED) ; "unmeasured_reply_alone_crosses_threshold")]
+#[test_case(unmeasured_reply, None ; "missing_usage_falls_back_to_estimate")]
+fn final_text_over_threshold_defers_compaction(
+    reply: fn() -> StreamResponse,
+    measured: Option<u32>,
+) {
+    smol::block_on(async {
+        let provider = MockProvider::new(vec![reply(), text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (mut agent, events) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        agent.model = Arc::new(compacting_model());
+        agent.config.post_compaction_instructions = Some(POST_COMPACTION.into());
+
+        let first = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let ids = &agent.history.snapshot().ids;
+        let request_tip = HistoryTip::of(&ids[..ids.len() - 1]).filter(|_| measured.is_some());
+        assert!(matches!(
+            first,
+            TurnOutcome::Completed { context_size, measured_tip, .. }
+                if context_size == measured.unwrap_or_default()
+                    && measured_tip.map(|measured| measured.tip) == request_tip
+        ));
+        assert!(strategy.calls.lock().unwrap().is_empty());
+        assert_eq!(agent.history.as_slice().last(), Some(&reply().message));
+
+        let mut next = default_input();
+        next.message = NEXT_INPUT.into();
+        let second = run_admitted(&mut agent, TurnId::generate(), next).await;
+        assert!(matches!(second, TurnOutcome::Completed { .. }));
+        drop(agent);
+        assert_eq!(strategy.calls.lock().unwrap().len(), 1);
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            texts(&requests[1]),
+            [SCRIPTED_CHECKPOINT, POST_COMPACTION, NEXT_INPUT]
+        );
+        assert_eq!(
+            compaction_events(&drain_events(&events)),
+            (1, vec![CompactionStatus::Completed])
+        );
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Continuation {
+    JoinedInstruction,
+    CompletionRecovery,
+}
+
+/// When the turn goes on after its final reply, it compacts in-turn
+/// before the continuation is appended, with the generic continue
+/// message.
+#[test_case(Continuation::JoinedInstruction, STEERING_MESSAGE ; "joined_instruction_compacts_in_turn_instead_of_deferring")]
+#[test_case(Continuation::CompletionRecovery, RESTATE ; "completion_recovery_compacts_in_turn_instead_of_deferring")]
+fn continued_turn_compacts_in_turn(continuation: Continuation, appended: &str) {
+    smol::block_on(async {
+        let provider =
+            MockProvider::new(vec![measured_reply(), text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        agent = match continuation {
+            Continuation::JoinedInstruction => {
+                agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+                    pending: Mutex::default(),
+                    inject_on_finish: Mutex::new(true),
+                    submitted: Mutex::new(false),
+                })))
+            }
+            Continuation::CompletionRecovery => {
+                let restated = AtomicBool::new(false);
+                agent.with_completion_check(Arc::new(move || {
+                    Ok((!restated.swap(true, Ordering::SeqCst)).then(|| RESTATE.to_owned()))
+                }))
+            }
+        };
+        agent.model = Arc::new(compacting_model());
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(agent);
+        assert_eq!(strategy.calls.lock().unwrap().len(), 1);
+        let requests = requests.lock().unwrap();
+        let continued = texts(&requests[1]);
+        assert_eq!(continued.len(), 3);
+        assert_eq!(continued[0], SCRIPTED_CHECKPOINT);
+        assert!(continued[1].starts_with(CONTINUE_AFTER_COMPACT_PREFIX));
+        assert!(continued[2].contains(appended));
+    });
+}
+
+/// Replies over the threshold and, when {joins}, takes a follow-up into
+/// the inbox while it streams, as a user typing during the reply.
+struct JoiningProvider {
+    inbox: Arc<FinishRaceInbox>,
+    joins: bool,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Provider for JoiningProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if self.joins {
+                let mut input = default_input();
+                input.message = STEERING_MESSAGE.into();
+                self.inbox.pending.lock().unwrap().push(input);
+            }
+            Ok(measured_reply())
+        })
+    }
+}
+
+/// A failed in-turn compaction fails the turn, yet the instruction that
+/// joined it lands in the history rather than vanishing, whether it was
+/// drained before the compaction or still waited in the inbox.
+#[test_case(true ; "failed_in_turn_compaction_keeps_drained_instruction")]
+#[test_case(false ; "failed_in_turn_compaction_keeps_waiting_instruction")]
+fn failed_in_turn_compaction_keeps_joined_instruction(joins_during_reply: bool) {
+    smol::block_on(async {
+        let inbox = Arc::new(FinishRaceInbox {
+            pending: Mutex::default(),
+            inject_on_finish: Mutex::new(!joins_during_reply),
+            submitted: Mutex::new(false),
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let provider = JoiningProvider {
+            inbox: Arc::clone(&inbox),
+            joins: joins_during_reply,
+            requests: Arc::clone(&requests),
+        };
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::new(Script::Raise(COMPACTION_RAISED.into()));
+        agent
+            .registry
+            .set_compaction_strategy(Arc::clone(&strategy));
+        let mut agent = agent.with_turn_inbox(Some(inbox));
+        agent.model = Arc::new(compacting_model());
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert!(matches!(
+            &outcome,
+            TurnOutcome::Failed { failure, .. }
+                if failure.kind == crate::TurnFailureKind::Compaction
+        ));
+        assert_eq!(strategy.calls.lock().unwrap().len(), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(history.as_slice().last().is_some_and(|message| {
+            message
+                .first_text_content()
+                .is_some_and(|text| text.contains(STEERING_MESSAGE))
+        }));
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Measured {
+    Absent,
+    Matching,
+    /// Measured under a system prompt the next request no longer has.
+    RequestChanged,
+    Replaced,
+    Edited,
+    MiddleEdited,
+}
+
+/// The check before a turn trusts a measurement of the request behind
+/// the final reply only while the history still starts with that
+/// request and the next one would go out with the same model, system
+/// prompt, tools and options; the reply and anything after it are
+/// estimated. Otherwise it estimates messages, system prompt and tool
+/// schemas, in both directions when the request changed.
+#[test_case(Measured::Absent, OVER_THRESHOLD, OVER_THRESHOLD_CHARS, 0, true ; "pre_turn_check_uses_estimate_without_recorded_size")]
+#[test_case(Measured::Absent, OVER_THRESHOLD, HALF_THRESHOLD_CHARS, HALF_THRESHOLD_CHARS, true ; "pre_turn_fallback_estimate_includes_system_and_tools")]
+#[test_case(Measured::Absent, OVER_THRESHOLD, HALF_THRESHOLD_CHARS, 0, false ; "legacy_outcome_without_tip_uses_estimate")]
+#[test_case(Measured::Matching, OVER_THRESHOLD, SMALL_CHARS, 0, true ; "matching_measurement_overrides_estimate")]
+#[test_case(Measured::Matching, SMALL_MEASURED, OVER_THRESHOLD_CHARS, 0, true ; "matching_measurement_estimates_the_reply")]
+#[test_case(Measured::RequestChanged, OVER_THRESHOLD, SMALL_CHARS, SMALL_CHARS, false ; "changed_request_drops_large_measurement")]
+#[test_case(Measured::RequestChanged, SMALL_MEASURED, SMALL_CHARS, OVER_THRESHOLD_CHARS, true ; "changed_request_drops_small_measurement")]
+#[test_case(Measured::Replaced, OVER_THRESHOLD, SMALL_CHARS, 0, false ; "replacement_invalidates_stored_measurement")]
+#[test_case(Measured::Edited, OVER_THRESHOLD, SMALL_CHARS, 0, false ; "history_edit_invalidates_stored_measurement")]
+#[test_case(Measured::MiddleEdited, OVER_THRESHOLD, SMALL_CHARS, 0, false ; "middle_edit_invalidates_stored_measurement")]
+fn pre_turn_check(
+    measured: Measured,
+    measured_size: u32,
+    message_chars: usize,
+    system_chars: usize,
+    compacts: bool,
+) {
+    smol::block_on(async {
+        const REQUEST_LEN: usize = 3;
+        let messages = vec![
+            Message::user("question".into()),
+            reply_text("draft".into()),
+            Message::user("follow up".into()),
+            reply_text("x".repeat(message_chars)),
+        ];
+        let mut history = History::new(messages.clone());
+        let request_tip = HistoryTip::of(&history.snapshot().ids[..REQUEST_LEN]).unwrap();
+        match measured {
+            Measured::Replaced => {
+                history.replace_compacted(messages.clone()).unwrap();
+            }
+            Measured::Edited => history.replace(messages[1..].to_vec()),
+            Measured::MiddleEdited => {
+                let mut edited = messages.clone();
+                edited[1] = reply_text("edited draft".into());
+                history.replace(edited);
+                assert_eq!(
+                    history.snapshot().ids[REQUEST_LEN - 1],
+                    request_tip.message_id
+                );
+            }
+            Measured::Absent | Measured::Matching | Measured::RequestChanged => {}
+        }
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        agent.model = Arc::new(compacting_model());
+        let system = "s".repeat(system_chars);
+        if !matches!(measured, Measured::RequestChanged) {
+            agent.system = system.clone();
+        }
+        admit(&mut agent);
+        agent.bind_admission();
+        let request = agent.assemble_request_inputs().unwrap().fingerprint();
+        agent.system = system;
+        agent.measurement = (!matches!(measured, Measured::Absent)).then_some(ContextMeasurement {
+            tip: request_tip,
+            request,
+            context_size: measured_size,
+        });
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(agent);
+        assert_eq!(strategy.calls.lock().unwrap().len(), usize::from(compacts));
+        let first = requests.lock().unwrap()[0]
+            .first()
+            .and_then(|message| message.first_text_content().map(str::to_owned));
+        assert_eq!(first.as_deref() == Some(SCRIPTED_CHECKPOINT), compacts);
+    });
+}
+
+/// A failed compaction before the turn fails it with a compaction error
+/// before any request is sent, and the input the turn accepted goes to
+/// its history. The next turn retries the compaction, which compacts
+/// what the model saw and keeps both failed inputs out of it: they
+/// follow the checkpoint and its instructions, once each and in order,
+/// so the model answers them before the new input.
+#[test]
+fn pre_turn_compaction_failure_keeps_input_and_retries() {
+    const FAILED_INPUTS: [&str; 2] = ["first failed input", "second failed input"];
+    smol::block_on(async {
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ]);
+        let before = history.snapshot().clone();
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.captured_messages);
+        let (mut agent, events) = make_agent(provider, &mut history);
+        let failing = ScriptedStrategy::new(Script::Raise(COMPACTION_RAISED.into()));
+        agent.registry.set_compaction_strategy(Arc::clone(&failing));
+        agent.model = Arc::new(compacting_model());
+        agent.config.post_compaction_instructions = Some(POST_COMPACTION.into());
+        for (turn, text) in FAILED_INPUTS.into_iter().enumerate() {
+            let mut input = default_input();
+            input.message = text.into();
+            let outcome = run_admitted(&mut agent, TurnId::generate(), input).await;
+            assert!(matches!(
+                &outcome,
+                TurnOutcome::Failed { failure, .. }
+                    if failure.kind == crate::TurnFailureKind::Compaction
+                        && failure.diagnostic.contains(COMPACTION_RAISED)
+            ));
+            assert_eq!(agent.history.len(), before.messages.len() + turn + 1);
+            assert_eq!(agent.history.snapshot().epoch, before.epoch);
+        }
+        let compacting = ScriptedStrategy::install(&agent.registry);
+        let mut next = default_input();
+        next.message = NEXT_INPUT.into();
+        let outcome = run_admitted(&mut agent, TurnId::generate(), next).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(agent);
+        assert_eq!(failing.calls.lock().unwrap().len(), 2);
+        for compacted in failing.histories.lock().unwrap().iter() {
+            assert_eq!(compacted[..], before.messages[..]);
+        }
+        assert_eq!(
+            compacting.histories.lock().unwrap()[0][..],
+            before.messages[..]
+        );
+        assert_eq!(
+            texts(&requests.lock().unwrap()[0]),
+            [
+                SCRIPTED_CHECKPOINT,
+                POST_COMPACTION,
+                FAILED_INPUTS[0],
+                FAILED_INPUTS[1],
+                NEXT_INPUT
+            ]
+        );
+        assert_eq!(
+            compaction_events(&drain_events(&events)).1,
+            [
+                CompactionStatus::Failed,
+                CompactionStatus::Failed,
+                CompactionStatus::Completed
+            ]
+        );
+    });
+}
+
+/// A provider that resolves to {prepared} before the run sends anything.
+struct PreparingProvider {
+    prepared: PreparedProvider,
+}
+
+impl Provider for PreparingProvider {
+    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedProvider, AgentError>>> {
+        Some(Box::pin(async { Ok(&self.prepared) }))
+    }
+
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: RequestOptions,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        unreachable!("the run streams through the prepared provider")
+    }
+}
+
+/// The check before a turn measures against the window of the model the
+/// provider prepared, not the one the agent was configured with.
+#[test]
+fn pre_turn_check_uses_prepared_model_window() {
+    smol::block_on(async {
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ]);
+        let prepared = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&prepared.captured_messages);
+        let provider = PreparingProvider {
+            prepared: PreparedProvider {
+                model: compacting_model(),
+                provider: Arc::new(prepared),
+            },
+        };
+        let (mut agent, events) = make_agent(provider, &mut history);
+        let strategy = ScriptedStrategy::install(&agent.registry);
+        agent.context_size = estimate_message_tokens(agent.history.as_slice());
+        assert!(
+            !agent.over_threshold(),
+            "under the configured model's window"
+        );
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(agent);
+        assert_eq!(strategy.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            requests.lock().unwrap()[0][0].first_text_content(),
+            Some(SCRIPTED_CHECKPOINT)
+        );
+        let events = drain_events(&events);
+        let switched = events
+            .iter()
+            .position(|envelope| matches!(envelope.event, AgentEvent::ModelSwitched { .. }));
+        let compacting = events
+            .iter()
+            .position(|envelope| matches!(envelope.event, AgentEvent::CompactionStarted { .. }));
+        assert!(switched.is_some() && switched < compacting);
+    });
+}
+
+#[test]
+fn cancel_token_aborts_during_api_call() {
+    smol::block_on(async {
+        let (trigger, cancel) = CancelToken::new();
+        trigger.cancel();
+
+        let mut history = History::new(Vec::new());
+        let (agent, event_rx) = make_agent(StubStreamProvider::default(), &mut history);
+        let mut agent = agent.with_cancel(cancel);
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        drop(agent);
+        assert_ends_with_cancel_marker(&history);
+        let events = drain_events(&event_rx);
+        assert_eq!(terminal_outcomes(&events), [&outcome]);
+        assert!(matches!(
+            &outcome,
+            TurnOutcome::Cancelled {
+                turn_id: actual_turn_id,
+                reason: TurnCancellationReason::User,
+                ..
+            } if *actual_turn_id == outcome.turn_id()
+        ));
+    });
+}
+
+#[test_case(true ; "delivered_is_ended_and_linked")]
+#[test_case(false ; "undelivered_is_neither_ended_nor_linked")]
+fn cancelled_turn_ends_its_conversation_and_the_next_turn_starts_another(delivered: bool) {
+    smol::block_on(async {
+        let conversations = Arc::new(Mutex::new(Vec::new()));
+        let (ended_tx, ended_rx) = flume::unbounded();
+        let mut history = History::new(Vec::new());
+        let original = Arc::clone(history.conversation_id());
+        let (trigger, cancel) = CancelToken::new();
+        let probe = ConversationProbe {
+            cancel_first: Mutex::new(Some(trigger)),
+            deliver_before_cancel: delivered,
+            conversations: Arc::clone(&conversations),
+            ended: ended_tx,
+        };
+        let (agent, _events) = make_agent(probe, &mut history);
+        let mut agent = agent.with_cancel(cancel);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        drop(agent);
+        // With the agent gone only a detached end call still holds the
+        // provider, and with it the sender.
+        assert_eq!(
+            ended_rx.recv_async().await.ok(),
+            delivered.then(|| (Arc::clone(&original), ConversationEnd::Cancelled))
+        );
+
+        let probe = ConversationProbe {
+            cancel_first: Mutex::new(None),
+            deliver_before_cancel: false,
+            conversations: Arc::clone(&conversations),
+            ended: flume::unbounded().0,
+        };
+        let (mut agent, _events) = make_agent(probe, &mut history);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        drop(agent);
+        let conversations = conversations.lock().unwrap();
+        let [(cancelled, sent), (next, _)] = &conversations[..] else {
+            panic!("expected two requests, got {}", conversations.len());
+        };
+        assert_eq!(cancelled.conversation_id, original);
+        assert_eq!(cancelled.previous, None);
+        assert_eq!(&next.conversation_id, history.conversation_id());
+        assert_eq!(
+            next.previous,
+            delivered.then_some(ConversationLink {
+                id: original,
+                relation: ConversationRelation::Continues,
+                shared: *sent,
+                cancelled: true,
+            })
+        );
+    });
+}
+
+#[test_case(false, false, None ; "undelivered_first_request_stays_unsent")]
+#[test_case(false, true, Some(1) ; "delivered_failure_records_the_request")]
+#[test_case(true, false, Some(1) ; "undelivered_later_request_keeps_the_last_sent")]
+#[test_case(true, true, Some(2) ; "delivered_later_request_records_its_length")]
+fn failed_turn_records_only_a_delivered_request(prior: bool, delivered: bool, sent: Option<usize>) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        if prior {
+            history.push(Message::user("earlier".into()));
+            history.mark_sent();
+        }
+        let provider = DeliveringProvider {
+            marks: delivered,
+            marked: None,
+            release: None,
+        };
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        drop(agent);
+        assert_eq!(history.conversation().sent, sent);
+    });
+}
+
+#[test]
+fn delivery_is_published_before_the_stream_ends() {
+    smol::block_on(async {
+        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
+        let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
+        let (marked_tx, marked_rx) = flume::bounded(1);
+        let (release_tx, release_rx) = flume::bounded(1);
+        let provider = DeliveringProvider {
+            marks: true,
+            marked: Some(marked_tx),
+            release: Some(release_rx),
+        };
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let published = async {
+            marked_rx.recv_async().await.unwrap();
+            let sent = mirror.load().conversation.as_ref().and_then(|c| c.sent);
+            release_tx.send(()).unwrap();
+            sent
+        };
+        let (outcome, sent) = futures_lite::future::zip(
+            run_admitted(&mut agent, TurnId::generate(), default_input()),
+            published,
+        )
+        .await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert_eq!(sent, Some(1));
+    });
+}
+
+#[test]
+fn restart_closes_pending_calls_before_the_provider_request() {
+    smol::block_on(async {
+        const CALL_ID: &str = "interrupted-call";
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let captured = Arc::clone(&provider.captured_messages);
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                CALL_ID,
+                "bash",
+                serde_json::json!({}),
+            )],
+            ..Default::default()
+        };
+        let mut history = History::new(vec![
+            Message::user("continue task".into()),
+            assistant.clone(),
+        ]);
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let outcome = run_admitted(
+            &mut agent,
+            TurnId::generate(),
+            AgentInput {
+                message: String::new(),
+                ..default_input()
+            },
+        )
+        .await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].len(), 3);
+        assert_eq!(captured[0][1], assistant);
+        assert!(matches!(&captured[0][2].content[0],
+            ContentBlock::ToolResult { tool_use_id, content, is_error: true }
+            if tool_use_id == CALL_ID && content == super::super::history::RESTART_TOOL_INTERRUPTION));
+    });
+}
+
+#[test]
+fn dropping_a_partial_stream_does_not_publish_the_response() {
+    const PARTIAL: &str = "uncommitted answer";
+    smol::block_on(async {
+        let provider = StubStreamProvider {
+            delta: Some(PARTIAL),
+            ..Default::default()
+        };
+        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
+        let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
+        let (mut agent, events) = make_agent(provider, &mut history);
+        {
+            let mut run = pin!(run_admitted(
+                &mut agent,
+                TurnId::generate(),
+                default_input()
+            ));
+            futures_lite::future::or(
+                async {
+                    let _ = (&mut run).await;
+                    panic!("stream must remain pending");
+                },
+                async {
+                    loop {
+                        if matches!(
+                            events.recv_async().await.unwrap().event,
+                            AgentEvent::TextDelta { .. }
+                        ) {
+                            break;
+                        }
+                    }
+                },
+            )
+            .await;
+        }
+        drop(agent);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.as_slice()[0].role, Role::User);
+        assert_eq!(mirror.load().messages.as_slice(), history.as_slice());
+    });
+}
+
+#[test]
+fn cancel_mid_stream_keeps_partial_text_in_history() {
+    const PARTIAL: &str = "partial answer";
+    smol::block_on(async {
+        let (trigger, cancel) = CancelToken::new();
+        let provider = StubStreamProvider {
+            delta: Some(PARTIAL),
+            cancel_after_delta: Mutex::new(Some(trigger)),
+            ..Default::default()
+        };
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(provider, &mut history);
+        let mut agent = agent.with_cancel(cancel);
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        drop(agent);
+        assert_ends_with_cancel_marker(&history);
+        let messages = history.as_slice();
+        let partial = &messages[messages.len() - 2];
+        assert!(matches!(partial.role, Role::Assistant));
+        let expected = format!("{PARTIAL}\n\n{CANCELLED_TEXT_NOTE}");
+        assert!(
+            matches!(&partial.content[0], ContentBlock::Text { text } if *text == expected),
+            "kept text must carry the truncation note so the model never resumes it"
+        );
+    });
+}
+
+/// The `Retry` event already made the view drop the failed attempt's
+/// text, so history must not resurrect it (see `StreamError`).
+#[test]
+fn cancel_during_retry_backoff_discards_failed_attempt_text() {
+    const PARTIAL: &str = "doomed attempt";
+    smol::block_on(async {
+        let (trigger, cancel) = CancelToken::new();
+        let provider = StubStreamProvider {
+            delta: Some(PARTIAL),
+            fail: Some((529, Some(RetryKind::Transient))),
+            ..Default::default()
+        };
+        let mut history = History::new(Vec::new());
+        let (agent, event_rx) = make_agent(provider, &mut history);
+        let mut agent = agent.with_cancel(cancel);
+
+        let mut trigger = Some(trigger);
+        let pump = smol::spawn(async move {
+            while let Ok(envelope) = event_rx.recv_async().await {
+                if matches!(envelope.event, AgentEvent::Retry { .. })
+                    && let Some(t) = trigger.take()
+                {
+                    t.cancel();
+                }
+            }
+        });
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        drop(agent);
+        pump.await;
+
+        assert_ends_with_cancel_marker(&history);
+        assert!(
+            history.as_slice().iter().all(|m| !m
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(PARTIAL)))),
+            "failed attempt's text must not reach history"
+        );
+    });
+}
+
+#[test_case(
+    vec![tool_call_response("nonexistent_tool_xyz", "t1"), text_response(StopReason::EndTurn)],
+    "t1"
+    ; "parse_error"
+)]
+#[test_case(
+    vec![tool_call_response("glob", "t1"), tool_call_response("glob", "t2"), tool_call_response("glob", "t3"), text_response(StopReason::EndTurn)],
+    "t3"
+    ; "doom_loop"
+)]
+fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id: &str) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        let events = drain_events(&event_rx);
+
+        assert!(has_event(&events, |e| matches!(
+            e,
+            AgentEvent::ToolDone(done) if done.is_error && done.id == expected_error_id
+        )));
+    });
+}
+
+#[test_case(
+    vec![
+        tool_call_response("glob", "t1"),
+        empty_response(),
+        text_response(StopReason::EndTurn),
+    ],
+    3, 1
+    ; "nudge_on_empty_after_tools"
+)]
+#[test_case(
+    [tool_call_response("glob", "t1"), thinking_response()]
+        .into_iter()
+        .chain((0..MAX_NUDGES).map(|_| empty_response()))
+        .collect(),
+    MAX_NUDGES + 2, MAX_NUDGES as usize
+    ; "gives_up_after_max_nudges"
+)]
+#[test_case(
+    vec![
+        tool_call_response("glob", "t1"),
+        text_response(StopReason::EndTurn),
+    ],
+    2, 0
+    ; "no_nudge_when_text_after_tools"
+)]
+#[test_case(
+    vec![
+        empty_response(),
+        text_response(StopReason::EndTurn),
+    ],
+    1, 0
+    ; "no_nudge_without_recent_tools"
+)]
+fn nudge_behavior(responses: Vec<StreamResponse>, expected_turns: u32, expected_nudges: usize) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        let events = drain_events(&event_rx);
+
+        let nudges = events
+            .iter()
+            .filter(|e| matches!(e.event, AgentEvent::Nudge))
+            .count();
+        assert_eq!(nudges, expected_nudges);
+
+        let done = events
+            .iter()
+            .find_map(|e| match &e.event {
+                AgentEvent::TurnOutcome(outcome) => Some(outcome.num_turns()),
+                _ => None,
+            })
+            .expect("expected terminal outcome");
+        assert_eq!(done, expected_turns);
+
+        assert!(
+            history
+                .as_slice()
+                .iter()
+                .all(|m| m.content.iter().any(|b| !b.is_thinking())),
+            "history holds a message no provider will accept: {:?}",
+            history.as_slice()
+        );
+    });
+}
+
+/// Pins the regression where a stale nudge counter made a follow-up
+/// "continue" end instantly: the budget lives in the history tail, and
+/// the new user message breaks the streak.
+#[test]
+fn nudge_budget_resets_on_new_run() {
+    smol::block_on(async {
+        let responses = [tool_call_response("glob", "t1")]
+            .into_iter()
+            .chain((0..=MAX_NUDGES).map(|_| empty_response()))
+            .chain([empty_response(), text_response(StopReason::EndTurn)])
+            .collect();
+        let mut history = History::new(Vec::new());
+        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        let events = drain_events(&event_rx);
+
+        let nudges = events
+            .iter()
+            .filter(|e| matches!(e.event, AgentEvent::Nudge))
+            .count();
+        assert_eq!(nudges, MAX_NUDGES as usize + 1);
+    });
+}
+
+/// Wiring this to `None` to make the struct literal compile would
+/// silently reintroduce the bug the field exists to fix.
+#[test]
+fn tool_context_preserves_admitted_tool_definitions_and_filter() {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+    let definitions = serde_json::json!([{ "name": "read", "description": "pinned description" }]);
+    agent.tools =
+        crate::tools::RequestTools::assembled(definitions.clone(), &agent.config, &agent.model);
+    admit(&mut agent);
+    let context = agent.tool_context().unwrap();
+    assert_eq!(context.execution_agent_id, Some(agent.agent_id));
+    let snapshot = context.request_tools.unwrap();
+    assert_eq!(snapshot.definitions(), &definitions);
+    assert!(Arc::ptr_eq(snapshot.filter(), &context.tool_filter));
+    assert!(Arc::ptr_eq(snapshot.filter(), agent.tools.filter()));
+}
+
+#[test]
+fn tool_context_needs_an_admitted_cwd() {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+    let error = agent.tool_context().err().expect("no admission, no cwd");
+    assert_eq!(error.to_string(), NO_ADMITTED_CWD_ERR);
+
+    admit(&mut agent);
+    let session: SessionRef = "CNK1hV6GWoysH3KQMm5wu".parse().expect("valid session id");
+    agent.session_id = Some(session.clone());
+    let context = agent.tool_context().unwrap();
+    assert_eq!(context.session_id, Some(session));
+    assert_eq!(context.cwd, PathBuf::from(TEST_CWD));
+}
+
+#[test]
+fn mode_tools_swaps_requested_toolset() {
+    let modes = crate::ModeRegistry::builtin();
+    modes
+        .define(crate::ModeDefSpec {
+            name: "audit".into(),
+            tools: Some(vec!["read".into(), "grep".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+    let all = serde_json::json!([
+        {"name": "read"},
+        {"name": "write"},
+        {"name": "grep"},
+        {"name": "task"},
+    ]);
+    let def = modes.current(&AgentMode::Custom(crate::ModeId::Custom("audit".into())));
+    let tools = def
+        .tools
+        .as_ref()
+        .map(|names| filter_tools(&all, names))
+        .unwrap_or_else(|| all.clone());
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert_eq!(names, ["read", "grep"]);
+}
+
+#[test]
+fn missing_custom_mode_fails_closed() {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _rx) = make_agent(MockProvider::new(vec![]), &mut history);
+    agent.mode = AgentMode::Custom(crate::ModeId::Custom("removed".into()));
+    assert!(matches!(
+        agent.request_tools(),
+        Err(AgentError::Config { .. })
+    ));
+    let outcome = smol::block_on(run_admitted(
+        &mut agent,
+        TurnId::generate(),
+        default_input(),
+    ));
+    assert!(matches!(outcome, TurnOutcome::Failed { num_turns: 0, .. }));
+    assert!(agent.mode_def.is_none());
+    assert_eq!(agent.history.conversation().sent, None);
+    assert_eq!(agent.history.continue_cancelled_conversation(), None);
+    assert_eq!(agent.history.conversation().previous, None);
+}
+
+#[test]
+fn mode_policy_stays_pinned_across_continuation_and_context_clones() {
+    let mut history = History::new(Vec::new());
+    let modes = Arc::new(crate::ModeRegistry::builtin());
+    modes
+        .define(crate::ModeDefSpec {
+            name: "audit".into(),
+            tools: Some(vec!["read".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+    let advertised = Arc::new(Mutex::new(Vec::new()));
+    let provider = MutatingModeProvider {
+        modes: Arc::clone(&modes),
+        advertised: Arc::clone(&advertised),
+    };
+    let (mut agent, _rx) = make_agent(provider, &mut history);
+    agent.modes = Arc::clone(&modes);
+    for name in ["read", "write"] {
+        agent
+            .registry
+            .register(
+                crate::tools::test_support::mock_tool(name, ToolAudience::MAIN),
+                crate::tools::registry::ToolSource::Lua {
+                    plugin: name.into(),
+                },
+            )
+            .unwrap();
+    }
+    agent.tools = RequestTools::assembled(
+        serde_json::json!([{"name": "read"}, {"name": "write"}]),
+        &AgentConfig::default(),
+        &default_model(),
+    );
+    agent.mode = AgentMode::Custom(crate::ModeId::Custom("audit".into()));
+    let outcome = smol::block_on(run_admitted(
+        &mut agent,
+        TurnId::generate(),
+        default_input(),
+    ));
+    assert!(matches!(
+        outcome,
+        TurnOutcome::Completed { num_turns: 2, .. }
+    ));
+    let context = agent.tool_context().unwrap();
+    assert_eq!(context.clone().restrict_write_to(), None);
+    assert_eq!(
+        context.mode_def.as_ref().unwrap().tools.as_ref().unwrap(),
+        &["read"]
+    );
+    assert_eq!(
+        modes.current(&context.mode).tools.as_ref().unwrap(),
+        &["write"]
+    );
+    assert!(modes.current(&context.mode).restrict_write_to.is_some());
+    assert_eq!(
+        *advertised.lock().unwrap(),
+        vec![serde_json::json!([{"name": "read"}]); 2]
+    );
+}
+
+#[test]
+fn mode_allowlist_filters_mcp_tools() {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _rx) = make_agent(MockProvider::new(vec![]), &mut history);
+    agent
+        .modes
+        .define(crate::ModeDefSpec {
+            name: "audit".into(),
+            tools: Some(vec!["srv__probe".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+    agent.mode = AgentMode::Custom(crate::ModeId::Custom("audit".into()));
+    agent.mode_def = Some(Arc::new(agent.modes.current(&agent.mode)));
+    agent.mcp = Some(crate::mcp::test_support::stub_session(&[(
+        "srv.probe",
+        "probe",
+    )]));
+    assert_eq!(agent.mcp.as_ref().unwrap().wire_names(), ["srv__probe"]);
+    agent.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &agent.registry,
+        &agent.local_tools,
+        agent.mcp.as_ref(),
+    ));
+    admit(&mut agent);
+    assert!(tool_dispatch::authorize_advertised(
+        &agent.tool_context().unwrap(),
+        "srv__probe"
+    ));
+    agent
+        .mcp
+        .as_ref()
+        .unwrap()
+        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .unwrap();
+    let tools = agent.request_tools().unwrap();
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|definition| definition.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names, ["srv__probe"]);
+}
+
+#[test]
+fn plan_mode_advertises_mcp_search_and_loaded_tools() {
+    let mut history = History::new(Vec::new());
+    let (mut agent, _rx) = make_agent(MockProvider::new(vec![]), &mut history);
+    agent.mode = AgentMode::Plan(PathBuf::from("/tmp/plan"));
+    agent.mode_def = Some(Arc::new(agent.modes.current(&agent.mode)));
+    agent.mcp = Some(crate::mcp::test_support::stub_session(&[(
+        "srv.probe",
+        "probe",
+    )]));
+    agent.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &agent.registry,
+        &agent.local_tools,
+        agent.mcp.as_ref(),
+    ));
+    admit(&mut agent);
+    let tools = agent.request_tools().unwrap();
+    let names = tool_names(&tools);
+    assert!(names.contains(&crate::mcp::TOOL_SEARCH_TOOL_NAME));
+    assert!(!names.contains(&"srv__probe"));
+    agent
+        .mcp
+        .as_ref()
+        .unwrap()
+        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .unwrap();
+    let tools = agent.request_tools().unwrap();
+    let names = tool_names(&tools);
+    assert!(names.contains(&"srv__probe"));
+}
+
+#[test]
+fn build_mode_inherits_full_toolset() {
+    let modes = crate::ModeRegistry::builtin();
+    let def = modes.current(&AgentMode::Build);
+    assert!(def.tools.is_none(), "build inherits the default toolset");
+    assert_eq!(modes.current(&AgentMode::Build).id, crate::ModeId::Build);
+}

@@ -8,18 +8,11 @@ use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
+use makima_lua::test_support::EventHandleTestExt;
 use ratatui::backend::TestBackend;
 use std::collections::HashSet;
 use std::time::Duration;
 use test_case::test_case;
-
-fn test_role_names() -> RoleNames {
-    RoleNames {
-        assistant: Arc::from("assistant> "),
-        user: Arc::from("user> "),
-        thinking: Arc::from("thinking> "),
-    }
-}
 
 fn snap_line(text: &str) -> SnapshotLine {
     SnapshotLine {
@@ -860,60 +853,19 @@ fn search_text_bash_with_code_input() {
 #[test]
 fn search_text_includes_role_prefix() {
     let md = "# Heading\n\nSome **bold** text";
-    let names = test_role_names();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_role_names(names.clone());
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, md.into()));
     panel.push(DisplayMessage::new(DisplayRole::Thinking, "hmm".into()));
     rebuild(&mut panel);
     let texts = panel.segment_search_texts();
-    assert_eq!(texts[0], format!("{}hello", names.user));
-    assert_eq!(texts[2], format!("{}{md}", names.assistant));
-    assert_eq!(texts[4], format!("{}hmm", names.thinking));
-}
-
-#[test]
-fn default_assistant_prefix_comes_from_app_name() {
-    assert_eq!(
-        RoleNames::default().assistant.as_ref(),
-        format!("{}> ", makima_storage::paths::APP_NAME)
-    );
-}
-
-#[test]
-fn assistant_prefix_is_configurable() {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        EventHandle::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.set_role_names(test_role_names());
-    panel.push(DisplayMessage::new(DisplayRole::Assistant, "hello".into()));
-    let terminal = render(&mut panel, 80, 10);
-    assert!(buffer_text(&terminal).contains("assistant> hello"));
-
-    let other = RoleNames {
-        assistant: Arc::from("other> "),
-        ..test_role_names()
-    };
-    panel.set_role_names(other);
-    let terminal = render(&mut panel, 80, 10);
-    assert!(buffer_text(&terminal).contains("other> hello"));
-}
-
-#[test]
-fn thinking_indicator_uses_configured_prefix() {
-    let names = RoleNames {
-        thinking: Arc::from("ponder> "),
-        ..test_role_names()
-    };
-    let lines = thinking_indicator(2, &names);
-    assert!(lines[0].to_string().starts_with("ponder>"));
+    assert_eq!(texts[0], format!("{}hello", user_style().prefix));
+    assert_eq!(texts[2], format!("{}{md}", assistant_style().prefix));
+    assert_eq!(texts[4], format!("{}hmm", thinking_style().prefix));
 }
 
 #[test_case(&["short", &"x".repeat(200)], 80, 4 ; "long_line_wraps")]
@@ -1049,7 +1001,7 @@ fn stream_reset_clears_streaming_and_fails_tools() {
 }
 
 fn assistant_prefix_len() -> u16 {
-    test_role_names().assistant.len() as u16
+    assistant_style().prefix.len() as u16
 }
 
 fn make_sel(area: Rect, anchor: (u32, u16), cursor: (u32, u16)) -> Selection {
@@ -1070,7 +1022,6 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_role_names(test_role_names());
     for &text in texts {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
@@ -1150,7 +1101,6 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_role_names(test_role_names());
     for &text in msgs {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
@@ -1295,7 +1245,7 @@ fn child_result_uses_distinct_styles_and_separate_action() {
     let agent = AgentId::generate();
     let text = "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS + 1);
     let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], Some(agent));
-    let lines = build_message_lines(&notice, 80, &test_role_names());
+    let lines = build_message_lines(&notice, 80);
     let theme = theme::current();
     assert_eq!(lines[0].spans[0].style, theme.accent);
     assert_eq!(lines[2].spans[0].style, theme.assistant);
