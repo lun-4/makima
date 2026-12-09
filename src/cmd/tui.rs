@@ -11,7 +11,7 @@ use crossterm::style::Stylize;
 
 use makima_agent::command::{self, CustomCommand};
 use makima_agent::tools::ToolRegistry;
-use makima_config::project::{self, ProjectDecision, TrustAnswer, policy_grant};
+use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
@@ -284,38 +284,28 @@ fn build_startup_stack(
     load_env_files(&trust.project_config);
 
     let (mut stack, mut startup_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
-    let mut notice = None;
-    let answer = trust.state.unanswered().and_then(|question| {
-        policy_grant(question, &stack.config.trust)
-            .map(|pattern| {
-                notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
-                TrustAnswer::Trust
-            })
-            .or_else(|| {
-                stack
-                    .config
-                    .trust
-                    .prompt
-                    .then(|| ask_trust(question))
-                    .flatten()
-            })
-    });
-    match answer {
-        Some(answer) => {
-            let was_trusted = trust.project_config.is_trusted();
-            trust = project::apply_answer(storage, trust, answer);
-            if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
-                drop(stack);
-                ToolRegistry::global().clear_lua();
-                load_env_files(&trust.project_config);
-                let (new_stack, new_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
-                stack = new_stack;
-                startup_warnings = new_warnings;
-            } else {
-                startup_warnings.extend(trust.warning.clone());
-            }
-        }
-        None => startup_warnings.extend(trust.state.restricted_warning()),
+    let was_trusted = trust.project_config.is_trusted();
+    let pattern;
+    (trust, pattern) = project::apply_policy(storage, trust, &stack.config.trust);
+    let notice = pattern.map(|pattern| format!("{POLICY_GRANT_NOTICE} {pattern}"));
+    let asked = match (&notice, trust.state.unanswered()) {
+        (None, Some(question)) if stack.config.trust.prompt => ask_trust(question),
+        _ => None,
+    };
+    if let Some(answer) = asked {
+        trust = project::apply_answer(storage, trust, answer);
+    }
+    if notice.is_none() && asked.is_none() {
+        startup_warnings.extend(trust.state.restricted_warning());
+    } else if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
+        drop(stack);
+        ToolRegistry::global().clear_lua();
+        load_env_files(&trust.project_config);
+        let (new_stack, new_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
+        stack = new_stack;
+        startup_warnings = new_warnings;
+    } else {
+        startup_warnings.extend(trust.warning.clone());
     }
 
     Ok((stack, trust, startup_warnings, notice))

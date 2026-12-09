@@ -246,7 +246,7 @@ pub fn continuation_notice(count: usize) -> Option<String> {
     })
 }
 
-pub fn continue_all_agents() -> bool {
+pub(crate) fn continue_all_agents() -> bool {
     env::var(CONTINUE_ALL_AGENTS_ENV).as_deref() != Ok("0")
 }
 

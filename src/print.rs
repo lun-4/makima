@@ -10,9 +10,9 @@
 use std::io::{self, Read};
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::ValueEnum;
 use color_eyre::Result;
@@ -20,7 +20,10 @@ use color_eyre::eyre::{Context, eyre};
 use makima_agent::agent::isolated_turn::collect_answer;
 use makima_agent::cancel::CancelToken;
 use makima_agent::command::{self, StandardCommands, StandardCompletions, session_capabilities};
-use makima_agent::headless::{self, FrontendProfile, InteractiveParams, ProviderPreparation};
+use makima_agent::headless::{
+    self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
+};
+use makima_agent::mcp::McpHandle;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::session::{
     Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
@@ -28,10 +31,9 @@ use makima_agent::session::{
 use makima_agent::session_coordinator::SessionOptionCatalog;
 use makima_agent::session_defaults;
 use makima_agent::tools::offload::OffloadCleanup;
-use makima_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
+use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{
     AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, ImageSource, PermissionsConfig,
-    TurnOutcome,
 };
 use makima_commands::{
     CommandContent, CommandOutcome, CommandRegistry, InputDispatch, IsolatedTurn, TargetHandle,
@@ -39,11 +41,11 @@ use makima_commands::{
 use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use makima_lua::EventHandle;
 use makima_lua::orchestration::{
-    self, ACTIVE_DISCOVERY_BOUND, Discovery, HeadlessServices, ModelCatalog, PinnedCommandTarget,
+    ACTIVE_DISCOVERY_BOUND, Discovery, HeadlessServices, ModelCatalog, PinnedCommandTarget,
     TrustedTarget,
 };
 use makima_providers::model::Model;
-use makima_providers::{ProviderRegistry, TokenUsage, add_cost};
+use makima_providers::{ProviderRegistry, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::sessions::{SessionMeta, read_prefs};
@@ -52,25 +54,7 @@ use serde_json::Value;
 
 use crate::command_attachments;
 
-const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const UNCOMMITTED_ROOT_ERR: &str = "print root has no committed config";
-
-// Fails fast: silently dropping an image the caller explicitly attached
-// would be worse than erroring.
-/// Adds what {event} charged to {total}: each response's cost and each
-/// compaction's own, which no response event carries. A compaction whose
-/// `/compact` result reports its cost is left to that result.
-pub(crate) fn add_event_cost(total: &mut Option<f64>, event: &AgentEvent) {
-    match event {
-        AgentEvent::TurnComplete(turn) => add_cost(total, turn.cost),
-        AgentEvent::CompactionDone {
-            cost,
-            reported: false,
-            ..
-        } => add_cost(total, *cost),
-        _ => {}
-    }
-}
 
 /// What the events already queued charged: the spend a command settled
 /// before it replied, such as a compaction it waited for.
@@ -80,6 +64,23 @@ fn settled_cost(events: &SessionSubscription) -> Option<f64> {
         add_event_cost(&mut cost, &envelope.event);
     }
     cost
+}
+
+/// Starts the project's MCP servers and waits until their tools are listed.
+pub(crate) async fn start_mcp(
+    cwd: &Path,
+    project_config: ProjectConfig,
+    commands: CommandRegistry,
+) -> Option<McpHandle> {
+    let (handle, errors) =
+        makima_agent::mcp::start_with_commands(cwd, project_config, commands).await;
+    if let Some(handle) = &handle {
+        handle.ready().await;
+    }
+    if !errors.is_empty() {
+        eprintln!("MCP config error: {errors}");
+    }
+    handle
 }
 
 fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
@@ -127,21 +128,15 @@ struct PrintTurnState {
 
 impl PrintTurnState {
     fn accept_outcome(&mut self, envelope: &Envelope) -> bool {
-        let AgentEvent::TurnOutcome(outcome) = &envelope.event else {
+        let Some(result) = TurnResult::of_root(envelope) else {
             return false;
         };
-        if envelope.subagent.is_some() {
-            return false;
-        }
-        self.num_turns = outcome.num_turns();
-        self.usage = outcome.usage();
-        match outcome {
-            TurnOutcome::Completed { reason, .. } => self.stop_reason = Some(*reason),
-            TurnOutcome::Failed { failure, .. } => {
-                self.is_error = true;
-                self.result_text = failure.user_message.clone();
-            }
-            TurnOutcome::Cancelled { .. } => self.is_error = true,
+        self.num_turns = result.num_turns;
+        self.usage = result.usage;
+        self.stop_reason = result.stop_reason.or(self.stop_reason);
+        self.is_error |= result.is_error;
+        if let Some(failure) = result.failure {
+            self.result_text = failure;
         }
         true
     }
@@ -275,7 +270,7 @@ fn run_and_settle<T>(
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let body_result = catch_unwind(AssertUnwindSafe(body));
-    let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
+    let deadline = Instant::now() + SESSION_SHUTDOWN_TIMEOUT;
     let settlement = catch_unwind(AssertUnwindSafe(|| {
         smol::block_on(async {
             let mut task = task;
@@ -349,13 +344,11 @@ fn start_print_session(
 ) -> Result<PrintSession> {
     let catalog = ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy);
     let active_provider = params.model.provider.to_string();
-    let providers = Arc::clone(&params.providers);
     let mut services =
         HeadlessServices::new("print", &catalog, lua_handle.clone()).ignore_stream_closed();
     let handle = smol::block_on(open(OpenRequest {
         params,
         durability: Durability::Ephemeral,
-        continue_turns: false,
         options: session_options,
         model_options: catalog.snapshot(),
         prepare,
@@ -366,21 +359,9 @@ fn start_print_session(
     smol::block_on(discovery.wait_active(ACTIVE_DISCOVERY_BOUND));
     let commands = registry.bind_target(
         session_capabilities(),
-        Arc::new(orchestration::PinnedCommandHost::new(
-            handle.command_host(),
-            bound.root.clone(),
-            &bound.orchestration,
-            headless::default_model_preparer(providers),
-        )),
+        Arc::new(bound.command_host(&handle, handle.command_host())),
     );
-    bound.orchestration.bind_commands(
-        &bound.root.target,
-        orchestration::command_runner(
-            registry.clone(),
-            commands.clone(),
-            orchestration::headless_session_outcomes(&handle),
-        ),
-    );
+    bound.bind_commands(&handle, registry, &commands);
     bound.activate();
     lua_handle.save_no_preferences();
     Ok(PrintSession {
@@ -485,55 +466,36 @@ pub fn run(
     let _standard_commands =
         StandardCommands::register(&command_registry, commands, StandardCompletions::default())?;
     let session_options = lua_handle.session_option_catalog();
-    let (mcp_handle, mcp_config_errors) = smol::block_on(async {
-        let (handle, errors) = makima_agent::mcp::start_with_commands(
-            &cwd,
-            project_config.clone(),
-            command_registry.clone(),
-        )
-        .await;
-        if let Some(handle) = &handle {
-            handle.ready().await;
-        }
-        (handle, errors)
-    });
-    if !mcp_config_errors.is_empty() {
-        eprintln!("MCP config error: {mcp_config_errors}");
-    }
+    let mcp_handle = smol::block_on(start_mcp(
+        &cwd,
+        project_config.clone(),
+        command_registry.clone(),
+    ));
 
     let terminal_result_emitted = std::cell::Cell::new(false);
     let state_dir = makima_storage::paths::state_dir().ok();
     let outcome = (|| {
         let session = start_print_session(
             InteractiveParams {
-                model: model.clone(),
                 config,
                 permissions_config,
                 timeouts,
                 prompt_slots: lua_handle.prompt_slot_source(),
-                profile: FrontendProfile {
-                    excluded_tools: vec![QUESTION_TOOL_NAME],
-                    ..Default::default()
-                },
+                profile: FrontendProfile::unattended(),
                 mcp_handle,
-                initial_wd: cwd,
-                session_id: None,
-                root_id: None,
-                journal: None,
-                initial_history: Vec::new(),
-                yolo: false,
                 system_prompt_override,
                 append_system_prompt,
                 defaults,
-                model_policy: Arc::clone(&model_policy),
-                providers: Arc::clone(&providers),
-                modes: lua_handle.mode_registry(),
-                registry: Arc::clone(ToolRegistry::global_arc()),
                 plugin_rules: Arc::clone(&plugin_rules),
-                project_config,
-                local_tools: Default::default(),
                 state_dir,
-                answers: false,
+                ..InteractiveParams::new(
+                    model.clone(),
+                    Arc::clone(&providers),
+                    Arc::clone(&model_policy),
+                    lua_handle.mode_registry(),
+                    project_config,
+                    cwd,
+                )
             },
             headless::default_preparation(providers),
             session_options,
@@ -621,33 +583,6 @@ pub fn run(
                                         state.result_text.push_str(text);
                                     }
                                 }
-                                AgentEvent::ThinkingDelta { .. } | AgentEvent::ThinkingBlockEnd => {
-                                }
-                                AgentEvent::ToolPending { .. }
-                                | AgentEvent::ToolStart(_)
-                                | AgentEvent::ToolExecutionStart { .. }
-                                | AgentEvent::ToolOutput { .. }
-                                | AgentEvent::ToolDone(_)
-                                | AgentEvent::ToolMoved { .. }
-                                | AgentEvent::BackgroundDone(_)
-                                | AgentEvent::BackgroundLost { .. }
-                                | AgentEvent::QueueItemConsumed { .. }
-                                | AgentEvent::ModelSwitched { .. }
-                                | AgentEvent::QueueSettled
-                                | AgentEvent::CompactionStarted { .. }
-                                | AgentEvent::CompactionDone { .. }
-                                | AgentEvent::AuthRequired { .. }
-                                | AgentEvent::PermissionRequest { .. }
-                                | AgentEvent::Question { .. }
-                                | AgentEvent::SubagentHistory { .. }
-                                | AgentEvent::SubagentClosed
-                                | AgentEvent::Post(_)
-                                | AgentEvent::ToolSnapshot { .. }
-                                | AgentEvent::ToolHeaderSnapshot { .. }
-                                | AgentEvent::LiveToolBuf { .. }
-                                | AgentEvent::Nudge
-                                | AgentEvent::PromptProgress { .. }
-                                | AgentEvent::StreamClosed => {}
                                 AgentEvent::Retry {
                                     attempt,
                                     message,
@@ -709,6 +644,7 @@ pub fn run(
                                     state.result_text = message.clone();
                                     break;
                                 }
+                                _ => {}
                             }
                         }
                         let state = finished.unwrap_or(state);
@@ -810,7 +746,7 @@ mod tests {
     use makima_agent::session_coordinator::SessionCoordinatorHandle;
     use makima_agent::{
         ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle,
-        SubagentInfo, ToolOutput, TurnCancellationReason, TurnFailure, TurnId,
+        SubagentInfo, ToolOutput, TurnCancellationReason, TurnFailure, TurnId, TurnOutcome,
         manager::AgentResidency,
         tools::{
             DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool,
@@ -829,8 +765,8 @@ mod tests {
     use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
     use std::borrow::Cow;
     use std::io::Write;
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     use test_case::test_case;
 
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -1079,31 +1015,15 @@ mod tests {
 
     fn print_params(cwd: &Path, state_dir: Option<PathBuf>) -> InteractiveParams {
         InteractiveParams {
-            model: Model::from_spec(PRINT_MODEL).unwrap(),
-            config: AgentConfig::default(),
-            permissions_config: PermissionsConfig::default(),
-            timeouts: Default::default(),
-            prompt_slots: Default::default(),
-            profile: FrontendProfile::default(),
-            mcp_handle: None,
-            initial_wd: cwd.to_path_buf(),
-            session_id: None,
-            root_id: None,
-            journal: None,
-            initial_history: Vec::new(),
-            yolo: false,
-            system_prompt_override: None,
-            append_system_prompt: None,
-            defaults: Default::default(),
-            model_policy: Arc::default(),
-            providers: print_providers(),
-            modes: EventHandle::disconnected_for_test().mode_registry(),
-            registry: Arc::clone(ToolRegistry::global_arc()),
-            plugin_rules: Arc::default(),
-            project_config: ProjectConfig::for_project(cwd),
-            local_tools: Default::default(),
             state_dir,
-            answers: false,
+            ..InteractiveParams::new(
+                Model::from_spec(PRINT_MODEL).unwrap(),
+                print_providers(),
+                Arc::default(),
+                EventHandle::disconnected_for_test().mode_registry(),
+                ProjectConfig::for_project(cwd),
+                cwd.to_path_buf(),
+            )
         }
     }
 

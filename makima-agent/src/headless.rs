@@ -63,7 +63,8 @@ use crate::{
     TurnOutcome, TurnTicket, WorkKind,
 };
 
-const GRAPH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a closing session waits for its agents before cancelling them.
+pub const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIALIZATION_CLOSED: &str = "session ended before initialization";
 const TERMINAL_CHECKPOINT_TIMEOUT: &str = "checkpoint timed out";
 const NO_TURN_CONFIG: &str = "turn was admitted without an effective agent configuration";
@@ -154,6 +155,14 @@ impl Default for FrontendProfile {
 }
 
 impl FrontendProfile {
+    /// A frontend with nobody to ask: the question tool is left out.
+    pub fn unattended() -> Self {
+        Self {
+            excluded_tools: vec![crate::tools::QUESTION_TOOL_NAME],
+            ..Self::default()
+        }
+    }
+
     pub fn tui(tool_output_lines: ToolOutputLines, init_cancel: CancelToken) -> Self {
         Self {
             question_mode: QuestionMode::Tui,
@@ -196,6 +205,47 @@ pub struct InteractiveParams {
     /// Whether the frontend answers permission asks through the answer router. Without
     /// it every ask is denied at once instead of waiting on nobody.
     pub answers: bool,
+}
+
+impl InteractiveParams {
+    /// A fresh root's params, with the defaults every frontend shares; a
+    /// frontend overrides what it decides.
+    pub fn new(
+        model: Model,
+        providers: Arc<ProviderRegistry>,
+        model_policy: Arc<ModelPolicy>,
+        modes: Arc<crate::ModeRegistry>,
+        project_config: ProjectConfig,
+        initial_wd: PathBuf,
+    ) -> Self {
+        Self {
+            model,
+            config: AgentConfig::default(),
+            permissions_config: PermissionsConfig::default(),
+            timeouts: Timeouts::default(),
+            prompt_slots: PromptSlotSource::default(),
+            profile: FrontendProfile::default(),
+            mcp_handle: None,
+            initial_wd,
+            session_id: None,
+            root_id: None,
+            journal: None,
+            initial_history: Vec::new(),
+            yolo: false,
+            system_prompt_override: None,
+            append_system_prompt: None,
+            defaults: SessionDefaults::default(),
+            model_policy,
+            providers,
+            modes,
+            registry: Arc::clone(ToolRegistry::global_arc()),
+            plugin_rules: Arc::default(),
+            project_config,
+            local_tools: LocalTools::default(),
+            state_dir: None,
+            answers: false,
+        }
+    }
 }
 
 /// How a `/compact` ended and what it spent, failed or not.
@@ -1118,7 +1168,7 @@ impl Drop for ManagedLifetime {
         }
         let manager = self.manager.clone();
         smol::spawn(async move {
-            manager.suspend(GRAPH_SHUTDOWN_TIMEOUT).await;
+            manager.suspend(SESSION_SHUTDOWN_TIMEOUT).await;
         })
         .detach();
     }
@@ -1687,7 +1737,7 @@ pub(crate) fn spawn_session_runner(
                     let _ = EventSender::new(raw_tx).send(AgentEvent::ControlError { message });
                 }
             }
-            manager.suspend(GRAPH_SHUTDOWN_TIMEOUT).await;
+            manager.suspend(SESSION_SHUTDOWN_TIMEOUT).await;
             if owns_mcp && let Some(handle) = params.mcp_handle {
                 handle.shutdown().await;
             }

@@ -31,13 +31,11 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionEvent, SessionEventPump, SessionHandle, SessionSource, prepare,
 };
-use makima_agent::session_coordinator::{
-    ModelPreparer, SessionCoordinatorError, SessionCoordinatorHandle,
-};
+use makima_agent::session_coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session_defaults;
 use makima_agent::session_options::{SessionOptionError, SessionOptionsSnapshot};
-use makima_agent::session_recovery::continue_all_agents;
-use makima_agent::tools::{QuestionMode, ToolRegistry};
+use makima_agent::tools::QuestionMode;
+use makima_agent::turn_result::add_event_cost;
 use makima_agent::types::AgentEvent;
 use makima_agent::{
     ActorWorkKind, AgentInput, AgentManagerHandle, AgentRef, CancelScope, CompactionStatus,
@@ -48,14 +46,14 @@ use makima_commands::{
     AgentTurn, CommandAttachment, CommandContent, CommandFuture, CommandOutcome, CommandRegistry,
     InputDispatch, IsolatedTurn, PresentedCommand, TargetHandle,
 };
-use makima_config::project::{self, TrustAnswer, TrustMode, policy_grant};
+use makima_config::project::{self, TrustMode};
 use makima_config::{MAX_SERVER_NAME_LEN, PermissionsConfig, ProjectConfig, TrustConfig};
 use makima_lua::orchestration::{
-    AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandTarget,
-    TrustedTarget,
+    AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
+    PinnedCommandTarget, TrustedTarget,
 };
 use makima_providers::provider::BoxFuture;
-use makima_providers::{Message, TokenUsage, add_cost};
+use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_lock;
@@ -65,9 +63,8 @@ use serde_json::Value;
 use smol::io::AsyncBufReadExt;
 use tracing::{debug, info, warn};
 
-use crate::{AcpParams, methods, permissions, translate};
+use crate::{AcpParams, elicitation, methods, permissions, translate};
 
-const ELICITATION_DISMISSED: &str = r#"{"dismissed":true}"#;
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const CANCELLATION_IN_PROGRESS_CODE: i32 = -32001;
 const CANCELLATION_IN_PROGRESS_MESSAGE: &str =
@@ -78,7 +75,6 @@ const SESSION_ENDED_MESSAGE: &str = "session ended";
 const BTW_TITLE_QUESTION_LIMIT: usize = 80;
 const ISOLATED_EVENT_STREAM_ENDED: &str = "isolated turn event stream ended";
 const EVENT_STREAM_ENDED: &str = "session event stream ended";
-const GRAPH_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const AUTH_FAILED_MSG: &str =
     "Authentication failed. Run `makima auth login`, then send the prompt again.";
 
@@ -521,19 +517,12 @@ fn trusted_project_config(
     mode: TrustMode,
     policy: &TrustConfig,
 ) -> ProjectConfig {
-    let mut decision = project::resolve(storage, cwd, mode);
-    let matched = decision
-        .state
-        .unanswered()
-        .and_then(|question| policy_grant(question, policy));
-    if let Some(pattern) = matched {
-        // ACP has no card, so policy is the only yes a cwd with no stored
-        // decision can get. Recorded like any other yes so `makima trust list`
-        // shows what this server trusted on the client's behalf. `unanswered`
-        // and not `question`: a recorded `Never` is a stored decision, and
-        // granting over it would wipe the rejection out of the store.
+    // ACP has no card, so policy is the only yes a cwd with no stored
+    // decision can get.
+    let (decision, pattern) =
+        project::apply_policy(storage, project::resolve(storage, cwd, mode), policy);
+    if let Some(pattern) = pattern {
         info!(%pattern, cwd = %cwd.display(), "ACP folder trusted by trust.paths policy");
-        decision = project::apply_answer(storage, decision, TrustAnswer::Trust);
     }
     // ACP never asks, so the restriction notice is part of what it reports.
     for warning in decision.notices() {
@@ -714,26 +703,14 @@ impl FrontendServices for AcpServices<'_> {
 
 fn interactive_params(params: &AcpParams, cwd: PathBuf, elicitation: bool) -> InteractiveParams {
     InteractiveParams {
-        model: params.model.clone(),
         config: params.config.clone(),
         permissions_config: params.permissions_config.clone(),
         timeouts: params.timeouts,
         prompt_slots: params.prompt_slots.clone(),
-        mcp_handle: None,
-        session_id: None,
-        root_id: None,
-        journal: None,
-        initial_history: Vec::new(),
-        project_config: ProjectConfig::discover(&cwd),
-        initial_wd: cwd,
-        modes: params.lua_event_handle.mode_registry(),
-        registry: Arc::clone(ToolRegistry::global_arc()),
         yolo: params.yolo,
         system_prompt_override: params.system_prompt_override.clone(),
         append_system_prompt: params.append_system_prompt.clone(),
         defaults: params.defaults,
-        model_policy: Arc::clone(&params.model_policy),
-        providers: Arc::clone(&params.providers),
         profile: FrontendProfile {
             question_mode: if elicitation {
                 QuestionMode::Elicitation
@@ -743,9 +720,16 @@ fn interactive_params(params: &AcpParams, cwd: PathBuf, elicitation: bool) -> In
             ..Default::default()
         },
         plugin_rules: Arc::clone(&params.plugin_rules),
-        local_tools: Default::default(),
         state_dir: Some(params.storage.path().to_path_buf()),
         answers: true,
+        ..InteractiveParams::new(
+            params.model.clone(),
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+            params.lua_event_handle.mode_registry(),
+            ProjectConfig::discover(&cwd),
+            cwd,
+        )
     }
 }
 
@@ -775,7 +759,6 @@ async fn open_acp_session(
                 require_matching_cwd: false,
                 skip_startup_if_children_continue: true,
             },
-            continue_turns: continue_all_agents(),
             options: srv.lua_event_handle.session_option_catalog(),
             model_options: srv.catalog.snapshot(),
             prepare: headless::default_preparation(Arc::clone(&params.providers)),
@@ -896,7 +879,7 @@ fn refuse_asks(session: &SessionState) {
             let _ = pending.with_live_root_turn(elicitation.turn_id, || {
                 let _ = session
                     .answers()
-                    .answer(elicitation.ask, ELICITATION_DISMISSED.into());
+                    .answer(elicitation.ask, elicitation::DISMISSED.into());
             });
         }
         std::mem::take(&mut pending.permissions)
@@ -953,7 +936,10 @@ async fn close_session(srv: &mut Server) {
     }
     #[cfg(test)]
     if let Some(graph) = state.test_graph {
-        graph.manager.suspend(GRAPH_SHUTDOWN_TIMEOUT).await;
+        graph
+            .manager
+            .suspend(headless::SESSION_SHUTDOWN_TIMEOUT)
+            .await;
         graph.manager.journal().invalidate_state_access();
         graph.task.cancel().await;
     }
@@ -964,7 +950,7 @@ async fn close_session(srv: &mut Server) {
 }
 
 async fn close_handle(handle: &SessionHandle) {
-    if let Err(error) = handle.close(GRAPH_SHUTDOWN_TIMEOUT).await {
+    if let Err(error) = handle.close().await {
         warn!(%error, "failed to close ACP session");
     }
 }
@@ -975,8 +961,22 @@ fn install_session(
     handle: SessionHandle,
     bound: BoundHeadless,
 ) -> SessionOptionsSnapshot {
-    let trusted_root = bound.root;
-    let orchestration = bound.orchestration;
+    let command_registry = params.command_registry.clone();
+    let command_target = session_command_target(
+        &command_registry,
+        bound.command_host(
+            &handle,
+            handle
+                .command_host()
+                .with_reset_session_guidance(NEW_SESSION_GUIDANCE),
+        ),
+    );
+    bound.bind_commands(&handle, &command_registry, &command_target);
+    let BoundHeadless {
+        root: trusted_root,
+        orchestration,
+        ..
+    } = bound;
     let coordinator = &handle.coordinator;
     let pending = Arc::new(Mutex::new(Pending {
         continuing_root: handle.continuing_root().clone(),
@@ -1011,22 +1011,6 @@ fn install_session(
         home,
         project_trusted,
         handle.opening_cost(),
-    );
-    let command_registry = params.command_registry.clone();
-    let command_target = session_command_target(
-        &command_registry,
-        handle.command_host(),
-        &trusted_root,
-        &orchestration,
-        headless::default_model_preparer(Arc::clone(&params.providers)),
-    );
-    orchestration.bind_commands(
-        &trusted_root.target,
-        makima_lua::orchestration::command_runner(
-            command_registry.clone(),
-            command_target.clone(),
-            makima_lua::orchestration::headless_session_outcomes(&handle),
-        ),
     );
     let command_projection_task = watch_available_commands(
         srv.out_tx.clone(),
@@ -1072,24 +1056,12 @@ fn install_session(
     option_snapshot
 }
 
-/// The target a session's prompts dispatch on: commands control {handle}'s
-/// session and run on {root}, or on the agent a plugin pinned them to.
-fn session_command_target(
-    registry: &CommandRegistry,
-    host: makima_agent::command::SessionCommandHost,
-    root: &TrustedTarget,
-    orchestration: &Arc<AgentOrchestration>,
-    prepare_model: ModelPreparer,
-) -> TargetHandle {
+/// The target a session's prompts dispatch on, presented to the client.
+fn session_command_target(registry: &CommandRegistry, host: PinnedCommandHost) -> TargetHandle {
     registry.bind_target_with_presentation(
         makima_agent::command::session_capabilities(),
         makima_agent::command::portable_capabilities(),
-        Arc::new(makima_lua::orchestration::PinnedCommandHost::new(
-            host.with_reset_session_guidance(NEW_SESSION_GUIDANCE),
-            root.clone(),
-            orchestration,
-            prepare_model,
-        )),
+        Arc::new(host),
     )
 }
 
@@ -1498,17 +1470,7 @@ fn send_isolated_turn(
     admission: &PinnedCommandTarget,
 ) -> Result<(), AcpError> {
     admission.validate().map_err(session_registration_error)?;
-    let images = turn
-        .content
-        .attachments
-        .iter()
-        .map(|attachment| {
-            ImageSource::new(
-                image_media_type(&attachment.media_type),
-                Arc::clone(&attachment.data),
-            )
-        })
-        .collect();
+    let images = attachment_images(&turn.content.attachments);
     let operation_id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
     let (trigger, cancel) = CancelToken::new();
     let events = {
@@ -1629,17 +1591,7 @@ async fn send_command_turn(
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
     });
-    let images = turn
-        .content
-        .attachments
-        .iter()
-        .map(|attachment| {
-            ImageSource::new(
-                image_media_type(&attachment.media_type),
-                Arc::clone(&attachment.data),
-            )
-        })
-        .collect();
+    let images = attachment_images(&turn.content.attachments);
     let mut input = AgentInput::new(turn.content.text.to_string(), images);
     input.prompt = prompt.map(Box::new);
     let session_ended = || AcpError::new(-32603, SESSION_ENDED_MESSAGE);
@@ -1984,8 +1936,8 @@ fn elicitation_answer(raw: &Value) -> String {
         .get("result")
         .map(|result| serde_json::from_value::<CreateElicitationResponse>(result.clone()))
     {
-        Some(Ok(resp)) => crate::elicitation::response_payload(resp),
-        _ => ELICITATION_DISMISSED.into(),
+        Some(Ok(resp)) => elicitation::response_payload(resp),
+        _ => elicitation::DISMISSED.into(),
     }
 }
 
@@ -2052,13 +2004,17 @@ fn append(text: &mut String, part: &str) {
     text.push_str(part);
 }
 
-fn image_media_type(mime: &str) -> ImageMediaType {
-    match mime {
-        "image/png" => ImageMediaType::Png,
-        "image/gif" => ImageMediaType::Gif,
-        "image/webp" => ImageMediaType::Webp,
-        _ => ImageMediaType::Jpeg,
-    }
+/// Clients label images loosely, so a type makima does not know is sent as JPEG.
+fn attachment_images(attachments: &[CommandAttachment]) -> Vec<ImageSource> {
+    attachments
+        .iter()
+        .map(|attachment| {
+            ImageSource::new(
+                ImageMediaType::from_mime(&attachment.media_type).unwrap_or(ImageMediaType::Jpeg),
+                Arc::clone(&attachment.data),
+            )
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2113,16 +2069,13 @@ fn start_event_pump(
                 .identity
                 .is_some_and(|identity| matches!(identity.kind, ActorWorkKind::Compact { .. }));
             let (event, subagent) = (envelope.event, envelope.subagent);
+            add_event_cost(&mut cost_total, &event);
             match &event {
-                AgentEvent::TurnComplete(tc) => {
-                    add_cost(&mut cost_total, tc.cost);
-                    if subagent.is_none() {
-                        context_window = Some(tc.context_window);
-                        context_used =
-                            Some(tc.context_size.unwrap_or_else(|| tc.usage.context_tokens()));
-                    }
+                AgentEvent::TurnComplete(tc) if subagent.is_none() => {
+                    context_window = Some(tc.context_window);
+                    context_used =
+                        Some(tc.context_size.unwrap_or_else(|| tc.usage.context_tokens()));
                 }
-                AgentEvent::CompactionDone { cost, .. } => add_cost(&mut cost_total, *cost),
                 AgentEvent::ModelSwitched {
                     context_window: window,
                     ..
@@ -2132,7 +2085,7 @@ fn start_event_pump(
             let is_root = subagent.is_none();
             if !is_root && !matches!(&event, AgentEvent::PermissionRequest { .. }) {
                 if let AgentEvent::Question { ask, .. } = event {
-                    let _ = answers.answer(ask, ELICITATION_DISMISSED.into());
+                    let _ = answers.answer(ask, elicitation::DISMISSED.into());
                 }
                 continue;
             }
@@ -2215,7 +2168,7 @@ fn start_event_pump(
                             .any(|ticket| ticket.turn_id() == turn_id)
                     {
                         let form = (elicitation && !pending.input_closed)
-                            .then(|| crate::elicitation::build_form(&questions, &sid, &id))
+                            .then(|| elicitation::build_form(&questions, &sid, &id))
                             .flatten();
                         let request_id = pending
                             .with_live_root_turn(turn_id, || {
@@ -2234,7 +2187,7 @@ fn start_event_pump(
                                     Some(outgoing_id)
                                 } else {
                                     let _ =
-                                        answers.answer(ask.clone(), ELICITATION_DISMISSED.into());
+                                        answers.answer(ask.clone(), elicitation::DISMISSED.into());
                                     None
                                 }
                             })
@@ -2889,7 +2842,6 @@ mod tests {
         let (binding, root_target) = makima_lua::orchestration::root_binding();
         let handle = headless::spawn_interactive_with_binding(
             InteractiveParams {
-                model: spec_providers().model(FAST_SPEC).unwrap(),
                 config: makima_agent::AgentConfig {
                     max_concurrent_agent_turns: 1,
                     ..Default::default()
@@ -2898,28 +2850,17 @@ mod tests {
                     default: makima_config::DefaultEffect::Prompt,
                     ..Default::default()
                 },
-                timeouts: Default::default(),
-                prompt_slots: Default::default(),
-                profile: FrontendProfile::default(),
-                mcp_handle: None,
-                initial_wd: PathBuf::from("/tmp"),
                 session_id: Some(id.clone()),
-                root_id: None,
-                journal: None,
-                initial_history: Vec::new(),
-                yolo: false,
                 system_prompt_override: Some(String::new()),
-                append_system_prompt: None,
-                defaults: Default::default(),
-                model_policy: Arc::default(),
-                providers: spec_providers(),
-                modes: Arc::new(makima_agent::ModeRegistry::builtin()),
-                registry: Arc::clone(ToolRegistry::global_arc()),
-                plugin_rules: Arc::default(),
-                project_config: ProjectConfig::for_project(Path::new("/tmp")),
-                local_tools: Default::default(),
-                state_dir: None,
                 answers: true,
+                ..InteractiveParams::new(
+                    spec_providers().model(FAST_SPEC).unwrap(),
+                    spec_providers(),
+                    Arc::default(),
+                    Arc::new(makima_agent::ModeRegistry::builtin()),
+                    ProjectConfig::for_project(Path::new("/tmp")),
+                    PathBuf::from("/tmp"),
+                )
             },
             Box::new(move |model| {
                 Box::pin(async move {
@@ -3003,14 +2944,17 @@ mod tests {
         session.command_registry = host.command_registry();
         session.command_target = session_command_target(
             &session.command_registry,
-            makima_agent::command::SessionCommandHost::new(
-                handle.control_tx.clone(),
-                coordinator.clone(),
-                Arc::default(),
+            PinnedCommandHost::new(
+                makima_agent::command::SessionCommandHost::new(
+                    handle.control_tx.clone(),
+                    coordinator.clone(),
+                    Arc::default(),
+                )
+                .with_reset_session_guidance(NEW_SESSION_GUIDANCE),
+                root.clone(),
+                &services,
+                headless::default_model_preparer(Arc::default()),
             ),
-            &root,
-            &services,
-            headless::default_model_preparer(Arc::default()),
         );
         session.test_coordinator = Some(coordinator.clone());
         session.option_projection = Some(Arc::new(OptionProjection {
@@ -4327,7 +4271,6 @@ mod tests {
                 require_matching_cwd: false,
                 skip_startup_if_children_continue: true,
             },
-            continue_turns: false,
             options: Default::default(),
             model_options: vec![Arc::from(FAST_SPEC), Arc::from(OFFLINE_SPEC)],
             prepare: Box::new(move |model| {
@@ -6299,7 +6242,7 @@ mod tests {
 
             within(
                 smol::future::zip(finish_in_flight(session), async {
-                    assert_eq!(answer.recv().await.unwrap(), ELICITATION_DISMISSED);
+                    assert_eq!(answer.recv().await.unwrap(), elicitation::DISMISSED);
                     turns.release();
                 }),
                 "client close did not unblock the turn",
@@ -6452,7 +6395,7 @@ mod tests {
     }
 
     #[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", "q2": ["x", "y"]}}), r#"{"answers":[["a"],["x","y"]]}"#; "accepted")]
-    #[test_case(serde_json::json!({"nonsense": true}), ELICITATION_DISMISSED; "malformed")]
+    #[test_case(serde_json::json!({"nonsense": true}), elicitation::DISMISSED; "malformed")]
     fn elicitation_answer_is_routed_by_id_and_decoded(result: Value, expected: &str) {
         smol::block_on(async {
             let (mut srv, out, turns) = server_with_parked_elicitation_turn().await;
@@ -6504,7 +6447,7 @@ mod tests {
             };
             events.send_envelope(question).unwrap();
             assert_no_ask_before_barrier(events, &out).await;
-            assert_eq!(answer.try_recv().unwrap(), ELICITATION_DISMISSED);
+            assert_eq!(answer.try_recv().unwrap(), elicitation::DISMISSED);
             close_session(&mut srv).await;
         });
     }
@@ -7828,7 +7771,7 @@ mod tests {
                 within(answer.recv(), "later elicitation did not resolve")
                     .await
                     .unwrap(),
-                ELICITATION_DISMISSED
+                elicitation::DISMISSED
             );
             turns.release();
             assert_eq!(
