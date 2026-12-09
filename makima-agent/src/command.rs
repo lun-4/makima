@@ -14,7 +14,7 @@ use makima_commands::{
     HostContextResponse, HostRequest, HostResponse, Producer, ProducerPrecedence, Registration,
     RegistrationError, TargetCapabilities, TargetCapability, resolve_path,
 };
-use makima_config::ProjectConfig;
+use makima_config::{PROJECT_DIR, ProjectConfig};
 use makima_match::{MatchCandidate, Resolution, fuzzy_resolve, fuzzy_resolve_candidates};
 use makima_providers::{ImageMediaType, ImageSource, Model, ProviderRegistry};
 
@@ -28,9 +28,8 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 
 const COMMANDS_DIR: &str = "commands";
-const PROJECT_COMMAND_DIRS: &[&str] = &[".makima/commands", ".claude/commands"];
-const MAKIMA_COMMAND_DIR: &str = ".makima/commands";
-const GLOBAL_THIRD_PARTY_COMMAND_DIRS: &[&str] = &[".claude/commands"];
+/// Claude Code's command directory, read in the home and project dirs alike.
+const THIRD_PARTY_COMMAND_DIR: &str = ".claude/commands";
 const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
 const STANDARD_COMMANDS_ALREADY_REGISTERED: &str = "standard commands are already registered";
 const LOCAL_COMMAND_ATTACHMENTS: &str = "local commands cannot include non-text content";
@@ -334,7 +333,9 @@ pub(crate) fn find_project_ancestor_dirs(cwd: &Path) -> impl Iterator<Item = Pat
     })
 }
 
-fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
+/// Broken YAML is reported and leaves the defaults, so the command still
+/// runs with its body.
+fn parse_frontmatter<'a>(content: &'a str, path: &Path) -> (Frontmatter, &'a str) {
     let content = content.trim_start();
 
     let Some(rest) = content.strip_prefix("---") else {
@@ -348,7 +349,10 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
     let yaml = &rest[1..end + 1];
     let body = rest[end + 4..].trim();
 
-    let fm = serde_yaml::from_str(yaml).unwrap_or_default();
+    let fm = serde_yaml::from_str(yaml).unwrap_or_else(|error| {
+        warn!(path = %path.display(), %error, "command frontmatter ignored");
+        Frontmatter::default()
+    });
     (fm, body)
 }
 
@@ -809,18 +813,26 @@ fn discover_commands_inner(
         scan_command_dir(&dir.join(COMMANDS_DIR), CommandScope::User, &mut commands);
     }
     if let Some(home) = home {
-        for dir in GLOBAL_THIRD_PARTY_COMMAND_DIRS {
-            scan_command_dir(&home.join(dir), CommandScope::User, &mut commands);
-        }
+        scan_command_dir(
+            &home.join(THIRD_PARTY_COMMAND_DIR),
+            CommandScope::User,
+            &mut commands,
+        );
     }
 
     for dir in find_project_ancestor_dirs(cwd) {
-        for cmd_dir in PROJECT_COMMAND_DIRS
-            .iter()
-            .filter(|cmd_dir| !(ignore_project && **cmd_dir == MAKIMA_COMMAND_DIR))
-        {
-            scan_command_dir(&dir.join(cmd_dir), CommandScope::Project, &mut commands);
+        if !ignore_project {
+            scan_command_dir(
+                &dir.join(PROJECT_DIR).join(COMMANDS_DIR),
+                CommandScope::Project,
+                &mut commands,
+            );
         }
+        scan_command_dir(
+            &dir.join(THIRD_PARTY_COMMAND_DIR),
+            CommandScope::Project,
+            &mut commands,
+        );
     }
 
     let mut result: Vec<_> = commands.into_values().collect();
@@ -861,7 +873,7 @@ fn scan_command_dir(
 
 fn parse_command(content: &str, path: &Path, scope: CommandScope) -> Option<CustomCommand> {
     let name_from_file = path.file_stem()?.to_string_lossy().into_owned();
-    let (fm, body) = parse_frontmatter(content);
+    let (fm, body) = parse_frontmatter(content, path);
 
     if body.is_empty() {
         let name = fm.name.as_deref().unwrap_or(&name_from_file);
@@ -1598,7 +1610,7 @@ mod tests {
         ; "leading_whitespace"
     )]
     fn parse_frontmatter_edge_cases(input: &str, expected_name: Option<&str>, expected_body: &str) {
-        let (fm, body) = parse_frontmatter(input);
+        let (fm, body) = parse_frontmatter(input, Path::new("cmd.md"));
         assert_eq!(fm.name.as_deref(), expected_name);
         assert_eq!(body, expected_body);
     }

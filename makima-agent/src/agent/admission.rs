@@ -8,7 +8,7 @@ use makima_providers::{ContentBlock, Message, Role};
 use tracing::warn;
 
 use super::instructions::{Instructions, load_instructions};
-use super::run::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
+use super::turn_types::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
 use crate::actor::{ActorError, AdmissionPreparation, EffectiveAgentConfig, PreparedReadiness};
 use crate::context::{ContextBinding, ContextPolicy, ContextUpdate, RootContext};
 use crate::mcp::McpSession;

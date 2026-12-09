@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use makima_providers::provider::Provider;
 use makima_providers::{
     ContentBlock, ConversationEnd, IMAGE_PLACEHOLDER, InvocationPurpose, Message, Model,
     ProviderRegistry, RequestDeliveryTracker, RequestOptions, Role, StopReason, StreamResponse,
-    ThinkingConfig, estimate_message_tokens,
+    estimate_message_tokens,
 };
 
 use super::compaction::{
@@ -22,11 +22,14 @@ use super::compaction::{
 #[cfg(test)]
 use super::history::History;
 use super::instructions::LoadedInstructions;
-use super::request_inputs::{RequestAssembly, RequestBaseline, RequestInputs};
+use super::request_inputs::{
+    ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs, filter_tools,
+};
 use super::streaming::{Conversation, StreamError, end_conversation_detached, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
+use super::turn_types::{AgentParams, AgentRunParams, TurnAdmissionSnapshot};
 use crate::actor::{ActorHistory, CompactionSettler, HistoryBatch, TurnContext, TurnInbox};
-use crate::cancel::{CancelMap, CancelToken, ReasonedCancelToken};
+use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
 use crate::manager::TemporaryUsage;
 use crate::mcp::McpSession;
@@ -71,123 +74,9 @@ const CANCELLED_TEXT_NOTE: &str = "[Response cut off by user cancel]";
 const INTERRUPT_NOTE: &str =
     "The user sent a new message while you were working. Address it and continue.";
 
-struct ModelRequestTools {
-    definitions: Value,
-    attachments: Option<Arc<HashMap<String, ToolActivation>>>,
-}
-
-impl RequestInputs {
-    /// Records each advertised attachment's exposure and drops the ones whose
-    /// activation was revoked meanwhile.
-    fn publish(&mut self, turn: Option<&crate::CurrentManagedTurn>) -> &Value {
-        if let (Some(turn), Some(attachments)) = (turn, self.attachments.clone()) {
-            let owner = self.attachment_owner.unwrap_or_else(|| turn.agent_id());
-            self.retain_tools(|name| {
-                attachments.get(name).is_none_or(|activation| {
-                    turn.manager()
-                        .record_tool_exposure(owner, turn, name, activation)
-                })
-            });
-        }
-        &self.schemas
-    }
-}
-
 enum TurnProgress {
     Continue,
     Done(DoneReason),
-}
-
-/// Keep only the tool definitions in `all` whose `name` is in `allowed`.
-/// Used for mode-scoped toolsets (`ModeDef.tools`).
-fn filter_tools(all: &Value, allowed: &[String]) -> Value {
-    let Some(arr) = all.as_array() else {
-        return all.clone();
-    };
-    let wanted: HashSet<&str> = allowed.iter().map(String::as_str).collect();
-    Value::Array(
-        arr.iter()
-            .filter(|def| {
-                def.get("name")
-                    .and_then(|n| n.as_str())
-                    .is_some_and(|n| wanted.contains(n))
-            })
-            .cloned()
-            .collect(),
-    )
-}
-
-#[derive(Clone)]
-pub struct TurnAdmissionSnapshot {
-    pub mode_def: Option<Arc<crate::ModeDef>>,
-    pub bindings: Arc<TurnToolBindings>,
-    pub prompt_inputs: Option<Arc<TurnPromptInputs>>,
-    pub mcp_startup_notice: Option<usize>,
-}
-
-#[derive(Clone)]
-pub struct TurnPromptInputs {
-    pub cwd: PathBuf,
-    pub instructions: super::instructions::Instructions,
-    pub mcp_prompt: Option<crate::mcp::McpPromptBinding>,
-    pub resolved: Option<flume::Receiver<Result<ResolvedPromptInputs, String>>>,
-    pub ready: Option<ResolvedPromptInputs>,
-    pub context: Option<super::admission::PromptContext>,
-}
-
-#[derive(Clone)]
-pub struct ResolvedPromptInputs {
-    pub slots: Arc<crate::prompt::ResolvedSlots>,
-    pub slots_error: Option<String>,
-    pub mcp_messages: Option<Vec<Message>>,
-}
-
-/// The settings captured at the start of a run.
-#[derive(Clone)]
-pub struct RunSettings {
-    pub provider: Arc<dyn Provider>,
-    pub model: Model,
-    pub fast: bool,
-    pub workflow: bool,
-    pub thinking: ThinkingConfig,
-}
-
-#[derive(Clone)]
-pub struct AgentParams {
-    pub agent_id: AgentId,
-    pub provider: Arc<dyn Provider>,
-    pub model: Model,
-    pub config: AgentConfig,
-    pub tool_output_lines: ToolOutputLines,
-    pub permissions: Arc<PermissionManager>,
-    pub session_id: Option<SessionRef>,
-    pub mailbox: Option<SessionMailbox>,
-    pub timeouts: makima_providers::Timeouts,
-    pub file_tracker: Arc<FileReadTracker>,
-    pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
-    pub root_context: Option<Arc<RootContext>>,
-    pub modes: Arc<crate::ModeRegistry>,
-    pub subagent_cancels: Arc<CancelMap<String>>,
-    pub registry: Arc<crate::tools::ToolRegistry>,
-    pub audience: ToolAudience,
-    pub question_mode: crate::tools::QuestionMode,
-    pub interactive_reauth: bool,
-    pub model_policy: Arc<ModelPolicy>,
-    pub providers: Arc<ProviderRegistry>,
-    /// Same-process per-path mutation locks, cloned from the parent context
-    /// for subagents so concurrent same-path mutations stay serialized.
-    pub file_write_locks: Arc<crate::tools::FileWriteLocks>,
-    /// One store per session, cloned into subagents so they share its lock
-    /// and quota.
-    pub offload: Option<Arc<OffloadStore>>,
-    pub managed_turn: Option<crate::CurrentManagedTurn>,
-}
-
-pub struct AgentRunParams<'h> {
-    pub history: ActorHistory<'h>,
-    pub system: String,
-    pub event_tx: EventSender,
-    pub tools: RequestTools,
 }
 
 pub struct Agent<'h> {
@@ -1861,7 +1750,7 @@ mod tests {
     use crate::agent::test_support::text_response;
     use crate::agent::{
         CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource,
-        SharedMessages, TurnSetup,
+        RunSettings, SharedMessages, TurnPromptInputs, TurnSetup,
     };
     use crate::context::ContextPolicy;
     use crate::journal::{JournalCommit, SessionJournal};
@@ -1871,6 +1760,7 @@ mod tests {
     use crate::session::AnswerRouter;
     use crate::session_writer::{Record, SessionWriter, StoredSession};
     use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
+    use makima_providers::ThinkingConfig;
     use std::fs::read_to_string;
 
     const TEST_CWD: &str = "/tmp";
@@ -5361,29 +5251,6 @@ mod tests {
         let context = agent.tool_context().unwrap();
         assert_eq!(context.session_id, Some(session));
         assert_eq!(context.cwd, PathBuf::from(TEST_CWD));
-    }
-
-    #[test]
-    fn filter_tools_keeps_only_allowed_names() {
-        let all = serde_json::json!([
-            {"name": "read", "description": "r"},
-            {"name": "write", "description": "w"},
-            {"name": "grep", "description": "g"},
-        ]);
-        let filtered = filter_tools(&all, &["read".to_owned(), "grep".to_owned()]);
-        let names: Vec<&str> = filtered
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|d| d["name"].as_str())
-            .collect();
-        assert_eq!(names, ["read", "grep"]);
-    }
-
-    #[test]
-    fn filter_tools_non_array_passes_through() {
-        let all = serde_json::json!({"name": "read"});
-        assert_eq!(filter_tools(&all, &["write".to_owned()]), all);
     }
 
     #[test]

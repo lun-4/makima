@@ -9,6 +9,7 @@ mod streaming;
 #[cfg(test)]
 mod test_support;
 pub mod tool_dispatch;
+mod turn_types;
 
 pub(crate) use admission::resolve_prompt_inputs;
 pub use admission::{
@@ -25,8 +26,9 @@ pub use instructions::{
     build_system_prompt, build_system_prompt_with_def, find_subdirectory_instructions,
     is_instruction_file, load_instructions,
 };
-pub use run::{
-    Agent, AgentParams, AgentRunParams, NO_ADMITTED_CWD_ERR, ResolvedPromptInputs, RunSettings,
-    TurnAdmissionSnapshot, TurnPromptInputs,
-};
+pub use run::{Agent, NO_ADMITTED_CWD_ERR};
 pub use streaming::end_conversation_detached;
+pub use turn_types::{
+    AgentParams, AgentRunParams, ResolvedPromptInputs, RunSettings, TurnAdmissionSnapshot,
+    TurnPromptInputs,
+};
