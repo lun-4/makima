@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tracing::{debug, error, warn};
 
 use crate::actor::ActorHistory;
-use crate::call_scope::{CallGuard, CallScope, MovedBy};
+use crate::calls::{CallGuard, CallScope, MovedBy};
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
@@ -1697,7 +1697,7 @@ mod tests {
     use super::*;
     use crate::AgentMode;
     use crate::agent::history::History;
-    use crate::call_scope::CallHome;
+    use crate::calls::CallHome;
     use crate::cancel::CancelToken;
     use crate::journal::SessionJournal;
     use crate::mcp::test_support::{stub_session, stub_session_with_result};

@@ -550,7 +550,7 @@ pub struct ToolContext {
     pub tool_use_id: Option<String>,
     /// The model call this context serves, shared by nested calls. `None`
     /// outside a model call and for calls a batch started.
-    pub call: Option<Arc<crate::call_scope::CallScope>>,
+    pub call: Option<Arc<crate::calls::CallScope>>,
     pub answers: Option<AnswerRouter>,
     pub loaded_instructions: LoadedInstructions,
     pub cancel: CancelToken,

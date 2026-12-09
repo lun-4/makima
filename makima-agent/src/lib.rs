@@ -2,13 +2,10 @@
 
 pub mod actor;
 pub mod agent;
-pub mod call_scope;
+pub mod calls;
 pub mod cancel;
-pub mod child_guard;
-pub use child_guard::ChildGuard;
 pub mod headless;
 pub mod journal;
-pub mod mailbox;
 pub mod manager;
 pub mod mcp;
 pub mod paths;
@@ -31,13 +28,13 @@ pub use agent::{
     USER_TOOL_INTERRUPTION, close_dangling_tool_calls, end_conversation_detached,
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
-pub use call_scope::{CallGuard, CallHome, CallScope, MoveError, MovedBy};
+pub use calls::{
+    BackgroundCallInfo, BackgroundMoveError, CallGuard, CallHome, CallScope, ChildGuard,
+    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox,
+};
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,
     SessionCancellation,
-};
-pub use mailbox::{
-    BackgroundCallInfo, BackgroundMoveError, MailboxError, PreparedSessionMailbox, SessionMailbox,
 };
 pub use makima_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
 pub use manager::{
