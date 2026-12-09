@@ -503,6 +503,7 @@ mod tests {
     use super::*;
     use color_eyre::eyre::eyre;
     use makima_config::RawConfig;
+    use makima_config::locations::PROJECT_DIR;
     use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -662,7 +663,7 @@ mod tests {
         use tempfile::tempdir;
 
         let dir = tempdir().expect("tempdir");
-        let makima_dir: PathBuf = dir.path().join(".makima");
+        let makima_dir: PathBuf = dir.path().join(PROJECT_DIR);
         fs::create_dir_all(&makima_dir).expect("mkdir .makima");
         fs::write(
             makima_dir.join("init.lua"),
@@ -750,7 +751,7 @@ mod tests {
                 "makima.setup({ ui = { theme = 'saved-theme' } })",
             ),
         ] {
-            let config_dir = root.join(".makima");
+            let config_dir = root.join(PROJECT_DIR);
             fs::create_dir_all(&config_dir).unwrap();
             fs::write(config_dir.join(GatedFile::InitLua.file_name()), init).unwrap();
             fs::write(
@@ -853,7 +854,7 @@ mod tests {
         use tempfile::tempdir;
 
         let dir = tempdir().expect("tempdir");
-        let makima_dir: PathBuf = dir.path().join(".makima");
+        let makima_dir: PathBuf = dir.path().join(PROJECT_DIR);
         fs::create_dir_all(&makima_dir).expect("mkdir .makima");
         fs::write(
             makima_dir.join("init.lua"),

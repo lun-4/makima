@@ -7,6 +7,7 @@ use super::*;
 use crate::Envelope;
 use crate::journal::JournalChange;
 use crate::session::AnswerKey;
+use makima_config::locations::{PERMISSIONS_FILE, PROJECT_DIR};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::id::AgentId;
 use makima_storage::session_state::StateChange;
@@ -27,8 +28,6 @@ const READ_SCOPE: &str = "/home/user/project/src/main.rs";
 const ALLOWED: &str = "allowed";
 const DENIED: &str = "denied";
 const PROMPTS: &str = "prompts";
-const PROJECT_DIR: &str = ".makima";
-const PROJECT_PERMISSIONS: &str = ".makima/permissions.toml";
 
 fn outcome(check: PermissionCheck) -> &'static str {
     match check {
@@ -323,7 +322,14 @@ fn project_answer_is_written_only_in_a_trusted_folder(
 
     assert_eq!(mgr.session_rules_snapshot().len(), 1);
     assert_eq!(project.path().join(PROJECT_DIR).exists(), trusted);
-    assert_eq!(project.path().join(PROJECT_PERMISSIONS).is_file(), trusted);
+    assert_eq!(
+        project
+            .path()
+            .join(PROJECT_DIR)
+            .join(PERMISSIONS_FILE)
+            .is_file(),
+        trusted
+    );
     let check = mgr.check(&ToolKey::native("bash"), "cargo test", None);
     assert_eq!(matches!(check, PermissionCheck::Allowed), allowed);
     assert_eq!(matches!(check, PermissionCheck::Denied), !allowed);
@@ -1126,7 +1132,7 @@ fn always_allow_config_failure_warns_and_keeps_session_grant() {
     smol::block_on(async {
         let project = tempfile::tempdir().unwrap();
         let manager = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
-        let path = project.path().join(PROJECT_PERMISSIONS);
+        let path = project.path().join(PROJECT_DIR).join(PERMISSIONS_FILE);
         std::fs::create_dir_all(&path).unwrap();
         let journal = Arc::new(SessionJournal::default());
         manager.bind_journal(Arc::clone(&journal), None).unwrap();
@@ -1154,7 +1160,10 @@ fn always_allow_config_failure_warns_and_keeps_session_grant() {
             panic!("expected permission persistence warning");
         };
         assert_eq!(post.level, PostLevel::Warn);
-        assert!(post.text.contains(PROJECT_PERMISSIONS));
+        assert!(
+            post.text
+                .contains(&format!("{PROJECT_DIR}/{PERMISSIONS_FILE}"))
+        );
         assert!(matches!(
             manager.check(&tool, SCOPE, None),
             PermissionCheck::Allowed
