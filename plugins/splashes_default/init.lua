@@ -10,14 +10,12 @@ makima.store.register(REGISTRY, "default", {
 })
 
 for _, name in ipairs(SPLASHES) do
-  local ok, module = pcall(require, "splash." .. name)
-  if ok and type(module) == "table" and type(module.render) == "function" then
-    makima.store.register(REGISTRY, name, {
-      label = name,
-      description = module.description,
-      renderer = module.render,
-    })
-  end
+  local module = require("splash." .. name)
+  makima.store.register(REGISTRY, name, {
+    label = name,
+    description = module.description,
+    renderer = module.render,
+  })
 end
 
 return { render = default.render }
