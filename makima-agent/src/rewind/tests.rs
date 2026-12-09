@@ -1,12 +1,12 @@
 use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId, context_entries};
-use crate::test_util::HANG_GUARD;
+use crate::test_util::{GateIo, GatedCall, HANG_GUARD};
 use crate::{
     AgentInput, AgentLimits, AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult,
     DoneReason, HistorySnapshot, RunSettings, TurnCancellationReason, TurnOutcome, TurnProvenance,
     TurnResult,
     actor::{EffectiveAgentConfig, TurnAdmissionOptions},
     journal::{JournalChange, JournalCommit, SessionJournal},
-    session::writer::{SessionIo, SessionWriter, StoredSession},
+    session::writer::{SessionWriter, StoredSession},
     test_util::MockBackend,
     tools::NullProvider,
 };
@@ -18,8 +18,8 @@ use makima_storage::{
     sessions::{ContextEntry, RetainedMessage, initialize_session_log, next_epoch},
 };
 use std::{
-    fs::{File, OpenOptions, read_to_string},
-    io::{self, Write},
+    fs::{OpenOptions, read_to_string},
+    io::Write,
     sync::Arc,
 };
 use test_case::test_case;
@@ -47,28 +47,6 @@ const NO_SUBAGENTS: &str = "No subagents.";
 const CHECKPOINT_QUESTION: &str = "What did we do so far?";
 const CHECKPOINT: &str = "the checkpoint";
 
-struct ForkGateIo {
-    file: File,
-    entered: flume::Sender<()>,
-    release: flume::Receiver<()>,
-}
-
-impl SessionIo for ForkGateIo {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.file.write(bytes)
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_all()
-    }
-
-    fn position(&mut self) -> io::Result<u64> {
-        self.entered.send(()).map_err(io::Error::other)?;
-        self.release.recv().map_err(io::Error::other)?;
-        Ok(self.file.metadata()?.len())
-    }
-}
-
 #[test_case(false; "ready_admission")]
 #[test_case(true; "staged_admission")]
 fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion: bool) {
@@ -81,11 +59,12 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
         let (release, blocked) = flume::bounded(1);
         let writer = SessionWriter::with_io(
             session.id,
-            ForkGateIo {
-                file: OpenOptions::new().append(true).open(path).unwrap(),
+            GateIo::new(
+                Some(OpenOptions::new().append(true).open(path).unwrap()),
+                GatedCall::Position,
                 entered,
-                release: blocked,
-            },
+                blocked,
+            ),
             session.next_state_seq(),
         );
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();

@@ -1,6 +1,8 @@
 mod checkpoints;
+mod gate_io;
 
 pub use checkpoints::Checkpoints;
+pub use gate_io::{GateIo, GatedCall};
 
 use crate::CompactionOutcome;
 use crate::{

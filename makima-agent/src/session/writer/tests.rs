@@ -3,7 +3,7 @@ use super::{
     SessionIo, SessionWriter, StoredSession, WriterStatus, forget, open_log,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
-use crate::test_util::HANG_GUARD;
+use crate::test_util::{GateIo, GatedCall, HANG_GUARD};
 use makima_providers::Message;
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::{AgentId, MakimaId};
@@ -709,23 +709,6 @@ fn explicitly_forgotten_session_can_be_recreated_at_same_path() {
     );
 }
 
-struct BlockedIo {
-    entered: flume::Sender<()>,
-    release: flume::Receiver<()>,
-}
-
-impl SessionIo for BlockedIo {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.entered.send(()).unwrap();
-        self.release.recv().unwrap();
-        Ok(bytes.len())
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test_case(false; "initializing")]
 #[test_case(true; "writing")]
 fn close_resolves_queued_append_receipts(initialized: bool) {
@@ -735,10 +718,7 @@ fn close_resolves_queued_append_receipts(initialized: bool) {
         let writer = if initialized {
             SessionWriter::with_io(
                 MakimaId::generate(),
-                BlockedIo {
-                    entered,
-                    release: wait,
-                },
+                GateIo::new(None, GatedCall::Write, entered, wait),
                 0,
             )
         } else {
@@ -773,10 +753,7 @@ fn blocked_io_does_not_hold_status_or_admission_locks() {
         let (release, wait) = flume::unbounded();
         let writer = SessionWriter::with_io(
             MakimaId::generate(),
-            BlockedIo {
-                entered,
-                release: wait,
-            },
+            GateIo::new(None, GatedCall::Write, entered, wait),
             0,
         );
         let first = writer.append(vec![output("first")]);
