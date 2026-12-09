@@ -21,7 +21,7 @@ use makima_domain::LockExt;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, unconfigured};
 use makima_providers::{
-    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
 use mlua::Lua;
@@ -32,10 +32,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
-use crate::api::util::command::{
-    HintEntries, HintReader, HintWriter, StatusContentEntries, StatusContentReader,
-    StatusContentSnapshot, StatusContentWriter,
-};
+use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
@@ -155,14 +152,17 @@ impl ProviderBackend for OfflineBackend {
 /// request; and discovery reports what {models} holds by then.
 pub fn offline_registry(id: &str, models: SharedModels) -> Arc<ProviderRegistry> {
     let listed = models.lock().unwrap().clone();
-    Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: id.into(),
-        display_name: id.into(),
-        models: listed,
-        backend: Arc::new(OfflineBackend(models)),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]))
+    Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: id.into(),
+            display_name: id.into(),
+            models: listed,
+            backend: Arc::new(OfflineBackend(models)),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ))
 }
 
 struct DetachedCommandHost;
@@ -234,22 +234,6 @@ impl HintWriterHandle {
 pub fn hint_writer_pair() -> (HintWriterHandle, HintReader) {
     let (writer, reader) = HintWriter::new();
     (HintWriterHandle(writer), reader)
-}
-
-pub struct StatusContentWriterHandle(StatusContentWriter);
-
-impl StatusContentWriterHandle {
-    pub fn publish(&self, entries: StatusContentEntries) -> bool {
-        self.0.publish(StatusContentSnapshot {
-            entries,
-            ..Default::default()
-        })
-    }
-}
-
-pub fn status_content_writer_pair() -> (StatusContentWriterHandle, StatusContentReader) {
-    let (writer, reader) = StatusContentWriter::new();
-    (StatusContentWriterHandle(writer), reader)
 }
 
 /// Observes which requests an [`EventHandle`] sends, without a

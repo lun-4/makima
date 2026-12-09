@@ -13,7 +13,8 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
 use makima_providers::{
-    Invocation, InvocationPurpose, PreparedProvider, RequestDelivery, RequestOptions, Timeouts,
+    Invocation, InvocationPurpose, ModelTiers, PreparedProvider, RequestDelivery, RequestOptions,
+    Timeouts,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -35,7 +36,9 @@ fn provider_wire(c: &mut Criterion) {
     let dir = TempDir::new().unwrap();
     wire::configure(dir.path(), &wire::serve());
     let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
-    let providers = host.provider_registry(Timeouts::default()).unwrap();
+    let providers = host
+        .provider_registry(Timeouts::default(), ModelTiers::default())
+        .unwrap();
     let prepared: Vec<(&str, PreparedProvider)> = [wire::OPENAI, wire::ANTHROPIC]
         .into_iter()
         .map(|id| {

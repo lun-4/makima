@@ -16,7 +16,7 @@ use makima_config::{Config, ProjectConfig, load_env_files};
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_providers::model::{Model, ModelTier};
-use makima_providers::{ProviderRegistry, Timeouts};
+use makima_providers::{ModelTiers, ProviderRegistry, Timeouts};
 use makima_storage::StateDir;
 use makima_storage::id::MakimaId;
 use makima_ui::{AppSession, RunOutcome, StartupSessions};
@@ -113,6 +113,7 @@ fn build_stack(
     cli: &Cli,
     cwd: &Path,
     storage: &StateDir,
+    tiers: &ModelTiers,
     trust: &ProjectDecision,
     fallback: Option<(Config, Model)>,
 ) -> Result<(Stack, Vec<String>)> {
@@ -151,7 +152,7 @@ fn build_stack(
     let commands = discover_commands(cli.no_commands, cwd, &trust.project_config);
 
     let providers = plugin_host
-        .provider_registry(Timeouts::from(&config.provider))
+        .provider_registry(Timeouts::from(&config.provider), tiers.clone())
         .context("build provider registry")?;
     let model_result =
         setup::resolve_model(&providers, cli.model.as_deref(), &config.provider, storage);
@@ -279,12 +280,13 @@ fn build_startup_stack(
     cli: &Cli,
     cwd: &Path,
     storage: &StateDir,
+    tiers: &ModelTiers,
     ask_trust: impl FnOnce(&project::TrustQuestion) -> Option<TrustAnswer>,
 ) -> Result<(Stack, ProjectDecision, Vec<String>, Option<String>)> {
     let mut trust = project::resolve(storage, cwd, cli.trust_mode());
     load_env_files(&trust.project_config);
 
-    let (mut stack, mut startup_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
+    let (mut stack, mut startup_warnings) = build_stack(cli, cwd, storage, tiers, &trust, None)?;
     let was_trusted = trust.project_config.is_trusted();
     let pattern;
     (trust, pattern) = project::apply_policy(storage, trust, &stack.config.trust);
@@ -302,7 +304,7 @@ fn build_startup_stack(
         drop(stack);
         ToolRegistry::global().clear_lua();
         load_env_files(&trust.project_config);
-        let (new_stack, new_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
+        let (new_stack, new_warnings) = build_stack(cli, cwd, storage, tiers, &trust, None)?;
         stack = new_stack;
         startup_warnings = new_warnings;
     } else {
@@ -324,13 +326,13 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         env::set_current_dir(&cwd)
             .with_context(|| format!("enter saved session directory {}", cwd.display()))?;
     }
-    makima_providers::model_registry::load_from_storage(&storage);
+    let tiers = ModelTiers::load(&storage);
 
     let mode = cli.trust_mode();
     let can_ask =
         !cli.print && !cli.is_sdk_mode() && io::stdin().is_terminal() && io::stderr().is_terminal();
     let (mut stack, mut trust, mut startup_warnings, mut notice) =
-        build_startup_stack(&cli, &cwd, &storage, |question| {
+        build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
             can_ask.then(|| makima_ui::ask_trust(question))
         })?;
     logging::init(&stack.config.storage);
@@ -482,7 +484,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                     teardown.defer(move || drop(stack));
                 }
                 let (new_stack, new_warnings) =
-                    build_stack(&cli, &cwd, &storage, &trust, Some(last_good))?;
+                    build_stack(&cli, &cwd, &storage, &tiers, &trust, Some(last_good))?;
                 let tab_count = reloaded.len();
                 sessions = StartupSessions::Reload(reloaded);
                 stack = new_stack;
@@ -786,12 +788,13 @@ mod tests {
         assert_eq!(loaded.unwrap().id, session.id);
         assert_eq!(cwd, saved);
         let mut prompted = false;
-        let (stack, trust, _, _) = build_startup_stack(&cli, &cwd, &storage, |question| {
-            prompted = true;
-            assert_eq!(question.folder.path(), canonicalize_clean(&saved));
-            Some(TrustAnswer::Trust)
-        })
-        .unwrap();
+        let (stack, trust, _, _) =
+            build_startup_stack(&cli, &cwd, &storage, &ModelTiers::default(), |question| {
+                prompted = true;
+                assert_eq!(question.folder.path(), canonicalize_clean(&saved));
+                Some(TrustAnswer::Trust)
+            })
+            .unwrap();
         let trusted = answer != Some(TrustAnswer::Never);
         assert_eq!(prompted, answer.is_none());
         assert_eq!(trust.project_config.is_trusted(), trusted);

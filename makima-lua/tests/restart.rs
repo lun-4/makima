@@ -23,9 +23,9 @@ use makima_lua::{
     test_support::{InMemoryFs, run_command},
 };
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, PreparedProvider,
-    ProviderBackend, ProviderEvent, ProviderRegistry, RegisteredProvider, RequestDelivery,
-    RequestOptions, StreamResponse, ThinkingConfig,
+    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelTiers,
+    PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, RegisteredProvider,
+    RequestDelivery, RequestOptions, StreamResponse, ThinkingConfig,
     login::{AuthSpec, AuthStatus, InteractionService},
     provider::{BoxFuture, Provider},
 };
@@ -681,22 +681,25 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
         Ok(vec![ModelInfo::id_only(format!("{model_id}-other"))])
     }));
     let calls = Arc::new(Mutex::new(0));
-    let registry = Arc::new(ProviderRegistry::new(if failure == "removed_provider" {
-        Vec::new()
-    } else {
-        vec![RegisteredProvider {
-            id: provider_id.into(),
-            display_name: provider_id.into(),
-            models: Vec::new(),
-            backend: Arc::new(DiscoveredModels {
-                models: Arc::clone(&models),
-                calls: Arc::clone(&calls),
-                discovery_gate: None,
-            }),
-            auth: AuthSpec::default(),
-            docs: None,
-        }]
-    }));
+    let registry = Arc::new(ProviderRegistry::new(
+        if failure == "removed_provider" {
+            Vec::new()
+        } else {
+            vec![RegisteredProvider {
+                id: provider_id.into(),
+                display_name: provider_id.into(),
+                models: Vec::new(),
+                backend: Arc::new(DiscoveredModels {
+                    models: Arc::clone(&models),
+                    calls: Arc::clone(&calls),
+                    discovery_gate: None,
+                }),
+                auth: AuthSpec::default(),
+                docs: None,
+            }]
+        },
+        ModelTiers::default(),
+    ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
     let disk = dir
         .path()
@@ -749,22 +752,25 @@ fn restart_reactivation_uses_cached_model_without_discovery(discovery_fails: boo
     );
     let (provider_id, model_id) = Model::parse_spec(CHILD_MODEL).unwrap();
     let calls = Arc::new(Mutex::new(0));
-    let registry = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: provider_id.into(),
-        display_name: provider_id.into(),
-        models: vec![ModelInfo::id_only(model_id.into())],
-        backend: Arc::new(DiscoveredModels {
-            models: Arc::new(Mutex::new(if discovery_fails {
-                Err(DISCOVERY_ERROR.into())
-            } else {
-                Ok(Vec::new())
-            })),
-            calls: Arc::clone(&calls),
-            discovery_gate: None,
-        }),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]));
+    let registry = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: provider_id.into(),
+            display_name: provider_id.into(),
+            models: vec![ModelInfo::id_only(model_id.into())],
+            backend: Arc::new(DiscoveredModels {
+                models: Arc::new(Mutex::new(if discovery_fails {
+                    Err(DISCOVERY_ERROR.into())
+                } else {
+                    Ok(Vec::new())
+                })),
+                calls: Arc::clone(&calls),
+                discovery_gate: None,
+            }),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
     command(
         &host,
@@ -1668,18 +1674,21 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
     let (release, released) = flume::bounded(1);
     let calls = Arc::new(Mutex::new(0));
     let (provider_id, model_id) = Model::parse_spec(CHILD_MODEL).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: provider_id.into(),
-        display_name: provider_id.into(),
-        models: Vec::new(),
-        backend: Arc::new(DiscoveredModels {
-            models: Arc::new(Mutex::new(Ok(vec![ModelInfo::id_only(model_id.into())]))),
-            calls: Arc::clone(&calls),
-            discovery_gate: Some((entered, released)),
-        }),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]));
+    let registry = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: provider_id.into(),
+            display_name: provider_id.into(),
+            models: Vec::new(),
+            backend: Arc::new(DiscoveredModels {
+                models: Arc::new(Mutex::new(Ok(vec![ModelInfo::id_only(model_id.into())]))),
+                calls: Arc::clone(&calls),
+                discovery_gate: Some((entered, released)),
+            }),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
     let host = host.restart_host_with_provider_registry(dir.path(), registry);
     assert!(!host.manager.is_live(child_id));
     let finished = run_command(

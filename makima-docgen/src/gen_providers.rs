@@ -3,7 +3,9 @@ use std::sync::Arc;
 use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
 use makima_providers::login::AuthSpec;
-use makima_providers::{ModelInfo, ModelTier, ProviderDocs, ProviderListing, ProviderRegistry};
+use makima_providers::{
+    ModelInfo, ModelTier, ModelTiers, ProviderDocs, ProviderListing, ProviderRegistry,
+};
 
 const FRONT_MATTER: &str = r#"+++
 title = "Providers"
@@ -75,7 +77,7 @@ const AGENT_TIERS: [ModelTier; 3] = [ModelTier::Weak, ModelTier::Medium, ModelTi
 pub(crate) fn builtin_registry() -> Arc<ProviderRegistry> {
     let host =
         PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins");
-    host.provider_registry(makima_providers::Timeouts::default())
+    host.provider_registry(makima_providers::Timeouts::default(), ModelTiers::default())
         .expect("building provider registry")
 }
 

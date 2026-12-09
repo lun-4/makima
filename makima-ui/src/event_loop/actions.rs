@@ -293,10 +293,10 @@ impl EventLoop<'_> {
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),
             Action::AssignTier(spec, tier) => {
-                makima_providers::model_registry::set_and_persist(spec, tier, &self.ctx.storage);
+                self.ctx.providers.tiers().assign(spec, tier);
             }
             Action::UnassignTier(spec, tier) => {
-                makima_providers::model_registry::unset_and_persist(&spec, tier, &self.ctx.storage);
+                self.ctx.providers.tiers().unassign(&spec, tier);
             }
             Action::ToggleMcp(server_name, enabled) => {
                 self.sessions[idx].handles.send_mcp(McpCommand::Toggle {

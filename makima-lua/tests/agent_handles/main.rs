@@ -45,7 +45,7 @@ use makima_lua::{
 };
 use makima_providers::PreparedProvider;
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model,
+    AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model, ModelTiers,
     ObservationSource, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
     StreamResponse, ThinkingConfig, TokenUsage,
     provider::{BoxFuture, Provider, Timeouts},
@@ -859,7 +859,9 @@ impl Fixture {
         .unwrap();
         let (mut context, _events, _cancel) = common::ctx_with_provider(provider);
         if let Some(spec) = lua_provider {
-            let providers = host.provider_registry(Timeouts::default()).unwrap();
+            let providers = host
+                .provider_registry(Timeouts::default(), ModelTiers::default())
+                .unwrap();
             let prepared =
                 smol::block_on(providers.prepare(providers.model(spec).unwrap())).unwrap();
             *prepared_provider.lock().unwrap() = Arc::clone(&prepared.provider);

@@ -32,7 +32,7 @@ use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
 use makima_providers::{
-    AgentError, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
+    AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
 };
 use makima_providers::{
     ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
@@ -975,14 +975,17 @@ fn test_coordinator_with(
 
 fn spawn_test_providers(provider: Arc<dyn Provider>) -> Arc<ProviderRegistry> {
     let (provider_id, model_id) = Model::parse_spec(SPAWN_TEST_SPEC).unwrap();
-    Arc::new(ProviderRegistry::new(vec![RegisteredProvider {
-        id: provider_id.into(),
-        display_name: provider_id.into(),
-        models: vec![ModelInfo::id_only(model_id.into())],
-        backend: Arc::new(FixedProviderBackend(provider)),
-        auth: AuthSpec::default(),
-        docs: None,
-    }]))
+    Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: provider_id.into(),
+            display_name: provider_id.into(),
+            models: vec![ModelInfo::id_only(model_id.into())],
+            backend: Arc::new(FixedProviderBackend(provider)),
+            auth: AuthSpec::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ))
 }
 
 struct FixedProviderBackend(Arc<dyn Provider>);

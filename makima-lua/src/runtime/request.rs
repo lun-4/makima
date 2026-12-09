@@ -24,7 +24,7 @@ use makima_agent::tools::{HeaderResult, PermissionScopes};
 use makima_agent::{AgentId, AgentManagerHandle, WakeError};
 use makima_commands::CommandInvocation;
 use makima_config::RawConfig;
-use makima_providers::{ProviderRegistry, Timeouts};
+use makima_providers::{ModelTiers, ProviderRegistry, Timeouts};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::id::{MakimaId, SessionRef};
 #[cfg(feature = "test-support")]
@@ -172,6 +172,7 @@ pub(crate) enum Request {
     },
     BuildProviderRegistry {
         timeouts: Timeouts,
+        tiers: ModelTiers,
         reply: flume::Sender<Arc<ProviderRegistry>>,
     },
     /// One call into a Lua provider, ended by `cancel`.

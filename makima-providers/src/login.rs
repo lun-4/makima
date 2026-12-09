@@ -459,6 +459,7 @@ mod tests {
 
     use super::*;
     use crate::model::{Model, ModelInfo};
+    use crate::model_tiers::ModelTiers;
     use crate::registry::{PreparedProvider, ProviderBackend, RegisteredProvider};
 
     const PROVIDER: &str = "fake-login";
@@ -639,7 +640,10 @@ mod tests {
         }
 
         fn registry(&self, backend: FakeAuthBackend, methods: &[&str]) -> ProviderRegistry {
-            ProviderRegistry::new(vec![registered(PROVIDER, backend, methods)])
+            ProviderRegistry::new(
+                vec![registered(PROVIDER, backend, methods)],
+                ModelTiers::default(),
+            )
         }
 
         fn login(
@@ -851,10 +855,10 @@ mod tests {
         let backend = || FakeAuthBackend::new(&fixture.storage, Status::Missing);
         let mut sectioned = registered(FAILING, backend(), &[KEY_METHOD]);
         sectioned.auth.section = Some(SECTION.into());
-        let registry = ProviderRegistry::new(vec![
-            sectioned,
-            registered(PROVIDER, backend(), &[KEY_METHOD]),
-        ]);
+        let registry = ProviderRegistry::new(
+            vec![sectioned, registered(PROVIDER, backend(), &[KEY_METHOD])],
+            ModelTiers::default(),
+        );
         let ui = ScriptedInteraction::new(&[UNKNOWN]);
 
         let error = fixture.login(&registry, Arc::clone(&ui), None).unwrap_err();
@@ -957,18 +961,21 @@ mod tests {
     fn auth_status_reports_failure_and_continues() {
         let fixture = Fixture::new();
         save_credentials(&fixture.storage, PROVIDER, &json!({ "api_key": OLD_KEY })).unwrap();
-        let registry = ProviderRegistry::new(vec![
-            registered(
-                FAILING,
-                FakeAuthBackend::new(&fixture.storage, Status::Fails),
-                &[],
-            ),
-            registered(
-                PROVIDER,
-                FakeAuthBackend::new(&fixture.storage, Status::CredentialsFile),
-                &[],
-            ),
-        ]);
+        let registry = ProviderRegistry::new(
+            vec![
+                registered(
+                    FAILING,
+                    FakeAuthBackend::new(&fixture.storage, Status::Fails),
+                    &[],
+                ),
+                registered(
+                    PROVIDER,
+                    FakeAuthBackend::new(&fixture.storage, Status::CredentialsFile),
+                    &[],
+                ),
+            ],
+            ModelTiers::default(),
+        );
 
         let statuses = smol::block_on(auth_status(&registry, &fixture.storage));
 

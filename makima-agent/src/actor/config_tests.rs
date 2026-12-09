@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::{
-    AgentError, Effort, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
-    RegisteredProvider, ThinkingConfig,
+    AgentError, Effort, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend,
+    ProviderRegistry, RegisteredProvider, ThinkingConfig,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointPublication, CheckpointWriter, accept_all};
@@ -1653,21 +1653,28 @@ impl ProviderBackend for EchoBackend {
 /// A registry whose provider lists only {DISCOVERED_MODEL_ID}, with a
 /// window no model built from a bare id has.
 fn discovery_registry() -> ProviderRegistry {
-    ProviderRegistry::new(vec![RegisteredProvider {
-        id: DISCOVERY_PROVIDER.into(),
-        display_name: DISCOVERY_PROVIDER.into(),
-        models: vec![ModelInfo {
-            context_window: Some(DISCOVERED_WINDOW),
-            ..ModelInfo::id_only(DISCOVERED_MODEL_ID.into())
+    ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: DISCOVERY_PROVIDER.into(),
+            display_name: DISCOVERY_PROVIDER.into(),
+            models: vec![ModelInfo {
+                context_window: Some(DISCOVERED_WINDOW),
+                ..ModelInfo::id_only(DISCOVERED_MODEL_ID.into())
+            }],
+            backend: Arc::new(EchoBackend),
+            auth: AuthSpec::default(),
+            docs: None,
         }],
-        backend: Arc::new(EchoBackend),
-        auth: AuthSpec::default(),
-        docs: None,
-    }])
+        ModelTiers::default(),
+    )
 }
 
 fn cold_model(model_id: &str) -> Model {
-    let model = Model::from_info(DISCOVERY_PROVIDER, &ModelInfo::id_only(model_id.into()));
+    let model = Model::from_info(
+        DISCOVERY_PROVIDER,
+        &ModelInfo::id_only(model_id.into()),
+        &ModelTiers::default(),
+    );
     assert_ne!(model.context_window, DISCOVERED_WINDOW);
     model
 }
