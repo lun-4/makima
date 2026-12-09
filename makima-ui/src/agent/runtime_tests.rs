@@ -2,6 +2,7 @@ use makima_agent::SubmissionPresentation;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use std::any::Any;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +47,16 @@ const TOOL_BATCH_CALL_ID: &str = "tool-batch-call";
 const TOOL_BATCH_TOOL: &str = "absent_tool";
 const EXPLICIT_RESPONSE: &str = "visible explicit response";
 
+/// {future}, or a panic with `context()` once `TEST_TIMEOUT` passes: a guard
+/// against hangs, never a wait.
+async fn within<T>(future: impl Future<Output = T>, context: impl FnOnce() -> String) -> T {
+    futures_lite::future::or(future, async move {
+        smol::Timer::after(TEST_TIMEOUT).await;
+        panic!("{}", context());
+    })
+    .await
+}
+
 /// Waits for the actor's own settlement publication and asserts it names
 /// the presentation that settled last. Settlement is the actor's, never
 /// re-derived from a frontend mirror.
@@ -57,7 +68,7 @@ async fn await_settlement(
     let observed = Arc::clone(&seen);
     // Earlier settlements stay published, so skip past them rather than
     // assuming the next idle belongs to the work under test.
-    futures_lite::future::or(
+    within(
         async {
             loop {
                 let event = events.recv_async().await.unwrap();
@@ -71,12 +82,11 @@ async fn await_settlement(
                 }
             }
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!(
+        || {
+            format!(
                 "waiting for settlement of presentation {presentation}; saw {:?}",
                 seen.lock().unwrap()
-            );
+            )
         },
     )
     .await
@@ -239,13 +249,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         let mut explicit_presentation = None;
         let mut visible = Vec::new();
         loop {
-            let envelope = futures_lite::future::or(events.recv_async(), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!(
+            let envelope = within(events.recv_async(), || {
+                format!(
                     "waiting for explicit streaming: actor={:?}, outcome={:?}, events={visible:?}",
                     actor.snapshot(),
                     ticket.peek()
-                );
+                )
             })
             .await
             .unwrap();
@@ -283,13 +292,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         } else {
             release.send(()).unwrap();
         }
-        let outcome = futures_lite::future::or(ticket.wait(), async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!(
+        let outcome = within(ticket.wait(), || {
+            format!(
                 "waiting for explicit settlement: actor={:?}, events={:?}",
                 actor.snapshot(),
                 events.drain().collect::<Vec<_>>()
-            );
+            )
         })
         .await;
         assert_eq!(
@@ -305,12 +313,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         let mut terminal = false;
         let mut successor_bubbles = Vec::new();
         loop {
-            let envelope = futures_lite::future::or(events.recv_async(), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!(
+            let envelope = within(events.recv_async(), || {
+                format!(
                     "waiting for successor streaming: actor={:?}",
                     actor.snapshot()
-                );
+                )
             })
             .await
             .unwrap();
@@ -364,12 +371,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                 // release before it can produce an outcome.
                 release.send(()).unwrap();
                 Some(
-                    futures_lite::future::or(successor.wait(), async {
-                        smol::Timer::after(TEST_TIMEOUT).await;
-                        panic!(
+                    within(successor.wait(), || {
+                        format!(
                             "waiting for successor settlement: actor={:?}",
                             actor.snapshot()
-                        );
+                        )
                     })
                     .await,
                 )
@@ -396,7 +402,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         // the ticket the actor settles.
         // The app is only idle once every admitted turn has settled, so
         // keep folding the stream until it stops streaming.
-        futures_lite::future::or(
+        within(
             async {
                 while app.status == crate::components::Status::Streaming {
                     let Ok(envelope) = events.recv_async().await else {
@@ -405,12 +411,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     app.update(crate::app::Msg::Agent(Box::new(envelope)));
                 }
             },
-            async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!(
+            || {
+                format!(
                     "app never left the streaming state: actor={:?}",
                     actor.snapshot()
-                );
+                )
             },
         )
         .await;
@@ -435,7 +440,7 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
     const FIRST_RUN: u64 = 7;
     const SHARED_CORRELATION: &str = "plugin-shared-correlation";
 
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let (backend, events) = BackendFixture::new();
             let make_input = || AgentInput::new("explicit root".into(), Vec::new());
@@ -625,17 +630,14 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                     .is_empty()
             );
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("buffered-root cancellation regression timed out");
-        },
+        || "buffered-root cancellation regression timed out".into(),
     ));
 }
 
 #[test_case(false; "root")]
 #[test_case(true; "child")]
 fn ordinary_submission_paths_have_runtime_parity(child: bool) {
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             const INITIAL: &str = "initial user instruction";
             const FOLLOWUPS: [&str; 2] =
@@ -805,10 +807,7 @@ fn ordinary_submission_paths_have_runtime_parity(child: bool) {
                     .is_empty()
             );
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("production queue folding timed out");
-        },
+        || "production queue folding timed out".into(),
     ));
 }
 
@@ -866,7 +865,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
     const INITIAL: &str = "request before steering";
     const STEERING: &str = "accepted but omitted steering";
     const FAILURE: &str = "gated provider failure";
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let (mut backend, events) = BackendFixture::new();
             backend.params.config.max_turns = budget.then_some(1);
@@ -918,10 +917,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
             assert_eq!(outcomes, [outcome]);
             assert!(manager.shutdown(TEST_TIMEOUT).await.timed_out.is_empty());
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("accepted steering failure did not settle");
-        },
+        || "accepted steering failure did not settle".into(),
     ));
 
     struct FailingQueueProvider {
@@ -972,7 +968,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
 #[test_case(false; "main_does_not_join")]
 #[test_case(true; "nonmain_joins")]
 fn completion_policy_main_vs_nonmain(child: bool) {
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let manager = makima_agent::AgentManagerHandle::new(makima_agent::AgentLimits {
                 max_concurrent_agent_turns: 1,
@@ -1055,10 +1051,7 @@ fn completion_policy_main_vs_nonmain(child: bool) {
             assert!(manager.shutdown(TEST_TIMEOUT).await.timed_out.is_empty());
             assert!(requests.try_recv().is_err());
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("main/non-main completion policy did not settle");
-        },
+        || "main/non-main completion policy did not settle".into(),
     ));
 }
 
@@ -1156,9 +1149,8 @@ fn ui_submission_fires_one_turn_start() {
         assert!(actions.is_empty());
         let submitted_run = app.run_id;
         loop {
-            let envelope = futures_lite::future::or(events.recv_async(), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("waiting for immediate response");
+            let envelope = within(events.recv_async(), || {
+                "waiting for immediate response".into()
             })
             .await
             .unwrap();
@@ -1172,7 +1164,7 @@ fn ui_submission_fires_one_turn_start() {
         release.send(()).unwrap();
         // Settlement is the actor's own publication: wait for its End
         // rather than racing a non-blocking drain.
-        futures_lite::future::or(
+        within(
             async {
                 loop {
                     match lifecycle.recv_async().await {
@@ -1182,10 +1174,7 @@ fn ui_submission_fires_one_turn_start() {
                     }
                 }
             },
-            async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("waiting for actor settlement: actor={:?}", actor.snapshot());
-            },
+            || format!("waiting for actor settlement: actor={:?}", actor.snapshot()),
         )
         .await;
         for envelope in events.drain() {
@@ -1323,12 +1312,10 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
             makima_commands::TargetCapabilities::ALL,
             Arc::new(McpCommandHost(pinned)),
         );
-        let outcome =
-            futures_lite::future::or(commands.dispatch_input(&target, COMMAND.into()), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("command-origin MCP spawn timed out");
-            })
-            .await;
+        let outcome = within(commands.dispatch_input(&target, COMMAND.into()), || {
+            "command-origin MCP spawn timed out".into()
+        })
+        .await;
         assert!(
             matches!(
                 outcome,
@@ -1338,9 +1325,8 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
             ),
             "{outcome:?}"
         );
-        let action = futures_lite::future::or(actions.recv_async(), async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("command-origin MCP handler did not finish");
+        let action = within(actions.recv_async(), || {
+            "command-origin MCP handler did not finish".into()
         })
         .await
         .unwrap();
@@ -1437,7 +1423,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
             makima_commands::TargetCapabilities::ALL,
             Arc::new(McpCommandHost(pinned)),
         );
-        futures_lite::future::or(
+        within(
             async {
                 commands.dispatch_input(&target, COMMAND.into()).await;
                 let Ok(makima_lua::UiAction::Flash(child)) = actions.recv_async().await else {
@@ -1465,10 +1451,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
                     "no child chat shows the failure"
                 );
             },
-            async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("the child's compaction failure did not reach the TUI");
-            },
+            || "the child's compaction failure did not reach the TUI".into(),
         )
         .await;
         root.actor().unwrap().close();
@@ -1562,7 +1545,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
     smol::block_on(async {
         const RUN_ID: u64 = 7;
         const CHILD_INPUT: &str = "child work";
-        futures_lite::future::or(async {
+        within(async {
             let (backend, events) = BackendFixture::new();
             let input = AgentInput::new("hello".into(), Vec::new());
             let (release, released) = flume::unbounded();
@@ -1656,10 +1639,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             }
             assert_eq!(consumed, 1);
             manager.shutdown(TEST_TIMEOUT).await;
-        }, async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("child completion did not reach the production TUI path");
-        }).await;
+        }, || "child completion did not reach the production TUI path".into()).await;
     });
 }
 
@@ -1667,7 +1647,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
 #[test_case(true; "child")]
 fn shared_consumption_wrapper_and_request_order(child: bool) {
     smol::block_on(async {
-        futures_lite::future::or(async {
+        within(async {
             let (backend, _events) = BackendFixture::new();
             let input = AgentInput::new("hello".into(), Vec::new());
             let (release, released) = flume::unbounded();
@@ -1755,10 +1735,7 @@ fn shared_consumption_wrapper_and_request_order(child: bool) {
                 _ => None,
             }).collect();
             assert_eq!(executed, [parent.turn_id()]);
-        }, async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("child completion did not reach the parent's follow-up request");
-        }).await;
+        }, || "child completion did not reach the parent's follow-up request".into()).await;
     });
 }
 
@@ -2054,7 +2031,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
     const RECORDED: &str = "recorded TUI project instructions";
     const CHANGED: &str = "changed TUI project instructions";
 
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let directory = tempfile::tempdir().unwrap();
             let instruction_path = directory.path().join(INSTRUCTION_FILE);
@@ -2197,10 +2174,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     .is_empty()
             );
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("managed TUI context regression timed out");
-        },
+        || "managed TUI context regression timed out".into(),
     ));
 }
 
