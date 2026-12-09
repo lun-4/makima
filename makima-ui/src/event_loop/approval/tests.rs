@@ -35,11 +35,9 @@ use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateR
 use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
+use super::super::lock::{mark_runtime_lock_lost, start_runtime_heartbeat_with};
 use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
-use super::super::{
-    EventLoop, InternalEvent, LOCK_LOST_MSG, PreparedProvider, reserve_config_change,
-    start_runtime_heartbeat_with,
-};
+use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG, reserve_config_change};
 use super::ApprovalStep;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -50,6 +48,7 @@ use crate::model_capabilities::test_support::seeded;
 use crate::plan_approval::{
     APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, idle_error_message, read_plan,
 };
+use makima_providers::PreparedProvider;
 
 mod options;
 mod pending_fast;
@@ -995,7 +994,7 @@ fn managed_child_approval(
                 .as_mut()
                 .unwrap()
                 .committing = true;
-            super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+            mark_runtime_lock_lost(&mut event_loop.sessions[index]);
             assert!(publication.is_cancelled());
             let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
                 prepared.operation,
@@ -1027,7 +1026,7 @@ fn managed_child_approval(
             checkpoint_entry.recv_timeout(WAIT).unwrap();
             if escape || lose_lock {
                 if lose_lock {
-                    super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+                    mark_runtime_lock_lost(&mut event_loop.sessions[index]);
                 } else {
                     event_loop.sessions[index].end_plan_approval();
                 }

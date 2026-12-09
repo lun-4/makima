@@ -1,5 +1,6 @@
-use super::{EventLoop, tests::with_event_loop_providers};
+use super::with_event_loop_providers;
 use crate::components::{Action, key, model_picker::ModelPickerAction};
+use crate::event_loop::EventLoop;
 use crossterm::event::KeyCode;
 use makima_config::ModelPolicy;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};

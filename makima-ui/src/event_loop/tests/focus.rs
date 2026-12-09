@@ -14,13 +14,15 @@ use makima_storage::id::SessionRef;
 use makima_storage::sessions::{Effort as StoredEffort, StoredThinking};
 use test_case::test_case;
 
-use super::tests::{pump_until, select_child_chat, with_event_loop, with_event_loop_providers};
-use super::{
-    AppSession, CLOSED_TARGET_ERR, CommandEvent, EventLoop, PreparedProvider, SESSION_OP_TIMEOUT,
-    SessionRequest, UiAction,
-};
+use super::{pump_until, select_child_chat, with_event_loop, with_event_loop_providers};
 use crate::chat::Chat;
 use crate::components::Action;
+use makima_lua::{SessionRequest, UiAction};
+use makima_providers::PreparedProvider;
+
+use crate::AppSession;
+use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent};
+use crate::event_loop::{EventLoop, SESSION_OP_TIMEOUT};
 
 const RESTORED_CHAT: &str = "restored task";
 const PROMPT: &str = "session prompt";
@@ -531,7 +533,7 @@ fn model_argument_resolves_against_the_catalog(
     argument: &str,
     expected: Result<&str, &str>,
 ) {
-    let (_, providers) = super::tests::discovery_providers();
+    let (_, providers) = super::discovery_providers();
     with_event_loop_providers(providers, |event_loop| {
         event_loop.ctx.catalog.specs().store(Some(Arc::new(
             catalog.iter().map(|spec| spec.to_string()).collect(),

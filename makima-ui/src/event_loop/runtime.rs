@@ -1,0 +1,473 @@
+use makima_domain::LockExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use color_eyre::Result;
+use color_eyre::eyre::eyre;
+
+use arc_swap::ArcSwap;
+use makima_agent::actor::{ActorEvent, ConfigCommit, ToolLifecycleTrigger};
+use makima_agent::session::coordinator::SessionCoordinatorHandle;
+use makima_agent::session::{PreparedSession, SessionPersistence};
+use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
+use makima_lua::UiReply;
+use makima_providers::PreparedProvider;
+use makima_storage::id::MakimaId;
+use makima_storage::plugin_session::PluginSession;
+use makima_storage::session_lock::{ClaimedSessionLock, SessionPublicationGuard};
+use tracing::warn;
+
+use crate::agent::{
+    ProviderSlot, RuntimeChannels,
+    shared_queue::{QueueItem, QueueSender},
+};
+use crate::app::EMPTY_PROMPT_ERR;
+use crate::app::shell::ShellEvent;
+use crate::app::{App, Msg, PreparedApp, SubmitOutcome};
+use crate::components::{Action, SessionReplacementKind};
+
+use super::{
+    AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
+    NEXT_RUNTIME_GENERATION, NOT_LIVE_ERR, OPENED_SESSIONS, PendingPlanApproval,
+    RunNotificationState, SessionLockState, SessionStatus, release_lock_state,
+    stop_runtime_after_recovery_failure,
+};
+#[cfg(test)]
+use makima_agent::AgentId;
+
+pub(super) fn selected_graph_agent(runtime: &SessionRuntime) -> Option<AgentRef> {
+    let (manager, _) = runtime.handles.manager_and_root();
+    manager.lookup(runtime.app.selected_agent_id()?).ok()
+}
+
+pub(super) fn selected_agent(runtime: &SessionRuntime) -> Option<AgentRef> {
+    let target = selected_graph_agent(runtime)?;
+    target.validate_live().ok()?;
+    Some(target)
+}
+
+pub(super) fn complete_option_toggle(app: &mut App, id: &'static str, enabled: bool) {
+    app.apply_toggled_option(id, enabled);
+}
+
+pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
+    for runtime in &mut runtimes {
+        runtime.cancel_background_work();
+        if let Err(error) = release_lock_state(runtime.session_lock.take()) {
+            warn!(id = %runtime.id(), %error, "startup rollback lock release failed");
+        }
+    }
+    for runtime in runtimes {
+        runtime.handles.shutdown().detach();
+    }
+}
+
+pub(super) struct CoordinatorRetirement(SessionCoordinatorHandle);
+
+impl Drop for CoordinatorRetirement {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}
+
+pub(super) struct SessionRuntime {
+    pub(super) generation: u64,
+    pub(super) lifetime_cancel: CancelToken,
+    pub(super) lifetime_trigger: Option<CancelTrigger>,
+    pub(super) config_commits: flume::Receiver<ConfigCommit>,
+    /// The last root commit the app followed, so the next one can tell what
+    /// changed.
+    pub(super) projected_config: Option<ConfigCommit>,
+    pub(super) app: App,
+    pub(super) handles: RuntimeChannels,
+    pub(super) model_slot: Arc<ProviderSlot>,
+    pub(super) coordinator: SessionCoordinatorHandle,
+    pub(super) checkpoint: SessionPersistence,
+    pub(super) _coordinator_retirement: CoordinatorRetirement,
+    pub(super) shell_tx: flume::Sender<ShellEvent>,
+    pub(super) shell_rx: flume::Receiver<ShellEvent>,
+    pub(super) last_status: SessionStatus,
+    pub(super) notifications: RunNotificationState,
+    pub(super) session_lock: Option<SessionLockState>,
+    pub(super) lock_lost: bool,
+    pub(super) restore_pending: bool,
+    pub(super) pending_approval: Option<PendingPlanApproval>,
+    #[cfg(test)]
+    pub(super) test_storage: Option<tempfile::TempDir>,
+}
+
+/// Where a session goes once the model it needs is prepared.
+pub(super) enum RuntimeTarget {
+    /// A new focused tab, answering the `makima.session.focus` that asked.
+    Open { reply: flume::Sender<UiReply> },
+    /// In place of the runtime `runtime` identifies.
+    Replace {
+        runtime: Arc<()>,
+        kind: Option<SessionReplacementKind>,
+        reply: Option<flume::Sender<UiReply>>,
+    },
+}
+
+pub(super) struct PreparedSessionRuntime {
+    pub(super) app: PreparedApp,
+    pub(super) prepared: PreparedSession,
+    pub(super) lease: Option<ClaimedSessionLock>,
+    pub(super) model_slot: Arc<ProviderSlot>,
+    pub(super) config_commits: flume::Receiver<ConfigCommit>,
+    pub(super) actor_rx: flume::Receiver<ActorEvent>,
+    pub(super) queue: QueueSender,
+    pub(super) cwd: Arc<ArcSwap<PathBuf>>,
+    pub(super) mcp_handle: Option<McpHandle>,
+    pub(super) provider: Option<PreparedProvider>,
+    pub(super) resumed: bool,
+    #[cfg(test)]
+    pub(super) before_publish: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
+}
+
+impl PreparedSessionRuntime {
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> (MakimaId, makima_commands::InvocationTargetId, AgentId) {
+        (
+            self.app.session_id(),
+            self.app.command_target_id(),
+            self.prepared.session().root().id(),
+        )
+    }
+
+    pub(super) fn take_lease(&mut self) -> Option<SessionLockState> {
+        self.lease.take().map(SessionLockState::Held)
+    }
+
+    pub(super) fn activate(
+        mut self,
+        startup_model_slot: &ProviderSlot,
+        session_lock: Option<SessionLockState>,
+    ) -> Result<SessionRuntime> {
+        let lock = session_lock.or_else(|| self.take_lease());
+        self.publish(startup_model_slot, lock)
+            .map_err(|(error, _)| eyre!(error))
+    }
+
+    pub(super) fn publish(
+        self,
+        startup_model_slot: &ProviderSlot,
+        session_lock: Option<SessionLockState>,
+    ) -> std::result::Result<SessionRuntime, (String, Option<SessionLockState>)> {
+        let Some(guard) = session_lock
+            .as_ref()
+            .and_then(SessionLockState::publication_guard)
+        else {
+            return Err((LOCK_UNAVAILABLE_REPLACEMENT_ERR.into(), session_lock));
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.before_publish
+            && let Err(error) = hook()
+        {
+            return Err((error, session_lock));
+        }
+        if let Err(error) = validate_publication_guard(&guard) {
+            return Err((error, session_lock));
+        }
+        let checkpoint = self
+            .prepared
+            .session()
+            .writer()
+            .expect("persistent session");
+        let session = match smol::block_on(self.prepared.publish()) {
+            Ok(session) => session,
+            Err(error) => return Err((error.to_string(), session_lock)),
+        };
+        OPENED_SESSIONS
+            .lock_unpoisoned()
+            .insert(session.session_id.id());
+        if let Some(provider) = self.provider {
+            startup_model_slot.install(provider.model, provider.provider);
+        }
+        let coordinator = session.coordinator.clone();
+        let handles = RuntimeChannels::new(
+            session,
+            self.actor_rx,
+            self.queue,
+            self.cwd,
+            self.mcp_handle,
+        );
+        let mut app = self.app.activate();
+        if let Some(binding) = PluginSession::new(app.state.projection.id, guard) {
+            handles.manager_and_root().0.bind_plugin_session(binding);
+        }
+        handles.apply_to_app(&mut app);
+        app.refresh_session_projection();
+        app.coordinator = Some(coordinator.clone());
+        let (lifetime_trigger, lifetime_cancel) = CancelToken::new();
+        let (shell_tx, shell_rx) = flume::unbounded();
+        Ok(SessionRuntime {
+            generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
+            lifetime_cancel,
+            lifetime_trigger: Some(lifetime_trigger),
+            config_commits: self.config_commits,
+            projected_config: None,
+            app,
+            handles,
+            model_slot: self.model_slot,
+            _coordinator_retirement: CoordinatorRetirement(coordinator.clone()),
+            coordinator,
+            checkpoint,
+            shell_tx,
+            shell_rx,
+            last_status: SessionStatus::Idle,
+            notifications: RunNotificationState::default(),
+            session_lock,
+            lock_lost: false,
+            restore_pending: self.resumed,
+            pending_approval: None,
+            #[cfg(test)]
+            test_storage: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn activate_replacing(
+        mut self,
+        startup_model_slot: &ProviderSlot,
+        target_lock: Option<SessionLockState>,
+        _current: &mut SessionRuntime,
+    ) -> std::result::Result<SessionRuntime, (String, Option<SessionLockState>)> {
+        let lock = target_lock.or_else(|| self.take_lease());
+        self.publish(startup_model_slot, lock)
+    }
+}
+
+pub(super) fn validate_publication_guard(guard: &SessionPublicationGuard) -> Result<(), String> {
+    guard
+        .publish(|| ())
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.into())
+}
+
+pub(super) fn ensure_replacement_lock_available(
+    current: &SessionRuntime,
+    target_id: MakimaId,
+) -> Result<(), &'static str> {
+    if current.id() == target_id
+        && matches!(current.session_lock, Some(SessionLockState::InFlight(_)))
+    {
+        Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR)
+    } else {
+        Ok(())
+    }
+}
+
+/// Activates `prepared` in place of `current` and hands back the outgoing
+/// runtime. A deferred runner stays parked until the caller releases it. A
+/// Activation failures return the target lock without rewriting the log.
+pub(super) fn swap_session_runtime(
+    current: &mut SessionRuntime,
+    prepared: PreparedSessionRuntime,
+    target_lock: Option<SessionLockState>,
+    model_slot: &ProviderSlot,
+) -> std::result::Result<SessionRuntime, (String, Option<SessionLockState>)> {
+    let mut runtime = prepared.publish(model_slot, target_lock)?;
+    runtime.app.exit_on_done = current.app.exit_on_done;
+    runtime
+        .app
+        .input_box
+        .replace_history_from(&mut current.app.input_box);
+    current.cancel_background_work();
+    let old = std::mem::replace(current, runtime);
+    old.app
+        .command_runtime
+        .finish_theme_preview(old.app.command_target.id(), false);
+    #[cfg(test)]
+    current.activate_deferred();
+    Ok(old)
+}
+
+pub(super) fn replace_session_runtime(
+    current: &mut SessionRuntime,
+    mut prepared: PreparedSessionRuntime,
+    model_slot: &ProviderSlot,
+) -> Result<SessionRuntime, String> {
+    let target_id = prepared.app.session_id();
+    let same_id = current.id() == target_id;
+    if current.lock_lost {
+        return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+    }
+    let target_lock = if same_id {
+        match current.session_lock.take() {
+            Some(state @ SessionLockState::Held(_)) => Some(state),
+            state => {
+                current.session_lock = state;
+                return Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into());
+            }
+        }
+    } else {
+        Some(
+            prepared
+                .take_lease()
+                .ok_or(LOCK_UNAVAILABLE_REPLACEMENT_ERR)?,
+        )
+    };
+    match swap_session_runtime(current, prepared, target_lock, model_slot) {
+        Ok(old) => Ok(old),
+        Err((error, target_lock)) => {
+            if same_id {
+                current.session_lock = target_lock;
+                if let Some(guard) = current
+                    .session_lock
+                    .as_ref()
+                    .and_then(SessionLockState::publication_guard)
+                    && validate_publication_guard(&guard).is_err()
+                {
+                    stop_runtime_after_recovery_failure(current, LOCK_LOST_REPLACEMENT_ERR);
+                    return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+                }
+            } else if let Err(release_error) = release_lock_state(target_lock) {
+                warn!(%release_error, "replacement lock release failed after activation error");
+            }
+            Err(error)
+        }
+    }
+}
+
+impl SessionRuntime {
+    pub(super) fn cancel_background_work(&mut self) {
+        if let Some(trigger) = self.lifetime_trigger.take() {
+            trigger.cancel();
+        }
+    }
+
+    pub(super) fn project_config(&mut self, commit: &ConfigCommit) -> bool {
+        let (manager, root) = self.handles.manager_and_root();
+        let Ok(actor) = manager.actor(root) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&actor.identity(), &commit.identity)
+            || self
+                .projected_config
+                .as_ref()
+                .is_some_and(|projected| commit.generation <= projected.generation)
+        {
+            return false;
+        }
+        let previous = self.projected_config.replace(commit.clone()).map_or_else(
+            || self.app.seed_mode(),
+            |projected| projected.config.mode.clone(),
+        );
+        self.app.refresh_session_projection();
+        self.app.project_root_mode(&previous, &commit.config.mode);
+        self.settle_plan_approval();
+        true
+    }
+
+    pub(super) fn config(&self) -> Option<Arc<makima_agent::EffectiveAgentConfig>> {
+        let (manager, root) = self.handles.manager_and_root();
+        manager.actor(root).ok()?.effective_config()
+    }
+
+    pub(super) fn id(&self) -> MakimaId {
+        self.app.state.projection.id
+    }
+
+    pub(super) fn update(&mut self, msg: Msg) -> Vec<Action> {
+        self.app.update(msg)
+    }
+
+    pub(super) fn submit_text(&mut self, text: String) -> Result<SubmitOutcome, String> {
+        if self.app.restore_in_progress {
+            return Err(crate::app::RESTORE_IN_PROGRESS.into());
+        }
+        if self.lock_lost {
+            return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+        }
+        if text.trim().is_empty() {
+            return Err(EMPTY_PROMPT_ERR.to_owned());
+        }
+        let text = self.app.lua_event_handle.expand_references(&text)?;
+        self.config().ok_or(NOT_LIVE_ERR)?;
+        let (manager, root) = self.handles.manager_and_root();
+        let actor = manager.actor(root).map_err(|error| error.to_string())?;
+        let snapshot = actor.snapshot();
+        let starting =
+            snapshot.active_turn.is_none() && snapshot.queued == 0 && !actor.input_held();
+        let input = makima_agent::AgentInput::new(text, Vec::new());
+        if let Err(error) = self.handles.queue.try_push(QueueItem {
+            input,
+            displayed: None,
+        }) {
+            return Err(error.to_string());
+        }
+        self.reset_run_notifications();
+        Ok(if starting {
+            SubmitOutcome::Started(Vec::new())
+        } else {
+            SubmitOutcome::Queued
+        })
+    }
+
+    pub(super) fn activate_deferred(&mut self) {
+        if std::mem::take(&mut self.restore_pending) {
+            self.app.restore_resumed_session();
+            let (manager, root) = self.handles.manager_and_root();
+            if let Ok(count) = manager.pending_continuation_count()
+                && let Some(message) = makima_agent::session::recovery::continuation_notice(count)
+            {
+                self.app.flash(message);
+            }
+            self.app
+                .lua_event_handle
+                .notify_state_restored(manager.reference(root));
+        }
+        self.handles.release_runner();
+    }
+
+    /// New work cancels an `exit_on_done` exit still waiting on its drain.
+    pub(super) fn reset_run_notifications(&mut self) {
+        if self.notifications.waiting_for_drain() {
+            self.app.clear_exit_request();
+        }
+        self.notifications.reset();
+    }
+
+    /// A mailbox wake waits until the actor is idle and input is not held.
+    pub(super) fn quiescent(&self) -> bool {
+        !self.lock_lost
+            && !self.app.restore_in_progress
+            && SessionStatus::of(&self.app) == SessionStatus::Idle
+            && self.handles.queue.is_empty()
+            && !self
+                .app
+                .root_agent
+                .as_ref()
+                .is_some_and(AgentRef::input_held)
+    }
+}
+
+pub(super) fn drain_session_tool_lifecycles<'a>(
+    sessions: impl IntoIterator<Item = &'a RuntimeChannels>,
+) {
+    // Cut every root before waiting on the first Lua writer.
+    let mut drains = Vec::new();
+    for handles in sessions {
+        let (manager, id) = handles.manager_and_root();
+        if let Ok(root) = manager.lookup(id) {
+            for entry in manager.close_tool_lifecycles(id, None) {
+                drains.push((root.clone(), entry));
+            }
+        }
+    }
+    let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;
+    for (root, entry) in drains {
+        let result = smol::block_on(futures_lite::future::or(
+            entry.tool.reconcile(root, ToolLifecycleTrigger::Closing),
+            async {
+                smol::Timer::at(deadline).await;
+                Err("tool lifecycle drain timed out".into())
+            },
+        ));
+        if let Err(error) = result {
+            warn!(tool = entry.name(), %error, "conditional tool drain failed");
+        }
+    }
+}
