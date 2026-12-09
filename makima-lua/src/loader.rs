@@ -441,7 +441,7 @@ impl PluginHost {
 
         for global_dir in global_dirs {
             self.run_init_file(
-                &global_dir.join("init.lua"),
+                &global_dir.join(GatedFile::InitLua.file_name()),
                 "global/init.lua",
                 GLOBAL_INIT_OWNER,
                 true,

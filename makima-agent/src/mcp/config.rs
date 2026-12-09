@@ -9,6 +9,7 @@ use toml_edit::DocumentMut;
 
 use super::error::McpError;
 use crate::tools::is_builtin_tool;
+use makima_config::locations::{MCP_FILE, existing_global_file};
 use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -368,7 +369,7 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
 pub fn load_config(cwd: &Path, project_config: ProjectConfig) -> (McpConfig, McpConfigErrors) {
     load_config_inner(
         cwd,
-        makima_storage::paths::find_config_path(GatedFile::Mcp.file_name()).as_deref(),
+        existing_global_file(MCP_FILE).as_deref(),
         project_config,
     )
 }
@@ -701,7 +702,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
         let global_dir = dir.path().join("global");
         fs::create_dir_all(&global_dir).unwrap();
         fs::write(
-            global_dir.join("mcp.toml"),
+            global_dir.join(MCP_FILE),
             r#"[mcp.srv]
 command = ["global"]
 timeout = 5000
@@ -711,10 +712,10 @@ timeout = 5000
 
         let project_dir = dir.path().join("project");
         fs::create_dir_all(&project_dir).unwrap();
-        let project_makima_dir = project_dir.join(".makima");
+        let project_makima_dir = project_dir.join(makima_config::PROJECT_DIR);
         fs::create_dir_all(&project_makima_dir).unwrap();
         fs::write(
-            project_makima_dir.join("mcp.toml"),
+            project_makima_dir.join(MCP_FILE),
             r#"[mcp.srv]
 command = ["project"]
 "#,
@@ -723,7 +724,7 @@ command = ["project"]
 
         let (global_only, errors) = load_config_inner(
             &project_dir,
-            Some(&global_dir.join(GatedFile::Mcp.file_name())),
+            Some(&global_dir.join(MCP_FILE)),
             ProjectConfig::discover(&project_dir),
         );
         assert!(errors.is_empty());
@@ -735,7 +736,7 @@ command = ["project"]
 
         let (merged, errors) = load_config_inner(
             &project_dir,
-            Some(&global_dir.join(GatedFile::Mcp.file_name())),
+            Some(&global_dir.join(MCP_FILE)),
             ProjectConfig::for_project(&project_dir),
         );
         assert!(errors.is_empty());

@@ -9,7 +9,7 @@ use tracing::debug;
 
 use makima_storage::paths;
 
-const PROVIDERS_FILE: &str = "providers.toml";
+use crate::locations::PROVIDERS_FILE;
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 
 /// One provider's `providers.toml` section. Its fields belong to the
