@@ -9,7 +9,7 @@
 //! own pending re-reads the files when another process changed them.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use makima_domain::LockExt;
 use thiserror::Error;
 use tracing::warn;
 
+use crate::lock::{Lock, LockError};
 use crate::model::{MODEL_FILE, persist_model, read_model};
 use crate::sessions::{PREFS_FILE, Prefs, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
@@ -58,7 +59,7 @@ pub enum ConfirmError {
 
 /// What asking for the cross-process lock came to.
 enum LockOutcome {
-    Acquired(File),
+    Acquired(Lock),
     /// Another process held it for the whole wait.
     Busy,
     /// The filesystem does not do advisory locks, so the pair is written
@@ -71,31 +72,6 @@ enum LockOutcome {
 pub struct SavedDefaults {
     pub model: Option<String>,
     pub thinking: Option<StoredThinking>,
-}
-
-/// Whether `code` is what a lock attempt fails with on a filesystem that
-/// cannot lock at all.
-#[cfg(unix)]
-fn lacks_locking(code: i32) -> bool {
-    use rustix::io::Errno;
-    [Errno::NOLCK, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
-        .iter()
-        .any(|errno| errno.raw_os_error() == code)
-}
-
-#[cfg(not(unix))]
-fn lacks_locking(_code: i32) -> bool {
-    false
-}
-
-/// What one attempt to take the lock came to.
-enum Attempt {
-    Acquired,
-    /// Another holder has it.
-    Wait,
-    Interrupted,
-    Unsupported,
-    Failed(io::Error),
 }
 
 pub struct DefaultsStore {
@@ -184,51 +160,17 @@ impl DefaultsStore {
     /// read-modify-write of it, so no process sees or leaves half of
     /// another's save. Waits up to `wait` for another holder.
     fn acquire(dir: &StateDir, wait: Duration) -> LockOutcome {
-        let file = match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.path().join(LOCK_FILE))
-        {
-            Ok(file) => file,
-            Err(error) => return LockOutcome::Error(error),
-        };
-        let deadline = Instant::now() + wait;
-        loop {
-            match Self::settle(file.try_lock()) {
-                Attempt::Acquired => return LockOutcome::Acquired(file),
-                Attempt::Unsupported => return LockOutcome::Unsupported,
-                Attempt::Failed(error) => return LockOutcome::Error(error),
-                Attempt::Interrupted => {}
-                Attempt::Wait if Instant::now() < deadline => sleep(LOCK_POLL),
-                Attempt::Wait => return LockOutcome::Busy,
-            }
-        }
-    }
-
-    /// Classifies one attempt. Only an error that says the filesystem cannot
-    /// lock allows writing without the lock; any other is an operational
-    /// failure, and an interruption is simply tried again.
-    fn settle(attempt: Result<(), TryLockError>) -> Attempt {
-        match attempt {
-            Ok(()) => Attempt::Acquired,
-            Err(TryLockError::WouldBlock) => Attempt::Wait,
-            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {
-                Attempt::Interrupted
-            }
-            Err(TryLockError::Error(error))
-                if error.kind() == io::ErrorKind::Unsupported
-                    || error.raw_os_error().is_some_and(lacks_locking) =>
-            {
-                Attempt::Unsupported
-            }
-            Err(TryLockError::Error(error)) => Attempt::Failed(error),
+        match Lock::acquire_within(&dir.path().join(LOCK_FILE), wait, LOCK_POLL) {
+            Ok(lock) => LockOutcome::Acquired(lock),
+            Err(LockError::Held { .. }) => LockOutcome::Busy,
+            Err(LockError::Unsupported { .. }) => LockOutcome::Unsupported,
+            Err(LockError::Io { source, .. }) => LockOutcome::Error(source),
         }
     }
 
     /// The error a lock that was not acquired answers with; `None` when the
     /// caller may go on, holding the lock or on a filesystem without any.
-    fn denied(&self, outcome: LockOutcome) -> Result<Option<File>, StorageError> {
+    fn denied(&self, outcome: LockOutcome) -> Result<Option<Lock>, StorageError> {
         match outcome {
             LockOutcome::Acquired(file) => Ok(Some(file)),
             LockOutcome::Unsupported => Ok(None),
@@ -1030,37 +972,6 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let store = impatient(&directory);
         assert!(matches!(store.denied(LockOutcome::Unsupported), Ok(None)));
-    }
-
-    #[cfg(unix)]
-    #[test_case(rustix::io::Errno::NOLCK.raw_os_error(), "unsupported" ; "no_locks_available")]
-    #[test_case(rustix::io::Errno::NOSYS.raw_os_error(), "unsupported" ; "no_flock_syscall")]
-    #[test_case(rustix::io::Errno::OPNOTSUPP.raw_os_error(), "unsupported" ; "operation_not_supported")]
-    #[test_case(rustix::io::Errno::IO.raw_os_error(), "failed" ; "input_output_error")]
-    #[test_case(rustix::io::Errno::INTR.raw_os_error(), "interrupted" ; "interrupted_call")]
-    fn only_a_lack_of_locking_allows_writing_without_the_lock(code: i32, expected: &str) {
-        let attempt =
-            DefaultsStore::settle(Err(TryLockError::Error(io::Error::from_raw_os_error(code))));
-        let name = match attempt {
-            Attempt::Unsupported => "unsupported",
-            Attempt::Failed(_) => "failed",
-            Attempt::Interrupted => "interrupted",
-            Attempt::Acquired | Attempt::Wait => "other",
-        };
-        assert_eq!(name, expected);
-    }
-
-    #[test]
-    fn contention_waits_and_the_unsupported_kind_is_unsupported() {
-        assert!(matches!(
-            DefaultsStore::settle(Err(TryLockError::WouldBlock)),
-            Attempt::Wait
-        ));
-        let unsupported = io::Error::from(io::ErrorKind::Unsupported);
-        assert!(matches!(
-            DefaultsStore::settle(Err(TryLockError::Error(unsupported))),
-            Attempt::Unsupported
-        ));
     }
 
     #[test]

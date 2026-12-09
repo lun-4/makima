@@ -337,7 +337,9 @@ impl TrustedFolders {
         match Lock::acquire(&self.lock_path) {
             Ok(lock) => Ok(lock),
             Err(LockError::Held { path }) => Err(TrustedFoldersError::Locked { path }),
-            Err(LockError::Io { path, source }) => Err(TrustedFoldersError::Io { path, source }),
+            Err(LockError::Io { path, source } | LockError::Unsupported { path, source }) => {
+                Err(TrustedFoldersError::Io { path, source })
+            }
         }
     }
 
