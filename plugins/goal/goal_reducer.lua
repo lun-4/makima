@@ -1,15 +1,13 @@
+local trim = require("makima.lines").trim
+
 local M = {}
 local WINDOW = 10
 local MAX_COUNT = 1000000000
 local MAX_TEXT = 2048
 local states = { active = true, paused = true, complete = true, blocked = true, capped = true, cleared = true }
 
-function M.trim(text)
-  return (text:gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
 function M.text(value)
-  if type(value) == "string" and #value <= MAX_TEXT and utf8.len(value) and M.trim(value) ~= "" then
+  if type(value) == "string" and #value <= MAX_TEXT and utf8.len(value) and trim(value) ~= "" then
     return value
   end
   return nil

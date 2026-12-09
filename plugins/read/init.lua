@@ -1,9 +1,7 @@
 local ToolView = require("makima.tool_view")
 local shorten_path = require("makima.shorten_path")
 local output_limits = require("makima.output_limits")
-local helpers = require("read_helpers")
-
-local split_lines = helpers.split_lines
+local text_lines = require("makima.lines")
 
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
@@ -64,7 +62,7 @@ local function read_file(path, offset, limit, ctx)
   end
   commit_read()
 
-  local all_lines = split_lines(content)
+  local all_lines = text_lines.of(content, { strip_cr = true })
   local total_lines = #all_lines
 
   local start = math.max(math.floor(offset), 1)

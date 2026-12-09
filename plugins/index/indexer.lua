@@ -1,3 +1,5 @@
+local trim = require("makima.lines").trim
+
 local FIELD_TRUNCATE_THRESHOLD = 8
 local LINE_WRAP_THRESHOLD = 120
 local MAX_INT = math.maxinteger or (2 ^ 53)
@@ -265,13 +267,13 @@ local function split_top_level(text, delim)
       end
     elseif c == delim:byte(1) and depth == 0 then
       local part = text:sub(start, i - 1)
-      part = part:match("^%s*(.-)%s*$")
+      part = trim(part)
       results[#results + 1] = part
       start = i + 1
     end
   end
   local last = text:sub(start)
-  last = last:match("^%s*(.-)%s*$")
+  last = trim(last)
   if #last > 0 then
     results[#results + 1] = last
   end
@@ -283,7 +285,7 @@ end
 -- brace groups with a stack instead of recursion.
 local function expand_import(text, sep)
   local results = {}
-  local stack = { { {}, text:match("^%s*(.-)%s*$") } }
+  local stack = { { {}, trim(text) } }
 
   while #stack > 0 do
     local top = table.remove(stack)
@@ -393,7 +395,7 @@ local function simple_import(node, source, prefixes, sep)
       break
     end
   end
-  cleaned = cleaned:gsub(";%s*$", ""):match("^%s*(.-)%s*$")
+  cleaned = trim((cleaned:gsub(";%s*$", "")))
   local paths = {}
   local path = {}
   for part in cleaned:gmatch("[^" .. sep:gsub("([%.%\\])", "%%%1") .. "]+") do
@@ -781,6 +783,7 @@ local U = {
   line_end = line_end,
   find_child = find_child,
   compact_ws = compact_ws,
+  trim = trim,
   TRUNCATED_SUFFIX = TRUNCATED_SUFFIX,
   truncate = truncate,
   truncated_msg = truncated_msg,
