@@ -49,7 +49,7 @@ use makima_agent::manager::{
     AgentIncarnation, ManagerError, ReactivationError, ResidentAgent, SpawnPublication,
     SpawnRestoration, UsageLedger,
 };
-use makima_agent::session_coordinator::{ModelPreparer, SessionCoordinatorHandle};
+use makima_agent::session::coordinator::{ModelPreparer, SessionCoordinatorHandle};
 use makima_agent::template::env_vars_for;
 use makima_agent::tools::interpreter_bridge;
 use makima_agent::tools::offload::OffloadStore;

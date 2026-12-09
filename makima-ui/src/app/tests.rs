@@ -26,9 +26,9 @@ use makima_agent::headless::{
 use makima_agent::journal::{JournalCommit, SessionJournal};
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::rewind::{RewindTarget, RewindTargetId};
+use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
+use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
-use makima_agent::session_recovery::{OpenModel, SessionSource, open_session};
-use makima_agent::session_writer::SessionWriter;
 use makima_agent::tools::{
     TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };

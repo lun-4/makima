@@ -35,8 +35,8 @@ use crate::journal::{
 };
 use crate::manager::{AgentRef, ManagerError};
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session_checkpoint::stored_agent_config;
-use crate::session_options::{
+use crate::session::checkpoint::stored_agent_config;
+use crate::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, FAST_PENDING_MODEL_OPTION_ID, FreeValueDomain,
     MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionError,
     SessionOptionOwner, SessionOptionValue, SessionOptions, SessionOptionsCandidate,
@@ -2776,7 +2776,7 @@ pub(crate) mod tests {
     use crate::context::root_context;
     use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
     use crate::modes::{ModeDef, ModeId};
-    use crate::session_defaults::{follow_root, saved_prefs};
+    use crate::session::defaults::{follow_root, saved_prefs};
     use crate::test_util::MockBackend;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
     use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
@@ -5088,7 +5088,7 @@ pub(crate) mod tests {
                 }),
             );
             parameters.persisted_options.insert(
-                crate::session_options::FAST_PENDING_MODEL_OPTION_ID.into(),
+                crate::session::options::FAST_PENDING_MODEL_OPTION_ID.into(),
                 MODEL.into(),
             );
             let coordinator = SessionCoordinatorHandle::register(parameters).unwrap();
@@ -5136,7 +5136,7 @@ pub(crate) mod tests {
                 assert!(
                     !config
                         .options
-                        .contains_key(crate::session_options::FAST_PENDING_MODEL_OPTION_ID)
+                        .contains_key(crate::session::options::FAST_PENDING_MODEL_OPTION_ID)
                 );
                 assert_eq!(snapshot.state.iter().len(), before.state.iter().len() + 1);
                 assert!(

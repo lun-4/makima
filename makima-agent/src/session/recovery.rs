@@ -3,8 +3,8 @@ use crate::{
     agent::UNAVAILABLE_RESULT,
     journal::{DeliveryInboxUsage, SessionJournal, SessionJournalSnapshot, restored_preview_bytes},
     modes, plan_state,
-    session_coordinator::{SessionCoordinatorError, SessionCoordinatorHandle},
-    session_writer::{SessionWriter, WriterError},
+    session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle},
+    session::writer::{SessionWriter, WriterError},
 };
 use makima_config::ModelPolicy;
 use makima_providers::{
@@ -876,7 +876,7 @@ pub(crate) mod tests {
     const POLICY_REJECTION: &str = "rejected by model policy";
 
     fn stored_config(model: &str) -> StoredAgentConfig {
-        crate::session_checkpoint::stored_agent_config(
+        crate::session::checkpoint::stored_agent_config(
             &crate::EffectiveAgentConfig::new(
                 crate::RunSettings {
                     provider: makima_providers::provider::unconfigured(),

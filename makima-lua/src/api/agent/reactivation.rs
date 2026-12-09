@@ -11,7 +11,7 @@ use makima_agent::manager::ReactivationError;
 use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::modes;
 use makima_agent::plan_state;
-use makima_agent::session_options::SessionOptionError;
+use makima_agent::session::options::SessionOptionError;
 use makima_agent::tools::{
     Deadline, RequestTools, ToolAudience, ToolContext, TurnToolBindings, TurnToolRoute,
 };

@@ -1,7 +1,7 @@
 use super::*;
 use flume::{Receiver, Sender};
 use makima_agent::command;
-use makima_agent::session_coordinator::SessionCoordinatorHandle;
+use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::test_util::HANG_GUARD;
 use makima_agent::{
     ActorLifecycle, ActorStatus, AgentError, AgentId, AgentManagerHandle, GraphLifecycle,

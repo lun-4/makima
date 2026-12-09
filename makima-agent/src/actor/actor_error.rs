@@ -17,7 +17,7 @@ pub enum ActorError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error(transparent)]
-    UnsupportedOption(#[from] crate::session_options::SessionOptionError),
+    UnsupportedOption(#[from] crate::session::options::SessionOptionError),
     #[error("transcript caps must be 1..=1000 messages and 2..=1048576 bytes")]
     InvalidTranscriptCaps,
     #[error("turn is still pending: {0}")]

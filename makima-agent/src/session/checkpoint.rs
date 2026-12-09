@@ -3,8 +3,8 @@ use crate::{
     cancel::CancelToken,
     config_change::ConfigChangeError,
     journal::{JournalIncarnation, JournalPrepared, SessionJournal},
-    session_coordinator::{SessionCheckpoint, SessionCheckpointKind},
-    session_writer::{SessionWriter, WriterError},
+    session::coordinator::{SessionCheckpoint, SessionCheckpointKind},
+    session::writer::{SessionWriter, WriterError},
 };
 use makima_storage::{
     checkpoint::{
@@ -181,8 +181,8 @@ mod tests {
     use crate::{
         cancel::CancelToken,
         journal::{JournalChange, JournalCommit, SessionJournal},
-        session_options::SessionOptions,
-        session_writer::StoredSession,
+        session::options::SessionOptions,
+        session::writer::StoredSession,
     };
     use makima_storage::{
         checkpoint::{
@@ -393,7 +393,7 @@ mod tests {
         release: Option<flume::Receiver<()>>,
     }
 
-    impl crate::session_writer::SessionIo for GatedSync {
+    impl crate::session::writer::SessionIo for GatedSync {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             Ok(bytes.len())
         }
@@ -458,7 +458,7 @@ mod tests {
 
     struct FailingIo;
 
-    impl crate::session_writer::SessionIo for FailingIo {
+    impl crate::session::writer::SessionIo for FailingIo {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
             Err(io::Error::from(io::ErrorKind::StorageFull))
         }

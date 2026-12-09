@@ -30,25 +30,27 @@ use makima_agent::headless::{
     RootSubmission, WorkCancel,
 };
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
+use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionReadHandle};
+use makima_agent::session::options::{
+    DISABLED_VALUE, ENABLED_VALUE, MODEL_OPTION_ID, YOLO_OPTION_ID,
+};
+#[cfg(test)]
+use makima_agent::session::recovery::{OpenModel, SessionOpening, open_session};
+use makima_agent::session::recovery::{OpenSessionError, SessionSource, seed_fork};
+#[cfg(test)]
+use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendObserver, FrontendServices, OpenRequest,
     PrepareOptions, ResetSeed, SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
-use makima_agent::session_coordinator::{SessionCoordinatorHandle, SessionReadHandle};
-use makima_agent::session_options::{
-    DISABLED_VALUE, ENABLED_VALUE, MODEL_OPTION_ID, YOLO_OPTION_ID,
-};
-#[cfg(test)]
-use makima_agent::session_recovery::{OpenModel, SessionOpening, open_session};
-use makima_agent::session_recovery::{OpenSessionError, SessionSource, seed_fork};
-#[cfg(test)]
-use makima_agent::session_writer::SessionWriter;
 use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{
     AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
 };
 #[cfg(test)]
-use makima_agent::{command::SessionCommandHost, headless::InteractiveHandle, session_defaults};
+use makima_agent::{
+    command::SessionCommandHost, headless::InteractiveHandle, session::defaults as session_defaults,
+};
 use makima_commands::{
     BuiltinOperation, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
     CommandRegistry, HostRequest, HostResponse, InputDispatch, Producer, ProducerPrecedence,

@@ -430,7 +430,7 @@ mod tests {
     fn approval_receipt_round_trips_recovery() {
         use crate::{
             AgentContextSnapshot, AgentManagerHandle, ModeRegistry, ToolOutput, plan_state,
-            session_checkpoint::stored_agent_config, session_recovery::RecoveryCandidate,
+            session::checkpoint::stored_agent_config, session::recovery::RecoveryCandidate,
         };
         use makima_providers::ModelSelection;
         use makima_storage::plans::PlanSlot;

@@ -9,11 +9,11 @@ use makima_agent::agent::compaction::{
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentResidency;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager};
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     ConfigMutation, SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     SessionOptionCatalog, builtin_option_definitions,
 };
-use makima_agent::session_options::SessionOptionError;
+use makima_agent::session::options::SessionOptionError;
 use makima_agent::test_util::poll_until;
 use makima_agent::{
     ActorBackend, Agent, AgentId, AgentInput, AgentLimits, AgentManagerHandle, AgentMode,

@@ -8,20 +8,26 @@ use makima_storage::{
 
 use crate::actor::PreparedModel;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session_writer::{SessionWriter, StoredSession};
+use crate::session::writer::{SessionWriter, StoredSession};
 use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
 
 mod answers;
+pub mod checkpoint;
+pub mod coordinator;
+pub mod defaults;
 mod events;
 mod open;
+pub mod options;
+pub mod recovery;
+pub mod writer;
 
-pub use crate::session_recovery::{OpenSessionError, SessionSource};
 pub use answers::{AnswerError, AnswerKey, AnswerRouter, PendingAnswer};
 pub use events::{SessionEvent, SessionEventPump, SessionSubscription};
 pub use open::{
     Durability, FrontendObserver, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
     SessionHandle, SessionPersistence, SessionReuse, open, prepare,
 };
+pub use recovery::{OpenSessionError, SessionSource};
 
 /// A fresh session and optional runtime configuration carried over on reset.
 pub struct ResetSeed {

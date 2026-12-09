@@ -3341,7 +3341,7 @@ impl AgentManagerHandle {
     {
         let config = config.map(crate::actor::EffectiveAgentConfig::normalize_initial_mode);
         if let Some(config) = &config {
-            crate::session_checkpoint::stored_agent_config(config, Default::default())
+            crate::session::checkpoint::stored_agent_config(config, Default::default())
                 .map_err(|error| ManagerError::Policy(error.to_string()))?;
         }
         let reservation = {
@@ -4387,7 +4387,7 @@ impl AgentManagerHandle {
                 effective.mode_def = Some(crate::ModeDef::default_for(effective.mode.id()));
             }
             let stored =
-                crate::session_checkpoint::stored_agent_config(&effective, Default::default())
+                crate::session::checkpoint::stored_agent_config(&effective, Default::default())
                     .map_err(|error| ManagerError::Policy(error.to_string()))?;
             commit.changes.push(JournalChange {
                 agent: Some(agent_id),

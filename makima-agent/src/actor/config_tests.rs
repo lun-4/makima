@@ -19,11 +19,11 @@ use crate::actor::{
     ActorError, ActorEvent, ConfigChange, ConfigPatch, EffectiveAgentConfig, PendingQueueEntry,
     QueueProjection,
 };
-use crate::session_coordinator::{
+use crate::session::coordinator::{
     SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
-use crate::session_defaults::{follow_root, reselect_thinking};
+use crate::session::defaults::{follow_root, reselect_thinking};
 use crate::types::TurnCancellationReason;
 use crate::{AgentMode, CancelToken, EventSender, Instructions, SessionMailbox, TurnOutcome};
 

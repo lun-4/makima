@@ -11,10 +11,10 @@ use makima_agent::agent::compaction::{
 };
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
+use makima_agent::session::options::MODEL_OPTION_ID;
+use makima_agent::session::recovery::{OpenModel, open_session};
+use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{PendingAnswer, open};
-use makima_agent::session_options::MODEL_OPTION_ID;
-use makima_agent::session_recovery::{OpenModel, open_session};
-use makima_agent::session_writer::SessionWriter;
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::types::{ActorWorkIdentity, ActorWorkKind};
@@ -299,7 +299,7 @@ struct TerminalSyncGate {
     gate: (Sender<()>, Receiver<()>),
 }
 
-impl makima_agent::session_writer::SessionIo for TerminalSyncGate {
+impl makima_agent::session::writer::SessionIo for TerminalSyncGate {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -349,7 +349,7 @@ async fn managed_test_session(
     sync_gate: Option<(Sender<()>, Receiver<()>)>,
     checkpoint: Arc<
         dyn makima_storage::checkpoint::CheckpointWriter<
-                makima_agent::session_coordinator::SessionCheckpoint,
+                makima_agent::session::coordinator::SessionCheckpoint,
             >,
     >,
 ) -> (
@@ -894,7 +894,7 @@ fn test_registry(
 fn test_target(
     registry: &makima_commands::CommandRegistry,
     control_tx: makima_agent::headless::InteractiveControlSender,
-    coordinator: makima_agent::session_coordinator::SessionCoordinatorHandle,
+    coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
 ) -> TargetHandle {
     {
         registry.bind_target_with_presentation(
@@ -914,7 +914,7 @@ fn test_target(
 
 fn successful_checkpoint() -> Arc<
     dyn makima_storage::checkpoint::CheckpointWriter<
-            makima_agent::session_coordinator::SessionCheckpoint,
+            makima_agent::session::coordinator::SessionCheckpoint,
         >,
 > {
     accept_all()
@@ -923,7 +923,7 @@ fn successful_checkpoint() -> Arc<
 fn test_coordinator(
     session_id: MakimaId,
     model: &str,
-) -> makima_agent::session_coordinator::SessionCoordinatorHandle {
+) -> makima_agent::session::coordinator::SessionCoordinatorHandle {
     test_coordinator_with(
         session_id,
         model,
@@ -935,13 +935,13 @@ fn test_coordinator(
 fn test_coordinator_with(
     session_id: MakimaId,
     model: &str,
-    catalog: makima_agent::session_coordinator::SessionOptionCatalog,
+    catalog: makima_agent::session::coordinator::SessionOptionCatalog,
     checkpoint: Arc<
         dyn makima_storage::checkpoint::CheckpointWriter<
-                makima_agent::session_coordinator::SessionCheckpoint,
+                makima_agent::session::coordinator::SessionCheckpoint,
             >,
     >,
-) -> makima_agent::session_coordinator::SessionCoordinatorHandle {
+) -> makima_agent::session::coordinator::SessionCoordinatorHandle {
     let mut model_specs = vec![
         Arc::from(model),
         Arc::from(FAST_SPEC),
@@ -949,11 +949,11 @@ fn test_coordinator_with(
     ];
     model_specs.sort();
     model_specs.dedup();
-    makima_agent::session_coordinator::SessionCoordinatorHandle::register(
-        makima_agent::session_coordinator::SessionCoordinatorParams {
+    makima_agent::session::coordinator::SessionCoordinatorHandle::register(
+        makima_agent::session::coordinator::SessionCoordinatorParams {
             session_id,
             catalog,
-            definitions: makima_agent::session_coordinator::builtin_option_definitions(
+            definitions: makima_agent::session::coordinator::builtin_option_definitions(
                 model,
                 model_specs,
                 false,
@@ -1073,8 +1073,8 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
                 &serde_json::json!({
                     "params": {
                         "sessionId": id.to_string(),
-                        "configId": makima_agent::session_options::YOLO_OPTION_ID,
-                        "value": makima_agent::session_options::ENABLED_VALUE,
+                        "configId": makima_agent::session::options::YOLO_OPTION_ID,
+                        "value": makima_agent::session::options::ENABLED_VALUE,
                     }
                 }),
             ),
@@ -1422,7 +1422,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
 
 #[test]
 fn acp_load_retains_opted_out_recovery_results_without_reissuing_work() {
-    use makima_agent::session_recovery::RecoveryCandidate;
+    use makima_agent::session::recovery::RecoveryCandidate;
 
     const CONTINUATION_DISABLED: &str = "continuation_disabled: MAKIMA_CONTINUE_ALL_AGENTS=0";
     smol::block_on(async {
@@ -1618,11 +1618,11 @@ fn acp_reload_active_session_keeps_state_published_during_shutdown() {
             .unwrap();
         config.workflow = !config.workflow;
         config.options.insert(
-            makima_agent::session_options::WORKFLOW_OPTION_ID.into(),
+            makima_agent::session::options::WORKFLOW_OPTION_ID.into(),
             if config.workflow {
-                makima_agent::session_options::ENABLED_VALUE
+                makima_agent::session::options::ENABLED_VALUE
             } else {
-                makima_agent::session_options::DISABLED_VALUE
+                makima_agent::session::options::DISABLED_VALUE
             }
             .into(),
         );
@@ -1777,7 +1777,7 @@ fn server_awaiting_answer() -> (Server, PendingAnswer, Receiver<Value>, RootTurn
 fn server_awaiting_answer_with_checkpoint(
     checkpoint: Arc<
         dyn makima_storage::checkpoint::CheckpointWriter<
-                makima_agent::session_coordinator::SessionCheckpoint,
+                makima_agent::session::coordinator::SessionCheckpoint,
             >,
     >,
 ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
@@ -1789,7 +1789,7 @@ fn server_awaiting_answer_with_checkpoint(
 fn server_with_answered_history(
     checkpoint: Arc<
         dyn makima_storage::checkpoint::CheckpointWriter<
-                makima_agent::session_coordinator::SessionCheckpoint,
+                makima_agent::session::coordinator::SessionCheckpoint,
             >,
     >,
 ) -> (Server, PendingAnswer, Receiver<Value>, RootTurns) {
@@ -1810,7 +1810,7 @@ fn server_with_answered_history(
 fn server_with_parked_provider(
     checkpoint: Arc<
         dyn makima_storage::checkpoint::CheckpointWriter<
-                makima_agent::session_coordinator::SessionCheckpoint,
+                makima_agent::session::coordinator::SessionCheckpoint,
             >,
     >,
     isolated_release: Option<Receiver<Result<(), AgentError>>>,
@@ -1997,7 +1997,7 @@ fn failed_startup_checkpoint_retires_routing_on_close() {
     let (release, released) = flume::bounded(1);
     let checkpoint = Arc::new(
         move |request: makima_storage::checkpoint::CheckpointRequest<
-            makima_agent::session_coordinator::SessionCheckpoint,
+            makima_agent::session::coordinator::SessionCheckpoint,
         >| {
             let entered = entered.clone();
             let released = released.clone();
@@ -2158,8 +2158,8 @@ fn close_retires_routing_with_retained_coordinator() {
         assert!(
             coordinator
                 .set_option(
-                    makima_agent::session_options::YOLO_OPTION_ID,
-                    makima_agent::session_options::ENABLED_VALUE
+                    makima_agent::session::options::YOLO_OPTION_ID,
+                    makima_agent::session::options::ENABLED_VALUE
                 )
                 .await
                 .is_err()
@@ -2283,7 +2283,7 @@ fn slash_update_precedes_prompt_response() {
         let session = srv.session.as_mut().unwrap();
         let coordinator = session.coordinator().clone();
         coordinator
-            .set_option(makima_agent::session_options::MODEL_OPTION_ID, FAST_SPEC)
+            .set_option(makima_agent::session::options::MODEL_OPTION_ID, FAST_SPEC)
             .await
             .unwrap();
         session.option_projection = Some(Arc::new(OptionProjection {
@@ -2321,7 +2321,7 @@ fn slash_update_precedes_prompt_response() {
     });
 }
 
-#[test_case(false, serde_json::json!(makima_agent::session_options::ENABLED_VALUE) ; "legacy_value_id")]
+#[test_case(false, serde_json::json!(makima_agent::session::options::ENABLED_VALUE) ; "legacy_value_id")]
 #[test_case(true, serde_json::json!({ "type": "boolean", "value": true }) ; "boolean_value")]
 fn set_config_accepts_legacy_and_boolean_values(supports_boolean: bool, value: Value) {
     let (mut srv, _, out_rx, _) = server_awaiting_answer();
@@ -2341,7 +2341,7 @@ fn set_config_accepts_legacy_and_boolean_values(supports_boolean: bool, value: V
     let mut request = serde_json::json!({
         "params": {
             "sessionId": active_id,
-            "configId": makima_agent::session_options::YOLO_OPTION_ID,
+            "configId": makima_agent::session::options::YOLO_OPTION_ID,
         }
     });
     if supports_boolean {
@@ -2402,7 +2402,7 @@ fn acp_rejected_plugin_option_does_not_mutate_or_checkpoint() {
     let checkpoints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let checkpoint: Arc<
         dyn makima_storage::checkpoint::CheckpointWriter<
-                makima_agent::session_coordinator::SessionCheckpoint,
+                makima_agent::session::coordinator::SessionCheckpoint,
             >,
     > = {
         let checkpoints = Arc::clone(&checkpoints);
@@ -2470,8 +2470,8 @@ fn set_config_projection_applies_host_state_before_response() {
         &serde_json::json!({
             "params": {
                 "sessionId": active_id,
-                "configId": makima_agent::session_options::YOLO_OPTION_ID,
-                "value": makima_agent::session_options::ENABLED_VALUE,
+                "configId": makima_agent::session::options::YOLO_OPTION_ID,
+                "value": makima_agent::session::options::ENABLED_VALUE,
             }
         }),
     ))
@@ -2482,7 +2482,7 @@ fn set_config_projection_applies_host_state_before_response() {
     assert!(matches!(
         response.config_options[1].kind,
         agent_client_protocol_schema::SessionConfigKind::Select(ref option)
-            if option.current_value.to_string() == makima_agent::session_options::ENABLED_VALUE
+            if option.current_value.to_string() == makima_agent::session::options::ENABLED_VALUE
     ));
     assert!(srv.session.as_ref().unwrap().handle.permissions.is_yolo());
     assert!(out_rx.is_empty(), "direct config set does not emit twice");
@@ -2493,12 +2493,12 @@ fn set_config_projection_applies_host_state_before_response() {
             .options
             .iter()
             .find(|option| {
-                option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+                option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
             })
             .unwrap()
             .current_value
             .as_ref(),
-        makima_agent::session_options::ENABLED_VALUE
+        makima_agent::session::options::ENABLED_VALUE
     );
     smol::block_on(coordinator.close()).unwrap();
 }
@@ -2509,13 +2509,13 @@ fn config_model_change_clears_ineligible_fast_mode() {
     let coordinator = srv.session.as_ref().unwrap().coordinator().clone();
     smol::block_on(async {
         coordinator
-            .set_option(makima_agent::session_options::MODEL_OPTION_ID, FAST_SPEC)
+            .set_option(makima_agent::session::options::MODEL_OPTION_ID, FAST_SPEC)
             .await
             .unwrap();
         coordinator
             .set_option(
-                makima_agent::session_options::FAST_OPTION_ID,
-                makima_agent::session_options::ENABLED_VALUE,
+                makima_agent::session::options::FAST_OPTION_ID,
+                makima_agent::session::options::ENABLED_VALUE,
             )
             .await
             .unwrap();
@@ -2541,7 +2541,7 @@ fn config_model_change_clears_ineligible_fast_mode() {
     assert_eq!(snapshot.options[0].current_value.as_ref(), OFFLINE_SPEC);
     assert_eq!(
         snapshot.options[2].current_value.as_ref(),
-        makima_agent::session_options::DISABLED_VALUE
+        makima_agent::session::options::DISABLED_VALUE
     );
     smol::block_on(coordinator.close()).unwrap();
 }
@@ -2793,8 +2793,8 @@ fn acp_rejects_stale_session_ids_for_prompt_set_option_mode_and_cancel() {
         &serde_json::json!({
             "params": {
                 "sessionId": stale,
-                "configId": makima_agent::session_options::YOLO_OPTION_ID,
-                "value": makima_agent::session_options::ENABLED_VALUE
+                "configId": makima_agent::session::options::YOLO_OPTION_ID,
+                "value": makima_agent::session::options::ENABLED_VALUE
             }
         }),
     ))
@@ -3425,7 +3425,7 @@ fn cancel_during_completed_turn_checkpoint_does_not_cancel_next_prompt() {
         let gated = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let checkpoint: Arc<
             dyn makima_storage::checkpoint::CheckpointWriter<
-                    makima_agent::session_coordinator::SessionCheckpoint,
+                    makima_agent::session::coordinator::SessionCheckpoint,
                 >,
         > = Arc::new(
             move |request: makima_storage::checkpoint::CheckpointRequest<_>| {
@@ -5153,7 +5153,7 @@ fn compact_tool_progress_failure_sequence() {
     smol::block_on(async {
         let checkpoint: Arc<
             dyn makima_storage::checkpoint::CheckpointWriter<
-                    makima_agent::session_coordinator::SessionCheckpoint,
+                    makima_agent::session::coordinator::SessionCheckpoint,
                 >,
         > = Arc::new(
             |request: makima_storage::checkpoint::CheckpointRequest<_>| {
@@ -5672,8 +5672,8 @@ fn acp_immediate_prompt_and_option_change(lua_root_option: bool, nested: bool) {
             );
         } else {
             handle_set_config(&mut srv, &serde_json::json!({ "params": {
-                "sessionId": session_id, "configId": makima_agent::session_options::FAST_OPTION_ID,
-                "value": makima_agent::session_options::ENABLED_VALUE,
+                "sessionId": session_id, "configId": makima_agent::session::options::FAST_OPTION_ID,
+                "value": makima_agent::session::options::ENABLED_VALUE,
             }})).await.unwrap();
         }
         let session = srv.session.as_ref().unwrap();
@@ -6202,7 +6202,8 @@ fn portable_model_options_commit_atomically_without_an_agent_turn() {
     smol::block_on(async {
         let (mut srv, _, _, turns) = server_awaiting_answer();
         let coordinator = srv.session.as_ref().unwrap().coordinator().clone();
-        let value = |snapshot: &makima_agent::session_options::SessionOptionsSnapshot, id: &str| {
+        let value = |snapshot: &makima_agent::session::options::SessionOptionsSnapshot,
+                     id: &str| {
             snapshot
                 .options
                 .iter()
@@ -6223,15 +6224,18 @@ fn portable_model_options_commit_atomically_without_an_agent_turn() {
         let selected = coordinator.read().options();
         assert_eq!(selected.version, before.version + 1);
         assert_eq!(
-            value(&selected, makima_agent::session_options::MODEL_OPTION_ID),
+            value(&selected, makima_agent::session::options::MODEL_OPTION_ID),
             FAST_SPEC
         );
         assert_eq!(
-            value(&selected, makima_agent::session_options::FAST_OPTION_ID),
-            makima_agent::session_options::ENABLED_VALUE
+            value(&selected, makima_agent::session::options::FAST_OPTION_ID),
+            makima_agent::session::options::ENABLED_VALUE
         );
         assert_eq!(
-            value(&selected, makima_agent::session_options::THINKING_OPTION_ID),
+            value(
+                &selected,
+                makima_agent::session::options::THINKING_OPTION_ID
+            ),
             "high"
         );
         dispatch_prompt(
@@ -6245,15 +6249,18 @@ fn portable_model_options_commit_atomically_without_an_agent_turn() {
         let disabled = coordinator.read().options();
         assert_eq!(disabled.version, selected.version + 1);
         assert_eq!(
-            value(&disabled, makima_agent::session_options::MODEL_OPTION_ID),
+            value(&disabled, makima_agent::session::options::MODEL_OPTION_ID),
             FAST_SPEC
         );
         assert_eq!(
-            value(&disabled, makima_agent::session_options::FAST_OPTION_ID),
-            makima_agent::session_options::DISABLED_VALUE
+            value(&disabled, makima_agent::session::options::FAST_OPTION_ID),
+            makima_agent::session::options::DISABLED_VALUE
         );
         assert_eq!(
-            value(&disabled, makima_agent::session_options::THINKING_OPTION_ID),
+            value(
+                &disabled,
+                makima_agent::session::options::THINKING_OPTION_ID
+            ),
             "off"
         );
         // Repeating explicit values does not toggle either option.
@@ -6268,11 +6275,14 @@ fn portable_model_options_commit_atomically_without_an_agent_turn() {
         let repeated = coordinator.read().options();
         assert_eq!(repeated, disabled);
         assert_eq!(
-            value(&repeated, makima_agent::session_options::FAST_OPTION_ID),
-            makima_agent::session_options::DISABLED_VALUE
+            value(&repeated, makima_agent::session::options::FAST_OPTION_ID),
+            makima_agent::session::options::DISABLED_VALUE
         );
         assert_eq!(
-            value(&repeated, makima_agent::session_options::THINKING_OPTION_ID),
+            value(
+                &repeated,
+                makima_agent::session::options::THINKING_OPTION_ID
+            ),
             "off"
         );
         turns.assert_untouched();

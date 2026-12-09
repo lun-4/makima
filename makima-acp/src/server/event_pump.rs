@@ -45,7 +45,7 @@ pub(super) fn start_event_pump(
     pending: PendingState,
     elicitation: bool,
     answers: AnswerRouter,
-    session: makima_agent::session_coordinator::SessionReadHandle,
+    session: makima_agent::session::coordinator::SessionReadHandle,
     home: Option<PathBuf>,
     project_trusted: bool,
     initial_cost: Option<f64>,

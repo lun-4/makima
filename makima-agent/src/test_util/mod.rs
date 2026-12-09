@@ -7,7 +7,7 @@ use crate::{
     ActorBackend, AgentInput, BackendResult, ControlWork, TurnContext, WorkKind,
     actor::{ActorHistory, AdmissionPreparation, PreparedReadiness},
     agent::TurnSetup,
-    session_writer::{OpenedSessionIo, SessionIo, SessionWriter},
+    session::writer::{OpenedSessionIo, SessionIo, SessionWriter},
 };
 use makima_providers::provider::BoxFuture;
 use makima_storage::id::MakimaId;

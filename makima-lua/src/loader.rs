@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use include_dir::{Dir, include_dir};
 use makima_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
-use makima_agent::session_coordinator::SessionOptionCatalog;
+use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::{CommandBehavior, CommandRegistry};
@@ -999,11 +999,11 @@ impl EventHandle {
 
     pub async fn set_session_option(
         &self,
-        coordinator: makima_agent::session_coordinator::SessionCoordinatorHandle,
+        coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
         id: impl Into<Arc<str>>,
         value: impl Into<Arc<str>>,
     ) -> Result<
-        makima_agent::session_options::SessionOptionsSnapshot,
+        makima_agent::session::options::SessionOptionsSnapshot,
         crate::SessionOptionMutationError,
     > {
         let id = id.into();
@@ -1014,7 +1014,7 @@ impl EventHandle {
                 option.definition.id == id
                     && matches!(
                         option.definition.owner,
-                        makima_agent::session_options::SessionOptionOwner::Builtin
+                        makima_agent::session::options::SessionOptionOwner::Builtin
                     )
             })
         {
@@ -1474,11 +1474,11 @@ mod tests {
     use makima_agent::actor::PreparedModel;
     use makima_agent::permissions::PermissionManager;
     use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
-    use makima_agent::session_coordinator::{
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorError, SessionCoordinatorHandle,
         SessionCoordinatorParams, builtin_option_definitions,
     };
-    use makima_agent::session_options::{ENABLED_VALUE, YOLO_OPTION_ID};
+    use makima_agent::session::options::{ENABLED_VALUE, YOLO_OPTION_ID};
     use makima_agent::test_util::MockBackend;
     use makima_agent::tools::test_support::stub_ctx_with_session;
     use makima_agent::tools::{ToolContext, ToolRegistry};
@@ -1765,7 +1765,7 @@ mod tests {
                     .unwrap();
                 assert!(matches!(
                     &option.definition.owner,
-                    makima_agent::session_options::SessionOptionOwner::Plugin { plugin, .. }
+                    makima_agent::session::options::SessionOptionOwner::Plugin { plugin, .. }
                         if plugin.as_ref() == expected_owner
                 ));
             }
@@ -1817,7 +1817,7 @@ mod tests {
                     .options
                     .iter()
                     .find_map(|option| match &option.definition.owner {
-                        makima_agent::session_options::SessionOptionOwner::Plugin {
+                        makima_agent::session::options::SessionOptionOwner::Plugin {
                             plugin,
                             generation,
                         } if plugin.as_ref() == "choice" => Some(*generation),

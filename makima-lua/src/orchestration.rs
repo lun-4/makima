@@ -12,11 +12,11 @@ use makima_agent::headless::{
     InteractiveControl, InteractiveControlSender, InteractiveHandle, RootBinding, TurnAdmitter,
 };
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::session::{FrontendObserver, FrontendServices, SessionHandle};
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     ConfigMutation, ModelPreparer, SessionCoordinatorHandle, publication_claim,
 };
-use makima_agent::session_writer::SessionWriter;
+use makima_agent::session::writer::SessionWriter;
+use makima_agent::session::{FrontendObserver, FrontendServices, SessionHandle};
 use makima_agent::{
     AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, TurnAdmissionOptions,
     TurnOrigin, TurnProvenance, tools::ToolContext,

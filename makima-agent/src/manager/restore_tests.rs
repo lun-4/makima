@@ -2,7 +2,7 @@
 use crate::{
     ActorError, AgentConfig, CancelToken,
     actor::{AgentContextSnapshot, MAX_PENDING_INSTRUCTION_BYTES},
-    session_writer::SessionWriter,
+    session::writer::SessionWriter,
 };
 
 #[cfg(unix)]

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use makima_agent::actor::{ActorEvent, PreparedModel};
+use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::{SessionHandle, SessionSubscription};
-use makima_agent::session_coordinator::ModelPreparer;
 use makima_agent::tools::{ToolContext, offload::OffloadStore};
 use makima_agent::{
     AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SessionMailbox,

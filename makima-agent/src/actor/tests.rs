@@ -428,7 +428,7 @@ fn builtin_initial_config_has_resolved_mode_definition(spawn: bool) {
             Some(crate::ModeDef::default_for(crate::ModeId::Build))
         );
         assert!(
-            crate::session_checkpoint::stored_agent_config(&config, Default::default()).is_ok()
+            crate::session::checkpoint::stored_agent_config(&config, Default::default()).is_ok()
         );
         actor.shutdown();
         task.await;

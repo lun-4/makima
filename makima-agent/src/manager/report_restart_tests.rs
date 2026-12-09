@@ -11,10 +11,10 @@ use crate::{
         MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
     },
     journal::{JournalChange, JournalCommit, SessionJournal},
-    session_recovery::{
+    session::recovery::{
         CONTINUATION_DISABLED, RecoveredSession, RecoveryCandidate, tests::for_each_durable_prefix,
     },
-    session_writer::{SessionWriter, forget},
+    session::writer::{SessionWriter, forget},
     test_util::MockBackend,
 };
 use futures_lite::future::or;

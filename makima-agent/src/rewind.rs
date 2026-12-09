@@ -2,7 +2,7 @@ use crate::{
     AgentRef, History, HistorySnapshot, ToolOutput,
     actor::{ActorError, ActorIdleGuard},
     journal::{JournalCommit, JournalError, SessionJournal, SessionJournalSnapshot},
-    session_writer::WriterError,
+    session::writer::WriterError,
     subagents::format_subagents,
 };
 use makima_providers::{Message, TokenUsage};
@@ -296,7 +296,7 @@ mod tests {
         TurnOutcome, TurnProvenance, TurnResult,
         actor::{EffectiveAgentConfig, TurnAdmissionOptions},
         journal::{JournalChange, JournalCommit, SessionJournal},
-        session_writer::{SessionIo, SessionWriter, StoredSession},
+        session::writer::{SessionIo, SessionWriter, StoredSession},
         test_util::MockBackend,
         tools::NullProvider,
     };

@@ -23,11 +23,11 @@ use makima_agent::command::{StandardCommands, StandardCompletions, session_capab
 use makima_agent::headless::{
     self, FrontendProfile, InteractiveParams, ProviderPreparation, SESSION_SHUTDOWN_TIMEOUT,
 };
+use makima_agent::session::coordinator::SessionOptionCatalog;
+use makima_agent::session::defaults as session_defaults;
 use makima_agent::session::{
     Durability, OpenRequest, SessionEvent, SessionHandle, SessionSubscription, open,
 };
-use makima_agent::session_coordinator::SessionOptionCatalog;
-use makima_agent::session_defaults;
 use makima_agent::tools::offload::OffloadCleanup;
 use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};

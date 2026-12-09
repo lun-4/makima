@@ -16,11 +16,11 @@ use makima_agent::permissions::{
     DEFAULT_DENY_GUIDANCE, PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager,
 };
 use makima_agent::session::AnswerRouter;
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
-use makima_agent::session_options::{DISABLED_VALUE, ENABLED_VALUE, YOLO_OPTION_ID};
+use makima_agent::session::options::{DISABLED_VALUE, ENABLED_VALUE, YOLO_OPTION_ID};
 use makima_agent::tools::offload::{OffloadStore, is_offload_notice};
 use makima_agent::tools::{FILE_TRUNCATED_MARKER, ToolContext, ToolRegistry, TurnToolBindings};
 use makima_agent::{

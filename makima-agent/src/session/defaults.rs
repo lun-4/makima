@@ -8,7 +8,7 @@ use makima_storage::sessions::{Prefs, SessionMeta, StoredThinking};
 use tracing::warn;
 
 use crate::actor::{AgentActorHandle, EffectiveAgentConfig};
-use crate::session_coordinator::SessionCoordinatorHandle;
+use crate::session::coordinator::SessionCoordinatorHandle;
 
 /// The toggles a session starts on, for every frontend. A session that has
 /// spoken keeps its own; a {blank} one takes config on top of what it saved,

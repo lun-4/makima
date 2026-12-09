@@ -10,7 +10,7 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentResidency;
-use makima_agent::session_coordinator::{SessionCoordinatorHandle, SessionCoordinatorParams};
+use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionCoordinatorParams};
 use makima_agent::template::Vars;
 use makima_agent::tools::{
     DescriptionContext, RequestTools, ToolAudience, ToolContext, ToolRegistry, TurnToolBindings,

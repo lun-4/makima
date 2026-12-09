@@ -6,8 +6,8 @@ use crate::agent::compaction::{NO_STRATEGY_ERROR, SETTLEMENT_UNSAVED_ERROR};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
-use crate::session_coordinator::tests::bind_initializing_actor;
-use crate::session_coordinator::{SessionCoordinatorParams, builtin_option_definitions};
+use crate::session::coordinator::tests::bind_initializing_actor;
+use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
 use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::QUESTION_TOOL_NAME;
@@ -69,7 +69,7 @@ const TERMINAL_SHUTDOWN: &str = "shutdown after terminal publication";
 const TERMINAL_SETTLEMENT: &str = "graph settled after shutdown";
 const TERMINAL_HANDLE_CANCEL: &str = "headless lifetime cancelled";
 const TERMINAL_COORDINATOR_CLOSE: &str = "terminal coordinator closed";
-type Checkpoint = Arc<dyn CheckpointWriter<crate::session_coordinator::SessionCheckpoint>>;
+type Checkpoint = Arc<dyn CheckpointWriter<crate::session::coordinator::SessionCheckpoint>>;
 type RecordedRequest = (&'static str, String, String, bool, Vec<String>);
 
 #[derive(Clone, Copy)]
@@ -1141,7 +1141,7 @@ fn deferred_runner_uses_supplied_config_and_waits_for_release(cancel_init: bool)
 #[test_case(true, false; "binding_failure_leaves_saved_config_unchanged")]
 #[test_case(false, true; "deferred_fallback_leaves_saved_config_unchanged")]
 fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
-    use crate::session_recovery::{OpenModel, SessionSource, open_session};
+    use crate::session::recovery::{OpenModel, SessionSource, open_session};
 
     const STARTUP_MODEL: &str = "openai/gpt-5";
     const BINDING_ERROR: &str = "root binding failed";
@@ -1569,7 +1569,7 @@ fn unsaved_extracted_compaction_fails_its_turn() {
             Ok(())
         });
         let recovered =
-            crate::session_recovery::RecoveryCandidate::prepare_with_continuation(session, false)
+            crate::session::recovery::RecoveryCandidate::prepare_with_continuation(session, false)
                 .unwrap()
                 .publish(
                     &writer,
@@ -1650,7 +1650,7 @@ fn recovered_startup_preserves_identity_and_resumes_work(continue_turns: bool) {
             assert!(publication.try_publish());
             Ok(())
         });
-        let recovered = crate::session_recovery::RecoveryCandidate::prepare_with_continuation(
+        let recovered = crate::session::recovery::RecoveryCandidate::prepare_with_continuation(
             session,
             continue_turns,
         )
@@ -2141,7 +2141,7 @@ fn terminal_waits_for_checkpoint_then_forwards() {
         let journal = Arc::new(OnceLock::<Arc<SessionJournal>>::new());
         let checkpoint_journal = Arc::clone(&journal);
         let checkpoint: Checkpoint = Arc::new(
-            move |request: CheckpointRequest<crate::session_coordinator::SessionCheckpoint>| {
+            move |request: CheckpointRequest<crate::session::coordinator::SessionCheckpoint>| {
                 let seen = seen.clone();
                 let released = released.clone();
                 let journal = checkpoint_journal.get().unwrap().snapshot();
@@ -2206,7 +2206,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         let journal = Arc::new(OnceLock::<Arc<SessionJournal>>::new());
         let checkpoint_journal = Arc::clone(&journal);
         let checkpoint: Checkpoint = Arc::new(
-            move |request: CheckpointRequest<crate::session_coordinator::SessionCheckpoint>| {
+            move |request: CheckpointRequest<crate::session::coordinator::SessionCheckpoint>| {
                 let seen = seen.clone();
                 let publishing = publishing.clone();
                 let fail = fail && checkpoint_calls.fetch_add(1, Ordering::SeqCst) == 0;
@@ -2402,7 +2402,7 @@ fn terminal_conversion_timeout_does_not_strand_or_start_checkpoint() {
     smol::block_on(async {
         let (seen, checkpoints) = flume::unbounded();
         let checkpoint: Checkpoint = Arc::new(
-            move |request: CheckpointRequest<crate::session_coordinator::SessionCheckpoint>| {
+            move |request: CheckpointRequest<crate::session::coordinator::SessionCheckpoint>| {
                 seen.send(()).unwrap();
                 Box::pin(async move { Ok(CheckpointAck::for_request(&request)) })
                     as CheckpointFuture
@@ -2454,7 +2454,7 @@ fn terminal_conversion_timeout_does_not_strand_or_start_checkpoint() {
 fn checkpoint_failure_fails_the_turn_with_its_usage(hang: bool, expected: &str) {
     smol::block_on(async {
         let checkpoint: Checkpoint = Arc::new(
-            move |request: CheckpointRequest<crate::session_coordinator::SessionCheckpoint>| {
+            move |request: CheckpointRequest<crate::session::coordinator::SessionCheckpoint>| {
                 Box::pin(async move {
                     if hang {
                         future::pending::<()>().await;
@@ -2555,7 +2555,7 @@ fn managed_manual_compaction(fail: bool) {
         let (seen, received) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
         let checkpoint: Checkpoint = Arc::new(
-            move |request: CheckpointRequest<crate::session_coordinator::SessionCheckpoint>| {
+            move |request: CheckpointRequest<crate::session::coordinator::SessionCheckpoint>| {
                 let seen = seen.clone();
                 let released = released.clone();
                 Box::pin(async move {
@@ -2902,7 +2902,7 @@ fn extracted_compaction_replays_only_when_suspension_stopped_it(suspended: bool)
             Ok(())
         });
         let recovered =
-            crate::session_recovery::RecoveryCandidate::prepare_with_continuation(session, false)
+            crate::session::recovery::RecoveryCandidate::prepare_with_continuation(session, false)
                 .unwrap()
                 .publish(
                     &writer,
@@ -3068,7 +3068,7 @@ async fn reopen(
         Ok(())
     });
     let recovered =
-        crate::session_recovery::RecoveryCandidate::prepare_with_continuation(session, false)
+        crate::session::recovery::RecoveryCandidate::prepare_with_continuation(session, false)
             .unwrap()
             .publish(
                 &writer,

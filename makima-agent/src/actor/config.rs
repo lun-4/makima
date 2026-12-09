@@ -304,12 +304,12 @@ impl ConfigChange {
             config.settings.model = model.model;
         }
         if patch.fast == Some(true) && !config.model.supports_fast() {
-            return Err(crate::session_options::SessionOptionError::FastUnsupported.into());
+            return Err(crate::session::options::SessionOptionError::FastUnsupported.into());
         }
         if patch.thinking.is_some_and(|thinking| thinking.enabled())
             && config.model.supports_thinking() != Some(true)
         {
-            return Err(crate::session_options::SessionOptionError::ThinkingUnsupported.into());
+            return Err(crate::session::options::SessionOptionError::ThinkingUnsupported.into());
         }
         let options = RequestOptions {
             thinking: patch.thinking.unwrap_or(config.thinking),
@@ -418,7 +418,7 @@ mod context_tests {
     fn post_spawn_policy_commit_records_once_before_observation(child: bool) {
         use crate::actor::tests::{ScriptedBackend, policy};
         use crate::manager::AgentManagerHandle;
-        use crate::session_checkpoint::stored_agent_config;
+        use crate::session::checkpoint::stored_agent_config;
         use makima_storage::session_state::StateChange;
         use std::collections::BTreeMap;
 
@@ -508,8 +508,8 @@ mod context_tests {
         use crate::actor::PreparedModel;
         use crate::actor::tests::{ScriptedBackend, policy};
         use crate::manager::AgentManagerHandle;
-        use crate::session_checkpoint::stored_agent_config;
-        use crate::session_options::FAST_PENDING_MODEL_OPTION_ID;
+        use crate::session::checkpoint::stored_agent_config;
+        use crate::session::options::FAST_PENDING_MODEL_OPTION_ID;
         use makima_providers::model::FastSupport;
         use makima_storage::session_state::StateChange;
         use std::collections::BTreeMap;
@@ -580,7 +580,7 @@ mod context_tests {
     fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
         use crate::actor::PreparedModel;
         use crate::actor::tests::policy;
-        use crate::session_checkpoint::stored_agent_config;
+        use crate::session::checkpoint::stored_agent_config;
         use makima_providers::model::FastSupport;
         use makima_providers::{Effort, ThinkingConfig, ThinkingSupport};
         use std::collections::BTreeMap;

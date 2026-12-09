@@ -447,14 +447,14 @@ pub enum Request {
         reply: flume::Sender<Result<String, String>>,
     },
     SetSessionOption {
-        coordinator: makima_agent::session_coordinator::SessionCoordinatorHandle,
+        coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
         id: Arc<str>,
         value: Arc<str>,
         publication: CheckpointPublication,
         cancel: CancelToken,
         reply: flume::Sender<
             Result<
-                makima_agent::session_options::SessionOptionsSnapshot,
+                makima_agent::session::options::SessionOptionsSnapshot,
                 crate::SessionOptionMutationError,
             >,
         >,
@@ -1828,7 +1828,7 @@ fn permission_scopes_session(
     context.set("session_id", session.to_string())?;
     let options = lua.create_table()?;
     if let Ok(coordinator) =
-        makima_agent::session_coordinator::SessionCoordinatorHandle::resolve(session.id())
+        makima_agent::session::coordinator::SessionCoordinatorHandle::resolve(session.id())
     {
         for state in coordinator.read().options().options.iter() {
             options.set(state.definition.id.as_ref(), state.current_value.as_ref())?;
@@ -3001,7 +3001,7 @@ impl LuaRuntime {
         status_content_writer: StatusContentWriter,
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
-        session_options: makima_agent::session_coordinator::SessionOptionCatalog,
+        session_options: makima_agent::session::coordinator::SessionOptionCatalog,
         state_dir: Option<PathBuf>,
         fs: Arc<dyn FsBackend>,
     ) -> Result<Self, PluginError> {
@@ -4092,7 +4092,7 @@ impl LuaRuntime {
         };
         let session_options = self
             .lua
-            .app_data_ref::<makima_agent::session_coordinator::SessionOptionCatalog>()
+            .app_data_ref::<makima_agent::session::coordinator::SessionOptionCatalog>()
             .expect("session option catalog installed")
             .clone();
         let previous_option_definitions = session_options.plugin_definitions(&name);
@@ -4298,7 +4298,7 @@ impl LuaRuntime {
     async fn clear_plugin(&mut self, plugin: &str) -> Result<(), PluginError> {
         let session_options = self
             .lua
-            .app_data_ref::<makima_agent::session_coordinator::SessionOptionCatalog>()
+            .app_data_ref::<makima_agent::session::coordinator::SessionOptionCatalog>()
             .expect("session option catalog installed")
             .clone();
         let session_option_error =
@@ -5399,7 +5399,7 @@ pub(crate) struct LuaThread {
     pub status_content_reader: crate::api::util::command::StatusContentReader,
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
-    pub session_options: makima_agent::session_coordinator::SessionOptionCatalog,
+    pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
 }
 
 /// Pulls one `splash.render` frame. The shared Lua keeps the last task's
@@ -5462,7 +5462,7 @@ async fn splash_frame(
 pub struct SpawnConfig {
     pub command_registry: CommandRegistry,
     pub modes: Arc<makima_agent::ModeRegistry>,
-    pub session_options: makima_agent::session_coordinator::SessionOptionCatalog,
+    pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
     pub bundled_dirs: &'static [&'static Dir<'static>],
     pub jit: bool,
     pub plugin_rules: Arc<PluginRuleStore>,

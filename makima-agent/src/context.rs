@@ -631,8 +631,8 @@ mod tests {
         agent::{InstructionSource, Instructions},
         journal::{JournalCommit, JournalError, SessionJournal, StoredSession},
         prompt::{PromptId, PromptSource, ResolvedSlots, Slot},
-        session_recovery::tests::for_each_durable_prefix,
-        session_writer::SessionWriter,
+        session::recovery::tests::for_each_durable_prefix,
+        session::writer::SessionWriter,
         state::StateError,
     };
     use makima_domain::PostLevel;

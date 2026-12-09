@@ -15,8 +15,8 @@ use super::ManagerCheckpoint;
 use crate::actor::ActorCheckpoint;
 use crate::journal::{JournalChange, JournalCommit, JournalError, SessionJournal};
 use crate::rewind::{RewindError, RewindOutcome, RewindTargetId};
-use crate::session_recovery::tests::for_each_durable_prefix;
-use crate::session_writer::{Record, SessionIo, SessionWriter, StoredSession, open_log};
+use crate::session::recovery::tests::for_each_durable_prefix;
+use crate::session::writer::{Record, SessionIo, SessionWriter, StoredSession, open_log};
 use crate::subagents::{NO_SUBAGENTS, format_subagents};
 use crate::test_util::poll_until;
 use event_listener::Event;
@@ -981,7 +981,7 @@ fn spawn_on_global_executor_receives_durable_acknowledgment() {
     let task = smol::spawn(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let session = crate::session_writer::StoredSession::new("spawn-test", "/");
+        let session = crate::session::writer::StoredSession::new("spawn-test", "/");
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         manager.journal().bind_writer(writer).unwrap();
         let root = manager
@@ -3942,7 +3942,7 @@ fn child_config_changes_leave_the_new_session_defaults() {
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let (manager, root, current, gate) = active_root_async(AgentLimits::default()).await;
         let store = DefaultsStore::shared(&storage);
-        crate::session_defaults::follow_root(&storage, &root.actor().unwrap(), || true, true);
+        crate::session::defaults::follow_root(&storage, &root.actor().unwrap(), || true, true);
         assert_eq!(store.current().model.as_deref(), Some(ROOT_MODEL));
         let child = current
             .spawn_child_with_config(
@@ -5273,7 +5273,7 @@ fn unresolved_root_config_fails_without_publishing_agent_or_history() {
     let mut unresolved = config("test/model", false);
     unresolved.mode = AgentMode::Custom(crate::ModeId::parse("unresolved"));
     unresolved.mode_def = None;
-    let expected = crate::session_checkpoint::stored_agent_config(&unresolved, Default::default())
+    let expected = crate::session::checkpoint::stored_agent_config(&unresolved, Default::default())
         .unwrap_err()
         .to_string();
     let factory_called = AtomicUsize::new(0);

@@ -18,8 +18,8 @@ use crate::context::{ContextPolicy, ContextUpdate};
 use crate::journal::{
     JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
 };
-use crate::session_checkpoint::stored_agent_config;
-use crate::session_options::{FAST_PENDING_MODEL_OPTION_ID, YOLO_OPTION_ID};
+use crate::session::checkpoint::stored_agent_config;
+use crate::session::options::{FAST_PENDING_MODEL_OPTION_ID, YOLO_OPTION_ID};
 use crate::state::StateEdit;
 use crate::types::{ActorWorkIdentity, ActorWorkKind};
 use crate::{AgentInput, CancelToken, CancelTrigger, EventSender, TurnId};
