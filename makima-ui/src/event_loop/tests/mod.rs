@@ -26,7 +26,6 @@ use makima_agent::session::options::{
 };
 use makima_agent::session::{SessionEvent, SessionPersistence};
 use makima_commands::{BuiltinOperation, CommandError, HostResponse};
-use makima_domain::LockExt;
 use makima_lua::SessionRequest;
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
@@ -34,6 +33,7 @@ use makima_providers::{Message, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
 use serde_json::json;
+use std::sync::Mutex;
 
 use crate::agent::shared_queue::QueueItem;
 use crate::app::{EMPTY_PROMPT_ERR, Notification};
@@ -2382,6 +2382,7 @@ impl RuntimeHarness {
             command_runtime,
             model_capabilities: ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {}),
             trust_question: None,
+            opened_sessions: OpenedSessions::default(),
         };
         Self {
             _temp_dir: temp_dir,
@@ -4437,6 +4438,7 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 session_defaults: ctx.session_defaults,
                 project_config: ctx.project_config,
                 trust_question: None,
+                opened_sessions: OpenedSessions::default(),
                 startup_notice: None,
                 system_prompt_override: None,
                 append_system_prompt: None,
@@ -4607,10 +4609,7 @@ fn bringing_back_a_session_this_process_opened_saves_nothing() {
             .unwrap();
         event_loop.push_runtime(spare);
         let closed = event_loop.remove_runtime(event_loop.position(stored.id).unwrap());
-        smol::block_on(async {
-            closed.handles.suspend().await;
-            let _ = closed.coordinator.close().await;
-        });
+        smol::block_on(closed.close());
         focus(event_loop);
         assert!(event_loop.position(stored.id).is_some());
         assert_eq!(store.current(), elsewhere);
@@ -4758,13 +4757,13 @@ fn a_failed_publication_does_not_make_the_retry_a_reopen() {
             .unwrap();
         failing.before_publish = Some(Box::new(|| Err(FAILURE.into())));
         assert!(failing.activate(&ctx.model_slot, None).is_err());
-        assert!(!OPENED_SESSIONS.lock_unpoisoned().contains(&stored.id));
+        assert!(!ctx.opened_sessions.contains(stored.id));
 
         let runtime = ctx
             .prepare_runtime(AppSession::load(stored.id, &storage).unwrap())
             .and_then(|prepared| prepared.activate(&ctx.model_slot, None))
             .unwrap();
-        assert!(OPENED_SESSIONS.lock_unpoisoned().contains(&stored.id));
+        assert!(ctx.opened_sessions.contains(stored.id));
         let store = DefaultsStore::shared(&storage);
         assert_eq!(store.current().model.as_deref(), Some(PREPARED_MODEL));
         drop(runtime);

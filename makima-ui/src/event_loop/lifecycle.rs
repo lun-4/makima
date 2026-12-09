@@ -25,10 +25,10 @@ use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR,
-    LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement, PreparedSessionRuntime, RUNTIME_GONE_ERR,
-    RenewingDeletionLease, RuntimeTarget, SessionRuntime, SpawnCtx, assign_session_focus,
-    bounded_session_op, drain_session_tool_lifecycles, ensure_replacement_lock_available,
-    release_lock_state, replace_session_runtime, settle_lock_state,
+    PreparedSessionRuntime, RUNTIME_GONE_ERR, RuntimeTarget, SessionRuntime, SpawnCtx,
+    assign_session_focus, bounded_session_op, close_coordinator, discard_session,
+    drain_session_tool_lifecycles, ensure_replacement_lock_available, release_lock_state,
+    replace_session_runtime,
 };
 
 /// Why a blank tab is being opened, settled once its provider is prepared.
@@ -73,15 +73,12 @@ impl EventLoop<'_> {
     /// session when an earlier one goes, and moves it to the next session, or
     /// the previous one, when the focused session goes. A caller deleting the
     /// last runtime pushes its replacement first, so `sessions` stays
-    /// non-empty.
+    /// non-empty. The lock stays with the runtime, for its teardown to release.
     pub(super) fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
         let mut rt = self.sessions.remove(idx);
         drain_session_tool_lifecycles(std::iter::once(&rt.handles));
         rt.handles.manager_and_root().0.retire_plugin_session();
         rt.cancel_background_work();
-        if let Err(error) = release_lock_state(rt.session_lock.take()) {
-            warn!(id = %rt.id(), %error, "session lock release failed");
-        }
         if idx < self.focused {
             self.focused -= 1;
         } else if idx == self.focused {
@@ -98,38 +95,7 @@ impl EventLoop<'_> {
     ) {
         let sessions_dir = self.ctx.sessions_dir.clone();
         smol::spawn(async move {
-            let id = runtime.id();
-            let SessionRuntime {
-                app,
-                handles,
-                coordinator,
-                session_lock,
-                ..
-            } = runtime;
-            coordinator.retire();
-            drop(app);
-            handles.shutdown().await;
-            let _ = coordinator.close().await;
-            let cleanup = match settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT) {
-                LockSettlement::Held(lease) => {
-                    let lease = RenewingDeletionLease::new(lease);
-                    let guard = lease.publication_guard();
-                    let result = smol::unblock(move || {
-                        makima_agent::session::writer::forget(&sessions_dir, id)
-                            .map_err(|error| error.to_string())?;
-                        guard
-                            .publish(|| makima_agent::session::writer::delete(&sessions_dir, id))
-                            .map_err(|error| error.to_string())?
-                            .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.to_owned())?
-                            .map_err(|error| error.to_string())
-                    })
-                    .await;
-                    drop(lease);
-                    result
-                }
-                _ => Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into()),
-            };
-            let error = match cleanup {
+            let error = match discard_session(runtime, sessions_dir).await {
                 Ok(()) => error,
                 Err(cleanup) => format!("{error}; new-session cleanup failed: {cleanup}"),
             };
@@ -399,29 +365,11 @@ impl EventLoop<'_> {
         let reset_journal = matches!(kind, Some(SessionReplacementKind::Reset { .. }))
             .then(|| self.sessions[idx].handles.manager_and_root().0.journal());
         if matches!(kind, Some(SessionReplacementKind::Planning)) {
-            let mut old =
+            let old =
                 replace_session_runtime(&mut self.sessions[idx], prepared, &self.ctx.model_slot)?;
             self.sync_orchestration();
             self.sessions[idx].activate_deferred();
-            old.cancel_background_work();
-            smol::spawn(async move {
-                let SessionRuntime {
-                    handles,
-                    coordinator,
-                    session_lock,
-                    checkpoint,
-                    ..
-                } = old;
-                handles.suspend().await;
-                if let Err(error) = checkpoint.drain().await {
-                    warn!(%error, "planning switch writer drain failed");
-                }
-                let _ = coordinator.close().await;
-                if let Err(error) = release_lock_state(session_lock) {
-                    warn!(%error, "planning switch lock release failed");
-                }
-            })
-            .detach();
+            smol::spawn(old.park()).detach();
         } else {
             self.replace_prepared_runtime(idx, prepared)?;
         }
@@ -584,7 +532,7 @@ impl EventLoop<'_> {
                 if let Some((provider, conversation_id)) = ended_conversation {
                     end_conversation_detached(&provider, conversation_id, ConversationEnd::Closed);
                 }
-                let _ = coordinator.close().await;
+                close_coordinator(&coordinator).await;
             }
         }
     }
@@ -600,19 +548,8 @@ impl EventLoop<'_> {
         self.sessions[idx].app.persist_input();
         if let Some(parent) = self.position(id) {
             self.set_focused(parent);
-            let session_lock = self.sessions[idx].session_lock.take();
             let old = self.remove_runtime(idx);
-            smol::spawn(async move {
-                old.handles.suspend().await;
-                if let Err(error) = old.checkpoint.drain().await {
-                    warn!(%error, "planning switch writer drain failed");
-                }
-                let _ = old.coordinator.close().await;
-                if let Err(error) = release_lock_state(session_lock) {
-                    warn!(%error, "planning switch lock release failed");
-                }
-            })
-            .detach();
+            smol::spawn(old.park()).detach();
             return;
         }
         match AppSession::load(id, &self.ctx.storage) {

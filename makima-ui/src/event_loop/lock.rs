@@ -1,6 +1,4 @@
-use makima_domain::LockExt;
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use makima_storage::session_lock::{self, ClaimedSessionLock, SessionPublicationGuard};
@@ -31,8 +29,10 @@ impl SessionLockState {
 
 impl Drop for HeartbeatCompletion {
     fn drop(&mut self) {
-        if let Some(lease) = self.lease.take() {
-            let _ = lease.release();
+        if let Some(lease) = self.lease.take()
+            && let Err(error) = lease.release()
+        {
+            warn!(%error, "abandoned heartbeat lease release failed");
         }
     }
 }
@@ -145,58 +145,6 @@ pub(super) fn collect_heartbeat(
     match timeout {
         Some(timeout) => completion_rx.recv_timeout(timeout).ok(),
         None => completion_rx.try_recv().ok(),
-    }
-}
-
-pub(super) struct RenewingDeletionLease {
-    pub(super) lease: Option<Arc<Mutex<ClaimedSessionLock>>>,
-    pub(super) wake: flume::Sender<()>,
-    pub(super) done: flume::Receiver<()>,
-}
-
-impl RenewingDeletionLease {
-    pub(super) fn new(lease: ClaimedSessionLock) -> Self {
-        let lease = Arc::new(Mutex::new(lease));
-        let worker_lease = Arc::clone(&lease);
-        let (wake, wake_rx) = flume::bounded::<()>(1);
-        let (done_tx, done) = flume::bounded(1);
-        std::thread::spawn(move || {
-            loop {
-                match worker_lease.lock_unpoisoned().heartbeat() {
-                    Ok(session_lock::LockBeat::Lost) => break,
-                    Err(error) => warn!(%error, "pending deletion heartbeat failed"),
-                    Ok(_) => {}
-                }
-                match wake_rx.recv_timeout(session_lock::HEARTBEAT_INTERVAL) {
-                    Err(flume::RecvTimeoutError::Timeout) => {}
-                    Ok(()) | Err(flume::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            drop(worker_lease);
-            let _ = done_tx.send(());
-        });
-        Self {
-            lease: Some(lease),
-            wake,
-            done,
-        }
-    }
-
-    pub(super) fn publication_guard(&self) -> session_lock::SessionPublicationGuard {
-        self.lease
-            .as_ref()
-            .expect("held session lease")
-            .lock_unpoisoned()
-            .publication_guard()
-    }
-}
-
-impl Drop for RenewingDeletionLease {
-    fn drop(&mut self) {
-        let _ = self.wake.send(());
-        if self.lease.is_some() {
-            let _ = self.done.recv_timeout(AGENT_SHUTDOWN_TIMEOUT);
-        }
     }
 }
 

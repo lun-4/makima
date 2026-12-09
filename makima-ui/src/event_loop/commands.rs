@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::eyre;
 
 use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
 use makima_agent::session::set_title;
@@ -22,9 +21,8 @@ use crate::components::Action;
 
 use super::config::ConfigTarget;
 use super::{
-    AGENT_SHUTDOWN_TIMEOUT, EventLoop, LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LockSettlement,
-    NOT_LIVE_ERR, NewTab, RenewingDeletionLease, SessionStatus, bounded_session_op, claim_lock,
-    parse_session_id, settle_lock_state,
+    EventLoop, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus, delete_session,
+    parse_session_id,
 };
 #[cfg(test)]
 use crate::app::SubmitOutcome;
@@ -300,88 +298,13 @@ impl EventLoop<'_> {
                         reply: reply_tx,
                     });
                 }
-                let mut runtime = if let Some(i) = self.position(id) {
-                    let session_lock = self.sessions[i].session_lock.take();
-                    let mut runtime = self.remove_runtime(i);
-                    runtime.session_lock = session_lock;
-                    Some(runtime)
-                } else {
-                    None
-                };
-                let store = runtime
-                    .as_ref()
-                    .and_then(|rt| rt.handles.offload.as_ref())
-                    .cloned();
-                if let Some(store) = &store {
+                let runtime = self.position(id).map(|i| self.remove_runtime(i));
+                if let Some(store) = runtime.as_ref().and_then(|rt| rt.handles.offload.as_ref()) {
                     store.request_close();
                 }
                 let sessions_dir = self.ctx.sessions_dir.clone();
                 smol::spawn(async move {
-                    let session_lock = runtime.as_mut().and_then(|rt| rt.session_lock.take());
-                    let lock_dir = sessions_dir.clone();
-                    let lease = smol::unblock(move || {
-                        match settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT) {
-                            LockSettlement::Held(lease) => Ok(lease),
-                            LockSettlement::None => claim_lock(&lock_dir, &id),
-                            LockSettlement::Lost | LockSettlement::TimedOut => {
-                                Err(eyre!(LOCK_LOST_MSG))
-                            }
-                        }
-                    })
-                    .await;
-                    let lease = match lease {
-                        Ok(lease) => RenewingDeletionLease::new(lease),
-                        Err(error) => {
-                            if let Some(rt) = runtime {
-                                let (manager, root) = rt.handles.manager_and_root();
-                                if let Ok(actor) = manager.actor(root) {
-                                    actor.cancel_existing();
-                                }
-                                let _ = bounded_session_op(
-                                    async {
-                                        manager.wait_settled().await;
-                                        Ok(())
-                                    },
-                                    AGENT_SHUTDOWN_TIMEOUT,
-                                )
-                                .await;
-                                let shutdown = rt.handles.shutdown();
-                                let _ = rt.coordinator.close().await;
-                                shutdown.await;
-                            }
-                            let _ = reply_tx.send(Err(error.to_string()));
-                            return;
-                        }
-                    };
-                    if let Some(rt) = runtime {
-                        let shutdown = rt.handles.shutdown();
-                        let _ = rt.coordinator.close().await;
-                        shutdown.await;
-                    }
-                    let (lease, guard) = smol::unblock(move || {
-                        let guard = lease.publication_guard();
-                        (lease, guard)
-                    })
-                    .await;
-                    smol::unblock(move || {
-                        if let Some(store) = &store {
-                            store.close_and_drain();
-                        }
-                    })
-                    .await;
-                    let reply = smol::unblock(move || {
-                        makima_agent::session::writer::forget(&sessions_dir, id)
-                            .map_err(|error| error.to_string())?;
-                        guard
-                            .publish(|| makima_agent::session::writer::delete(&sessions_dir, id))
-                            .map_err(|error| error.to_string())?
-                            .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.to_owned())?
-                            .map(|_| json!(true))
-                            .map_err(|error| error.to_string())
-                    })
-                    .await;
-                    smol::unblock(move || drop(lease)).await;
-                    let _ = reply_tx.send(reply);
+                    let _ = reply_tx.send(delete_session(runtime, sessions_dir, id).await);
                 })
                 .detach();
             }

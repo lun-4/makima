@@ -7,10 +7,8 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -72,6 +70,7 @@ mod actions;
 mod approval;
 mod commands;
 mod config;
+mod deletion;
 mod input;
 mod lifecycle;
 mod lock;
@@ -93,15 +92,17 @@ use config::{
     ConfigTarget, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
+use deletion::{delete_session, discard_session};
 use lifecycle::NewTab;
 use lock::{
-    LockSettlement, RenewingDeletionLease, SessionLockState, complete_runtime_heartbeat,
-    release_lock_state, settle_lock_state, start_runtime_heartbeat,
-    stop_runtime_after_recovery_failure,
+    LockSettlement, SessionLockState, complete_runtime_heartbeat, release_lock_state,
+    settle_lock_state, start_runtime_heartbeat, stop_runtime_after_recovery_failure,
 };
 use models::{StartupPrepare, discover_models};
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
 use orchestration::OrchestrationRevision;
+pub use runtime::OpenedSessions;
+use runtime::close_coordinator;
 use runtime::{
     PreparedSessionRuntime, RuntimeTarget, SessionRuntime, drain_session_tool_lifecycles,
     ensure_replacement_lock_available, replace_session_runtime, rollback_startup_runtimes,
@@ -132,11 +133,6 @@ const LOCK_LOST_MSG: &str = "Session lock lost to another process; stopping with
 const LOCK_LOST_REPLACEMENT_ERR: &str = "session lock was lost; replacement is disabled";
 const LOCK_UNAVAILABLE_REPLACEMENT_ERR: &str =
     "session lock ownership is unavailable; replacement is disabled";
-
-static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
-/// Sessions this process published as a tab, kept across plugin reloads, so
-/// bringing one back is a tab switch and not a resume.
-static OPENED_SESSIONS: LazyLock<Mutex<HashSet<MakimaId>>> = LazyLock::new(Mutex::default);
 
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
@@ -178,6 +174,7 @@ pub struct EventLoopParams {
     pub session_defaults: SessionDefaults,
     pub project_config: ProjectConfig,
     pub trust_question: Option<TrustQuestion>,
+    pub opened_sessions: OpenedSessions,
     pub startup_notice: Option<String>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
@@ -298,6 +295,7 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             system_prompt_override,
             append_system_prompt,
+            opened_sessions,
         } = params;
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
@@ -397,6 +395,7 @@ impl<'t> EventLoop<'t> {
             command_runtime,
             model_capabilities,
             trust_question,
+            opened_sessions,
         };
 
         let (sessions, reloading) = match sessions {

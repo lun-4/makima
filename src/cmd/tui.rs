@@ -387,6 +387,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
+    let opened_sessions = makima_ui::OpenedSessions::default();
     loop {
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
@@ -424,6 +425,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 append_system_prompt: cli.append_system_prompt.clone(),
                 project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
+                opened_sessions: opened_sessions.clone(),
                 startup_notice: notice.take(),
             },
             initial_prompt.take(),

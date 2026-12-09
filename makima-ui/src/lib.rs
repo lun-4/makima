@@ -52,7 +52,7 @@ use makima_storage::id::MakimaId;
 
 pub type AppSession = makima_storage::sessions::Session<Message, TokenUsage, ToolOutput>;
 
-pub use event_loop::{EventLoopParams, StartupSessions};
+pub use event_loop::{EventLoopParams, OpenedSessions, StartupSessions};
 
 pub enum RunOutcome {
     Exit {

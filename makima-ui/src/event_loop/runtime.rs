@@ -1,7 +1,9 @@
 use makima_domain::LockExt;
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use color_eyre::Result;
@@ -9,7 +11,7 @@ use color_eyre::eyre::eyre;
 
 use arc_swap::ArcSwap;
 use makima_agent::actor::{ActorEvent, ConfigCommit, ToolLifecycleTrigger};
-use makima_agent::session::coordinator::SessionCoordinatorHandle;
+use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
 use makima_lua::UiReply;
@@ -30,9 +32,8 @@ use crate::components::{Action, SessionReplacementKind};
 
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR,
-    NEXT_RUNTIME_GENERATION, NOT_LIVE_ERR, OPENED_SESSIONS, PendingPlanApproval,
-    RunNotificationState, SessionLockState, SessionStatus, release_lock_state,
-    stop_runtime_after_recovery_failure,
+    NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SESSION_OP_TIMEOUT, SessionLockState,
+    SessionStatus, bounded_session_op, release_lock_state, stop_runtime_after_recovery_failure,
 };
 #[cfg(test)]
 use makima_agent::AgentId;
@@ -46,6 +47,42 @@ pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
     }
     for runtime in runtimes {
         runtime.handles.shutdown().detach();
+    }
+}
+
+static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Sessions this process has published as a tab. Bringing one back, after a
+/// plugin reload or once its tab closed, is then a tab switch and not a
+/// resume. The caller keeps one across every event loop it runs.
+#[derive(Clone, Default)]
+pub struct OpenedSessions(Arc<Mutex<HashSet<MakimaId>>>);
+
+impl OpenedSessions {
+    pub(super) fn contains(&self, id: MakimaId) -> bool {
+        self.0.lock_unpoisoned().contains(&id)
+    }
+
+    fn insert(&self, id: MakimaId) {
+        self.0.lock_unpoisoned().insert(id);
+    }
+}
+
+/// Closes {coordinator}, waiting at most `SESSION_OP_TIMEOUT` for its loop to
+/// finish. One already closed or retired has nothing left to wait for.
+pub(super) async fn close_coordinator(coordinator: &SessionCoordinatorHandle) {
+    let closed = bounded_session_op(
+        async {
+            match coordinator.close().await {
+                Ok(()) | Err(SessionCoordinatorError::StaleSession(_)) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        },
+        SESSION_OP_TIMEOUT,
+    )
+    .await;
+    if let Err(error) = closed {
+        warn!(%error, "session coordinator close failed");
     }
 }
 
@@ -107,6 +144,7 @@ pub(super) struct PreparedSessionRuntime {
     pub(super) mcp_handle: Option<McpHandle>,
     pub(super) provider: Option<PreparedProvider>,
     pub(super) resumed: bool,
+    pub(super) opened: OpenedSessions,
     #[cfg(test)]
     pub(super) before_publish: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
 }
@@ -164,9 +202,7 @@ impl PreparedSessionRuntime {
             Ok(session) => session,
             Err(error) => return Err((error.to_string(), session_lock)),
         };
-        OPENED_SESSIONS
-            .lock_unpoisoned()
-            .insert(session.session_id.id());
+        self.opened.insert(session.session_id.id());
         if let Some(provider) = self.provider {
             startup_model_slot.install(provider.model, provider.provider);
         }
@@ -317,6 +353,30 @@ pub(super) fn replace_session_runtime(
 }
 
 impl SessionRuntime {
+    /// Shuts the agents down and closes the coordinator.
+    pub(super) async fn close(self) {
+        let shutdown = self.handles.shutdown();
+        close_coordinator(&self.coordinator).await;
+        shutdown.await;
+    }
+
+    /// Stops a runtime whose work carries on in another session (a planning
+    /// switch): agents suspended and writer drained before the lock goes.
+    pub(super) fn park(mut self) -> impl Future<Output = ()> + Send + 'static {
+        self.cancel_background_work();
+        async move {
+            let session_lock = self.session_lock.take();
+            self.handles.suspend().await;
+            if let Err(error) = self.checkpoint.drain().await {
+                warn!(%error, "planning switch writer drain failed");
+            }
+            close_coordinator(&self.coordinator).await;
+            if let Err(error) = release_lock_state(session_lock) {
+                warn!(%error, "planning switch lock release failed");
+            }
+        }
+    }
+
     /// The agent the user has selected, dormant or live.
     pub(super) fn selected_graph_agent(&self) -> Option<AgentRef> {
         let (manager, _) = self.handles.manager_and_root();
