@@ -1,50 +1,130 @@
-//! Errors the Lua agent API reports, shared with tests that assert them.
+//! Errors the Lua agent API reports to plugins. Plugins see the message
+//! text, so it must not change.
 
-pub const INVOCATION_EXPIRED: &str = "context invocation expired";
-pub const NO_TASK_AUTHORITY: &str = "no active task authority";
-pub const MANAGED_AUTHORITY_INACTIVE: &str =
-    "managed agent authority is not active in this invocation";
-pub const SESSION_REQUIRED_ERR: &str = "session is required";
-pub const AGENT_CONFIG_UNAVAILABLE: &str = "agent configuration is unavailable";
-pub const OTHER_RUNTIME: &str = "agent belongs to another runtime";
-pub const NO_ORCHESTRATION_SERVICES: &str = "no host orchestration services";
-pub const ORCHESTRATION_SERVICES_EXPIRED: &str = "host orchestration services expired";
-pub const TRUSTED_SUBSCRIPTION_REQUIRED: &str = "agent subscriptions require trusted authority";
-pub const TRUSTED_RUN_COMMAND_REQUIRED: &str = "run_command requires trusted authority";
-pub const TRUSTED_TIMER_REQUIRED: &str = "timers and deferred callbacks require trusted authority";
-pub const DELEGATED_REGISTRATION: &str = "delegated tool handlers cannot register host callbacks";
-pub const DELEGATED_HOST_MUTATION: &str = "delegated tool handlers cannot change session modes, global modes or preferences; address the tool's own agent through ctx instead";
-pub const DELEGATED_FOREIGN_SESSION: &str =
-    "delegated tool handlers can only change the session their turn belongs to";
-pub const DELEGATED_SESSION_LIFECYCLE: &str =
-    "delegated tool handlers cannot create, focus or delete sessions";
-pub const DELEGATED_FOCUS: &str = "delegated tool handlers cannot read UI focus";
-pub const SELF_TURN_WAIT: &str = "cannot wait for a turn on the calling agent";
-pub const NO_FOCUSED_AGENT: &str = "no agent has UI focus";
-pub const TURN_WAIT_TIMEOUT: &str = "agent turn wait timed out";
-pub const UNKNOWN_SPAWN_OPTION: &str = "unknown spawn option";
-pub const UNKNOWN_FORK_OPTION: &str = "unknown fork option";
-pub const TYPED_OPTION_SETTER: &str =
-    "model, thinking, fast and mode have typed setters: use Agent:set_model or Agent:set_mode";
-pub const AGENT_BUSY: &str = "agent has pending work";
-pub const EMPTY_HISTORY: &str = "replacement history must not be empty";
-pub const HOOK_NEEDS_PLUGIN: &str = "pre-tool-call hooks must be set from a plugin";
-pub const SESSION_LEVEL_OPTION: &str =
-    "yolo and plugin options belong to the session; set them on its root agent";
-pub const STALE_TURN: &str = "after_turn is not the agent's latest settled turn";
-pub const RESTRICTED_MODE_CHANGE: &str = "restricted agents cannot change mode";
-pub const NOT_DESCENDANT_OF_CALLER: &str = "agent is not a descendant of the caller";
-pub const FOREIGN_AGENT_REFERENCE: &str = "agent reference belongs to another runtime";
-pub const ORCHESTRATION_CONTEXT_EXPIRED: &str = "orchestration context expired";
-pub const OUTPUT_SCHEMA_NOT_OBJECT: &str = "output_schema must have type object";
-pub const STRUCTURED_OUTPUT_CONFLICT: &str =
-    "output_schema conflicts with existing structured_output tool";
-pub const SHOW_SILENT_AGENT: &str = "silent agents cannot be shown";
-pub const SHOW_TEMPORARY_AGENT: &str = "temporary agents cannot be shown";
-pub const SHOW_TOOL_AGENT: &str = "agents spawned by a tool call are shown by that call";
-pub const SHOW_UNTRUSTED_PARENT: &str = "showing an agent requires a trusted parent";
-pub const BLANK_POST: &str = "post text must not be blank";
-pub const UNKNOWN_POST_OPTION: &str = "unknown post option";
-pub const UNKNOWN_POST_LEVEL: &str = "unknown post level";
-pub const POST_TARGET_SILENT: &str = "silent agents have no chat to post to";
-pub const POST_TARGET_NOT_STARTED: &str = "agent has no chat before its first turn";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
+pub enum AgentApiError {
+    InvocationExpired,
+    NoTaskAuthority,
+    ManagedAuthorityInactive,
+    SessionRequired,
+    AgentConfigUnavailable,
+    OtherRuntime,
+    NoOrchestrationServices,
+    OrchestrationServicesExpired,
+    TrustedSubscriptionRequired,
+    TrustedRunCommandRequired,
+    TrustedTimerRequired,
+    DelegatedRegistration,
+    DelegatedHostMutation,
+    DelegatedForeignSession,
+    DelegatedSessionLifecycle,
+    DelegatedFocus,
+    SelfTurnWait,
+    NoFocusedAgent,
+    TurnWaitTimeout,
+    UnknownSpawnOption,
+    UnknownForkOption,
+    TypedOptionSetter,
+    AgentBusy,
+    EmptyHistory,
+    HookNeedsPlugin,
+    SessionLevelOption,
+    StaleTurn,
+    RestrictedModeChange,
+    NotDescendantOfCaller,
+    ForeignAgentReference,
+    OrchestrationContextExpired,
+    OutputSchemaNotObject,
+    StructuredOutputConflict,
+    ShowSilentAgent,
+    ShowTemporaryAgent,
+    ShowToolAgent,
+    ShowUntrustedParent,
+    BlankPost,
+    UnknownPostOption,
+    UnknownPostLevel,
+    PostTargetSilent,
+    PostTargetNotStarted,
+}
+
+impl AgentApiError {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::InvocationExpired => "context invocation expired",
+            Self::NoTaskAuthority => "no active task authority",
+            Self::ManagedAuthorityInactive => {
+                "managed agent authority is not active in this invocation"
+            }
+            Self::SessionRequired => "session is required",
+            Self::AgentConfigUnavailable => "agent configuration is unavailable",
+            Self::OtherRuntime => "agent belongs to another runtime",
+            Self::NoOrchestrationServices => "no host orchestration services",
+            Self::OrchestrationServicesExpired => "host orchestration services expired",
+            Self::TrustedSubscriptionRequired => "agent subscriptions require trusted authority",
+            Self::TrustedRunCommandRequired => "run_command requires trusted authority",
+            Self::TrustedTimerRequired => "timers and deferred callbacks require trusted authority",
+            Self::DelegatedRegistration => "delegated tool handlers cannot register host callbacks",
+            Self::DelegatedHostMutation => {
+                "delegated tool handlers cannot change session modes, global modes or preferences; address the tool's own agent through ctx instead"
+            }
+            Self::DelegatedForeignSession => {
+                "delegated tool handlers can only change the session their turn belongs to"
+            }
+            Self::DelegatedSessionLifecycle => {
+                "delegated tool handlers cannot create, focus or delete sessions"
+            }
+            Self::DelegatedFocus => "delegated tool handlers cannot read UI focus",
+            Self::SelfTurnWait => "cannot wait for a turn on the calling agent",
+            Self::NoFocusedAgent => "no agent has UI focus",
+            Self::TurnWaitTimeout => "agent turn wait timed out",
+            Self::UnknownSpawnOption => "unknown spawn option",
+            Self::UnknownForkOption => "unknown fork option",
+            Self::TypedOptionSetter => {
+                "model, thinking, fast and mode have typed setters: use Agent:set_model or Agent:set_mode"
+            }
+            Self::AgentBusy => "agent has pending work",
+            Self::EmptyHistory => "replacement history must not be empty",
+            Self::HookNeedsPlugin => "pre-tool-call hooks must be set from a plugin",
+            Self::SessionLevelOption => {
+                "yolo and plugin options belong to the session; set them on its root agent"
+            }
+            Self::StaleTurn => "after_turn is not the agent's latest settled turn",
+            Self::RestrictedModeChange => "restricted agents cannot change mode",
+            Self::NotDescendantOfCaller => "agent is not a descendant of the caller",
+            Self::ForeignAgentReference => "agent reference belongs to another runtime",
+            Self::OrchestrationContextExpired => "orchestration context expired",
+            Self::OutputSchemaNotObject => "output_schema must have type object",
+            Self::StructuredOutputConflict => {
+                "output_schema conflicts with existing structured_output tool"
+            }
+            Self::ShowSilentAgent => "silent agents cannot be shown",
+            Self::ShowTemporaryAgent => "temporary agents cannot be shown",
+            Self::ShowToolAgent => "agents spawned by a tool call are shown by that call",
+            Self::ShowUntrustedParent => "showing an agent requires a trusted parent",
+            Self::BlankPost => "post text must not be blank",
+            Self::UnknownPostOption => "unknown post option",
+            Self::UnknownPostLevel => "unknown post level",
+            Self::PostTargetSilent => "silent agents have no chat to post to",
+            Self::PostTargetNotStarted => "agent has no chat before its first turn",
+        }
+    }
+}
+
+impl From<AgentApiError> for String {
+    fn from(error: AgentApiError) -> Self {
+        error.message().to_owned()
+    }
+}
+
+impl From<AgentApiError> for std::sync::Arc<str> {
+    fn from(error: AgentApiError) -> Self {
+        std::sync::Arc::from(error.message())
+    }
+}
+
+impl From<AgentApiError> for mlua::Error {
+    fn from(error: AgentApiError) -> Self {
+        mlua::Error::runtime(error)
+    }
+}

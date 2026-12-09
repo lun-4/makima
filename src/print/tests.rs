@@ -911,8 +911,8 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                 end,
             }})
         "#,
-            typed_setter = makima_lua::agent_errors::TYPED_OPTION_SETTER,
-            session_level = makima_lua::agent_errors::SESSION_LEVEL_OPTION,
+            typed_setter = makima_lua::agent_errors::AgentApiError::TypedOptionSetter.message(),
+            session_level = makima_lua::agent_errors::AgentApiError::SessionLevelOption.message(),
             no_ui = makima_lua::ui_sink::NO_UI_ERR,
         ),
     ).unwrap();

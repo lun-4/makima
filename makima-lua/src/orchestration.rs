@@ -1,7 +1,5 @@
 use crate::EventHandle;
-use crate::agent_errors::{
-    NO_ORCHESTRATION_SERVICES, ORCHESTRATION_CONTEXT_EXPIRED, ORCHESTRATION_SERVICES_EXPIRED,
-};
+use crate::agent_errors::AgentApiError;
 use crate::runtime::{TaskHandle, active_task_id, lock_cell};
 use crate::session_snapshot::HeadlessObserver;
 use makima_agent::actor::{ConfigChange, ConfigCommit, EffectiveAgentConfig, PreparedTransaction};
@@ -97,7 +95,9 @@ impl PluginAuthority {
     ) -> Result<(), Arc<str>> {
         let _gate = self.publication_gate.lock_unpoisoned();
         if !self.is_alive() {
-            return Err(Arc::from(crate::agent_errors::INVOCATION_EXPIRED));
+            return Err(Arc::from(
+                crate::agent_errors::AgentApiError::InvocationExpired.message(),
+            ));
         }
         claim()
     }
@@ -108,7 +108,7 @@ impl PluginAuthority {
     ) -> Result<T, String> {
         let _gate = self.publication_gate.lock_unpoisoned();
         if !self.is_alive() {
-            return Err(crate::agent_errors::INVOCATION_EXPIRED.into());
+            return Err(crate::agent_errors::AgentApiError::InvocationExpired.into());
         }
         effect()
     }
@@ -892,8 +892,11 @@ impl TrustedContext {
     /// closed since; operations that address it check it themselves.
     pub(crate) fn validate(&self, lua: &Lua) -> Result<(), String> {
         self.authority.validate(lua)?;
-        let captured = self.services.as_ref().ok_or(NO_ORCHESTRATION_SERVICES)?;
-        let current = services(lua).ok_or(ORCHESTRATION_SERVICES_EXPIRED)?;
+        let captured = self
+            .services
+            .as_ref()
+            .ok_or(AgentApiError::NoOrchestrationServices)?;
+        let current = services(lua).ok_or(AgentApiError::OrchestrationServicesExpired)?;
         if !Arc::ptr_eq(captured, &current) {
             return Err("agent target does not belong to this host scope".into());
         }
@@ -925,18 +928,21 @@ impl TrustedContext {
         self.validate_incarnation()?;
         self.services
             .as_ref()
-            .ok_or(NO_ORCHESTRATION_SERVICES)?
+            .ok_or(AgentApiError::NoOrchestrationServices)?
             .validate_target(target)
     }
 }
 
 impl ScopeAuthority {
     fn validate(&self, lua: &Lua) -> Result<(), String> {
-        let task = self.task.upgrade().ok_or(ORCHESTRATION_CONTEXT_EXPIRED)?;
+        let task = self
+            .task
+            .upgrade()
+            .ok_or(AgentApiError::OrchestrationContextExpired)?;
         let current_id = active_task_id(lua);
         let cell = lock_cell(&task);
         if !cell.is_live() || !self.owner.alive.load(Ordering::Acquire) {
-            return Err(ORCHESTRATION_CONTEXT_EXPIRED.into());
+            return Err(AgentApiError::OrchestrationContextExpired.into());
         }
         if current_id != Some(cell.id) {
             return Err(WRONG_TASK.into());
@@ -970,7 +976,7 @@ pub(crate) fn validate_pinned_target(
         return Ok(None);
     };
     services(lua)
-        .ok_or(NO_ORCHESTRATION_SERVICES)?
+        .ok_or(AgentApiError::NoOrchestrationServices)?
         .validate_target(&target.target)?;
     Ok(Some(target))
 }
@@ -982,7 +988,7 @@ mod tests {
         ScopeAuthority, WRONG_TASK, detached_outcome, install_plugin_authority, plugin_authority,
         revoke_plugin,
     };
-    use crate::agent_errors::ORCHESTRATION_CONTEXT_EXPIRED;
+    use crate::agent_errors::AgentApiError;
     use crate::runtime::{TaskCell, TaskScope};
     use makima_agent::cancel::CancelToken;
     use mlua::Lua;
@@ -1004,7 +1010,7 @@ mod tests {
         revoke_plugin(&lua, "owner");
         assert_eq!(
             authority.validate(&lua).unwrap_err(),
-            ORCHESTRATION_CONTEXT_EXPIRED
+            AgentApiError::OrchestrationContextExpired.message()
         );
         assert!(!plugin_authority(&lua, Arc::from("owner")).is_alive());
         authority.owner = install_plugin_authority(&lua, Arc::from("owner"));
@@ -1013,7 +1019,7 @@ mod tests {
         drop(first);
         assert_eq!(
             authority.validate(&lua).unwrap_err(),
-            ORCHESTRATION_CONTEXT_EXPIRED
+            AgentApiError::OrchestrationContextExpired.message()
         );
         drop(retained);
     }
@@ -1030,7 +1036,7 @@ mod tests {
         drop(trigger);
         assert_eq!(
             authority.validate(&lua).unwrap_err(),
-            ORCHESTRATION_CONTEXT_EXPIRED
+            AgentApiError::OrchestrationContextExpired.message()
         );
     }
 

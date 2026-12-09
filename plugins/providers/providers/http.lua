@@ -11,11 +11,10 @@ local ERROR_BODY_TRUNCATED = "\n[response body truncated]"
 local RETRY_AFTER_HEADER = "retry-after"
 local CONTENT_TYPE = "Content-Type"
 local JSON_TYPE = "application/json"
--- How `makima.net.send` reports a connection never made and a stalled read.
-local CONNECT_FAILED = "could not connect"
-local IDLE_TIMEOUT = "idle timeout"
+local CONTRACT = makima.api.provider_contract()
+local RETRY = CONTRACT.retry
 
-M.CONFIG_KIND = "config"
+M.CONFIG_KIND = CONTRACT.config_kind
 
 local function trim(text)
   return text:match("^%s*(.-)%s*$")
@@ -50,12 +49,12 @@ function M.classify(err)
     classified.retry = codec.status_retry(err.status)
   else
     local message = err.message or ""
-    if message:find(CONNECT_FAILED, 1, true) then
-      classified.retry = "connect"
-    elseif message:find(IDLE_TIMEOUT, 1, true) then
-      classified.retry = "timeout"
+    if message:find(CONTRACT.send_errors.connect, 1, true) then
+      classified.retry = RETRY.connect
+    elseif message:find(CONTRACT.send_errors.idle_timeout, 1, true) then
+      classified.retry = RETRY.timeout
     else
-      classified.retry = "transient"
+      classified.retry = RETRY.transient
     end
   end
   return classified

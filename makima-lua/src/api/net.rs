@@ -11,7 +11,7 @@ use isahc::config::{Configurable, RedirectPolicy, ResolveMap, VersionNegotiation
 use isahc::{AsyncBody, HttpClient, Request, Response};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::APP_NAME;
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{FromLua, Lua, Result as LuaResult, Table, Value};
 use smol::{Timer, unblock};
 use url::Url;
 
@@ -281,47 +281,39 @@ pub(crate) fn parse_http_url(url: &str) -> Result<Url, String> {
     }
 }
 
+/// A wrongly typed option is an error, not the default.
+fn option<T: FromLua>(opts: Option<&Table>, key: &str) -> Result<Option<T>, String> {
+    opts.map_or(Ok(None), |opts| opts.get::<Option<T>>(key))
+        .map_err(|e| format!("net.request option `{key}`: {e}"))
+}
+
 async fn extract_request_params(url: &str, opts: Option<&Table>) -> Result<RequestParams, String> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
     let url = validate_and_upgrade_url(url, &allowed)?;
     let pin = check_ssrf(&url, &allowed).await?;
 
-    let method = opts
-        .and_then(|o| o.get::<String>("method").ok())
-        .unwrap_or_else(|| "GET".to_string());
+    let method = option::<String>(opts, "method")?.unwrap_or_else(|| "GET".to_string());
 
-    let headers = if let Some(tbl) = opts.and_then(|o| o.get::<Table>("headers").ok()) {
-        let mut h = Vec::new();
-        for pair in tbl.pairs::<String, String>() {
-            let (k, v) = pair.map_err(|e| format!("invalid header: {e}"))?;
-            h.push((k, v));
-        }
-        h
-    } else {
-        Vec::new()
+    let headers = match option::<Table>(opts, "headers")? {
+        Some(tbl) => tbl
+            .pairs::<String, String>()
+            .collect::<LuaResult<Vec<_>>>()
+            .map_err(|e| format!("invalid header: {e}"))?,
+        None => Vec::new(),
     };
 
-    let body = match opts.map(|o| o.get::<Option<Value>>("body")) {
-        None | Some(Ok(None)) => Vec::new(),
-        Some(Ok(Some(value))) => {
-            bytes_arg(&value, "net.request body").map_err(|e| e.to_string())?
-        }
-        Some(Err(e)) => return Err(e.to_string()),
+    let body = match option::<Value>(opts, "body")? {
+        Some(value) => bytes_arg(&value, "net.request body").map_err(|e| e.to_string())?,
+        None => Vec::new(),
     };
 
     let timeout = Duration::from_secs(
-        opts.and_then(|o| o.get::<u64>("timeout").ok())
+        option::<u64>(opts, "timeout")?
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .min(MAX_TIMEOUT_SECS),
     );
-
-    let max_bytes = opts
-        .and_then(|o| o.get::<usize>("max_bytes").ok())
-        .unwrap_or(DEFAULT_MAX_BYTES);
-
-    let retries = opts
-        .and_then(|o| o.get::<u32>("retry").ok())
-        .unwrap_or(MAX_RETRIES);
+    let max_bytes = option::<usize>(opts, "max_bytes")?.unwrap_or(DEFAULT_MAX_BYTES);
+    let retries = option::<u32>(opts, "retry")?.unwrap_or(MAX_RETRIES);
 
     Ok(RequestParams {
         url,
@@ -761,11 +753,6 @@ mod tests {
             .map(|value| value.to_str().unwrap())
             .collect();
         assert_eq!(sent, [expected]);
-    }
-
-    #[test]
-    fn fallback_user_agent_uses_app_name() {
-        assert_eq!(FALLBACK_USER_AGENT, APP_NAME);
     }
 
     fn allowlist(entries: &[&str]) -> HostAllowlist {

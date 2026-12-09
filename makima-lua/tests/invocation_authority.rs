@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
 use makima_commands::ResolutionError;
-use makima_lua::agent_errors::ORCHESTRATION_CONTEXT_EXPIRED;
+use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::{PluginHost, UiAction};
 use test_case::test_case;
@@ -83,7 +83,7 @@ fn suspended_command_effects_use_captured_owner(accepted: bool) {
             end,
         })
         "#
-        .replace("expected_error", &format!("{ORCHESTRATION_CONTEXT_EXPIRED:?}"))
+        .replace("expected_error", &format!("{:?}", AgentApiError::OrchestrationContextExpired.message()))
         .as_str(),
     )
     .unwrap();

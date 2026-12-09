@@ -9,8 +9,9 @@ use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, Result as LuaResult, Table, UserData, UserDataRef, Value};
 
 use crate::agent_autocmd::AGENT_CLOSED_EVENT;
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, lookup_agent};
+use crate::api::registry::PluginRegistry;
 use crate::api::util::dispatch::MAX_HOOK_DEPTH;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{self, TrustedTarget};
@@ -159,10 +160,6 @@ impl AutocmdStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
-        self.retain(|e| e.plugin.as_ref() != plugin);
-    }
-
     fn revoke(&mut self, revoked: impl Fn(&AutocmdEntry) -> bool) {
         self.retain(|entry| {
             let keep = !revoked(entry);
@@ -189,6 +186,14 @@ impl AutocmdStore {
                     .filter(|entry| entry.plugin.as_ref() == plugin),
             );
         }
+    }
+}
+
+impl PluginRegistry for AutocmdStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.retain(|e| e.plugin.as_ref() != plugin);
     }
 }
 
@@ -413,7 +418,7 @@ fn create_autocmd(
     opts: Table,
 ) -> LuaResult<Pair<u64>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let events = parse_string_or_seq(event, "event")?;

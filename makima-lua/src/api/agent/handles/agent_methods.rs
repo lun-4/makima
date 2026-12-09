@@ -45,11 +45,7 @@ use super::{
     AgentOwners, LuaAgent, LuaAgentCompaction, LuaAgentRef, LuaAgentTurn, compacting,
     compaction_guard, session_state,
 };
-use crate::agent_errors::{
-    AGENT_BUSY, AGENT_CONFIG_UNAVAILABLE, EMPTY_HISTORY, HOOK_NEEDS_PLUGIN,
-    NO_ORCHESTRATION_SERVICES, RESTRICTED_MODE_CHANGE, SESSION_LEVEL_OPTION, STALE_TURN,
-    TYPED_OPTION_SETTER, UNKNOWN_FORK_OPTION,
-};
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{
     SessionProviderPreparer, build_fork, ensure_agent_resident, session_model_preparer,
     validate_required_output_mode,
@@ -236,9 +232,14 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
         let scope = try_pair!(
             view.scopes
                 .get(&Some(this.id))
-                .ok_or(AGENT_CONFIG_UNAVAILABLE)
+                .ok_or(AgentApiError::AgentConfigUnavailable)
         );
-        let stored = try_pair!(scope.config.as_ref().ok_or(AGENT_CONFIG_UNAVAILABLE));
+        let stored = try_pair!(
+            scope
+                .config
+                .as_ref()
+                .ok_or(AgentApiError::AgentConfigUnavailable)
+        );
         let config = lua.create_table()?;
         config.set("version", scope.generation)?;
         let selection = CompleteModelSelection {
@@ -281,7 +282,11 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
         return Ok((Some(config), None));
     }
     let actor = try_pair!(this.manager.actor(this.id));
-    let commit = try_pair!(actor.config_snapshot().ok_or(AGENT_CONFIG_UNAVAILABLE));
+    let commit = try_pair!(
+        actor
+            .config_snapshot()
+            .ok_or(AgentApiError::AgentConfigUnavailable)
+    );
     let options = lua.create_table()?;
     if let Ok(coordinator) = session_coordinator(lua, this) {
         for state in coordinator.read().options().options.iter() {
@@ -326,7 +331,7 @@ async fn agent_set_option(
 ) -> mlua::Result<Pair<bool>> {
     compaction_guard(&ctx, None)?;
     if TYPED_OPTIONS.contains(&id.as_str()) || id == MODE_KEY {
-        return Ok(err_pair(TYPED_OPTION_SETTER));
+        return Ok(err_pair(AgentApiError::TypedOptionSetter));
     }
     try_pair!(authorize(&lua, &ctx, &this));
     try_pair!(validate_plugin_effect(&lua));
@@ -343,7 +348,7 @@ async fn agent_set_option(
     }
     if try_pair!(target.snapshot()).parent_id.is_some() {
         if id != WORKFLOW_OPTION_ID {
-            return Ok(err_pair(SESSION_LEVEL_OPTION));
+            return Ok(err_pair(AgentApiError::SessionLevelOption));
         }
         try_pair!(set_child_workflow(&lua, this, ctx, &target, value).await);
         return Ok((Some(true), None));
@@ -405,7 +410,7 @@ fn agent_set_pre_tool_call_hook(
     try_pair!(validate_plugin_effect(lua));
     let entry = match hook {
         Some(handler) => {
-            let (plugin, _) = try_pair!(current_plugin(lua).ok_or(HOOK_NEEDS_PLUGIN));
+            let (plugin, _) = try_pair!(current_plugin(lua).ok_or(AgentApiError::HookNeedsPlugin));
             Some(AgentHookEntry {
                 handler: lua.create_registry_value(handler)?,
                 owner: orchestration::plugin_authority(lua, Arc::clone(&plugin)),
@@ -470,7 +475,7 @@ async fn commit_agent_patch(
     target: &AgentRef,
     patch: ConfigPatch,
 ) -> Result<(), String> {
-    let services = orchestration::services(lua).ok_or(NO_ORCHESTRATION_SERVICES)?;
+    let services = orchestration::services(lua).ok_or(AgentApiError::NoOrchestrationServices)?;
     services.validate_target(target)?;
     orchestration::commit_config_change(&*services, target, async |publication, _| {
         let claim = ctx.agent_publication_claim(lua, target, &publication)?;
@@ -604,7 +609,7 @@ fn replacement(
     };
     remove_orphaned_tool_results(&mut messages);
     if messages.is_empty() {
-        return Ok(Err(EMPTY_HISTORY.to_owned()));
+        return Ok(Err(AgentApiError::EmptyHistory.message().to_owned()));
     }
     Ok(Ok(CompactionReplacement {
         messages,
@@ -705,7 +710,8 @@ async fn agent_fork(
             let (key, _) = pair?;
             if !FORK_OPTIONS.contains(&key.as_str()) {
                 return Err(mlua::Error::runtime(format!(
-                    "{UNKNOWN_FORK_OPTION}: {key}"
+                    "{}: {key}",
+                    AgentApiError::UnknownForkOption
                 )));
             }
         }
@@ -750,7 +756,7 @@ async fn agent_fork(
 
 fn busy_error(error: ActorError) -> String {
     match error {
-        ActorError::Busy => AGENT_BUSY.to_owned(),
+        ActorError::Busy => AgentApiError::AgentBusy.message().to_owned(),
         other => other.to_string(),
     }
 }
@@ -776,7 +782,7 @@ fn admit(
         .actor()
         .map_err(|error| error.to_string())?
         .effective_config()
-        .ok_or(AGENT_CONFIG_UNAVAILABLE)?;
+        .ok_or(AgentApiError::AgentConfigUnavailable)?;
     let input = AgentInput {
         message,
         images: Vec::new(),
@@ -810,8 +816,10 @@ fn admit(
         ..Default::default()
     };
     let (ticket, _) = target.submit(input, options).map_err(|error| match error {
-        SubmitError::Admission(ActorError::Busy) => AGENT_BUSY.to_owned(),
-        SubmitError::Admission(ActorError::StaleTurn) => STALE_TURN.to_owned(),
+        SubmitError::Admission(ActorError::Busy) => AgentApiError::AgentBusy.message().to_owned(),
+        SubmitError::Admission(ActorError::StaleTurn) => {
+            AgentApiError::StaleTurn.message().to_owned()
+        }
         other => other.to_string(),
     })?;
     Ok(LuaAgentTurn::new(agent, RetainedTurn::Ticket(ticket)))
@@ -980,7 +988,8 @@ async fn agent_set_model(
     let selection = try_pair!(selection_from_lua(&lua, patch));
     let template = try_pair!(destination_template(&lua, &this));
     let target = try_pair!(this.manager.lookup(this.id));
-    let services = try_pair!(orchestration::services(&lua).ok_or(NO_ORCHESTRATION_SERVICES));
+    let services =
+        try_pair!(orchestration::services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     try_pair!(services.validate_target(&target));
     let saves_default = selection.thinking.is_some()
         && this.manager.root_id().is_ok_and(|root| root == this.id)
@@ -1058,13 +1067,14 @@ async fn agent_set_mode(
     compaction_guard(&ctx, None)?;
     try_pair!(authorize(&lua, &ctx, &this));
     let target = try_pair!(this.manager.lookup(this.id));
-    let services = try_pair!(orchestration::services(&lua).ok_or(NO_ORCHESTRATION_SERVICES));
+    let services =
+        try_pair!(orchestration::services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     try_pair!(services.validate_target(&target));
     let template = try_pair!(destination_template(&lua, &this));
     if ctx.trusted(&lua).is_err()
         && (mode_is_restricted(&template) || ctx.agent().is_some_and(mode_is_restricted))
     {
-        return Ok(err_pair(RESTRICTED_MODE_CHANGE));
+        return Ok(err_pair(AgentApiError::RestrictedModeChange));
     }
     let structured = session_state(&lua, this.id).is_some_and(|state| state.structured.is_some());
     let state_dir = try_pair!(host_state_dir(&lua));

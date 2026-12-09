@@ -19,7 +19,7 @@ use smol::Timer;
 use super::authority::{authorize, observe};
 use super::projection::result_table;
 use super::{LuaAgent, LuaAgentCompaction, LuaAgentTurn, compaction_guard};
-use crate::agent_errors::{SELF_TURN_WAIT, TURN_WAIT_TIMEOUT};
+use crate::agent_errors::AgentApiError;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration;
@@ -190,7 +190,7 @@ async fn wait_for_ticket_unguarded(
         .as_ref()
         .is_some_and(|active| active.agent_id() == agent.id)
     {
-        return Ok(err_pair(SELF_TURN_WAIT));
+        return Ok(err_pair(AgentApiError::SelfTurnWait));
     }
     let start = Instant::now();
     let resolved = this.resolved.clone();
@@ -224,7 +224,7 @@ async fn wait_for_ticket_unguarded(
                 None => wait.wait().await,
             };
             try_pair!(outcome.map_err(|error| match error {
-                PromptWaitError::Timeout => TURN_WAIT_TIMEOUT,
+                PromptWaitError::Timeout => AgentApiError::TurnWaitTimeout.message(),
                 PromptWaitError::Cancelled => CANCELLED_MSG,
             }));
         } else {
@@ -245,7 +245,7 @@ async fn with_timeout<T>(
     };
     race(async { Ok(future.await) }, async {
         Timer::after(duration).await;
-        Err(TURN_WAIT_TIMEOUT)
+        Err(AgentApiError::TurnWaitTimeout.message())
     })
     .await
 }
@@ -335,7 +335,7 @@ async fn compaction_wait(
                     None => wait.wait().await,
                 }
                 .map_err(|error| match error {
-                    PromptWaitError::Timeout => TURN_WAIT_TIMEOUT,
+                    PromptWaitError::Timeout => AgentApiError::TurnWaitTimeout.message(),
                     PromptWaitError::Cancelled => CANCELLED_MSG,
                 }),
                 None => with_timeout(handle.wait(), timeout).await,

@@ -10,7 +10,8 @@ use makima_agent::tools::HookStage;
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::PluginRegistry;
 use crate::api::util::dispatch::{DepthGuard, call_swallowing};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 
@@ -53,19 +54,6 @@ impl SlotStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
-        for entry in self.slots.values_mut() {
-            entry.layers.retain(|l| l.plugin.as_ref() != plugin);
-            if entry.owner.as_deref() == Some(plugin) {
-                entry.owner = None;
-                entry.default = None;
-            }
-        }
-        self.slots
-            .retain(|_, e| e.owner.is_some() || !e.layers.is_empty());
-        self.publish();
-    }
-
     pub fn replace_plugin(&mut self, plugin: &str, candidate: Self) {
         self.clear_plugin(plugin);
         for (name, entry) in candidate.slots {
@@ -103,6 +91,23 @@ impl SlotStore {
             }
         }
         self.layered.0.store(Arc::new(stages));
+    }
+}
+
+impl PluginRegistry for SlotStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        for entry in self.slots.values_mut() {
+            entry.layers.retain(|l| l.plugin.as_ref() != plugin);
+            if entry.owner.as_deref() == Some(plugin) {
+                entry.owner = None;
+                entry.default = None;
+            }
+        }
+        self.slots
+            .retain(|_, e| e.owner.is_some() || !e.layers.is_empty());
+        self.publish();
     }
 }
 
@@ -458,7 +463,7 @@ fn set_slot(
     wrapper: Function,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {

@@ -38,12 +38,12 @@ const USER_AGENT: &str = concat!("makima/", env!("CARGO_PKG_VERSION"));
 const HEADER_VALUE_SEPARATOR: &str = ", ";
 const CLOSED_ERR: &str = "response is closed";
 /// Starts the error for a connection that was never established: refused, or
-/// a host name that does not resolve. `http.classify` reads it back to pick
-/// the retry budget.
-const CONNECT_FAILED_ERR: &str = "could not connect";
-/// The error for a read that got no byte within `idle_timeout`.
-/// `http.classify` reads it back to pick the retry budget.
-const IDLE_TIMEOUT_ERR: &str = "idle timeout waiting for response body";
+/// a host name that does not resolve. Plugins read it through
+/// `makima.api.provider_contract`.
+pub(crate) const CONNECT_FAILED_ERR: &str = "could not connect";
+/// The error for a read that got no byte within `idle_timeout`. Plugins read
+/// it through `makima.api.provider_contract`.
+pub(crate) const IDLE_TIMEOUT_ERR: &str = "idle timeout waiting for response body";
 #[cfg(not(unix))]
 const UNIX_SOCKET_UNSUPPORTED_ERR: &str = "unix_socket is not supported on this platform";
 

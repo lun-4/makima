@@ -1439,6 +1439,31 @@ Requires the `fs_write` [plugin permission](#plugin-permissions).
 makima.api.save_provider_config("my-llm", { protocol = "openai", base_url = "http://localhost:8000/v1" })
 ```
 
+---
+
+### `makima.api.provider_contract()` {#makima-api-provider_contract}
+
+```lua
+makima.api.provider_contract()
+```
+
+The names the provider host reads in what a provider returns, and the
+error texts `makima.net.send` fails with, so providers never spell them
+by hand.
+
+**Returns:** table `config_kind` (the `kind` of an error only the user can fix),
+`retry` (each retry class an error may name, by name), `delivery` (the
+`request_delivery_marker` values `auto` and `manual`) and `send_errors`
+(`connect`, which starts the error of a connection never made, and
+`idle_timeout`, the error of a stalled read).
+
+**Example:**
+
+```lua
+local contract = makima.api.provider_contract()
+return { kind = contract.config_kind, message = "set OPENAI_API_KEY" }
+```
+
 
 ## makima.perf {#makima-perf}
 

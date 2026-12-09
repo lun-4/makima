@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use makima_agent::McpSession;
 use makima_agent::actor::{EffectiveAgentConfig, ModeCeiling};
-use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::request_inputs::RequestInputs;
 use makima_agent::cancel::CancelToken;
 use makima_agent::config_change::ConfigChangeError;
@@ -29,7 +28,6 @@ use super::{
     structured_output::{self, StructuredOutput},
     validate_required_output_mode,
 };
-use crate::runtime::{Request, RequestTx};
 
 pub(super) struct PreparedReactivation {
     pub(super) options: SessionOptions,
@@ -40,7 +38,6 @@ pub(super) struct PreparedReactivation {
     pub(super) context: AgentContext,
     pub(super) commit: Arc<Mutex<Option<Value>>>,
     pub(super) warning: Option<String>,
-    pub(super) prompt_slots: PromptSlotSource,
     /// A fork's saved request inputs, re-pinned to current registrations.
     pub(super) frozen: Option<Arc<RequestInputs>>,
 }
@@ -193,17 +190,6 @@ pub(super) async fn prepare(
         }
         None => (restore_tools(spec, &mut template)?, None),
     };
-    let prompt_slots = lua
-        .app_data_ref::<RequestTx>()
-        .map(|requests| {
-            let requests = requests.0.clone();
-            PromptSlotSource::new(move || {
-                let (reply, slots) = flume::bounded(1);
-                let _ = requests.send(Request::CollectPromptSlots { reply });
-                slots
-            })
-        })
-        .unwrap_or_default();
     Ok(PreparedReactivation {
         options,
         tools,
@@ -213,7 +199,6 @@ pub(super) async fn prepare(
         template,
         commit,
         warning,
-        prompt_slots,
         frozen,
     })
 }

@@ -6,7 +6,7 @@ use mlua::{Lua, Table, UserDataRef, Value as LuaValue};
 
 use super::authority::{authorize, context_graph, lookup, observe, scope};
 use super::{AgentOwners, LuaAgent, LuaAgentRef, compaction_guard};
-use crate::agent_errors::{DELEGATED_FOCUS, FOREIGN_AGENT_REFERENCE, NO_FOCUSED_AGENT};
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaSession, build_session};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -27,9 +27,11 @@ pub(crate) fn current(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<
 /// Resolves the agent that has UI focus now, pinned against later focus changes.
 pub(crate) fn focused_agent_ref(lua: &Lua) -> Result<LuaAgentRef, String> {
     if in_delegated_tool(lua) {
-        return Err(DELEGATED_FOCUS.into());
+        return Err(AgentApiError::DelegatedFocus.into());
     }
-    let held = resolve_target(lua, None)?.ok_or(NO_FOCUSED_AGENT)?.target;
+    let held = resolve_target(lua, None)?
+        .ok_or(AgentApiError::NoFocusedAgent)?
+        .target;
     Ok(LuaAgentRef {
         manager: held.manager(),
         id: held.id(),
@@ -75,7 +77,7 @@ fn get(lua: &Lua, ctx: UserDataRef<LuaCtx>, reference: LuaValue) -> mlua::Result
         LuaValue::UserData(reference) => {
             let reference = reference.borrow::<LuaAgentRef>()?;
             if ctx.trusted(lua).is_err() && !manager.same_manager(&reference.manager) {
-                return Ok(err_pair(FOREIGN_AGENT_REFERENCE));
+                return Ok(err_pair(AgentApiError::ForeignAgentReference));
             }
             (reference.manager.clone(), reference.id)
         }
