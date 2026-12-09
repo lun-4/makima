@@ -7,12 +7,13 @@ local clock = require("providers.clock")
 local codec = require("providers.anthropic")
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
+local usage = require("providers.usage")
+local util = require("providers.util")
 
 local M = {}
 
 M.LONG_CONTEXT_WINDOW = 1000000
 
-M.API_VERSION = "2023-06-01"
 local MESSAGES_PATH = "/v1/messages"
 local MODELS_PATH = "/v1/models?limit=1000"
 local USAGE_PATH = "/api/oauth/usage"
@@ -102,7 +103,7 @@ M.def = {
 
 -- The origin of a base URL, which may still carry `/v1/messages` or a query.
 function M.origin(base_url)
-  local origin = base_url:match("^[^?#]*"):gsub("/+$", "")
+  local origin = util.strip_slash(base_url:match("^[^?#]*"))
   if origin:sub(-#MESSAGES_PATH) == MESSAGES_PATH then
     return origin:sub(1, -#MESSAGES_PATH - 1)
   end
@@ -132,7 +133,7 @@ local function client(ctx, config)
   end
   function api.get_json(call_ctx, url, extra)
     local headers = table.clone(extra or {})
-    headers["anthropic-version"] = M.API_VERSION
+    headers["anthropic-version"] = codec.API_VERSION
     local response, send_err = http.send(call_ctx, { url = url, headers = api.headers(headers) })
     if not response then
       return nil, send_err
@@ -169,6 +170,7 @@ function M.list_models(ctx, api)
   return rows
 end
 
+-- Overage reads above 100, so unlike `usage.percent` there is no upper bound.
 local function percent(value)
   return type(value) == "number" and math.max(0, math.floor(value + 0.5)) or nil
 end
@@ -187,15 +189,15 @@ end
 
 local function window(limit)
   if limit.kind == "session" then
-    return { Hours = FIVE_HOURS }
+    return usage.hours(FIVE_HOURS)
   elseif limit.kind == "weekly_all" then
-    return { Weekly = {} }
+    return usage.weekly()
   elseif limit.kind == "weekly_scoped" then
     local model = object(object(limit.scope) and limit.scope.model)
     local name = model and model.display_name
-    return { Weekly = { model = type(name) == "string" and name or nil } }
+    return usage.weekly(type(name) == "string" and name or nil)
   end
-  return { Other = limit.kind }
+  return usage.other(limit.kind)
 end
 
 local function credits(body)
@@ -211,7 +213,7 @@ local function credits(body)
   else
     return nil
   end
-  return { kind = "Credits", percentage = percentage, detail = detail or nil }
+  return { kind = usage.CREDITS, percentage = percentage, detail = detail or nil }
 end
 
 -- A weekly window scoped to a model reads as the model's initial in compact
@@ -228,10 +230,10 @@ end
 
 -- A usage window `{ utilization, resets_at }` as a limit of {kind}, or nil
 -- when it has no utilization.
-function M.window_limit(kind, usage)
-  usage = object(usage)
-  local percentage = usage and percent(usage.utilization)
-  return percentage and limit_row(kind, percentage, usage.resets_at) or nil
+function M.window_limit(kind, window_usage)
+  window_usage = object(window_usage)
+  local percentage = window_usage and percent(window_usage.utilization)
+  return percentage and limit_row(kind, percentage, window_usage.resets_at) or nil
 end
 
 -- The OAuth usage response: its `limits` rows, or the older per-window
@@ -246,10 +248,10 @@ function M.parse_usage(body)
   end
   if #limits == 0 then
     for _, lane in ipairs({
-      { { Hours = FIVE_HOURS }, body.five_hour },
-      { { Weekly = {} }, body.seven_day },
-      { { Weekly = { model = "Sonnet" } }, body.seven_day_sonnet },
-      { { Weekly = { model = "Opus" } }, body.seven_day_opus },
+      { usage.hours(FIVE_HOURS), body.five_hour },
+      { usage.weekly(), body.seven_day },
+      { usage.weekly("Sonnet"), body.seven_day_sonnet },
+      { usage.weekly("Opus"), body.seven_day_opus },
     }) do
       limits[#limits + 1] = M.window_limit(lane[1], lane[2])
     end
@@ -291,7 +293,7 @@ function M.stream(api, model, ctx, request, emit)
     headers = api.headers({
       ["Content-Type"] = JSON_TYPE,
       ["anthropic-beta"] = codec.beta_header(request),
-      ["anthropic-version"] = M.API_VERSION,
+      ["anthropic-version"] = codec.API_VERSION,
     }),
     body = assert(makima.json.encode(codec.build_request(request))),
   })

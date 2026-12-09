@@ -1,6 +1,7 @@
 local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
 local plan_spec = require("makima.plan_spec")
+local tool_text = require("makima.tool_text")
 
 local TURN_UNAVAILABLE_ERR = "turn_result_unavailable"
 local GENERAL_SEND_IN_PLAN_ERR =
@@ -21,7 +22,6 @@ local RETENTION_LIMIT_HINT =
 local DETAILS_HINT = "Details (click to expand)"
 local BODY_INDENT_COLS = 4
 local MIN_MD_WIDTH = 20
-local DEFAULT_OUTPUT_LINES = 5
 
 local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
 
@@ -407,13 +407,11 @@ end
 -- fallback line before `view:finish()`. A `prefix` span starts every line,
 -- narrowing the wrap width to fit it.
 local function markdown_preview(text, ctx, prefix, on_rendered)
-  local tol = ctx and ctx:tool_output_lines()
   local preview = makima.ui.buf()
-  local view = ToolView.new(preview, {
-    max_lines = (tol and tol.task_spawn) or DEFAULT_OUTPUT_LINES,
-    keep = "head",
-    max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
-  })
+  local view = ToolView.new(
+    preview,
+    ToolView.tool_opts(ctx, "task_spawn", { max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES })
+  )
   if type(text) ~= "string" or text == "" then
     return preview, view
   end
@@ -433,8 +431,8 @@ local function markdown_preview(text, ctx, prefix, on_rendered)
   local prefix_cols = prefix and utf8.len(prefix) or 0
   local width = math.max(makima.ui.terminal_size().cols - BODY_INDENT_COLS - prefix_cols, MIN_MD_WIDTH)
   makima.async.run(function()
-    local ok, lines = pcall(makima.ui.markdown, text, width)
-    if not ok then
+    local lines = tool_text.markdown(text, width)
+    if not lines then
       return
     end
     view:clear()

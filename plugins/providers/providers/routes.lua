@@ -5,18 +5,20 @@
 -- `get_json(ctx, url, extra)`; Google's listing reads `pool.current()`.
 --
 -- Route fields: `def` (curated models and the default `base_url`),
--- `stream(client, model, ctx, request, emit)` for descriptor {model}, and an
--- optional `list_models(ctx, client)`.
+-- `stream(client, model, ctx, request, emit)` for descriptor {model}, an
+-- optional `list_models(ctx, client)`, and `upstream`, its entry in
+-- `upstreams.lua`.
 
 local anthropic = require("providers.anthropic_provider")
+local codec = require("providers.anthropic")
 local compat = require("providers.openai_compat")
 local google = require("providers.google")
 local local_server = require("providers.local_server")
+local upstreams = require("providers.upstreams")
 
 local M = {}
 
-local function compat_route(name)
-  local def = require("providers." .. name).def
+local function compat_route(def)
   return {
     def = def,
     stream = function(client, model, ctx, request, emit)
@@ -25,8 +27,7 @@ local function compat_route(name)
   }
 end
 
-local function local_route(name)
-  local def = require("providers." .. name).def
+local function local_route(def)
   return {
     def = def,
     stream = function(client, model, ctx, request, emit)
@@ -43,14 +44,15 @@ local function messages_api(client)
     headers = client.headers,
     get_json = function(ctx, url, extra)
       local headers = table.clone(extra or {})
-      headers["anthropic-version"] = anthropic.API_VERSION
+      headers["anthropic-version"] = codec.API_VERSION
       return client.get_json(ctx, url, headers)
     end,
   }
 end
 
-M.ROUTES = {
-  anthropic = {
+-- Routes of the providers that build their own spec, by module.
+local OWN_ROUTES = {
+  anthropic_provider = {
     def = anthropic.def,
     stream = function(client, model, ctx, request, emit)
       return anthropic.stream(messages_api(client), model, ctx, request, emit)
@@ -66,12 +68,19 @@ M.ROUTES = {
     end,
     list_models = google.def.list_models,
   },
-  ollama = local_route("ollama"),
-  ["llama-cpp"] = local_route("llama_cpp"),
 }
 
-for _, name in ipairs({ "zai", "mistral", "deepseek", "openrouter", "requesty", "synthetic", "regolo", "tensorx" }) do
-  M.ROUTES[require("providers." .. name).def.id] = compat_route(name)
+local ROUTE_KINDS = { compat = compat_route, ["local"] = local_route }
+
+-- Routes by provider id.
+M.ROUTES = {}
+for _, upstream in ipairs(upstreams) do
+  local make = ROUTE_KINDS[upstream.kind]
+  local route = make and make(require("providers." .. upstream.module).def) or OWN_ROUTES[upstream.module]
+  if route then
+    route.upstream = upstream
+    M.ROUTES[route.def.id] = route
+  end
 end
 
 return M

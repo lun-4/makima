@@ -2,6 +2,7 @@ local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
 local bh = require("bash_helpers")
 local partial = require("makima.partial")
+local tool_text = require("makima.tool_text")
 
 local RTK_REWRITE_TIMEOUT_MS = 2000
 local RTK_UNSUPPORTED_FLAGS = {
@@ -18,7 +19,6 @@ local RTK_UNSUPPORTED_FLAGS = {
   " -fls ",
   " -fprintf ",
 }
-local SEPARATOR = "──────"
 local SHELL = makima.env.shell()
 local IS_BASH = SHELL == "bash"
 
@@ -84,7 +84,7 @@ local function build_header_lines(command, annotation)
   else
     header[#header + 1] = command
   end
-  header[#header + 1] = { { SEPARATOR, "dim" } }
+  header[#header + 1] = { { tool_text.SEPARATOR, "dim" } }
   if annotation then
     header[#header + 1] = annotation
   end
@@ -165,17 +165,12 @@ local function append_line(output, line)
 end
 
 local function create_bash_view(command, ctx, annotation)
-  local tol = ctx:tool_output_lines()
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, {
-    max_lines = (tol and tol.bash) or 5,
-    keep = "tail",
-    max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES,
-  })
+  local view = ToolView.new(
+    buf,
+    ToolView.tool_opts(ctx, "bash", { keep = "tail", max_line_bytes = output_limits.DEFAULT_MAX_LINE_BYTES })
+  )
   view:set_header(build_header_lines(command, annotation))
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf, view
 end
 

@@ -1,10 +1,10 @@
-local aperture = require("providers.aperture")
 local catalog = require("providers.catalog")
 local compat = require("providers.openai_compat")
 local custom = require("providers.custom")
 local http = require("providers.http")
 local local_server = require("providers.local_server")
 local opencode = require("providers.opencode")
+local upstreams = require("providers.upstreams")
 
 local registered = {}
 
@@ -33,25 +33,19 @@ local function register_user(id, source, make_spec)
   end
 end
 
-local function register_compat(names)
-  for _, name in ipairs(names) do
-    register(compat.provider(require("providers." .. name).def))
-  end
-end
+local FACTORIES = {
+  compat = function(module)
+    return compat.provider(module.def)
+  end,
+  ["local"] = function(module)
+    return local_server.provider(module.def)
+  end,
+}
 
--- Registration order is auto-detect order: with no model chosen, the first
--- provider that has credentials supplies the default model.
-register(require("providers.anthropic_provider").provider())
-register(require("providers.openai").provider())
-register(require("providers.copilot").provider())
-register_compat({ "zai", "synthetic", "deepseek", "regolo" })
-register(require("providers.google").provider())
-register(require("providers.vertex").provider())
-register(aperture.provider())
-register_compat({ "mistral", "openrouter", "requesty", "tensorx" })
-
-for _, name in ipairs({ "ollama", "llama_cpp" }) do
-  register(local_server.provider(require("providers." .. name).def))
+for _, upstream in ipairs(upstreams) do
+  local module = require("providers." .. upstream.module)
+  local factory = FACTORIES[upstream.kind]
+  register(factory and factory(module) or module.provider())
 end
 local claude_agent = require("providers.claude_agent")
 register(claude_agent.provider(claude_agent.cache_path()))

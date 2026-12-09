@@ -1,4 +1,5 @@
 local TextInput = require("makima.text_input")
+local tool_text = require("makima.tool_text")
 
 local QuestionForm = {}
 
@@ -165,10 +166,7 @@ local function question_md(state, idx, width)
     return hit
   end
   local text = state.questions[idx].question
-  local ok, lines = pcall(makima.ui.markdown, text, width)
-  if not ok or type(lines) ~= "table" or #lines == 0 then
-    lines = { { { text, "" } } }
-  end
+  local lines = tool_text.markdown_or_plain(text, width)
   cache.by_idx[idx] = lines
   return lines
 end

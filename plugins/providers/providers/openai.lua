@@ -6,6 +6,7 @@ local compat = require("providers.openai_compat")
 local http = require("providers.http")
 local responses = require("providers.responses")
 local thinking = require("providers.thinking")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -75,7 +76,6 @@ local PENDING_STATUS = { [403] = true, [404] = true }
 local SECONDS_PER_HOUR = 3600
 local SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 local SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
-local MAX_PERCENT = 100
 local CHATGPT_METHOD = { id = "chatgpt", label = "ChatGPT login" }
 M.FAST_PENDING = "pending"
 local CODEX_ALIAS = { id = "openai-codex", label = "OpenAI Codex (ChatGPT login)", method = CHATGPT_METHOD.id }
@@ -501,13 +501,13 @@ end
 
 local function usage_window(seconds)
   if seconds == SECONDS_PER_WEEK then
-    return { Weekly = {} }
+    return usage.weekly()
   elseif seconds % SECONDS_PER_DAY == 0 then
-    return { Days = math.floor(seconds / SECONDS_PER_DAY) }
+    return usage.days(math.floor(seconds / SECONDS_PER_DAY))
   elseif seconds % SECONDS_PER_HOUR == 0 then
-    return { Hours = math.floor(seconds / SECONDS_PER_HOUR) }
+    return usage.hours(math.floor(seconds / SECONDS_PER_HOUR))
   end
-  return { Other = seconds .. "-second usage" }
+  return usage.other(seconds .. "-second usage")
 end
 
 -- The backend's quota windows as usage limits, skipping incomplete ones.
@@ -523,7 +523,7 @@ function M.parse_usage(body)
     then
       limits[#limits + 1] = {
         kind = usage_window(window.limit_window_seconds),
-        percentage = math.clamp(math.floor(window.used_percent + 0.5), 0, MAX_PERCENT),
+        percentage = usage.percent(window.used_percent),
         reset_at = type(window.reset_at) == "number" and window.reset_at * MILLIS or nil,
       }
     end

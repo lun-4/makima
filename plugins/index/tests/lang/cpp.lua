@@ -1,7 +1,7 @@
 -- C++ tests. C-header cases shared between `c` and `cpp` live in c.lua.
 
 local th = require("makima.test_helpers")
-local helpers = require("tests.helpers")
+local helpers = require("tests.support.helpers")
 local case = th.case
 local idx = helpers.idx
 local has = helpers.has

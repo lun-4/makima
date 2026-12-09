@@ -6,20 +6,14 @@
 local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
 local partial = require("makima.partial")
+local tool_text = require("makima.tool_text")
 
-local DEFAULT_MAX_OUTPUT_LINES = 2000
-local DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024
 local MAX_SCRIPT_LINES = 2000
 local NO_OUTPUT = "(no output)"
-local SEPARATOR = "──────"
-local CANCELLED_ERR = "cancelled"
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
--- Same marker the batch tool uses for a failed child, so a failure reads the
--- same wherever the model meets it.
-local ERROR_PREFIX = "[ERROR] "
 local ASYNCIO_GATHER = "asyncio.gather"
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
-  .. ERROR_PREFIX
+  .. tool_text.ERROR_PREFIX
   .. "...` for the failed call."
 -- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
 -- results the model already paid for, so `gather` awaits each call in its own
@@ -46,7 +40,7 @@ async def gather(*calls):
         except RuntimeError as e:
             results.append('%s' + str(e))
     return results
-]]):format(ERROR_PREFIX)
+]]):format(tool_text.ERROR_PREFIX)
 local TOOLS_HEADER = "\n\nAvailable tools (async Python functions, keyword args only):\n"
 local WORKFLOW_TOOLS_NOTE =
   "\nWorkflow mode: orchestrate subagents from this script. `task_spawn(...)` returns a JSON string with `task_id`; `task_wait(task_id=...)` returns the result as JSON (parse with `json.loads`). Spawn several, then `gather(task_wait(...), task_wait(...))` to wait on them together. Pass `output_schema` to task_spawn for a machine-readable `result.captured`.\n"
@@ -70,7 +64,7 @@ local opts = makima.api.register_options(output_limits.extend({
 }))
 
 local function new_view(ctx, buf)
-  return ToolView.new(buf, { max_lines = ctx:tool_output_lines().code_execution or 30 })
+  return ToolView.new(buf, ToolView.tool_opts(ctx, "code_execution", { keep = "tail" }))
 end
 
 -- One body builder for every path (start preview, handler, restore), so the
@@ -97,7 +91,7 @@ local function build_body(ctx, code)
     if shown < total then
       out[#out + 1] = { { "... (" .. (total - shown) .. " lines) (click to expand)", "dim" } }
     end
-    out[#out + 1] = { { SEPARATOR, "dim" } }
+    out[#out + 1] = { { tool_text.SEPARATOR, "dim" } }
     return out
   end
 
@@ -320,7 +314,7 @@ local function handler(input, ctx)
   })
 
   if err then
-    if err == CANCELLED_ERR then
+    if err == tool_text.CANCELLED then
       return cut("cancelled")
     end
     if err:find(TIME_LIMIT_SUBSTR, 1, true) then

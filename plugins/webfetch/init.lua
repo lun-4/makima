@@ -71,11 +71,6 @@ local opts = makima.api.register_options(output_limits.extend({
   },
 }))
 
-local function web_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.web) or 3, keep = "head" }
-end
-
 makima.api.register_tool({
   name = "webfetch",
   kind = "fetch",
@@ -106,7 +101,7 @@ makima.api.register_tool({
   end,
 
   restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, web_view_opts(ctx))
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
   end,
 
   handler = function(input, ctx)
@@ -163,7 +158,7 @@ makima.api.register_tool({
     return {
       llm_output = llm_output,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = ToolView.restore(body, web_view_opts(ctx)),
+      body = ToolView.restore(body, ToolView.tool_opts(ctx, "web")),
     }
   end,
 })

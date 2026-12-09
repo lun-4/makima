@@ -2,6 +2,7 @@ local clock = require("providers.clock")
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
 local thinking = require("providers.thinking")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -24,7 +25,7 @@ function M.percentage(used, limit)
   if not used or not limit or limit <= 0 then
     return nil
   end
-  return math.clamp(math.floor(FULL * used / limit + 0.5), 0, FULL)
+  return usage.percent(FULL * used / limit)
 end
 
 local function lane(value)
@@ -46,7 +47,7 @@ function M.parse_quotas(body)
   return {
     limits = {
       {
-        kind = { Weekly = {} },
+        kind = usage.weekly(),
         percentage = M.percentage(FULL - weekly.percentRemaining, FULL),
         reset_at = clock.parse_rfc3339(weekly.nextRegenAt),
       },
