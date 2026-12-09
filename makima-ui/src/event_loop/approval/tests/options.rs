@@ -32,9 +32,12 @@ pub(super) fn apply_source_patch(
 ) -> ConfigCommit {
     let runtime = &event_loop.sessions[index];
     let (manager, root) = runtime.handles.manager_and_root();
-    let ticket =
-        super::reserve_config_change(&manager.lookup(root).unwrap(), &runtime.coordinator, None)
-            .unwrap();
+    let ticket = super::reserve_config_change(
+        super::ConfigTarget::Live(&manager.lookup(root).unwrap()),
+        &runtime.coordinator,
+        None,
+    )
+    .unwrap();
     let commit = smol::block_on(ticket.commit_change(ConfigChange::Patch(patch))).unwrap();
     assert_eq!(
         super::root_stored_config(event_loop, index),

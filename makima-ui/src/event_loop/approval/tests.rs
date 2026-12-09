@@ -35,11 +35,10 @@ use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateR
 use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
+use super::super::config::{ConfigTarget, reserve_config_change};
+use super::super::lock::{mark_runtime_lock_lost, start_runtime_heartbeat_with};
 use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
-use super::super::{
-    EventLoop, InternalEvent, LOCK_LOST_MSG, PreparedProvider, reserve_config_change,
-    start_runtime_heartbeat_with,
-};
+use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG};
 use super::ApprovalStep;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -50,6 +49,7 @@ use crate::model_capabilities::test_support::seeded;
 use crate::plan_approval::{
     APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, idle_error_message, read_plan,
 };
+use makima_providers::PreparedProvider;
 
 mod options;
 mod pending_fast;
@@ -607,8 +607,12 @@ fn managed_child_approval(
         let root_actor = manager.actor(root).unwrap();
         let mode = AgentMode::Build;
         let target = manager.lookup(root).unwrap();
-        let reservation =
-            reserve_config_change(&target, &event_loop.sessions[index].coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&target),
+            &event_loop.sessions[index].coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(reservation.commit_change(ConfigChange::Mode {
             mode: mode.clone(),
             mode_def: Some(host.event_handle().mode_registry().current(&mode)),
@@ -769,7 +773,7 @@ fn managed_child_approval(
         ) {
             let mode = AgentMode::Plan(path.clone());
             let reservation = reserve_config_change(
-                &manager.lookup(root).unwrap(),
+                ConfigTarget::Live(&manager.lookup(root).unwrap()),
                 &event_loop.sessions[index].coordinator,
                 None,
             )
@@ -995,7 +999,7 @@ fn managed_child_approval(
                 .as_mut()
                 .unwrap()
                 .committing = true;
-            super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+            mark_runtime_lock_lost(&mut event_loop.sessions[index]);
             assert!(publication.is_cancelled());
             let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
                 prepared.operation,
@@ -1027,7 +1031,7 @@ fn managed_child_approval(
             checkpoint_entry.recv_timeout(WAIT).unwrap();
             if escape || lose_lock {
                 if lose_lock {
-                    super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+                    mark_runtime_lock_lost(&mut event_loop.sessions[index]);
                 } else {
                     event_loop.sessions[index].end_plan_approval();
                 }
@@ -2053,8 +2057,12 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         event_loop.sessions[index].app.state.plan = PlanState::Ready(relative.clone());
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let mode = AgentMode::Plan(relative);
-        let reservation =
-            reserve_config_change(&manager.lookup(root).unwrap(), &coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&manager.lookup(root).unwrap()),
+            &coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(
             reservation.commit_change(ConfigChange::Mode {
                 mode: mode.clone(),

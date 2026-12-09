@@ -1,0 +1,413 @@
+use std::sync::Arc;
+
+use color_eyre::Result;
+
+use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
+use makima_agent::session::set_title;
+use makima_commands::{
+    BuiltinOperation, CommandError, CommandOutcome, HostContextRequest, HostContextResponse,
+    HostRequest, HostResponse,
+};
+use makima_lua::orchestration::PinnedCommandTarget;
+use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
+use makima_lua::{SessionRequest, UiReply};
+use makima_storage::StateDir;
+use makima_storage::id::MakimaId;
+use serde_json::json;
+
+use crate::AppSession;
+use crate::app::App;
+use crate::command_runtime::CommandEvent;
+use crate::components::Action;
+
+use super::config::ConfigTarget;
+use super::{
+    EventLoop, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus, delete_session,
+    parse_session_id,
+};
+
+pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
+    let projection = app.session_projection();
+    json!({
+        "id": projection.id,
+        "title": projection.title(),
+        "status": SessionStatus::of(app).as_str(),
+        "updated_at": projection.updated_at,
+        "message_count": projection.root_history().map_or(0, |history| history.messages.len()),
+        "focused": focused,
+    })
+}
+
+pub(super) type CommandReply = flume::Sender<Result<HostResponse, CommandError>>;
+
+/// What a command reply carries once a dispatched operation settles.
+pub(super) fn completed(result: Result<(), String>) -> Result<HostResponse, CommandError> {
+    result
+        .map(|()| HostResponse::Completed)
+        .map_err(|error| CommandError::Producer(Arc::from(error)))
+}
+
+/// A dispatched operation answers later; only a failure to dispatch answers now.
+fn deferred(dispatched: Result<(), CommandError>) -> Option<Result<HostResponse, CommandError>> {
+    dispatched.err().map(Err)
+}
+
+pub(super) fn command_target_index(
+    targets: impl IntoIterator<Item = makima_commands::InvocationTargetId>,
+    target: makima_commands::InvocationTargetId,
+) -> Option<usize> {
+    targets
+        .into_iter()
+        .position(|candidate| candidate == target)
+}
+
+impl EventLoop<'_> {
+    pub(super) fn handle_command(&mut self, event: CommandEvent) {
+        let target = match &event {
+            CommandEvent::Host { target, .. } | CommandEvent::Outcome { target, .. } => *target,
+        };
+        let index = command_target_index(
+            self.sessions
+                .iter()
+                .map(|runtime| runtime.app.command_target.id()),
+            target,
+        )
+        .filter(|&index| !self.sessions[index].app.restore_in_progress);
+        match event {
+            CommandEvent::Host {
+                request,
+                admission,
+                reply,
+                ..
+            } => {
+                let response = match index {
+                    Some(index) => self.host_request(index, request, admission, &reply),
+                    None => Some(Err(CommandError::StaleTarget)),
+                };
+                if let Some(response) = response {
+                    let _ = reply.send(response);
+                }
+            }
+            CommandEvent::Outcome {
+                outcome, admission, ..
+            } => {
+                let Some(index) = index else {
+                    return;
+                };
+                match outcome {
+                    CommandOutcome::AgentTurn(turn) => {
+                        let actions = self.sessions[index]
+                            .app
+                            .submit_command_turn(turn, admission.as_deref());
+                        self.dispatch(index, actions);
+                    }
+                    CommandOutcome::IsolatedTurn(turn) => {
+                        let actions = self.sessions[index]
+                            .app
+                            .submit_isolated_turn(turn, admission.as_deref());
+                        self.dispatch(index, actions);
+                    }
+                    CommandOutcome::FrontendFeedback(feedback) => {
+                        self.sessions[index].app.present_frontend_feedback(feedback);
+                    }
+                    CommandOutcome::Failed(error) => {
+                        self.sessions[index].app.flash(error.to_string());
+                    }
+                    CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => {}
+                }
+            }
+        }
+    }
+
+    /// The answer to {request}, or `None` when an operation dispatched off the
+    /// loop answers {reply} once it settles.
+    fn host_request(
+        &mut self,
+        index: usize,
+        request: HostRequest,
+        admission: Option<Box<PinnedCommandTarget>>,
+        reply: &CommandReply,
+    ) -> Option<Result<HostResponse, CommandError>> {
+        if let Some(pinned) = &admission
+            && (pinned.validate().is_err() || pinned.target.validate_live().is_err())
+        {
+            return Some(Err(CommandError::StaleTarget));
+        }
+        let pinned = admission.as_deref().ok_or(CommandError::StaleTarget);
+        let producer = |error: String| CommandError::Producer(Arc::from(error));
+        let stale = |_| CommandError::StaleTarget;
+        let pinned_config = |pinned| {
+            self.target_actor(index, ConfigTarget::Pinned(pinned))
+                .map_err(stale)?
+                .effective_config()
+                .ok_or(CommandError::StaleTarget)
+        };
+        match request {
+            HostRequest::Builtin(BuiltinOperation::ToggleFast) => {
+                deferred(pinned.and_then(|pinned| {
+                    self.dispatch_toggle(index, pinned, FAST_OPTION_ID, reply.clone())
+                        .map_err(producer)
+                }))
+            }
+            HostRequest::Builtin(BuiltinOperation::ToggleWorkflow) => {
+                deferred(pinned.and_then(|pinned| {
+                    self.dispatch_toggle(index, pinned, WORKFLOW_OPTION_ID, reply.clone())
+                        .map_err(producer)
+                }))
+            }
+            HostRequest::Builtin(BuiltinOperation::ReloadContext) => {
+                deferred(pinned.and_then(|pinned| {
+                    self.dispatch_context_reload(index, pinned, reply.clone())
+                        .map_err(producer)
+                }))
+            }
+            HostRequest::Builtin(BuiltinOperation::Compact(instructions)) => Some(
+                pinned
+                    .and_then(|pinned| {
+                        self.target_actor(index, ConfigTarget::Pinned(pinned))
+                            .map_err(producer)
+                    })
+                    .and_then(|actor| {
+                        let run_id = actor.reserve_presentation(actor.presentation_id());
+                        actor
+                            .push_compact(run_id, instructions)
+                            .map(drop)
+                            .map_err(|error| producer(error.to_string()))
+                    })
+                    .map(|()| HostResponse::Completed),
+            ),
+            HostRequest::Builtin(BuiltinOperation::SelectModel(selection)) => {
+                self.select_model(index, admission, selection, reply)
+            }
+            HostRequest::Builtin(BuiltinOperation::SetModel { spec }) => self.select_model(
+                index,
+                admission,
+                makima_commands::ModelSelection {
+                    spec: Some(spec),
+                    ..Default::default()
+                },
+                reply,
+            ),
+            HostRequest::Builtin(BuiltinOperation::ChangeDirectory { path }) => Some(
+                pinned
+                    .and_then(|pinned| {
+                        self.dispatch_directory(index, pinned, path)
+                            .map_err(producer)
+                    })
+                    .map(|()| HostResponse::Completed),
+            ),
+            HostRequest::Context(HostContextRequest::WorkingDirectory) => {
+                Some(pinned.and_then(pinned_config).map(|config| {
+                    HostResponse::Context(HostContextResponse::WorkingDirectory(
+                        config.context.cwd().to_path_buf(),
+                    ))
+                }))
+            }
+            HostRequest::Context(HostContextRequest::FastModeSupported) => {
+                Some(pinned.and_then(pinned_config).map(|config| {
+                    HostResponse::Context(HostContextResponse::FastModeSupported(
+                        config.model.supports_fast() || config.model.fast_pending(),
+                    ))
+                }))
+            }
+            HostRequest::Context(HostContextRequest::ModelSpecs) => {
+                Some(pinned.and_then(|pinned| self.target_model_specs(pinned)))
+            }
+            HostRequest::Builtin(BuiltinOperation::OpenModelPicker) => {
+                let result = admission
+                    .ok_or(CommandError::StaleTarget)
+                    .and_then(|pinned| {
+                        self.target_actor(index, ConfigTarget::Pinned(&pinned))
+                            .map_err(stale)?;
+                        self.sessions[index].app.open_pinned_model_picker(*pinned)
+                    });
+                if result.is_ok() {
+                    self.handle_action(index, Action::RefreshModels);
+                    self.sync_model_discovery();
+                }
+                Some(result.map(|()| HostResponse::Completed))
+            }
+            request => Some(self.sessions[index].app.execute_host_request(request).map(
+                |(response, actions)| {
+                    self.dispatch(index, actions);
+                    response
+                },
+            )),
+        }
+    }
+
+    fn select_model(
+        &mut self,
+        index: usize,
+        admission: Option<Box<PinnedCommandTarget>>,
+        selection: makima_commands::ModelSelection,
+        reply: &CommandReply,
+    ) -> Option<Result<HostResponse, CommandError>> {
+        let Some(pinned) = admission else {
+            return Some(Err(CommandError::StaleTarget));
+        };
+        self.dispatch_model_selection(index, Some(*pinned), selection, Some(reply.clone()));
+        None
+    }
+
+    pub(super) fn handle_session_request(
+        &mut self,
+        req: SessionRequest,
+        reply_tx: flume::Sender<UiReply>,
+    ) {
+        if let Some(reply) = self.session_request(req, &reply_tx) {
+            let _ = reply_tx.send(reply);
+        }
+    }
+
+    /// The answer to {req}, or `None` when work dispatched off the loop
+    /// answers {reply_tx} once it is done. Listing scans storage, so it runs
+    /// in the background too.
+    fn session_request(
+        &mut self,
+        req: SessionRequest,
+        reply_tx: &flume::Sender<UiReply>,
+    ) -> Option<UiReply> {
+        match req {
+            SessionRequest::List => {
+                let cwd = self.ctx.workspace_cwd.clone();
+                self.list_sessions(reply_tx, move |storage| AppSession::list(&cwd, storage));
+                None
+            }
+            SessionRequest::ListAll => {
+                self.list_sessions(reply_tx, AppSession::list_all);
+                None
+            }
+            SessionRequest::Delete { id } => {
+                let id = match parse_session_id(&id) {
+                    Ok(id) => id,
+                    Err(error) => return Some(Err(error)),
+                };
+                if self
+                    .position(id)
+                    .is_some_and(|i| i == self.focused && self.sessions.len() == 1)
+                {
+                    self.open_new_tab(NewTab::ReplacingDeleted {
+                        id: id.to_string(),
+                        reply: reply_tx.clone(),
+                    });
+                    return None;
+                }
+                let runtime = self.position(id).map(|i| self.remove_runtime(i));
+                if let Some(store) = runtime.as_ref().and_then(|rt| rt.handles.offload.as_ref()) {
+                    store.request_close();
+                }
+                let sessions_dir = self.ctx.sessions_dir.clone();
+                let reply_tx = reply_tx.clone();
+                smol::spawn(async move {
+                    let _ = reply_tx.send(delete_session(runtime, sessions_dir, id).await);
+                })
+                .detach();
+                None
+            }
+            SessionRequest::Live => {
+                let list: Vec<_> = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, rt)| live_session_row(&rt.app, i == self.focused))
+                    .collect();
+                Some(Ok(json!(list)))
+            }
+            // A plugin holding the id of a tab that has since closed gets
+            // `session not live` back, so it knows to stop.
+            SessionRequest::Read { id } => Some(
+                self.position(id)
+                    .map(|idx| self.session_snapshot_json(idx))
+                    .ok_or_else(|| NOT_LIVE_ERR.into()),
+            ),
+            SessionRequest::New { prompt, focus } => {
+                self.open_new_tab(NewTab::Requested {
+                    prompt,
+                    focus,
+                    reply: reply_tx.clone(),
+                });
+                None
+            }
+            SessionRequest::Focus { id } => parse_session_id(&id)
+                .and_then(|id| self.request_focus(id, reply_tx.clone()))
+                .err()
+                .map(Err),
+            SessionRequest::SetTitle { id, title } => Some((|| {
+                let id = parse_session_id(&id)?;
+                if let Some(i) = self.position(id) {
+                    let runtime = &mut self.sessions[i];
+                    if runtime.lock_lost {
+                        return Err(LOCK_LOST_REPLACEMENT_ERR.into());
+                    }
+                    runtime.app.set_title(title);
+                } else {
+                    smol::block_on(set_title(&self.ctx.sessions_dir, id, title))
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(json!(true))
+            })()),
+        }
+    }
+
+    fn list_sessions<T: serde::Serialize, E: ToString>(
+        &self,
+        reply_tx: &flume::Sender<UiReply>,
+        list: impl FnOnce(&StateDir) -> Result<T, E> + Send + 'static,
+    ) {
+        let storage = self.ctx.storage.clone();
+        let reply_tx = reply_tx.clone();
+        smol::unblock(move || {
+            let reply = list(&storage)
+                .map_err(|e| e.to_string())
+                .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
+            let _ = reply_tx.send(reply);
+        })
+        .detach();
+    }
+
+    pub(super) fn position(&self, id: MakimaId) -> Option<usize> {
+        self.sessions.iter().position(|rt| rt.id() == id)
+    }
+
+    /// The totals live on the session, so a plugin that reloads mid run keeps
+    /// the accounting it would lose by summing `TurnEnd` payloads itself.
+    pub(super) fn session_snapshot_json(&self, idx: usize) -> serde_json::Value {
+        let runtime = &self.sessions[idx];
+        let app = &runtime.app;
+        let projection = app.session_projection();
+        let usage = projection.usage();
+        let snapshot = SessionSnapshot {
+            id: runtime.id().to_string(),
+            title: Some(projection.title().to_owned()),
+            status: SessionStatus::of(app).as_str(),
+            updated_at: projection.updated_at,
+            usage: session_usage(&usage.tokens, usage.cost, &usage.by_model),
+        };
+        serde_json::to_value(snapshot).unwrap_or_default()
+    }
+
+    /// The model catalog filtered by {target}'s model policy, so `/model`
+    /// fragments resolve only to models the pinned agent may use.
+    pub(super) fn target_model_specs(
+        &self,
+        target: &PinnedCommandTarget,
+    ) -> Result<HostResponse, CommandError> {
+        target.validate().map_err(|_| CommandError::StaleTarget)?;
+        let specs = self
+            .ctx
+            .catalog
+            .specs()
+            .load_full()
+            .ok_or(CommandError::StaleTarget)?;
+        Ok(HostResponse::Context(
+            makima_commands::HostContextResponse::Values(
+                specs
+                    .iter()
+                    .filter(|spec| target.template.model_policy.allows(spec))
+                    .map(|spec| Arc::from(spec.as_str()))
+                    .collect(),
+            ),
+        ))
+    }
+}

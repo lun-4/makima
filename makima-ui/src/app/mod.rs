@@ -2827,7 +2827,7 @@ impl App {
             return Vec::new();
         };
         let run_id = self.run_id;
-        let (turn_id, fence) = match target.manager().local_cancel(target.id(), run_id) {
+        let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
             Ok(cut) => cut,
             Err(error) => {
                 self.flash(error.to_string());
@@ -2851,7 +2851,7 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         self.status = Status::Idle;
-        vec![Action::CancelAgent { turn_id, run_id }]
+        vec![Action::CancelAgent]
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
@@ -4039,10 +4039,6 @@ impl App {
         (snapshot.generation, dirty)
     }
 
-    pub fn tick(&mut self) -> Dirty {
-        self.tick_at(Instant::now())
-    }
-
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = std::mem::take(&mut self.pending_dirty)
@@ -4132,12 +4128,6 @@ impl App {
     fn terminalize_turn(&mut self, message: &str) {
         self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
         self.sync_task_picker();
-    }
-
-    pub fn flush_all_chats(&mut self) {
-        for chat in &mut self.chats {
-            chat.flush();
-        }
     }
 
     fn route_paste(&mut self, text: &str) {

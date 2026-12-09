@@ -14,13 +14,15 @@ use makima_providers::{
 use makima_storage::id::SessionRef;
 use test_case::test_case;
 
-use super::tests::{pump_until, select_child_chat, with_event_loop, with_event_loop_providers};
-use super::{
-    AppSession, CLOSED_TARGET_ERR, CommandEvent, EventLoop, PreparedProvider, SESSION_OP_TIMEOUT,
-    SessionRequest, UiAction,
-};
+use super::{pump_until, select_child_chat, with_event_loop, with_event_loop_providers};
 use crate::chat::Chat;
 use crate::components::Action;
+use makima_lua::{SessionRequest, UiAction};
+use makima_providers::PreparedProvider;
+
+use crate::AppSession;
+use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent};
+use crate::event_loop::{EventLoop, SESSION_OP_TIMEOUT};
 
 const RESTORED_CHAT: &str = "restored task";
 const PROMPT: &str = "session prompt";
@@ -82,7 +84,7 @@ fn select_restored_chat(event_loop: &mut EventLoop<'_>) {
             .target_agent(&event_loop.sessions[0].app.command_target)
             .is_none()
     );
-    assert!(event_loop.selected_target(0).is_none());
+    assert!(event_loop.sessions[0].selected_live_agent().is_none());
 }
 
 fn dispatch_slash(event_loop: &mut EventLoop<'_>, command: &str) -> CommandOutcome {
@@ -258,24 +260,19 @@ fn restored_context_queries_reject_missing_admission(request: HostContextRequest
     });
 }
 
-#[test_case(Action::Compact(None); "compact")]
-#[test_case(Action::ChangeDirectory("/".into()); "directory")]
-#[test_case(Action::ChangeMode("build".into()); "mode")]
-fn restored_actions_report_closed_target(action: Action) {
+#[test]
+fn restored_mode_change_reports_closed_target() {
     with_event_loop(|event_loop| {
         select_restored_chat(event_loop);
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let config = actor.effective_config().unwrap();
-        let asynchronous = matches!(action, Action::ChangeMode(_));
-        event_loop.handle_action(0, action);
-        if asynchronous {
-            let event = event_loop
-                .internal_rx
-                .recv_timeout(SESSION_OP_TIMEOUT)
-                .unwrap();
-            event_loop.handle_internal(event);
-        }
+        event_loop.handle_action(0, Action::ChangeMode("build".into()));
+        let event = event_loop
+            .internal_rx
+            .recv_timeout(SESSION_OP_TIMEOUT)
+            .unwrap();
+        event_loop.handle_internal(event);
         assert!(
             event_loop.sessions[0]
                 .app
@@ -531,7 +528,7 @@ fn model_argument_resolves_against_the_catalog(
     argument: &str,
     expected: Result<&str, &str>,
 ) {
-    let (_, providers) = super::tests::discovery_providers();
+    let (_, providers) = super::discovery_providers();
     with_event_loop_providers(providers, |event_loop| {
         event_loop.ctx.catalog.specs().store(Some(Arc::new(
             catalog.iter().map(|spec| spec.to_string()).collect(),

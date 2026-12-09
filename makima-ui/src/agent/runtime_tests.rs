@@ -537,13 +537,11 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 crossterm::event::KeyCode::Char('c'),
                 crossterm::event::KeyModifiers::CONTROL,
             )));
-            let [crate::components::Action::CancelAgent { turn_id, run_id }] = actions.as_slice()
-            else {
-                panic!("UI cancel did not dispatch cancellation");
-            };
-            assert_eq!(*turn_id, Some(second.turn_id()));
-            assert_eq!(*run_id, FIRST_RUN);
-            let cancelled_turn_id = turn_id.unwrap();
+            assert!(
+                matches!(actions.as_slice(), [crate::components::Action::CancelAgent]),
+                "UI cancel did not dispatch cancellation"
+            );
+            let cancelled_turn_id = second.turn_id();
             // Cancellation fences every presentation at or below the id the
             // actor held when it cut, so the app never lands behind it.
             assert!(

@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::{
-    AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput, TurnId,
+    AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
 };
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelTier};
@@ -129,10 +129,7 @@ pub enum Action {
         command: String,
         visible: bool,
     },
-    CancelAgent {
-        turn_id: Option<TurnId>,
-        run_id: u64,
-    },
+    CancelAgent,
     /// Move the running tool call of this chat to the background.
     MoveToBackground {
         agent: Option<makima_agent::AgentId>,
@@ -163,15 +160,12 @@ pub enum Action {
         id: &'static str,
         enabled: bool,
     },
-    /// `/cd`, adopted through the coordinator off the event-loop thread.
-    ChangeDirectory(PathBuf),
     RefreshProvider {
         slug: String,
     },
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
     RefreshModels,
-    Compact(Option<String>),
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
     EditInputInEditor,

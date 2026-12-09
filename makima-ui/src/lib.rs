@@ -4,7 +4,7 @@
 //! the queue to avoid jank.
 
 mod animation;
-pub mod app;
+mod app;
 #[doc(hidden)]
 pub mod bench_support;
 mod chat;
@@ -21,7 +21,7 @@ pub mod image;
 mod markdown;
 mod model_capabilities;
 pub use markdown::text_to_lines;
-pub mod provider_usage;
+mod provider_usage;
 mod render_worker;
 mod repaint;
 mod selection;
@@ -52,7 +52,7 @@ use makima_storage::id::MakimaId;
 
 pub type AppSession = makima_storage::sessions::Session<Message, TokenUsage, ToolOutput>;
 
-pub use event_loop::{EventLoopParams, StartupSessions};
+pub use event_loop::{EventLoopParams, OpenedSessions, StartupSessions};
 
 pub enum RunOutcome {
     Exit {

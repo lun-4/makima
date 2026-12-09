@@ -38,9 +38,12 @@ fn set_fast_support(
 fn settled_fast(event_loop: &EventLoop<'_>, index: usize) -> bool {
     let runtime = &event_loop.sessions[index];
     let (manager, root) = runtime.handles.manager_and_root();
-    let mut ticket =
-        super::reserve_config_change(&manager.lookup(root).unwrap(), &runtime.coordinator, None)
-            .unwrap();
+    let mut ticket = super::reserve_config_change(
+        super::ConfigTarget::Live(&manager.lookup(root).unwrap()),
+        &runtime.coordinator,
+        None,
+    )
+    .unwrap();
     let config = smol::block_on(ticket.wait_predecessor()).unwrap();
     let stored = AppSession::load(runtime.id(), &event_loop.ctx.storage).unwrap();
     let folded = stored.latest_state().unwrap();
