@@ -658,15 +658,6 @@ impl ActorBackend for ParkedBackend {
         Box::pin(std::future::pending())
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a makima_agent::ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(std::future::pending())
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -2480,15 +2471,6 @@ impl ActorBackend for FocusedInputBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a makima_agent::ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -2513,15 +2495,6 @@ impl ActorBackend for CompactingBackend {
         _: makima_agent::WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
         Box::pin(std::future::pending())
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a makima_agent::ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

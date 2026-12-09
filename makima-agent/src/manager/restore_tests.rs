@@ -40,12 +40,11 @@ use super::{
 use crate::CompactionOutcome;
 use crate::SubmitWhen;
 use crate::{
-    ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, ControlWork, History,
-    HistorySnapshot, ModeDef, ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId,
-    WorkKind,
+    ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, History, HistorySnapshot, ModeDef,
+    ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId, WorkKind,
     actor::{
-        ActiveCancel, ActorHistory, ChildDelivery, EffectiveAgentConfig, TurnAdmissionOptions,
-        TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
+        ActiveCancel, ActorCheckpoint, ActorHistory, ChildDelivery, EffectiveAgentConfig,
+        TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
     },
     journal::{
         JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
@@ -65,7 +64,6 @@ const COMPACT_INSTRUCTIONS: &str = "keep the API notes";
 const PUBLICATION_PLUGIN: &str = "detach-publication";
 const PUBLICATION_VERSION: u32 = 2;
 const PUBLICATION_VALUE: &str = "published candidate";
-const INITIALIZATION_CONTROL: &str = "initialization-publication";
 
 #[test]
 fn agent_ref_wake_is_shared_and_submit_requires_residency() {
@@ -718,15 +716,6 @@ impl ActorBackend for GatedCleanupBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -1068,18 +1057,6 @@ impl ActorBackend for ReportObservationBackend {
         })
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            self.progress.send(None).unwrap();
-            BackendResult::ControlDone
-        })
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         _: ActorHistory<'a>,
@@ -1221,14 +1198,6 @@ fn report_arriving_during_failed_finish_with_is_observed_once_after_retry() {
         assert_eq!(manager.active_agent_count(), 0);
         manager.deliver(parent, delivery).unwrap();
         assert_checkpoint(&journal, &consumed);
-        actor
-            .push_control(
-                INITIALIZATION_CONTROL.into(),
-                INITIALIZATION_CONTROL.into(),
-                None,
-            )
-            .unwrap();
-        assert_eq!(events.recv_async().await.unwrap(), None);
         graph_quiescence_barrier(slice::from_ref(&actor))
             .await
             .unwrap();
@@ -1808,52 +1777,6 @@ enum InitializationCut {
     ShutdownWithoutDrainBudget,
 }
 
-struct InitializationBackend {
-    journal: Arc<SessionJournal>,
-    returned: Arc<AtomicBool>,
-    started: flume::Sender<(bool, bool)>,
-    stub: MockBackend,
-}
-
-impl ActorBackend for InitializationBackend {
-    fn run_turn<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        input: AgentInput,
-        kind: WorkKind,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        self.stub.run_turn(history, context, input, kind)
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        context: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            let snapshot = self.journal.checkpoint_snapshot().unwrap();
-            let published = snapshot
-                .plugin(Some(context.agent_id), PUBLICATION_PLUGIN)
-                .is_some_and(|value| value.value == Some(serde_json::json!(PUBLICATION_VALUE)));
-            self.started
-                .send((published, self.returned.load(Ordering::Acquire)))
-                .unwrap();
-            BackendResult::ControlDone
-        })
-    }
-
-    fn run_compact<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        instructions: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        self.stub.run_compact(history, context, instructions)
-    }
-}
-
 #[test_case(InitializationCut::DropWaiter; "dropped_waiter")]
 #[test_case(InitializationCut::Shutdown; "shutdown")]
 #[test_case(InitializationCut::ShutdownWithoutDrainBudget; "shutdown_zero_budget_waits_for_finishing_activation")]
@@ -1874,27 +1797,29 @@ fn finish_with_retains_claimed_publication_until_work_returns(cut: Initializatio
         let (persisted, persistence) = flume::bounded(1);
         let (release, wait) = flume::bounded(1);
         let (started, start) = flume::bounded(1);
-        let backend = InitializationBackend {
-            journal: Arc::clone(&journal),
-            returned,
-            started,
-            stub: MockBackend::STRICT,
-        };
+        let runner_journal = Arc::clone(&journal);
         let mut first = Some(Box::pin(manager.ensure_resident_with(id, |_| async move {
             let mut resident = resident();
-            resident.backend = Box::new(backend);
             resident.initialize = Some(Box::new(move |input: ResidentInitialization| {
                 Box::pin(async move {
                     let actor = input.actor.clone();
                     input
                         .finish_with(async move {
                             actor
-                                .push_control(
-                                    INITIALIZATION_CONTROL.into(),
-                                    INITIALIZATION_CONTROL.into(),
-                                    None,
-                                )
-                                .unwrap();
+                                .checkpoints()
+                                .probe(ActorCheckpoint::Drained, move || {
+                                    let published = runner_journal
+                                        .checkpoint_snapshot()
+                                        .unwrap()
+                                        .plugin(Some(id), PUBLICATION_PLUGIN)
+                                        .is_some_and(|value| {
+                                            value.value
+                                                == Some(serde_json::json!(PUBLICATION_VALUE))
+                                        });
+                                    started
+                                        .send((published, returned.load(Ordering::Acquire)))
+                                        .unwrap();
+                                });
                             let binding = work_journal.incarnation(id);
                             let token = work_journal
                                 .prepare_with(|_| publication_commit(&binding))
@@ -2384,7 +2309,7 @@ fn retirement_preserves_identity_and_releases_retention_capacity() {
 
 fn continuation_backend() -> MockBackend {
     MockBackend::STRICT
-        .with_noop_controls()
+        .with_noop_compact()
         .with_turn(|history, context, input, _| {
             Box::pin(async move {
                 assert!(input.message.is_empty());
@@ -2464,7 +2389,7 @@ fn restored_compact_runs_in_queue_order_and_settles(compact_only: bool) {
             let seen = Arc::clone(&seen);
             let journal = Arc::clone(&journal);
             MockBackend::STRICT
-                .with_noop_controls()
+                .with_noop_compact()
                 .with_turn(move |_, context, _, _| {
                     let turn = context.turn_id.unwrap();
                     seen.lock()
@@ -2700,7 +2625,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
             let tx = tx.clone();
             manager
                 .ensure_resident_with(id, |_| async {
-                    let backend = MockBackend::STRICT.with_noop_controls().with_turn(
+                    let backend = MockBackend::STRICT.with_noop_compact().with_turn(
                         move |_, context, input, _| {
                             tx.send((context.agent_id, input.preamble)).unwrap();
                             Box::pin(async move {

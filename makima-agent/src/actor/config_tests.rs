@@ -1,5 +1,6 @@
 use crate::SubmitWhen;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
@@ -1132,9 +1133,8 @@ fn empty_snapshot() -> crate::agent::TurnAdmissionSnapshot {
 
 #[test_case::test_case(false; "turn_preparation")]
 #[test_case::test_case(true; "root_preparation")]
-fn control_waits_for_earlier_preparation(root: bool) {
+fn compact_waits_for_earlier_preparation(root: bool) {
     const WORK: &str = "work";
-    const CONTROL: &str = "control";
     smol::block_on(async {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
@@ -1162,27 +1162,20 @@ fn control_waits_for_earlier_preparation(root: bool) {
                 .unwrap();
         }
         entered_rx.recv_async().await.unwrap();
-        actor
-            .push_control(CONTROL.into(), CONTROL.into(), None)
-            .unwrap();
+        actor.push_compact(1, None).unwrap();
         assert!(actor.inner.queue.is_empty());
         let snapshot = actor.snapshot();
         assert_eq!(snapshot.queue.len(), 2);
-        assert_eq!(snapshot.queue[1], QueueProjection::Control(CONTROL.into()));
-        assert_eq!(snapshot.queued, 1);
+        assert_eq!(snapshot.queue[1], QueueProjection::Compact(None));
         let (popped, release_pop) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         release_tx.send(()).unwrap();
         popped.recv_async().await.unwrap();
-        assert_eq!(
-            actor.snapshot().queue,
-            [QueueProjection::Control(CONTROL.into())]
-        );
+        assert_eq!(actor.snapshot().queue, [QueueProjection::Compact(None)]);
         release_pop.send(()).unwrap();
         until(|| !observed.runs.lock().unwrap().is_empty()).await;
-        assert!(observed.controls.lock().unwrap().is_empty());
+        assert_eq!(observed.compacts.load(Ordering::SeqCst), 0);
         backend_gate.open();
-        until(|| !observed.controls.lock().unwrap().is_empty()).await;
-        assert_eq!(observed.controls.lock().unwrap().as_slice(), [CONTROL]);
+        until(|| observed.compacts.load(Ordering::SeqCst) == 1).await;
         actor.close();
         task.await;
     });
@@ -1194,9 +1187,8 @@ fn control_waits_for_earlier_preparation(root: bool) {
 #[test_case::test_case("shutdown")]
 #[test_case::test_case("cancel_turn")]
 #[test_case::test_case("cancel_correlation")]
-fn deferred_control_queue_operations(action: &str) {
+fn deferred_compact_queue_operations(action: &str) {
     const WORK: &str = "work";
-    const CONTROL: &str = "control";
     smol::block_on(async {
         let (entered_tx, entered_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
@@ -1212,11 +1204,10 @@ fn deferred_control_queue_operations(action: &str) {
             .submit(input(WORK), None, WORK.into(), SubmitWhen::Queue.into())
             .unwrap();
         entered_rx.recv_async().await.unwrap();
-        let control = || (CONTROL.to_string(), WORK.to_string());
-        actor.push_control(control().0, control().1, None).unwrap();
+        actor.push_compact(1, None).unwrap();
         assert!(actor.inner.queue.is_empty());
         assert!(
-            matches!(&actor.pending_queue()[..], [PendingQueueEntry::Message(pending)] if pending.turn_id == ticket.turn_id())
+            matches!(&actor.pending_queue()[..], [PendingQueueEntry::Message(pending), PendingQueueEntry::Compact { .. }] if pending.turn_id == ticket.turn_id())
         );
         let stale_rx = actor
             .checkpoints()
@@ -1227,14 +1218,14 @@ fn deferred_control_queue_operations(action: &str) {
             "close" => {
                 actor.close();
                 assert_eq!(
-                    actor.push_control(control().0, control().1, None),
+                    actor.push_compact(2, None).map(drop),
                     Err(ActorError::Closed)
                 );
             }
             "shutdown" => {
                 actor.shutdown();
                 assert_eq!(
-                    actor.push_control(control().0, control().1, None),
+                    actor.push_compact(2, None).map(drop),
                     Err(ActorError::Shutdown)
                 );
             }
@@ -1246,10 +1237,9 @@ fn deferred_control_queue_operations(action: &str) {
         release_tx.send(()).unwrap();
         stale_rx.recv_async().await.unwrap();
         if matches!(action, "cancel_turn" | "cancel_correlation") {
-            until(|| !observed.controls.lock().unwrap().is_empty()).await;
-            assert_eq!(observed.controls.lock().unwrap().as_slice(), [CONTROL]);
+            until(|| observed.compacts.load(Ordering::SeqCst) == 1).await;
         } else {
-            assert!(observed.controls.lock().unwrap().is_empty());
+            assert_eq!(observed.compacts.load(Ordering::SeqCst), 0);
         }
         assert!(actor.snapshot().queue.is_empty());
         assert!(observed.runs.lock().unwrap().is_empty());

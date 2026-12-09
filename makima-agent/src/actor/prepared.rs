@@ -904,7 +904,7 @@ impl PreparedOperation {
                     input: Box::new(turn.input),
                     event_sender: turn.event_sender,
                     correlation: turn.correlation,
-                    ticket: ticket.clone(),
+                    ticket: Box::new(ticket.clone()),
                     policy_constraint: None,
                     identity: ActorWorkIdentity::new(
                         inner.agent_id,

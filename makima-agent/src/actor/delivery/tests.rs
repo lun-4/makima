@@ -11,8 +11,8 @@ use super::{
     ChildDelivery, DeliveryRejection, DeliveryStatus, MAX_PENDING_DELIVERIES, admit_delivery,
 };
 use crate::actor::{
-    ActorBackend, ActorEvent, ActorHistory, BackendResult, ControlWork, TurnContext,
-    TurnProvenance, TurnResult, WorkKind,
+    ActorBackend, ActorEvent, ActorHistory, BackendResult, TurnContext, TurnProvenance, TurnResult,
+    WorkKind,
 };
 use crate::test_util::{HANG_GUARD, MockBackend, poll_until};
 use crate::{
@@ -914,15 +914,6 @@ fn unrelated_plugin_turn_completes_with_restored_held_reports() {
                     crate::DoneReason::EndTurn,
                 ))
             })
-        }
-
-        fn run_control<'a>(
-            &'a mut self,
-            _: ActorHistory<'a>,
-            _: TurnContext,
-            _: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { unreachable!("plugin turn must not run control work") })
         }
 
         fn run_compact<'a>(

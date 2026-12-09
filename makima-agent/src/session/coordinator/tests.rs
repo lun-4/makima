@@ -1,7 +1,6 @@
 use super::*;
 use crate::actor::{
-    ActorBackend, ActorHistory, AdmissionPreparation, AgentContextSnapshot, BackendResult,
-    ControlWork, WorkKind,
+    ActorBackend, ActorHistory, AdmissionPreparation, AgentContextSnapshot, BackendResult, WorkKind,
 };
 use crate::agent::{PromptSlotSource, TurnSetup};
 use crate::context::root_context;
@@ -128,15 +127,6 @@ impl ActorBackend for ContextBackend {
         _: TurnContext,
         _: AgentInput,
         _: WorkKind,
-    ) -> BoxFuture<'a, BackendResult> {
-        Box::pin(async { unreachable!() })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
     ) -> BoxFuture<'a, BackendResult> {
         Box::pin(async { unreachable!() })
     }

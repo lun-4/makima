@@ -485,7 +485,7 @@ mod tests {
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
         ActorBackend, AgentInput, AgentManagerHandle, BackendResult, CompactionOutcome,
-        ControlWork, TurnContext, WorkKind,
+        TurnContext, WorkKind,
     };
     use makima_commands::{
         ArgumentKind, CommandArguments, CommandBehavior, CommandDocs, CommandError, CommandFuture,
@@ -667,15 +667,6 @@ mod tests {
             _: WorkKind,
         ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
             Box::pin(std::future::pending())
-        }
-
-        fn run_control<'a>(
-            &'a mut self,
-            _: ActorHistory<'a>,
-            _: TurnContext,
-            _: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::ControlDone })
         }
 
         fn run_compact<'a>(

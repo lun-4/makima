@@ -1,6 +1,5 @@
 //! Backend trait and the dependency-neutral work shapes the scheduler moves.
 
-use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -137,7 +136,6 @@ impl ManagedTurnAdmission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkKind {
     Turn,
-    Control,
     Compact,
 }
 
@@ -180,8 +178,7 @@ pub struct TurnContext {
 /// variant that represents an admitted turn's real outcome; it is delivered
 /// exactly once to the admission's sink and never again. `SetupFailed`
 /// reports a turn that could not even start and is synthesized into exactly
-/// one `TurnOutcome::Failed` by the actor. Control and compact variants
-/// belong to no turn.
+/// one `TurnOutcome::Failed` by the actor. `Compacted` belongs to no turn.
 #[derive(Debug)]
 pub enum BackendResult {
     /// The backend entered the run and produced a real outcome.
@@ -190,8 +187,6 @@ pub enum BackendResult {
     /// `TurnOutcome::Failed` for the admission, carrying the backend's
     /// failure when it has a specific one, and delivers it once.
     SetupFailed(Option<TurnFailure>),
-    ControlDone,
-    ControlFailed,
     /// A standalone compaction ended. The runner settles it, reporting on
     /// the sender when the backend has one.
     Compacted(CompactionReport, Option<crate::EventSender>),
@@ -203,17 +198,6 @@ impl BackendResult {
     pub fn compacted(outcome: crate::agent::compaction::CompactionOutcome) -> Self {
         Self::Compacted(CompactionReport::unrun(outcome), None)
     }
-}
-
-/// A standalone control operation. Carries the actor admission that identified
-/// it so its events settle under the same identity.
-#[derive(Debug, Clone)]
-pub struct ControlWork {
-    pub name: String,
-    pub correlation: String,
-    pub work: ActorWorkIdentity,
-    /// Host data for the backend; dropped with the work if it never runs.
-    pub payload: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// A turn admitted by the host. Holds the agent input plus the admission's
@@ -351,15 +335,6 @@ pub trait ActorBackend: Send {
         context: TurnContext,
         input: crate::AgentInput,
         work: WorkKind,
-    ) -> std::pin::Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>>;
-
-    /// Executes a standalone control operation. Never carries a [`TurnId`]
-    /// and must not produce a [`TurnOutcome`].
-    fn run_control<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        control: &'a ControlWork,
     ) -> std::pin::Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>>;
 
     /// Executes a compact operation. No [`TurnId`], no outcome.

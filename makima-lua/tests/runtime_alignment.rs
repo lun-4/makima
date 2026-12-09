@@ -12,8 +12,8 @@ use std::{
 use makima_agent::CompactionOutcome;
 use makima_agent::{
     ActorBackend, AgentContextSnapshot, AgentInput, AgentManagerHandle, AgentMode, BackendResult,
-    ConfigChange, ConfigPatch, ControlWork, DoneReason, RunSettings, ToolOutput, TurnContext,
-    TurnOutcome, WorkKind,
+    ConfigChange, ConfigPatch, DoneReason, RunSettings, ToolOutput, TurnContext, TurnOutcome,
+    WorkKind,
     actor::{
         ActorEvent, ActorHistory, DeliveryStatus, EffectiveAgentConfig, graph_quiescence_barrier,
     },
@@ -1139,15 +1139,6 @@ impl ActorBackend for ManagedDriver {
                 DoneReason::EndTurn,
             ))
         })
-    }
-
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async { BackendResult::ControlDone })
     }
 
     fn run_compact<'a>(

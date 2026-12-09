@@ -4,9 +4,8 @@ use super::{
 use crate::CompactionOutcome;
 use crate::test_util::HANG_GUARD;
 use crate::{
-    ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, ControlWork,
-    DoneReason, History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId,
-    TurnOutcome, WorkKind,
+    ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
+    History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActorHistory, ChildDelivery, EffectiveAgentConfig, MAX_DELIVERY_PREVIEW_BYTES,
         MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
@@ -62,7 +61,6 @@ type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 enum Progress {
     Turn(TurnId),
     Compacted,
-    Controlled,
     Dropped,
 }
 struct ReportBackend {
@@ -128,17 +126,6 @@ impl ActorBackend for ReportBackend {
                 0,
                 DoneReason::EndTurn,
             ))
-        })
-    }
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            self.progress.send(Progress::Controlled).unwrap();
-            BackendResult::ControlDone
         })
     }
     fn run_compact<'a>(
@@ -447,11 +434,9 @@ async fn scenario(resident: bool, withdraw: bool) {
         let (actor, start) = activate(&manager, parent, &executions, &progress, None).await;
         manager.deliver(parent, Arc::clone(&delivery)).unwrap();
         assert!(actor.inner.state.lock().unwrap().deliveries.is_empty());
+        let drained = actor.next_drain();
         start.send(()).unwrap();
-        actor
-            .push_control(SUMMARY.into(), SUMMARY.into(), None)
-            .unwrap();
-        assert_eq!(events.recv_async().await.unwrap(), Progress::Controlled);
+        drained.recv_async().await.unwrap();
         manager.wait_settled().await;
         if compact {
             let epoch = journal.snapshot().histories[&parent].epoch;
@@ -574,12 +559,10 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
                 let (progress, events) = flume::unbounded();
                 let (actor, start) =
                     activate(&manager, parent, &executions, &progress, failure).await;
+                let drained = actor.next_drain();
                 start.send(()).unwrap();
                 if consumed {
-                    actor
-                        .push_control(REPORT.into(), REPORT.into(), None)
-                        .unwrap();
-                    assert_eq!(events.recv_async().await.unwrap(), Progress::Controlled);
+                    drained.recv_async().await.unwrap();
                 } else {
                     wait_for_report(&journal, parent, &events).await;
                 }

@@ -7,7 +7,7 @@ use super::limits::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS};
 use super::queue::QueueProjection;
 use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
-use super::types::{ActorLifecycle, ActorStatus, ControlWork, EffectiveAgentConfig};
+use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
 use super::{
     ActorEvent, ActorInner, ActorWork, AdmissionPolicyConstraint, ConfigFollower,
     ExtractedCompaction, ProcessingWork, SubmissionPresentation, correlation_run_id, delivery,
@@ -100,16 +100,12 @@ pub(crate) struct ActorState {
 
 pub(super) enum ActorOperation {
     Prepared(Box<prepared::PreparedOperation>),
-    Control {
-        id: u64,
-        control: ControlWork,
-    },
     Turn {
         id: u64,
         input: Box<AgentInput>,
         event_sender: Option<EventSender>,
         correlation: String,
-        ticket: TurnTicket,
+        ticket: Box<TurnTicket>,
         policy_constraint: Option<AdmissionPolicyConstraint>,
         identity: ActorWorkIdentity,
     },
@@ -133,9 +129,7 @@ impl ActorOperation {
     pub(super) fn id(&self) -> u64 {
         match self {
             Self::Prepared(pending) => pending.id,
-            Self::Turn { id: after, .. }
-            | Self::Control { id: after, .. }
-            | Self::Compact { id: after, .. } => *after,
+            Self::Turn { id: after, .. } | Self::Compact { id: after, .. } => *after,
         }
     }
 
@@ -145,7 +139,6 @@ impl ActorOperation {
                 .turn
                 .as_ref()
                 .map(|turn| QueueProjection::Turn(turn.correlation.clone())),
-            Self::Control { control, .. } => Some(QueueProjection::Control(control.name.clone())),
             Self::Turn { correlation, .. } => Some(QueueProjection::Turn(correlation.clone())),
             Self::Compact { instructions, .. } => {
                 Some(QueueProjection::Compact(instructions.clone()))
@@ -460,7 +453,6 @@ impl ActorState {
             // pushes into that run.
             ActorWork::Compact { .. } | ActorWork::HistoryEdit(_) => return,
             ActorWork::Turn(admission) => &admission.correlation,
-            ActorWork::Control(control) => &control.correlation,
         };
         if correlation_run_id(correlation).is_none() {
             return;

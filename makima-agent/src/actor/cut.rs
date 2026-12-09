@@ -405,7 +405,6 @@ impl AgentActorHandle {
         let mut remaining = VecDeque::new();
         while let Some(admission) = state.operations.pop_front() {
             let matches = match &admission {
-                ActorOperation::Control { .. } => false,
                 ActorOperation::Prepared(pending) => pending
                     .turn
                     .as_ref()

@@ -649,15 +649,6 @@ impl ActorBackend for MissingPolicyBackend {
         self.0.run_turn(history, context, input, work)
     }
 
-    fn run_control<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        control: &'a makima_agent::ControlWork,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
-        self.0.run_control(history, context, control)
-    }
-
     fn run_compact<'a>(
         &'a mut self,
         history: ActorHistory<'a>,

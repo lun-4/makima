@@ -15,11 +15,11 @@ pub mod modes;
 pub use actor::{
     ActorBackend, ActorError, ActorEvent, ActorLifecycle, ActorSnapshot, ActorStatus, ActorWork,
     AgentActorHandle, AgentContextSnapshot, BackendResult, CompactionHandle, CompactionStatus,
-    CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch, ControlWork, EffectiveAgentConfig,
-    HistoryChange, InterruptQueue, PendingQueueEntry, PendingSubmission, QueueProjection,
-    SubmissionId, SubmissionPresentation, SubmitWhen, TranscriptRequest, TranscriptSnapshot,
-    TurnAdmission, TurnAdmissionOptions, TurnContext, TurnOrigin, TurnOutput, TurnProvenance,
-    TurnResult, TurnTicket, WorkKind,
+    CompletionPolicy, ConfigChange, ConfigCommit, ConfigPatch, EffectiveAgentConfig, HistoryChange,
+    InterruptQueue, PendingQueueEntry, PendingSubmission, QueueProjection, SubmissionId,
+    SubmissionPresentation, SubmitWhen, TranscriptRequest, TranscriptSnapshot, TurnAdmission,
+    TurnAdmissionOptions, TurnContext, TurnOrigin, TurnOutput, TurnProvenance, TurnResult,
+    TurnTicket, WorkKind,
 };
 pub use agent::compaction::CompactionOutcome;
 pub use agent::{

@@ -353,8 +353,7 @@ mod tests {
     use makima_agent::CompactionOutcome;
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
-        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, ControlWork, TurnContext,
-        WorkKind,
+        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, TurnContext, WorkKind,
     };
     use makima_lua::orchestration;
     use std::{future::Future, pin::Pin, time::Duration};
@@ -376,15 +375,6 @@ mod tests {
             _: WorkKind,
         ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
             Box::pin(std::future::pending())
-        }
-
-        fn run_control<'a>(
-            &'a mut self,
-            _: ActorHistory<'a>,
-            _: TurnContext,
-            _: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::ControlDone })
         }
 
         fn run_compact<'a>(

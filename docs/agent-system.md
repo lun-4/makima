@@ -165,7 +165,7 @@ TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, a
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 
-`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Controls and compact requests use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
+`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns. `AgentRef::ask_isolated` takes a history snapshot and runs outside the queue, even during an active turn. It does not change conversation history.
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 
@@ -173,10 +173,9 @@ If the profile enables input hold and user input is pending after a failed turn 
 
 ### Backend contract
 
-`ActorBackend` has three methods:
+`ActorBackend` has two methods:
 
 - `run_turn`: execute an admitted turn against actor-owned history.
-- `run_control`: execute a standalone control with no turn identity.
 - `run_compact`: compact history with no turn identity.
 
 A turn backend returns `BackendResult::EnteredRun(outcome)` only after `Agent::run` has already attempted terminal event delivery. The actor retains that outcome but must not emit it again. A failed terminal journal flush turns that outcome into a failure that keeps the turn's usage and cost. If setup fails before entering `Agent::run`, the backend reports `SetupFailed`, optionally with its specific failure; the actor synthesizes and delivers the sole failed outcome, and the turn has no history.

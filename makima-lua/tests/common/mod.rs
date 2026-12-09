@@ -302,7 +302,7 @@ pub fn effective_config(ctx: &ToolContext) -> EffectiveAgentConfig {
 /// A root whose turns never finish.
 pub fn idle_root() -> MockBackend {
     MockBackend::STRICT
-        .with_noop_controls()
+        .with_noop_compact()
         .with_turn(|_, _, _, _| Box::pin(std::future::pending()))
 }
 
@@ -819,7 +819,7 @@ pub fn bind_parked_root(
             manager.create_root_with_config(Some(config), Vec::new(), None, |_| {
                 let backend =
                     MockBackend::STRICT
-                        .with_noop_controls()
+                        .with_noop_compact()
                         .with_turn(move |_, ctx, _, _| {
                             let turn_tx = turn_tx.clone();
                             let cancel = cancel.clone();
