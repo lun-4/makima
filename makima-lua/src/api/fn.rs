@@ -16,6 +16,7 @@ use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 
 use crate::api::env::resolved_shell;
 use crate::api::fs::expand_tilde;
+use crate::api::registry::release_keys;
 use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
@@ -355,7 +356,7 @@ impl JobStore {
                 .into_iter()
                 .flatten()
             {
-                lua.remove_registry_value(key).ok();
+                release_keys(lua, [key]);
             }
         }
     }

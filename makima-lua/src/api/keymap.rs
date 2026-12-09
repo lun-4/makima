@@ -412,7 +412,7 @@ fn set(
                 .1;
             if let Some(old_key) = old {
                 tracing::warn!(key = %lhs, plugin = %plugin, "keymap shadowed by plugin");
-                let _ = lua.remove_registry_value(old_key);
+                release_keys(lua, [old_key]);
             }
             publish_keymap_snapshot(lua);
         }
@@ -452,7 +452,7 @@ fn del(
                 .and_then(|mut store| store.del(key, modifiers))
         };
         if let Some(old_key) = old {
-            let _ = lua.remove_registry_value(old_key);
+            release_keys(lua, [old_key]);
         }
         if !loading(lua, &plugin) {
             publish_keymap_snapshot(lua);

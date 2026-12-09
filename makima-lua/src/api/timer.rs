@@ -303,7 +303,7 @@ fn del(
             .and_then(|mut store| store.del(id))
     };
     if let Some(key) = key {
-        lua.remove_registry_value(key).ok();
+        release_keys(lua, [key]);
     }
     Ok(())
 }

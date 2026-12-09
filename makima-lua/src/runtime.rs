@@ -775,7 +775,7 @@ impl TaskCell {
     /// the only thing that unpins their closures and captures.
     fn clear_cancel_hooks(&mut self, lua: &Lua) {
         for key in self.cancel_hooks.drain(..) {
-            lua.remove_registry_value(key).ok();
+            release_keys(lua, [key]);
         }
     }
 }
@@ -835,7 +835,7 @@ fn fire_cancel_hooks(lua: &Lua, handle: &TaskHandle, reason: KillReason) {
         {
             tracing::warn!(error = %strip_traceback(&e), "cancel hook failed");
         }
-        lua.remove_registry_value(key).ok();
+        release_keys(lua, [key]);
     }
 }
 
@@ -1646,7 +1646,7 @@ fn spawn_deferred_callback(
             queue.forget(&cb.cancel);
         }
         if cb.cancel.load(Ordering::Acquire) {
-            let _ = lua.remove_registry_value(cb.func);
+            release_keys(&lua, [cb.func]);
             return;
         }
         let run = async {
@@ -1657,7 +1657,7 @@ fn spawn_deferred_callback(
         if let Err(e) = run_detached(&lua, run).await {
             tracing::warn!(plugin = %cb.plugin, error = %strip_traceback(&e), "defer_fn callback failed");
         }
-        let _ = lua.remove_registry_value(cb.func);
+        release_keys(&lua, [cb.func]);
     })
     .detach();
 }
@@ -1760,7 +1760,7 @@ fn spawn_async_task(
             tool_id = task.live_ctx.as_ref().map(|l| l.tool_use_id.as_str()),
             "async.run: cancelled before spawn"
         );
-        lua.remove_registry_value(task.work_fn).ok();
+        release_keys(lua, [task.work_fn]);
         return;
     }
 
@@ -1839,7 +1839,7 @@ fn spawn_async_task(
         }
 
         drop(scope);
-        lua.remove_registry_value(task.work_fn).ok();
+        release_keys(&lua, [task.work_fn]);
     })
     .detach();
 }

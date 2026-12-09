@@ -124,7 +124,7 @@ impl ClickRegions {
             }
         };
         if let Some(old) = self.keys.remove(&id) {
-            let _ = lua.remove_registry_value(old);
+            release_keys(lua, [old]);
         }
         let key = lua.create_registry_value(func)?;
         self.keys.insert(id, key);

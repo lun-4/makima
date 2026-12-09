@@ -3,6 +3,7 @@ use super::{
     RESTORE_SPAWN_ROUNDS, TaskCell, TaskScope, compute_header, covered, lock_cell,
     resolve_root_buf, run_work_fn,
 };
+use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
@@ -240,7 +241,7 @@ pub(super) async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
                     tracing::debug!(error = %e, "restore inline async task failed");
                 }
             }
-            lua.remove_registry_value(task.work_fn).ok();
+            release_keys(lua, [task.work_fn]);
         }
     }
 }
