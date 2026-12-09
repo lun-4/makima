@@ -5,19 +5,27 @@ use makima_lua::{
     ProviderUsageAck, ProviderUsageInvalidation, ProviderUsageLimit, ProviderUsageReply,
     ProviderUsageSnapshot, ProviderUsageWindow,
 };
+use makima_providers::Model;
 use makima_providers::provider::Provider;
 
 use crate::provider_usage::{
-    ProviderIdentity, ProviderUsageFetch, ProviderUsageFetchResult, ProviderUsageInput,
-    ProviderUsageOutput, ProviderUsageResolution,
+    ProviderIdentity, ProviderUsageFetch, ProviderUsageFetchId, ProviderUsageFetchResult,
+    ProviderUsageInput, ProviderUsageOutput, ProviderUsageRequestKind, ProviderUsageResolution,
 };
 
-use super::{
-    EventLoop, InternalEvent, PROVIDER_USAGE_CHANGED_ERR, PROVIDER_USAGE_SHUTDOWN_ERR,
-    UNKNOWN_PROVIDER,
-};
+use super::{EventLoop, InternalEvent};
 
-pub(super) fn provider_usage_limit(limit: makima_providers::UsageLimit) -> ProviderUsageLimit {
+const PROVIDER_USAGE_CHANGED_ERR: &str = "provider changed while fetching usage";
+const PROVIDER_USAGE_SHUTDOWN_ERR: &str = "UI shut down while fetching usage";
+const UNKNOWN_PROVIDER: &str = "Unknown";
+const STATUS_LOADING: &str = "loading";
+const STATUS_READY: &str = "ready";
+const STATUS_UNSUPPORTED: &str = "unsupported";
+const STATUS_ERROR: &str = "error";
+
+type UsageWaiter = flume::Sender<ProviderUsageReply>;
+
+fn provider_usage_limit(limit: makima_providers::UsageLimit) -> ProviderUsageLimit {
     ProviderUsageLimit {
         window: match limit.kind {
             makima_providers::UsageWindow::Hours(value) => ProviderUsageWindow::Hours { value },
@@ -37,41 +45,57 @@ pub(super) fn provider_usage_limit(limit: makima_providers::UsageLimit) -> Provi
     }
 }
 
+fn provider_id(model: &Model, identity: ProviderIdentity) -> String {
+    format!(
+        "{}:{}:{}",
+        model.provider, identity.instance.0, identity.auth.0
+    )
+}
+
+/// What a fetch result shows: its status, limits, plan and error.
+type UsageReport = (
+    &'static str,
+    Vec<ProviderUsageLimit>,
+    Option<String>,
+    Option<String>,
+);
+
+fn usage_report(result: ProviderUsageFetchResult) -> UsageReport {
+    match result {
+        ProviderUsageFetchResult::Ready(usage) => (
+            STATUS_READY,
+            usage.limits.into_iter().map(provider_usage_limit).collect(),
+            usage.plan,
+            None,
+        ),
+        ProviderUsageFetchResult::Unsupported => (STATUS_UNSUPPORTED, Vec::new(), None, None),
+        ProviderUsageFetchResult::Error(message) => (STATUS_ERROR, Vec::new(), None, Some(message)),
+    }
+}
+
 impl EventLoop<'_> {
+    /// Usage belongs to the focused tab's provider: a change there reloads it
+    /// and holds status content back until plugins have caught up.
     pub(super) fn handle_provider_change(&mut self) {
         self.ctx.model_capabilities.clear();
         let provider = self.focused_model_slot().load().provider.identity();
-        for runtime in &self.sessions {
-            runtime
-                .app
-                .suppress_status_content
-                .store(true, Ordering::Release);
-        }
-        let outputs = self
-            .provider_usage
-            .handle(ProviderUsageInput::Transition { provider });
-        self.handle_provider_usage_outputs(outputs);
+        self.suppress_status_content(true);
+        self.drive_provider_usage(ProviderUsageInput::Transition { provider });
         self.next_status_invalidation = self.next_status_invalidation.wrapping_add(1);
         let invalidation = ProviderUsageInvalidation(self.next_status_invalidation);
         self.pending_status_invalidation = Some(invalidation);
-        if !self
-            .ctx
-            .lua_event_handle
-            .provider_usage_changed(self.provider_usage_loading_snapshot(), Some(invalidation))
-        {
+        if !self.ctx.lua_event_handle.provider_usage_changed(
+            self.usage_snapshot((STATUS_LOADING, Vec::new(), None, None)),
+            Some(invalidation),
+        ) {
             self.pending_status_invalidation = None;
-            for runtime in &self.sessions {
-                runtime
-                    .app
-                    .suppress_status_content
-                    .store(false, Ordering::Release);
-            }
+            self.suppress_status_content(false);
         }
         let current = self.focused_model_slot().load();
         self.ctx.lua_event_handle.fire_autocmd(
             "ProviderChanged",
             serde_json::json!({
-                "provider_id": format!("{}:{}:{}", current.model.provider, provider.instance.0, provider.auth.0),
+                "provider_id": provider_id(&current.model, provider),
                 "provider": self.provider_display_name(&current.model.provider),
                 "model": current.model.id,
             }),
@@ -98,70 +122,60 @@ impl EventLoop<'_> {
             return;
         }
         self.pending_status_invalidation = None;
+        self.suppress_status_content(false);
+    }
+
+    pub(super) fn suppress_status_content(&self, suppress: bool) {
         for runtime in &self.sessions {
             runtime
                 .app
                 .suppress_status_content
-                .store(false, Ordering::Release);
+                .store(suppress, Ordering::Release);
         }
     }
 
-    pub(super) fn handle_provider_usage_outputs(
+    pub(super) fn request_provider_usage(&mut self, force: bool, waiter: UsageWaiter) {
+        let provider = self.focused_model_slot().load().provider.identity();
+        self.drive_provider_usage(ProviderUsageInput::Transition { provider });
+        let kind = if force {
+            ProviderUsageRequestKind::Forced
+        } else {
+            ProviderUsageRequestKind::Ordinary
+        };
+        self.drive_provider_usage(ProviderUsageInput::Request {
+            provider,
+            kind,
+            waiter,
+        });
+    }
+
+    pub(super) fn complete_provider_usage_fetch(
         &mut self,
-        outputs: Vec<ProviderUsageOutput<flume::Sender<ProviderUsageReply>>>,
+        fetch_id: ProviderUsageFetchId,
+        provider: ProviderIdentity,
+        result: ProviderUsageFetchResult,
     ) {
-        for output in outputs {
+        let current = self.focused_model_slot().load().provider.identity();
+        if provider != current {
+            self.drive_provider_usage(ProviderUsageInput::Transition { provider: current });
+        }
+        self.drive_provider_usage(ProviderUsageInput::Completed {
+            fetch_id,
+            provider,
+            result,
+        });
+    }
+
+    /// Feeds {input} to the usage coordinator and carries out what it asks.
+    pub(super) fn drive_provider_usage(&mut self, input: ProviderUsageInput<UsageWaiter>) {
+        for output in self.provider_usage.handle(input) {
             match output {
                 ProviderUsageOutput::StartFetch(fetch) => self.start_provider_usage_fetch(fetch),
                 ProviderUsageOutput::Resolve {
                     waiters,
                     resolution,
                 } => {
-                    let reply = match resolution {
-                        ProviderUsageResolution::CompletedWithIdentity { provider, result } => {
-                            let Some(snapshot) = self.provider_usage_snapshot(provider, result)
-                            else {
-                                for waiter in waiters {
-                                    let _ = waiter.send(Err(PROVIDER_USAGE_CHANGED_ERR.to_owned()));
-                                }
-                                continue;
-                            };
-                            if self
-                                .ctx
-                                .lua_event_handle
-                                .provider_usage_changed(snapshot.clone(), None)
-                            {
-                                Ok(snapshot)
-                            } else {
-                                Err(PROVIDER_USAGE_SHUTDOWN_ERR.to_owned())
-                            }
-                        }
-                        ProviderUsageResolution::Completed(result) => {
-                            let provider = *self.provider_usage.provider();
-                            let Some(snapshot) = self.provider_usage_snapshot(provider, result)
-                            else {
-                                for waiter in waiters {
-                                    let _ = waiter.send(Err(PROVIDER_USAGE_CHANGED_ERR.to_owned()));
-                                }
-                                continue;
-                            };
-                            if self
-                                .ctx
-                                .lua_event_handle
-                                .provider_usage_changed(snapshot.clone(), None)
-                            {
-                                Ok(snapshot)
-                            } else {
-                                Err(PROVIDER_USAGE_SHUTDOWN_ERR.to_owned())
-                            }
-                        }
-                        ProviderUsageResolution::ProviderChanged { .. } => {
-                            Err(PROVIDER_USAGE_CHANGED_ERR.to_owned())
-                        }
-                        ProviderUsageResolution::Shutdown => {
-                            Err(PROVIDER_USAGE_SHUTDOWN_ERR.to_owned())
-                        }
-                    };
+                    let reply = self.resolve_provider_usage(resolution);
                     for waiter in waiters {
                         let _ = waiter.send(reply.clone());
                     }
@@ -170,7 +184,35 @@ impl EventLoop<'_> {
         }
     }
 
-    pub(super) fn start_provider_usage_fetch(&self, fetch: ProviderUsageFetch) {
+    fn resolve_provider_usage(&self, resolution: ProviderUsageResolution) -> ProviderUsageReply {
+        let (provider, result) = match resolution {
+            ProviderUsageResolution::CompletedWithIdentity { provider, result } => {
+                (provider, result)
+            }
+            ProviderUsageResolution::Completed(result) => (*self.provider_usage.provider(), result),
+            ProviderUsageResolution::ProviderChanged { .. } => {
+                return Err(PROVIDER_USAGE_CHANGED_ERR.to_owned());
+            }
+            ProviderUsageResolution::Shutdown => {
+                return Err(PROVIDER_USAGE_SHUTDOWN_ERR.to_owned());
+            }
+        };
+        if self.focused_model_slot().load().provider.identity() != provider {
+            return Err(PROVIDER_USAGE_CHANGED_ERR.to_owned());
+        }
+        let snapshot = self.usage_snapshot(usage_report(result));
+        if self
+            .ctx
+            .lua_event_handle
+            .provider_usage_changed(snapshot.clone(), None)
+        {
+            Ok(snapshot)
+        } else {
+            Err(PROVIDER_USAGE_SHUTDOWN_ERR.to_owned())
+        }
+    }
+
+    fn start_provider_usage_fetch(&self, fetch: ProviderUsageFetch) {
         let current = self.focused_model_slot().load();
         if current.provider.identity() != fetch.provider {
             let _ = self.internal_tx.send(InternalEvent::ProviderUsageFetched {
@@ -182,9 +224,10 @@ impl EventLoop<'_> {
         }
         let provider = Arc::clone(&current.provider);
         drop(current);
-        self.ctx
-            .lua_event_handle
-            .provider_usage_changed(self.provider_usage_loading_snapshot(), None);
+        self.ctx.lua_event_handle.provider_usage_changed(
+            self.usage_snapshot((STATUS_LOADING, Vec::new(), None, None)),
+            None,
+        );
         let internal_tx = self.internal_tx.clone();
         smol::spawn(async move {
             let result = match provider.fetch_usage().await {
@@ -201,65 +244,24 @@ impl EventLoop<'_> {
         .detach();
     }
 
-    pub(super) fn provider_display_name(&self, provider: &str) -> String {
+    fn provider_display_name(&self, provider: &str) -> String {
         self.ctx
             .providers
             .display_name(provider)
             .map_or_else(|| UNKNOWN_PROVIDER.into(), |name| name.to_string())
     }
 
-    pub(super) fn provider_usage_loading_snapshot(&self) -> ProviderUsageSnapshot {
+    /// {report} for the focused tab's provider and model.
+    fn usage_snapshot(&self, (status, limits, plan, error): UsageReport) -> ProviderUsageSnapshot {
         let current = self.focused_model_slot().load();
         ProviderUsageSnapshot {
-            provider_id: format!(
-                "{}:{}:{}",
-                current.model.provider,
-                current.provider.identity().instance.0,
-                current.provider.identity().auth.0
-            ),
+            provider_id: provider_id(&current.model, current.provider.identity()),
             provider: self.provider_display_name(&current.model.provider),
             model: current.model.id.clone(),
-            status: "loading".into(),
-            limits: Vec::new(),
-            plan: None,
-            error: None,
-        }
-    }
-
-    pub(super) fn provider_usage_snapshot(
-        &self,
-        provider: ProviderIdentity,
-        result: ProviderUsageFetchResult,
-    ) -> Option<ProviderUsageSnapshot> {
-        let current = self.focused_model_slot().load();
-        if current.provider.identity() != provider {
-            return None;
-        }
-        let (status, limits, plan, error) = match result {
-            ProviderUsageFetchResult::Ready(usage) => (
-                "ready".into(),
-                usage.limits.into_iter().map(provider_usage_limit).collect(),
-                usage.plan,
-                None,
-            ),
-            ProviderUsageFetchResult::Unsupported => ("unsupported".into(), Vec::new(), None, None),
-            ProviderUsageFetchResult::Error(message) => {
-                ("error".into(), Vec::new(), None, Some(message))
-            }
-        };
-        Some(ProviderUsageSnapshot {
-            provider_id: format!(
-                "{}:{}:{}",
-                current.model.provider,
-                current.provider.identity().instance.0,
-                current.provider.identity().auth.0
-            ),
-            provider: self.provider_display_name(&current.model.provider),
-            model: current.model.id.clone(),
-            status,
+            status: status.into(),
             limits,
             plan,
             error,
-        })
+        }
     }
 }

@@ -116,14 +116,11 @@ const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
 const REWIND_UNCERTAIN: &str = "Rewind applied, but durability is uncertain";
 const CONFIG_EXPIRED_ERR: &str = "configuration preparation expired";
 const UNSUPPORTED_AGENT_OPTION_PREFIX: &str = "unsupported agent option";
-const PROVIDER_USAGE_CHANGED_ERR: &str = "provider changed while fetching usage";
-const PROVIDER_USAGE_SHUTDOWN_ERR: &str = "UI shut down while fetching usage";
 const NOT_LIVE_ERR: &str = "session not live";
 const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 const STARTUP_FALLBACK_NOT_ADOPTED: &str =
     "startup model fallback did not replace the pending provider";
-const UNKNOWN_PROVIDER: &str = "Unknown";
 #[cfg(test)]
 const RECOVERY_ACTIVATION_FAILED: &str = "recovery activation failed";
 const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
@@ -783,21 +780,7 @@ impl<'t> EventLoop<'t> {
                 fetch_id,
                 provider,
                 result,
-            } => {
-                let current = self.focused_model_slot().load().provider.identity();
-                if provider != current {
-                    let outputs = self
-                        .provider_usage
-                        .handle(ProviderUsageInput::Transition { provider: current });
-                    self.handle_provider_usage_outputs(outputs);
-                }
-                let outputs = self.provider_usage.handle(ProviderUsageInput::Completed {
-                    fetch_id,
-                    provider,
-                    result,
-                });
-                self.handle_provider_usage_outputs(outputs);
-            }
+            } => self.complete_provider_usage_fetch(fetch_id, provider, result),
             InternalEvent::SessionHeartbeat(runtime_generation) => {
                 let Some(idx) = self
                     .sessions
@@ -997,8 +980,7 @@ impl<'t> EventLoop<'t> {
     fn shutdown(mut self) -> ShutdownReport {
         self.startup_prepares.clear();
         self.model_discovery = Discovery::idle();
-        let outputs = self.provider_usage.handle(ProviderUsageInput::Shutdown);
-        self.handle_provider_usage_outputs(outputs);
+        self.drive_provider_usage(ProviderUsageInput::Shutdown);
         let started = Instant::now();
         let mut phase_start = started;
         let mut lap = || {

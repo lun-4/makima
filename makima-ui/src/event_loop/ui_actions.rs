@@ -5,7 +5,6 @@ use makima_lua::ui_sink::UiSink;
 
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::ExitRequest;
-use crate::provider_usage::{ProviderUsageInput, ProviderUsageRequestKind};
 
 use crate::terminal;
 
@@ -116,22 +115,7 @@ impl UiSink for EventLoop<'_> {
                 self.handle_provider_usage_ack(ack);
             }
             UiAction::UsageFetch { force, reply_tx } => {
-                let provider = self.focused_model_slot().load().provider.identity();
-                let outputs = self
-                    .provider_usage
-                    .handle(ProviderUsageInput::Transition { provider });
-                self.handle_provider_usage_outputs(outputs);
-                let kind = if force {
-                    ProviderUsageRequestKind::Forced
-                } else {
-                    ProviderUsageRequestKind::Ordinary
-                };
-                let outputs = self.provider_usage.handle(ProviderUsageInput::Request {
-                    provider,
-                    kind,
-                    waiter: reply_tx,
-                });
-                self.handle_provider_usage_outputs(outputs);
+                self.request_provider_usage(force, reply_tx);
             }
             UiAction::WinSaveView { reply_tx } => {
                 let _ = reply_tx.send(self.focused_app().win_view());
