@@ -13,13 +13,11 @@ use crate::{
     tools::offload::OffloadStore,
 };
 use futures_lite::future::or;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::{Message, Model, provider::unconfigured};
 use makima_storage::{
-    id::{MakimaId, SessionRef},
-    session_state::{
-        MAX_INLINE_TURN_RESULT_BYTES, StateChange, StoredOffloadRef, StoredPayload,
-        StoredTurnResult,
-    },
+    session_state::MAX_INLINE_TURN_RESULT_BYTES, session_state::StateChange,
+    session_state::StoredOffloadRef, session_state::StoredPayload, session_state::StoredTurnResult,
     test_util::test_record,
 };
 use serde_json::json;

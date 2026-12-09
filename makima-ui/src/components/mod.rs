@@ -102,7 +102,7 @@ pub fn menu_navigation_blocked(key: &KeyEvent) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionReplacementKind {
     Reset {
-        ended_id: makima_storage::id::MakimaId,
+        ended_id: makima_domain::id::MakimaId,
     },
     Linked,
     Planning,

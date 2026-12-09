@@ -8,8 +8,8 @@ use serde_json::Map;
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
-use crate::id::MakimaId;
 use crate::session_lock::SessionPublicationGuard;
+use makima_domain::id::MakimaId;
 
 pub(crate) const PLUGIN_STATE_DIR: &str = "plugin-state";
 const MAX_RECORD_BYTES: usize = 32 * 1024;

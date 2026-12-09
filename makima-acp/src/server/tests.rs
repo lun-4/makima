@@ -965,7 +965,7 @@ fn test_coordinator_with(
                 makima_agent::ThinkingConfig::Off,
             ),
             persisted_options: Default::default(),
-            model_policy: Arc::new(makima_config::ModelPolicy::default()),
+            model_policy: Arc::new(makima_domain::ModelPolicy::default()),
             checkpoint: Arc::new(ClaimingWriter(checkpoint)),
             mailbox: makima_agent::SessionMailbox::new(session_id),
         },
@@ -5846,7 +5846,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         params.providers = Arc::clone(&providers);
         srv.catalog = ModelCatalog::offline(
             Arc::clone(&providers),
-            &makima_config::ModelPolicy::default(),
+            &makima_domain::ModelPolicy::default(),
         );
         handle_request(
             &mut srv,
@@ -5871,7 +5871,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
             ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
         }];
         providers
-            .fetch_all(&makima_config::ModelPolicy::default(), false, |_| {})
+            .fetch_all(&makima_domain::ModelPolicy::default(), false, |_| {})
             .await;
 
         srv.catalog

@@ -19,6 +19,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::{AgentEvent, AgentLimits, AgentManagerHandle, AgentMode, AgentRef};
 use makima_commands::{CommandInvocation, CommandRegistry};
+use makima_domain::id::SessionRef;
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{OrchestrationServices, TrustedTarget};
 use makima_lua::test_support::run_command;
@@ -27,7 +28,6 @@ use makima_providers::{
     AgentError, Invocation, Message, Model, ProviderEvent, RequestDelivery, RequestOptions, Role,
     StreamResponse,
 };
-use makima_storage::id::SessionRef;
 use serde_json::{Value, json};
 
 mod common;

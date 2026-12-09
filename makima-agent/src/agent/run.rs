@@ -45,8 +45,9 @@ use crate::{
     CurrentManagedTurn, DoneReason, EventSender, ExtractedCommand, InterruptSource, RunLedger,
     SessionMailbox, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnId, TurnOutcome,
 };
-use makima_config::{ModelPolicy, ToolOutputLines};
-use makima_storage::id::{MakimaId, SessionRef};
+use makima_config::ToolOutputLines;
+use makima_domain::ModelPolicy;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::session_state::{ContextMeasurement, HistoryTip};
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
@@ -112,7 +113,7 @@ pub struct Agent<'h> {
     opts: RequestOptions,
     session_id: Option<SessionRef>,
     mailbox: Option<SessionMailbox>,
-    timeouts: makima_providers::Timeouts,
+    timeouts: makima_domain::Timeouts,
     file_tracker: Arc<FileReadTracker>,
     prompt_slots: Arc<crate::prompt::ResolvedSlots>,
     root_context: Option<Arc<RootContext>>,

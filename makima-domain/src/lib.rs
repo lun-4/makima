@@ -4,11 +4,22 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockW
 
 use serde::{Deserialize, Serialize};
 
+pub mod conversation;
+pub mod id;
+pub mod intern;
 pub mod makima_thinking;
+pub mod model_policy;
 pub mod post;
+pub mod provider_tuning;
 pub mod selection;
+pub mod title;
 
+pub use model_policy::{ModelPatternError, ModelPolicy};
 pub use post::{POST_LEVELS, Post, PostLevel};
+pub use provider_tuning::{
+    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
+    RetryPolicy, Timeouts,
+};
 
 pub use selection::{
     FAST_VALUES, MODEL_FAST_KEY, MODEL_SPEC_KEY, MODEL_THINKING_KEY, ModelOption, ModelSelection,
@@ -77,8 +88,79 @@ impl std::ops::AddAssign for TokenUsage {
         self.output = self.output.saturating_add(rhs.output);
         self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
-        if let Some(cost) = rhs.cost {
-            self.cost = Some(self.cost.unwrap_or_default() + cost);
-        }
+        add_cost(&mut self.cost, rhs.cost);
+    }
+}
+
+/// Per-model token breakdown entry stored with a session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StoredTokenUsage {
+    #[serde(default)]
+    pub input: u32,
+    #[serde(default)]
+    pub output: u32,
+    #[serde(default)]
+    pub cache_creation: u32,
+    #[serde(default)]
+    pub cache_read: u32,
+    /// What the turns billed, in USD. Prices move (some providers by the hour),
+    /// so re-pricing these counters later would be fiction. `None` on unpriced
+    /// models, and on entries written before we recorded it until the next load
+    /// settles an estimate into them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+}
+
+impl StoredTokenUsage {
+    pub fn total_input(&self) -> u32 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_creation)
+    }
+
+    pub fn total(&self) -> u32 {
+        self.total_input().saturating_add(self.output)
+    }
+}
+
+impl std::ops::AddAssign for StoredTokenUsage {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input = self.input.saturating_add(rhs.input);
+        self.output = self.output.saturating_add(rhs.output);
+        self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
+        self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
+        add_cost(&mut self.cost, rhs.cost);
+    }
+}
+
+/// The one way costs are summed, so every running total agrees: `None` until
+/// the first priced turn shows up, and from there it only grows.
+pub fn add_cost(total: &mut Option<f64>, addend: Option<f64>) {
+    if let Some(addend) = addend {
+        *total = Some(total.unwrap_or_default() + addend);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::add_cost;
+
+    const FIRST_COST: f64 = 0.25;
+    const SECOND_COST: f64 = 0.5;
+
+    /// A turn that reports no price must not erase what was already billed.
+    #[test_case(None, None, None ; "unpriced_stays_unpriced")]
+    #[test_case(None, Some(FIRST_COST), Some(FIRST_COST) ; "first_price_starts_the_total")]
+    #[test_case(Some(FIRST_COST), Some(SECOND_COST), Some(FIRST_COST + SECOND_COST) ; "priced_turns_accumulate")]
+    #[test_case(Some(FIRST_COST), None, Some(FIRST_COST) ; "unpriced_turn_keeps_the_total")]
+    fn add_cost_only_grows_a_total(
+        mut total: Option<f64>,
+        addend: Option<f64>,
+        expected: Option<f64>,
+    ) {
+        add_cost(&mut total, addend);
+        assert_eq!(total, expected);
     }
 }

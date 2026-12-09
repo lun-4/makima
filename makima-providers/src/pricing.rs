@@ -12,7 +12,7 @@ use std::fmt;
 use jiff::Timestamp;
 use jiff::civil::Weekday;
 use jiff::tz::Offset;
-use makima_storage::sessions::StoredTokenUsage;
+use makima_domain::StoredTokenUsage;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Model, TokenUsage};

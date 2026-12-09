@@ -50,8 +50,8 @@ use makima_agent::context::root_context;
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::writer::SessionWriter;
 use makima_agent::tools::offload::OffloadStore;
+use makima_domain::id::SessionRef;
 use makima_storage::StorageError;
-use makima_storage::id::SessionRef;
 use makima_storage::sessions::{SessionError, SessionRecord};
 
 mod config;

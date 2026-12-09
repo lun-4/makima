@@ -12,10 +12,10 @@ use makima_agent::actor::{ActorEvent, ActorIdentity};
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::rewind::RewindOutcome;
 use makima_agent::session::SessionEvent;
+use makima_domain::id::MakimaId;
 use makima_lua::UiAction;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Model, PreparedProvider};
-use makima_storage::id::MakimaId;
 
 use crate::AppSession;
 use crate::agent::ProviderChanged;

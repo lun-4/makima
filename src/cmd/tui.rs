@@ -10,15 +10,17 @@ use color_eyre::eyre::{Context, bail};
 use crossterm::style::Stylize;
 
 use makima_agent::command::{self, CustomCommand};
+use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
+use makima_domain::Timeouts;
+use makima_domain::id::MakimaId;
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_providers::model::{Model, ModelTier};
-use makima_providers::{ModelTiers, ProviderRegistry, Timeouts};
+use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
-use makima_storage::id::MakimaId;
 use makima_ui::{AppSession, RunOutcome, StartupSessions};
 
 use super::load_config;
@@ -326,7 +328,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         env::set_current_dir(&cwd)
             .with_context(|| format!("enter saved session directory {}", cwd.display()))?;
     }
-    let tiers = ModelTiers::load(&storage);
+    let tiers = model_tiers::load(&storage);
 
     let mode = cli.trust_mode();
     let can_ask =

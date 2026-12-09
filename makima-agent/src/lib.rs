@@ -6,11 +6,13 @@ pub mod calls;
 pub mod cancel;
 pub mod headless;
 pub mod journal;
+pub mod login;
 pub mod manager;
 pub mod mcp;
 pub mod paths;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
 pub use mcp::protocol::PromptRole;
+pub mod model_tiers;
 pub mod modes;
 pub use actor::{
     ActorBackend, ActorError, ActorEvent, ActorLifecycle, ActorSnapshot, ActorStatus, ActorWork,
@@ -76,11 +78,11 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
+use makima_domain::id::MakimaId;
 pub use makima_domain::{POST_LEVELS, Post, PostLevel};
 pub use makima_providers::AgentError;
 use makima_providers::Message;
 pub use makima_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
-use makima_storage::id::MakimaId;
 use serde::{Deserialize, Serialize};
 pub use types::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, BufferSnapshot, DoneReason, Envelope,

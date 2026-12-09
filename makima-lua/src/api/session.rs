@@ -3,10 +3,10 @@
 //! directly to the agent mailbox so synchronous callbacks can use it.
 
 use makima_agent::SessionMailbox;
+use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::parse_thinking;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::MakimaId;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 use crate::agent_errors::AgentApiError;

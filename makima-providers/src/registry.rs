@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -97,17 +97,17 @@ pub struct ProviderListing<'a> {
     pub docs: Option<&'a ProviderDocs>,
 }
 
-pub(crate) struct Entry {
-    pub(crate) display_name: Arc<str>,
-    pub(crate) backend: Arc<dyn ProviderBackend>,
-    pub(crate) auth: AuthSpec,
+pub struct Entry {
+    pub display_name: Arc<str>,
+    pub backend: Arc<dyn ProviderBackend>,
+    pub auth: AuthSpec,
     docs: Option<ProviderDocs>,
     models: RwLock<Arc<[ModelInfo]>>,
 }
 
 impl Entry {
     /// Whether the provider serves any model, curated or discovered.
-    pub(crate) fn offers_models(&self) -> bool {
+    pub fn offers_models(&self) -> bool {
         !self.models().is_empty() || self.backend.discover(false).is_some()
     }
 
@@ -188,7 +188,7 @@ impl ProviderRegistry {
         &self.tiers
     }
 
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Arc<str>, &Entry)> {
+    pub fn entries(&self) -> impl Iterator<Item = (&Arc<str>, &Entry)> {
         self.entries.iter().map(|(id, entry)| (id, entry))
     }
 
@@ -213,7 +213,7 @@ impl ProviderRegistry {
 
     /// A provider id, or else the first alias named {name}, with the
     /// alias's preset method.
-    pub(crate) fn login_target(&self, name: &str) -> Option<(&Arc<str>, &Entry, Option<&str>)> {
+    pub fn login_target(&self, name: &str) -> Option<(&Arc<str>, &Entry, Option<&str>)> {
         if let Some((id, entry)) = self.get_key_value(name) {
             return Some((id, entry, None));
         }

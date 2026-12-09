@@ -3,9 +3,9 @@ use crate::journal::JournalError;
 use crate::types::TurnId;
 use crate::{History, HistorySnapshot};
 use async_lock::RwLockReadGuardArc;
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::MakimaId;
 use makima_providers::Message;
-use makima_storage::conversation::ConversationState;
-use makima_storage::id::MakimaId;
 use std::ops::Deref;
 use std::sync::Arc;
 

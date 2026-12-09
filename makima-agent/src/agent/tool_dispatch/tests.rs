@@ -12,8 +12,8 @@ use futures_lite::future::poll_once;
 use makima_config::{
     DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
 };
+use makima_domain::id::{AgentId, MakimaId};
 use makima_storage::checkpoint::{CheckpointWriter, accept_all};
-use makima_storage::id::{AgentId, MakimaId};
 use test_case::test_case;
 
 use super::*;

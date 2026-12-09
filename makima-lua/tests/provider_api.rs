@@ -10,6 +10,7 @@ use flume::RecvTimeoutError;
 use futures_lite::future;
 use makima_agent::tools::ToolRegistry;
 use makima_config::providers::{ProviderDef, ProvidersConfig};
+use makima_domain::Timeouts;
 use makima_lua::PluginHost;
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::bounded;
@@ -17,7 +18,7 @@ use makima_lua::test_support::poll_until;
 use makima_providers::{
     AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Invocation,
     InvocationPurpose, Message, ModelTiers, PreparedProvider, ProviderEvent, ProviderRegistry,
-    RequestDelivery, RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason, Timeouts,
+    RequestDelivery, RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason,
     UsageLimit, UsageWindow,
 };
 use serde_json::json;

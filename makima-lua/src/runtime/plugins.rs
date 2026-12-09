@@ -54,7 +54,7 @@ use makima_agent::tools::{PermissionScopes, RegistryError, Tool, ToolRegistry, T
 use makima_commands::{CommandRegistry, Producer, Registration};
 use makima_config::{RawConfig, Shell};
 use makima_domain::LockExt;
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue, ffi};
 use serde_json::Value;
 use std::cell::RefCell;

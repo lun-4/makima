@@ -51,7 +51,7 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
         );
         let (mut template, _events, _cancel) = common::ctx_with_canned_provider();
         template.model_policy = Arc::new(
-            makima_config::ModelPolicy::new(&["anthropic/*".into()], &[UPDATED_MODEL.into()])
+            makima_domain::ModelPolicy::new(&["anthropic/*".into()], &[UPDATED_MODEL.into()])
                 .unwrap(),
         );
         let mut services = RegisteredOrchestrationTargets::new(vec![TrustedTarget {
@@ -798,7 +798,7 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
         let mut restricted_template = build_template.clone();
         restricted_template.mode = AgentMode::Plan("/test/destination-plan.md".into());
         restricted_template.model_policy = Arc::new(
-            makima_config::ModelPolicy::new(&[common::default_model().spec()], &[]).unwrap(),
+            makima_domain::ModelPolicy::new(&[common::default_model().spec()], &[]).unwrap(),
         );
         let services = Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {

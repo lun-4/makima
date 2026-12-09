@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
 use makima_config::{Config, PermissionsConfig, load_permissions};
 use makima_lua::PluginHost;
-use makima_providers::ModelTiers;
 use makima_storage::StateDir;
 use tracing::warn;
 
@@ -104,7 +104,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 cli.no_plugins,
                 cli.no_jit,
                 trust_mode,
-                ModelTiers::load(&storage),
+                model_tiers::load(&storage),
             )?;
             match action {
                 AuthAction::Login { provider } => subcmd::auth_login(

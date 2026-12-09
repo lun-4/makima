@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     ContentBlock, ImageMediaType, ImageSource, Invocation, Message, Model, ProviderEvent,
     RequestDelivery, RequestOptions, Role, StreamResponse, TokenUsage,
 };
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::SessionRef;
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, MAX_STORED_TURN_RESULTS, StateChange, StoredScopeState,
     StoredTurnOrigin, StoredTurnProvenance,

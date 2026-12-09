@@ -18,6 +18,7 @@ use makima_agent::{
     ActorError, AgentEvent, AgentLimits, AgentMode, BufferSnapshot, Envelope, EventSender,
     Instructions, ModeDef, ModeId, SpanStyle, ToolOutput,
 };
+use makima_domain::id::SessionRef;
 use makima_lua::test_support::bounded;
 use makima_lua::{PluginHost, RestoreItem, agent_errors::AgentApiError};
 use makima_providers::provider::{BoxFuture, Provider};
@@ -25,7 +26,6 @@ use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
     RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, StoredAgentLifecycle};
 use serde_json::{Value, json};
 

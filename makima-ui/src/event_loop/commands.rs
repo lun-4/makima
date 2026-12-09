@@ -8,11 +8,11 @@ use makima_commands::{
     BuiltinOperation, CommandError, CommandOutcome, HostContextRequest, HostContextResponse,
     HostRequest, HostResponse,
 };
+use makima_domain::id::{MakimaId, MakimaIdParseError};
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
 use makima_lua::{SessionRequest, UiReply};
 use makima_storage::StateDir;
-use makima_storage::id::{MakimaId, MakimaIdParseError};
 use serde_json::json;
 
 use crate::AppSession;

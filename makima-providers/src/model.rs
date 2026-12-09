@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use makima_storage::sessions::StoredTokenUsage;
+use makima_domain::StoredTokenUsage;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;

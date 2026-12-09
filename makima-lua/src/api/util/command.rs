@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use makima_agent::{AgentId, AgentRef, SharedBuf};
 use makima_commands::{CommandArguments, PositionalArgument};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use strum::{EnumString, VariantNames};
 

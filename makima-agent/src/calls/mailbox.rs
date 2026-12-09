@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use makima_domain::id::MakimaId;
 use makima_providers::Message;
-use makima_storage::id::MakimaId;
 use thiserror::Error;
 
 use super::call_scope::{CallScope, MoveError, MovedBy};

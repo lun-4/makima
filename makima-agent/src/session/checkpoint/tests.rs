@@ -6,13 +6,11 @@ use crate::{
     session::options::SessionOptions,
     session::writer::StoredSession,
 };
+use makima_domain::id::{AgentId, MakimaId};
 use makima_storage::{
-    checkpoint::{
-        CheckpointAck, CheckpointClaim, CheckpointPublication, CheckpointRequest,
-        CheckpointVersion, CheckpointWriter,
-    },
-    id::{AgentId, MakimaId},
-    session_state::{StateChange, StoredStateRecord},
+    checkpoint::CheckpointAck, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
+    checkpoint::CheckpointRequest, checkpoint::CheckpointVersion, checkpoint::CheckpointWriter,
+    session_state::StateChange, session_state::StoredStateRecord,
 };
 use serde_json::Value;
 use std::{

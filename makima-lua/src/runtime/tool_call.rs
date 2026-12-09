@@ -15,7 +15,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::tools::offload::OutputLimits;
 use makima_agent::tools::{HeaderResult, ToolLive};
 use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use serde_json::Value;
 use std::future::Future;

@@ -18,6 +18,7 @@ use makima_agent::session::SessionEvent;
 use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentInput, AgentMode, ModeId};
+use makima_domain::id::{AgentId, SessionRef};
 use makima_domain::{Effort, ModelSelection, ThinkingConfig as DomainThinkingConfig};
 use makima_lua::PluginHost;
 use makima_providers::model::FastSupport;
@@ -29,7 +30,6 @@ use makima_providers::{
     StreamResponse, ThinkingSupport, TokenUsage,
 };
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
-use makima_storage::id::{AgentId, SessionRef};
 use makima_storage::model::{read_model, read_recents};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_lock;

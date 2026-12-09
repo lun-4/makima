@@ -919,7 +919,7 @@ fn history_replacement_retains_posts_but_hides_inactive_anchors(child: bool) {
     };
     let other = StoredPost {
         agent: other_agent,
-        after_message: Some(makima_storage::id::MakimaId::generate()),
+        after_message: Some(makima_domain::id::MakimaId::generate()),
         post: Post {
             text: OTHER_POST.into(),
             level: PostLevel::Info,

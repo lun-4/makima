@@ -36,6 +36,8 @@ use makima_config::{
     DefaultEffect, Effect, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
     ToolOutputLines,
 };
+use makima_domain::id::MakimaId;
+use makima_domain::id::SessionRef;
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget};
 use makima_lua::test_support::bounded;
@@ -47,8 +49,6 @@ use makima_providers::{
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
-use makima_storage::id::MakimaId;
-use makima_storage::id::SessionRef;
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle};
 use serde_json::{Value, json};
 

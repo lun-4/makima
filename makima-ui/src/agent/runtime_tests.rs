@@ -27,12 +27,12 @@ use makima_agent::{
     TurnOutcome,
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_domain::id::SessionRef;
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, Role, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use makima_storage::sessions::Session;
 use test_case::test_case;
 

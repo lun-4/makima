@@ -34,6 +34,7 @@ use makima_agent::{AgentEvent, AgentInput, DoneReason, Envelope, ImageSource};
 use makima_commands::{
     CommandContent, CommandOutcome, CommandRegistry, InputDispatch, IsolatedTurn, TargetHandle,
 };
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::EventHandle;
 use makima_lua::orchestration::{
     ACTIVE_DISCOVERY_BOUND, Discovery, HeadlessServices, ModelCatalog, PinnedCommandTarget,
@@ -42,7 +43,6 @@ use makima_lua::orchestration::{
 use makima_providers::TokenUsage;
 use makima_providers::image_file::{load_file_image, media_type_for};
 use makima_storage::StateDir;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::sessions::{SessionMeta, read_prefs};
 use serde::Serialize;
 use serde_json::Value;

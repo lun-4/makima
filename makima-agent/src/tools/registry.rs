@@ -13,7 +13,7 @@ use bitflags::bitflags;
 use makima_config::Permission;
 use serde_json::{Value, json};
 
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 
 use crate::template::Vars;
 use crate::{BufferSnapshot, ToolOutput};

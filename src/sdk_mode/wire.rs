@@ -5,8 +5,8 @@
 //! hyphenated-hex shape Claude Code SDK consumers expect, rather than makima's
 //! base58 `MakimaId` form.
 
+use makima_domain::id::SessionRef;
 use makima_providers::{ImageSource, StopReason, TokenUsage};
-use makima_storage::id::SessionRef;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 

@@ -482,8 +482,8 @@ mod tests {
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_domain::id::MakimaId;
     use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
-    use makima_storage::id::MakimaId;
     use test_case::test_case;
 
     use super::*;

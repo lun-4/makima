@@ -19,12 +19,12 @@ use makima_agent::{
     AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SessionMailbox,
     SharedMessages,
 };
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, ProviderUsage,
     RequestDelivery, RequestOptions, StreamResponse,
 };
-use makima_storage::id::SessionRef;
 use tracing::{info, warn};
 
 use crate::app::App;

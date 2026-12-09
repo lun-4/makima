@@ -16,12 +16,12 @@ use makima_agent::test_util::MockBackend;
 use makima_agent::tools::test_support::stub_ctx_with_session;
 use makima_agent::tools::{ToolContext, ToolRegistry};
 use makima_agent::{ActorBackend, AgentMode, EffectiveAgentConfig, RunSettings, SessionMailbox};
+use makima_domain::id::MakimaId;
 use makima_providers::PreparedProvider;
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointRequest,
     CheckpointWriter, ClaimingWriter,
 };
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::StateChange;
 use std::collections::BTreeMap;
 use std::future::Future;

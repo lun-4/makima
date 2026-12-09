@@ -690,7 +690,7 @@ mod tests {
             smol::block_on(manager.create_root(Vec::new(), None, Box::new(IdleBackend))).unwrap();
         let mut template = makima_agent::tools::cli_tool_ctx(std::env::current_dir().unwrap());
         template.model_policy = Arc::new(
-            makima_config::ModelPolicy::new(
+            makima_domain::ModelPolicy::new(
                 &["openai/gpt-5".into(), THINKING_ONLY_MODEL.into()],
                 &[],
             )

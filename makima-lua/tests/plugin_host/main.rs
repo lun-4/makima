@@ -26,6 +26,7 @@ use makima_config::{
     AlwaysThinking, DEFAULT_AUTOCOMPLETE_HEIGHT, Effect, PermissionRule, PermissionsConfig,
     PluginsConfig, ProjectConfig, ToolKey, ToolOutputLines,
 };
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::bounded;
@@ -36,7 +37,6 @@ use makima_lua::{
     PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,
 };
 use makima_providers::Model;
-use makima_storage::id::{MakimaId, SessionRef};
 #[cfg(unix)]
 use rustix::process::{Pid, test_kill_process_group};
 use serde_json::{Value, json};
@@ -114,7 +114,7 @@ fn test_session(host: &PluginHost) -> makima_agent::session::coordinator::Sessio
     };
     use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 
-    let id = makima_storage::id::MakimaId::generate();
+    let id = makima_domain::id::MakimaId::generate();
     let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = ClaimingWriter::accept_all();
     makima_agent::session::coordinator::SessionCoordinatorHandle::register(
         SessionCoordinatorParams {

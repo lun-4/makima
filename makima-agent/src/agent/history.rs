@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use async_lock::RwLockReadGuardArc;
 use makima_domain::LockExt;
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::MakimaId;
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER, Message,
     MessageKind, Role, TokenUsage,
 };
-use makima_storage::conversation::ConversationState;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
 use makima_storage::sessions::{RetainedMessage, next_epoch};
 use serde_json::Value;

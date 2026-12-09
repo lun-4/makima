@@ -4,9 +4,9 @@ use super::{
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateIo, GatedCall, HANG_GUARD, poll_until};
+use makima_domain::conversation::ConversationState;
+use makima_domain::id::{AgentId, MakimaId};
 use makima_providers::Message;
-use makima_storage::conversation::ConversationState;
-use makima_storage::id::{AgentId, MakimaId};
 use makima_storage::session_lock;
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::encode_records;
@@ -414,11 +414,9 @@ fn stalled_write_is_flagged_until_it_completes() {
 
 #[test]
 fn typed_root_child_compaction_posts_and_draft_reload() {
+    use makima_domain::id::AgentId;
     use makima_domain::{Post, PostLevel};
-    use makima_storage::{
-        id::AgentId,
-        sessions::{LegacyPlan, SessionMeta, StoredPost},
-    };
+    use makima_storage::sessions::{LegacyPlan, SessionMeta, StoredPost};
     use std::collections::{BTreeMap, HashMap};
 
     smol::block_on(async {
@@ -494,14 +492,14 @@ fn typed_root_child_compaction_posts_and_draft_reload() {
             Record::History {
                 agent: root,
                 compacted: true,
-                conversation: Some(makima_storage::conversation::ConversationState::new(
+                conversation: Some(makima_domain::conversation::ConversationState::new(
                     "root-conversation".into(),
                 )),
             },
             Record::History {
                 agent: child,
                 compacted: true,
-                conversation: Some(makima_storage::conversation::ConversationState::new(
+                conversation: Some(makima_domain::conversation::ConversationState::new(
                     "child-conversation".into(),
                 )),
             },

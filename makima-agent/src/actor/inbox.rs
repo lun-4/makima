@@ -4,8 +4,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
+use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, Message};
-use makima_storage::id::MakimaId;
 
 use super::{ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnProvenance, TurnTicket};
 use crate::{AgentId, AgentInput, CurrentManagedTurn, TurnId};

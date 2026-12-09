@@ -1,5 +1,5 @@
+use makima_domain::id::TurnId;
 use makima_providers::{ContentBlock, Message, Role, TokenUsage};
-use makima_storage::id::TurnId;
 use makima_storage::session_state::StoredDeliveryOp;
 use test_case::test_case;
 
@@ -143,7 +143,7 @@ fn restored_sanitation_keeps_surviving_message_ids() {
 fn restored_deliveries_release_only_with_explicit_user_input(user: bool, observation: bool) {
     use crate::actor::{ChildDelivery, TurnProvenance, TurnResult};
     use crate::{TurnCancellationReason, TurnOutcome};
-    use makima_storage::id::{MakimaId, TurnId};
+    use makima_domain::id::{MakimaId, TurnId};
     use makima_storage::session_state::StoredDelivery;
 
     let journal = Arc::new(SessionJournal::default());

@@ -7,11 +7,11 @@ use color_eyre::Result;
 use makima_agent::actor::ConfigChange;
 use makima_agent::config_change::{ConfigChangeError, prepare_model};
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
+use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{Discovery, ModelCatalog};
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ModelTier};
-use makima_storage::id::MakimaId;
 
 use crate::agent::pending::PendingProvider;
 use crate::command_runtime::CLOSED_TARGET_ERR;

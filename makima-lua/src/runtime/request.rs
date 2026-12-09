@@ -24,9 +24,10 @@ use makima_agent::tools::{HeaderResult, PermissionScopes};
 use makima_agent::{AgentId, AgentManagerHandle, WakeError};
 use makima_commands::CommandInvocation;
 use makima_config::RawConfig;
-use makima_providers::{ModelTiers, ProviderRegistry, Timeouts};
+use makima_domain::Timeouts;
+use makima_domain::id::{MakimaId, SessionRef};
+use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::{MakimaId, SessionRef};
 #[cfg(feature = "test-support")]
 use mlua::Lua;
 use serde_json::Value;

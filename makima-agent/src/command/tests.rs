@@ -1,9 +1,9 @@
 use crate::session::coordinator::SessionCoordinatorHandle;
 use makima_commands::CommandHost;
 use makima_commands::ModelSelection;
-use makima_config::ModelPolicy;
 use makima_config::locations::{CLAUDE_COMMANDS_DIR, COMMANDS_DIR, PROJECT_DIR};
 use makima_domain::LockExt;
+use makima_domain::ModelPolicy;
 use makima_providers::{Effort, ThinkingConfig};
 use makima_storage::checkpoint::ClaimingWriter;
 use tempfile::TempDir;
@@ -57,7 +57,7 @@ fn test_coordinator(
     crate::headless::InteractiveHandle,
 ) {
     let checkpoint = ClaimingWriter::accept_all();
-    let session_id = makima_storage::id::MakimaId::generate();
+    let session_id = makima_domain::id::MakimaId::generate();
     let coordinator = crate::session::coordinator::SessionCoordinatorHandle::register(
         crate::session::coordinator::SessionCoordinatorParams {
             session_id,

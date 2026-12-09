@@ -23,19 +23,20 @@ use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::tools::FileWriteLocks;
 use makima_agent::{AgentConfig, AgentEvent, mcp};
 use makima_config::project::TrustQuestion;
-use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults, UiConfig};
+use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
+use makima_domain::ModelPolicy;
+use makima_domain::Timeouts;
+use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{AgentOrchestration, Discovery, ModelCatalog};
 use makima_lua::ui_sink::UiSink;
 use makima_lua::{
     EventHandle, HintReader, KeymapReader, ProviderUsageInvalidation, ProviderUsageReply,
     StatusContentReader, UiAction,
 };
-use makima_providers::Timeouts;
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::MakimaId;
 use makima_storage::session_lock;
 use makima_storage::sessions::SESSIONS_DIR;
 use tracing::{info, warn};

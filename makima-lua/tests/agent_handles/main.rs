@@ -31,6 +31,9 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_domain::Timeouts;
+use makima_domain::conversation::{ConversationLink, ConversationRelation};
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::UNKNOWN_STRATEGY_ERROR;
 use makima_lua::test_support::spawn_host;
 use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD, PluginHostTestExt, bounded_at};
@@ -47,17 +50,14 @@ use makima_providers::PreparedProvider;
 use makima_providers::{
     AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model, ModelTiers,
     ObservationSource, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
-    StreamResponse, ThinkingConfig, TokenUsage,
-    provider::{BoxFuture, Provider, Timeouts},
+    StreamResponse, ThinkingConfig, TokenUsage, provider::BoxFuture, provider::Provider,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,
     CheckpointRequest, CheckpointWriter,
 };
-use makima_storage::conversation::{ConversationLink, ConversationRelation};
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredToolRoute};
 use makima_storage::sessions::{HistorySnapshot, read_prefs};
@@ -229,7 +229,7 @@ fn gated_config_mutations(
                     config.thinking,
                 ),
                 persisted_options: Default::default(),
-                model_policy: Arc::new(makima_config::ModelPolicy::default()),
+                model_policy: Arc::new(makima_domain::ModelPolicy::default()),
                 checkpoint: checkpoint.clone(),
                 mailbox: SessionMailbox::new(id),
             })?;

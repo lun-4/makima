@@ -40,6 +40,7 @@ use makima_agent::{
     BackendResult, Envelope, EventSender, McpSession, SessionMailbox, SharedMessages, ToolOutput,
     TurnCancellationReason, TurnOutcome, modes,
 };
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::PluginHost;
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget, child_persistence};
 use makima_lua::test_support::InMemoryFs;
@@ -54,7 +55,6 @@ use makima_providers::{
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::{StateChange, StoredStateRecord};
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;

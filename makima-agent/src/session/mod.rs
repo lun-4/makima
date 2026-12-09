@@ -2,11 +2,9 @@ use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
 use makima_domain::StoredThinking;
-use makima_storage::{
-    id::MakimaId,
-    session_lock,
-    sessions::{SessionRecord, normalize_title},
-};
+use makima_domain::id::MakimaId;
+use makima_domain::title::normalize_title;
+use makima_storage::{session_lock, sessions::SessionRecord};
 
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::writer::{SessionWriter, StoredSession};

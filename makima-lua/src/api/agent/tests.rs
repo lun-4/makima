@@ -12,12 +12,12 @@ use makima_agent::{
     TurnTicket,
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
     RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use mlua::UserDataRef;
 use serde_json::{Value, json};
 

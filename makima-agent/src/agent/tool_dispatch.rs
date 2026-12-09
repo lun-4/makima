@@ -30,8 +30,8 @@ use crate::{
     ToolOutput, ToolStartEvent,
 };
 use makima_config::ToolKey;
+use makima_domain::id::SessionRef;
 use makima_providers::StreamResponse;
-use makima_storage::id::SessionRef;
 
 const MOVED_PERMISSION_ERR: &str = "tool moved to the background before permission was answered";
 const BACKGROUND_RECEIPT: &str =

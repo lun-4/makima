@@ -21,8 +21,8 @@ use makima_agent::tools::{
 };
 use makima_agent::{AgentEvent, TextOutput, ToolOutput};
 use makima_config::{Effect, Permission, ToolOutputLines};
+use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
-use makima_storage::id::SessionRef;
 use mlua::{
     Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Result as LuaResult, Table,
     Value as LuaValue,

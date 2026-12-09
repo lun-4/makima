@@ -43,6 +43,7 @@ use makima_agent::{
 };
 use makima_commands::ModelSelection;
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use makima_lua::{BuiltinAction, CommandArgumentItem, HintReader, KeymapReader};
@@ -55,7 +56,6 @@ use makima_providers::{
     RequestDelivery, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
     ThinkingSupport, TokenUsage,
 };
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
@@ -428,7 +428,7 @@ fn build_app_in(
             Arc::default(),
         )),
         handle,
-        Arc::new(makima_config::ModelPolicy::default()),
+        Arc::new(makima_domain::ModelPolicy::default()),
         Arc::new(crate::theme::InMemoryThemesProvider::bundled()),
         command_runtime,
     )

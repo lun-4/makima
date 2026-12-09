@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+pub use makima_domain::conversation::{ConversationLink, ConversationRelation};
+use makima_domain::title::TitleSource;
 pub use makima_domain::{Effort, ThinkingConfig};
-pub use makima_storage::conversation::{ConversationLink, ConversationRelation};
-use makima_storage::sessions::TitleSource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::{Display, IntoStaticStr};
@@ -105,7 +105,7 @@ impl<'de> Deserialize<'de> for ImageSource {
         // load decodes each one once per record that carries it.
         Ok(Self::new(
             wire.media_type,
-            makima_storage::intern::shared_str(wire.data),
+            makima_domain::intern::shared_str(wire.data),
         ))
     }
 }
@@ -916,7 +916,7 @@ mod tests {
         let read = |data: &str| serde_json::from_str::<ImageSource>(&wire(data)).unwrap();
 
         let (first, other) = {
-            let _scope = makima_storage::intern::Scope::enter();
+            let _scope = makima_domain::intern::Scope::enter();
             let first = read(INTERNED_DATA);
             assert!(Arc::ptr_eq(&first.data, &read(INTERNED_DATA).data));
             (first, read(OTHER_DATA))

@@ -9,8 +9,8 @@ use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::{AgentId, AgentRef, HistorySnapshot, ModeId};
+use makima_domain::id::MakimaId;
 use makima_providers::estimate_message_tokens;
-use makima_storage::id::MakimaId;
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_entries};
 

@@ -3,7 +3,7 @@ use crate::agent::CompactSettlements;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::types::{EventSender, RunLedger};
 use makima_domain::LockExt;
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use std::sync::Arc;
 
 /// Settles the compactions a turn runs, through the actor that admitted it.

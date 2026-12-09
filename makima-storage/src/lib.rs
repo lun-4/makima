@@ -6,11 +6,8 @@
 mod atomic_test_hook;
 pub mod auth;
 pub mod checkpoint;
-pub mod conversation;
 pub mod defaults;
-pub mod id;
 pub mod input_history;
-pub mod intern;
 pub mod lock;
 pub mod log;
 pub mod model;

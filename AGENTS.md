@@ -51,8 +51,9 @@ Dev builds skip debug info for deps and vendored C (our crates keep it); to debu
 Rust workspace, key crates in root dir:
 
 - makima-ui: Ratatui client (elm like architecture) that renders the journal's session projection and calls agent-layer operations; it writes no session state. `makima-ui/src/click.rs` holds the per-frame hit registry: components record `HitTarget`s while they render, `App::view` appends them in render order, and `app/mouse.rs` arbitrates clicks, scrollbar drags, hover, and the modal outside-click gate.
-- makima-providers: Provider-neutral types (messages, events, `ModelInfo`, `ThinkingConfig`, errors), the `Provider` trait, `ProviderRegistry` and the login driver (`login.rs`: `drive_login`, `auth_status`, `logout`, `InteractionService`). It knows no provider by name
-- makima-agent: Owns the session pipeline and journal, the shared agent backend, persistent actors, and the durable agent graph.
+- makima-providers: Provider-neutral types (messages, events, `ModelInfo`, `ThinkingConfig`, errors), the `Provider` trait, `ProviderRegistry`, `ModelTiers` and the login contract (`login.rs`: `AuthSpec`, `AuthStatus`, `InteractionService`). It knows no provider by name, and depends on no makima crate but makima-domain
+- makima-domain: Value types with no I/O shared by every crate: ids (`id.rs`), conversation links, usage and cost, `ModelPolicy`, retry and timeout tuning (`Timeouts`)
+- makima-agent: Owns the session pipeline and journal, the shared agent backend, persistent actors, and the durable agent graph. Also the login driver (`login.rs`: `drive_login`, `auth_status`, `logout`) and the saved model tiers (`model_tiers.rs`)
 - makima-interpreter: code_execution tool implementation using pydantic/monty (a minimal python sandbox)
 - makima-storage: Persistent state across runs (e.g. sessions, auth); append-only v3 session logs retain messages, compactions, forks, and ordered state and agent revisions. Cross-process session locks (`session_lock`) guard resume and publication. Per-session offload dirs (`sessions/offload/<id>/`) hold tool output past the limits, written through `makima-agent`'s `tools::offload` store
 - makima-config: User config

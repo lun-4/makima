@@ -213,7 +213,7 @@ use crate::{
     AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot, ModeDef,
     SharedMessages,
 };
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use makima_storage::session_state::{
     ContextMeasurement, MAX_STORED_TURN_RESULTS, StateChange, StoredJoinedInput,
 };

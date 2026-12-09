@@ -21,6 +21,7 @@ use makima_agent::{
     tools::{ToolContext, ToolRegistry, TurnToolBindings},
 };
 use makima_commands::CommandInvocation;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::bounded;
 use makima_lua::{
     PluginHost,
@@ -32,7 +33,6 @@ use makima_providers::{
     RequestOptions, Role, StreamResponse, TokenUsage,
     provider::{BoxFuture, Provider},
 };
-use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::paths::canonicalize_clean;
 use serde_json::{Value, json};
 

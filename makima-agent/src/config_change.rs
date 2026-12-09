@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, MutexGuard};
 
-use makima_config::ModelPolicy;
+use makima_domain::ModelPolicy;
 use makima_domain::ModelSelection;
 use makima_providers::ModelError;
 use makima_storage::StateDir;
@@ -360,7 +360,7 @@ pub async fn prepare_selection(
 mod tests {
     use std::sync::Arc;
 
-    use makima_config::ModelPolicy;
+    use makima_domain::ModelPolicy;
 
     use super::{ConfigChangeError, ModelPreparer, SessionOptionError, prepare_model};
 

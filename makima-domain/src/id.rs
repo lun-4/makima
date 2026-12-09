@@ -93,7 +93,7 @@ lifecycle_id!(AgentId, "Durable identity of one logical agent.");
 /// Agent and turn identities are nominal and cannot be interchanged:
 ///
 /// ```compile_fail
-/// use makima_storage::id::{AgentId, TurnId};
+/// use makima_domain::id::{AgentId, TurnId};
 ///
 /// fn accepts_turn(_: TurnId) {}
 /// accepts_turn(AgentId::generate());

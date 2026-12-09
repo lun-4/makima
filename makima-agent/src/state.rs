@@ -2,9 +2,10 @@ use crate::{
     AgentId, TurnId,
     journal::{JournalChange, JournalError, SessionJournal, SessionJournalSnapshot},
 };
+use makima_domain::id::MakimaId;
 use makima_storage::{
-    id::MakimaId,
-    session_state::{StateChange, StoredAgentLifecycle, StoredAgentRecord, validate_plugin_value},
+    session_state::StateChange, session_state::StoredAgentLifecycle,
+    session_state::StoredAgentRecord, session_state::validate_plugin_value,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;

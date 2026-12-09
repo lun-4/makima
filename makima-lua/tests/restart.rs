@@ -17,6 +17,7 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_config::ToolKey;
+use makima_domain::id::SessionRef;
 use makima_lua::test_support::bounded;
 use makima_lua::{
     orchestration::{AgentOrchestration, OrchestrationServices, TrustedTarget},
@@ -31,9 +32,8 @@ use makima_providers::{
 };
 use makima_storage::session_state::{SessionStateView, StoredAgentLifecycle};
 use makima_storage::{
-    StateDir,
-    id::SessionRef,
-    sessions::{SESSIONS_DIR, StoredEffect, StoredMode, StoredRule},
+    StateDir, sessions::SESSIONS_DIR, sessions::StoredEffect, sessions::StoredMode,
+    sessions::StoredRule,
 };
 use serde_json::{Value, json};
 use test_case::test_case;

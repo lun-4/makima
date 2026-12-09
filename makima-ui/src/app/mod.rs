@@ -86,7 +86,9 @@ use makima_commands::{
     classify_input,
 };
 use makima_config::project::{self, GatedFile, TrustQuestion};
-use makima_config::{ModelPolicy, ToolKey, UiConfig};
+use makima_config::{ToolKey, UiConfig};
+use makima_domain::ModelPolicy;
+use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
@@ -97,7 +99,7 @@ use makima_lua::{
 use makima_providers::Model;
 use makima_providers::{
     ContentBlock, Message, ModelCapabilities, ModelSelection, ProviderRegistry, ThinkingConfig,
-    add_cost, format_tokens,
+    format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -161,7 +163,7 @@ impl makima_providers::provider::Provider for DetachedProvider {
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
         _opts: makima_providers::RequestOptions,
-        _session_id: Option<&'a makima_storage::id::SessionRef>,
+        _session_id: Option<&'a makima_domain::id::SessionRef>,
         _invocation: &'a makima_providers::Invocation,
         _delivery: makima_providers::RequestDelivery,
     ) -> makima_providers::provider::BoxFuture<
@@ -490,7 +492,7 @@ pub(crate) struct PreparedApp {
 }
 
 impl PreparedApp {
-    pub(crate) fn session_id(&self) -> makima_storage::id::MakimaId {
+    pub(crate) fn session_id(&self) -> makima_domain::id::MakimaId {
         self.app.session_projection().id
     }
 

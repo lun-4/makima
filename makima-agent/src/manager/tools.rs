@@ -6,7 +6,7 @@ use crate::actor::{
 };
 use crate::tools::{RegisteredTool, ToolActivation, ToolRegistry, ToolSource};
 use crate::{ActorLifecycle, AgentActorHandle, AgentId, CancelToken, TurnOutcome};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 use makima_storage::plugin_session::PluginSession;
 use std::collections::HashMap;
 use std::sync::Arc;

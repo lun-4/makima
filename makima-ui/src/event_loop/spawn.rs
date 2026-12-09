@@ -17,10 +17,11 @@ use makima_agent::session::{
 use makima_agent::tools::FileWriteLocks;
 use makima_agent::{AgentConfig, CancelToken, McpConfigErrors, McpHandle, McpSnapshotReader};
 use makima_config::project::TrustQuestion;
-use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults, UiConfig};
+use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
+use makima_domain::ModelPolicy;
+use makima_domain::Timeouts;
 use makima_lua::orchestration::ModelCatalog;
 use makima_lua::{EventHandle, HintReader, KeymapReader, StatusContentReader};
-use makima_providers::Timeouts;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{Model, PreparedProvider, ProviderRegistry};
 use makima_storage::StateDir;
