@@ -18,11 +18,23 @@ local INCOMPLETE_HANDOFF = "the handoff note is missing required sections"
 local NO_STRATEGY = "no compaction strategy is available"
 local CHECKPOINT_QUESTION = "What did we do so far?"
 local HANDOFF = table.concat(prompts.required_headings, "\n- x\n")
+local HANDOFF_RESERVE = 16384
+-- The PR #369 session: a 45,056-token window whose fork request measured
+-- 40,423 tokens. A typical round crossing the raised threshold grows the
+-- context by about 6k and leaves about 10k free; a round over 8k leaves less
+-- than the 8192 the handoff needs.
+local SMALL_WINDOW = 45056
+local FULL_REQUEST = 40423
+local TYPICAL_REQUEST = 35056
+local BIG_ROUND_REQUEST = 37500
+local TOOL_ABORTED = "tool call aborted"
 
 local strategies = {}
+local reserves = {}
 makima.compaction = {
-  register = function(name, run)
+  register = function(name, run, opts)
     strategies[name] = run
+    reserves[name] = opts and opts.reserve
   end,
   get = function(name)
     return strategies[name]
@@ -35,7 +47,11 @@ local function text(role, value)
 end
 
 local function completed(value)
-  return { status = "completed", text = value }
+  return { status = "completed", text = value, reason = "end_turn" }
+end
+
+local function truncated(value)
+  return { status = "completed", text = value, reason = "max_tokens" }
 end
 
 local function failed(kind, message)
@@ -298,6 +314,81 @@ case("auto_reports_no_strategy_when_strategies_are_missing", function()
   eq(err, NO_STRATEGY)
   eq(#log.spawns, 0)
   eq(log.replaced, nil)
+end)
+
+case("strategies_declare_the_handoff_reserve", function()
+  same(reserves, { instruct = HANDOFF_RESERVE, auto = HANDOFF_RESERVE })
+end)
+
+case("truncated_handoff_is_not_nudged_and_summarizes", function()
+  for _, name in ipairs({ "instruct", "auto" }) do
+    local agent, log = world({ text("user", "u1") }, { truncated(INCOMPLETE), completed(SUMMARY) })
+    assert(run(name, agent, { context_window = SMALL_WINDOW, request_tokens = TYPICAL_REQUEST }))
+    eq(#log.sends, 2, name)
+    eq(log.sends[1].kind, "fork")
+    eq(log.sends[1].message, prompts.instruct(nil))
+    eq(log.sends[2].kind, "summary", "no nudge follows a reply cut at the token limit")
+    same(log.replaced, checkpoint(SUMMARY))
+    same(log.lifetimes, { "open:fork", "close:fork", "open:summary", "close:summary" })
+  end
+end)
+
+case("typical_crossing_round_forks_and_hands_off", function()
+  local agent, log = world({ text("user", "u1") }, { completed(HANDOFF) })
+  assert(run("instruct", agent, { context_window = SMALL_WINDOW, request_tokens = TYPICAL_REQUEST }))
+  same(log.fork_opts, { temporary = true })
+  eq(#log.spawns, 0)
+  same(log.replaced, checkpoint(HANDOFF))
+end)
+
+case("round_over_handoff_room_summarizes_without_a_fork", function()
+  local agent, log = world({ text("user", "u1") }, { completed(SUMMARY) })
+  assert(run("instruct", agent, { context_window = SMALL_WINDOW, request_tokens = BIG_ROUND_REQUEST }))
+  eq(log.fork_opts, nil)
+  same(log.lifetimes, { "open:summary", "close:summary" })
+  same(log.replaced, checkpoint(SUMMARY))
+end)
+
+case("no_room_before_forking_summarizes_without_a_fork", function()
+  for _, name in ipairs({ "instruct", "auto" }) do
+    local agent, log = world({ text("user", "u1") }, { completed(SUMMARY) })
+    assert(run(name, agent, { context_window = SMALL_WINDOW, request_tokens = FULL_REQUEST }))
+    eq(log.fork_opts, nil, name)
+    same(log.lifetimes, { "open:summary", "close:summary" })
+    same(log.replaced, checkpoint(SUMMARY))
+  end
+end)
+
+case("fork_overflow_summarizes", function()
+  local agent, log = world({ text("user", "u1") }, { failed("context_overflow", OVERFLOW), completed(SUMMARY) })
+  assert(run("instruct", agent))
+  eq(#log.sends, 2)
+  eq(log.sends[2].kind, "summary")
+  same(log.replaced, checkpoint(SUMMARY))
+end)
+
+case("auto_summarizes_once_after_the_instruct_fallback_failed", function()
+  local overflow = failed("context_overflow", OVERFLOW)
+  local agent, log = world({ text("user", "u1") }, { truncated(INCOMPLETE), overflow, overflow, overflow })
+  local ok, err = run("auto", agent, { context_window = SMALL_WINDOW, request_tokens = TYPICAL_REQUEST })
+  eq(ok, false)
+  eq(err, OVERFLOW)
+  eq(#log.spawns, 3, "the summary instruct fell back to is not repeated")
+  eq(log.replaced, nil)
+end)
+
+case("tool_abort_fails_instruct_and_auto_falls_back", function()
+  local agent, log = world({ text("user", "u1") }, { failed("aborted", TOOL_ABORTED) })
+  local ok, err = run("instruct", agent)
+  eq(ok, false)
+  eq(err, TOOL_ABORTED)
+  eq(#log.spawns, 0)
+  eq(log.replaced, nil)
+
+  agent, log = world({ text("user", "u1") }, { failed("aborted", TOOL_ABORTED), completed(SUMMARY) })
+  assert(run("auto", agent))
+  eq(#log.spawns, 1)
+  same(log.replaced, checkpoint(SUMMARY))
 end)
 
 th.report()

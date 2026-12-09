@@ -99,6 +99,8 @@ const MUTABLE_PATH_INVALID_RESULT: &str = "mutable_path callback must return a s
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
 const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
 const LUA_COMMAND_ATTACHMENTS: &str = "Lua commands cannot include non-text content";
+const RUNTIME_ERROR_PREFIX: &str = "runtime error: ";
+const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
 const LUA_HOST_STOPPED: &str = "Lua host stopped";
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
 const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
@@ -3054,7 +3056,9 @@ impl LuaRuntime {
         lua.set_app_data(Store::default());
         lua.set_app_data(crate::api::state::StateStore::default());
         lua.set_app_data(ProviderStore::default());
-        lua.set_app_data(crate::api::compaction::StrategyStore::default());
+        let strategies = crate::api::compaction::StrategyStore::default();
+        let reserves = strategies.reserves();
+        lua.set_app_data(strategies);
         lua.set_app_data(crate::credentials::RefreshFlights::default());
         let layered: Arc<LayeredTools> = Arc::default();
         lua.set_app_data(SlotStore::new(Arc::clone(&layered)));
@@ -3067,8 +3071,10 @@ impl LuaRuntime {
             tx: tx.clone(),
             hooked: agent_hooks.hooked(),
         });
-        registry
-            .set_compaction_strategy(crate::api::compaction::CompactionBridge { tx: tx.clone() });
+        registry.set_compaction_strategy(crate::api::compaction::CompactionBridge {
+            tx: tx.clone(),
+            reserves,
+        });
         lua.set_app_data(crate::api::compaction::StrategyWarnings::default());
         lua.set_app_data(agent_hooks);
         lua.set_app_data(crate::splash::VersionInfo::default());
@@ -5093,6 +5099,7 @@ async fn run_compaction_strategy(
         opts.set("instructions", call.instructions.as_deref())?;
         opts.set("context_size", call.context_size)?;
         opts.set("context_window", call.context_window)?;
+        opts.set("request_tokens", invocation.request_tokens())?;
         let agent = lua.create_userdata(agent)?;
         crate::api::compaction::raise_cancelled_as_table(lua, &agent)?;
         let ctx = lua.create_userdata(ctx)?;
@@ -5111,13 +5118,26 @@ async fn run_compaction_strategy(
     let result = match answer {
         Ok(Ok(())) => invocation.take_replacement(),
         _ if invocation.is_invalidated() => Err(CompactionError::Cancelled),
-        Ok(Err(error)) => Err(CompactionError::Failed(strip_traceback(&error))),
+        Ok(Err(error)) => Err(CompactionError::Failed(strategy_failure(&error))),
         Err(reason) => Err(CompactionError::Failed(reason.to_owned())),
     };
     if let Err(error) = &result {
         tracing::warn!(%agent_id, %plugin, strategy = %call.strategy, %error, "compaction strategy failed");
     }
     result
+}
+
+/// What a strategy raised, as the user reads it: mlua's error kind prefix
+/// and the Lua stack trace say nothing the message does not.
+fn strategy_failure(error: &mlua::Error) -> String {
+    let message = strip_traceback(error);
+    let message = message
+        .strip_prefix(RUNTIME_ERROR_PREFIX)
+        .unwrap_or(&message);
+    message
+        .split_once(LUA_TRACEBACK_MARKER)
+        .map_or(message, |(message, _)| message)
+        .to_owned()
 }
 
 fn pre_tool_verdict(lua: &Lua, answer: &LuaValue) -> Result<PreToolVerdict, String> {

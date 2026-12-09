@@ -1,7 +1,8 @@
 -- The bundled compaction strategies: `summary` asks a fresh agent to
 -- summarize the history, `instruct` asks the agent itself, on a fork that
 -- shares its request, to write a handoff note, and `auto` tries `instruct`
--- and falls back to `summary`.
+-- and falls back to `summary`. `instruct` steps aside to `summary` itself
+-- when the window has no room left for the handoff.
 
 local prompts = require("compaction.prompts")
 local strip = require("compaction.strip")
@@ -9,13 +10,32 @@ local strip = require("compaction.strip")
 local SUMMARY_ATTEMPTS = 3
 local MAX_TOOL_REJECTIONS = 2
 local MAX_NUDGES = 2
+-- Room the handoff reply needs, thinking included, or `instruct` does not fork.
+local HANDOFF_ROOM = 8192
+-- The reserve `instruct` and `auto` declare: the handoff room plus the tool
+-- round that crosses the threshold.
+local HANDOFF_RESERVE = 16384
+local CHARS_PER_TOKEN = 4
+local MAX_TOKENS = "max_tokens"
+local OUT_OF_ROOM = "out_of_room"
 local CHECKPOINT_QUESTION = "What did we do so far?"
 local EMPTY_REPLY = "the compaction reply was empty"
 local INCOMPLETE_HANDOFF = "the handoff note is missing required sections"
 local NO_STRATEGY = "no compaction strategy is available"
+local NO_ROOM = "the context window has no room left for a handoff note"
+local TRUNCATED_HANDOFF = "the handoff note was cut off at the token limit"
+
+-- Compactions whose `instruct` already fell back to `summary`, so `auto`
+-- does not summarize a second time after that summary failed.
+local summarized = setmetatable({}, { __mode = "k" })
 
 local function fail(message)
   error({ kind = "failed", message = tostring(message) }, 0)
+end
+
+--- The window cannot fit the handoff: `instruct` summarizes instead.
+local function out_of_room(message)
+  error({ kind = OUT_OF_ROOM, message = tostring(message) }, 0)
 end
 
 local function must(value, err)
@@ -39,8 +59,8 @@ local function release(helper, ctx)
   pcall(helper.close, helper, ctx)
 end
 
---- Sends {message} to {agent} and returns the reply text, or `nil` and the
---- error when the provider found the request too long.
+--- Sends {message} to {agent} and returns the completed turn, or `nil` and
+--- the error when the provider found the request too long.
 local function ask(agent, ctx, message)
   local turn = must(agent:send(ctx, message, { when = "idle" }))
   local result = must(turn:wait(ctx))
@@ -50,6 +70,10 @@ local function ask(agent, ctx, message)
     end
     fail(result.error.message or result.error.kind)
   end
+  return result
+end
+
+local function reply_text(result)
   if result.text == nil or result.text:match("^%s*$") then
     fail(EMPTY_REPLY)
   end
@@ -72,14 +96,14 @@ local function summary(agent, ctx, opts)
       model = { spec = config.model.spec, thinking = "off", fast = false },
       temporary = true,
     }))
-    local ok, text, err = pcall(ask, summarizer, ctx, prompts.summary_user(opts.instructions))
+    local ok, result, err = pcall(ask, summarizer, ctx, prompts.summary_user(opts.instructions))
     release(summarizer, ctx)
     if not ok then
-      error(text, 0)
+      error(result, 0)
     end
     overflow = err
-    if text then
-      must(agent:replace_history(ctx, checkpoint(text)))
+    if result then
+      must(agent:replace_history(ctx, checkpoint(reply_text(result))))
       return
     end
     strip.drop_oldest_round(messages)
@@ -96,7 +120,17 @@ local function is_handoff(text)
   return true
 end
 
-local function instruct_on(fork, agent, ctx, opts)
+--- Whether the fork's request, {prompt} included, leaves the handoff its room.
+local function has_room(opts, prompt)
+  if opts.context_window == nil or opts.request_tokens == nil then
+    return true
+  end
+  local request = opts.request_tokens + math.ceil(#prompt / CHARS_PER_TOKEN)
+  return opts.context_window - request >= HANDOFF_ROOM
+end
+
+--- A truncated reply is never nudged: the fork has no room left to answer.
+local function instruct_on(fork, agent, ctx, prompt)
   local rejected = 0
   must(fork:set_pre_tool_call_hook(ctx, function()
     if rejected < MAX_TOOL_REJECTIONS then
@@ -106,13 +140,16 @@ local function instruct_on(fork, agent, ctx, opts)
     return { abort = prompts.tool_abort }
   end))
   local function handoff(message)
-    local text, overflow = ask(fork, ctx, message)
-    if text == nil then
-      fail(overflow.message or overflow.kind)
+    local result, overflow = ask(fork, ctx, message)
+    if result == nil then
+      out_of_room(overflow.message or overflow.kind)
     end
-    return text
+    if result.reason == MAX_TOKENS then
+      out_of_room(TRUNCATED_HANDOFF)
+    end
+    return reply_text(result)
   end
-  local text = handoff(prompts.instruct(opts.instructions))
+  local text = handoff(prompt)
   for _ = 1, MAX_NUDGES do
     if is_handoff(text) then
       break
@@ -126,22 +163,34 @@ local function instruct_on(fork, agent, ctx, opts)
 end
 
 local function instruct(agent, ctx, opts)
-  local fork = must(agent:fork(ctx, { temporary = true }))
-  local ok, err = pcall(instruct_on, fork, agent, ctx, opts)
-  release(fork, ctx)
-  if not ok then
-    error(err, 0)
+  local prompt = prompts.instruct(opts.instructions)
+  local reason = NO_ROOM
+  if has_room(opts, prompt) then
+    local fork = must(agent:fork(ctx, { temporary = true }))
+    local ok, err = pcall(instruct_on, fork, agent, ctx, prompt)
+    release(fork, ctx)
+    if ok then
+      return
+    end
+    if type(err) ~= "table" or err.kind ~= OUT_OF_ROOM then
+      error(err, 0)
+    end
+    reason = err.message
   end
+  makima.log.warn("instruct compaction is out of room, summarizing instead: " .. reason)
+  summarized[ctx] = true
+  summary(agent, ctx, opts)
 end
 
 local function auto(agent, ctx, opts)
   local instruct = makima.compaction.get("instruct")
   if instruct then
+    summarized[ctx] = nil
     local ok, err = pcall(instruct, agent, ctx, opts)
     if ok then
       return
     end
-    if type(err) == "table" and err.kind == "cancelled" then
+    if summarized[ctx] or type(err) == "table" and err.kind == "cancelled" then
       error(err, 0)
     end
     makima.log.warn("instruct compaction failed, summarizing instead: " .. tostring(err))
@@ -169,5 +218,5 @@ local function strategy(run)
 end
 
 makima.compaction.register("summary", strategy(summary))
-makima.compaction.register("instruct", strategy(instruct))
-makima.compaction.register("auto", strategy(auto))
+makima.compaction.register("instruct", strategy(instruct), { reserve = HANDOFF_RESERVE })
+makima.compaction.register("auto", strategy(auto), { reserve = HANDOFF_RESERVE })

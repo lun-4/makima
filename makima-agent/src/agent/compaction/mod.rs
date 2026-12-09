@@ -240,6 +240,20 @@ impl CompactionInvocation {
         &self.history
     }
 
+    /// The estimated size of a request that carries the history with the
+    /// agent's request inputs, as a fork of it sends before its own message.
+    pub fn request_tokens(&self) -> u32 {
+        self.estimate_request(&self.history.messages)
+    }
+
+    /// {messages} with the system prompt and tools every request carries.
+    fn estimate_request(&self, messages: &[Message]) -> u32 {
+        match &self.inputs {
+            Some(inputs) => estimate_prompt_tokens(messages, &inputs.system, &inputs.schemas),
+            None => estimate_message_tokens(messages),
+        }
+    }
+
     /// The request inputs the agent's next request would send.
     pub fn request_inputs(&self) -> Option<&RequestInputs> {
         self.inputs.as_ref()
@@ -378,6 +392,13 @@ pub trait CompactionStrategy: Send + Sync + 'static {
     fn resolves<'a>(&'a self, _agent: AgentId, _name: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(std::future::ready(true))
     }
+
+    /// Tokens the strategy {name} (or the one an unknown name falls back to)
+    /// keeps free below the window to compact in. Asked after every response,
+    /// so it must answer without a round trip.
+    fn reserve(&self, _name: &str) -> u32 {
+        0
+    }
 }
 
 /// `ArcSwapOption` needs a sized payload, hence the `Box`.
@@ -500,12 +521,7 @@ async fn compact(
     // No compaction makes room for input it must keep whole, so none is paid
     // for when that input, with the system prompt and tools every request
     // carries, overflows the window.
-    let pending = match &invocation.inputs {
-        Some(inputs) => {
-            estimate_prompt_tokens(&invocation.unanswered, &inputs.system, &inputs.schemas)
-        }
-        None => estimate_message_tokens(&invocation.unanswered),
-    };
+    let pending = invocation.estimate_request(&invocation.unanswered);
     // The window of the request the compaction was assembled for, as the
     // provider prepared it, over the one its call was configured with.
     let window = invocation

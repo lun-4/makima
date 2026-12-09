@@ -1465,7 +1465,20 @@ impl<'h> Agent<'h> {
             },
             &self.model,
             &self.config,
+            self.strategy_reserve(),
         )
+    }
+
+    /// What the selected strategy keeps free to compact in: a lookup in the
+    /// strategy's own mirror, no round trip to where it runs.
+    fn strategy_reserve(&self) -> u32 {
+        let name = self
+            .compaction
+            .as_deref()
+            .unwrap_or(&self.config.compaction_strategy);
+        self.registry
+            .compaction_strategy()
+            .map_or(0, |strategy| strategy.reserve(name))
     }
 
     fn history_starts_with(&self, tip: HistoryTip) -> bool {

@@ -10,7 +10,7 @@ use makima_agent::agent::compaction::{
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, Result as LuaResult};
+use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
 use crate::runtime::{Request, loading_plugin_is, require_plugin_load};
 
@@ -18,6 +18,10 @@ pub const RESERVED_STRATEGY_ERROR: &str =
     "is a reserved compaction strategy name; only bundled plugins may register it";
 pub const UNKNOWN_STRATEGY_ERROR: &str = "unknown compaction strategy";
 const BLANK_STRATEGY_ERROR: &str = "compaction strategy name must not be blank";
+pub const RESERVE_ERROR: &str =
+    "compaction strategy reserve must be a whole number of tokens from 0 to 4294967295";
+pub const REGISTER_OPTIONS_ERROR: &str = "makima.compaction.register accepts only the option";
+const RESERVE_OPTION: &str = "reserve";
 const RESERVED_STRATEGIES: [&str; 3] = ["summary", "instruct", "auto"];
 const INDEX_METAMETHOD: &str = "__index";
 /// What an agent whose strategy is gone compacts with.
@@ -148,9 +152,14 @@ pub(crate) fn wrap_cancelled_functions(
 #[derive(Default)]
 pub(crate) struct StrategyWarnings(HashSet<AgentId>);
 
+/// The reserve each committed strategy declared, by name, kept outside the
+/// Lua thread so the host reads it on every threshold check without asking.
+pub(crate) type StrategyReserves = Arc<Mutex<HashMap<String, u32>>>;
+
 /// Hands every compaction to the Lua thread, where the agent's strategy runs.
 pub(crate) struct CompactionBridge {
     pub(crate) tx: Sender<Request>,
+    pub(crate) reserves: StrategyReserves,
 }
 
 impl CompactionStrategy for CompactionBridge {
@@ -186,6 +195,15 @@ impl CompactionStrategy for CompactionBridge {
             self.tx.send_async(request).await.is_ok() && answer.recv_async().await.unwrap_or(false)
         })
     }
+
+    fn reserve(&self, name: &str) -> u32 {
+        let reserves = self.reserves.lock_unpoisoned();
+        reserves
+            .get(name)
+            .or_else(|| reserves.get(FALLBACK_STRATEGY))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 /// The function and owning plugin of {name}. An unknown name resolves to
@@ -199,7 +217,7 @@ pub(crate) fn resolve_strategy(
     let store = lua.app_data_ref::<StrategyStore>()?;
     let found = |name: &str| {
         store
-            .0
+            .strategies
             .get(name)
             .map(|strategy| (strategy.run.clone(), Arc::clone(&strategy.owner)))
     };
@@ -220,24 +238,43 @@ pub(crate) fn resolve_strategy(
     fallback
 }
 
-struct Strategy {
+pub(crate) struct Strategy {
     owner: Arc<str>,
     run: Function,
+    reserve: u32,
 }
 
-/// Committed strategies of every successfully loaded plugin, by name.
+/// Committed strategies of every successfully loaded plugin, by name, and the
+/// mirror of their reserves the [`CompactionBridge`] reads.
 #[derive(Default)]
-pub(crate) struct StrategyStore(HashMap<String, Strategy>);
+pub(crate) struct StrategyStore {
+    strategies: HashMap<String, Strategy>,
+    reserves: StrategyReserves,
+}
 
-pub(crate) type PendingStrategies = Arc<Mutex<StrategyStore>>;
+pub(crate) type PendingStrategies = Arc<Mutex<HashMap<String, Strategy>>>;
 
 impl StrategyStore {
+    pub(crate) fn reserves(&self) -> StrategyReserves {
+        Arc::clone(&self.reserves)
+    }
+
     pub(crate) fn clear_plugin(&mut self, plugin: &str) {
-        self.0.retain(|_, strategy| *strategy.owner != *plugin);
+        self.strategies
+            .retain(|_, strategy| *strategy.owner != *plugin);
+        self.publish_reserves();
+    }
+
+    fn publish_reserves(&self) {
+        *self.reserves.lock_unpoisoned() = self
+            .strategies
+            .iter()
+            .map(|(name, strategy)| (name.clone(), strategy.reserve))
+            .collect();
     }
 
     fn foreign_owner(&self, name: &str, plugin: &str) -> Option<Arc<str>> {
-        self.0
+        self.strategies
             .get(name)
             .filter(|strategy| *strategy.owner != *plugin)
             .map(|strategy| Arc::clone(&strategy.owner))
@@ -246,10 +283,13 @@ impl StrategyStore {
 
 /// Replaces {plugin}'s committed strategies with the ones its load registered.
 pub(crate) fn commit_pending(lua: &Lua, plugin: &str, pending: &PendingStrategies) {
-    let registered = std::mem::take(&mut pending.lock_unpoisoned().0);
+    let registered = std::mem::take(&mut *pending.lock_unpoisoned());
     if let Some(mut store) = lua.app_data_mut::<StrategyStore>() {
-        store.clear_plugin(plugin);
-        store.0.extend(registered);
+        store
+            .strategies
+            .retain(|_, strategy| *strategy.owner != *plugin);
+        store.strategies.extend(registered);
+        store.publish_reserves();
     }
 }
 
@@ -258,7 +298,7 @@ pub(crate) fn commit_pending(lua: &Lua, plugin: &str, pending: &PendingStrategie
 pub(crate) fn validate_strategy(lua: &Lua, name: &str) -> Result<(), String> {
     let known = lua
         .app_data_ref::<StrategyStore>()
-        .is_some_and(|store| store.0.contains_key(name));
+        .is_some_and(|store| store.strategies.contains_key(name));
     if known {
         Ok(())
     } else {
@@ -272,9 +312,18 @@ pub(crate) fn validate_strategy(lua: &Lua, name: &str) -> Result<(), String> {
 /// is gone uses `summary`, with one warning per agent. The host decides when
 /// to compact (the context threshold, `/compact`, `Agent:compact`) and runs
 /// the strategy as `run(agent, ctx, opts)`, as the plugin that registered it,
-/// with `opts = { instructions?, context_size, context_window? }`.
+/// with `opts = { instructions?, context_size, context_window?, request_tokens }`.
 /// `instructions` joins the configured `compaction_instructions` and the
-/// ones of this request.
+/// ones of this request. `request_tokens` estimates a request that carries
+/// the history with the agent's system prompt and tools, as `agent:fork(ctx)`
+/// sends it before its own message.
+///
+/// The optional `reserve` of the third argument is how many tokens the
+/// strategy needs free below the context window to compact in, for example
+/// room for a reply the agent writes on a fork. An agent that selected the
+/// strategy compacts once its context leaves less than that free; the
+/// reserve only ever raises the configured `compaction_buffer`, and never
+/// past half the window. `instruct` and `auto` reserve 16384 tokens.
 ///
 /// The strategy succeeds by calling `agent:replace_history(ctx, messages)`
 /// exactly once; its return value is ignored. Returning without calling it,
@@ -301,12 +350,13 @@ pub(crate) fn validate_strategy(lua: &Lua, name: &str) -> Result<(), String> {
 ///
 /// @param name string Strategy name.
 /// @param run function Strategy, called as `run(agent, ctx, opts)`.
+/// @param opts table? `{ reserve? }`, a whole number of tokens.
 /// @return
 /// @example
 /// makima.compaction.register("keep_last", function(agent, ctx, opts)
 ///   local history = assert(agent:history(ctx))
 ///   assert(agent:replace_history(ctx, { history[#history] }))
-/// end)
+/// end, { reserve = 8192 })
 #[lua_fn]
 fn register(
     lua: &Lua,
@@ -314,7 +364,9 @@ fn register(
     #[ctx] plugin: Arc<str>,
     name: String,
     run: Function,
+    opts: Option<Table>,
 ) -> LuaResult<()> {
+    let reserve = opts.map_or(Ok(0), parse_reserve)?;
     require_plugin_load(lua, &plugin, "makima.compaction.register")?;
     if name.trim().is_empty() {
         return Err(mlua::Error::runtime(BLANK_STRATEGY_ERROR));
@@ -328,14 +380,44 @@ fn register(
     let owner = lua
         .app_data_ref::<StrategyStore>()
         .and_then(|store| store.foreign_owner(&name, &plugin))
-        .or_else(|| pending.0.contains_key(&name).then(|| Arc::clone(&plugin)));
+        .or_else(|| pending.contains_key(&name).then(|| Arc::clone(&plugin)));
     if let Some(owner) = owner {
         return Err(mlua::Error::runtime(format!(
             "compaction strategy {name:?} is already registered by plugin {owner:?}"
         )));
     }
-    pending.0.insert(name, Strategy { owner: plugin, run });
+    pending.insert(
+        name,
+        Strategy {
+            owner: plugin,
+            run,
+            reserve,
+        },
+    );
     Ok(())
+}
+
+fn parse_reserve(opts: Table) -> LuaResult<u32> {
+    for pair in opts.pairs::<LuaValue, LuaValue>() {
+        let (key, _) = pair?;
+        if key.as_string().is_none_or(|key| key != RESERVE_OPTION) {
+            return Err(mlua::Error::runtime(format!(
+                "{REGISTER_OPTIONS_ERROR} {RESERVE_OPTION:?}"
+            )));
+        }
+    }
+    match opts.raw_get::<LuaValue>(RESERVE_OPTION)? {
+        LuaValue::Nil => Ok(0),
+        LuaValue::Integer(tokens) => {
+            u32::try_from(tokens).map_err(|_| mlua::Error::runtime(RESERVE_ERROR))
+        }
+        LuaValue::Number(tokens)
+            if tokens.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&tokens) =>
+        {
+            Ok(tokens as u32)
+        }
+        _ => Err(mlua::Error::runtime(RESERVE_ERROR)),
+    }
 }
 
 /// Look up compaction strategy {name}, for example to run one strategy from
@@ -354,13 +436,16 @@ fn get(
     name: String,
 ) -> LuaResult<Option<Function>> {
     if loading_plugin_is(lua, &plugin)
-        && let Some(strategy) = pending.lock_unpoisoned().0.get(&name)
+        && let Some(strategy) = pending.lock_unpoisoned().get(&name)
     {
         return Ok(Some(strategy.run.clone()));
     }
-    Ok(lua
-        .app_data_ref::<StrategyStore>()
-        .and_then(|store| store.0.get(&name).map(|strategy| strategy.run.clone())))
+    Ok(lua.app_data_ref::<StrategyStore>().and_then(|store| {
+        store
+            .strategies
+            .get(&name)
+            .map(|strategy| strategy.run.clone())
+    }))
 }
 
 lua_table! {
@@ -369,4 +454,29 @@ lua_table! {
     "makima.compaction" => pub(crate) fn create_compaction_table(pending: PendingStrategies, plugin: Arc<str>), DOCS [
         register(pending, plugin), get(pending, plugin),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case("{}",                     Ok(0)         ; "absent_reserve_is_zero")]
+    #[test_case("{ reserve = 16384 }",    Ok(16_384)    ; "whole_tokens")]
+    #[test_case("{ reserve = 4294967295 }", Ok(u32::MAX) ; "largest_reserve")]
+    #[test_case("{ reserve = -1 }",       Err(RESERVE_ERROR) ; "negative_rejected")]
+    #[test_case("{ reserve = 1.5 }",      Err(RESERVE_ERROR) ; "fraction_rejected")]
+    #[test_case("{ reserve = 4294967296 }", Err(RESERVE_ERROR) ; "too_large_rejected")]
+    #[test_case("{ reserve = '1' }",      Err(RESERVE_ERROR) ; "string_rejected")]
+    #[test_case("{ reserved = 1 }",       Err(REGISTER_OPTIONS_ERROR) ; "unknown_option_rejected")]
+    fn reserve_option(source: &str, expected: Result<u32, &str>) {
+        let lua = Lua::new();
+        let opts: Table = lua.load(format!("return {source}")).eval().unwrap();
+        match (parse_reserve(opts), expected) {
+            (Ok(reserve), Ok(expected)) => assert_eq!(reserve, expected),
+            (Err(error), Err(expected)) => assert!(error.to_string().contains(expected), "{error}"),
+            (actual, expected) => panic!("{actual:?} != {expected:?}"),
+        }
+    }
 }

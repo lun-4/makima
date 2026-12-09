@@ -85,7 +85,10 @@ pub(crate) fn result_json(result: &TurnResult) -> JsonValue {
         "output_tokens": usage.output,
     });
     let status = match outcome {
-        TurnOutcome::Completed { .. } => "completed",
+        TurnOutcome::Completed { reason, .. } => {
+            value["reason"] = reason.to_string().into();
+            "completed"
+        }
         TurnOutcome::Failed { failure, .. } => {
             value["error"] = json!({
                 "kind": error_kind(failure.kind),

@@ -110,6 +110,8 @@ The bundled `compaction` plugin ships three strategies:
 | `instruct` | The agent itself writes a handoff note on a fork of its own conversation: same system prompt, tools and history, so the provider can reuse its prompt cache. Tool calls are refused, and a reply without the required sections gets up to two reminders. |
 | `auto` | `instruct` first, `summary` if `instruct` fails. Cancelling the compaction stops both. |
 
+`instruct` and `auto` keep 16384 tokens free, room for the handoff and the tool round that crosses the line, so on a small window they compact earlier than the buffer alone would. When that round leaves less than 8192 tokens for the handoff anyway, `instruct` steps aside and runs `summary` itself; `auto` is the better choice there, and a larger `compaction_buffer` gives handoffs more room.
+
 `agent.compaction_strategy` picks the strategy for new agents, and the `compaction` option changes it for one agent (`Agent:set_option`, or `compaction` when a plugin spawns a child). A child starts with its parent's choice, and a resumed session keeps what each agent had. An agent whose strategy is gone, for example because its plugin was removed, falls back to `summary` with one warning. If no strategy is loaded at all, compaction fails and the history stays.
 
 `agent.compaction_instructions` steers every compaction, and `/compact <text>` adds text for that one. After a compaction inside a turn, the agent gets a message telling it to carry on. `agent.post_compaction_instructions` follows every compaction, for example "re-read plan.md".
@@ -135,7 +137,7 @@ makima.compaction.register("keep_recent", function(agent, ctx, opts)
 end)
 ```
 
-Select it with `agent.compaction_strategy = "keep_recent"`. The names `summary`, `instruct` and `auto` are reserved for the bundled plugin. Helpers and forks the strategy creates with `temporary = true` leave nothing in the session and close when the compaction ends. See [`makima.compaction`](/docs/lua-api/#makima-compaction) for the full contract.
+A third argument, `{ reserve = tokens }`, asks the host to compact while that much of the window is still free, for a strategy that needs room of its own. Select it with `agent.compaction_strategy = "keep_recent"`. The names `summary`, `instruct` and `auto` are reserved for the bundled plugin. Helpers and forks the strategy creates with `temporary = true` leave nothing in the session and close when the compaction ends. See [`makima.compaction`](/docs/lua-api/#makima-compaction) for the full contract.
 
 `MAKIMA_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
 

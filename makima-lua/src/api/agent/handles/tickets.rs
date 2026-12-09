@@ -370,7 +370,9 @@ lua_class! {
     /// input_tokens, output_tokens (per-turn counters), output (captured array),
     /// origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
     /// and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-    /// captured is the last output when present. Failed results include error
+    /// captured is the last output when present. Completed results include reason
+    /// ("end_turn", "max_tokens" when the last reply stopped at the token limit,
+    /// "max_turns" or "compact"). Failed results include error
     /// ({ kind, message }), user_message and retryable; cancelled results include
     /// error ({ kind = "cancelled" }) and cancellation_reason. error.kind is one of
     /// "context_overflow", "aborted", "cancelled", "provider", "tool", "compaction"

@@ -7165,7 +7165,7 @@ fn contract_strategies() -> String {
         end)
         makima.compaction.register("pr_raise", function(agent, ctx)
             assert(agent:replace_history(ctx, checkpoint("raised")))
-            error("{STRATEGY_RAISE}")
+            error("{STRATEGY_RAISE}", 0)
         end)
         makima.compaction.register("pr_skip", function() end)
         pr_held_gate = makima.async.semaphore(1)
@@ -7205,12 +7205,13 @@ fn contract_strategies() -> String {
                     {{ "pr_twice", "{ALREADY_REPLACED_ERROR}" }},
                     {{ "pr_twice_empty", "{ALREADY_REPLACED_ERROR}" }},
                     {{ "pr_twice_bad_opts", "{ALREADY_REPLACED_ERROR}" }},
-                    {{ "pr_raise", "{STRATEGY_RAISE}" }},
+                    {{ "pr_raise", "{STRATEGY_RAISE}", exact = true }},
                     {{ "pr_skip", "{NO_REPLACEMENT_ERROR}" }},
                 }}) do
                     assert(child:set_option(ctx, "compaction", case[1]))
                     local failed = assert(assert(child:compact(ctx)):wait(ctx))
                     assert(failed.status == "failed" and failed.error:find(case[2], 1, true), tostring(failed.error))
+                    assert(not case.exact or failed.error == case[2], failed.error)
                     assert(#assert(child:history(ctx)) == kept)
                 end
                 assert(child:close(ctx))
@@ -8337,7 +8338,8 @@ fn fork_from_running_turn_carries_attachment() {
 }
 
 const CACHE_MODEL_SPEC: &str = "pr_cache/model";
-const CACHE_CONTEXT_WINDOW: u32 = 24_000;
+/// Leaves the handoff room `instruct` checks for on top of the fixture history.
+const CACHE_CONTEXT_WINDOW: u32 = 32_000;
 const CACHE_MAX_OUTPUT: u32 = 4_096;
 const CACHE_THINKING_BUDGET: u32 = 2_048;
 /// A context size over the threshold `CACHE_CONTEXT_WINDOW` leaves.
@@ -9061,9 +9063,10 @@ fn auto_cancel_never_starts_summary() {
     });
 }
 
-/// A history whose estimate is over the threshold compacts before the next
-/// input; the temporary `instruct` fork seeded with it never compacts
-/// itself, so its request reaches the provider with the whole history.
+/// A history whose estimate is over the threshold, with room left for the
+/// handoff, compacts before the next input; the temporary `instruct` fork
+/// seeded with it never compacts itself, so its request reaches the provider
+/// with the whole history.
 #[test]
 fn bundled_instruct_fork_over_threshold_reaches_provider_without_nested_compaction() {
     smol::block_on(async {
@@ -9078,7 +9081,7 @@ fn bundled_instruct_fork_over_threshold_reaches_provider_without_nested_compacti
                 local child = assert(makima.agent.spawn(ctx, {{
                     inherit_provider = true, silent = true, tools = {{}}, compaction = "instruct",
                     messages = {{
-                        {{ role = "user", content = {{ {{ type = "text", text = "{SEED} " .. string.rep("filler ", 130000) }} }} }},
+                        {{ role = "user", content = {{ {{ type = "text", text = "{SEED} " .. string.rep("filler ", 60500) }} }} }},
                         {{ role = "assistant", content = {{ {{ type = "text", text = "{FIRST_REPLY}" }} }} }},
                     }},
                 }}))
@@ -9141,5 +9144,85 @@ fn bundled_summary_runs_with_standard_options_and_keeps_a_truncated_reply() {
         truncated.stop_reason = Some(StopReason::MaxTokens);
         summary.reply.send(truncated).unwrap();
         fixture.finish().await;
+    });
+}
+
+const SMALL_WINDOW: u32 = 45_056;
+/// Over the 28,672 tokens `instruct`'s reserve leaves [`SMALL_WINDOW`] and
+/// under the 36,045 the default 20% buffer leaves it.
+const SMALL_WINDOW_MEASURED: u32 = 30_000;
+const SMALL_WINDOW_SPEC: &str = "pr_small/model";
+const SMALL_WINDOW_COMMAND: &str = "/pr_small_window";
+
+/// The threshold uses the reserve of the strategy the agent selected: on a
+/// small window `instruct` compacts a context the configured buffer of
+/// `summary` still lets through.
+#[test_case::test_case("instruct", true ; "instruct_reserve_compacts_earlier")]
+#[test_case::test_case("summary", false ; "summary_keeps_the_configured_buffer")]
+fn small_window_threshold_follows_the_selected_strategy(strategy: &str, compacts: bool) {
+    let source = format!(
+        r#"
+        local prompts = require("compaction.prompts")
+        local HANDOFF = table.concat(prompts.required_headings, "\n- noted\n") .. "\n- noted"
+        local replies = {{}}
+        local function text(value, input)
+            return {{
+                message = {{ role = "assistant", content = {{ {{ type = "text", text = value }} }} }},
+                usage = {{ input_tokens = input, output_tokens = 7 }},
+                stop_reason = "end_turn",
+            }}
+        end
+        makima.api.register_provider({{
+            id = "pr_small", display_name = "Small window",
+            models = {{ {{ id = "model", context_window = {SMALL_WINDOW}, max_output_tokens = 4096, tier = "strong" }} }},
+            prepare = function()
+                return {{ stream = function()
+                    return assert(table.remove(replies, 1), "unscripted request")
+                end }}
+            end,
+        }})
+        makima.api.register_command({{
+            name = "{SMALL_WINDOW_COMMAND}", tui_only = false,
+            handler = function(_, ctx)
+                local child = assert(makima.agent.spawn(ctx, {{
+                    inherit_provider = true, silent = true, tools = {{}}, compaction = "{strategy}",
+                }}))
+                table.insert(replies, text("{FIRST_REPLY}", {SMALL_WINDOW_MEASURED}))
+                if {compacts} then
+                    table.insert(replies, text(HANDOFF, 100))
+                end
+                table.insert(replies, text("{FINAL_REPLY}", 100))
+                for _, prompt in ipairs({{ "{SEED}", "{NEXT_PROMPT}" }}) do
+                    local result = assert(assert(child:send(ctx, prompt, {{ when = "idle" }})):wait(ctx))
+                    assert(result.status == "completed", result.error and result.error.message)
+                end
+                local history = assert(child:history(ctx))
+                assert((history[2].content[1].text == HANDOFF) == {compacts}, makima.json.encode(history))
+                assert(#replies == 0, "every scripted reply was requested")
+                assert(child:close(ctx))
+            end,
+        }})
+        "#
+    );
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            "pr_small_window",
+            FixtureOptions {
+                plugin_source: source,
+                bundled_compaction: true,
+                lua_provider: Some(SMALL_WINDOW_SPEC),
+                ..Default::default()
+            },
+            "",
+        );
+        root_settled(&fixture).await;
+        let command = run_command(
+            &fixture._host.command_registry(),
+            SMALL_WINDOW_COMMAND,
+            0,
+            None,
+        );
+        command_result(&fixture, &command).await;
+        shutdown_manager(&fixture.manager).await;
     });
 }

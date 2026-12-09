@@ -22,25 +22,34 @@ fn min_output(model: &Model) -> u32 {
 /// cost more: on a small window that is half the context, and compacting that
 /// early hurts worse than the odd turn whose output budget gets trimmed.
 ///
-/// Whatever the floor and the buffer work out to, [`MAX_RESERVED_PERCENT`] has
-/// the last word, because a reservation that eats the window leaves compaction
-/// nothing to compact into.
-fn reserved(model: &Model, config: &AgentConfig) -> u32 {
+/// A strategy that needs room of its own to compact, such as `instruct` for
+/// its handoff, declares {strategy_reserve}; it only ever raises the buffer.
+///
+/// Whatever the floor, the buffer and the strategy work out to,
+/// [`MAX_RESERVED_PERCENT`] has the last word, because a reservation that eats
+/// the window leaves compaction nothing to compact into.
+fn reserved(model: &Model, config: &AgentConfig, strategy_reserve: u32) -> u32 {
     config
         .compaction_buffer
         .resolve(model.context_window)
         .max(min_output(model))
+        .max(strategy_reserve)
         .min(percent_of(model.context_window, MAX_RESERVED_PERCENT))
 }
 
 /// What [`reserved`] leaves the transcript. Always a real number of tokens, so
 /// `>=` against it is a threshold a session can sit below.
-fn usable(model: &Model, config: &AgentConfig) -> u32 {
-    model.context_window - reserved(model, config)
+fn usable(model: &Model, config: &AgentConfig, strategy_reserve: u32) -> u32 {
+    model.context_window - reserved(model, config, strategy_reserve)
 }
 
-pub(crate) fn is_overflow(usage: &TokenUsage, model: &Model, config: &AgentConfig) -> bool {
-    usage.context_tokens() >= usable(model, config)
+pub(crate) fn is_overflow(
+    usage: &TokenUsage,
+    model: &Model,
+    config: &AgentConfig,
+    strategy_reserve: u32,
+) -> bool {
+    usage.context_tokens() >= usable(model, config, strategy_reserve)
 }
 
 pub(crate) fn auto_compact_enabled() -> bool {
@@ -55,6 +64,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    const HANDOFF_RESERVE: u32 = 16_384;
 
     fn small_context_model(context_window: u32) -> Model {
         let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
@@ -89,7 +100,7 @@ mod tests {
             cache_creation,
         };
         assert_eq!(
-            is_overflow(&usage, &model, &AgentConfig::default()),
+            is_overflow(&usage, &model, &AgentConfig::default(), 0),
             expected
         );
     }
@@ -107,6 +118,30 @@ mod tests {
             compaction_buffer: buffer,
             ..Default::default()
         };
-        assert_eq!(is_overflow(&usage, &model, &config), expected);
+        assert_eq!(is_overflow(&usage, &model, &config, 0), expected);
+    }
+
+    #[test_case(45_056,  HANDOFF_RESERVE, 28_671,  false ; "small_window_below_raised_threshold")]
+    #[test_case(45_056,  HANDOFF_RESERVE, 28_672,  true  ; "small_window_reserve_raises_threshold")]
+    #[test_case(45_056,  0,               36_044,  false ; "small_window_without_reserve_keeps_buffer")]
+    #[test_case(200_000, HANDOFF_RESERVE, 159_999, false ; "large_window_buffer_already_covers_reserve")]
+    #[test_case(200_000, HANDOFF_RESERVE, 160_000, true  ; "large_window_threshold_unchanged")]
+    #[test_case(24_000,  HANDOFF_RESERVE, 11_999,  false ; "reserve_capped_below_half")]
+    #[test_case(24_000,  HANDOFF_RESERVE, 12_000,  true  ; "reserve_capped_at_half")]
+    fn strategy_reserve_raises_threshold(
+        context_window: u32,
+        strategy_reserve: u32,
+        input: u32,
+        expected: bool,
+    ) {
+        let model = small_context_model(context_window);
+        let usage = TokenUsage {
+            input,
+            ..Default::default()
+        };
+        assert_eq!(
+            is_overflow(&usage, &model, &AgentConfig::default(), strategy_reserve),
+            expected
+        );
     }
 }

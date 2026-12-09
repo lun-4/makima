@@ -2606,7 +2606,9 @@ duration_ms (immutable elapsed milliseconds for this turn), usage,
 input_tokens, output_tokens (per-turn counters), output (captured array),
 origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
 and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-captured is the last output when present. Failed results include error
+captured is the last output when present. Completed results include reason
+("end_turn", "max_tokens" when the last reply stopped at the token limit,
+"max_turns" or "compact"). Failed results include error
 ({ kind, message }), user_message and retryable; cancelled results include
 error ({ kind = "cancelled" }) and cancellation_reason. error.kind is one of
 "context_overflow", "aborted", "cancelled", "provider", "tool", "compaction"
@@ -3104,7 +3106,7 @@ is compacted; the strategy the agent selected decides how.
 ### `makima.compaction.register()` {#makima-compaction-register}
 
 ```lua
-makima.compaction.register({name}, {run})
+makima.compaction.register({name}, {run}, {opts?})
 ```
 
 Register compaction strategy {name}. An agent selects a strategy by name
@@ -3113,9 +3115,18 @@ option, or `agent.compaction_strategy` in config); an agent whose strategy
 is gone uses `summary`, with one warning per agent. The host decides when
 to compact (the context threshold, `/compact`, `Agent:compact`) and runs
 the strategy as `run(agent, ctx, opts)`, as the plugin that registered it,
-with `opts = { instructions?, context_size, context_window? }`.
+with `opts = { instructions?, context_size, context_window?, request_tokens }`.
 `instructions` joins the configured `compaction_instructions` and the
-ones of this request.
+ones of this request. `request_tokens` estimates a request that carries
+the history with the agent's system prompt and tools, as `agent:fork(ctx)`
+sends it before its own message.
+
+The optional `reserve` of the third argument is how many tokens the
+strategy needs free below the context window to compact in, for example
+room for a reply the agent writes on a fork. An agent that selected the
+strategy compacts once its context leaves less than that free; the
+reserve only ever raises the configured `compaction_buffer`, and never
+past half the window. `instruct` and `auto` reserve 16384 tokens.
 
 The strategy succeeds by calling `agent:replace_history(ctx, messages)`
 exactly once; its return value is ignored. Returning without calling it,
@@ -3144,6 +3155,7 @@ loading.
 
 - `{name}` (`string`) Strategy name.
 - `{run}` (`function`) Strategy, called as `run(agent, ctx, opts)`.
+- `{opts?}` (`table?`) `{ reserve? }`, a whole number of tokens.
 
 **Example:**
 
@@ -3151,7 +3163,7 @@ loading.
 makima.compaction.register("keep_last", function(agent, ctx, opts)
   local history = assert(agent:history(ctx))
   assert(agent:replace_history(ctx, { history[#history] }))
-end)
+end, { reserve = 8192 })
 ```
 
 ---
