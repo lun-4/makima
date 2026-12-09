@@ -6,9 +6,9 @@ use makima_agent::agent::compaction::{
 };
 use makima_agent::config_change::prepare_selection;
 use makima_agent::manager::{AgentIncarnation, RetainedTurn};
-use makima_agent::session_coordinator::SessionCoordinatorHandle;
-use makima_agent::session_defaults;
-use makima_agent::session_options::{
+use makima_agent::session::coordinator::SessionCoordinatorHandle;
+use makima_agent::session::defaults as session_defaults;
+use makima_agent::session::options::{
     COMPACTION_OPTION_ID, DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, MODEL_OPTION_ID,
     SessionOptionError, THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
 };

@@ -6,8 +6,8 @@ use makima_agent::actor::{
     PreparedOperationTicket, PreparedTransaction, PreparedTurn, TurnTicket,
 };
 use makima_agent::config_change::prepare_selection;
-use makima_agent::session_checkpoint::stored_agent_config;
-use makima_agent::session_options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
+use makima_agent::session::checkpoint::stored_agent_config;
+use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
 use makima_agent::{
     AgentId, AgentInput, AgentMode, AgentRef, CancelToken, EffectiveAgentConfig, EventSender,
 };

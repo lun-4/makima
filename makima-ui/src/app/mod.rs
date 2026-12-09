@@ -107,7 +107,7 @@ use crate::theme::ThemesProvider;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
 #[cfg(test)]
-use makima_agent::session_writer::SessionWriter;
+use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::Position;
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
@@ -466,7 +466,7 @@ pub struct App {
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) coordinator: Option<makima_agent::session_coordinator::SessionCoordinatorHandle>,
+    pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: EventHandle,
     tool_filter: ToolFilter,
@@ -1605,13 +1605,13 @@ impl App {
                 if self.coordinator.is_none() {
                     self.permissions.set_yolo(enabled);
                     self.apply_toggled_option(
-                        makima_agent::session_options::YOLO_OPTION_ID,
+                        makima_agent::session::options::YOLO_OPTION_ID,
                         enabled,
                     );
                     vec![]
                 } else {
                     vec![Action::SetSessionOption {
-                        id: makima_agent::session_options::YOLO_OPTION_ID,
+                        id: makima_agent::session::options::YOLO_OPTION_ID,
                         enabled,
                     }]
                 }
@@ -3489,7 +3489,7 @@ impl App {
     /// Without a coordinator there is nothing to await, so it applies at once.
     fn toggle_coordinator_option(&mut self, id: &'static str, current: bool) -> Vec<Action> {
         if self.coordinator.is_none() {
-            if id == makima_agent::session_options::YOLO_OPTION_ID {
+            if id == makima_agent::session::options::YOLO_OPTION_ID {
                 self.permissions.set_yolo(!current);
             }
             self.apply_toggled_option(id, !current);
@@ -3502,7 +3502,7 @@ impl App {
     /// it (or immediately when there is no coordinator); the commit itself
     /// already projected YOLO onto the permissions.
     pub(crate) fn apply_toggled_option(&mut self, id: &str, enabled: bool) {
-        use makima_agent::session_options::YOLO_OPTION_ID;
+        use makima_agent::session::options::YOLO_OPTION_ID;
         let message = match id {
             YOLO_OPTION_ID => {
                 if enabled {
@@ -3617,7 +3617,7 @@ impl App {
                 vec![Action::Btw(question.to_string(), images)]
             }
             BuiltinOperation::ToggleYolo => self.toggle_coordinator_option(
-                makima_agent::session_options::YOLO_OPTION_ID,
+                makima_agent::session::options::YOLO_OPTION_ID,
                 self.permissions.is_yolo(),
             ),
             BuiltinOperation::Exit => self.quit(),

@@ -44,18 +44,18 @@ use makima_agent::manager::AgentResidency;
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::rewind::RewindOutcome;
+use makima_agent::session::coordinator::{
+    ModelPreparer, SessionCoordinatorHandle, canonical_directory, publication_claim,
+};
+use makima_agent::session::defaults as session_defaults;
+use makima_agent::session::options::{
+    DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
+};
+use makima_agent::session::recovery::OpenModel;
 use makima_agent::session::{
     self, Durability, FrontendServices, OpenRequest, PrepareOptions, PreparedSession, ResetSeed,
     SessionEvent, SessionPersistence, SessionSource, set_title,
 };
-use makima_agent::session_coordinator::{
-    ModelPreparer, SessionCoordinatorHandle, canonical_directory, publication_claim,
-};
-use makima_agent::session_defaults;
-use makima_agent::session_options::{
-    DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
-};
-use makima_agent::session_recovery::OpenModel;
 use makima_agent::tools::FileWriteLocks;
 #[cfg(test)]
 use makima_agent::tools::offload::OffloadStore;
@@ -135,7 +135,7 @@ use crate::repaint::{Dirty, IDLE_POLL};
 use crate::terminal;
 use crate::theme::ThemesProvider;
 #[cfg(test)]
-use makima_agent::session_writer::SessionWriter;
+use makima_agent::session::writer::SessionWriter;
 
 mod approval;
 #[cfg(test)]
@@ -1068,7 +1068,7 @@ impl SessionRuntime {
             self.app.restore_resumed_session();
             let (manager, root) = self.handles.manager_and_root();
             if let Ok(count) = manager.pending_continuation_count()
-                && let Some(message) = makima_agent::session_recovery::continuation_notice(count)
+                && let Some(message) = makima_agent::session::recovery::continuation_notice(count)
             {
                 self.app.flash(message);
             }
@@ -3345,7 +3345,7 @@ impl<'t> EventLoop<'t> {
                             if let Some(rt) = runtime {
                                 let (manager, root) = rt.handles.manager_and_root();
                                 if let Ok(actor) = manager.actor(root) {
-                                    actor.cancel_all();
+                                    actor.cancel_existing();
                                 }
                                 let _ = bounded_session_op(
                                     async {
@@ -3380,10 +3380,10 @@ impl<'t> EventLoop<'t> {
                     })
                     .await;
                     let reply = smol::unblock(move || {
-                        makima_agent::session_writer::forget(&sessions_dir, id)
+                        makima_agent::session::writer::forget(&sessions_dir, id)
                             .map_err(|error| error.to_string())?;
                         guard
-                            .publish(|| makima_agent::session_writer::delete(&sessions_dir, id))
+                            .publish(|| makima_agent::session::writer::delete(&sessions_dir, id))
                             .map_err(|error| error.to_string())?
                             .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.to_owned())?
                             .map(|_| json!(true))
@@ -3530,10 +3530,10 @@ impl<'t> EventLoop<'t> {
                     let lease = RenewingDeletionLease::new(lease);
                     let guard = lease.publication_guard();
                     let result = smol::unblock(move || {
-                        makima_agent::session_writer::forget(&sessions_dir, id)
+                        makima_agent::session::writer::forget(&sessions_dir, id)
                             .map_err(|error| error.to_string())?;
                         guard
-                            .publish(|| makima_agent::session_writer::delete(&sessions_dir, id))
+                            .publish(|| makima_agent::session::writer::delete(&sessions_dir, id))
                             .map_err(|error| error.to_string())?
                             .ok_or_else(|| LOCK_LOST_REPLACEMENT_ERR.to_owned())?
                             .map_err(|error| error.to_string())
@@ -5826,11 +5826,11 @@ mod tests {
     use crate::selection::SelectionZone;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use makima_agent::CompactionOutcome;
-    use makima_agent::session_options::{
+    use makima_agent::session::options::{
         SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner, SessionOptionValue,
         SessionOptionsSnapshot, YOLO_OPTION_ID,
     };
-    use makima_agent::session_writer::SessionIo;
+    use makima_agent::session::writer::SessionIo;
     use makima_agent::tools::ToolRegistry;
     use makima_agent::tools::offload::{MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError};
     use makima_agent::{
@@ -6541,7 +6541,7 @@ end })
             })
             .unwrap();
         config.options.insert(
-            makima_agent::session_options::FAST_PENDING_MODEL_OPTION_ID.into(),
+            makima_agent::session::options::FAST_PENDING_MODEL_OPTION_ID.into(),
             config.model.clone(),
         );
         journal
@@ -6572,7 +6572,7 @@ end })
                     Some(
                         config
                             .options
-                            .get(makima_agent::session_options::FAST_PENDING_MODEL_OPTION_ID)
+                            .get(makima_agent::session::options::FAST_PENDING_MODEL_OPTION_ID)
                             .cloned(),
                     )
                 }
@@ -7066,12 +7066,15 @@ end })
                 .options
                 .iter()
                 .find(|option| {
-                    option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+                    option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
                 })
                 .unwrap()
                 .current_value
                 .clone();
-            assert_eq!(yolo.as_ref(), makima_agent::session_options::DISABLED_VALUE);
+            assert_eq!(
+                yolo.as_ref(),
+                makima_agent::session::options::DISABLED_VALUE
+            );
             release_runtime(runtime);
         });
     }
@@ -10899,7 +10902,7 @@ end })
                 .options
                 .iter()
                 .find(|option| {
-                    option.definition.id.as_ref() == makima_agent::session_options::MODEL_OPTION_ID
+                    option.definition.id.as_ref() == makima_agent::session::options::MODEL_OPTION_ID
                 })
                 .unwrap()
                 .current_value
@@ -12203,15 +12206,15 @@ end })
                 .options
                 .iter()
                 .find(|option| {
-                    option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+                    option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
                 })
                 .unwrap()
                 .current_value
                 .as_ref(),
             if persisted_yolo {
-                makima_agent::session_options::ENABLED_VALUE
+                makima_agent::session::options::ENABLED_VALUE
             } else {
-                makima_agent::session_options::DISABLED_VALUE
+                makima_agent::session::options::DISABLED_VALUE
             }
         );
         release_runtime(runtime);
@@ -12251,12 +12254,12 @@ end })
             .options
             .iter()
             .find(|option| {
-                option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+                option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
             })
             .unwrap();
         assert_eq!(
             yolo.current_value.as_ref(),
-            makima_agent::session_options::ENABLED_VALUE
+            makima_agent::session::options::ENABLED_VALUE
         );
         release_runtime(runtime);
     }
@@ -12291,12 +12294,12 @@ end })
             .options
             .iter()
             .find(|option| {
-                option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+                option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
             })
             .unwrap();
         assert_eq!(
             yolo.current_value.as_ref(),
-            makima_agent::session_options::ENABLED_VALUE
+            makima_agent::session::options::ENABLED_VALUE
         );
 
         smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
@@ -12348,15 +12351,15 @@ end })
                 .options
                 .iter()
                 .find(|option| {
-                    option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+                    option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
                 })
                 .unwrap()
                 .current_value
                 .as_ref(),
             if current_yolo {
-                makima_agent::session_options::ENABLED_VALUE
+                makima_agent::session::options::ENABLED_VALUE
             } else {
-                makima_agent::session_options::DISABLED_VALUE
+                makima_agent::session::options::DISABLED_VALUE
             }
         );
         let rules = runtime.app.permissions.session_rules_snapshot();

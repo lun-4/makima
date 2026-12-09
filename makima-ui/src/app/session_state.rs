@@ -13,7 +13,7 @@ use makima_agent::plan_state;
 #[cfg(test)]
 use makima_agent::{AgentMode, ModeRegistry, RunSettings, SessionDefaults};
 #[cfg(test)]
-use makima_agent::{modes, session_defaults};
+use makima_agent::{modes, session::defaults as session_defaults};
 #[cfg(test)]
 use makima_providers::Model;
 #[cfg(test)]
@@ -235,7 +235,7 @@ mod tests {
     use super::*;
     use crate::components::test_model;
     use makima_agent::ModeDef;
-    use makima_agent::session_options::FAST_PENDING_MODEL_OPTION_ID;
+    use makima_agent::session::options::FAST_PENDING_MODEL_OPTION_ID;
     use makima_providers::ThinkingConfig;
     use makima_providers::model::FastSupport;
     use makima_storage::id::AgentId;

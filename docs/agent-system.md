@@ -378,18 +378,18 @@ Live execution resources, pending permission prompts, shell processes, and plugi
 | Manager public projections | `makima-agent/src/manager/types.rs` |
 | Work capacity and graph transitions | `makima-agent/src/manager/work.rs` |
 | Session journal and durable state fold | `makima-agent/src/journal.rs`, `makima-storage/src/session_state.rs` |
-| Session pipeline and restart continuation | `makima-agent/src/session/open.rs`, `makima-agent/src/session_recovery.rs` |
+| Session pipeline and restart continuation | `makima-agent/src/session/open.rs`, `makima-agent/src/session/recovery.rs` |
 | Plugin state and recorded instructions | `makima-agent/src/state.rs`, `makima-lua/src/api/state.rs`, `makima-agent/src/context.rs` |
 | Per-agent rewind and plan slots | `makima-agent/src/rewind.rs`, `makima-agent/src/plan_state.rs` |
 | Session format | `makima-storage/src/sessions.rs` |
-| Append-only writer and save receipts | `makima-agent/src/session_writer.rs`, `makima-agent/src/session_checkpoint.rs` |
+| Append-only writer and save receipts | `makima-agent/src/session/writer.rs`, `makima-agent/src/session/checkpoint.rs` |
 | Manager errors | `makima-agent/src/manager/manager_error.rs` |
 | TUI session setup and replacement | `makima-ui/src/event_loop.rs` |
 | Lua agent backend and API | `makima-lua/src/api/agent.rs`, `makima-lua/src/api/agent/handles/` |
 | Lua orchestration, targets and plugin authority | `makima-lua/src/orchestration.rs`, `makima-lua/src/orchestration/targets.rs` |
 | Prepared operations and durable commit | `makima-agent/src/actor/prepared.rs`, `makima-agent/src/actor/history_edit.rs` |
 | Publication state and session lock guard | `makima-storage/src/checkpoint.rs`, `makima-storage/src/session_lock.rs` |
-| Session coordinator | `makima-agent/src/session_coordinator.rs` |
+| Session coordinator | `makima-agent/src/session/coordinator.rs` |
 | Shared backend and frontend profiles | `makima-agent/src/headless.rs` |
 | Lua turn-scoped authority | `makima-lua/src/runtime.rs`, `makima-lua/src/api/util/ctx.rs` |
 | Configured graph limits | `makima-config/src/lib.rs` |

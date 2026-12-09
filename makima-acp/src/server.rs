@@ -23,13 +23,13 @@ use makima_agent::headless::{
     self, FrontendProfile, InteractiveInputSender, InteractiveParams, RootBinding, WorkCancel,
 };
 use makima_agent::permissions::PermissionAnswer;
+use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
+use makima_agent::session::defaults as session_defaults;
+use makima_agent::session::options::{SessionOptionError, SessionOptionsSnapshot};
 use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
 };
-use makima_agent::session_coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
-use makima_agent::session_defaults;
-use makima_agent::session_options::{SessionOptionError, SessionOptionsSnapshot};
 use makima_agent::tools::QuestionMode;
 use makima_agent::{
     AgentManagerHandle, AgentRef, CancelScope, Envelope, ModeError, TurnId, TurnTicket,
@@ -212,21 +212,25 @@ type PendingState = Arc<Mutex<Pending>>;
 struct OptionProjection {
     out_tx: Sender<Value>,
     session_id: SessionId,
-    read: makima_agent::session_coordinator::SessionReadHandle,
+    read: makima_agent::session::coordinator::SessionReadHandle,
     supports_boolean: bool,
     emitted_version: Mutex<u64>,
 }
 
 impl OptionProjection {
-    fn apply(&self, snapshot: &makima_agent::session_options::SessionOptionsSnapshot) {
+    fn apply(&self, snapshot: &makima_agent::session::options::SessionOptionsSnapshot) {
         self.update(snapshot, false);
     }
 
-    fn emit(&self, snapshot: &makima_agent::session_options::SessionOptionsSnapshot) {
+    fn emit(&self, snapshot: &makima_agent::session::options::SessionOptionsSnapshot) {
         self.update(snapshot, true);
     }
 
-    fn update(&self, snapshot: &makima_agent::session_options::SessionOptionsSnapshot, emit: bool) {
+    fn update(
+        &self,
+        snapshot: &makima_agent::session::options::SessionOptionsSnapshot,
+        emit: bool,
+    ) {
         let mut emitted_version = self.emitted_version.lock().unwrap();
         if snapshot.version <= *emitted_version {
             return;
@@ -1039,7 +1043,7 @@ fn emit_available_commands(
 fn emit_config_options(
     out_tx: &Sender<Value>,
     session_id: &SessionId,
-    snapshot: &makima_agent::session_options::SessionOptionsSnapshot,
+    snapshot: &makima_agent::session::options::SessionOptionsSnapshot,
     supports_boolean: bool,
 ) {
     session_update(
@@ -1053,7 +1057,7 @@ fn emit_config_options(
 
 fn watch_config_options(
     projection: Arc<OptionProjection>,
-    mut subscription: makima_agent::session_options::SessionOptionsSubscription,
+    mut subscription: makima_agent::session::options::SessionOptionsSubscription,
 ) -> smol::Task<()> {
     smol::spawn(async move {
         loop {
@@ -1089,7 +1093,7 @@ fn validate_session<'a>(srv: &'a Server, requested: &str) -> Result<&'a SessionS
     let session = srv.session.as_ref().ok_or_else(no_session)?;
     let active = session.handle.session_id.to_string();
     if active != requested
-        || makima_agent::session_coordinator::SessionCoordinatorHandle::resolve(
+        || makima_agent::session::coordinator::SessionCoordinatorHandle::resolve(
             session.handle.session_id.id(),
         )
         .is_err()
@@ -1402,9 +1406,9 @@ async fn handle_set_config(srv: &mut Server, raw: &Value) -> Result<AgentRespons
     let value = match req.value {
         SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
         SessionConfigOptionValue::Boolean { value } => String::from(if value {
-            makima_agent::session_options::ENABLED_VALUE
+            makima_agent::session::options::ENABLED_VALUE
         } else {
-            makima_agent::session_options::DISABLED_VALUE
+            makima_agent::session::options::DISABLED_VALUE
         }),
         _ => return Err(AcpError::invalid_params()),
     };

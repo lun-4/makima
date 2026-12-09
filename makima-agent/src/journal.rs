@@ -33,7 +33,7 @@ use crate::actor::{
     MAX_PENDING_PREVIEW_BYTES, StoredTurnProgress, TurnResult, TurnResultStorageError,
 };
 use crate::context::{CONTEXT_MANIFEST, ContextUpdate, manifest_hash};
-use crate::session_writer::{AppendAck, Receipt, SessionWriter, WriterError};
+use crate::session::writer::{AppendAck, Receipt, SessionWriter, WriterError};
 use crate::state::{
     StateChangeEvent, StateChangeReason, StateEdit, StateError, StateRevision, StateRuntime,
     StateScope, read_slot, validate_access, validate_record,
@@ -3044,7 +3044,7 @@ mod tests {
     use crate::actor::{
         ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES, TurnProvenance, TurnResult,
     };
-    use crate::session_writer::{Record, SessionWriter, StoredSession};
+    use crate::session::writer::{Record, SessionWriter, StoredSession};
     use crate::tools::offload::OffloadStore;
     use crate::{HistorySnapshot, Post, ToolOutput, TurnCancellationReason, TurnOutcome};
     use makima_providers::{Message, TokenUsage};
@@ -3425,7 +3425,7 @@ mod tests {
                 })
                 .unwrap();
             let writer =
-                crate::session_writer::SessionWriter::open_session(directory.path(), &session)
+                crate::session::writer::SessionWriter::open_session(directory.path(), &session)
                     .unwrap();
             journal.bind_writer(writer.clone()).unwrap();
             journal.bind_writer(writer).unwrap();
@@ -4014,7 +4014,7 @@ mod tests {
             session.bind_root_id(agent).unwrap();
             let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
             let writer =
-                crate::session_writer::SessionWriter::open_session(directory.path(), &session)
+                crate::session::writer::SessionWriter::open_session(directory.path(), &session)
                     .unwrap();
             journal.bind_writer(writer).unwrap();
             let backend = Arc::new(FailingOffload {

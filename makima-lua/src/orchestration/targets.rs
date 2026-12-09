@@ -1,7 +1,7 @@
 use arc_swap::ArcSwapOption;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::session_coordinator::ConfigMutation;
+use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
     AgentActorHandle, AgentReactivator, AgentRef,
     agent::LoadedInstructions,

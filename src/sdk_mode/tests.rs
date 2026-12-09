@@ -7,8 +7,8 @@ use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
-use makima_agent::session_coordinator::{SessionCheckpoint, SessionCheckpointKind};
-use makima_agent::session_options::{
+use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
+use makima_agent::session::options::{
     SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner, SessionOptionValue,
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
@@ -97,7 +97,7 @@ struct TerminalSyncGate {
     gate: Option<(Sender<()>, Receiver<()>)>,
 }
 
-impl makima_agent::session_writer::SessionIo for TerminalSyncGate {
+impl makima_agent::session::writer::SessionIo for TerminalSyncGate {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let written = Write::write(&mut self.file, bytes)?;
         self.buffered.extend_from_slice(&bytes[..written]);
@@ -1261,7 +1261,7 @@ impl ProviderBackend for GatedSdkBackend {
 
 struct PendingSdkSession {
     handle: InteractiveHandle,
-    coordinator: makima_agent::session_coordinator::SessionCoordinatorHandle,
+    coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
     shared: Arc<Mutex<Shared>>,
     pump: smol::Task<()>,
     out_rx: Receiver<String>,
@@ -1765,7 +1765,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     assert_eq!(notice["subtype"], "warning");
     assert_eq!(
         notice["message"],
-        makima_agent::session_recovery::continuation_notice(1).unwrap()
+        makima_agent::session::recovery::continuation_notice(1).unwrap()
     );
     requests.recv_timeout(HANG_GUARD).unwrap();
     let ticket = runtime.root.target.turn_ticket(turn).unwrap();
@@ -1990,12 +1990,12 @@ fn test_permissions() -> PermissionManager {
 /// A coordinator on {STARTUP_MODEL} with no actor bound to it.
 fn unbound_coordinator(
     session_id: MakimaId,
-) -> makima_agent::session_coordinator::SessionCoordinatorHandle {
-    makima_agent::session_coordinator::SessionCoordinatorHandle::register(
-        makima_agent::session_coordinator::SessionCoordinatorParams {
+) -> makima_agent::session::coordinator::SessionCoordinatorHandle {
+    makima_agent::session::coordinator::SessionCoordinatorHandle::register(
+        makima_agent::session::coordinator::SessionCoordinatorParams {
             session_id,
             catalog: Default::default(),
-            definitions: makima_agent::session_coordinator::builtin_option_definitions(
+            definitions: makima_agent::session::coordinator::builtin_option_definitions(
                 STARTUP_MODEL,
                 [Arc::from(STARTUP_MODEL)],
                 false,
@@ -2170,7 +2170,7 @@ fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
 
 #[test]
 fn sdk_resume_retains_opted_out_recovery_results_without_reissuing_work() {
-    use makima_agent::session_recovery::RecoveryCandidate;
+    use makima_agent::session::recovery::RecoveryCandidate;
 
     use clap::Parser;
     use makima_agent::TurnCancellationReason;
@@ -2500,10 +2500,10 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
         }
         writer.bind_journal(handle.manager.journal()).await.unwrap();
         let coordinator = SessionCoordinatorHandle::register(
-            makima_agent::session_coordinator::SessionCoordinatorParams {
+            makima_agent::session::coordinator::SessionCoordinatorParams {
                 session_id: handle.session_id.id(),
                 catalog: Default::default(),
-                definitions: makima_agent::session_coordinator::builtin_option_definitions(
+                definitions: makima_agent::session::coordinator::builtin_option_definitions(
                     STARTUP_MODEL,
                     [Arc::from(STARTUP_MODEL)],
                     false,
@@ -2733,7 +2733,7 @@ fn commit_patch(
 ) -> makima_agent::actor::ConfigCommit {
     let change = async |_, _| {
         Ok((
-            makima_agent::session_coordinator::publication_claim(),
+            makima_agent::session::coordinator::publication_claim(),
             ConfigChange::Patch(patch),
         ))
     };
@@ -2905,7 +2905,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let (terminal_release, terminal_resume) = flume::bounded(1);
     let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = Arc::new(
         move |request: makima_storage::checkpoint::CheckpointRequest<
-            makima_agent::session_coordinator::SessionCheckpoint,
+            makima_agent::session::coordinator::SessionCheckpoint,
         >| {
             let checkpointed = Arc::clone(&checkpointed_clone);
 
@@ -2916,11 +2916,11 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             }) as makima_storage::checkpoint::CheckpointFuture
         },
     );
-    let coordinator = makima_agent::session_coordinator::SessionCoordinatorHandle::register(
-        makima_agent::session_coordinator::SessionCoordinatorParams {
+    let coordinator = makima_agent::session::coordinator::SessionCoordinatorHandle::register(
+        makima_agent::session::coordinator::SessionCoordinatorParams {
             session_id: id,
             catalog: Default::default(),
-            definitions: makima_agent::session_coordinator::builtin_option_definitions(
+            definitions: makima_agent::session::coordinator::builtin_option_definitions(
                 STARTUP_MODEL,
                 [Arc::from(STARTUP_MODEL), Arc::from(TARGET_MODEL)],
                 false,
@@ -2961,7 +2961,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             .options
             .iter()
             .find(|option| {
-                option.definition.id.as_ref() == makima_agent::session_options::THINKING_OPTION_ID
+                option.definition.id.as_ref() == makima_agent::session::options::THINKING_OPTION_ID
             })
             .unwrap()
             .current_value
@@ -3489,11 +3489,11 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
     let checkpointed = Arc::new(StdMutex::new(Vec::new()));
     let checkpointed_clone = Arc::clone(&checkpointed);
     let id = MakimaId::generate();
-    let coordinator = makima_agent::session_coordinator::SessionCoordinatorHandle::register(
-        makima_agent::session_coordinator::SessionCoordinatorParams {
+    let coordinator = makima_agent::session::coordinator::SessionCoordinatorHandle::register(
+        makima_agent::session::coordinator::SessionCoordinatorParams {
             session_id: id,
             catalog: Default::default(),
-            definitions: makima_agent::session_coordinator::builtin_option_definitions(
+            definitions: makima_agent::session::coordinator::builtin_option_definitions(
                 STARTUP_MODEL,
                 [Arc::from(STARTUP_MODEL)],
                 true,
@@ -3505,7 +3505,7 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
             model_policy: Arc::new(ModelPolicy::default()),
             checkpoint: Arc::new(ClaimingWriter(Arc::new(
                 move |request: makima_storage::checkpoint::CheckpointRequest<
-                    makima_agent::session_coordinator::SessionCheckpoint,
+                    makima_agent::session::coordinator::SessionCheckpoint,
                 >| {
                     let checkpointed = Arc::clone(&checkpointed_clone);
                     Box::pin(async move {
@@ -3580,12 +3580,12 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
         .options
         .iter()
         .find(|option| {
-            option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+            option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
         })
         .unwrap();
     assert_eq!(
         yolo.current_value.as_ref(),
-        makima_agent::session_options::DISABLED_VALUE
+        makima_agent::session::options::DISABLED_VALUE
     );
     let checkpointed = checkpointed.lock_unpoisoned();
     assert_eq!(checkpointed.len(), 1);
@@ -3594,12 +3594,12 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
         .options
         .iter()
         .find(|option| {
-            option.definition.id.as_ref() == makima_agent::session_options::YOLO_OPTION_ID
+            option.definition.id.as_ref() == makima_agent::session::options::YOLO_OPTION_ID
         })
         .unwrap();
     assert_eq!(
         checkpointed_yolo.current_value.as_ref(),
-        makima_agent::session_options::DISABLED_VALUE
+        makima_agent::session::options::DISABLED_VALUE
     );
     drop(checkpointed);
     smol::block_on(handle.task.cancel());

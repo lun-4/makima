@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use include_dir::{Dir, include_dir};
 use makima_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
-use makima_agent::session_coordinator::SessionOptionCatalog;
+use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelToken};
 use makima_commands::{CommandBehavior, CommandRegistry};
@@ -1007,11 +1007,11 @@ impl EventHandle {
 
     pub async fn set_session_option(
         &self,
-        coordinator: makima_agent::session_coordinator::SessionCoordinatorHandle,
+        coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,
         id: impl Into<Arc<str>>,
         value: impl Into<Arc<str>>,
     ) -> Result<
-        makima_agent::session_options::SessionOptionsSnapshot,
+        makima_agent::session::options::SessionOptionsSnapshot,
         crate::SessionOptionMutationError,
     > {
         let id = id.into();
@@ -1022,7 +1022,7 @@ impl EventHandle {
                 option.definition.id == id
                     && matches!(
                         option.definition.owner,
-                        makima_agent::session_options::SessionOptionOwner::Builtin
+                        makima_agent::session::options::SessionOptionOwner::Builtin
                     )
             })
         {

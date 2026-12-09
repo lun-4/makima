@@ -1905,7 +1905,7 @@ mod tests {
     use crate::permissions::PermissionManager;
     use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
     use crate::session::AnswerRouter;
-    use crate::session_writer::{Record, SessionWriter, StoredSession};
+    use crate::session::writer::{Record, SessionWriter, StoredSession};
     use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
     use std::fs::read_to_string;
 

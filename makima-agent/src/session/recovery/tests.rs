@@ -1,0 +1,825 @@
+use super::*;
+use crate::{
+    AgentLimits, AgentManagerHandle,
+    journal::{JournalChange, JournalCommit},
+};
+use makima_storage::{
+    StateDir,
+    checkpoint::{CheckpointClaim, CheckpointPublication},
+    id::{AgentId, TurnId},
+    plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot},
+    session_state::{StoredAgentConfig, StoredTurnOrigin},
+    sessions::SESSIONS_DIR,
+};
+use serde_json::json;
+use std::{fs, path::Path};
+use tempfile::TempDir;
+use test_case::test_case;
+
+const MODEL: &str = "test/model";
+const CWD: &str = "/tmp";
+const CHILD_KEY: &str = "child";
+const TOOL: &str = "tool";
+const ORPHAN: &str = "orphan";
+const CLAIM_REJECTED: &str = "recovery claim rejected";
+const DRAFT: &str = "inactive draft";
+
+const STARTUP_MODEL: &str = "startup/default";
+const UNAVAILABLE_MODEL: &str = "unavailable/model";
+const POLICY_REJECTION: &str = "rejected by model policy";
+
+fn stored_config(model: &str) -> StoredAgentConfig {
+    crate::session::checkpoint::stored_agent_config(
+        &crate::EffectiveAgentConfig::new(
+            crate::RunSettings {
+                provider: makima_providers::provider::unconfigured(),
+                model: Model::from_spec(model).unwrap(),
+                thinking: Default::default(),
+                fast: false,
+                workflow: false,
+            },
+            AgentMode::Build,
+        )
+        .with_mode_def(Some(ModeRegistry::builtin().current(&AgentMode::Build)))
+        .with_context(crate::AgentContextSnapshot::new(CWD.into())),
+        Default::default(),
+    )
+    .unwrap()
+}
+
+pub(crate) fn for_each_durable_prefix(
+    path: &Path,
+    continue_turns: bool,
+    mut check: impl FnMut(RecoveryCandidate),
+) {
+    let bytes = fs::read(path).unwrap();
+    let id = path.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+    let directory = TempDir::new().unwrap();
+    let copy = directory.path().join(path.file_name().unwrap());
+    for (index, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
+        fs::write(&copy, &bytes[..=index]).unwrap();
+        let session = StoredSession::load_from(id, directory.path()).unwrap();
+        check(RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap());
+    }
+}
+
+#[test_case(MODEL, false, false, MODEL, None; "recorded")]
+#[test_case(MODEL, true, false, STARTUP_MODEL, None; "explicit")]
+#[test_case(MODEL, false, true, STARTUP_MODEL, Some(POLICY_REJECTION); "policy_fallback")]
+#[test_case(UNAVAILABLE_MODEL, false, false, STARTUP_MODEL, Some(UNAVAILABLE_MODEL); "unavailable_fallback")]
+fn open_session_selects_authoritative_model(
+    recorded: &str,
+    explicit: bool,
+    excluded: bool,
+    expected: &str,
+    warning: Option<&str>,
+) {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let startup = Model::from_spec(STARTUP_MODEL).unwrap();
+    let providers = makima_providers::test_util::offline_ids(&["test", "startup"]);
+    let excluded = if excluded {
+        vec![recorded.to_owned()]
+    } else {
+        Vec::new()
+    };
+    let policy = ModelPolicy::new(&[], &excluded).unwrap();
+    let mut session = StoredSession::new(STARTUP_MODEL, CWD);
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    session
+        .resolve_legacy_config(stored_config(recorded))
+        .unwrap();
+    session.save(&storage).unwrap();
+    let id = session.id;
+    let open = || {
+        open_session(
+            &storage,
+            SessionSource::Existing(id),
+            OpenModel {
+                startup: &startup,
+                explicit,
+                providers: &providers,
+                policy: &policy,
+            },
+            Some(CWD),
+        )
+    };
+    let opening = open().unwrap();
+    assert_eq!(opening.model.spec(), expected);
+    assert_eq!(opening.warning.is_some(), warning.is_some());
+    if let Some(warning) = warning {
+        assert!(opening.warning.as_deref().unwrap().contains(warning));
+    }
+    assert!(matches!(open(), Err(OpenSessionError::Busy(busy)) if busy == id));
+    let (_writer, lease, recovered) =
+        smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap();
+    assert_eq!(recovered.session().root_agent_id(), Some(root));
+    assert!(recovered.journal().has_writer());
+    drop(lease);
+    assert!(open().is_ok());
+}
+
+#[test_case(false; "exact_candidate_preserves_history_coordinates")]
+#[test_case(true; "mismatched_candidate_is_rejected")]
+fn exact_candidate_does_not_sanitize_or_remint(mismatch: bool) {
+    let mut session = StoredSession::new(MODEL, CWD);
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    session.push_message(Message::user(DRAFT.into()));
+    let journal = SessionJournal::from_session(&session).unwrap();
+    let mut snapshot = journal.snapshot();
+    snapshot.revision = 17;
+    snapshot.histories.get_mut(&root).unwrap().epoch = 73;
+    snapshot.managed_histories.insert(root);
+    if mismatch {
+        snapshot.histories.get_mut(&root).unwrap().messages = Arc::new(Vec::new());
+    }
+    let expected = snapshot.clone();
+    let result = RecoveryCandidate::from_exact(session, snapshot);
+    if mismatch {
+        assert!(result.is_err());
+    } else {
+        let recovered = result.unwrap().finalize_after_publication();
+        let actual = recovered.journal().snapshot();
+        assert_eq!(actual.epoch, expected.epoch);
+        assert_eq!(actual.seq, expected.seq);
+        assert_eq!(actual.revision, expected.revision);
+        assert_eq!(actual.state, expected.state);
+        assert_eq!(
+            actual.histories[&root].epoch,
+            expected.histories[&root].epoch
+        );
+        assert!(Arc::ptr_eq(
+            &actual.histories[&root].messages,
+            &expected.histories[&root].messages
+        ));
+    }
+}
+
+#[test]
+fn sanitization_repairs_missing_results_once() {
+    let mut session = StoredSession::new(MODEL, CWD);
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    session.push_message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_use(TOOL, TOOL, json!({}))],
+        ..Default::default()
+    });
+    let original_epoch = session.history_snapshot().epoch;
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    let history = candidate.session.history_snapshot();
+    assert_eq!(history.messages.len(), 2);
+    assert_ne!(history.epoch, original_epoch);
+    let again = RecoveryCandidate::prepare_with_continuation(candidate.session, false).unwrap();
+    assert_eq!(again.session.history_snapshot().epoch, history.epoch);
+    assert_eq!(again.session.messages(), history.messages.as_ref());
+}
+
+#[test_case(false; "inserted_result_gets_a_new_id")]
+#[test_case(true; "repaired_result_keeps_its_id")]
+fn sanitization_preserves_surviving_message_ids(repair_existing: bool) {
+    let mut messages = vec![
+        Message {
+            role: Role::User,
+            content: vec![unavailable(ORPHAN.into())],
+            ..Default::default()
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(TOOL, TOOL, json!({}))],
+            ..Default::default()
+        },
+    ];
+    if repair_existing {
+        messages.push(Message {
+            role: Role::User,
+            content: vec![
+                unavailable(ORPHAN.into()),
+                ContentBlock::Text { text: DRAFT.into() },
+            ],
+            ..Default::default()
+        });
+    } else {
+        messages.push(Message::user(DRAFT.into()));
+    }
+    let original = HistorySnapshot::new(messages);
+    let history = sanitize(original.clone());
+    assert_ne!(history.epoch, original.epoch);
+    assert_eq!(history.covered, original.ids.last().copied());
+    assert_eq!(history.ids.len(), history.messages.len());
+    assert_eq!(history.ids[0], original.ids[1]);
+    if repair_existing {
+        assert_eq!(history.ids[1], original.ids[2]);
+    } else {
+        assert!(!original.ids.contains(&history.ids[1]));
+        assert_eq!(history.ids[2], original.ids[2]);
+    }
+    let again = sanitize(history.clone());
+    assert_eq!(again.epoch, history.epoch);
+    assert!(Arc::ptr_eq(&again.ids, &history.ids));
+    assert!(Arc::ptr_eq(&again.messages, &history.messages));
+}
+
+#[test_case(false; "completed_batch_is_unchanged")]
+#[test_case(true; "partial_batch_only_fills_missing_result")]
+fn disabled_continuation_preserves_split_results(partial: bool) {
+    const FIRST_CALL: &str = "first";
+    const SECOND_CALL: &str = "second";
+    const MISSING_CALL: &str = "missing";
+
+    let mut session = StoredSession::new(MODEL, CWD);
+    session.bind_root_id(AgentId::generate()).unwrap();
+    let mut calls = vec![FIRST_CALL, SECOND_CALL];
+    if partial {
+        calls.push(MISSING_CALL);
+    }
+    session.push_message(Message {
+        role: Role::Assistant,
+        content: calls
+            .into_iter()
+            .map(|id| ContentBlock::tool_use(id, TOOL, json!({})))
+            .collect(),
+        ..Default::default()
+    });
+    for id in [FIRST_CALL, SECOND_CALL] {
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: id.into(),
+                is_error: false,
+            }],
+            ..Default::default()
+        });
+    }
+    session.push_message(Message::user(DRAFT.into()));
+    let original = session.history_snapshot();
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    let recovered = candidate.session.history_snapshot();
+    let mut expected = original.messages.as_ref().clone();
+    if partial {
+        expected[2].content.push(unavailable(MISSING_CALL.into()));
+    } else {
+        assert_eq!(recovered.epoch, original.epoch);
+    }
+    assert_eq!(recovered.messages.as_ref(), &expected);
+    assert_eq!(recovered.ids, original.ids);
+}
+
+#[test]
+fn interrupted_admission_keeps_policy_generation_after_history_sanitization() {
+    const GENERATION: u64 = 37;
+    let mut session = StoredSession::new(MODEL, CWD);
+    let root = AgentId::generate();
+    let turn = TurnId::generate();
+    session.bind_root_id(root).unwrap();
+    session.push_message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_use(TOOL, TOOL, json!({}))],
+        ..Default::default()
+    });
+    let epoch = session.history_snapshot().epoch;
+    session.push_state(StoredStateRecord {
+        seq: session.next_state_seq(),
+        agent: Some(root),
+        generation: GENERATION,
+        change: StateChange::Config(stored_config(MODEL)),
+    });
+    session.push_state(StoredStateRecord {
+        seq: session.next_state_seq(),
+        agent: Some(root),
+        generation: GENERATION,
+        change: StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+    });
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    assert_ne!(candidate.session.history_snapshot().epoch, epoch);
+    let terminal = candidate
+        .session
+        .state()
+        .iter()
+        .find(|record| matches!(&record.change, StateChange::Turn { turn: id, .. } if *id == turn))
+        .unwrap();
+    assert_eq!(terminal.generation, GENERATION);
+    assert_eq!(
+        candidate.session.latest_state().unwrap().scopes[&Some(root)].generation,
+        GENERATION
+    );
+}
+
+#[test]
+fn legacy_plan_config_uses_the_migrated_slot_path() {
+    let directory = TempDir::new().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let path = directory.path().join(CHILD_KEY);
+    std::fs::write(&path, DRAFT).unwrap();
+    let mut session = StoredSession::new(MODEL, CWD);
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    session.meta.mode = Some(makima_storage::sessions::StoredMode::Plan);
+    let plans: PlanSlot = [(
+        root,
+        PlanEntry {
+            path: path.clone(),
+            written: true,
+            approved: None,
+            staged_model: None,
+        },
+    )]
+    .into();
+    session.push_state(StoredStateRecord {
+        seq: session.agent_revisions().last().unwrap().0 + 1,
+        agent: None,
+        generation: 0,
+        change: StateChange::Plugin {
+            key: PLAN_STATE_KEY.into(),
+            version: PLAN_STATE_VERSION,
+            value: Some(serde_json::to_value(plans).unwrap()),
+        },
+    });
+    assert!(
+        resolve_legacy_mode(&mut session, &ModeRegistry::builtin(), &storage)
+            .unwrap()
+            .is_none()
+    );
+    let view = session.latest_state().unwrap();
+    assert_eq!(
+        view.scopes[&Some(root)]
+            .config
+            .as_ref()
+            .unwrap()
+            .mode
+            .restrict_write_to
+            .as_ref(),
+        Some(&path)
+    );
+    assert!(plan_state::plan_entries(&view).unwrap()[&root].written);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), DRAFT);
+}
+
+#[test_case(false; "known_mode")]
+#[test_case(true; "removed_mode_falls_back_once")]
+fn legacy_mode_resolution_is_once_and_preserves_existing_config(removed: bool) {
+    const REMOVED_MODE: &str = "removed_mode";
+    const LEGACY_OPTION: &str = "legacy.option";
+    let directory = TempDir::new().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let registry = ModeRegistry::builtin();
+    let mut session = StoredSession::new(MODEL, CWD);
+    session.meta.fast = true;
+    session.meta.workflow = true;
+    session.meta.thinking = Some(makima_storage::sessions::StoredThinking::Off);
+    session
+        .meta
+        .session_options
+        .insert(LEGACY_OPTION.into(), DRAFT.into());
+    if removed {
+        session.meta.mode = Some(makima_storage::sessions::StoredMode::Custom(
+            REMOVED_MODE.into(),
+        ));
+    }
+    let warning = resolve_legacy_mode(&mut session, &registry, &storage).unwrap();
+    assert_eq!(warning.is_some(), removed);
+    let before = session.state().to_vec();
+    let state = session.latest_state().unwrap();
+    let config = state.scopes[&session.root_agent_id()]
+        .config
+        .as_ref()
+        .unwrap();
+    assert_eq!(config.model, MODEL);
+    assert_eq!(config.cwd, CWD);
+    assert!(config.fast && config.workflow);
+    assert_eq!(config.options[LEGACY_OPTION], DRAFT);
+    if removed {
+        assert!(config.mode.tools.as_ref().unwrap().is_empty());
+        assert!(modes::is_read_only_fallback(
+            &modes::from_snapshot(&config.mode).unwrap().0
+        ));
+    } else {
+        assert_eq!(config.mode.id, AgentMode::Build.id().key());
+    }
+    registry
+        .define(crate::ModeDefSpec {
+            name: AgentMode::Build.id().key().into(),
+            system_prompt: Some(REMOVED_MODE.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        resolve_legacy_mode(&mut session, &registry, &storage)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(session.state(), before);
+}
+
+fn fixture() -> (StoredSession, AgentId, AgentId, TurnId, TurnId) {
+    let mut session = StoredSession::new(MODEL, CWD);
+    let root = AgentId::generate();
+    let child = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    let mut record = session.agents()[&root].clone();
+    record.id = child;
+    record.parent = Some(root);
+    record.depth = 1;
+    record.transcript_key = CHILD_KEY.into();
+    record.created_seq = 2;
+    record.updated_seq = 2;
+    session.push_agent_revision(2, record);
+    let calls = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: TOOL.into(),
+            name: TOOL.into(),
+            input: json!({}),
+            thought_signature: None,
+        }],
+        ..Default::default()
+    };
+    let orphan = Message {
+        role: Role::User,
+        content: vec![unavailable(ORPHAN.into())],
+        ..Default::default()
+    };
+    session.adopt_history(&HistorySnapshot::new(vec![
+        orphan.clone(),
+        calls.clone(),
+        Message::user(DRAFT.into()),
+    ]));
+    session.adopt_subagent_history(CHILD_KEY.into(), &HistorySnapshot::new(vec![orphan, calls]));
+    let root_turn = TurnId::generate();
+    let child_turn = TurnId::generate();
+    for (seq, agent, turn, origin) in [
+        (4, root, root_turn, StoredTurnOrigin::User),
+        (5, child, child_turn, StoredTurnOrigin::Internal),
+    ] {
+        session.push_state(StoredStateRecord {
+            seq,
+            agent: Some(agent),
+            generation: 0,
+            change: StateChange::Admitted { turn, origin },
+        });
+    }
+    session.meta.input_draft = Some(DRAFT.into());
+    (session, root, child, root_turn, child_turn)
+}
+
+fn claim() -> CheckpointClaim {
+    Arc::new(|publication| {
+        publication
+            .try_publish()
+            .then_some(())
+            .ok_or_else(|| Arc::from(CLAIM_REJECTED))
+    })
+}
+
+#[test]
+fn orphan_result_before_actual_result_preserves_root_and_child_results() {
+    let (mut session, _, _, _, _) = fixture();
+    let calls = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: TOOL.into(),
+            name: TOOL.into(),
+            input: json!({}),
+            thought_signature: None,
+        }],
+        ..Default::default()
+    };
+    let orphan = Message {
+        role: Role::User,
+        content: vec![unavailable(ORPHAN.into())],
+        ..Default::default()
+    };
+    let actual = Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: TOOL.into(),
+            content: DRAFT.into(),
+            is_error: false,
+        }],
+        ..Default::default()
+    };
+    let original = vec![calls, orphan, actual];
+    let expected = crate::agent::History::restored(original.clone()).into_vec();
+    let mut history = session.history_snapshot();
+    history.ids = Arc::new(original.iter().map(|_| MakimaId::generate()).collect());
+    history.messages = Arc::new(original.clone());
+    session.adopt_history(&history);
+    let mut history = session.subagent_history_snapshot(CHILD_KEY).unwrap();
+    history.ids = Arc::new(original.iter().map(|_| MakimaId::generate()).collect());
+    history.messages = Arc::new(original);
+    session.adopt_subagent_history(CHILD_KEY.into(), &history);
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    assert_eq!(candidate.session().messages(), &expected);
+    assert_eq!(
+        candidate.session().subagent_messages()[CHILD_KEY].as_ref(),
+        &expected
+    );
+}
+
+#[test_case(false; "stop_unfinished_turns")]
+#[test_case(true; "continue_unfinished_turns")]
+fn restart_policy_preserves_admissions_and_inflight_calls(continue_turns: bool) {
+    let (session, root, child, root_turn, child_turn) = fixture();
+    let original = session.history_snapshot();
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
+    let view = candidate.session().latest_state().unwrap();
+    assert_eq!(candidate.session().meta.input_draft.as_deref(), Some(DRAFT));
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let scope = &view.scopes[&Some(agent)];
+        assert_eq!(scope.admitted.contains_key(&turn), continue_turns);
+        assert_eq!(
+            scope.results.iter().any(|(id, _)| *id == turn),
+            !continue_turns
+        );
+    }
+    if continue_turns {
+        let restored = candidate.session().history_snapshot();
+        assert_eq!(restored.messages, original.messages);
+        assert_eq!(restored.epoch, original.epoch);
+        assert_eq!(restored.ids, original.ids);
+        assert!(candidate.records.is_empty());
+    }
+}
+
+#[test_case(false; "continuation_disabled")]
+#[test_case(true; "continuation_enabled")]
+fn recovery_preserves_held_user_admission(continue_turns: bool) {
+    let (mut session, root, child, root_turn, child_turn) = fixture();
+    for agent in [root, child] {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(agent),
+            generation: 0,
+            change: StateChange::InputHold { held: true },
+        });
+    }
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, continue_turns).unwrap();
+    let view = candidate.session().latest_state().unwrap();
+    let root_scope = &view.scopes[&Some(root)];
+    assert!(root_scope.holds_input(&StoredTurnOrigin::User));
+    assert_eq!(
+        root_scope.admitted.get(&root_turn),
+        Some(&StoredTurnOrigin::User)
+    );
+    assert!(
+        !root_scope
+            .results
+            .iter()
+            .any(|(turn, _)| *turn == root_turn)
+    );
+    assert_eq!(candidate.session().meta.input_draft.as_deref(), Some(DRAFT));
+
+    let child_scope = &view.scopes[&Some(child)];
+    assert_eq!(
+        child_scope.admitted.contains_key(&child_turn),
+        continue_turns
+    );
+    assert_eq!(
+        child_scope
+            .results
+            .iter()
+            .any(|(turn, _)| *turn == child_turn),
+        !continue_turns
+    );
+}
+
+#[test]
+fn recovery_terminalization_is_durable_and_idempotent() {
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (mut session, root, child, root_turn, child_turn) = fixture();
+        let id = session.id;
+        session.save(&storage).unwrap();
+        let original_state = session.state().to_vec();
+        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
+        let path = sessions.join(format!("{id}.jsonl"));
+        let original = std::fs::read(&path).unwrap();
+        let loaded = StoredSession::load(id, &storage).unwrap();
+        let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+        let recovered = RecoveryCandidate::prepare_with_continuation(loaded, false)
+            .unwrap()
+            .publish(&writer, CheckpointPublication::default(), claim())
+            .await
+            .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+        assert_eq!(
+            &recovered.session().state()[..original_state.len()],
+            &original_state
+        );
+        let stored = StoredSession::load(id, &storage).unwrap();
+        for chat in [None, Some(CHILD_KEY)] {
+            assert_eq!(
+                stored.chat_message_ids(chat),
+                recovered.session().chat_message_ids(chat)
+            );
+        }
+        let view = recovered.session().latest_state().unwrap();
+        for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+            let scope = &view.scopes[&Some(agent)];
+            assert!(scope.admitted.is_empty());
+            let result = scope.results.iter().find(|(id, _)| *id == turn).unwrap();
+            if agent == root {
+                assert_eq!(
+                    result.1.outcome.status,
+                    StoredTurnStatus::Cancelled {
+                        reason: StoredCancellationReason::Interrupted
+                    }
+                );
+            } else {
+                assert!(matches!(&result.1.outcome.status,
+                        StoredTurnStatus::Failed { failure } if failure.diagnostic == CONTINUATION_DISABLED));
+            }
+            assert!(scope.deliveries.is_empty());
+        }
+        assert_eq!(recovered.session().messages().len(), 3);
+        assert_eq!(recovered.session().subagent_messages()[CHILD_KEY].len(), 2);
+        let journal = recovered.journal();
+        let snapshot = journal.snapshot();
+        let manager = AgentManagerHandle::restore_graph(
+            AgentLimits::default(),
+            journal,
+            view,
+            snapshot.histories,
+        )
+        .unwrap();
+        assert!(manager.lookup(root).unwrap().actor().is_err());
+        for agent in [root, child] {
+            assert!(
+                recovered.session().state()[original_state.len()..]
+                    .iter()
+                    .any(|record| {
+                        record.agent == Some(agent)
+                            && matches!(record.change, StateChange::Compaction { .. })
+                    })
+            );
+        }
+        let durable_bytes = std::fs::read(&path).unwrap();
+        let durable_scopes = recovered.session().latest_state().unwrap().scopes;
+        let durable_state = recovered.session().state().to_vec();
+        drop(writer);
+        let loaded = StoredSession::load(id, &storage).unwrap();
+        let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+        let again = RecoveryCandidate::prepare_with_continuation(loaded, false)
+            .unwrap()
+            .publish(&writer, CheckpointPublication::default(), claim())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), durable_bytes);
+        let after = again.session().latest_state().unwrap();
+        assert_eq!(durable_state.len(), again.session().state().len());
+        assert_eq!(durable_scopes, after.scopes);
+        assert_eq!(again.session().meta, recovered.session().meta);
+        assert_eq!(again.session().messages(), recovered.session().messages());
+        assert_eq!(
+            again.session().subagent_messages(),
+            recovered.session().subagent_messages()
+        );
+    });
+}
+
+#[test_case(false; "continuation_disabled")]
+#[test_case(true; "continuation_enabled")]
+fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) {
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (mut session, root, child, _, _) = fixture();
+        for agent in [root, child] {
+            session.push_state(StoredStateRecord {
+                seq: session.next_state_seq(),
+                agent: Some(agent),
+                generation: 0,
+                change: StateChange::CompactQueued {
+                    id: MakimaId::generate(),
+                    instructions: None,
+                },
+            });
+        }
+        let id = session.id;
+        session.save(&storage).unwrap();
+        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
+        for reopen_continues in [continue_turns, true] {
+            let loaded = StoredSession::load(id, &storage).unwrap();
+            let writer = SessionWriter::open_session(&sessions, &loaded).unwrap();
+            let recovered = RecoveryCandidate::prepare_with_continuation(loaded, reopen_continues)
+                .unwrap()
+                .publish(&writer, CheckpointPublication::default(), claim())
+                .await
+                .unwrap();
+            let view = recovered.session().latest_state().unwrap();
+            for agent in [root, child] {
+                assert_eq!(
+                    view.scopes[&Some(agent)].compacts.len(),
+                    usize::from(continue_turns)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn recovery_rejects_a_writer_for_another_session() {
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let writer_session = StoredSession::new(MODEL, CWD);
+        let writer = SessionWriter::open_session(directory.path(), &writer_session).unwrap();
+        let (session, _, _, _, _) = fixture();
+        let result = writer
+            .recover(
+                session,
+                CheckpointPublication::default(),
+                Arc::new(|_| unreachable!()),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CheckpointError::Save { message, .. }) if message.as_ref() == WRONG_WRITER)
+        );
+    });
+}
+
+#[test_case(false; "ownership_lost")]
+#[test_case(true; "published")]
+fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
+    smol::block_on(async {
+        const KEY: &str = "staged-recovery-test";
+        let directory = TempDir::new().unwrap();
+        let session = StoredSession::new(MODEL, CWD);
+        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
+        let previous = Arc::new(SessionJournal::from_session(&session).unwrap());
+        writer.attach_journal(&previous);
+        let lease = session_lock::claim(directory.path(), &session.id)
+            .unwrap()
+            .unwrap();
+        let guard = lease.publication_guard();
+        let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+        let journal = candidate.journal();
+        let revision = journal
+            .commit(JournalCommit {
+                changes: vec![JournalChange {
+                    agent: None,
+                    generation: 0,
+                    change: StateChange::Plugin {
+                        key: KEY.into(),
+                        version: 1,
+                        value: Some(json!(true)),
+                    },
+                }],
+                ..JournalCommit::default()
+            })
+            .unwrap();
+        let before = journal.published_revision();
+        assert!(revision > before);
+        if !owned {
+            lease.release().unwrap();
+        }
+        assert_eq!(
+            candidate.publish_staged(&writer, guard).await.is_ok(),
+            owned
+        );
+        assert_eq!(
+            journal.published_revision(),
+            if owned { revision } else { before }
+        );
+        assert!(Arc::ptr_eq(
+            writer.journals().as_slice().first().unwrap(),
+            if owned { &journal } else { &previous },
+        ));
+        writer.close().await.unwrap();
+    });
+}
+
+#[test]
+fn rejected_recovery_does_not_publish_or_expose_results() {
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (mut session, root, _, _, _) = fixture();
+        let id = session.id;
+        session.save(&storage).unwrap();
+        let sessions = storage.ensure_subdir(SESSIONS_DIR).unwrap();
+        let path = sessions.join(format!("{id}.jsonl"));
+        let original = std::fs::read(&path).unwrap();
+        let writer = SessionWriter::open_session(&sessions, &session).unwrap();
+        let claim: CheckpointClaim = Arc::new(|_| Err(Arc::from(CLAIM_REJECTED)));
+        assert!(
+            writer
+                .recover(session, CheckpointPublication::default(), claim)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let stored = StoredSession::load(id, &storage).unwrap();
+        assert!(
+            stored.latest_state().unwrap().scopes[&Some(root)]
+                .results
+                .is_empty()
+        );
+    });
+}

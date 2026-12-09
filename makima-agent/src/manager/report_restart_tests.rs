@@ -2,6 +2,7 @@ use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, ManagerError, ReactivationError, ResidentAgent,
 };
 use crate::CompactionOutcome;
+use crate::test_util::HANG_GUARD;
 use crate::{
     ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, ControlWork,
     DoneReason, History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId,
@@ -11,10 +12,10 @@ use crate::{
         MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
     },
     journal::{JournalChange, JournalCommit, SessionJournal},
-    session_recovery::{
+    session::recovery::{
         CONTINUATION_DISABLED, RecoveredSession, RecoveryCandidate, tests::for_each_durable_prefix,
     },
-    session_writer::{SessionWriter, forget},
+    session::writer::{SessionWriter, forget},
     test_util::MockBackend,
 };
 use futures_lite::future::or;
@@ -37,7 +38,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -51,7 +51,6 @@ const UNPUBLISHED: &str = "unpublished-after-checkpoint";
 const PLUGIN_VERSION: u32 = 1;
 const PRESENTATION_ID: u64 = 71;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TIMEOUT: Duration = Duration::from_secs(30);
 const FAILURE_REPORT_TIMEOUT: &str = "restored child failure report did not settle";
 const FAILURE_REPORT_MISSING: &str = "restored child failure report did not execute";
 const QUEUED_RECORD_MISSING: &str = "recovery report record is missing from the log";
@@ -335,7 +334,7 @@ fn report_count(session: &StoredSession, child: AgentId, turn: TurnId) -> usize 
 #[test_case(true, true; "resident_withdrawn")]
 fn report_restart_preserves_published_prefix_and_terminal_dedup(resident: bool, withdraw: bool) {
     smol::block_on(or(scenario(resident, withdraw), async {
-        smol::Timer::after(TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("disk-backed report restart did not settle");
     }));
 }
@@ -480,7 +479,7 @@ async fn scenario(resident: bool, withdraw: bool) {
 #[test_case(false; "dormant")]
 fn restored_child_failure_reaches_parent_exactly_once(resident: bool) {
     smol::block_on(or(restored_child_failure_scenario(resident), async {
-        smol::Timer::after(TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("{FAILURE_REPORT_TIMEOUT}");
     }));
 }
@@ -492,7 +491,7 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
     let (session, child, turn) = smol::block_on(or(
         write_consumed_report(directory.path(), failure),
         async {
-            smol::Timer::after(TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{FAILURE_REPORT_TIMEOUT}");
         },
     ));
@@ -616,7 +615,7 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
                 crash(manager, &events, true).await;
             },
             async {
-                smol::Timer::after(TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("{FAILURE_REPORT_TIMEOUT}");
             },
         ));

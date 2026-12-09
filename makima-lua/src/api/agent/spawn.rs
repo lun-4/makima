@@ -18,7 +18,7 @@ use makima_agent::agent::{branched_mirror, tool_dispatch};
 use makima_agent::cancel::CancelMap;
 use makima_agent::context::root_context;
 use makima_agent::manager::{SpawnPublication, SpawnRestoration, UsageLedger};
-use makima_agent::session_coordinator::SessionCoordinatorHandle;
+use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::tools::schema::sanitize_tool_input_schema;
 use makima_agent::tools::{
     FileReadTracker, LocalTool, RequestTools, ToolAudience, ToolContext, ToolLive, TurnToolBindings,

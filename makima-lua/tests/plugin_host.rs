@@ -188,15 +188,15 @@ fn tool_description(reg: &ToolRegistry, agent: &makima_config::AgentConfig, name
         .to_owned()
 }
 
-fn test_session(host: &PluginHost) -> makima_agent::session_coordinator::SessionCoordinatorHandle {
-    use makima_agent::session_coordinator::{
+fn test_session(host: &PluginHost) -> makima_agent::session::coordinator::SessionCoordinatorHandle {
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorParams, builtin_option_definitions,
     };
     use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 
     let id = makima_storage::id::MakimaId::generate();
     let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = ClaimingWriter::accept_all();
-    makima_agent::session_coordinator::SessionCoordinatorHandle::register(
+    makima_agent::session::coordinator::SessionCoordinatorHandle::register(
         SessionCoordinatorParams {
             session_id: id,
             catalog: host.event_handle().session_option_catalog(),
@@ -4573,7 +4573,7 @@ fn background_bash_ctx(
     ToolContext,
     Arc<CallScope>,
     SessionMailbox,
-    makima_agent::session_coordinator::SessionCoordinatorHandle,
+    makima_agent::session::coordinator::SessionCoordinatorHandle,
 ) {
     let session = test_session(host);
     let session_id = session.read().session_id();
@@ -7829,7 +7829,7 @@ fn offload_ctx(
     store: &Arc<OffloadStore>,
 ) -> (
     ToolContext,
-    makima_agent::session_coordinator::SessionCoordinatorHandle,
+    makima_agent::session::coordinator::SessionCoordinatorHandle,
 ) {
     let session = test_session(host);
     let mut ctx = makima_agent::tools::test_support::stub_ctx_with_session(

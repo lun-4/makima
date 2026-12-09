@@ -356,7 +356,7 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use makima_agent::session_coordinator::{
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };

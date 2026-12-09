@@ -1,0 +1,305 @@
+use crate::AgentRef;
+use crate::ModeRegistry;
+use crate::modes::{self, ModeError, ModeId, RestoredMode};
+use crate::state::{
+    StateAccess, StateEdit, StateError, StateRevision, StateScope, StateSlot, StateSlotSpec,
+};
+use makima_domain::ModelSelection;
+use makima_storage::session_state::StoredModeSnapshot;
+use makima_storage::{
+    id::AgentId,
+    plans::{ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot},
+    session_state::SessionStateView,
+};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+mod path;
+#[cfg(test)]
+mod tests;
+
+use path::restore_approved_file;
+#[cfg(not(unix))]
+use path::validate_legacy_plan_path;
+
+pub fn slot(access: &StateAccess) -> Result<StateSlot<PlanSlot>, StateError> {
+    access.journal().register_state(StateSlotSpec {
+        key: PLAN_STATE_KEY.into(),
+        scope: StateScope::Session,
+        version: PLAN_STATE_VERSION,
+    })
+}
+
+pub fn plan_path_matches(target: &AgentRef, stored: &Path, requested: &Path) -> bool {
+    same_plan_path(&target.state_access(), stored, requested)
+}
+
+fn same_plan_path(access: &StateAccess, stored: &Path, requested: &Path) -> bool {
+    if stored == requested {
+        return true;
+    }
+    let snapshot = access.journal().snapshot();
+    let Ok(view) = snapshot.fold() else {
+        return false;
+    };
+    match (
+        resolved_plan_path(&view, access.target(), stored),
+        resolved_plan_path(&view, access.target(), requested),
+    ) {
+        (Ok(stored), Ok(requested)) => stored == requested,
+        _ => false,
+    }
+}
+
+pub fn allocation_edit(target: &AgentRef, path: &Path) -> Result<Option<StateEdit>, StateError> {
+    allocation_edit_with_access(&target.state_access(), path)
+}
+
+pub(crate) fn allocation_edit_with_access(
+    access: &StateAccess,
+    path: &Path,
+) -> Result<Option<StateEdit>, StateError> {
+    let slot = slot(access)?;
+    let current = slot.get(access)?;
+    let mut plans = current.value.unwrap_or_default();
+    if plans
+        .get(&access.target())
+        .is_some_and(|entry| same_plan_path(access, &entry.path, path))
+    {
+        return Ok(None);
+    }
+    plans.insert(
+        access.target(),
+        PlanEntry {
+            path: path.to_path_buf(),
+            written: false,
+            approved: None,
+            staged_model: None,
+        },
+    );
+    slot.edit(access, Some(plans), Some(current.revision))
+        .map(Some)
+}
+
+pub fn approval_edit(
+    target: &AgentRef,
+    path: &Path,
+    content: String,
+    selection: ModelSelection,
+) -> Result<StateEdit, StateError> {
+    let access = target.state_access();
+    let slot = slot(&access)?;
+    let current = slot.get(&access)?;
+    let mut plans = current.value.unwrap_or_default();
+    let mut entry = plans.remove(&target.id()).unwrap_or_else(|| PlanEntry {
+        path: path.to_path_buf(),
+        written: true,
+        approved: None,
+        staged_model: None,
+    });
+    if !same_plan_path(&access, &entry.path, path) {
+        return Err(StateError::Conflict);
+    }
+    entry.written = true;
+    entry.approved = Some(ApprovedPlan {
+        sha256: content_sha256(&content),
+        content,
+    });
+    entry.staged_model = (!selection.is_empty()).then_some(selection);
+    plans.insert(target.id(), entry);
+    slot.edit(&access, Some(plans), Some(current.revision))
+}
+
+pub fn set_written(
+    target: &AgentRef,
+    path: &Path,
+    written: bool,
+) -> Result<StateRevision, StateError> {
+    set_written_with_access(&target.state_access(), path, written)
+}
+
+pub(crate) fn set_written_with_access(
+    access: &StateAccess,
+    path: &Path,
+    written: bool,
+) -> Result<StateRevision, StateError> {
+    update_entry(access, path, |entry| {
+        entry.written = written;
+        entry.approved = None;
+    })
+}
+
+pub fn set_staged_model(
+    target: &AgentRef,
+    path: &Path,
+    selection: ModelSelection,
+) -> Result<StateRevision, StateError> {
+    update_entry(&target.state_access(), path, |entry| {
+        entry.staged_model = (!selection.is_empty()).then_some(selection)
+    })
+}
+
+fn update_entry(
+    access: &StateAccess,
+    path: &Path,
+    update: impl FnOnce(&mut PlanEntry),
+) -> Result<StateRevision, StateError> {
+    let slot = slot(access)?;
+    let current = slot.get(access)?;
+    let mut plans = current.value.unwrap_or_default();
+    let entry = plans.entry(access.target()).or_insert_with(|| PlanEntry {
+        path: path.to_path_buf(),
+        written: false,
+        approved: None,
+        staged_model: None,
+    });
+    if !same_plan_path(access, &entry.path, path) {
+        return Err(StateError::Conflict);
+    }
+    update(entry);
+    slot.set(access, plans, Some(current.revision))
+}
+
+pub fn plan_entries(view: &SessionStateView) -> Result<PlanSlot, String> {
+    let Some(stored) = view
+        .scopes
+        .get(&None)
+        .and_then(|scope| scope.plugins.get(PLAN_STATE_KEY))
+    else {
+        return Ok(PlanSlot::default());
+    };
+    if stored.version != PLAN_STATE_VERSION {
+        return Err(format!("Unsupported plan state version {}", stored.version));
+    }
+    stored.value.clone().map_or_else(
+        || Ok(PlanSlot::default()),
+        |value| {
+            serde_json::from_value(value).map_err(|error| format!("Invalid plan state: {error}"))
+        },
+    )
+}
+
+pub fn content_sha256(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+pub fn restore_plan_file(entry: &PlanEntry) -> Result<(), String> {
+    if !entry.path.is_absolute() {
+        return Err("Relative plan paths require the stored agent working directory".into());
+    }
+    let Some(approved) = &entry.approved else {
+        #[cfg(not(unix))]
+        if entry.written {
+            validate_legacy_plan_path(&entry.path, false).map_err(|error| error.to_string())?;
+        }
+        if entry.written && !entry.path.is_file() {
+            return Err("Written plan file is missing or is not a regular file".into());
+        }
+        return Ok(());
+    };
+    if content_sha256(&approved.content) != approved.sha256 {
+        return Err("Approved plan content does not match its SHA256".into());
+    }
+    restore_approved_file(&entry.path, approved.content.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+pub fn resolved_plan_path(
+    view: &SessionStateView,
+    agent: AgentId,
+    path: &Path,
+) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = view
+        .scopes
+        .get(&Some(agent))
+        .and_then(|scope| scope.config.as_ref())
+        .map(|config| Path::new(&config.cwd))
+        .filter(|cwd| cwd.is_absolute())
+        .ok_or_else(|| {
+            "Relative plan path has no absolute stored agent working directory".to_owned()
+        })?;
+    Ok(cwd.join(path))
+}
+
+fn project_plan_entry(
+    view: &SessionStateView,
+    agent: AgentId,
+    entry: &PlanEntry,
+    snapshot: Option<&StoredModeSnapshot>,
+) -> Result<(), String> {
+    let path = validated_plan_path(view, agent, entry, snapshot)?;
+    let mut projection = entry.clone();
+    projection.path = path;
+    restore_plan_file(&projection)
+}
+
+pub(crate) fn validated_plan_path(
+    view: &SessionStateView,
+    agent: AgentId,
+    entry: &PlanEntry,
+    snapshot: Option<&StoredModeSnapshot>,
+) -> Result<PathBuf, String> {
+    let path = resolved_plan_path(view, agent, &entry.path)?;
+    if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.id == ModeId::Plan.key()) {
+        let configured = snapshot
+            .restrict_write_to
+            .as_deref()
+            .ok_or_else(|| "Active Plan configuration has no plan path".to_owned())?;
+        if resolved_plan_path(view, agent, configured)? != path {
+            return Err("Plan slot path does not match the active Plan configuration".into());
+        }
+    }
+    Ok(path)
+}
+
+pub fn prepare_restore_for_agent(
+    view: &SessionStateView,
+    agent: AgentId,
+    snapshot: &StoredModeSnapshot,
+    registry: &ModeRegistry,
+) -> Result<RestoredMode, ModeError> {
+    prepare_restore_for_agent_with(view, agent, snapshot, registry, |entry| {
+        project_plan_entry(view, agent, entry, Some(snapshot))
+    })
+}
+
+fn prepare_restore_for_agent_with(
+    view: &SessionStateView,
+    agent: AgentId,
+    snapshot: &StoredModeSnapshot,
+    registry: &ModeRegistry,
+    project: impl FnOnce(&PlanEntry) -> Result<(), String>,
+) -> Result<RestoredMode, ModeError> {
+    let projection = plan_entries(view).and_then(|plans| {
+        let Some(entry) = plans.get(&agent) else {
+            return if snapshot.id == ModeId::Plan.key() {
+                Err("Active Plan configuration has no plan slot entry".into())
+            } else {
+                Ok(())
+            };
+        };
+        project(entry)
+    });
+    if let Err(error) = projection {
+        return Ok(modes::read_only_fallback(format!(
+            "Cannot restore plan file: {error}"
+        )));
+    }
+    let mut snapshot = snapshot.clone();
+    if snapshot.id == ModeId::Plan.key()
+        && let Some(path) = snapshot.restrict_write_to.as_deref()
+    {
+        match resolved_plan_path(view, agent, path) {
+            Ok(path) => snapshot.restrict_write_to = Some(path),
+            Err(error) => {
+                return Ok(modes::read_only_fallback(format!(
+                    "Cannot restore plan file: {error}"
+                )));
+            }
+        }
+    }
+    modes::prepare_restore(&snapshot, registry)
+}

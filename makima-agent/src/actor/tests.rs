@@ -5,10 +5,11 @@
 #[path = "config_tests.rs"]
 mod config_tests;
 
+use crate::test_util::HANG_GUARD;
 use makima_domain::LockExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
@@ -36,6 +37,7 @@ use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
     CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance, run_correlation,
 };
+use crate::actor::ActorCheckpoint;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::journal::{JournalError, SessionJournal};
 use crate::test_util::poll_until;
@@ -50,9 +52,6 @@ use crate::types::{
 };
 use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, RunLedger, SharedMessages};
 use std::borrow::Cow;
-
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONDITION_TIMEOUT: &str = "condition never became true";
 const BILLED_RESPONSE: &str = "billed response";
 const COMPACTED: &str = "compacted summary";
@@ -384,7 +383,7 @@ fn config_publication_pins_committed_policy_and_resumes_unresolved_operation() {
         assert!(!actor.effective_config().unwrap().workflow);
         drop(guard);
         futures_lite::future::or(async { ready.await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{CONDITION_TIMEOUT}");
         })
         .await;
@@ -427,7 +426,7 @@ fn builtin_initial_config_has_resolved_mode_definition(spawn: bool) {
             Some(crate::ModeDef::default_for(crate::ModeId::Build))
         );
         assert!(
-            crate::session_checkpoint::stored_agent_config(&config, Default::default()).is_ok()
+            crate::session::checkpoint::stored_agent_config(&config, Default::default()).is_ok()
         );
         actor.shutdown();
         task.await;
@@ -561,7 +560,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
             None,
             None,
         );
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         if control {
             actor
                 .push_control(CORRELATION.into(), CORRELATION.into(), None)
@@ -570,7 +569,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
             actor.push_compact(actor.presentation_id(), None).unwrap();
         }
         futures_lite::future::or(async { popped.recv_async().await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("queued control did not reach execution gate");
         })
         .await;
@@ -579,11 +578,10 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
         } else {
             ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
         }
-        let (probe, settled) = flume::bounded(1);
-        actor.inner.runtime_probes.lock().unwrap().push(probe);
+        let settled = actor.inner.hooks.next_drain();
         release.send(()).unwrap();
         futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("inactive control did not settle");
         })
         .await;
@@ -805,13 +803,7 @@ fn terminal_checkpoint_holds_exact_wait_settlement_and_runner_exit(fail: bool, s
         assert!(!actor.is_settled());
         let mut exact = Box::pin(actor.wait_outcome(ticket.turn_id()));
         assert!(futures_lite::future::poll_once(&mut exact).await.is_none());
-        let (probe_sender, probe_receiver) = flume::bounded(1);
-        actor
-            .inner
-            .runtime_probes
-            .lock()
-            .unwrap()
-            .push(probe_sender);
+        let probe_receiver = actor.inner.hooks.next_drain();
         if shutdown {
             actor.shutdown();
         }
@@ -1541,7 +1533,7 @@ fn transcript_keeps_tool_groups(last_messages: usize, max_bytes: usize, expected
         .store(Arc::new(crate::HistorySnapshot::new(messages)));
     let turn_id = crate::TurnId::generate();
     let outcome = super::cancelled_outcome(actor.agent_id(), turn_id, TurnCancellationReason::User);
-    super::retire_and_publish(
+    super::finalize::retire_and_publish(
         &actor.inner,
         turn_id,
         outcome,
@@ -1684,7 +1676,7 @@ fn terminal_runner_exits_without_requiring_another_wake() {
     smol::block_on(async {
         const CORRELATION: &str = "terminal runner";
         let (actor, task) = spawn(ScriptedBackend::new());
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let ticket = actor
             .admit_turn(input(CORRELATION), None, CORRELATION.into())
             .unwrap();
@@ -1694,7 +1686,7 @@ fn terminal_runner_exits_without_requiring_another_wake() {
         release.send(()).unwrap();
         ticket.wait().await;
         futures_lite::future::or(task, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("terminal runner waited for another wake");
         })
         .await;
@@ -1772,7 +1764,7 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
                 CORRELATION.into(),
                 super::TurnAdmissionOptions {
                     policy_constraint: Some(Arc::new(move |config| {
-                        let deadline = Instant::now() + COMPLETION_TIMEOUT;
+                        let deadline = Instant::now() + HANG_GUARD;
                         while constraint_actor.inner.state.try_lock().is_err() {
                             assert!(Instant::now() < deadline, "{CONDITION_TIMEOUT}");
                             std::thread::yield_now();
@@ -2149,7 +2141,7 @@ fn spawn(backend: impl ActorBackend + 'static) -> (AgentActorHandle, smol::Task<
 }
 
 async fn until(cond: impl Fn() -> bool) {
-    poll_until(COMPLETION_TIMEOUT, || cond().then_some(()))
+    poll_until(HANG_GUARD, || cond().then_some(()))
         .await
         .expect(CONDITION_TIMEOUT);
 }
@@ -2226,9 +2218,12 @@ fn pending_cancellation_publishes_end_before_single_idle(
                 .admit_turn(input("second"), None, "second".into())
                 .unwrap()
         });
-        let (stale_tx, stale_rx) = flume::bounded(1);
-        *handle.inner.stale_preparation.lock().unwrap() = Some(stale_tx);
-        let (retired, publish) = handle.pause_after_next_finalization_retire();
+        let stale_rx = handle
+            .checkpoints()
+            .signal(ActorCheckpoint::StalePreparation);
+        let (retired, publish) = handle
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let actor = handle.clone();
         let turn_id = ticket.turn_id();
         let cancellation = std::thread::spawn(move || {
@@ -2297,7 +2292,7 @@ fn pending_cancellation_publishes_end_before_single_idle(
         assert_eq!(observations.entered.load(Ordering::SeqCst), 0);
         assert!(events.is_empty());
         if !close {
-            handle.cancel_all();
+            handle.cancel_existing();
             assert_eq!(handle.clear(), 0);
             assert!(events.is_empty());
             handle.close();
@@ -2319,7 +2314,7 @@ fn clearing_pending_work_waits_for_processing_before_idle() {
         let observations = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         assert_eq!(handle.processing_turn_id(), None);
         let active = handle
             .admit_turn(input("active"), None, "active".into())
@@ -2704,7 +2699,7 @@ fn cancel_all_is_reusable() {
             .admit_turn(input("queued"), None, "t2".into())
             .unwrap();
 
-        handle.cancel_all();
+        handle.cancel_existing();
 
         // Queued admitted turn terminalized with User; root dropped silently.
         assert!(matches!(
@@ -2746,7 +2741,7 @@ fn cancel_existing_catches_turn_between_pop_and_active_install() {
         let backend = ScriptedBackend::new();
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         let cancelled = handle
             .admit_turn(input("cancelled"), None, "cancelled".into())
             .unwrap();
@@ -2783,7 +2778,7 @@ fn cancel_existing_catches_control_between_pop_and_backend_entry() {
         let backend = ScriptedBackend::new();
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         handle
             .push_control("cancelled".into(), "cancelled".into(), None)
             .unwrap();
@@ -2903,7 +2898,8 @@ fn compaction_done_emitted_once_per_path(path: CompactPath, expected: Compaction
         if path == CompactPath::Precancel {
             actor.cancel_correlation(&run_correlation(RUN), TurnCancellationReason::User);
         }
-        let paused = (path == CompactPath::EarlyCancel).then(|| actor.pause_after_next_pop());
+        let paused = (path == CompactPath::EarlyCancel)
+            .then(|| actor.checkpoints().pause(ActorCheckpoint::AfterPop));
         let handle = actor.push_compact(RUN, None).unwrap();
         match path {
             CompactPath::EarlyCancel => {
@@ -2976,7 +2972,7 @@ fn cancel_existing_catches_compact_between_pop_and_backend_entry() {
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         handle.push_compact(1, None).unwrap();
 
         popped.recv_async().await.unwrap();
@@ -3013,7 +3009,7 @@ fn cancel_turn_catches_exact_turn_between_pop_and_active_install() {
             Err(ActorError::UnknownTurn(_))
         ));
 
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         let cancelled = handle
             .admit_turn(input("cancelled"), None, "same-correlation".into())
             .unwrap();
@@ -3107,7 +3103,9 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
             ScriptedBackend::new()
         };
         let (handle, task) = spawn(backend);
-        let (retired, release) = handle.pause_after_next_finalization_retire();
+        let (retired, release) = handle
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let (tx, rx) = flume::unbounded();
         let ticket = handle
             .admit_turn(input("work"), Some(EventSender::new(tx)), "work".into())
@@ -3407,7 +3405,7 @@ fn managed_ticket_journals_origin_once_and_join_adds_no_admission(
                 vec![JOINED.to_owned()]
             }
         );
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
@@ -3466,7 +3464,7 @@ fn managed_queued_cancellation_keeps_admission_and_terminal_origin(origin: TurnO
             StoredTurnProvenance::from(provenance)
         );
         start.send(()).unwrap();
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         assert_eq!(state.entered.load(Ordering::SeqCst), 0);
         assert!(state.runs.lock().unwrap().is_empty());
         admission_scope(&journal, actor.agent_id(), &expected);
@@ -3517,7 +3515,7 @@ fn managed_prepared_turn_journals_internal_admission_only_at_commit() {
             settled.results[0].1.provenance,
             StoredTurnProvenance::from(result.provenance)
         );
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
@@ -3593,7 +3591,7 @@ fn managed_child_result_continuation_journals_one_internal_admission() {
             ]
         );
         assert_eq!(state.entered.load(Ordering::SeqCst), 1);
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
         admission_scope(&journal, actor.agent_id(), &expected);
     });
 }
@@ -3898,7 +3896,7 @@ fn control_settles_after_a_turn_cancelled_while_it_ran() {
     smol::block_on(async {
         let (handle, task) = spawn(ScriptedBackend::new());
         let events = handle.subscribe_events();
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         handle
             .push_control("pin".into(), "c1".into(), None)
             .unwrap();
@@ -3960,7 +3958,7 @@ fn duplicate_finalize_keeps_the_first_settled_identity() {
         Box::new(ScriptedBackend::new()),
     );
     let settle = |turn_id: TurnId, presentation: u64| {
-        super::retire_and_publish(
+        super::finalize::retire_and_publish(
             &actor.inner,
             turn_id,
             super::cancelled_outcome(actor.agent_id(), turn_id, TurnCancellationReason::User),
@@ -4004,7 +4002,7 @@ fn first_reason_wins_across_sources(source: &str) {
         match source {
             "turn" => handle.cancel_turn(ticket.turn_id()).unwrap(),
             "all" => {
-                handle.cancel_all();
+                handle.cancel_existing();
             }
             "correlation" => {
                 handle.cancel_correlation("w", TurnCancellationReason::User);
@@ -4230,7 +4228,7 @@ fn reserved_policy_orders_admissions_and_failed_updates() {
         let reservation = handle.reserve_prepared_operation(None).unwrap();
         let next = handle.clone();
         let b = next.admit_turn(input("b"), None, "b".into()).unwrap();
-        assert!(handle.policy_snapshot().is_some_and(|p| !p.fast));
+        assert!(handle.effective_config().is_some_and(|p| !p.fast));
         let options = smol::spawn(options.commit_when_ready(Some(fast_change(true))));
         let reservation = smol::spawn(
             reservation.commit_when_ready(Some(super::ConfigChange::Mode {
@@ -4352,7 +4350,7 @@ fn overlapping_reservations_commit_fifo_and_cancel_preserves_pending_policy() {
                     ),
                 })),
             );
-        assert!(!handle.policy_snapshot().unwrap().fast);
+        assert!(!handle.effective_config().unwrap().fast);
         let after = handle
             .admit_turn(input("after"), None, "after".into())
             .unwrap();
@@ -4415,16 +4413,16 @@ fn cancel_all_preserves_config_changes() {
             .admit_turn(input("deferred"), None, "deferred".into())
             .unwrap();
 
-        handle.cancel_all();
+        handle.cancel_existing();
         assert!(matches!(
             deferred.wait().await,
             TurnOutcome::Cancelled { .. }
         ));
-        assert!(handle.policy_snapshot().is_some_and(|policy| !policy.fast));
+        assert!(handle.effective_config().is_some_and(|policy| !policy.fast));
 
         gate.open();
         setter.await.unwrap();
-        assert!(handle.policy_snapshot().is_some_and(|policy| policy.fast));
+        assert!(handle.effective_config().is_some_and(|policy| policy.fast));
 
         let next = handle
             .admit_turn(input("next"), None, "next".into())
@@ -4786,7 +4784,7 @@ fn close_wakes_policy_waiter() {
         assert_eq!(handle.outcome(ticket.turn_id()), Some(outcome));
         drop(reservation);
         assert!(handle.inner.state.lock().unwrap().operations.is_empty());
-        assert!(handle.policy_snapshot().is_none());
+        assert!(handle.effective_config().is_none());
         assert!(matches!(
             handle.admit_turn(input("after close"), None, "after close".into()),
             Err(ActorError::Closed)
@@ -5172,7 +5170,9 @@ fn close_cut_wins_over_completed_backend_with_joined_input(shutdown: bool) {
         assert_eq!(first.turn_id(), joined.turn_id());
         let (captured, cut) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
-        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        actor
+            .checkpoints()
+            .pause_with(ActorCheckpoint::AfterCloseCut, captured, released);
         let closing = actor.clone();
         let thread = std::thread::spawn(move || {
             if shutdown {
@@ -5221,7 +5221,9 @@ fn close_reports_queued_compaction_before_close() {
         let compaction = actor.push_compact(1, None).unwrap();
         let (captured, cut) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
-        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        actor
+            .checkpoints()
+            .pause_with(ActorCheckpoint::AfterCloseCut, captured, released);
         let closing = actor.clone();
         let thread = std::thread::spawn(move || closing.close());
         cut.recv_async().await.unwrap();
@@ -5511,7 +5513,7 @@ async fn pause_at_popped_compaction(
         if compact {
             return release;
         }
-        let (next_popped, next_release) = actor.pause_after_next_pop();
+        let (next_popped, next_release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         release.send(()).unwrap();
         (popped, release) = (next_popped, next_release);
     }
@@ -5530,7 +5532,7 @@ fn standalone_compaction_assembles_under_its_pinned_policy() {
                 AgentMode::Build,
             ))
             .unwrap();
-        let pause = actor.pause_after_next_pop();
+        let pause = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let compaction = actor.push_compact(1, None).unwrap();
         let release = pause_at_popped_compaction(&actor, pause).await;
         actor.inner.state.lock().unwrap().policy = Some(Arc::new(
@@ -5550,7 +5552,7 @@ fn standalone_compaction_assembles_under_its_pinned_policy() {
 fn local_cancel_stops_popped_compaction_before_it_starts() {
     smol::block_on(async {
         let (actor, task) = spawn(ScriptedBackend::new());
-        let pause = actor.pause_after_next_pop();
+        let pause = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let compaction = actor.push_compact(1, None).unwrap();
         let release = pause_at_popped_compaction(&actor, pause).await;
         actor.cancel_local(0);
@@ -6338,12 +6340,12 @@ fn local_cancellation_preserves_pending_configuration_and_advances_fence() {
             .commit_when_ready(Some(fast_change(true)))
             .await
             .unwrap();
-        assert!(actor.policy_snapshot().unwrap().fast);
+        assert!(actor.effective_config().unwrap().fast);
         let next = actor
             .submit(input(TEXT), None, TEXT.into(), Default::default())
             .unwrap();
         assert!(matches!(next.wait().await, TurnOutcome::Completed { .. }));
-        assert!(actor.policy_snapshot().unwrap().fast);
+        assert!(actor.effective_config().unwrap().fast);
         actor.close();
         task.await;
     });
@@ -6503,7 +6505,9 @@ fn nonpersistent_graph_descendants_deliver_oversized_results_without_journaling(
             assert!(agent.actor().unwrap().inner.journal.is_none());
         }
         let actor = descendant.actor().unwrap();
-        let (retired, release) = actor.pause_after_next_finalization_retire();
+        let (retired, release) = actor
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let ticket = actor.admit_turn(input(TOOL), None, TOOL.into()).unwrap();
         smol::unblock(move || retired.recv().unwrap()).await;
         let text = TOOL.repeat(MAX_INLINE_TURN_RESULT_BYTES);
@@ -6532,13 +6536,7 @@ fn nonpersistent_graph_descendants_deliver_oversized_results_without_journaling(
             record.change,
             StateChange::Turn { .. } | StateChange::Delivery { .. }
         )));
-        assert!(
-            manager
-                .shutdown(COMPLETION_TIMEOUT)
-                .await
-                .timed_out
-                .is_empty()
-        );
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 
@@ -6625,7 +6623,7 @@ fn wait_and_automatic_delivery_claim_race(first: Claim) {
 
         parent_start.send(()).unwrap();
         let result = futures_lite::future::or(continuation_waiter, async {
-            smol::Timer::after(COMPLETION_TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{CONDITION_TIMEOUT}");
         })
         .await;
@@ -6677,7 +6675,9 @@ fn delivery_arrival_during_finalization() {
         let scripted = Arc::clone(&backend.state);
         let (parent, task) = spawn(backend);
         let events = parent.subscribe_events();
-        let (retired, release_retire) = parent.pause_after_next_finalization_retire();
+        let (retired, release_retire) = parent
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let finished = parent
             .admit_turn(input(ACTIVE), None, ACTIVE.into())
             .unwrap();
@@ -6717,7 +6717,7 @@ fn delivery_arrival_during_finalization() {
             assert!(state.delivery_runs.is_empty());
         }
 
-        let (popped, release_pop) = parent.pause_after_next_pop();
+        let (popped, release_pop) = parent.checkpoints().pause(ActorCheckpoint::AfterPop);
         release_retire.send(()).unwrap();
         assert!(matches!(
             finished.wait().await,
@@ -6912,7 +6912,7 @@ fn pending_compacts(actor: &AgentActorHandle) -> Vec<u64> {
 fn cancelled_standalone_compaction_journals_before_it_resolves() {
     smol::block_on(async {
         let (_manager, actor, journal) = journaled_root(ScriptedBackend::new()).await;
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let compaction = actor.push_compact(1, None).unwrap();
         popped.recv_async().await.unwrap();
         actor.cancel_existing();
@@ -6949,7 +6949,7 @@ fn standalone_compaction_spend_survives_reactivation() {
             ),
             COMPACT_USAGE
         );
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -7059,7 +7059,7 @@ fn prepared_turn_orders_before_compact_queued_behind_it() {
         };
         assert!(ticket.turn_id().makima_id() < compact);
         start.send(()).unwrap();
-        manager.shutdown(COMPLETION_TIMEOUT).await;
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 
@@ -7216,7 +7216,9 @@ fn compact_removed_while_suspension_drains_stays_removed() {
         };
         let (captured, cut) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
-        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        actor
+            .checkpoints()
+            .pause_with(ActorCheckpoint::AfterCloseCut, captured, released);
         let suspending = actor.clone();
         let thread = std::thread::spawn(move || {
             if let Some(cut) = suspending.capture_suspend() {

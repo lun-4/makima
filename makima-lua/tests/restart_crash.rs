@@ -1,3 +1,4 @@
+use makima_agent::actor::ActorCheckpoint;
 use makima_agent::test_util::poll_until;
 mod common;
 
@@ -1373,7 +1374,9 @@ fn crash_before_settlement_compacts_before_first_request() {
     let tmp = tempfile::tempdir().unwrap();
     let (host, requests, child) = open_checkpoint_host(tmp.path());
     let actor = host.manager.actor(child).unwrap();
-    let (retired, release) = actor.pause_after_next_finalization_retire();
+    let (retired, release) = actor
+        .checkpoints()
+        .pause(ActorCheckpoint::AfterFinalizationRetire);
     let ticket = actor
         .admit_turn(
             AgentInput::new(MEASURED_PROMPT.into(), Vec::new()),

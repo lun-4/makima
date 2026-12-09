@@ -8,11 +8,11 @@ use futures_lite::future::poll_once;
 use makima_agent::actor::PreparedModel;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots, Slot};
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     SessionCheckpoint, SessionCoordinatorError, SessionCoordinatorHandle, SessionCoordinatorParams,
     builtin_option_definitions,
 };
-use makima_agent::session_options::{ENABLED_VALUE, YOLO_OPTION_ID};
+use makima_agent::session::options::{ENABLED_VALUE, YOLO_OPTION_ID};
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::test_support::stub_ctx_with_session;
 use makima_agent::tools::{ToolContext, ToolRegistry};
@@ -341,7 +341,7 @@ fn global_and_project_init_session_options_coexist_with_stable_owners() {
                 .unwrap();
             assert!(matches!(
                 &option.definition.owner,
-                makima_agent::session_options::SessionOptionOwner::Plugin { plugin, .. }
+                makima_agent::session::options::SessionOptionOwner::Plugin { plugin, .. }
                     if plugin.as_ref() == expected_owner
             ));
         }
@@ -393,7 +393,7 @@ fn session_option_load_reload_failure_and_unload_are_transactional() {
                 .options
                 .iter()
                 .find_map(|option| match &option.definition.owner {
-                    makima_agent::session_options::SessionOptionOwner::Plugin {
+                    makima_agent::session::options::SessionOptionOwner::Plugin {
                         plugin,
                         generation,
                     } if plugin.as_ref() == "choice" => Some(*generation),

@@ -24,11 +24,11 @@ use makima_agent::config_change::unresolved_model;
 use makima_agent::journal::SessionJournal;
 use makima_agent::manager::ResidentAgent;
 use makima_agent::permissions::PermissionSnapshot;
-use makima_agent::session_checkpoint::stored_agent_config;
-use makima_agent::session_coordinator::{
+use makima_agent::session::checkpoint::stored_agent_config;
+use makima_agent::session::coordinator::{
     SessionCoordinatorHandle, SessionCoordinatorParams, builtin_option_definitions,
 };
-use makima_agent::session_writer::{SessionWriter, forget};
+use makima_agent::session::writer::{SessionWriter, forget};
 use makima_agent::template::Vars;
 pub use makima_agent::test_util::MockBackend;
 use makima_agent::tools::offload::OffloadStore;

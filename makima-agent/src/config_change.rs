@@ -18,11 +18,11 @@ use crate::actor::{
     PreparedOperationTicket,
 };
 use crate::modes::{self, ModeDef, ModeError, ModeRegistry};
-use crate::session_coordinator::{
+use crate::session::coordinator::{
     ConfigMutation, ModelPreparer, SessionCoordinatorError, SessionCoordinatorHandle,
     publication_claim,
 };
-use crate::session_options::SessionOptionError;
+use crate::session::options::SessionOptionError;
 use crate::state::StateEdit;
 use crate::{ActorError, AgentActorHandle, AgentRef, ManagerError};
 

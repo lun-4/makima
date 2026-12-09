@@ -107,7 +107,7 @@ impl CancelSlot {
         let slot = self.clone();
         SubagentCancel::new(move || {
             if let Some(actor) = slot.0.lock().unwrap().as_ref() {
-                actor.cancel_all();
+                actor.cancel_existing();
             }
         })
     }

@@ -11,7 +11,7 @@ use makima_agent::{
     manager::{AgentIncarnation, ReactivationError},
     mcp::{TOOL_SEARCH_TOOL_NAME, test_support::stub_session_with_result},
     permissions::{PermissionCheck, PermissionSnapshot},
-    session_coordinator::SessionCoordinatorHandle,
+    session::coordinator::SessionCoordinatorHandle,
     tools::ToolContext,
 };
 use makima_commands::CommandInvocation;

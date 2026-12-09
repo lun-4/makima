@@ -6,7 +6,7 @@ use makima_agent::AgentActorHandle;
 use makima_agent::actor::{ConfigChange, EffectiveAgentConfig};
 use makima_agent::command::SessionCommandHost;
 use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket, prepare_selection};
-use makima_agent::session_coordinator::{ModelPreparer, canonical_directory, publication_claim};
+use makima_agent::session::coordinator::{ModelPreparer, canonical_directory, publication_claim};
 use makima_commands::{
     BuiltinOperation, CommandError, CommandFuture, CommandHost, FrontendFeedback,
     HostContextRequest, HostContextResponse, HostRequest, HostResponse, ModelSelection,
