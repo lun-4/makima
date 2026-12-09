@@ -1,6 +1,7 @@
 use std::fs;
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::{StateDir, StorageError, atomic_write};
 
@@ -31,25 +32,30 @@ pub fn push_recent(dir: &StateDir, spec: &str) -> Vec<String> {
 }
 
 pub fn read_recents(dir: &StateDir) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(dir.path().join(RECENT_FILE)) else {
+    let path = dir.path().join(RECENT_FILE);
+    let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    match serde_json::from_str::<RecentList>(trimmed) {
-        Ok(list) => list.0,
-        Err(_) => Vec::new(),
-    }
+    serde_json::from_str::<RecentList>(trimmed)
+        .map(|list| list.0)
+        .unwrap_or_else(|error| {
+            warn!(path = %path.display(), %error, "recent models unreadable, starting over");
+            Vec::new()
+        })
 }
 
 fn write_recents(dir: &StateDir, recents: &[String]) {
-    let json = match serde_json::to_vec_pretty(&RecentList(recents.to_vec())) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let _ = atomic_write(&dir.path().join(RECENT_FILE), &json);
+    let path = dir.path().join(RECENT_FILE);
+    let written = serde_json::to_vec_pretty(&RecentList(recents.to_vec()))
+        .map_err(StorageError::from)
+        .and_then(|json| atomic_write(&path, &json));
+    if let Err(error) = written {
+        warn!(path = %path.display(), %error, "recent models not saved");
+    }
 }
 
 #[cfg(test)]
