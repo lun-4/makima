@@ -1,4 +1,4 @@
-mod common;
+use crate::support;
 
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
@@ -154,16 +154,16 @@ fn state_fixture_copies_cas_tombstones_and_failed_reload() {
         None,
     );
     host.load_source(PLUGIN, &source(1, "nil")).unwrap();
-    let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
+    let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &registry,
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(&host, &registry, &mut ctx, config, AgentLimits::default());
-    let call = |input| common::exec_tool_text(&registry, &ctx, TOOL, input).unwrap();
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(&host, &registry, &mut ctx, config, AgentLimits::default());
+    let call = |input| support::exec_tool_text(&registry, &ctx, TOOL, input).unwrap();
     let first: u64 = call(json!({ "action": "write", "count": 3 }))
         .parse()
         .unwrap();
@@ -211,16 +211,16 @@ fn state_fixture_migrates_once_and_preserves_failed_and_newer_values() {
         None,
     );
     host.load_source(PLUGIN, &source(1, "nil")).unwrap();
-    let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
+    let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &registry,
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(&host, &registry, &mut ctx, config, AgentLimits::default());
-    let call = |input| common::exec_tool_text(&registry, &ctx, TOOL, input).unwrap();
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(&host, &registry, &mut ctx, config, AgentLimits::default());
+    let call = |input| support::exec_tool_text(&registry, &ctx, TOOL, input).unwrap();
     call(json!({ "action": "write", "count": 3 }));
     let before: Value = serde_json::from_str(&call(json!({}))).unwrap();
     host.load_source(
@@ -297,16 +297,16 @@ fn trusted_dormant_state_and_nonveto_install_notifications() {
         None,
     );
     host.load_source(PLUGIN, DORMANT_SOURCE).unwrap();
-    let (template, _events, _cancel) = common::ctx_with_canned_provider();
+    let (template, _events, _cancel) = support::ctx_with_canned_provider();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root_with_config(
-        Some(common::effective_config(&template)),
+        Some(support::effective_config(&template)),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
-    let target = common::install_root(&host, root.clone(), template);
+    let target = support::install_root(&host, root.clone(), template);
     struct DormantTarget(makima_lua::orchestration::TrustedTarget);
     impl makima_lua::orchestration::OrchestrationServices for DormantTarget {
         fn resolve_target(
@@ -396,15 +396,15 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
     );
     host.load_source(PLUGIN, &READONLY_SOURCE.replace("VERSION", "1"))
         .unwrap();
-    let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
+    let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &registry,
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(
         &host,
         &registry,
         &mut ctx,
@@ -430,10 +430,10 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
         Some(config),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
-    common::install_root(&host, focused, ctx.clone());
+    support::install_root(&host, focused, ctx.clone());
 
     let restore = |input: Value, captured| {
         let (tx, rx) = flume::unbounded();
@@ -567,15 +567,15 @@ fn retained_fixture() -> (PluginHost, ToolContext, CancelTrigger, AgentRef, Agen
     );
     host.load_source(PLUGIN, &RETAINED_SOURCE.replace("VERSION", "1"))
         .unwrap();
-    let (mut ctx, _events, cancel) = common::ctx_with_canned_provider();
+    let (mut ctx, _events, cancel) = support::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &registry,
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(
         &host,
         &registry,
         &mut ctx,
@@ -591,7 +591,7 @@ fn retained_fixture() -> (PluginHost, ToolContext, CancelTrigger, AgentRef, Agen
         AgentMetadata::default(),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
     let slot = manager
@@ -614,7 +614,7 @@ fn resident_retained_reads_match_slot_and_return_copies_and_absence() {
     let (_host, ctx, _cancel, parent, _) = retained_fixture();
     let before = parent.manager().journal().snapshot();
     assert_eq!(
-        common::exec_tool_text(&ctx.registry, &ctx, RETAINED_TOOL, json!({})).unwrap(),
+        support::exec_tool_text(&ctx.registry, &ctx, RETAINED_TOOL, json!({})).unwrap(),
         RETAINED_OK
     );
     assert_eq!(parent.manager().journal().snapshot().state, before.state);
@@ -629,7 +629,7 @@ fn delegated_retained_reads_migrate_copies_without_journaling(descendant: bool) 
     let journal = parent.manager().journal();
     let before = journal.snapshot();
     assert_eq!(
-        common::exec_tool_text(
+        support::exec_tool_text(
             &ctx.registry,
             &ctx,
             RETAINED_TOOL,
@@ -649,7 +649,7 @@ fn retained_reads_reject_session_unknown_and_malformed_slots() {
     let (_host, ctx, _cancel, parent, _) = retained_fixture();
     let before = parent.manager().journal().snapshot();
     assert_eq!(
-        common::exec_tool_text(
+        support::exec_tool_text(
             &ctx.registry,
             &ctx,
             RETAINED_TOOL,
@@ -685,12 +685,12 @@ fn retained_reads_reject_unrelated_agent_topology() {
     let (entered, current) = flume::bounded(1);
     let caller = smol::block_on(manager.spawn_child_trusted_with_config(
         &parent,
-        common::effective_config(&ctx),
+        support::effective_config(&ctx),
         AgentMetadata::default(),
         Vec::new(),
         None,
         |_| {
-            let backend = common::MockBackend::STRICT.with_turn(move |_, context, _, _| {
+            let backend = support::MockBackend::STRICT.with_turn(move |_, context, _, _| {
                 entered.send(context.managed_turn.unwrap()).unwrap();
                 Box::pin(std::future::pending())
             });
@@ -712,7 +712,7 @@ fn retained_reads_reject_unrelated_agent_topology() {
     ctx.execution_agent_id = Some(caller.id());
     let before = manager.journal().snapshot();
     assert_eq!(
-        common::exec_tool_text(
+        support::exec_tool_text(
             &ctx.registry,
             &ctx,
             RETAINED_TOOL,
@@ -731,8 +731,8 @@ fn retained_reads_after_restart_leave_child_dormant() {
 
     let directory = tempfile::tempdir().unwrap();
     let storage = StateDir::from_path(directory.path().into());
-    let mut session = common::TestSession::new(
-        &common::default_model().spec(),
+    let mut session = support::TestSession::new(
+        &support::default_model().spec(),
         directory.path().to_str().unwrap(),
     );
     session.save(&storage).unwrap();
@@ -744,20 +744,20 @@ fn retained_reads_after_restart_leave_child_dormant() {
             .join(format!("{PLUGIN}.lua")),
         RETAINED_SOURCE.replace("VERSION", "1").into_bytes(),
     );
-    let host = common::RestartHost::open_with_provider(
+    let host = support::RestartHost::open_with_provider(
         directory.path(),
         session.id,
         fs,
         vec![PLUGIN.into()],
-        Arc::new(common::CannedProvider::new(Vec::new())),
+        Arc::new(support::CannedProvider::new(Vec::new())),
     );
     let child = smol::block_on(host.manager.spawn_child_trusted_with_config(
         &host.root.target,
-        common::effective_config(&host.root.template),
+        support::effective_config(&host.root.template),
         AgentMetadata::default(),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
     host.manager
@@ -880,21 +880,21 @@ fn compaction_fences_old_context_but_new_invocation_captures_current_epoch() {
         None,
     );
     host.load_source(PLUGIN, COMPACT_SOURCE).unwrap();
-    let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
+    let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
     ctx.registry = Arc::clone(&registry);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &registry,
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(&host, &registry, &mut ctx, config, AgentLimits::default());
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(&host, &registry, &mut ctx, config, AgentLimits::default());
     assert_eq!(
-        common::exec_tool_text(&registry, &ctx, COMPACT_TOOL, json!({ "old": true })).unwrap(),
+        support::exec_tool_text(&registry, &ctx, COMPACT_TOOL, json!({ "old": true })).unwrap(),
         "old invocation fenced"
     );
     assert_eq!(
-        common::exec_tool_text(&registry, &ctx, COMPACT_TOOL, json!({})).unwrap(),
+        support::exec_tool_text(&registry, &ctx, COMPACT_TOOL, json!({})).unwrap(),
         COMPACT_OK
     );
 }
@@ -946,13 +946,13 @@ fn resume_callback_keeps_replayed_revision_and_host_notices_keep_commit_order() 
         None,
     );
     host.load_source(PLUGIN, RESUME_SOURCE).unwrap();
-    let (template, _events, _cancel) = common::ctx_with_canned_provider();
+    let (template, _events, _cancel) = support::ctx_with_canned_provider();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root_with_config(
-        Some(common::effective_config(&template)),
+        Some(support::effective_config(&template)),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
     let journal = manager.journal();
@@ -966,7 +966,7 @@ fn resume_callback_keeps_replayed_revision_and_host_notices_keep_commit_order() 
     let replayed = old
         .set(&root.state_access(), json!({ "count": 4 }), None)
         .unwrap();
-    common::install_root(&host, root.clone(), template);
+    support::install_root(&host, root.clone(), template);
     host.event_handle().notify_state_restored(root.clone());
     let actions = host.ui_action_rx();
     let receive = || match smol::block_on(bounded(actions.recv_async())).unwrap() {

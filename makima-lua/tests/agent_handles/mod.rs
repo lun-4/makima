@@ -1,3 +1,4 @@
+use crate::support;
 use makima_agent::CompactionOutcome;
 use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
@@ -72,8 +73,6 @@ use std::{
     },
     time::Duration,
 };
-#[path = "../common/mod.rs"]
-mod common;
 
 const FIRST_REPLY: &str = "first gated reply";
 
@@ -857,7 +856,7 @@ impl Fixture {
             ),
         )
         .unwrap();
-        let (mut context, _events, _cancel) = common::ctx_with_provider(provider);
+        let (mut context, _events, _cancel) = support::ctx_with_provider(provider);
         if let Some(spec) = lua_provider {
             let providers = host
                 .provider_registry(Timeouts::default(), ModelTiers::default())

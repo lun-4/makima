@@ -52,13 +52,13 @@ use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle};
 use serde_json::{Value, json};
 
-mod common;
+use crate::support;
 
-const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
-const GLOB_SRC: &str = include_str!("../../plugins/glob/init.lua");
-const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
-const BATCH_SRC: &str = include_str!("../../plugins/batch/init.lua");
-const TASK_SRC: &str = include_str!("../../plugins/task/init.lua");
+const BASH_SRC: &str = include_str!("../../../plugins/bash/init.lua");
+const GLOB_SRC: &str = include_str!("../../../plugins/glob/init.lua");
+const GREP_SRC: &str = include_str!("../../../plugins/grep/init.lua");
+const BATCH_SRC: &str = include_str!("../../../plugins/batch/init.lua");
+const TASK_SRC: &str = include_str!("../../../plugins/task/init.lua");
 const TASK_RETIRE_COMMAND: &str = "/task-retire";
 const TASK_RETIRE_FIXTURE: &str = "task_retire_fixture";
 const TASK_RETIRE_RUN: &str = "/task-retire-fixture";
@@ -271,10 +271,12 @@ const TASK_COMPLETED_WITH_DURATION: &str = "Completed · 2s";
 const TASK_INPUT_TOKENS: u64 = 17;
 const TASK_OUTPUT_TOKENS: u64 = 9;
 
-fn task_retire_host(state_dir: &Path) -> common::RestartHost {
+fn task_retire_host(state_dir: &Path) -> support::RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session =
-        common::TestSession::new(&common::default_model().spec(), state_dir.to_str().unwrap());
+    let mut session = support::TestSession::new(
+        &support::default_model().spec(),
+        state_dir.to_str().unwrap(),
+    );
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     for (name, source) in [
@@ -286,12 +288,12 @@ fn task_retire_host(state_dir: &Path) -> common::RestartHost {
             source.as_bytes().to_vec(),
         );
     }
-    common::RestartHost::open_with_provider(
+    support::RestartHost::open_with_provider(
         state_dir,
         session.id,
         fs,
         vec!["task".into(), TASK_RETIRE_FIXTURE.into()],
-        Arc::new(common::CannedProvider::new(vec![common::canned_reply(
+        Arc::new(support::CannedProvider::new(vec![support::canned_reply(
             TASK_RETIRE_REPLY,
         )])),
     )
@@ -314,7 +316,7 @@ fn task_retire_command_preserves_tombstones_across_restart(dormant: bool, closed
     let dir = tempfile::tempdir().unwrap();
     let host = task_retire_host(dir.path());
     let path = dir.path().join(TASK_RETIRE_IDS);
-    let fixture = |host: &common::RestartHost, action: &str| {
+    let fixture = |host: &support::RestartHost, action: &str| {
         task_retire_command(
             &host.host,
             &format!(
@@ -391,24 +393,26 @@ impl Provider for TaskRestartProvider {
                 })
             {
                 assert!(!is_error, "{content}");
-                return Ok(common::canned_reply("verified"));
+                return Ok(support::canned_reply("verified"));
             }
             let input = message.content.iter().find_map(|block| match block {
                 ContentBlock::Text { text } => serde_json::from_str::<Value>(text).ok(),
                 _ => None,
             });
             Ok(match input {
-                Some(input) => common::canned_tool_use(TASK_RESTART_PROBE, input),
-                None => common::canned_reply(TASK_RESTART_REPLY),
+                Some(input) => support::canned_tool_use(TASK_RESTART_PROBE, input),
+                None => support::canned_reply(TASK_RESTART_REPLY),
             })
         })
     }
 }
 
-fn task_restart_host(state_dir: &Path) -> common::RestartHost {
+fn task_restart_host(state_dir: &Path) -> support::RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session =
-        common::TestSession::new(&common::default_model().spec(), state_dir.to_str().unwrap());
+    let mut session = support::TestSession::new(
+        &support::default_model().spec(),
+        state_dir.to_str().unwrap(),
+    );
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     for (name, source) in [("task", TASK_SRC), ("task_restart", TASK_RESTART_SOURCE)] {
@@ -417,7 +421,7 @@ fn task_restart_host(state_dir: &Path) -> common::RestartHost {
             source.as_bytes().to_vec(),
         );
     }
-    common::RestartHost::open_with_provider(
+    support::RestartHost::open_with_provider(
         state_dir,
         session.id,
         fs,
@@ -426,7 +430,7 @@ fn task_restart_host(state_dir: &Path) -> common::RestartHost {
     )
 }
 
-fn task_restart_run(host: &common::RestartHost, input: Value) {
+fn task_restart_run(host: &support::RestartHost, input: Value) {
     let completed = run_command(
         &host.host.command_registry(),
         &format!("{TASK_RESTART_COMMAND} {input}"),
@@ -445,7 +449,7 @@ fn task_restart_run(host: &common::RestartHost, input: Value) {
     smol::block_on(bounded(host.manager.drain_graph_for_test())).unwrap();
 }
 
-fn task_restart_ids(host: &common::RestartHost, path: &Path) -> Value {
+fn task_restart_ids(host: &support::RestartHost, path: &Path) -> Value {
     let files = host.fs.files();
     serde_json::from_slice(&files.iter().find(|(file, _)| file == path).unwrap().1).unwrap()
 }
@@ -478,7 +482,7 @@ fn task_tools_restore_policy_and_exact_turns(kind: &str) {
     assert!(host.root.target.actor().unwrap().latest_ticket().is_none());
     assert!(host.history.load().messages.is_empty());
     let persisted =
-        common::TestSession::load(host.session.id, &StateDir::from_path(dir.path().into()))
+        support::TestSession::load(host.session.id, &StateDir::from_path(dir.path().into()))
             .unwrap();
     let persisted_view = persisted.latest_state().unwrap();
     let snapshot = host.manager.journal().checkpoint_snapshot().unwrap();
@@ -658,8 +662,8 @@ fn task_policy_size_rejection_never_admits_orphan_work() {
     );
 }
 
-fn retirement_backend() -> common::MockBackend {
-    common::MockBackend::STRICT
+fn retirement_backend() -> support::MockBackend {
+    support::MockBackend::STRICT
         .with_noop_compact()
         .with_turn(|_, context, _, _| {
             Box::pin(async move {
@@ -684,16 +688,16 @@ fn task_retire_command_rejects_busy_nonleaf_and_recovers_retained_quota() {
         ..Default::default()
     };
     let manager = AgentManagerHandle::new(limits).unwrap();
-    let (context, _events, _cancel) = common::ctx_with_canned_provider();
-    let config = common::effective_config(&context);
+    let (context, _events, _cancel) = support::ctx_with_canned_provider();
+    let config = support::effective_config(&context);
     let root = smol::block_on(manager.create_root_with_config(
         Some(config.clone()),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
-    let target = common::install_root(&host, root.clone(), context);
+    let target = support::install_root(&host, root.clone(), context);
     let spawn = |parent| {
         smol::block_on(manager.spawn_child_trusted_with_config(
             parent,
@@ -2014,7 +2018,7 @@ fn auto_mode_deny_yolo_rejects_without_running_jobstart() {
         &host,
         &reg,
         &session,
-        Arc::new(common::CannedProvider::new(vec![])),
+        Arc::new(support::CannedProvider::new(vec![])),
         yolo_permissions(&session),
         json!({ "command": "echo denied-side-effect" }),
     )
@@ -2072,7 +2076,7 @@ fn bash_host_with_real_classifier_auto(
 }
 
 fn verdict_tool_use(approved: bool, reason: &str) -> StreamResponse {
-    common::canned_tool_use(
+    support::canned_tool_use(
         "classifier_verdict",
         json!({ "approved": approved, "reason": reason }),
     )
@@ -2145,7 +2149,7 @@ fn exec_bash_real(
     host: &PluginHost,
     reg: &ToolRegistry,
     session: &SessionCoordinatorHandle,
-    provider: Arc<common::CannedProvider>,
+    provider: Arc<support::CannedProvider>,
     permissions: Arc<PermissionManager>,
     input: Value,
 ) -> Result<ToolOutput, String> {
@@ -2153,7 +2157,7 @@ fn exec_bash_real(
     // process builds the syntax set. The TUI pays that on its startup thread,
     // so pay it here rather than inside the managed-turn budget below.
     makima_highlight::warmup();
-    let (mut ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let (mut ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     makima_agent::tools::test_support::set_session(&mut ctx, session.read().session_id());
     ctx.permissions = permissions;
     ctx.tool_output_lines = view_lines();
@@ -2163,9 +2167,9 @@ fn exec_bash_real(
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    ctx = common::with_request_tools(reg, &ctx);
+    ctx = support::with_request_tools(reg, &ctx);
     let policy =
-        common::effective_config(&ctx).with_context(AgentContextSnapshot::new(ctx.cwd.clone()));
+        support::effective_config(&ctx).with_context(AgentContextSnapshot::new(ctx.cwd.clone()));
     let manager = AgentManagerHandle::new(Default::default()).unwrap();
     let (completed_tx, completed) = flume::bounded(1);
     let template = ctx.clone();
@@ -2284,7 +2288,7 @@ fn exec_bash_real(
         },
     ));
     for tools in provider.captured_tools() {
-        assert_eq!(common::tool_names(&tools), [CLASSIFIER_TOOL_NAME]);
+        assert_eq!(support::tool_names(&tools), [CLASSIFIER_TOOL_NAME]);
     }
     result
 }
@@ -2303,9 +2307,9 @@ fn bash_output(out: ToolOutput) -> String {
 fn automode_deny_blocks_and_approve_runs() {
     let (host, reg, session) = bash_host_with_real_classifier();
 
-    let deny = Arc::new(common::CannedProvider::new(vec![
+    let deny = Arc::new(support::CannedProvider::new(vec![
         verdict_tool_use(false, "stub deny reason"),
-        common::canned_reply("done"),
+        support::canned_reply("done"),
     ]));
     let permissions = yolo_permissions(&session);
     let err = exec_bash_real(
@@ -2329,9 +2333,9 @@ fn automode_deny_blocks_and_approve_runs() {
 
     let (host, reg, session) = bash_host_with_real_classifier();
     let permissions = prompt_permissions();
-    let approve = Arc::new(common::CannedProvider::new(vec![
+    let approve = Arc::new(support::CannedProvider::new(vec![
         verdict_tool_use(true, "ok"),
-        common::canned_reply("done"),
+        support::canned_reply("done"),
     ]));
     let out = exec_bash_real(
         &host,
@@ -2350,9 +2354,9 @@ fn automode_deny_blocks_and_approve_runs() {
 #[test]
 fn automode_error_without_responder_fails_closed() {
     let (host, reg, session) = bash_host_with_real_classifier();
-    let provider = Arc::new(common::CannedProvider::new(vec![
-        common::canned_tool_use("classifier_verdict", json!({ "approved": "not-a-bool" })),
-        common::canned_reply("done"),
+    let provider = Arc::new(support::CannedProvider::new(vec![
+        support::canned_tool_use("classifier_verdict", json!({ "approved": "not-a-bool" })),
+        support::canned_reply("done"),
     ]));
     let err = exec_bash_real(
         &host,
@@ -2374,7 +2378,7 @@ fn automode_error_without_responder_fails_closed() {
 #[test]
 fn automode_toggle_flows_through_ui() {
     let (host_off, reg_off, session_off) = bash_host_with_real_classifier_auto(false);
-    let idle = Arc::new(common::CannedProvider::new(vec![]));
+    let idle = Arc::new(support::CannedProvider::new(vec![]));
     let out = exec_bash_real(
         &host_off,
         &reg_off,
@@ -2391,9 +2395,9 @@ fn automode_toggle_flows_through_ui() {
     );
 
     let (host_on, reg_on, session_on) = bash_host_with_real_classifier_auto(true);
-    let deny = Arc::new(common::CannedProvider::new(vec![
+    let deny = Arc::new(support::CannedProvider::new(vec![
         verdict_tool_use(false, "denied with auto on"),
-        common::canned_reply("done"),
+        support::canned_reply("done"),
     ]));
     let err = exec_bash_real(
         &host_on,

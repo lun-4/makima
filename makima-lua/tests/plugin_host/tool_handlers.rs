@@ -410,7 +410,7 @@ fn system_prompt_uses_admitted_instructions(
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("AGENTS.md"), DISK).unwrap();
-    let (mut ctx, _events, _cancel) = common::ctx_with_canned_provider();
+    let (mut ctx, _events, _cancel) = support::ctx_with_canned_provider();
     ctx.cwd = dir.path().to_path_buf();
     let slots = |content: &str| {
         let mut slots = ResolvedSlots::default();

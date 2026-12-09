@@ -640,8 +640,9 @@ fn concurrent_refreshes_during_load_share_one_call() {
 
 #[test]
 fn plugin_ctx_send_gives_up_after_the_net_timeout() {
-    // SAFETY: nextest runs each test in its own process, and the variable is
-    // set before the host starts.
+    // SAFETY: nextest runs each test in its own process, so no other thread
+    // reads the environment, and the variable is set before the host starts.
+    // A shared-process runner (`cargo test`) would race.
     unsafe { std::env::set_var(NET_TIMEOUT_ENV, NET_TIMEOUT_SECS) };
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", silent.local_addr().unwrap());

@@ -2,7 +2,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 use std::thread;
 
 use flume::{Receiver, Sender};
@@ -23,6 +23,8 @@ use makima_providers::{
 use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, save_credentials};
 use serde_json::json;
+
+use super::shared_config;
 use tempfile::TempDir;
 
 const PROVIDERS_FILE: &str = "providers.toml";
@@ -38,7 +40,7 @@ const ANSWERED_URL: &str = "http://example.test";
 const RETURNED_MODEL: &str = "fake-2";
 const NO_URL: &str = "none";
 const BUNDLED_PLUGIN: &str = "providers";
-const BUNDLED_SOURCE: &str = include_str!("../../plugins/providers/init.lua");
+const BUNDLED_SOURCE: &str = include_str!("../../../plugins/providers/init.lua");
 const PLAN_PROVIDER: &str = "zai";
 const PLAN_PROVIDER_NAME: &str = "Z.AI";
 const PLAN: &str = "coding";
@@ -127,15 +129,6 @@ struct Fixture {
     storage: StateDir,
     _state: TempDir,
     _serial: MutexGuard<'static, ()>,
-}
-
-/// `providers.toml` lives in the one config dir the process paths point at,
-/// so tests that read or write it cannot run beside each other.
-fn shared_config() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    let serial = LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    makima_storage::paths::init_shared_for_test();
-    serial
 }
 
 fn config_dir() -> PathBuf {
@@ -368,9 +361,12 @@ fn malformed_provider_config_remains_fatal_during_bundled_registration() {
         panic!("malformed providers.toml did not exit");
     }
 
+    let (_crate, module) = module_path!().split_once("::").unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("malformed_provider_config_remains_fatal_during_bundled_registration")
+        .arg(format!(
+            "{module}::malformed_provider_config_remains_fatal_during_bundled_registration"
+        ))
         .arg("--nocapture")
         .env(PROVIDER_CONFIG_FATAL_CHILD, "1")
         .output()
@@ -386,7 +382,8 @@ fn bundled_stream_errors_carry_a_retry_class() {
     let listener = TcpListener::bind(LOOPBACK).unwrap();
     let host = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    // SAFETY: nextest runs each test in its own process.
+    // SAFETY: nextest runs each test in its own process, so no other thread
+    // reads the environment. A shared-process runner (`cargo test`) would race.
     unsafe { std::env::set_var(LOCAL_HOST_ENV, host) };
     let fixture = Fixture::with_plugin(BUNDLED_PLUGIN, BUNDLED_SOURCE);
     let model = fixture.registry.model(LOCAL_MODEL).unwrap();
@@ -417,7 +414,8 @@ fn bundled_stream_errors_carry_a_retry_class() {
 
 #[test]
 fn bundled_provider_logs_in_with_its_plan() {
-    // SAFETY: nextest runs each test in its own process.
+    // SAFETY: nextest runs each test in its own process, so no other thread
+    // reads the environment. A shared-process runner (`cargo test`) would race.
     unsafe { std::env::remove_var(PLAN_PROVIDER_KEY_ENV) };
     let fixture = Fixture::with_plugin(BUNDLED_PLUGIN, BUNDLED_SOURCE);
     let (answers, answers_rx) = scripted(&[PLAN, BROWSER_NOTICE, BUNDLED_KEY]);

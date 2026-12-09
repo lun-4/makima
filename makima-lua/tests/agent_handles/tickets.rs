@@ -96,16 +96,16 @@ fn turn_wait_timeout_keeps_the_ticket_recoverable(timeout: u64) {
             !held.reply.is_disconnected(),
             "timeout cancelled the admitted turn"
         );
-        held.reply.send(common::canned_reply(FIRST_REPLY)).unwrap();
+        held.reply.send(support::canned_reply(FIRST_REPLY)).unwrap();
         checkpoint
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         let successful = fixture.request().await;
         assert!(successful.mentions("successful prompt"));
         successful
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -156,22 +156,25 @@ fn public_agent_tickets_retain_exact_results_across_queued_turns() {
         assert!(checkpoint.mentions("checks complete"));
         checkpoint
             .reply
-            .send(common::canned_reply("checks complete"))
+            .send(support::canned_reply("checks complete"))
             .unwrap();
-        assert_eq!(first.model, common::default_model().spec());
+        assert_eq!(first.model, support::default_model().spec());
         assert_eq!(
             first.options.thinking,
             makima_providers::ThinkingConfig::Off
         );
         assert!(!first.options.fast);
         assert!(first.system.contains(SYSTEM));
-        assert!(common::tool_names(&first.tools).is_empty());
+        assert!(support::tool_names(&first.tools).is_empty());
         assert!(first.mentions("first prompt"));
         assert!(
             fixture.requests.is_empty(),
             "queued turn started before gated turn finished"
         );
-        first.reply.send(common::canned_reply(FIRST_REPLY)).unwrap();
+        first
+            .reply
+            .send(support::canned_reply(FIRST_REPLY))
+            .unwrap();
         let second = fixture.request().await;
         let history = serde_json::to_string(&second.messages).unwrap();
         assert!(history.contains(FIRST_REPLY));
@@ -179,7 +182,7 @@ fn public_agent_tickets_retain_exact_results_across_queued_turns() {
         assert!(!history.contains("must not run"));
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -214,8 +217,11 @@ fn public_agent_model_change_controls_next_request_without_losing_history() {
             ),
         );
         let first = fixture.request().await;
-        assert_eq!(first.model, common::default_model().spec());
-        first.reply.send(common::canned_reply(FIRST_REPLY)).unwrap();
+        assert_eq!(first.model, support::default_model().spec());
+        first
+            .reply
+            .send(support::canned_reply(FIRST_REPLY))
+            .unwrap();
         let second = fixture.request().await;
         assert_eq!(second.model, UPDATED_MODEL);
         let history = serde_json::to_string(&second.messages).unwrap();
@@ -223,7 +229,7 @@ fn public_agent_model_change_controls_next_request_without_losing_history() {
         assert!(history.contains("after model change"));
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -302,7 +308,7 @@ fn public_child_mode_changes_provider_system_after_queued_turns(custom: Option<&
                 |system| format!("{prompt}\n\n{system}"),
             );
             assert_eq!(request.system, format!("{expected}\n\n{MODEL_IDENTITY}"));
-            request.reply.send(common::canned_reply(reply)).unwrap();
+            request.reply.send(support::canned_reply(reply)).unwrap();
         }
         assert_eq!(
             bounded_at("mode command completion", command.recv_async())
@@ -383,13 +389,13 @@ fn required_output_schema_rejects_excluded_mode_without_allocating_and_preserves
             request_with_command_diagnostics(&fixture.requests, &command, "allowed schema request")
                 .await;
         assert_eq!(
-            common::tool_names(&request.tools),
+            support::tool_names(&request.tools),
             vec!["structured_output"]
         );
         assert!(request.mentions("required schema under allowed mode"));
         request
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 42 }),
             ))
@@ -402,7 +408,7 @@ fn required_output_schema_rejects_excluded_mode_without_allocating_and_preserves
         .await;
         completion
             .reply
-            .send(common::canned_reply(CAPTURE_REPLY))
+            .send(support::canned_reply(CAPTURE_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("schema command completion", command.recv_async())
@@ -429,7 +435,7 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
             Ok(())
         );
         let rx = fixture.requests.clone();
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let handle = fixture._host.event_handle();
         handle.install_orchestration_services(Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -482,7 +488,7 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
         let terminal = request_with_command_diagnostics(&rx, &begin, "terminal request").await;
         terminal
             .reply
-            .send(common::canned_reply("terminal reply"))
+            .send(support::canned_reply("terminal reply"))
             .unwrap();
         let active = request_with_command_diagnostics(&rx, &begin, "active request").await;
         assert_eq!(begin.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
@@ -497,11 +503,11 @@ fn trusted_ticket_reads_survive_close_from_fresh_command_context() {
         assert!(checkpoint.mentions("transcript inspected"));
         checkpoint
             .reply
-            .send(common::canned_reply("inspected"))
+            .send(support::canned_reply("inspected"))
             .unwrap();
         active
             .reply
-            .send(common::canned_reply("active reply"))
+            .send(support::canned_reply("active reply"))
             .unwrap();
         assert_eq!(inspect.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         assert_eq!(
@@ -548,17 +554,17 @@ fn public_output_schema_retries_invalid_reports_and_resets_each_turn() {
         "#,
         );
         let first = fixture.request().await;
-        assert!(common::tool_names(&first.tools).contains(&"structured_output".to_owned()));
-        assert!(common::tool_names(&first.tools).contains(&"ordinary".to_owned()));
+        assert!(support::tool_names(&first.tools).contains(&"structured_output".to_owned()));
+        assert!(support::tool_names(&first.tools).contains(&"ordinary".to_owned()));
         first
             .reply
-            .send(common::canned_tool_use("ordinary", json!({})))
+            .send(support::canned_tool_use("ordinary", json!({})))
             .unwrap();
         let ordinary = fixture.request().await;
         assert!(ordinary.mentions("ordinary completed"));
         ordinary
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": "invalid" }),
             ))
@@ -571,7 +577,7 @@ fn public_output_schema_retries_invalid_reports_and_resets_each_turn() {
         );
         invalid
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 42 }),
             ))
@@ -580,19 +586,19 @@ fn public_output_schema_retries_invalid_reports_and_resets_each_turn() {
             .request()
             .await
             .reply
-            .send(common::canned_reply("first complete"))
+            .send(support::canned_reply("first complete"))
             .unwrap();
         fixture
             .request()
             .await
             .reply
-            .send(common::canned_reply("missing report on second turn"))
+            .send(support::canned_reply("missing report on second turn"))
             .unwrap();
         let nudged = fixture.request().await;
         assert!(nudged.mentions("You did not call the structured_output tool"));
         nudged
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 7 }),
             ))
@@ -601,7 +607,7 @@ fn public_output_schema_retries_invalid_reports_and_resets_each_turn() {
             .request()
             .await
             .reply
-            .send(common::canned_reply("second complete"))
+            .send(support::canned_reply("second complete"))
             .unwrap();
         fixture.finish().await;
     });
@@ -646,9 +652,9 @@ fn public_output_schema_exhaustion_falls_back_bounded(invalid: bool) {
             reply
                 .reply
                 .send(if invalid {
-                    common::canned_tool_use("structured_output", json!({ "answer": "invalid" }))
+                    support::canned_tool_use("structured_output", json!({ "answer": "invalid" }))
                 } else {
-                    common::canned_reply("no structured report")
+                    support::canned_reply("no structured report")
                 })
                 .unwrap();
             if invalid {
@@ -660,7 +666,7 @@ fn public_output_schema_exhaustion_falls_back_bounded(invalid: bool) {
                 );
                 failed_report
                     .reply
-                    .send(common::canned_reply("invalid report is final"))
+                    .send(support::canned_reply("invalid report is final"))
                     .unwrap();
             }
         }
@@ -713,7 +719,7 @@ fn public_agent_ticket_cancel_stops_gated_request_and_keeps_actor_reusable() {
         };
         checkpoint
             .reply
-            .send(common::canned_reply("ready to cancel"))
+            .send(support::canned_reply("ready to cancel"))
             .unwrap();
         let next = fixture.request().await;
         assert!(
@@ -722,7 +728,7 @@ fn public_agent_ticket_cancel_stops_gated_request_and_keeps_actor_reusable() {
         );
         assert!(next.mentions("after cancellation"));
         next.reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 7 }),
             ))
@@ -731,7 +737,7 @@ fn public_agent_ticket_cancel_stops_gated_request_and_keeps_actor_reusable() {
             .request()
             .await
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -819,10 +825,10 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
             .find(|node| node.parent_id.is_some())
             .unwrap();
         assert!(fixture.observations.is_empty());
-        assert!(common::tool_names(&request.tools).contains(&"structured_output".to_owned()));
+        assert!(support::tool_names(&request.tools).contains(&"structured_output".to_owned()));
         request
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 42 }),
             ))
@@ -836,7 +842,7 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
         assert!(fixture.observations.is_empty());
         final_request
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         if wait {
             bounded_at("waiting root settlement", fixture.root_ticket.wait()).await;
@@ -1010,14 +1016,14 @@ fn public_agent_ticket_surfaces_captured_local_tool_output() {
             ),
         );
         let first = fixture.request().await;
-        assert_eq!(common::tool_names(&first.tools), [CAPTURE_TOOL]);
+        assert_eq!(support::tool_names(&first.tools), [CAPTURE_TOOL]);
         assert_eq!(
             first.tools[0]["input_schema"]["required"],
             json!(["answer"])
         );
         first
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 CAPTURE_TOOL,
                 json!({ "answer": 42 }),
             ))
@@ -1030,7 +1036,7 @@ fn public_agent_ticket_surfaces_captured_local_tool_output() {
         );
         second
             .reply
-            .send(common::canned_reply(CAPTURE_REPLY))
+            .send(support::canned_reply(CAPTURE_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -1107,7 +1113,10 @@ fn settled_turn_withdraws_delivery_only_when_waited(wait_settled: bool) {
         } else {
             (request_b, request_a)
         };
-        first.reply.send(common::canned_reply(FIRST_REPLY)).unwrap();
+        first
+            .reply
+            .send(support::canned_reply(FIRST_REPLY))
+            .unwrap();
         let mut statuses = Vec::new();
         collect_deliveries(
             &events,
@@ -1127,7 +1136,7 @@ fn settled_turn_withdraws_delivery_only_when_waited(wait_settled: bool) {
         assert!(fixture.observations.is_empty());
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         collect_deliveries(
             &events,
@@ -1178,7 +1187,7 @@ fn trusted_command_wait_keeps_child_delivery() {
         bounded_at("root turn settlement", fixture.root_ticket.wait()).await;
         let root = fixture.manager.root().unwrap();
         let events = root.actor().unwrap().subscribe_events();
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let handle = fixture._host.event_handle();
         handle.install_orchestration_services(Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -1209,7 +1218,7 @@ fn trusted_command_wait_keeps_child_delivery() {
             .await
             .unwrap()
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("trusted command wait", command.recv_async())
@@ -1324,7 +1333,7 @@ fn retained_ticket_raises_cancelled_on_fresh_host() {
             .request()
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         bounded_at("first turn", first.wait()).await;
         let (invocations, captured) = flume::unbounded();

@@ -15,7 +15,7 @@ use makima_config::ToolOutputLines;
 use makima_lua::PluginHost;
 use serde_json::{Value, json};
 
-const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
+const BATCH_PLUGIN_SRC: &str = include_str!("../../../plugins/batch/init.lua");
 
 // Mirrors of the plugin's format contracts.
 const MAX_BATCH_SIZE: usize = 25;

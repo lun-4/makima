@@ -10,9 +10,9 @@ use makima_agent::tools::ToolRegistry;
 use makima_lua::test_support::{InMemoryFs, spawn_host_with_fs_for_tests};
 use makima_lua::{CompletionCtx, EventHandle, ItemSpec, PluginHost};
 
-const SKILL_SRC: &str = include_str!("../../plugins/skill/init.lua");
-const TASK_SRC: &str = include_str!("../../plugins/task/init.lua");
-const MODEL_SRC: &str = include_str!("../../plugins/model/init.lua");
+const SKILL_SRC: &str = include_str!("../../../plugins/skill/init.lua");
+const TASK_SRC: &str = include_str!("../../../plugins/task/init.lua");
+const MODEL_SRC: &str = include_str!("../../../plugins/model/init.lua");
 
 const BUILTIN_SKILL: &str = "makima-plugin-dev";
 const PROJECT_SKILL: &str = "proj-skill";

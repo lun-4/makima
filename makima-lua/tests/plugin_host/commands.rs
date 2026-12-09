@@ -1,5 +1,5 @@
 use super::*;
-use common::{ctx_with_canned_provider, effective_config, idle_root};
+use crate::support::{ctx_with_canned_provider, effective_config, idle_root};
 use makima_agent::{ActorBackend, AgentLimits, AgentManagerHandle};
 use makima_lua::orchestration::{AgentOrchestration, CommandRunner, TrustedTarget};
 use makima_lua::test_support::PluginHostTestExt;

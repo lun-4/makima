@@ -54,7 +54,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
             .unwrap();
         let (requests_tx, requests) = flume::unbounded();
         let (mut context, _events, _cancel) =
-            common::ctx_with_provider(Arc::new(ScriptedProvider {
+            support::ctx_with_provider(Arc::new(ScriptedProvider {
                 requests: requests_tx,
             }));
         context.registry = registry;
@@ -63,7 +63,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
         if tui {
             definition.tools = Some(vec![NESTING_TOOL.into()]);
         }
-        let config = common::effective_config(&context)
+        let config = support::effective_config(&context)
             .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()))
             .with_mode_def(Some(definition));
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
@@ -78,7 +78,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
             })
             .await
             .unwrap();
-        let target = common::install_root(&host, root.clone(), context);
+        let target = support::install_root(&host, root.clone(), context);
         let attach = run_command(&host.command_registry(), "/attachment", 0, Some(target));
         let result = bounded_at("try attachment", attach.recv_async())
             .await
@@ -102,13 +102,13 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
             .await
             .unwrap();
         assert!(
-            !common::tool_names(&first.tools)
+            !support::tool_names(&first.tools)
                 .iter()
                 .any(|name| name == ATTACHED_TOOL)
         );
         first
             .reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({})))
             .unwrap();
         let next = bounded_at("request after rejected tool", requests.recv_async())
             .await
@@ -116,7 +116,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
         assert_eq!(next.tools, first.tools);
         let (output, error) = last_attachment_output(&next);
         assert!(error && output.contains(ATTACHMENT_DENIED), "{output}");
-        next.reply.send(common::canned_reply("done")).unwrap();
+        next.reply.send(support::canned_reply("done")).unwrap();
         assert!(matches!(
             bounded_at("settle attachment test", ticket.wait()).await,
             TurnOutcome::Completed { .. }
@@ -148,13 +148,13 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         .unwrap();
         let (requests_tx, requests) = flume::unbounded();
         let (mut context, _events, _cancel) =
-            common::ctx_with_provider(Arc::new(ScriptedProvider {
+            support::ctx_with_provider(Arc::new(ScriptedProvider {
                 requests: requests_tx,
             }));
         context.registry = registry;
         context.timeouts.retry.base_delay = Duration::ZERO;
         context.timeouts.retry.max_delay = Duration::ZERO;
-        let config = common::effective_config(&context)
+        let config = support::effective_config(&context)
             .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()));
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
         manager.enable_tool_attachments();
@@ -166,7 +166,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
             })
             .await
             .unwrap();
-        let target = common::install_root(&host, root.clone(), context);
+        let target = support::install_root(&host, root.clone(), context);
         let command = |cmd| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
         let actor = root.actor().unwrap();
         let ticket = actor
@@ -179,7 +179,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
             .unwrap();
         let request = || bounded_at("attachment provider request", requests.recv_async());
         let first = request().await.unwrap();
-        assert_eq!(common::tool_names(&first.tools), [NESTING_TOOL]);
+        assert_eq!(support::tool_names(&first.tools), [NESTING_TOOL]);
         assert_eq!(
             bounded_at("attach", command("/attachment").recv_async())
                 .await
@@ -208,25 +208,25 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         assert_eq!(retry.tools, first.tools);
         retry
             .reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({})))
             .unwrap();
         let exposed = request().await.unwrap();
         assert_ne!(exposed.operation_id, first.operation_id);
         assert_eq!(
-            common::tool_names(&exposed.tools),
+            support::tool_names(&exposed.tools),
             [NESTING_TOOL, ATTACHED_TOOL]
         );
         let (output, error) = last_attachment_output(&exposed);
         assert!(error && output.contains(ATTACHMENT_DENIED), "{output}");
         exposed
             .reply
-            .send(common::canned_tool_use(NESTING_TOOL, json!({})))
+            .send(support::canned_tool_use(NESTING_TOOL, json!({})))
             .unwrap();
         let direct = request().await.unwrap();
         assert_eq!(last_attachment_output(&direct), ("no claim", false));
         direct
             .reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({})))
             .unwrap();
         let replacing = request().await.unwrap();
         let (output, error) = last_attachment_output(&replacing);
@@ -242,7 +242,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         );
         replacing
             .reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({"round": 2})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({"round": 2})))
             .unwrap();
         let old = request().await.unwrap();
         assert_eq!(
@@ -262,7 +262,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
             Ok(())
         );
         old.reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({"round": 3})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({"round": 3})))
             .unwrap();
         let new = request().await.unwrap();
         let historical: Value = serde_json::from_str(last_attachment_output(&new).0).unwrap();
@@ -270,7 +270,7 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         assert_eq!(historical["current"], false);
         assert_eq!(new.tools, exposed.tools);
         new.reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({"round": 4})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({"round": 4})))
             .unwrap();
         let revoked = request().await.unwrap();
         let after_reattach: Value =
@@ -281,12 +281,12 @@ fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
         host.unload("attachment_owner").unwrap();
         revoked
             .reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({"round": 5})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({"round": 5})))
             .unwrap();
         let hidden = request().await.unwrap();
-        assert!(common::tool_names(&hidden.tools).is_empty());
+        assert!(support::tool_names(&hidden.tools).is_empty());
         assert!(last_attachment_output(&hidden).1);
-        hidden.reply.send(common::canned_reply("done")).unwrap();
+        hidden.reply.send(support::canned_reply("done")).unwrap();
         assert!(matches!(
             bounded_at("settle attachment test", ticket.wait()).await,
             TurnOutcome::Completed { .. }
@@ -330,11 +330,11 @@ fn fork_calls_parent_attachment() {
         .unwrap();
         let (requests_tx, requests) = flume::unbounded();
         let (mut context, _events, _cancel) =
-            common::ctx_with_provider(Arc::new(ScriptedProvider {
+            support::ctx_with_provider(Arc::new(ScriptedProvider {
                 requests: requests_tx,
             }));
         context.registry = registry;
-        let config = common::effective_config(&context)
+        let config = support::effective_config(&context)
             .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()))
             .with_compaction(Some(FORK_STRATEGY.into()));
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
@@ -344,7 +344,7 @@ fn fork_calls_parent_attachment() {
                 Some(config),
                 vec![
                     Message::user(FORK_SEED_QUESTION.into()),
-                    common::canned_reply(FORK_SEED_ANSWER).message,
+                    support::canned_reply(FORK_SEED_ANSWER).message,
                 ],
                 None,
                 |_| {
@@ -355,7 +355,7 @@ fn fork_calls_parent_attachment() {
             )
             .await
             .unwrap();
-        let target = common::install_root(&host, root.clone(), context);
+        let target = support::install_root(&host, root.clone(), context);
         assert_eq!(
             bounded_at(
                 "attach",
@@ -369,17 +369,17 @@ fn fork_calls_parent_attachment() {
         let request = || bounded_at("fork provider request", requests.recv_async());
         let first = request().await.unwrap();
         assert!(first.mentions(FORK_PROMPT));
-        assert!(common::tool_names(&first.tools).contains(&ATTACHED_TOOL.to_owned()));
+        assert!(support::tool_names(&first.tools).contains(&ATTACHED_TOOL.to_owned()));
         first
             .reply
-            .send(common::canned_tool_use(ATTACHED_TOOL, json!({})))
+            .send(support::canned_tool_use(ATTACHED_TOOL, json!({})))
             .unwrap();
         let answered = request().await.unwrap();
         let (output, error) = last_attachment_output(&answered);
         assert!(!error, "{output}");
         answered
             .reply
-            .send(common::canned_reply(FORK_HANDOFF))
+            .send(support::canned_reply(FORK_HANDOFF))
             .unwrap();
         assert_eq!(
             bounded_at("attachment fork compaction", compacted.wait())
@@ -407,11 +407,11 @@ fn btw_sends_the_next_request_with_attachments() {
             .unwrap();
         let (requests_tx, requests) = flume::unbounded();
         let (mut context, _events, _cancel) =
-            common::ctx_with_provider(Arc::new(ScriptedProvider {
+            support::ctx_with_provider(Arc::new(ScriptedProvider {
                 requests: requests_tx,
             }));
         context.registry = registry;
-        let config = common::effective_config(&context)
+        let config = support::effective_config(&context)
             .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()));
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
         manager.enable_tool_attachments();
@@ -439,7 +439,7 @@ fn btw_sends_the_next_request_with_attachments() {
             },
             tool_result("a"),
             tool_result("b"),
-            common::canned_reply(SECOND_REPLY).message,
+            support::canned_reply(SECOND_REPLY).message,
         ];
         let root = manager
             .create_root_with_config(Some(config), seed, None, |_| {
@@ -449,7 +449,7 @@ fn btw_sends_the_next_request_with_attachments() {
             })
             .await
             .unwrap();
-        let target = common::install_root(&host, root.clone(), context);
+        let target = support::install_root(&host, root.clone(), context);
         assert_eq!(
             bounded_at(
                 "attach",
@@ -472,10 +472,10 @@ fn btw_sends_the_next_request_with_attachments() {
         let normal = bounded_at("normal request", requests.recv_async())
             .await
             .unwrap();
-        assert!(common::tool_names(&normal.tools).contains(&ATTACHED_TOOL.to_owned()));
+        assert!(support::tool_names(&normal.tools).contains(&ATTACHED_TOOL.to_owned()));
         normal
             .reply
-            .send(common::canned_reply(FINAL_REPLY))
+            .send(support::canned_reply(FINAL_REPLY))
             .unwrap();
         assert!(matches!(
             bounded_at("normal turn", ticket.wait()).await,
@@ -492,7 +492,7 @@ fn btw_sends_the_next_request_with_attachments() {
         assert_eq!(btw.options, normal.options);
         assert!(btw.messages.starts_with(&normal.messages));
         assert_eq!(btw.previous.as_ref().unwrap().shared, normal.messages.len());
-        btw.reply.send(common::canned_reply(BTW_ANSWER)).unwrap();
+        btw.reply.send(support::canned_reply(BTW_ANSWER)).unwrap();
         assert!(
             bounded_at(
                 "btw answer",
@@ -535,11 +535,11 @@ fn fork_from_running_turn_carries_attachment() {
         .unwrap();
         let (requests_tx, requests) = flume::unbounded();
         let (mut context, _events, _cancel) =
-            common::ctx_with_provider(Arc::new(ScriptedProvider {
+            support::ctx_with_provider(Arc::new(ScriptedProvider {
                 requests: requests_tx,
             }));
         context.registry = registry;
-        let config = common::effective_config(&context)
+        let config = support::effective_config(&context)
             .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()));
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
         manager.enable_tool_attachments();
@@ -551,7 +551,7 @@ fn fork_from_running_turn_carries_attachment() {
             })
             .await
             .unwrap();
-        let target = common::install_root(&host, root.clone(), context);
+        let target = support::install_root(&host, root.clone(), context);
         assert_eq!(
             bounded_at(
                 "attach",
@@ -573,22 +573,22 @@ fn fork_from_running_turn_carries_attachment() {
             .unwrap();
         let request = || bounded_at("live fork request", requests.recv_async());
         let first = request().await.unwrap();
-        assert!(common::tool_names(&first.tools).contains(&ATTACHED_TOOL.to_owned()));
+        assert!(support::tool_names(&first.tools).contains(&ATTACHED_TOOL.to_owned()));
         first
             .reply
-            .send(common::canned_tool_use(LIVE_FORK_TOOL, json!({})))
+            .send(support::canned_tool_use(LIVE_FORK_TOOL, json!({})))
             .unwrap();
         let fork = request().await.unwrap();
         assert!(fork.mentions(FORK_PROMPT));
         assert_eq!(fork.tools, first.tools);
         fork.reply
-            .send(common::canned_reply(LIVE_FORK_REPLY))
+            .send(support::canned_reply(LIVE_FORK_REPLY))
             .unwrap();
         request()
             .await
             .unwrap()
             .reply
-            .send(common::canned_reply(FORK_HANDOFF))
+            .send(support::canned_reply(FORK_HANDOFF))
             .unwrap();
         assert!(matches!(
             bounded_at("live fork turn", ticket.wait()).await,

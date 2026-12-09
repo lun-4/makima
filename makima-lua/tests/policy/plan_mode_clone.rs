@@ -3,9 +3,9 @@ use makima_lua::{PluginHost, test_support::run_command};
 use std::{path::Path, sync::Arc};
 use test_case::test_case;
 
-const MODE_OVERRIDE_SRC: &str = include_str!("../../plugins/mode_plan_override/init.lua");
-const TASK_SRC: &str = include_str!("../../plugins/task/init.lua");
-const PLAN_SPEC_SRC: &str = include_str!("../../plugins/lib/makima/plan_spec.lua");
+const MODE_OVERRIDE_SRC: &str = include_str!("../../../plugins/mode_plan_override/init.lua");
+const TASK_SRC: &str = include_str!("../../../plugins/task/init.lua");
+const PLAN_SPEC_SRC: &str = include_str!("../../../plugins/lib/makima/plan_spec.lua");
 const MODE_OVERRIDE_PLUGIN: &str = "mode_plan_override";
 const MODE_SWITCH_FAILED: &str = "cannot switch to";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.

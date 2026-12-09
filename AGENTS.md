@@ -77,7 +77,7 @@ Adding a provider:
 - Send requests with `ctx.send` (the plugin's `makima.net.send`, which has no private-address guard, so never give it a URL the model chose), store secrets with `ctx.credentials`, and return `http.config_error(message)` for what only the user can fix (missing key, setting or login), so the host does not retry it.
 - The host retries an error only when it names `retry`. `init.lua` passes every provider it registers through `http.classify_stream`, which names the class from the status or the `makima.net.send` failure; a provider that knows better (a step that must not repeat) names `retry` itself.
 - Fill `docs` (`env`, `endpoint`, `notes` in Markdown): docgen renders the providers page from the registry, and a provider without `docs` is left off it. Run `just gen-docs`.
-- Write a spec in `plugins/providers/tests/<id>.lua` with `makima.test_helpers` (`t.provider_ctx` scripts responses and credentials); `makima-lua/tests/spec.rs` runs every `plugins/*/tests/*.lua`. Test what is specific to the provider, not the shared codecs again.
+- Write a spec in `plugins/providers/tests/<id>.lua` with `makima.test_helpers` (`t.provider_ctx` scripts responses and credentials); `makima-lua/tests/specs.rs` runs every `plugins/*/tests/*.lua`. Test what is specific to the provider, not the shared codecs again.
 
 ## Docs
 

@@ -14,8 +14,8 @@ use makima_lua::test_support::run_command;
 use makima_providers::{Effort, Model, ThinkingConfig, ThinkingSupport};
 use serde_json::{Value, json};
 
-mod common;
-use common::{CannedProvider, canned_reply, ctx_with_provider, with_request_tools};
+use crate::support;
+use crate::support::{CannedProvider, canned_reply, ctx_with_provider, with_request_tools};
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,16 +47,16 @@ fn load_thinking_host(ctx: &mut ToolContext) -> (PluginHost, TrustedTarget) {
     host.load_source("thinking_policy", PROBE_SRC).unwrap();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root_with_config(
-        Some(common::effective_config(ctx)),
+        Some(support::effective_config(ctx)),
         Vec::new(),
         None,
-        |_| Ok::<_, String>(Box::new(common::idle_root()) as Box<dyn ActorBackend>),
+        |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
     ctx.execution_agent_id = Some(root.id());
     let mut template = with_request_tools(&reg, ctx);
     template.registry = Arc::clone(&reg);
-    let target = common::install_root(&host, root, template);
+    let target = support::install_root(&host, root, template);
     (host, target)
 }
 

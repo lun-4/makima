@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+autotests = false
 
 [features]
 test-support = ["dep:globset"]
@@ -107,6 +108,10 @@ makima-agent = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [[bench]]
 name = "luau_perf"

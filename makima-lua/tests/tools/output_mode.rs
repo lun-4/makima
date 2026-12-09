@@ -15,12 +15,12 @@ use makima_lua::PluginHost;
 use serde_json::{Value, json};
 use test_case::test_case;
 
-const READ_SRC: &str = include_str!("../../plugins/read/init.lua");
-const BATCH_SRC: &str = include_str!("../../plugins/batch/init.lua");
-const GLOB_SRC: &str = include_str!("../../plugins/glob/init.lua");
-const GREP_SRC: &str = include_str!("../../plugins/grep/init.lua");
-const WRITE_SRC: &str = include_str!("../../plugins/write/init.lua");
-const EDIT_SRC: &str = include_str!("../../plugins/edit/init.lua");
+const READ_SRC: &str = include_str!("../../../plugins/read/init.lua");
+const BATCH_SRC: &str = include_str!("../../../plugins/batch/init.lua");
+const GLOB_SRC: &str = include_str!("../../../plugins/glob/init.lua");
+const GREP_SRC: &str = include_str!("../../../plugins/grep/init.lua");
+const WRITE_SRC: &str = include_str!("../../../plugins/write/init.lua");
+const EDIT_SRC: &str = include_str!("../../../plugins/edit/init.lua");
 const TRAILER_BODY: &str = "a\nb\nc\nd\ne";
 const TRAILER: &str = "TRAILER";
 const NESTED_TOOL: &str = "nested";

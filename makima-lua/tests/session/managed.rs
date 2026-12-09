@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 const INVOCATION_EXPIRED: &str = AgentApiError::InvocationExpired.message();
 
-mod common;
+use crate::support;
 
 const TOOL_NAME: &str = "managed_session";
 const SILENT_TOOL_NAME: &str = "managed_session_silent";
@@ -83,7 +83,7 @@ const UNEXPECTED_PARENT_REQUEST: &str = "parent requested again after its final 
 /// Upper bound for work that must settle; generous so loaded CI does not flake.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
+const TASK_PLUGIN_SRC: &str = include_str!("../../../plugins/task/init.lua");
 const TASK_PRELUDE: &str = r#"
 test_task_handlers = {}
 local real_register_tool = makima.api.register_tool
@@ -842,9 +842,9 @@ impl Provider for NestedRecordingProvider {
         Box::pin(async move {
             self.requests.send((model.spec(), opts)).unwrap();
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                Ok(common::canned_tool_use("spawn_nested", json!({})))
+                Ok(support::canned_tool_use("spawn_nested", json!({})))
             } else {
-                Ok(common::canned_reply(NESTED_RESULT))
+                Ok(support::canned_reply(NESTED_RESULT))
             }
         })
     }
@@ -865,7 +865,7 @@ impl Provider for RecordingProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             self.requests.send((model.spec(), opts)).unwrap();
-            Ok(common::canned_reply(SILENT_REPLY))
+            Ok(support::canned_reply(SILENT_REPLY))
         })
     }
 }
@@ -936,7 +936,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         ),
         )
         .unwrap();
-        let (mut context, events, _cancel) = common::ctx_with_canned_provider();
+        let (mut context, events, _cancel) = support::ctx_with_canned_provider();
         let (parent_tx, parent_rx) = flume::unbounded();
         context.provider = Arc::new(RecordingProvider {
             requests: parent_tx,
@@ -1144,7 +1144,7 @@ fn managed_nested_task_completes_before_parent_turn_ends_at_capacity_one() {
     smol::block_on(async {
         let (registry, _host) = load_task_host();
         let (context, events, _cancel) =
-            common::ctx_with_replies(vec![common::canned_reply(NESTED_RESULT)]);
+            support::ctx_with_replies(vec![support::canned_reply(NESTED_RESULT)]);
         let manager = AgentManagerHandle::new(AgentLimits {
             max_concurrent_agent_turns: 1,
             ..AgentLimits::default()
@@ -1225,7 +1225,7 @@ impl Provider for AutoDeliveryProvider {
             {
                 self.child_started.send(()).unwrap();
                 bounded(self.child_release.recv_async()).await.unwrap();
-                return Ok(common::canned_reply(AUTO_DELIVERY_CHILD_REPLY));
+                return Ok(support::canned_reply(AUTO_DELIVERY_CHILD_REPLY));
             }
             self.parent_requests.send(messages.to_vec()).unwrap();
             let responses = messages
@@ -1233,16 +1233,19 @@ impl Provider for AutoDeliveryProvider {
                 .filter(|message| matches!(message.role, Role::Assistant))
                 .count();
             match responses {
-                0 => Ok(common::canned_tool_use(
+                0 => Ok(support::canned_tool_use(
                     TASK_SPAWN_TOOL,
                     json!({ "description": "child", "prompt": AUTO_DELIVERY_CHILD_PROMPT }),
                 )),
                 1 => {
                     self.parent_paused.send(()).unwrap();
                     bounded(self.parent_release.recv_async()).await.unwrap();
-                    Ok(common::canned_tool_use(AUTO_DELIVERY_PROBE_TOOL, json!({})))
+                    Ok(support::canned_tool_use(
+                        AUTO_DELIVERY_PROBE_TOOL,
+                        json!({}),
+                    ))
                 }
-                2 => Ok(common::canned_reply(AUTO_DELIVERY_PARENT_REPLY)),
+                2 => Ok(support::canned_reply(AUTO_DELIVERY_PARENT_REPLY)),
                 _ => Err(AgentError::Config {
                     message: UNEXPECTED_PARENT_REQUEST.into(),
                 }),
@@ -1286,7 +1289,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         let (child_started_tx, child_started) = flume::unbounded();
         let (child_release, child_release_rx) = flume::bounded(1);
         let (mut context, _events, _cancel) =
-            common::ctx_with_provider(Arc::new(AutoDeliveryProvider {
+            support::ctx_with_provider(Arc::new(AutoDeliveryProvider {
                 parent_requests: parent_requests_tx,
                 parent_paused: parent_paused_tx,
                 parent_release: parent_release_rx,
@@ -1488,7 +1491,7 @@ impl ScriptedTaskProvider {
             self.child_started.send(()).unwrap();
             bounded(self.child_release.recv_async()).await.unwrap();
         }
-        common::canned_reply(AUTO_DELIVERY_CHILD_REPLY)
+        support::canned_reply(AUTO_DELIVERY_CHILD_REPLY)
     }
 }
 
@@ -1523,22 +1526,22 @@ impl Provider for ScriptedTaskProvider {
             }
             let spawned = || tool_results(messages).remove(0);
             match self.script.get(step) {
-                Some(ParentStep::Spawn) => Ok(common::canned_tool_use(
+                Some(ParentStep::Spawn) => Ok(support::canned_tool_use(
                     TASK_SPAWN_TOOL,
                     json!({ "description": "child", "prompt": AUTO_DELIVERY_CHILD_PROMPT }),
                 )),
-                Some(ParentStep::Send(message)) => Ok(common::canned_tool_use(
+                Some(ParentStep::Send(message)) => Ok(support::canned_tool_use(
                     TASK_SEND_TOOL,
                     json!({ "task_id": spawned()["task_id"], "message": message }),
                 )),
                 Some(ParentStep::Wait(tool)) => {
                     let spawned = spawned();
-                    Ok(common::canned_tool_use(
+                    Ok(support::canned_tool_use(
                         tool,
                         json!({ "task_id": spawned["task_id"], "turn_id": spawned["turn_id"] }),
                     ))
                 }
-                Some(ParentStep::Reply(text)) => Ok(common::canned_reply(text)),
+                Some(ParentStep::Reply(text)) => Ok(support::canned_reply(text)),
                 None => Err(AgentError::Config {
                     message: UNEXPECTED_PARENT_REQUEST.into(),
                 }),
@@ -1639,7 +1642,7 @@ impl AutoDeliveryRun {
         extra_prelude: &str,
     ) -> Self {
         let (registry, host) = load_auto_delivery_host(extra_prelude);
-        let (mut context, _events, _cancel) = common::ctx_with_provider(provider);
+        let (mut context, _events, _cancel) = support::ctx_with_provider(provider);
         context.session_id = session;
         context.registry = Arc::clone(&registry);
         context.turn_bindings = Arc::new(TurnToolBindings::capture(
@@ -1966,7 +1969,7 @@ fn closing_managed_subtree_closes_retained_nested_session_adapter() {
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (context, events, _cancel) =
-            common::ctx_with_replies(vec![common::canned_reply(NESTED_RESULT)]);
+            support::ctx_with_replies(vec![support::canned_reply(NESTED_RESULT)]);
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
@@ -2055,7 +2058,7 @@ fn managed_join_worker_prompts_existing_child_at_capacity_one() {
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (context, events, _cancel) =
-            common::ctx_with_replies(vec![common::canned_reply(SILENT_REPLY)]);
+            support::ctx_with_replies(vec![support::canned_reply(SILENT_REPLY)]);
         let manager = AgentManagerHandle::new(AgentLimits {
             max_concurrent_agent_turns: 1,
             ..AgentLimits::default()
@@ -2114,7 +2117,7 @@ fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
             ),
         )
         .unwrap();
-        let (mut context, _events, _cancel) = common::ctx_with_canned_provider();
+        let (mut context, _events, _cancel) = support::ctx_with_canned_provider();
         let manager = AgentManagerHandle::new(AgentLimits {
             max_concurrent_agent_turns: 1,
             ..AgentLimits::default()
@@ -2213,7 +2216,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let host = PluginHost::new(Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
-        let (mut context, events, _cancel) = common::ctx_with_canned_provider();
+        let (mut context, events, _cancel) = support::ctx_with_canned_provider();
         let (live_tx, live_rx) = flume::unbounded();
         context.live_sink = Some(live_tx);
         let origin_manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
@@ -2298,7 +2301,7 @@ fn managed_session_uses_root_authority_and_closes_its_node() {
         _host
             .load_source("managed-session", &session_plugin_source())
             .unwrap();
-        let (context, events, _cancel) = common::ctx_with_canned_provider();
+        let (context, events, _cancel) = support::ctx_with_canned_provider();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
         let root = manager
@@ -2349,7 +2352,7 @@ fn silent_managed_session_returns_result_without_parent_visibility() {
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (context, events, _cancel) =
-            common::ctx_with_replies(vec![common::canned_reply(SILENT_REPLY)]);
+            support::ctx_with_replies(vec![support::canned_reply(SILENT_REPLY)]);
         assert!(events.is_empty(), "parent event stream must start empty");
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
@@ -2398,7 +2401,7 @@ fn retained_managed_prompt_outside_turn_is_rejected_without_mutation() {
         let provider = Arc::new(RecordingProvider {
             requests: requests_tx,
         });
-        let (context, _events, _cancel) = common::ctx_with_provider(provider);
+        let (context, _events, _cancel) = support::ctx_with_provider(provider);
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
         let root = manager
@@ -2465,7 +2468,7 @@ fn managed_prompt_timeout_returns_pair_closes_child_and_resumes_parent() {
         let provider = Arc::new(PendingProvider {
             dropped: dropped_tx,
         });
-        let (mut context, events, _cancel) = common::ctx_with_provider(provider);
+        let (mut context, events, _cancel) = support::ctx_with_provider(provider);
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (completed_tx, completed_rx) = flume::bounded(1);
         let root = manager

@@ -149,7 +149,7 @@ jobs:
             Remove-Item -LiteralPath $root -Recurse -Force
           }
       # One build for every test binary; the subset lives in .config/nextest.toml.
-      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui --lib --test plugin_host
+      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui --lib --test integration
       - run: just lint
       - run: just build
 
@@ -169,7 +169,7 @@ jobs:
       - run: brew install ripgrep
       - run: just lint
       # The release workflow runs the full suite on macOS.
-      - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-match -p makima-lua -p makima-ui --lib --test plugin_host
+      - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-match -p makima-lua -p makima-ui --lib --test integration
 
   ci-pass:
     name: CI

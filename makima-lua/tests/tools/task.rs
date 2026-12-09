@@ -29,9 +29,9 @@ use makima_providers::{
 use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, StoredAgentLifecycle};
 use serde_json::{Value, json};
 
-mod common;
+use crate::support;
 
-const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
+const TASK_PLUGIN_SRC: &str = include_str!("../../../plugins/task/init.lua");
 const SCHEMA_MISSING_ERROR: &str = "agent finished without calling structured_output";
 
 // Mirrors of the plugin's error contracts and policy numbers.
@@ -469,7 +469,7 @@ fn exec_tool_json_with_ctx(
     name: &str,
     input: Value,
 ) -> Value {
-    common::exec_tool(reg, ctx, name, input).expect("tool failed")
+    support::exec_tool(reg, ctx, name, input).expect("tool failed")
 }
 
 fn probe(reg: &ToolRegistry) -> Value {
@@ -488,8 +488,8 @@ fn task_input(scenario: &str, output_schema: Option<Value>) -> Value {
 /// Spawns a task and blocks in `task_wait` on its first turn. A turn that
 /// settles with an error comes back as `Err`, like a failed spawn.
 fn spawn_and_wait(reg: &ToolRegistry, ctx: &ToolContext, input: Value) -> Result<Value, String> {
-    let spawned = common::exec_tool(reg, ctx, TASK_SPAWN_TOOL, input)?;
-    let waited = common::exec_tool(
+    let spawned = support::exec_tool(reg, ctx, TASK_SPAWN_TOOL, input)?;
+    let waited = support::exec_tool(
         reg,
         ctx,
         TASK_WAIT_TOOL,
@@ -657,10 +657,10 @@ fn raising_prompt_preserves_error_and_next_spawn() {
 
 #[test]
 fn managed_general_child_can_access_all_nested_lifecycle_tools() {
-    let provider = Arc::new(common::CannedProvider::new(vec![common::canned_reply(
+    let provider = Arc::new(support::CannedProvider::new(vec![support::canned_reply(
         "done",
     )]));
-    let (ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let (ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     let (reg, _host, ctx) = load_real_driver_host(&ctx);
 
     let mut input = task_input(SCENARIO_PLAIN, None);
@@ -1393,8 +1393,8 @@ fn load_real_driver_host_with_limits(
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx).with_mode_def(ctx.mode_def.as_deref().cloned());
-    common::bind_parked_root(&host, &reg, &mut ctx, config, limits);
+    let config = support::effective_config(&ctx).with_mode_def(ctx.mode_def.as_deref().cloned());
+    support::bind_parked_root(&host, &reg, &mut ctx, config, limits);
     (reg, host, ctx)
 }
 
@@ -1426,12 +1426,12 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
             _: RequestDelivery,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             self.0.send(system.into()).unwrap();
-            Box::pin(async { Ok(common::canned_reply(PLAIN_TEXT)) })
+            Box::pin(async { Ok(support::canned_reply(PLAIN_TEXT)) })
         }
     }
     let (systems, captured) = flume::unbounded();
     let provider = Arc::new(PromptProvider(systems));
-    let (mut ctx, _events, _cancel) = common::ctx_with_provider(provider);
+    let (mut ctx, _events, _cancel) = support::ctx_with_provider(provider);
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("AGENTS.md"), DISK).unwrap();
     ctx.cwd = directory.path().to_path_buf();
@@ -1458,8 +1458,8 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(&host, &reg, &mut ctx, config, AgentLimits::default());
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(&host, &reg, &mut ctx, config, AgentLimits::default());
     let manager = ctx.managed_turn.as_ref().unwrap().manager();
     let access = manager.root().unwrap().state_access();
     let (_, update) = ContextBinding::capture(access.clone())
@@ -1492,8 +1492,8 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
     );
     let mut input = task_input(SCENARIO_PLAIN, None);
     input["subagent_type"] = json!(subagent_type);
-    let first = common::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, input.clone()).unwrap();
-    common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, first.clone()).unwrap();
+    let first = support::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, input.clone()).unwrap();
+    support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, first.clone()).unwrap();
     let first_id = first["task_id"].as_str().unwrap().parse().unwrap();
     let saved = manager
         .journal()
@@ -1514,8 +1514,8 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         },
         slots: Arc::clone(&ctx.prompt_slots),
     }));
-    let second = common::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, input).unwrap();
-    common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, second.clone()).unwrap();
+    let second = support::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, input).unwrap();
+    support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, second.clone()).unwrap();
     let second_id = second["task_id"].as_str().unwrap().parse().unwrap();
     let second_system = manager
         .journal()
@@ -1528,7 +1528,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
     assert!(!second_system.contains(RECORDED));
     let second_request = smol::block_on(bounded(captured.recv_async())).unwrap();
     assert!(second_request.contains(&second_system));
-    let sent = common::exec_tool(
+    let sent = support::exec_tool(
         &reg,
         &ctx,
         TASK_SEND_TOOL,
@@ -1537,7 +1537,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         }),
     )
     .unwrap();
-    common::exec_tool(
+    support::exec_tool(
         &reg,
         &ctx,
         TASK_WAIT_TOOL,
@@ -1563,18 +1563,18 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
 
 #[test]
 fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
-    let provider = Arc::new(common::CannedProvider::new(
+    let provider = Arc::new(support::CannedProvider::new(
         RETENTION_CHILD_REPLIES
             .into_iter()
             .chain([RETENTION_FOLLOWUP_REPLY])
-            .map(common::canned_reply)
+            .map(support::canned_reply)
             .collect(),
     ));
-    let (ctx, _events, _cancel) = common::ctx_with_provider(provider);
+    let (ctx, _events, _cancel) = support::ctx_with_provider(provider);
     let (reg, _host, ctx) = load_real_driver_host(&ctx);
     let mut tasks: Vec<Value> = Vec::with_capacity(RETENTION_CHILD_REPLIES.len());
     for (index, expected) in RETENTION_CHILD_REPLIES.into_iter().enumerate() {
-        let task = common::exec_tool(
+        let task = support::exec_tool(
             &reg,
             &ctx,
             TASK_SPAWN_TOOL,
@@ -1586,7 +1586,7 @@ fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
                 .iter()
                 .all(|prior| prior["task_id"] != task["task_id"])
         );
-        let result = common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, task.clone()).unwrap();
+        let result = support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, task.clone()).unwrap();
         assert_eq!(result["status"], "done");
         assert_eq!(result["result"]["turn_id"], task["turn_id"]);
         assert_eq!(result["result"]["text"], expected);
@@ -1601,11 +1601,11 @@ fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
         );
     }
     let first = &tasks[0];
-    let retained = common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, first.clone()).unwrap();
+    let retained = support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, first.clone()).unwrap();
     assert_eq!(retained["status"], "done");
     assert_eq!(retained["result"]["turn_id"], first["turn_id"]);
     assert_eq!(retained["result"]["text"], RETENTION_CHILD_REPLIES[0]);
-    let sent = common::exec_tool(
+    let sent = support::exec_tool(
         &reg,
         &ctx,
         TASK_SEND_TOOL,
@@ -1614,7 +1614,7 @@ fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
     .unwrap();
     assert_eq!(sent["queued"], true);
     assert_ne!(sent["turn_id"], first["turn_id"]);
-    let result = common::exec_tool(
+    let result = support::exec_tool(
         &reg,
         &ctx,
         TASK_WAIT_TOOL,
@@ -1624,7 +1624,7 @@ fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
     assert_eq!(result["status"], "done");
     assert_eq!(result["result"]["turn_id"], sent["turn_id"]);
     assert_eq!(result["result"]["text"], RETENTION_FOLLOWUP_REPLY);
-    let original = common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, first.clone()).unwrap();
+    let original = support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, first.clone()).unwrap();
     assert_eq!(original["status"], "done");
     assert_eq!(original["result"]["turn_id"], first["turn_id"]);
     assert_eq!(original["result"]["text"], RETENTION_CHILD_REPLIES[0]);
@@ -1632,8 +1632,8 @@ fn completed_unrelated_tasks_preserve_first_task_result_and_followup() {
 
 #[test]
 fn retention_limit_points_to_task_retire() {
-    let provider = Arc::new(common::CannedProvider::new(Vec::new()));
-    let (ctx, _events, _cancel) = common::ctx_with_provider(provider);
+    let provider = Arc::new(support::CannedProvider::new(Vec::new()));
+    let (ctx, _events, _cancel) = support::ctx_with_provider(provider);
     let (reg, _host, ctx) = load_real_driver_host_with_limits(
         &ctx,
         AgentLimits {
@@ -1643,18 +1643,18 @@ fn retention_limit_points_to_task_retire() {
         "",
     );
     let error =
-        common::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, task_input(TASK_PROMPT, None)).unwrap_err();
+        support::exec_tool(&reg, &ctx, TASK_SPAWN_TOOL, task_input(TASK_PROMPT, None)).unwrap_err();
     assert!(error.contains(&format!("{RETENTION_LIMIT_ERR}{RETENTION_LIMIT_HINT}")));
 }
 
 #[test]
 fn retired_task_policy_releases_space_for_later_spawns() {
-    let provider = Arc::new(common::CannedProvider::new(
+    let provider = Arc::new(support::CannedProvider::new(
         (0..RETIRE_CYCLES)
-            .map(|_| common::canned_reply(PLAIN_TEXT))
+            .map(|_| support::canned_reply(PLAIN_TEXT))
             .collect(),
     ));
-    let (ctx, _events, _cancel) = common::ctx_with_provider(provider);
+    let (ctx, _events, _cancel) = support::ctx_with_provider(provider);
     let (reg, host, ctx) = load_real_driver_host_with_limits(
         &ctx,
         AgentLimits {
@@ -1667,18 +1667,18 @@ fn retired_task_policy_releases_space_for_later_spawns() {
     let manager = current.manager();
     let root = manager.reference(current.agent_id());
     for _ in 0..RETIRE_CYCLES {
-        let task = common::exec_tool(
+        let task = support::exec_tool(
             &reg,
             &ctx,
             TASK_SPAWN_TOOL,
             task_input(&"x".repeat(RETIRE_DESCRIPTION_BYTES), None),
         )
         .unwrap();
-        common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, task.clone()).unwrap();
-        common::exec_tool(&reg, &ctx, TASK_DESPAWN_TOOL, task.clone()).unwrap();
+        support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, task.clone()).unwrap();
+        support::exec_tool(&reg, &ctx, TASK_DESPAWN_TOOL, task.clone()).unwrap();
         let id = task["task_id"].as_str().unwrap();
         assert_eq!(
-            common::exec_tool_text(&reg, &ctx, TASK_LIST_TOOL, json!({})).unwrap(),
+            support::exec_tool_text(&reg, &ctx, TASK_LIST_TOOL, json!({})).unwrap(),
             format!("{id}: {} (done)", "x".repeat(RETIRE_DESCRIPTION_BYTES))
         );
         let done = makima_lua::test_support::run_command(
@@ -1699,7 +1699,7 @@ fn retired_task_policy_releases_space_for_later_spawns() {
             .unwrap();
         assert!(stored.as_object().unwrap().is_empty());
         assert_eq!(
-            common::exec_tool_text(&reg, &ctx, TASK_LIST_TOOL, json!({})).unwrap(),
+            support::exec_tool_text(&reg, &ctx, TASK_LIST_TOOL, json!({})).unwrap(),
             NO_TASKS
         );
         assert_eq!(
@@ -1716,10 +1716,10 @@ fn retired_task_policy_releases_space_for_later_spawns() {
 #[test_case::test_case(false; "initial_admission")]
 #[test_case::test_case(true; "policy_commit")]
 fn failed_task_creation_returns_retained_quota(policy_failure: bool) {
-    let provider = Arc::new(common::CannedProvider::new(vec![common::canned_reply(
+    let provider = Arc::new(support::CannedProvider::new(vec![support::canned_reply(
         PLAIN_TEXT,
     )]));
-    let (ctx, _events, _cancel) = common::ctx_with_provider(Arc::clone(&provider));
+    let (ctx, _events, _cancel) = support::ctx_with_provider(Arc::clone(&provider));
     let (reg, _host, ctx) = load_real_driver_host_with_limits(
         &ctx,
         AgentLimits {
@@ -1736,7 +1736,7 @@ fn failed_task_creation_returns_retained_quota(policy_failure: bool) {
         } else {
             "prompt"
         }] = json!("x".repeat(MAX_PLUGIN_VALUE_BYTES + 1));
-        let error = common::exec_tool_text(&reg, &ctx, TASK_SPAWN_TOOL, input).unwrap_err();
+        let error = support::exec_tool_text(&reg, &ctx, TASK_SPAWN_TOOL, input).unwrap_err();
         if policy_failure {
             assert!(error.contains(STATE_SIZE_ERROR), "{error}");
         } else {
@@ -1791,7 +1791,7 @@ impl Provider for GatedProvider {
             let message = messages.last().expect("provider request has input").clone();
             self.started_tx.send(message).unwrap();
             bounded(self.release_rx.recv_async()).await.unwrap();
-            Ok(common::canned_reply("done"))
+            Ok(support::canned_reply("done"))
         })
     }
 }
@@ -1818,14 +1818,14 @@ impl Provider for SteeringReportProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             match self.request.fetch_add(1, Ordering::SeqCst) {
-                0 => Ok(common::canned_tool_use(
+                0 => Ok(support::canned_tool_use(
                     STRUCTURED_OUTPUT_TOOL,
                     json!({"answer": "old"}),
                 )),
                 1 => {
                     self.started.send(()).unwrap();
                     bounded(self.release.recv_async()).await.unwrap();
-                    Ok(common::canned_reply(PLAIN_TEXT))
+                    Ok(support::canned_reply(PLAIN_TEXT))
                 }
                 2 => {
                     assert!(
@@ -1836,15 +1836,15 @@ impl Provider for SteeringReportProvider {
                             ContentBlock::Text { text } if text.contains(NESTED_CHILD_PROMPT))))
                     );
                     if self.fresh_report {
-                        Ok(common::canned_tool_use(
+                        Ok(support::canned_tool_use(
                             STRUCTURED_OUTPUT_TOOL,
                             json!({"answer": "fresh"}),
                         ))
                     } else {
-                        Ok(common::canned_reply(PLAIN_TEXT))
+                        Ok(support::canned_reply(PLAIN_TEXT))
                     }
                 }
-                _ => Ok(common::canned_reply(PLAIN_TEXT)),
+                _ => Ok(support::canned_reply(PLAIN_TEXT)),
             }
         })
     }
@@ -1862,7 +1862,7 @@ fn steering_requires_fresh_structured_report(fresh_report: bool) {
             release,
             fresh_report,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, _host, ctx) = load_real_driver_host(&ctx);
         let spawned = exec_tool_json_with_ctx(
             &reg,
@@ -1902,18 +1902,18 @@ fn steering_requires_fresh_structured_report(fresh_report: bool) {
 }
 
 fn probe_real(reg: &ToolRegistry, ctx: &ToolContext) -> Value {
-    common::exec_tool(reg, ctx, "probe", json!({})).expect("probe failed")
+    support::exec_tool(reg, ctx, "probe", json!({})).expect("probe failed")
 }
 
 #[test]
 fn task_policy_spawn_honors_mode_gating_real() {
-    let provider = Arc::new(common::CannedProvider::new(vec![
-        common::canned_reply("ok"),
-        common::canned_reply("ok"),
-        common::canned_reply("ok"),
-        common::canned_reply("ok"),
+    let provider = Arc::new(support::CannedProvider::new(vec![
+        support::canned_reply("ok"),
+        support::canned_reply("ok"),
+        support::canned_reply("ok"),
+        support::canned_reply("ok"),
     ]));
-    let (mut ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let (mut ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     ctx.mode = AgentMode::Plan("/test/task-plan.md".into());
     ctx.mode_def = Some(Arc::new(ModeDef::default_for(ModeId::Plan)));
 
@@ -1986,7 +1986,7 @@ fn repeated_busy_sends_retain_one_ticket() {
             started_tx,
             release_rx,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, _host, ctx) = load_real_driver_host(&ctx);
         let spawned =
             exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
@@ -2005,7 +2005,7 @@ fn repeated_busy_sends_retain_one_ticket() {
             );
             assert_eq!(admitted["turn_id"], spawned["turn_id"]);
         }
-        let error = common::exec_tool_text(
+        let error = support::exec_tool_text(
             &reg,
             &ctx,
             "task_send",
@@ -2062,7 +2062,7 @@ fn timed_out_task_wait_reports_running_and_preserves_child(timeout: u64) {
             started_tx,
             release_rx,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, _host, ctx) = load_real_driver_host(&ctx);
         let spawned =
             exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
@@ -2103,7 +2103,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
             started_tx,
             release_rx,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, host, ctx) = load_real_driver_host(&ctx);
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
         let task_id = first["task_id"].as_str().unwrap();
@@ -2128,7 +2128,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
             invocation.start_header().await.text(),
             &task_id[task_id.len() - 8..]
         );
-        let mut wait_ctx = common::with_request_tools(&reg, &ctx);
+        let mut wait_ctx = support::with_request_tools(&reg, &ctx);
         let (wait_trigger, wait_cancel) = CancelToken::new();
         wait_ctx.cancel = wait_cancel;
         let (wait_tx, wait_rx) = flume::unbounded();
@@ -2232,7 +2232,7 @@ fn async_turns_acquire_capacity_only_when_the_driver_runs_them() {
             started_tx,
             release_rx,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, _host, ctx) = load_real_driver_host_with_capacity(&ctx, FIXTURE_ROOT_TURNS + 1);
 
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
@@ -2301,7 +2301,7 @@ fn despawn_cancels_a_turn_waiting_for_capacity() {
             started_tx,
             release_rx,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, _host, ctx) = load_real_driver_host_with_capacity(&ctx, FIXTURE_ROOT_TURNS + 1);
 
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
@@ -2350,7 +2350,7 @@ fn despawn_releases_capacity_from_an_active_turn() {
             started_tx,
             release_rx,
         });
-        let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+        let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
         let (reg, _host, ctx) = load_real_driver_host_with_capacity(&ctx, FIXTURE_ROOT_TURNS + 1);
 
         let first = exec_tool_json_with_ctx(&reg, &ctx, TASK_SPAWN_TOOL, task_input("first", None));
@@ -2370,7 +2370,7 @@ fn despawn_releases_capacity_from_an_active_turn() {
             exec_tool_json_with_ctx(&reg, &ctx, "task_despawn", json!({ "task_id": first_id }));
         assert_eq!(out["ok"], json!(true));
         let retained =
-            common::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, json!({ "task_id": first_id })).unwrap();
+            support::exec_tool(&reg, &ctx, TASK_WAIT_TOOL, json!({ "task_id": first_id })).unwrap();
         assert_eq!(retained["status"], "done");
         assert_eq!(retained["result"]["status"], "cancelled");
         assert_eq!(retained["result"]["turn_id"], first["turn_id"]);
@@ -2389,10 +2389,10 @@ fn despawn_releases_capacity_from_an_active_turn() {
 
 #[test]
 fn task_policy_general_task_runs_in_custom_mode_real_driver() {
-    let provider = Arc::new(common::CannedProvider::new(vec![common::canned_reply(
+    let provider = Arc::new(support::CannedProvider::new(vec![support::canned_reply(
         "done",
     )]));
-    let (mut ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let (mut ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     ctx.mode = AgentMode::Custom(ModeId::parse("audit"));
     ctx.mode_def = Some(Arc::new(ModeDef::default_for(ctx.mode.id())));
 
@@ -2405,7 +2405,7 @@ fn task_policy_general_task_runs_in_custom_mode_real_driver() {
     assert_eq!(probe_real(&reg, &ctx)["sessions"], json!(1));
     let captured_tools = provider.captured_tools();
     assert_eq!(captured_tools.len(), 1);
-    let mut child_tools = common::tool_names(&captured_tools[0]);
+    let mut child_tools = support::tool_names(&captured_tools[0]);
     child_tools.sort();
     let mut expected = NESTED_TASK_TOOLS.to_vec();
     expected.sort();
@@ -2417,11 +2417,11 @@ fn task_policy_general_task_runs_in_custom_mode_real_driver() {
 
 #[test]
 fn plan_mode_task_supports_structured_output_real_driver() {
-    let provider = Arc::new(common::CannedProvider::new(vec![
-        common::canned_tool_use(STRUCTURED_OUTPUT_TOOL, json!({ "answer": "42" })),
-        common::canned_reply("done"),
+    let provider = Arc::new(support::CannedProvider::new(vec![
+        support::canned_tool_use(STRUCTURED_OUTPUT_TOOL, json!({ "answer": "42" })),
+        support::canned_reply("done"),
     ]));
-    let (mut ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let (mut ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     ctx.mode = AgentMode::Plan("/test/task-plan.md".into());
     ctx.mode_def = Some(Arc::new(ModeDef::default_for(ModeId::Plan)));
 
@@ -2447,8 +2447,8 @@ fn plan_mode_task_supports_structured_output_real_driver() {
 #[test_case::test_case(json!({"description": "missing type"}), AgentApiError::OutputSchemaNotObject.message() ; "missing_type")]
 #[test_case::test_case(json!({"type": "object", "properties": {"x": {"type": 42}}}), "invalid output_schema" ; "invalid_schema")]
 fn real_schema_validation_rejects_before_provider_request(schema: Value, expected: &str) {
-    let provider = Arc::new(common::CannedProvider::new(vec![]));
-    let (ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let provider = Arc::new(support::CannedProvider::new(vec![]));
+    let (ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     let (reg, _host, ctx) = load_real_driver_host(&ctx);
     let error = spawn_and_wait(&reg, &ctx, task_input(SCENARIO_HAPPY, Some(schema))).unwrap_err();
     assert!(error.contains(expected), "got: {error}");
@@ -2457,12 +2457,12 @@ fn real_schema_validation_rejects_before_provider_request(schema: Value, expecte
 
 #[test]
 fn real_schema_invalid_report_recovers() {
-    let provider = Arc::new(common::CannedProvider::new(vec![
-        common::canned_tool_use(STRUCTURED_OUTPUT_TOOL, json!({ "answer": 42 })),
-        common::canned_tool_use(STRUCTURED_OUTPUT_TOOL, json!({ "answer": "42" })),
-        common::canned_reply("done"),
+    let provider = Arc::new(support::CannedProvider::new(vec![
+        support::canned_tool_use(STRUCTURED_OUTPUT_TOOL, json!({ "answer": 42 })),
+        support::canned_tool_use(STRUCTURED_OUTPUT_TOOL, json!({ "answer": "42" })),
+        support::canned_reply("done"),
     ]));
-    let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+    let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
     let (reg, _host, ctx) = load_real_driver_host(&ctx);
     let out = spawn_and_wait(
         &reg,
@@ -2475,12 +2475,12 @@ fn real_schema_invalid_report_recovers() {
 
 #[test]
 fn real_schema_missing_report_fails_boundedly() {
-    let provider = Arc::new(common::CannedProvider::new(vec![
-        common::canned_reply("no report"),
-        common::canned_reply("no report"),
-        common::canned_reply("no report"),
+    let provider = Arc::new(support::CannedProvider::new(vec![
+        support::canned_reply("no report"),
+        support::canned_reply("no report"),
+        support::canned_reply("no report"),
     ]));
-    let (ctx, _rx, _trigger) = common::ctx_with_provider(Arc::clone(&provider));
+    let (ctx, _rx, _trigger) = support::ctx_with_provider(Arc::clone(&provider));
     let (reg, _host, ctx) = load_real_driver_host(&ctx);
     let error = spawn_and_wait(
         &reg,
@@ -2532,7 +2532,7 @@ impl NestedTaskProvider {
             })
         });
         if first_text == Some(NESTED_CHILD_PROMPT) {
-            return common::canned_reply(NESTED_CHILD_REPLY);
+            return support::canned_reply(NESTED_CHILD_REPLY);
         }
         let last_result = messages.last().and_then(|message| {
             message.content.iter().find_map(|block| match block {
@@ -2553,7 +2553,7 @@ impl NestedTaskProvider {
         {
             return Self::tool_use("wait", TASK_WAIT_TOOL, json!({ "task_id": task_id }));
         }
-        common::canned_reply(last_result)
+        support::canned_reply(last_result)
     }
 }
 
@@ -2579,7 +2579,7 @@ impl Provider for NestedTaskProvider {
 #[test_case::test_case(false, true; "live_child_after_reload")]
 #[test_case::test_case(true, true; "restored_child_after_reload")]
 fn nested_task_spawn_uses_recorded_root_context(restart: bool, reload: bool) {
-    use common::{RestartHost, TestSession};
+    use crate::support::{RestartHost, TestSession};
     use makima_agent::AgentId;
     use makima_agent::agent::InstructionSource;
     use makima_agent::context::{ContextBinding, ContextPolicy};
@@ -2660,7 +2660,7 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
             self.requests.send((is_grandchild, system.into())).unwrap();
             let step = self.step.fetch_add(1, Ordering::SeqCst);
             let reply = if step == 0 {
-                common::canned_reply(READY)
+                support::canned_reply(READY)
             } else {
                 NestedTaskProvider::reply(messages)
             };
@@ -2670,7 +2670,7 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
     let directory = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(directory.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         directory.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -2781,7 +2781,7 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
 /// yield to the grandchild it waits on so both turns can finish.
 #[test]
 fn managed_blocking_wait_yields_the_only_permit_to_its_child() {
-    let (ctx, _rx, _trigger) = common::ctx_with_provider(Arc::new(NestedTaskProvider));
+    let (ctx, _rx, _trigger) = support::ctx_with_provider(Arc::new(NestedTaskProvider));
     let (reg, _host, ctx) = load_real_driver_host_with_prelude(
         &ctx,
         FIXTURE_ROOT_TURNS + 1,
@@ -2840,11 +2840,11 @@ impl Provider for TaskListProvider {
             let last = messages.last().unwrap();
             if messages.len() == 1 {
                 assert!(
-                    common::tool_names(tools)
+                    support::tool_names(tools)
                         .iter()
                         .any(|name| name == TASK_LIST_TOOL)
                 );
-                return Ok(common::canned_tool_use(TASK_LIST_TOOL, json!({})));
+                return Ok(support::canned_tool_use(TASK_LIST_TOOL, json!({})));
             }
             for block in &last.content {
                 if let ContentBlock::ToolResult {
@@ -2852,7 +2852,7 @@ impl Provider for TaskListProvider {
                 } = block
                 {
                     assert!(!is_error, "task_list failed: {content}");
-                    return Ok(common::canned_reply(content));
+                    return Ok(support::canned_reply(content));
                 }
             }
             panic!("missing task_list result: {last:?}");
@@ -2868,7 +2868,7 @@ fn delegated_task_list_omits_self_and_running_sibling() {
         started_tx,
         release_rx,
     }));
-    let (ctx, _rx, _trigger) = common::ctx_with_provider(provider);
+    let (ctx, _rx, _trigger) = support::ctx_with_provider(provider);
     let (reg, _host, ctx) =
         load_real_driver_host_with_prelude(&ctx, FIXTURE_ROOT_TURNS + 2, TASK_LIST_TOOLS_PRELUDE);
     let sibling = exec_tool_json_with_ctx(
@@ -2899,7 +2899,7 @@ fn delegated_task_list_omits_self_and_running_sibling() {
         )
     };
     let delegated = wait(&listing);
-    let root_list = common::exec_tool_text(&reg, &ctx, TASK_LIST_TOOL, json!({}));
+    let root_list = support::exec_tool_text(&reg, &ctx, TASK_LIST_TOOL, json!({}));
     release_tx.send(()).unwrap();
     assert_eq!(wait(&sibling)["status"], TASK_DONE);
 

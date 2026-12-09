@@ -264,7 +264,7 @@ fn test_coordinator_with_checkpoint(
 }
 
 /// jit=true is exercised by the whole integration suite
-/// (`tests/plugin_host.rs` boots hosts via `new`); only the O1
+/// (`tests/plugin_host/` boots hosts via `new`); only the O1
 /// interpreter path needs its own coverage.
 #[test]
 fn with_jit_off_loads_builtins_and_registers_tools() {

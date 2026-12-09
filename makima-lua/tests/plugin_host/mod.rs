@@ -1,3 +1,4 @@
+use crate::support;
 use crossterm::event::{KeyCode, KeyModifiers};
 use makima_agent::agent::tool_dispatch;
 use makima_agent::context::RootContext;
@@ -47,8 +48,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-#[path = "../common/mod.rs"]
-mod common;
 
 const BASH_PROBE_COMMAND: &str = "printf '%s%s\\n' X Y";
 
@@ -165,7 +164,7 @@ fn exec_output_in(
         .unwrap_or_else(|| panic!("tool {name} not registered"));
     let inv = entry.tool.parse(&input).expect("parse failed");
     let mut ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
-    ctx.providers = common::test_providers();
+    ctx.providers = support::test_providers();
     if let Some(r) = registry_override {
         ctx.registry = r;
     }
@@ -780,6 +779,7 @@ mod capabilities;
 mod clicks;
 mod commands;
 mod dispatch;
+mod in_memory_host;
 mod jobs;
 mod output_limits;
 mod registration;

@@ -15,7 +15,7 @@ use makima_agent::tools::{
 use makima_agent::{AgentMode, BufferSnapshot, SpanStyle};
 use makima_lua::PluginHost;
 
-const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
+const CODE_EXECUTION_SRC: &str = include_str!("../../../plugins/code_execution/init.lua");
 
 const ECHO_PREFIX: &str = "echo:";
 const FAIL_MSG: &str = "fixture blew up";

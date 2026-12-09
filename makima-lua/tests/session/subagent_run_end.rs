@@ -30,8 +30,8 @@ use makima_providers::{
 };
 use serde_json::{Value, json};
 
-mod common;
-use common::{
+use crate::support;
+use crate::support::{
     ctx_with_canned_provider, ctx_with_provider, exec_tool, test_providers, with_request_tools,
 };
 
@@ -152,8 +152,9 @@ fn load_probe_host(ctx: &ToolContext) -> (Arc<ToolRegistry>, PluginHost) {
     )
     .unwrap();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(common::idle_root())))
-        .unwrap();
+    let root =
+        smol::block_on(manager.create_root(Vec::new(), None, Box::new(support::idle_root())))
+            .unwrap();
     let mut template = with_request_tools(&reg, ctx);
     template.registry = Arc::clone(&reg);
     host.event_handle()
@@ -244,7 +245,7 @@ impl Provider for GatedProvider {
             self.entered.send(index).unwrap();
             self.release.recv_async().await.unwrap();
             let reply = self.replies.lock().unwrap().remove(0);
-            Ok(common::canned_reply(reply))
+            Ok(support::canned_reply(reply))
         })
     }
 }
@@ -279,7 +280,7 @@ impl Provider for CancelThenRecoverProvider {
                     .unwrap();
                 std::future::pending().await
             } else {
-                Ok(common::canned_reply(RECOVERED_REPLY))
+                Ok(support::canned_reply(RECOVERED_REPLY))
             }
         })
     }
@@ -304,7 +305,7 @@ impl Provider for FailOnceProvider {
                     message: PROVIDER_FAILURE.into(),
                 })
             } else {
-                Ok(common::canned_reply(RECOVERED_REPLY))
+                Ok(support::canned_reply(RECOVERED_REPLY))
             }
         })
     }

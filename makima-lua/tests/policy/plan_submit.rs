@@ -13,10 +13,9 @@ use makima_agent::tools::test_support::stub_ctx;
 use makima_lua::PluginHost;
 use serde_json::json;
 
-mod common;
-use common::exec_tool;
+use crate::support::exec_tool;
 
-const PLAN_SUBMIT_SRC: &str = include_str!("../../plugins/plan_submit_tool/init.lua");
+const PLAN_SUBMIT_SRC: &str = include_str!("../../../plugins/plan_submit_tool/init.lua");
 const GATE_ERR: &str = "plan_submit is only available in plan mode";
 
 #[test]

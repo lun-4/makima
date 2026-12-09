@@ -1,4 +1,4 @@
-const SESSIONS_SRC: &str = include_str!("../../plugins/sessions/init.lua");
+const SESSIONS_SRC: &str = include_str!("../../../plugins/sessions/init.lua");
 
 #[test]
 fn sessions_init_wires_filter_and_selection_reconciliation() {

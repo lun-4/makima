@@ -1,4 +1,4 @@
-mod common;
+use crate::support;
 
 use makima_lua::test_support::PluginHostTestExt;
 use std::{
@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use common::{CannedProvider, RestartHost, TestSession};
+use crate::support::{CannedProvider, RestartHost, TestSession};
 use makima_agent::{
     AgentActorHandle, AgentId, AgentRef, McpSession, WakeError,
     manager::{AgentIncarnation, ReactivationError},
@@ -361,7 +361,7 @@ fn restart_host_reloads_plugins_and_session() {
     let dir = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(dir.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         dir.path().to_str().unwrap(),
     );
     session.push_message(makima_providers::Message::user(SAVED_MESSAGE.into()));
@@ -382,7 +382,7 @@ fn restart_host_reloads_plugins_and_session() {
     let old_registry = harness.host.registry();
     let old_fs = Arc::clone(&harness.fs);
     let probe = |host: &RestartHost| {
-        common::exec_tool_text(
+        support::exec_tool_text(
             &host.host.registry(),
             &host.root.template,
             TOOL,
@@ -515,8 +515,10 @@ fn agent_host_with_mcp(
     mcp: Option<McpSession>,
 ) -> RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session =
-        TestSession::new(&common::default_model().spec(), state_dir.to_str().unwrap());
+    let mut session = TestSession::new(
+        &support::default_model().spec(),
+        state_dir.to_str().unwrap(),
+    );
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(
@@ -529,7 +531,7 @@ fn agent_host_with_mcp(
         fs,
         vec![PLUGIN.into()],
         provider,
-        common::test_providers(),
+        support::test_providers(),
         mcp,
     )
 }
@@ -663,10 +665,10 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -719,7 +721,7 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
         usize::from(failure != "removed_provider")
     );
     let host = if failure == "removed_provider" {
-        host.restart_host_with_provider_registry(dir.path(), common::test_providers())
+        host.restart_host_with_provider_registry(dir.path(), support::test_providers())
     } else {
         *models.lock().unwrap() = Ok(vec![ModelInfo::id_only(model_id.into())]);
         host
@@ -739,10 +741,10 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
 fn restart_reactivation_uses_cached_model_without_discovery(discovery_fails: bool) {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -784,8 +786,8 @@ fn restart_reactivation_uses_cached_model_without_discovery(discovery_fails: boo
 fn runtime_shutdown_detaches_children_without_closing_durable_records() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -812,7 +814,7 @@ fn runtime_shutdown_detaches_children_without_closing_durable_records() {
 #[test_case(true; "root_registered_before_install")]
 fn wake_restored_child_without_focus(register_first: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let provider = RestartProvider::new(vec![common::canned_reply(REPLY)]);
+    let provider = RestartProvider::new(vec![support::canned_reply(REPLY)]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
     command(
@@ -855,10 +857,10 @@ fn wake_restored_child_without_focus(register_first: bool) {
 fn saved_child_and_ticket_survive_restart_and_send_restores_exact_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -898,7 +900,7 @@ fn saved_child_and_ticket_survive_restart_and_send_restores_exact_configuration(
         assert_eq!(before.model, CHILD_MODEL);
         assert_eq!(after.model, before.model);
         assert_eq!(after.system, before.system);
-        assert_eq!(common::tool_names(&before.tools), ["restart_echo"]);
+        assert_eq!(support::tool_names(&before.tools), ["restart_echo"]);
         assert_eq!(after.tools, before.tools);
         assert_eq!(after.tools[0]["description"], "frozen echo definition");
         let history = serde_json::to_string(&after.messages).unwrap();
@@ -942,10 +944,10 @@ fn saved_child_and_ticket_survive_restart_and_send_restores_exact_configuration(
 fn durable_child_model_change_publishes_prepared_journal_without_reacquiring_it() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -986,10 +988,10 @@ fn durable_child_model_change_publishes_prepared_journal_without_reacquiring_it(
 fn restart_missing_tool_leaves_child_unchanged_then_reactivation_uses_current_handler() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -1036,7 +1038,7 @@ fn restart_missing_tool_leaves_child_unchanged_then_reactivation_uses_current_ha
             requests[2].tools[0]["description"],
             "frozen echo definition"
         );
-        assert_eq!(common::tool_names(&requests[2].tools), ["restart_echo"]);
+        assert_eq!(support::tool_names(&requests[2].tools), ["restart_echo"]);
         let previous = serde_json::to_string(&requests[1].messages).unwrap();
         assert!(!previous.contains(REPLACEMENT_HANDLER));
         let current = &requests[3].messages;
@@ -1056,17 +1058,17 @@ fn local_closures_work_while_resident_but_cannot_be_reattached(inherited: bool, 
     let path = dir.path().join(SAVED_IDS);
     let mut replies = Vec::new();
     if inherited {
-        replies.push(common::canned_tool_use(
+        replies.push(support::canned_tool_use(
             "restart_inherited",
             json!({ "path": path }),
         ));
     }
     replies.extend([
-        common::canned_tool_use("resident_closure", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("resident_closure", json!({})),
+        support::canned_reply(REPLY),
     ]);
     if inherited {
-        replies.push(common::canned_reply(REPLY));
+        replies.push(support::canned_reply(REPLY));
     }
     let provider = RestartProvider::new(replies);
     let host = agent_host(dir.path(), provider.clone());
@@ -1083,7 +1085,7 @@ fn local_closures_work_while_resident_but_cannot_be_reattached(inherited: bool, 
         let requests = provider.requests.lock().unwrap();
         let completion = &requests[if inherited { 2 } else { 1 }];
         assert!(
-            common::tool_names(&completion.tools)
+            support::tool_names(&completion.tools)
                 .iter()
                 .any(|name| name == "resident_closure")
         );
@@ -1112,10 +1114,10 @@ fn local_closures_work_while_resident_but_cannot_be_reattached(inherited: bool, 
 fn restart_rebuilds_one_structured_output_handler_and_keeps_previous_capture() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("structured_output", json!({ "answer": 41 })),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("structured_output", json!({ "answer": 42 })),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("structured_output", json!({ "answer": 41 })),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("structured_output", json!({ "answer": 42 })),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -1136,7 +1138,7 @@ fn restart_rebuilds_one_structured_output_handler_and_keeps_previous_capture() {
     {
         let requests = provider.requests.lock().unwrap();
         for request in requests.iter() {
-            let names = common::tool_names(&request.tools);
+            let names = support::tool_names(&request.tools);
             assert_eq!(
                 names
                     .iter()
@@ -1157,10 +1159,10 @@ fn post_spawn_options_and_root_cwd_survive_restart_without_retargeting_child() {
     let cwd = tempfile::tempdir().unwrap();
     let resolved_cwd = cwd.path().canonicalize().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let source = format!("{OPTION_SOURCE}\n{ECHO_PLUGIN_SOURCE}\n{AGENT_PLUGIN}");
@@ -1241,10 +1243,10 @@ fn post_spawn_options_and_root_cwd_survive_restart_without_retargeting_child() {
 fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use(PERMISSION_TOOL, json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use(PERMISSION_TOOL, json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use(PERMISSION_TOOL, json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use(PERMISSION_TOOL, json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let source =
@@ -1297,7 +1299,7 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     let state_dir = StateDir::from_path(dir.path().into());
     let mut stored = TestSession::load(session_id, &state_dir).unwrap();
     let folded = SessionStateView::fold(
-        &common::normalized_history_epoch_state(stored.state()),
+        &support::normalized_history_epoch_state(stored.state()),
         stored.agent_revisions(),
     )
     .unwrap();
@@ -1359,7 +1361,7 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     expected.agents.insert(child_id, child);
     assert_eq!(
         SessionStateView::fold(
-            &common::normalized_history_epoch_state(reloaded.state()),
+            &support::normalized_history_epoch_state(reloaded.state()),
             reloaded.agent_revisions(),
         )
         .unwrap(),
@@ -1496,8 +1498,8 @@ fn restart_child_with_blocked_saved_plan_falls_back_to_read_only_before_provider
 ) {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_reply(REPLY),
-        common::canned_reply(REPLY),
+        support::canned_reply(REPLY),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -1589,10 +1591,10 @@ fn restart_child_with_blocked_saved_plan_falls_back_to_read_only_before_provider
 fn restart_custom_mode_keeps_saved_definition_instead_of_current_registry(changed: bool) {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use("restart_echo", json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use("restart_echo", json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     host.host.load_source("restart_mode", &format!(
@@ -1648,16 +1650,16 @@ fn restart_custom_mode_keeps_saved_definition_instead_of_current_registry(change
     assert_eq!(requests[2].system, requests[0].system);
     assert!(!requests[2].system.contains(CHANGED_DIRECTIVE));
     assert_eq!(requests[2].tools, requests[0].tools);
-    assert_eq!(common::tool_names(&requests[2].tools), ["restart_echo"]);
+    assert_eq!(support::tool_names(&requests[2].tools), ["restart_echo"]);
 }
 
 #[test]
 fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_reply(REPLY),
-        common::canned_reply(REPLY),
-        common::canned_reply(REPLY),
+        support::canned_reply(REPLY),
+        support::canned_reply(REPLY),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host(dir.path(), provider.clone());
     let path = dir.path().join(SAVED_IDS);
@@ -1751,10 +1753,10 @@ fn grandchild_cannot_gain_mcp_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(SAVED_IDS);
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use(SPAWN_MCP_GRANDCHILD_TOOL, json!({ "path": path })),
-        common::canned_reply(REPLY),
-        common::canned_reply(REPLY),
-        common::canned_reply(REPLY),
+        support::canned_tool_use(SPAWN_MCP_GRANDCHILD_TOOL, json!({ "path": path })),
+        support::canned_reply(REPLY),
+        support::canned_reply(REPLY),
+        support::canned_reply(REPLY),
     ]);
     let mcp = || {
         Some(stub_session_with_result(
@@ -1793,10 +1795,10 @@ fn grandchild_cannot_gain_mcp_after_restart() {
 fn missing_mcp_restart_is_read_only_then_fresh_transport_executes_saved_tool() {
     let dir = tempfile::tempdir().unwrap();
     let provider = RestartProvider::new(vec![
-        common::canned_tool_use(MCP_TOOL, json!({})),
-        common::canned_reply(REPLY),
-        common::canned_tool_use(MCP_TOOL, json!({})),
-        common::canned_reply(REPLY),
+        support::canned_tool_use(MCP_TOOL, json!({})),
+        support::canned_reply(REPLY),
+        support::canned_tool_use(MCP_TOOL, json!({})),
+        support::canned_reply(REPLY),
     ]);
     let host = agent_host_with_mcp(
         dir.path(),

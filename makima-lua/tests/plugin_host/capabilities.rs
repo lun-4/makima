@@ -184,7 +184,7 @@ makima.api.register_tool({{
             done.output.as_text()
         );
     }
-    let counters = common::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap();
+    let counters = support::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap();
     assert_eq!(
         counters,
         if error.is_some() {
@@ -232,7 +232,7 @@ makima.api.register_tool({{
     assert_eq!(first.is_err(), fails);
     assert_eq!(smol::block_on(invocation.mutable_path(&ctx)), first);
     assert_eq!(
-        common::exec_tool_text(&reg, &ctx, TOOL, json!({ "path": PATH })).unwrap(),
+        support::exec_tool_text(&reg, &ctx, TOOL, json!({ "path": PATH })).unwrap(),
         "1"
     );
 }
@@ -388,7 +388,7 @@ makima.api.register_tool({{
     )));
     assert!(!done.is_error, "{}", done.output.as_text());
     assert_eq!(
-        common::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap(),
+        support::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap(),
         json!([true, true])
     );
 }

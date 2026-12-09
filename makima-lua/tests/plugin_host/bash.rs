@@ -100,8 +100,8 @@ fn task_stop_stops_a_moved_call_by_its_id() {
     let (mut ctx, scope, mailbox, _session) = background_bash_ctx(&host, "sleep 30");
     let (_invocation_cancel, cancel) = CancelToken::new();
     ctx.cancel = cancel;
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(&host, &reg, &mut ctx, config, Default::default());
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(&host, &reg, &mut ctx, config, Default::default());
     mailbox.move_latest().unwrap();
     assert!(scope.is_moved());
 

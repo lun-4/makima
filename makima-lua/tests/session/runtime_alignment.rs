@@ -36,7 +36,7 @@ use makima_providers::{
 use makima_storage::paths::canonicalize_clean;
 use serde_json::{Value, json};
 
-mod common;
+use crate::support;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -301,12 +301,15 @@ impl Fixture {
         let host = PluginHost::new(Arc::clone(&registry)).unwrap();
         host.load_source_with_opts(
             "runtime_alignment",
-            &format!("{PRELUDE}\n{}", include_str!("../../plugins/task/init.lua")),
+            &format!(
+                "{PRELUDE}\n{}",
+                include_str!("../../../plugins/task/init.lua")
+            ),
             serde_json::Map::new(),
         )
         .unwrap();
         let (requests_tx, requests) = flume::unbounded();
-        let (mut context, _events, cancel) = common::ctx_with_provider(Arc::new(GatedProvider {
+        let (mut context, _events, cancel) = support::ctx_with_provider(Arc::new(GatedProvider {
             requests: requests_tx,
         }));
         context.tool_use_id = None;
@@ -379,7 +382,7 @@ impl Fixture {
     }
 
     fn tool(&self, name: &str, input: Value) -> Value {
-        common::exec_tool(&self.registry, &self.context, name, input).unwrap()
+        support::exec_tool(&self.registry, &self.context, name, input).unwrap()
     }
 
     fn spawn(&self, prompt: &str) -> Value {
@@ -471,7 +474,7 @@ fn runtime_gate_controls_real_transition() {
             .tool
             .parse(&input)
             .unwrap();
-        let context = common::with_request_tools(&fixture.registry, &fixture.context);
+        let context = support::with_request_tools(&fixture.registry, &fixture.context);
         let wait = invocation.execute(&context);
         futures_lite::pin!(wait);
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
@@ -482,13 +485,13 @@ fn runtime_gate_controls_real_transition() {
         );
         assert_eq!(admitted["turn_id"], task["turn_id"]);
         assert!(fixture.requests.is_empty());
-        request.respond(common::canned_reply("before steering"));
+        request.respond(support::canned_reply("before steering"));
 
         let request = fixture.request().await;
         assert!(request.contains(INITIAL));
         assert!(request.contains(STEERING));
         assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         let result = decode_output(bounded(wait).await.output.unwrap());
         assert_eq!(result["status"], "done");
         assert_eq!(result["result"]["turn_id"], task["turn_id"]);
@@ -500,7 +503,10 @@ fn runtime_gate_controls_real_transition() {
         );
         successor["task_id"] = task["task_id"].clone();
         assert_ne!(successor["turn_id"], task["turn_id"]);
-        fixture.request().await.respond(common::canned_reply(REPLY));
+        fixture
+            .request()
+            .await
+            .respond(support::canned_reply(REPLY));
         assert_eq!(
             fixture.tool(TASK_WAIT, wait_input(&successor))["status"],
             "done"
@@ -515,7 +521,10 @@ fn lua_mixed_sender_submission_preserves_authority(trusted_starts: bool) {
     smol::block_on(async {
         let fixture = Fixture::new();
         let task = fixture.spawn(INITIAL);
-        fixture.request().await.respond(common::canned_reply(REPLY));
+        fixture
+            .request()
+            .await
+            .respond(support::canned_reply(REPLY));
         fixture.tool(TASK_WAIT, wait_input(&task));
         let root = fixture.manager.root().unwrap();
         let actor = ActorProbe::child(&fixture.manager, root.id()).actor;
@@ -545,7 +554,7 @@ fn lua_mixed_sender_submission_preserves_authority(trusted_starts: bool) {
         }
         assert_eq!(actor.latest_ticket().unwrap().turn_id(), ticket.turn_id());
         assert_eq!(actor.latest_ticket().unwrap().provenance(), &provenance);
-        request.respond(common::canned_tool_use(AUTHORITY_TOOL, json!({})));
+        request.respond(support::canned_tool_use(AUTHORITY_TOOL, json!({})));
         let request = fixture.request().await;
         assert!(request.contains(TRUSTED_MESSAGE));
         assert!(request.contains(DELEGATED_MESSAGE));
@@ -562,7 +571,7 @@ fn lua_mixed_sender_submission_preserves_authority(trusted_starts: bool) {
             root.actor().unwrap().effective_config().unwrap().mode,
             AgentMode::Build
         );
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         let result = bounded(ticket.wait_result()).await;
         assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
         assert_eq!(result.provenance, provenance);
@@ -621,7 +630,7 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
                 "{}",
                 request.system
             );
-            request.respond(common::canned_tool_use(
+            request.respond(support::canned_tool_use(
                 CONTEXT_TOOL,
                 json!({ "spawn_child": spawn_child, "marker": MARKER }),
             ));
@@ -638,7 +647,7 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
                     cwd.display(),
                     child.system
                 );
-                child.respond(common::canned_reply(REPLY));
+                child.respond(support::canned_reply(REPLY));
             }
             let followup = fixture.request_for(prompt).await;
             let context = followup.last_tool_result();
@@ -651,7 +660,7 @@ fn lua_cwd_admission_order_is_target_local(spawn_child: bool) {
             if spawn_child {
                 assert_eq!(context["child"], REPLY);
             }
-            followup.respond(common::canned_reply(REPLY));
+            followup.respond(support::canned_reply(REPLY));
             if prompt != AFTER {
                 request = fixture.request().await;
             } else {
@@ -693,7 +702,10 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
         fixture
             .request_for(PROMPTS[0])
             .await
-            .respond(common::canned_tool_use(TASK_SPAWN, spawn_input(PROMPTS[1])));
+            .respond(support::canned_tool_use(
+                TASK_SPAWN,
+                spawn_input(PROMPTS[1]),
+            ));
         let request = fixture.request_for(PROMPTS[0]).await;
         let child = request.last_tool_result();
         let root = fixture.manager.root().unwrap();
@@ -701,7 +713,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
         let child_actor = ActorProbe::child(&fixture.manager, actor.agent_id()).actor;
         let original = actor.latest_ticket().unwrap();
         let child_ticket = child_actor.latest_ticket().unwrap();
-        request.respond(common::canned_tool_use(TASK_WAIT, wait_input(&child)));
+        request.respond(support::canned_tool_use(TASK_WAIT, wait_input(&child)));
         let child_request = fixture.request_for(PROMPTS[1]).await;
         bounded(async {
             while fixture.tool("alignment_wait_entered", json!({})) != json!(true) {
@@ -750,17 +762,17 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
         assert_eq!(resumed.model, UPDATED_MODEL);
         assert!(resumed.contains(AFTER_CUT));
         assert!(!resumed.contains(BEFORE_CUT));
-        child_request.respond(common::canned_reply(REPLY));
+        child_request.respond(support::canned_reply(REPLY));
         assert!(matches!(
             bounded(child_ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        resumed.respond(common::canned_reply(REPLY));
+        resumed.respond(support::canned_reply(REPLY));
         let reported = fixture.request_for(PROMPTS[0]).await;
         assert_eq!(reported.model, UPDATED_MODEL);
         assert!(reported.messages.iter().any(Message::is_observation));
         assert!(reported.contains(AFTER_CUT));
-        reported.respond(common::canned_reply(REPLY));
+        reported.respond(support::canned_reply(REPLY));
         assert!(matches!(
             bounded(after.wait()).await,
             TurnOutcome::Completed { .. }
@@ -775,7 +787,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
         );
         assert_eq!(
             child_actor.effective_config().unwrap().model.spec(),
-            common::default_model().spec()
+            support::default_model().spec()
         );
         let drained = bounded(graph_quiescence_barrier(&[child_actor, actor]))
             .await
@@ -837,11 +849,11 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
             )
             .unwrap();
         assert_ne!(after.turn_id(), before.turn_id());
-        assert_eq!(first_request.model, common::default_model().spec());
+        assert_eq!(first_request.model, support::default_model().spec());
         assert!(!first_request.contains(EXACT));
         assert!(!first_request.contains(BEFORE_CHANGE));
         assert!(!first_request.contains(AFTER_CHANGE));
-        first_request.respond(common::canned_reply(REPLY));
+        first_request.respond(support::canned_reply(REPLY));
         for prompt in [EXACT, BEFORE_CHANGE, AFTER_CHANGE] {
             let request = fixture.request().await;
             assert_eq!(
@@ -853,7 +865,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 if prompt == AFTER_CHANGE {
                     UPDATED_MODEL.to_owned()
                 } else {
-                    common::default_model().spec()
+                    support::default_model().spec()
                 }
             );
             if prompt != AFTER_CHANGE {
@@ -862,7 +874,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
             if prompt == EXACT {
                 assert!(!request.contains(BEFORE_CHANGE));
             }
-            request.respond(common::canned_reply(REPLY));
+            request.respond(support::canned_reply(REPLY));
         }
         bounded(change).await.unwrap();
         for ticket in [first, exact, before, after] {
@@ -882,7 +894,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 .unwrap()
                 .model
                 .spec(),
-            common::default_model().spec()
+            support::default_model().spec()
         );
         let drained = bounded(graph_quiescence_barrier(&[actor])).await.unwrap();
         assert!(drained.iter().all(|probe| probe.is_quiescent()));
@@ -896,7 +908,10 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
     smol::block_on(async {
         let fixture = Fixture::new();
         let task = fixture.spawn(INITIAL);
-        fixture.request().await.respond(common::canned_reply(REPLY));
+        fixture
+            .request()
+            .await
+            .respond(support::canned_reply(REPLY));
         let original = fixture.tool(TASK_WAIT, wait_input(&task));
         let root = fixture.manager.root().unwrap();
         let mut probe = ActorProbe::child(&fixture.manager, root.id());
@@ -916,7 +931,7 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
             json!({ "task_id": task["task_id"], "message": STEERING }),
         );
         assert_eq!(joined["turn_id"], successor["turn_id"]);
-        let mut response = common::canned_tool_use(ECHO_TOOL, json!({}));
+        let mut response = support::canned_tool_use(ECHO_TOOL, json!({}));
         response.usage = REQUEST_USAGE;
         request.respond(response);
 
@@ -948,7 +963,7 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
                 .count(),
             1
         );
-        let mut response = common::canned_reply(REPLY);
+        let mut response = support::canned_reply(REPLY);
         response.usage = REQUEST_USAGE;
         request.respond(response);
         probe.idle_after_end().await;
@@ -1021,7 +1036,7 @@ fn lua_shared_turn_failure_never_completes_omitted_steering(budget: bool) {
         assert_eq!(joined["turn_id"], task["turn_id"]);
         assert!(!request.contains(STEERING));
         if budget {
-            request.respond(common::canned_reply(REPLY));
+            request.respond(support::canned_reply(REPLY));
         } else {
             request
                 .reply
@@ -1113,7 +1128,7 @@ impl ActorBackend for ManagedDriver {
             self.context.execution_agent_id = Some(context.agent_id);
             self.context.managed_turn = context.managed_turn;
             self.context.cancel = context.cancel;
-            let context_tools = common::with_request_tools(&self.registry, &self.context);
+            let context_tools = support::with_request_tools(&self.registry, &self.context);
             let input = spawn_input(PROMPTS[0]);
             let invocation = self
                 .registry
@@ -1269,7 +1284,10 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         let mut a = ActorProbe::child(&manager, root.id());
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
-        request.respond(common::canned_tool_use(TASK_SPAWN, spawn_input(PROMPTS[1])));
+        request.respond(support::canned_tool_use(
+            TASK_SPAWN,
+            spawn_input(PROMPTS[1]),
+        ));
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
         assert!(
@@ -1284,10 +1302,13 @@ fn automatic_graph_continuations(extra_continuation: bool) {
                 serde_json::from_value(request.last_tool_result()["turn_id"].clone()).unwrap(),
             )
             .unwrap();
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         let request = fixture.request_for(PROMPTS[1]).await;
         assert!(request.contains(PROMPTS[1]));
-        request.respond(common::canned_tool_use(TASK_SPAWN, spawn_input(PROMPTS[2])));
+        request.respond(support::canned_tool_use(
+            TASK_SPAWN,
+            spawn_input(PROMPTS[2]),
+        ));
         let request = fixture.request_for(PROMPTS[1]).await;
         assert!(request.contains(PROMPTS[1]));
         assert!(
@@ -1315,23 +1336,23 @@ fn automatic_graph_continuations(extra_continuation: bool) {
         ));
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         a.idle_after_end().await;
         let original_a = a.actor.latest_ticket().unwrap();
         let original_a_result = bounded(original_a.wait_result()).await;
         let original_b_result = bounded(original_b.wait_result()).await;
 
-        leaf.respond(common::canned_reply(REPLY));
+        leaf.respond(support::canned_reply(REPLY));
         c.idle_after_end().await;
         let request = fixture.request_for(PROMPTS[1]).await;
         assert!(request.contains(PROMPTS[1]));
         assert!(request.messages.iter().any(Message::is_observation));
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         b.idle_after_end().await;
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
         assert!(request.messages.iter().any(Message::is_observation));
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         a.idle_after_end().await;
         assert_ne!(
             a.actor.latest_ticket().unwrap().turn_id(),
@@ -1374,7 +1395,7 @@ fn automatic_graph_continuations(extra_continuation: bool) {
                     .is_none()
             );
             assert!(leaf_turn.peek_result().is_none());
-            request.respond(common::canned_reply(REPLY));
+            request.respond(support::canned_reply(REPLY));
             c.idle_after_end().await;
             bounded(leaf_turn.wait()).await;
             for probe in [&mut b, &mut a] {
@@ -1386,7 +1407,7 @@ fn automatic_graph_continuations(extra_continuation: bool) {
                         .is_none()
                 );
                 assert!(probe.actor.latest_ticket().unwrap().peek_result().is_none());
-                request.respond(common::canned_reply(REPLY));
+                request.respond(support::canned_reply(REPLY));
                 probe.idle_after_end().await;
             }
             let drained = bounded(barrier).await.unwrap();
@@ -1440,7 +1461,7 @@ fn task_send_after_settlement_starts_successor(state: SettledState) {
         let actor = ActorProbe::child(&fixture.manager, root.id()).actor;
         let original = actor.latest_ticket().unwrap();
         match state {
-            SettledState::Done => request.respond(common::canned_reply(REPLY)),
+            SettledState::Done => request.respond(support::canned_reply(REPLY)),
             SettledState::Cancelled => {
                 actor.cancel_local(0);
                 bounded(original.wait_result()).await;
@@ -1470,7 +1491,7 @@ fn task_send_after_settlement_starts_successor(state: SettledState) {
         successor["task_id"] = task["task_id"].clone();
         let request = fixture.request().await;
         assert!(request.contains(STEERING));
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
         let settled = fixture.tool(TASK_WAIT, wait_input(&successor));
         assert_eq!(settled["status"], "done");
         assert_eq!(settled["result"]["status"], "completed");
@@ -1485,10 +1506,13 @@ fn task_send_after_despawn_rejects() {
     smol::block_on(async {
         let fixture = Fixture::new();
         let task = fixture.spawn(INITIAL);
-        fixture.request().await.respond(common::canned_reply(REPLY));
+        fixture
+            .request()
+            .await
+            .respond(support::canned_reply(REPLY));
         assert_eq!(fixture.tool(TASK_WAIT, wait_input(&task))["status"], "done");
         fixture.close(&task);
-        let error = common::exec_tool_text(
+        let error = support::exec_tool_text(
             &fixture.registry,
             &fixture.context,
             TASK_SEND,
@@ -1515,23 +1539,29 @@ fn nested_provider_gates_cross_bundled_task_wait_boundaries() {
         let a = fixture.spawn(PROMPTS[0]);
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
-        request.respond(common::canned_tool_use(TASK_SPAWN, spawn_input(PROMPTS[1])));
+        request.respond(support::canned_tool_use(
+            TASK_SPAWN,
+            spawn_input(PROMPTS[1]),
+        ));
 
         let request = fixture.request_for(PROMPTS[0]).await;
         assert!(request.contains(PROMPTS[0]));
         let b = request.last_tool_result();
         assert!(b["task_id"].is_string());
-        request.respond(common::canned_tool_use(TASK_WAIT, wait_input(&b)));
+        request.respond(support::canned_tool_use(TASK_WAIT, wait_input(&b)));
 
         let request = fixture.request_for(PROMPTS[1]).await;
         assert!(request.contains(PROMPTS[1]));
-        request.respond(common::canned_tool_use(TASK_SPAWN, spawn_input(PROMPTS[2])));
+        request.respond(support::canned_tool_use(
+            TASK_SPAWN,
+            spawn_input(PROMPTS[2]),
+        ));
 
         let request = fixture.request_for(PROMPTS[1]).await;
         assert!(request.contains(PROMPTS[1]));
         let c = request.last_tool_result();
         assert!(c["task_id"].is_string());
-        request.respond(common::canned_tool_use(TASK_WAIT, wait_input(&c)));
+        request.respond(support::canned_tool_use(TASK_WAIT, wait_input(&c)));
 
         let request = fixture.request_for(PROMPTS[2]).await;
         assert!(request.contains(PROMPTS[2]));
@@ -1541,7 +1571,7 @@ fn nested_provider_gates_cross_bundled_task_wait_boundaries() {
         );
         assert_eq!(admitted["turn_id"], a["turn_id"]);
         assert!(fixture.requests.is_empty());
-        request.respond(common::canned_reply(REPLY));
+        request.respond(support::canned_reply(REPLY));
 
         for prompt in [PROMPTS[1], PROMPTS[0]] {
             let request = fixture.request().await;
@@ -1552,7 +1582,7 @@ fn nested_provider_gates_cross_bundled_task_wait_boundaries() {
             let waited = request.last_tool_result();
             assert_eq!(waited["status"], "done");
             assert_eq!(waited["result"]["text"], REPLY);
-            request.respond(common::canned_reply(REPLY));
+            request.respond(support::canned_reply(REPLY));
         }
         let result = fixture.tool(TASK_WAIT, wait_input(&a));
         assert_eq!(result["status"], "done");

@@ -49,7 +49,7 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
             .unwrap(),
             Ok(())
         );
-        let (mut template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (mut template, _events, _cancel) = support::ctx_with_canned_provider();
         template.model_policy = Arc::new(
             makima_domain::ModelPolicy::new(&["anthropic/*".into()], &[UPDATED_MODEL.into()])
                 .unwrap(),
@@ -290,13 +290,13 @@ fn executing_child_tool_cannot_control_ancestor_or_sibling(
         );
         let first = fixture.request().await;
         assert!(
-            common::tool_names(&first.tools).contains(&probe),
+            support::tool_names(&first.tools).contains(&probe),
             "child admission filtered probe before dispatch (mode={mode_key}): {:?}",
             first.tools
         );
         first
             .reply
-            .send(common::canned_tool_use(&probe, json!({})))
+            .send(support::canned_tool_use(&probe, json!({})))
             .unwrap();
         let second = fixture.request().await;
         assert!(
@@ -306,7 +306,7 @@ fn executing_child_tool_cannot_control_ancestor_or_sibling(
         );
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -332,7 +332,7 @@ fn trusted_command_controls_real_root_and_rejects_foreign_task_context() {
         let provider = Arc::new(ScriptedProvider {
             requests: flume::unbounded().0,
         });
-        let (template, _events, _cancel) = common::ctx_with_provider(provider);
+        let (template, _events, _cancel) = support::ctx_with_provider(provider);
         let handle = fixture._host.event_handle();
         handle.install_orchestration_services(Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -509,7 +509,7 @@ fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
         assert!(request.tools.as_array().unwrap().is_empty());
         request
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("trusted command completion", command.recv_async())
@@ -538,7 +538,7 @@ fn trusted_context_controls_another_registered_graph_with_fresh_authority() {
                 .unwrap(),
             Ok(())
         );
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let services = Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
                 target: first.manager.root().unwrap(),
@@ -635,7 +635,7 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
                 .unwrap(),
             Ok(())
         );
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let handle = owner._host.event_handle();
         handle.install_orchestration_services(Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -697,7 +697,7 @@ fn tool_context_rejects_foreign_manager_handles_captured_by_trusted_command(rest
                 .mode,
             AgentMode::Plan(_)
         ));
-        let (mut context, _events, _cancel) = common::ctx_with_canned_provider();
+        let (mut context, _events, _cancel) = support::ctx_with_canned_provider();
         if restricted {
             context.mode = AgentMode::Plan("/test/foreign-plan.md".into());
         }
@@ -794,11 +794,11 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
             .unwrap(),
             Ok(())
         );
-        let (build_template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (build_template, _events, _cancel) = support::ctx_with_canned_provider();
         let mut restricted_template = build_template.clone();
         restricted_template.mode = AgentMode::Plan("/test/destination-plan.md".into());
         restricted_template.model_policy = Arc::new(
-            makima_domain::ModelPolicy::new(&[common::default_model().spec()], &[]).unwrap(),
+            makima_domain::ModelPolicy::new(&[support::default_model().spec()], &[]).unwrap(),
         );
         let services = Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -863,7 +863,7 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
             .effective_config()
             .unwrap();
         assert!(matches!(config.mode, AgentMode::Build));
-        assert_eq!(config.model.spec(), common::default_model().spec());
+        assert_eq!(config.model.spec(), support::default_model().spec());
         assert_eq!(config.thinking, ThinkingConfig::Effort(Effort::Low));
         shutdown_manager(&owner.manager).await;
         shutdown_manager(&restricted.manager).await;
@@ -888,7 +888,7 @@ fn focus_reads_and_keybind_targets_ignore_later_focus_changes() {
                 Ok(())
             );
         }
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let pinned_target = TrustedTarget {
             target: pinned.manager.root().unwrap(),
             template: template.clone(),
@@ -978,7 +978,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
         let coordinator = Arc::new(Mutex::new(None));
         let path = disk.path().join("config.json");
         let baseline = json!({
-            "model": common::default_model().spec(),
+            "model": support::default_model().spec(),
             "thinking": "off", "fast": false, "mode": "build",
         });
         std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
@@ -1028,7 +1028,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
         let handle = coordinator.lock().unwrap().clone().unwrap();
         let previous_options = handle.read().options();
         for (id, expected) in [
-            ("model", common::default_model().spec().as_str()),
+            ("model", support::default_model().spec().as_str()),
             ("thinking", "off"),
             ("fast", "disabled"),
         ] {
@@ -1039,7 +1039,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
                 .unwrap();
             assert_eq!(option.current_value.as_ref(), expected);
         }
-        assert_eq!(previous.model.spec(), common::default_model().spec());
+        assert_eq!(previous.model.spec(), support::default_model().spec());
         assert_eq!(previous.thinking, ThinkingConfig::Off);
         assert!(!previous.fast);
         assert_eq!(previous.mode, AgentMode::Build);
@@ -1229,7 +1229,7 @@ fn trusted_ctx_keeps_authority_after_its_pinned_target_closes() {
             .unwrap(),
             Ok(())
         );
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let root = fixture.manager.root().unwrap();
         let services = Arc::new(RegisteredOrchestrationTargets::new(vec![TrustedTarget {
             target: root.clone(),
@@ -1313,7 +1313,7 @@ fn closed_child_callback_posts_stay_in_the_child_chat() {
             Ok(())
         );
         bounded_at("root settlement", fixture.root_ticket.wait()).await;
-        let (template, events, _cancel) = common::ctx_with_canned_provider();
+        let (template, events, _cancel) = support::ctx_with_canned_provider();
         fixture
             ._host
             .event_handle()
@@ -1388,7 +1388,7 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
             Ok(())
         );
         let requests = fixture.requests.clone();
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let handle = fixture._host.event_handle();
         handle.install_orchestration_services(Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -1485,7 +1485,7 @@ fn trusted_turn_callbacks_overlap_and_revocation_cancels_deferred_children() {
         assert!(start.mentions("start callback blocked"));
         observed
             .reply
-            .send(common::canned_reply("observed reply"))
+            .send(support::canned_reply("observed reply"))
             .unwrap();
         let end = receive().await;
         assert!(end.mentions("end callback blocked"));
@@ -1674,7 +1674,7 @@ fn trusted_spawn_restores_host_bindings_without_expanding_capabilities(explicit:
             Ok(())
         );
         bounded_at("root settlement", fixture.root_ticket.wait()).await;
-        let (mut template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (mut template, _events, _cancel) = support::ctx_with_canned_provider();
         template.registry = Arc::clone(&fixture.registry);
         template.turn_bindings = Arc::new(makima_agent::tools::TurnToolBindings::default());
         let definitions = json!([
@@ -1727,13 +1727,13 @@ fn trusted_spawn_restores_host_bindings_without_expanding_capabilities(explicit:
         assert_eq!(first.tools, json!([definitions[0].clone()]));
         first
             .reply
-            .send(common::canned_tool_use("pr5_audience_ceiling", json!({})))
+            .send(support::canned_tool_use("pr5_audience_ceiling", json!({})))
             .unwrap();
         let second = fixture.request().await;
         assert!(second.mentions("ok"));
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("trusted command completion", command.recv_async())
@@ -1784,7 +1784,7 @@ fn child_audience_cannot_expand_parent_capabilities(explicit: bool) {
             ),
         );
         let first = fixture.request().await;
-        let names = common::tool_names(&first.tools);
+        let names = support::tool_names(&first.tools);
         assert!(names.iter().any(|name| name == "fresh"));
         assert!(!names.iter().any(|name| name == "pr5_audience_ceiling_sub"));
         assert!(
@@ -1794,13 +1794,13 @@ fn child_audience_cannot_expand_parent_capabilities(explicit: bool) {
         );
         first
             .reply
-            .send(common::canned_tool_use("fresh", json!({})))
+            .send(support::canned_tool_use("fresh", json!({})))
             .unwrap();
         let second = fixture.request().await;
         assert!(second.mentions("fresh local tool ran"));
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -1905,7 +1905,7 @@ fn retained_tool_context_cannot_authorize_another_invocation() {
             .unwrap();
         let request = fixture.request().await;
         assert!(request.mentions(PROMPT));
-        request.reply.send(common::canned_reply(REPLY)).unwrap();
+        request.reply.send(support::canned_reply(REPLY)).unwrap();
         assert!(matches!(
             bounded_at("fresh context settlement", ticket.wait()).await,
             TurnOutcome::Completed { .. }
@@ -1983,13 +1983,13 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
         );
         callback_work
             .reply
-            .send(common::canned_reply(REPLY))
+            .send(support::canned_reply(REPLY))
             .unwrap();
         assert!(
             !active.reply.is_disconnected(),
             "rejected reload cancelled old work"
         );
-        active.reply.send(common::canned_reply(REPLY)).unwrap();
+        active.reply.send(support::canned_reply(REPLY)).unwrap();
         let command = run(EXERCISE);
         let first = request_with_command_diagnostics(
             &fixture.requests,
@@ -2015,8 +2015,8 @@ fn rejected_reload_preserves_agents_and_subscriptions(candidate: &str) {
                 .iter()
                 .any(|text| text.contains("subscription after rejected reload"))
         );
-        first.reply.send(common::canned_reply(REPLY)).unwrap();
-        second.reply.send(common::canned_reply(REPLY)).unwrap();
+        first.reply.send(support::canned_reply(REPLY)).unwrap();
+        second.reply.send(support::canned_reply(REPLY)).unwrap();
         assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 
         assert_eq!(run(BEGIN).recv_timeout(HANG_GUARD).unwrap(), Ok(()));
@@ -2160,7 +2160,10 @@ fn reload_settles_running_child_once_before_wake() {
             fresh.messages.last().and_then(Message::first_text_content),
             Some(NEXT_PROMPT)
         );
-        fresh.reply.send(common::canned_reply(FIRST_REPLY)).unwrap();
+        fresh
+            .reply
+            .send(support::canned_reply(FIRST_REPLY))
+            .unwrap();
         assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         let next = child.actor().unwrap().latest_ticket().unwrap();
         assert_ne!(next.turn_id(), turn);
@@ -2187,7 +2190,7 @@ fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
             Ok(())
         );
         let requests = fixture.requests.clone();
-        let (mut template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (mut template, _events, _cancel) = support::ctx_with_canned_provider();
         let effective = fixture
             .manager
             .root()
@@ -2369,7 +2372,7 @@ fn saturated_event_callbacks_can_dispatch_a_child_lua_tool() {
         worker
             .unwrap()
             .reply
-            .send(common::canned_tool_use(TOOL, json!({})))
+            .send(support::canned_tool_use(TOOL, json!({})))
             .unwrap();
         release.send(()).unwrap();
         reloaded
@@ -2432,13 +2435,13 @@ fn inherited_local_capture_belongs_to_executing_grandchild() {
             .request()
             .await
             .reply
-            .send(common::canned_tool_use("pr6_spawn_grandchild", json!({})))
+            .send(support::canned_tool_use("pr6_spawn_grandchild", json!({})))
             .unwrap();
         let grandchild = fixture.request().await;
-        assert!(common::tool_names(&grandchild.tools).contains(&"inherited_capture".to_owned()));
+        assert!(support::tool_names(&grandchild.tools).contains(&"inherited_capture".to_owned()));
         grandchild
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "inherited_capture",
                 json!({ "answer": 42 }),
             ))
@@ -2447,13 +2450,13 @@ fn inherited_local_capture_belongs_to_executing_grandchild() {
             .request()
             .await
             .reply
-            .send(common::canned_reply("grandchild complete"))
+            .send(support::canned_reply("grandchild complete"))
             .unwrap();
         fixture
             .request()
             .await
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "inherited_capture",
                 json!({ "answer": 7 }),
             ))
@@ -2462,13 +2465,13 @@ fn inherited_local_capture_belongs_to_executing_grandchild() {
             .request()
             .await
             .reply
-            .send(common::canned_reply("grandchild second turn complete"))
+            .send(support::canned_reply("grandchild second turn complete"))
             .unwrap();
         fixture
             .request()
             .await
             .reply
-            .send(common::canned_reply("parent complete"))
+            .send(support::canned_reply("parent complete"))
             .unwrap();
         fixture.finish().await;
     });
@@ -2503,7 +2506,7 @@ fn managed_task_spawn_survives_origin_invocation_completion() {
         assert!(!gate.reply.is_disconnected());
         assert_eq!(fixture.manager.list().len(), 2);
         gate.reply
-            .send(common::canned_reply("persistent complete"))
+            .send(support::canned_reply("persistent complete"))
             .unwrap();
         shutdown_manager(&fixture.manager).await;
     });

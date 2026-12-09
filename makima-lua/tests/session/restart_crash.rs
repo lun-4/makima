@@ -1,9 +1,9 @@
+use crate::support;
 use makima_agent::SubmitWhen;
 use makima_agent::actor::ActorCheckpoint;
 use makima_agent::test_util::poll_until;
-mod common;
 
-use common::{RestartHost, TestSession};
+use crate::support::{RestartHost, TestSession};
 use makima_agent::agent::{CANCEL_MARKER, RESTART_TOOL_INTERRUPTION};
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
@@ -59,7 +59,7 @@ const COMPLETED_NON_RESUMABLE_ENTERED: &str = "completed_non_resumable_entered";
 const COMPLETED_OUTPUT: &str = "  completed sibling\nsecond line: \"verbatim\"  \n";
 const TASK_PARENT: &str = "parent waiting for disk-backed task";
 const TASK_CHILD: &str = "child awaited across crash";
-const TASK_SOURCE: &str = include_str!("../../plugins/task/init.lua");
+const TASK_SOURCE: &str = include_str!("../../../plugins/task/init.lua");
 const SOURCE: &str = r#"
 local ids_path = __IDS_PATH__
 local function read()
@@ -342,7 +342,7 @@ fn published_crash_prefix_continues_exact_lua_tickets(continuation: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         tmp.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -380,16 +380,16 @@ fn published_crash_prefix_continues_exact_lua_tickets(continuation: bool) {
         assert!(contains(&first, PARENT));
         first
             .reply
-            .send(common::canned_tool_use(SPAWN_TOOL, json!({})))
+            .send(support::canned_tool_use(SPAWN_TOOL, json!({})))
             .unwrap();
         let parent = request(&requests, "parent after spawning descendant");
         assert!(contains(&parent, PARENT));
-        parent.reply.send(common::canned_reply(REPLY)).unwrap();
+        parent.reply.send(support::canned_reply(REPLY)).unwrap();
         command(&host, "wait_parent");
         command(&host, "start_descendant");
         let child = request(&requests, "descendant before crash");
         assert!(contains(&child, DESCENDANT));
-        child.reply.send(common::canned_reply(REPLY)).unwrap();
+        child.reply.send(support::canned_reply(REPLY)).unwrap();
         let continuation = request(&requests, "parent child-result continuation before crash");
         assert!(contains(&continuation, REPLY));
         assert!(continuation.messages.iter().any(|message| matches!(
@@ -432,12 +432,12 @@ fn published_crash_prefix_continues_exact_lua_tickets(continuation: bool) {
         blocked_messages
     );
     assert!(!contains(&resumed, PARTIAL));
-    resumed.reply.send(common::canned_reply(REPLY)).unwrap();
+    resumed.reply.send(support::canned_reply(REPLY)).unwrap();
     if !continuation {
         let queued = request(&requests, "queued child turn after crash");
         assert!(contains(&queued, QUEUED));
         assert!(!contains(&queued, PARTIAL));
-        queued.reply.send(common::canned_reply(REPLY)).unwrap();
+        queued.reply.send(support::canned_reply(REPLY)).unwrap();
     }
     command(&host, "wait_all");
     let resumed_calls = calls + if continuation { 1 } else { 2 };
@@ -470,7 +470,7 @@ fn published_crash_prefix_continues_exact_lua_tickets(continuation: bool) {
                 }
             );
         }
-        let state = common::normalized_history_epoch_state(recovered.state());
+        let state = support::normalized_history_epoch_state(recovered.state());
         let projection = json!({
             "state": state,
             "agents": recovered.agent_revisions(),
@@ -494,7 +494,7 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         tmp.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -593,7 +593,7 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
             .unwrap()
             .turn_ticket(turn)
             .unwrap();
-        resumed.reply.send(common::canned_reply(REPLY)).unwrap();
+        resumed.reply.send(support::canned_reply(REPLY)).unwrap();
         let outcome = smol::block_on(bounded_at("resumed child ticket", ticket.wait()));
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
     }
@@ -609,7 +609,7 @@ fn child_with_only_a_queued_compact_wakes_after_crash() {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         tmp.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -656,7 +656,7 @@ fn child_with_only_a_queued_compact_wakes_after_crash() {
     drop(blocked);
     let resumed = restored_request(&host, &requests, "compact-only child wake after crash");
     assert!(contains(&resumed, COMPACT_INSTRUCTIONS));
-    resumed.reply.send(common::canned_reply(REPLY)).unwrap();
+    resumed.reply.send(support::canned_reply(REPLY)).unwrap();
     smol::block_on(bounded_at(
         "restored compaction settles",
         poll_until(RESTORED_REQUEST_TIMEOUT, || {
@@ -676,7 +676,7 @@ fn child_with_only_held_input_wakes_and_cancels_after_crash() {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         tmp.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -755,7 +755,7 @@ fn published_task_wait_resumes_parent_and_child_without_respawning(graceful: boo
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         tmp.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -840,7 +840,7 @@ register({{
     assert!(contains(&parent, TASK_PARENT));
     parent
         .reply
-        .send(common::canned_tool_use(
+        .send(support::canned_tool_use(
             TASK_SPAWN,
             json!({
                 "description": "disk restart child",
@@ -872,7 +872,7 @@ register({{
             _ => None,
         })
         .unwrap();
-    let mut wait = common::canned_tool_use(TASK_WAIT, task.clone());
+    let mut wait = support::canned_tool_use(TASK_WAIT, task.clone());
     for block in &mut wait.message.content {
         if let ContentBlock::ToolUse { id, .. } = block {
             *id = TASK_WAIT.into();
@@ -978,7 +978,7 @@ register({{
     assert!(!contains(&resumed_child, CANCEL_MARKER));
     resumed_child
         .reply
-        .send(common::canned_reply(REPLY))
+        .send(support::canned_reply(REPLY))
         .unwrap();
     let resumed_parent = restored_request(&host, &requests, "task parent after resumed task_wait");
     assert!(contains(&resumed_parent, TASK_PARENT));
@@ -1048,7 +1048,7 @@ register({{
     assert_eq!(result["result"]["text"], REPLY);
     resumed_parent
         .reply
-        .send(common::canned_reply(REPLY))
+        .send(support::canned_reply(REPLY))
         .unwrap();
     command(&host, "wait_parent");
     command(&host, "publish");
@@ -1122,7 +1122,7 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
     let mut session = TestSession::new(
-        &common::default_model().spec(),
+        &support::default_model().spec(),
         tmp.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -1164,7 +1164,7 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
     assert_eq!(submit(JOINED).turn_id(), turn);
     assert!(!contains(&parked, JOINED));
     let parked = if consumed {
-        parked.reply.send(common::canned_reply(REPLY)).unwrap();
+        parked.reply.send(support::canned_reply(REPLY)).unwrap();
         let request = request(&requests, "request with drained input");
         assert!(contains(&request, JOINED));
         request
@@ -1187,7 +1187,7 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
             .count(),
         1
     );
-    request.reply.send(common::canned_reply(REPLY)).unwrap();
+    request.reply.send(support::canned_reply(REPLY)).unwrap();
     let ticket = host
         .manager
         .actor(child)
@@ -1211,7 +1211,7 @@ const OVERSIZED_CHARS: usize = 700_000;
 
 fn open_checkpoint_host(tmp: &std::path::Path) -> (RestartHost, flume::Receiver<Request>, AgentId) {
     let state = StateDir::from_path(tmp.into());
-    let mut session = TestSession::new(&common::default_model().spec(), tmp.to_str().unwrap());
+    let mut session = TestSession::new(&support::default_model().spec(), tmp.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(
@@ -1307,7 +1307,7 @@ fn has_terminal(journal: &[u8], turn: TurnId) -> bool {
 fn measured_context_survives_failed_compaction_and_resume() {
     let tmp = tempfile::tempdir().unwrap();
     let (host, requests, child) = open_checkpoint_host(tmp.path());
-    let mut reply = common::canned_reply(REPLY);
+    let mut reply = support::canned_reply(REPLY);
     reply.usage.input = MEASURED_CONTEXT;
     let outcome = measured_turn(&host, &requests, child, reply);
     assert!(matches!(
@@ -1363,7 +1363,7 @@ fn measured_context_survives_failed_compaction_and_resume() {
         .collect();
     assert_eq!(sent, order);
     assert!(!contains(&next, REPLY) && !contains(&next, MEASURED_PROMPT));
-    next.reply.send(common::canned_reply(REPLY)).unwrap();
+    next.reply.send(support::canned_reply(REPLY)).unwrap();
     finish_command(finished, "send_ok");
     assert!(requests.is_empty());
 }
@@ -1390,7 +1390,7 @@ fn crash_before_settlement_compacts_before_first_request() {
     let oversized = format!("{OVERSIZED_MARKER} {}", "x".repeat(OVERSIZED_CHARS));
     request(&requests, "turn before crash")
         .reply
-        .send(common::canned_reply(&oversized))
+        .send(support::canned_reply(&oversized))
         .unwrap();
     retired.recv_timeout(RESTORED_REQUEST_TIMEOUT).unwrap();
     let published = host.capture_journal(tmp.path());
@@ -1406,7 +1406,7 @@ fn crash_before_settlement_compacts_before_first_request() {
     let resumed = restored_request(&host, &requests, "first request after crash");
     assert!(contains(&resumed, RESTART_CHECKPOINT));
     assert!(!contains(&resumed, OVERSIZED_MARKER));
-    resumed.reply.send(common::canned_reply(REPLY)).unwrap();
+    resumed.reply.send(support::canned_reply(REPLY)).unwrap();
     let restored = host
         .manager
         .actor(child)

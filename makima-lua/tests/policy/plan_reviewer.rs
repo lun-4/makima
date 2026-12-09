@@ -15,10 +15,10 @@ use makima_agent::{AgentLimits, AgentMode};
 use makima_lua::PluginHost;
 use serde_json::{Value, json};
 
-mod common;
-use common::{CannedProvider, canned_reply, ctx_with_provider, exec_tool, tool_names};
+use crate::support;
+use crate::support::{CannedProvider, canned_reply, ctx_with_provider, exec_tool, tool_names};
 
-const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
+const TASK_PLUGIN_SRC: &str = include_str!("../../../plugins/task/init.lua");
 const PLAN_REVIEWER_ONLY_ERR: &str = "plan_reviewer is only available in plan mode";
 const TASK_SPAWN_TOOL: &str = "task_spawn";
 const TASK_WAIT_TOOL: &str = "task_wait";
@@ -86,8 +86,8 @@ fn load_reviewer_host(real_tools: bool) -> (Arc<ToolRegistry>, PluginHost) {
 
 fn bind_root(host: &PluginHost, reg: &ToolRegistry, ctx: &mut ToolContext, mode: AgentMode) {
     ctx.mode = mode;
-    let config = common::effective_config(ctx);
-    common::bind_parked_root(host, reg, ctx, config, AgentLimits::default());
+    let config = support::effective_config(ctx);
+    support::bind_parked_root(host, reg, ctx, config, AgentLimits::default());
 }
 
 fn reviewer_input(description: &str) -> Value {
@@ -165,7 +165,7 @@ fn plan_reviewer_is_read_only_even_when_asked_to_write() {
         ctx.mcp.as_ref(),
     ));
     bind_root(&host, &reg, &mut ctx, AgentMode::Plan("/plan.md".into()));
-    let parent = common::with_request_tools(&reg, &ctx);
+    let parent = support::with_request_tools(&reg, &ctx);
     assert!(
         makima_agent::agent::tool_dispatch::callable(&parent)
             .iter()
