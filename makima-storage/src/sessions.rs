@@ -1713,17 +1713,38 @@ impl ScannedHeader {
 type ScanCache = HashMap<String, ScanCacheEntry>;
 
 fn load_scan_cache(dir: &Path) -> (ScanCache, bool) {
-    let Some(data) = fs::read(dir.join(SCAN_CACHE_FILE)).ok() else {
-        return (ScanCache::new(), false);
+    let path = dir.join(SCAN_CACHE_FILE);
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (ScanCache::new(), false);
+        }
+        Err(error) => {
+            warn!(path = %path.display(), %error, "session scan cache unreadable, rebuilding");
+            return (ScanCache::new(), true);
+        }
     };
     match serde_json::from_slice::<ScanCacheFile>(&data) {
         Ok(cache) if cache.version == SCAN_CACHE_VERSION => (cache.entries, false),
-        _ => (ScanCache::new(), true),
+        Ok(_) => (ScanCache::new(), true),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "session scan cache corrupt, rebuilding");
+            (ScanCache::new(), true)
+        }
     }
 }
 
+/// `None` for a file that is gone by the time it is looked at.
 fn file_signature(path: &Path) -> Option<(u64, u64)> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                warn!(path = %path.display(), %error, "session file metadata unreadable, skipping");
+            }
+            return None;
+        }
+    };
     let mtime_ms = meta
         .modified()
         .ok()
@@ -1785,10 +1806,23 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
 }
 
 fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
+    let unreadable = |error: io::Error| {
+        if error.kind() != io::ErrorKind::NotFound {
+            warn!(path = %path.display(), %error, "session file unreadable, skipping");
+        }
+    };
+    let mut reader = match File::open(path) {
+        Ok(file) => BufReader::new(file),
+        Err(error) => {
+            unreadable(error);
+            return None;
+        }
+    };
     let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line).ok()?;
+    if let Err(error) = reader.read_until(b'\n', &mut line) {
+        unreadable(error);
+        return None;
+    }
     let header: JsonlHeader = serde_json::from_slice(line.trim_ascii_end()).ok()?;
     if !matches!(header.v, LEGACY_LOG_FORMAT_VERSION | LOG_FORMAT_VERSION)
         || !header.features.is_empty()
@@ -1812,7 +1846,10 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
             // A partial read would cache a wrong count and a stale title, so
             // an unreadable file fails the scan: the session is left unlisted
             // rather than appearing with a bogus count.
-            Err(_) => return None,
+            Err(error) => {
+                unreadable(error);
+                return None;
+            }
         }
         if !line.ends_with(b"\n") {
             break;

@@ -756,20 +756,13 @@ impl SdkSession {
         let prepared = SdkRuntime::prepare(self, Some(seed))
             .await
             .map_err(sdk_command_error)?;
-        if active_work() {
-            let _ = prepared.close().await;
-            return Err(sdk_command_error(WORK_ACTIVE));
-        }
-        old.handle.manager.wait_settled().await;
-        if let Err(error) = old.handle.drain().await {
-            let _ = prepared.close().await;
-            return Err(sdk_command_error(error));
-        }
-        if let Err(error) = pinned.validate() {
-            let _ = prepared.close().await;
-            return Err(sdk_command_error(error));
-        }
-        let published = (|| -> Result<(), CommandError> {
+        let switched = async {
+            if active_work() {
+                return Err(sdk_command_error(WORK_ACTIVE));
+            }
+            old.handle.manager.wait_settled().await;
+            old.handle.drain().await.map_err(sdk_command_error)?;
+            pinned.validate().map_err(sdk_command_error)?;
             let mut current = self.current.lock_unpoisoned();
             prepared
                 .writer
@@ -784,9 +777,12 @@ impl SdkSession {
             *current = Some(Arc::clone(&prepared));
             prepared.activate(self);
             Ok(())
-        })();
-        if let Err(error) = published {
-            let _ = prepared.close().await;
+        }
+        .await;
+        if let Err(error) = switched {
+            if let Err(close) = prepared.close().await {
+                warn!(error = %close, "failed to close the unused reset runtime");
+            }
             return Err(error);
         }
         self.params.lua_handle.fire_autocmd(
@@ -938,7 +934,9 @@ pub fn run(params: HeadlessParams) -> Result<()> {
     smol::block_on(runtime.close())?;
     drop(runtime);
     drop(session);
-    let _ = writer_thread.join();
+    if writer_thread.join().is_err() {
+        warn!("SDK stdout writer panicked");
+    }
     input_result.and(dispatched).and(finished)
 }
 

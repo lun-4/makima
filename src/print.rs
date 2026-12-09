@@ -45,6 +45,7 @@ use makima_storage::id::{MakimaId, SessionRef};
 use makima_storage::sessions::{SessionMeta, read_prefs};
 use serde::Serialize;
 use serde_json::Value;
+use tracing::warn;
 
 use crate::cli::Cli;
 use crate::command_attachments;
@@ -370,7 +371,9 @@ fn with_print_session<T>(
             futures_lite::future::zip(
                 manager.suspend(deadline.saturating_duration_since(Instant::now())),
                 async {
-                    let _ = closing.close().await;
+                    if let Err(error) = closing.close().await {
+                        warn!(%error, "print session coordinator close failed");
+                    }
                 },
             )
             .await;
@@ -380,7 +383,9 @@ fn with_print_session<T>(
             Err(panic) => resume_unwind(panic),
         },
     );
-    let _ = smol::block_on(coordinator.close());
+    if let Err(error) = smol::block_on(coordinator.close()) {
+        warn!(%error, "print session coordinator close failed");
+    }
     settled
 }
 
