@@ -1,4 +1,11 @@
+use super::command::register_command_from_lua;
+use super::reply::{
+    LUA_FORMAT_MARKDOWN, LUA_FORMAT_PLAIN, OUTPUT_PREVIEW_HEAD_TAIL, coerce_tool_result,
+    extract_format,
+};
 use super::*;
+use crate::api::util::command::CommandHandlerMap;
+use makima_agent::tools::offload::PreviewShape;
 
 #[test_case::test_case(false; "request_disconnected")]
 #[test_case::test_case(true; "reply_disconnected")]
