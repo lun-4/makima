@@ -45,7 +45,13 @@ use smol::future::poll_once;
 use tempfile::TempDir;
 use test_case::test_case;
 
+use super::content::UNSUPPORTED_CONTENT_BLOCK;
+use super::mcp_servers::injected_servers;
 use super::*;
+use makima_agent::mcp::config::RawTransport;
+use makima_agent::session::SessionEventPump;
+use makima_agent::types::AgentEvent;
+use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
 
 const QUESTION_TOOL: &str = "acp_ask_probe";
 const SEEDED_QUESTION: &str = "question before compaction";

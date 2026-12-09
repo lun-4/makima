@@ -3,6 +3,7 @@ use makima_lua::orchestration::AgentOrchestration;
 use makima_storage::id::MakimaId;
 
 use super::*;
+use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
@@ -15,6 +16,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentError, AgentId, AgentRef, ModeDef, ModeRegistry, PreparedModel};
 use makima_commands::{CommandError, CommandFuture, TargetCapabilities, TargetCapability};
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
+use makima_providers::StopReason;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};

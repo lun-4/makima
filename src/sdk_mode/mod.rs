@@ -48,7 +48,7 @@ use makima_agent::session_writer::SessionWriter;
 use makima_agent::turn_result::{TurnResult, add_event_cost};
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId,
-    PermissionsConfig, ToolOutput, TurnId, TurnOutcome,
+    PermissionsConfig, ToolOutput, TurnId,
 };
 #[cfg(test)]
 use makima_agent::{command::SessionCommandHost, headless::InteractiveHandle, session_defaults};
@@ -66,7 +66,7 @@ use makima_lua::orchestration::{
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
-use makima_providers::{ImageSource, Message, ProviderRegistry, StopReason, Timeouts, TokenUsage};
+use makima_providers::{ImageSource, Message, ProviderRegistry, Timeouts, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::conversation::{ConversationRelation, ConversationState};
 use makima_storage::id::{MakimaId, SessionRef};
