@@ -95,7 +95,7 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
         .unwrap()
         .actor()
         .unwrap();
-        assert!(!Arc::ptr_eq(&original.identity(), &replacement.identity()));
+        assert_ne!(original.identity(), replacement.identity());
         assert!(pinned.validate().is_err());
         let before = replacement.config_snapshot().unwrap();
         let history = replacement.committed_history();

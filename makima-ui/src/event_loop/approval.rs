@@ -169,7 +169,7 @@ impl SessionRuntime {
         let permissions = self.app.permissions.snapshot();
         if self.session_lock.is_none()
             || source.agent_id != prepared.target.id()
-            || !Arc::ptr_eq(&source.config.identity, &prepared.source.config.identity)
+            || source.config.identity != prepared.source.config.identity
             || source.config.generation != prepared.source.config.generation
             || !Arc::ptr_eq(&source.config.config, &prepared.source.config.config)
             || !self.app.plan_approval_matches(

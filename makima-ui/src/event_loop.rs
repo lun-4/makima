@@ -645,7 +645,7 @@ impl<'t> EventLoop<'t> {
                 result,
             } => {
                 if let Some(idx) = self.position(session).filter(|idx| {
-                    Arc::ptr_eq(&runtime, &self.sessions[*idx].handles.identity())
+                    self.sessions[*idx].handles.identity() == runtime
                         && self.sessions[*idx]
                             .pending_approval
                             .as_ref()
@@ -698,9 +698,9 @@ impl<'t> EventLoop<'t> {
                 kind,
                 result,
             } => {
-                let current = self.position(session).is_some_and(|idx| {
-                    Arc::ptr_eq(&runtime, &self.sessions[idx].handles.identity())
-                });
+                let current = self
+                    .position(session)
+                    .is_some_and(|idx| self.sessions[idx].handles.identity() == runtime);
                 if current {
                     self.handle_session_op(session, kind, result);
                 }

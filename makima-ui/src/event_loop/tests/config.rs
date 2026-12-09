@@ -196,7 +196,7 @@ fn child_config_adapter_rejects_closed_or_replaced_incarnation(
             }))
             .unwrap();
             assert_ne!(child.incarnation().unwrap(), incarnation);
-            assert!(!Arc::ptr_eq(&child.actor().unwrap().identity(), &identity));
+            assert_ne!(child.actor().unwrap().identity(), identity);
         } else {
             child.close_subtree().unwrap();
         }
@@ -882,10 +882,7 @@ fn retired_runtime_completion_and_projection_are_ignored() {
             );
             let final_config = replacement_actor.config_snapshot().unwrap();
             assert_eq!(final_config.generation, initial_config.generation);
-            assert!(Arc::ptr_eq(
-                &final_config.identity,
-                &initial_config.identity
-            ));
+            assert_eq!(final_config.identity, initial_config.identity);
             assert!(Arc::ptr_eq(&final_config.config, &initial_config.config));
             release_runtime(old);
         })

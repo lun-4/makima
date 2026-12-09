@@ -677,8 +677,7 @@ async fn complete_child(manager: &AgentManagerHandle, child: AgentId, turn: Turn
             resident.initialize = Some(Box::new(|input| {
                 Box::pin(async move {
                     input
-                        .actor
-                        .configure_restored_parent_delivery(true)
+                        .configure_parent_delivery(true)
                         .map_err(|error| ReactivationError::Initialization(error.to_string()))
                 })
             }));

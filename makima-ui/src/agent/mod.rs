@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
-use makima_agent::actor::ActorEvent;
+use makima_agent::actor::{ActorEvent, ActorIdentity};
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::{SessionHandle, SessionSubscription};
 use makima_agent::tools::{ToolContext, offload::OffloadStore};
@@ -303,7 +303,7 @@ impl RuntimeChannels {
         (self.session.manager.clone(), self.session.root().id())
     }
 
-    pub(crate) fn identity(&self) -> Arc<()> {
+    pub(crate) fn identity(&self) -> ActorIdentity {
         self.session
             .root()
             .actor()

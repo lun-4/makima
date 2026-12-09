@@ -64,7 +64,7 @@ impl ActorIdleGuard {
         Ok(ActorSourceSnapshot {
             agent_id: self.actor.agent_id(),
             config: ConfigCommit {
-                identity: Arc::clone(&self.actor.inner.identity),
+                identity: self.actor.inner.identity.clone(),
                 generation: state.policy_generation,
                 config,
             },

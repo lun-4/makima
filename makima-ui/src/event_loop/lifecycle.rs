@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use color_eyre::Result;
 
+use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::end_conversation_detached;
 use makima_agent::session::recovery::OpenModel;
@@ -459,10 +460,10 @@ impl EventLoop<'_> {
         }
     }
 
-    pub(super) fn runtime_position(&self, runtime: &Arc<()>) -> Option<usize> {
+    pub(super) fn runtime_position(&self, runtime: &ActorIdentity) -> Option<usize> {
         self.sessions
             .iter()
-            .position(|session| Arc::ptr_eq(runtime, &session.handles.identity()))
+            .position(|session| session.handles.identity() == *runtime)
     }
 
     pub(super) fn replace_prepared_runtime(

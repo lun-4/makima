@@ -1425,7 +1425,10 @@ fn text_attempt_retry_and_reconcile_returns_last_response(streamed: bool) {
     const FAILED: &str = "failed";
     const FINAL: &str = "final";
     const LATE: &str = "late";
-    let ticket = super::TurnTicket::new(crate::TurnId::generate(), Arc::new(()));
+    let ticket = super::TurnTicket::new(
+        crate::TurnId::generate(),
+        crate::actor::ActorIdentity::default(),
+    );
     let output = ticket.output();
     output.append_text(PRIOR);
     output.begin_text_attempt();
@@ -1773,7 +1776,10 @@ fn terminal_runner_exits_without_requiring_another_wake() {
 #[test_case::test_case(false; "queued_cancel_zero")]
 #[test_case::test_case(true; "started_duration_frozen")]
 fn ticket_duration_is_measured_once_at_settlement(started: bool) {
-    let ticket = super::TurnTicket::new(crate::TurnId::generate(), Arc::new(()));
+    let ticket = super::TurnTicket::new(
+        crate::TurnId::generate(),
+        crate::actor::ActorIdentity::default(),
+    );
     if started {
         ticket.mark_started();
     }
@@ -2038,7 +2044,10 @@ fn default_transcript_ignores_cancelled_queued_turn() {
 fn failed_turn_keeps_partial_last_assistant_message() {
     const NARRATION: &str = "earlier narration";
     const PARTIAL: &str = "partial final answer";
-    let ticket = super::TurnTicket::new(crate::TurnId::generate(), Arc::new(()));
+    let ticket = super::TurnTicket::new(
+        crate::TurnId::generate(),
+        crate::actor::ActorIdentity::default(),
+    );
     let output = ticket.output();
     output.reconcile_text_attempt(NARRATION);
     output.begin_text_attempt();

@@ -1598,7 +1598,7 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
             );
         }
         assert!(event_rx.is_empty());
-        assert!(Arc::ptr_eq(&identity, &actor.identity()));
+        assert_eq!(identity, actor.identity());
         let reused = actor
             .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
             .unwrap();
@@ -1696,7 +1696,7 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
             );
         }
         assert!(entered_rx.is_empty());
-        assert!(Arc::ptr_eq(&identity, &actor.identity()));
+        assert_eq!(identity, actor.identity());
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
@@ -2916,7 +2916,7 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
         let source = guard.source_snapshot().unwrap();
         assert_eq!(source.agent_id, root.id());
         let config = actor.config_snapshot().unwrap();
-        assert!(Arc::ptr_eq(&source.config.identity, &config.identity));
+        assert_eq!(source.config.identity, config.identity);
         assert!(Arc::ptr_eq(&source.config.config, &config.config));
         assert_eq!(source.config.generation, config.generation);
         assert_eq!(source.config.config.settings.model.spec(), MODEL);
@@ -5824,13 +5824,13 @@ fn completed_children_preserve_early_open_actor(task_count: usize, retained_quot
         }
         let (early, identity) = &children[0];
         let actor = early.actor().unwrap();
-        assert!(Arc::ptr_eq(identity, &actor.identity()));
+        assert_eq!(*identity, actor.identity());
         let ticket = actor
             .submit(input(), None, String::new(), SubmitWhen::Queue.into())
             .unwrap();
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         graph_quiescence_barrier(&[actor]).await.unwrap();
-        assert!(Arc::ptr_eq(identity, &early.actor().unwrap().identity()));
+        assert_eq!(*identity, early.actor().unwrap().identity());
         assert_eq!(manager.snapshot().len(), task_count + 1);
         assert_eq!(manager.active_agent_count(), 1);
         assert_eq!(manager.active_child_count(root.id()), 0);

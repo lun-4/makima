@@ -3830,7 +3830,8 @@ mod tests {
                 drop(rx);
                 None
             };
-            let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+            let ticket =
+                crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
             agent.event_tx = agent.event_tx.with_output(ticket.output());
             agent.timeouts.retry.base_delay = std::time::Duration::ZERO;
             agent.timeouts.retry.max_delay = std::time::Duration::ZERO;

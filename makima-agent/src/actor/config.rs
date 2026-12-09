@@ -10,7 +10,7 @@ use makima_storage::session_state::{StoredAgentConfig, StoredModeCeiling};
 
 use crate::{AgentMode, ModeDef, RunSettings};
 
-use super::{ActorError, AgentContextSnapshot, EffectiveAgentConfig};
+use super::{ActorError, ActorIdentity, AgentContextSnapshot, EffectiveAgentConfig};
 
 impl EffectiveAgentConfig {
     pub fn from_stored(
@@ -163,7 +163,7 @@ pub enum ConfigChange {
 
 #[derive(Clone)]
 pub struct ConfigCommit {
-    pub identity: Arc<()>,
+    pub identity: ActorIdentity,
     pub generation: u64,
     pub config: Arc<EffectiveAgentConfig>,
 }

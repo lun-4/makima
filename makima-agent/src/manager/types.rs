@@ -14,9 +14,9 @@ use crate::actor::{
 use crate::agent::compaction::CompactionOutcome;
 use crate::state::StateAccess;
 use crate::{
-    ActorBackend, ActorSnapshot, AgentActorHandle, AgentId, AgentInput, CallScope, EventSender,
-    HistorySnapshot, ReasonedCancelTrigger, RunLedger, SharedMessages, TurnId, TurnOutcome,
-    TurnTicket,
+    ActorBackend, ActorError, ActorSnapshot, AgentActorHandle, AgentId, AgentInput, CallScope,
+    EventSender, HistorySnapshot, ReasonedCancelTrigger, RunLedger, SharedMessages, TurnId,
+    TurnOutcome, TurnTicket,
 };
 
 use super::{ReactivationError, SubmitError, TemporaryUsage, WakeError};
@@ -143,6 +143,12 @@ pub struct ResidentInitialization {
 }
 
 impl ResidentInitialization {
+    /// Sets the restored child's result routing; see
+    /// [`AgentActorHandle::configure_parent_delivery`] for a fresh one.
+    pub fn configure_parent_delivery(&self, auto_deliver: bool) -> Result<(), ActorError> {
+        self.actor.configure_restored_parent_delivery(auto_deliver)
+    }
+
     /// Owns durable initialization and activation completion even if its waiter is dropped.
     /// Complete fallible host registration first. `work` must not invalidate the actor;
     /// its publication must remain bound to the caller's cancellation authority.

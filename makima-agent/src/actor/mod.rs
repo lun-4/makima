@@ -53,9 +53,9 @@ mod compaction;
 use state::ActorOperation;
 pub(crate) use state::ActorState;
 pub use types::{
-    ActorBackend, ActorLifecycle, ActorSnapshot, ActorStatus, AdmissionPreparation, BackendResult,
-    CompletionPolicy, ControlWork, EffectiveAgentConfig, PreparedReadiness, TerminalCheckpoint,
-    TerminalCheckpointSnapshot, TurnAdmission, TurnContext, WorkKind,
+    ActorBackend, ActorIdentity, ActorLifecycle, ActorSnapshot, ActorStatus, AdmissionPreparation,
+    BackendResult, CompletionPolicy, ControlWork, EffectiveAgentConfig, PreparedReadiness,
+    TerminalCheckpoint, TerminalCheckpointSnapshot, TurnAdmission, TurnContext, WorkKind,
 };
 mod state;
 pub(crate) use cut::{ActiveCancel, ActorCloseCut};
@@ -268,7 +268,7 @@ impl ActorWork {
 /// The mutable half of an actor, shared with every clone of the handle.
 pub(crate) struct ActorInner {
     pub(crate) agent_id: AgentId,
-    pub(crate) identity: Arc<()>,
+    pub(crate) identity: ActorIdentity,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) hooks: ActorTestHooks,
     pub(crate) state: Mutex<ActorState>,
@@ -1386,7 +1386,7 @@ impl AgentActorHandle {
         });
         let inner = Arc::new(ActorInner {
             agent_id,
-            identity: Arc::new(()),
+            identity: ActorIdentity::default(),
             #[cfg(any(test, feature = "test-util"))]
             hooks: ActorTestHooks::default(),
             state: Mutex::new(ActorState::idle(initial_config)),
@@ -1447,7 +1447,7 @@ impl AgentActorHandle {
                     let run_id = state.reserve_presentation(0);
                     state.push_compact(run_id, instructions, journal_id);
                 }
-                let ticket = TurnTicket::new(turn_id, Arc::clone(&inner.identity))
+                let ticket = TurnTicket::new(turn_id, inner.identity.clone())
                     .with_provenance(admission.provenance);
                 state.turn_work.insert(turn_id, admission.work);
                 state.next_operation_id = state.next_operation_id.wrapping_add(1);
@@ -1538,7 +1538,7 @@ impl AgentActorHandle {
                 outcomes.insert(turn, result.outcome.clone());
                 tickets.insert(
                     turn,
-                    TurnTicket::from_result_for_actor(result, Arc::clone(&inner.identity)),
+                    TurnTicket::from_result_for_actor(result, inner.identity.clone()),
                 );
                 *inner.latest_admitted.lock_unpoisoned() = Some(turn);
                 inner.coverage.lock_unpoisoned().insert(turn, None);
@@ -1607,7 +1607,12 @@ impl AgentActorHandle {
         (handle, task)
     }
 
-    pub fn configure_restored_parent_delivery(&self, auto_deliver: bool) -> Result<(), ActorError> {
+    /// Sets child-result routing on a restored actor that may already hold
+    /// restored work, while it is still its agent's current activation.
+    pub(crate) fn configure_restored_parent_delivery(
+        &self,
+        auto_deliver: bool,
+    ) -> Result<(), ActorError> {
         let managed = self
             .inner
             .managed_admission
@@ -2015,8 +2020,8 @@ impl AgentActorHandle {
         Ok(state.presentation)
     }
 
-    pub fn identity(&self) -> Arc<()> {
-        Arc::clone(&self.inner.identity)
+    pub fn identity(&self) -> ActorIdentity {
+        self.inner.identity.clone()
     }
 
     /// Tags every later event with this actor's id for a whole-graph
@@ -2102,7 +2107,7 @@ impl AgentActorHandle {
     }
 
     pub(crate) fn same_actor(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner.identity, &other.inner.identity)
+        self.inner.identity == other.inner.identity
     }
 
     pub(crate) fn owns_ticket(&self, ticket: &TurnTicket) -> bool {
@@ -2322,7 +2327,7 @@ impl AgentActorHandle {
             }
             let work = self.inner.reserve_turn_work(&state)?;
             let turn_id = TurnId::generate();
-            let ticket = TurnTicket::new(turn_id, Arc::clone(&self.inner.identity))
+            let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
                 .with_provenance(options.provenance);
             let reason = state.cancelled_correlations.get(&correlation).copied();
             let bytes =
@@ -2401,7 +2406,7 @@ impl AgentActorHandle {
         }
         let work = self.inner.reserve_turn_work(&state)?;
         let turn_id = TurnId::generate();
-        let ticket = TurnTicket::new(turn_id, Arc::clone(&self.inner.identity))
+        let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
             .with_provenance(options.provenance);
         let reason = state.cancelled_correlations.get(&correlation).copied();
         let bytes =
@@ -2481,7 +2486,7 @@ impl AgentActorHandle {
     pub fn config_snapshot(&self) -> Option<ConfigCommit> {
         let state = self.inner.state.lock_unpoisoned();
         state.policy.clone().map(|config| ConfigCommit {
-            identity: Arc::clone(&self.inner.identity),
+            identity: self.inner.identity.clone(),
             generation: state.policy_generation,
             config,
         })
@@ -2516,7 +2521,7 @@ impl AgentActorHandle {
         state.config_followers.retain_mut(|follow| follow(&config));
         let generation = state.policy_generation;
         state.emit(ActorEvent::Config(ConfigCommit {
-            identity: Arc::clone(&self.inner.identity),
+            identity: self.inner.identity.clone(),
             generation,
             config,
         }));

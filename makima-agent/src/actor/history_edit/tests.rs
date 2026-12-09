@@ -793,7 +793,7 @@ fn prepared_commit_preserves_identity(clear: bool, empty: bool) {
             &held.source_snapshot().unwrap().config.config
         ));
         drop(held);
-        assert!(Arc::ptr_eq(&original.identity, &commit.config.identity));
+        assert_eq!(original.identity, commit.config.identity);
         assert_eq!(original.generation, commit.config.generation);
         assert_eq!(change.is_some(), clear);
         if let Some(change) = change {
@@ -1115,7 +1115,7 @@ fn cancellable_prepared_commit_observes_publication(
                         snapshot.commit.generation,
                         initial.generation.wrapping_add(1)
                     );
-                    assert!(Arc::ptr_eq(&snapshot.commit.identity, &initial.identity));
+                    assert_eq!(snapshot.commit.identity, initial.identity);
                     assert!(snapshot.commit.config.fast);
                     *published_commit.lock().unwrap() = Some(snapshot.commit);
                     if claimed {

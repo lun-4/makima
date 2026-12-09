@@ -1766,7 +1766,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
                 && !requests.is_empty()
         });
         let runtime = &event_loop.sessions[index];
-        assert!(!Arc::ptr_eq(&identity, &runtime.handles.identity()));
+        assert_ne!(identity, runtime.handles.identity());
         assert!(!Arc::ptr_eq(&permissions, &runtime.app.permissions));
         assert_ne!(runtime.app.command_target.id(), command_target);
         assert_eq!(runtime.app.root_mode(), Mode::Build);
@@ -1836,10 +1836,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
             Some(makima_agent::TurnOutcome::Cancelled { turn_id, .. }) if turn_id == turn
         ));
         assert_eq!(event_loop.sessions[index].id(), id);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &event_loop.sessions[index].handles.identity()
-        ));
+        assert_eq!(identity, event_loop.sessions[index].handles.identity());
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Build);
         assert_eq!(
             event_loop.sessions[index].app.root_config().model.spec(),

@@ -1128,7 +1128,7 @@ fn recovery_publication_failure_does_not_expose_runtime(replace: bool) {
         if let Some(current) = current.as_mut() {
             let identity = current.handles.identity();
             assert!(replace_and_activate(current, prepared, &harness.ctx().model_slot).is_err());
-            assert!(Arc::ptr_eq(&current.handles.identity(), &identity));
+            assert_eq!(current.handles.identity(), identity);
             assert!(matches!(
                 current.session_lock,
                 Some(SessionLockState::Held(_))
@@ -1273,7 +1273,7 @@ fn failed_same_session_initialization_keeps_current_runtime() {
         .expect("initialization must fail");
     observer.join().unwrap();
     assert!(error.contains(FAILURE), "{error}");
-    assert!(Arc::ptr_eq(&runtime.handles.identity(), &before));
+    assert_eq!(runtime.handles.identity(), before);
     assert!(!runtime.lock_lost);
     harness.persist_runtime(&mut runtime);
     release_runtime(runtime);

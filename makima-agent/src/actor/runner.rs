@@ -428,7 +428,7 @@ impl Runner {
                 turn_id,
                 provenance: admission.ticket.provenance().clone(),
                 config: admission.policy.as_ref().map(|config| super::ConfigCommit {
-                    identity: Arc::clone(&self.inner.identity),
+                    identity: self.inner.identity.clone(),
                     generation: admission.generation,
                     config: Arc::clone(config),
                 }),

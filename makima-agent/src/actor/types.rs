@@ -19,6 +19,19 @@ use crate::tools::offload::OffloadStore;
 use crate::types::{ActorWorkIdentity, AgentId, TurnFailure, TurnId, TurnOutcome};
 use crate::{AgentMode, HistorySnapshot, InterruptSource, ModeDef, RunSettings};
 
+/// Names one actor instance: an agent's replacement actor gets a new one, so
+/// tickets and commits from the old actor never match the new one.
+#[derive(Clone, Debug, Default)]
+pub struct ActorIdentity(Arc<()>);
+
+impl PartialEq for ActorIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ActorIdentity {}
+
 #[derive(Clone)]
 pub(crate) struct ManagedTurnAdmission {
     pub(crate) manager: std::sync::Weak<ManagerInner>,

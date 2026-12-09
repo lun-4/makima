@@ -394,7 +394,10 @@ mod tests {
         smol::block_on(async {
             const DELTAS: [&str; 3] = ["first", "second", "third"];
             const EXPECTED: &str = "firstsecondthird";
-            let ticket = crate::TurnTicket::new(crate::TurnId::generate(), std::sync::Arc::new(()));
+            let ticket = crate::TurnTicket::new(
+                crate::TurnId::generate(),
+                crate::actor::ActorIdentity::default(),
+            );
             let (event_tx, event_rx) = flume::bounded(1);
             if full {
                 event_tx
@@ -532,7 +535,10 @@ mod tests {
             const PRIOR: &str = "prior message";
             const EXPECTED: &str = "accepted response";
             let provider = CapturedProvider::default();
-            let ticket = crate::TurnTicket::new(crate::TurnId::generate(), std::sync::Arc::new(()));
+            let ticket = crate::TurnTicket::new(
+                crate::TurnId::generate(),
+                crate::actor::ActorIdentity::default(),
+            );
             let (tx, _rx) = flume::unbounded();
             let sender = EventSender::new(tx).with_output(ticket.output());
             sender

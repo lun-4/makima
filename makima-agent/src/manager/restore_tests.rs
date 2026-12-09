@@ -1493,8 +1493,8 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
         let first = first.await.unwrap();
         let sibling = sibling.await.unwrap();
         assert_eq!(calls, 1);
-        assert!(Arc::ptr_eq(&identity, &first.actor().unwrap().identity()));
-        assert!(Arc::ptr_eq(&identity, &sibling.actor().unwrap().identity()));
+        assert_eq!(identity, first.actor().unwrap().identity());
+        assert_eq!(identity, sibling.actor().unwrap().identity());
         assert_eq!(manager.incarnation(id).unwrap(), incarnation);
         let again = manager
             .ensure_resident_with(id, |_| async {
@@ -1502,7 +1502,7 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
             })
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&identity, &again.actor().unwrap().identity()));
+        assert_eq!(identity, again.actor().unwrap().identity());
         assert_eq!(manager.list().len(), records.len());
         assert_checkpoint(&journal, &before);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
@@ -1587,10 +1587,7 @@ fn cancelled_activation_releases_waiter_and_retries_with_new_incarnation(initial
             Err(ManagerError::StaleIncarnation(id))
         );
         assert!(manager.is_live(id));
-        assert!(Arc::ptr_eq(
-            &identity,
-            &manager.actor(id).unwrap().identity()
-        ));
+        assert_eq!(identity, manager.actor(id).unwrap().identity());
         assert_checkpoint(&journal, &before);
         let current = manager.incarnation(id).unwrap();
         manager.detach_incarnation(&current).unwrap();
@@ -1645,10 +1642,7 @@ fn initializer_failure_discards_hidden_actor_and_retries(close_actor: bool) {
             .ensure_resident_with(id, |_| async { Ok(resident()) })
             .await
             .unwrap();
-        assert!(!Arc::ptr_eq(
-            &failed_identity,
-            &agent.actor().unwrap().identity()
-        ));
+        assert_ne!(failed_identity, agent.actor().unwrap().identity());
         assert_checkpoint(&journal, &before);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
@@ -1800,10 +1794,7 @@ fn detached_activation_cannot_publish_or_roll_back_replacement(initialize: bool)
         assert_eq!(stale.await.unwrap_err(), ManagerError::StaleIncarnation(id));
         assert!(manager.is_live(id));
         assert_eq!(manager.incarnation(id).unwrap(), current);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &manager.actor(id).unwrap().identity()
-        ));
+        assert_eq!(identity, manager.actor(id).unwrap().identity());
         manager.validate_incarnation(&current).unwrap();
         assert_checkpoint(&journal, &before);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
@@ -2821,8 +2812,7 @@ fn restored_admission_continues_original_turn_without_duplicate_input(child: boo
                     initialize: Some(Box::new(|initialization| {
                         Box::pin(async move {
                             initialization
-                                .actor
-                                .configure_restored_parent_delivery(false)
+                                .configure_parent_delivery(false)
                                 .map_err(|error| {
                                     ReactivationError::Initialization(error.to_string())
                                 })
