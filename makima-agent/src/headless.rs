@@ -43,11 +43,11 @@ use crate::manager::{
 };
 use crate::permissions::{PermissionManager, PermissionSnapshot, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
+use crate::session::checkpoint::stored_agent_config;
+use crate::session::coordinator::{ModelPreparer, SessionCoordinatorHandle};
+use crate::session::options::SessionOptionError;
+use crate::session::writer::SessionWriter;
 use crate::session::{AnswerRouter, SessionEventPump};
-use crate::session_checkpoint::stored_agent_config;
-use crate::session_coordinator::{ModelPreparer, SessionCoordinatorHandle};
-use crate::session_options::SessionOptionError;
-use crate::session_writer::SessionWriter;
 use crate::template;
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{

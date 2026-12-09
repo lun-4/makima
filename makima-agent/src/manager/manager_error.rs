@@ -3,6 +3,16 @@ use thiserror::Error;
 use crate::{ActorError, AgentId, TurnId};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("tool attachments require a live TUI root")]
+pub(crate) struct ToolRootUnavailable;
+
+impl From<ToolRootUnavailable> for String {
+    fn from(error: ToolRootUnavailable) -> Self {
+        error.to_string()
+    }
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum WakeError {
     #[error("no reactivator is installed for dormant agent {0}")]
     ReactivatorUnavailable(AgentId),

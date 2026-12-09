@@ -40,7 +40,7 @@ use makima_agent::agent::tool_dispatch;
 use makima_agent::config_change::{ConfigChangeError, prepare_model, unresolved_model};
 use makima_agent::headless::default_model_preparer;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::session_coordinator::ModelPreparer;
+use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::template::env_vars_for;
 use makima_agent::tools::interpreter_bridge;
 use makima_agent::tools::registry::ToolRegistry;

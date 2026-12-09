@@ -6,8 +6,8 @@ use makima_agent::ModeId;
 use makima_agent::actor::{
     AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch, PreparedModel,
 };
-use makima_agent::session_checkpoint::stored_agent_config;
-use makima_agent::session_options::SessionOptionError;
+use makima_agent::session::checkpoint::stored_agent_config;
+use makima_agent::session::options::SessionOptionError;
 use makima_domain::{Effort, ModelSelection, ThinkingConfig};
 use makima_providers::model::FastSupport;
 use makima_providers::{RequestOptions, ThinkingSupport};

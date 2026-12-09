@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use makima_agent::session_coordinator::{
+use makima_agent::session::coordinator::{
     SessionCoordinatorError, SessionOptionCatalog, settable_builtin_definitions,
 };
-use makima_agent::session_options::{
+use makima_agent::session::options::{
     SessionOptionCategory, SessionOptionDefinition, SessionOptionError, SessionOptionOwner,
     SessionOptionState, SessionOptionValue,
 };
@@ -489,7 +489,7 @@ pub(crate) async fn unload(
 mod tests {
 
     use makima_agent::SessionMailbox;
-    use makima_agent::session_coordinator::{
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };

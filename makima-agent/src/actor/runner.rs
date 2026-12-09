@@ -20,11 +20,6 @@ use crate::types::{ActorWorkIdentity, TurnCancellationReason, TurnOutcome};
 use crate::{ActorBackend, ActorLifecycle, EventSender, History, InterruptSource};
 use makima_storage::id::MakimaId;
 
-#[cfg(test)]
-fn take_after_pop_hook(inner: &ActorInner) -> Option<(flume::Sender<()>, flume::Receiver<()>)> {
-    inner.after_pop.lock_unpoisoned().take()
-}
-
 const UNEXPECTED_COMPACT_RESULT: &str = "compaction backend returned no compaction result";
 
 /// One popped standalone compaction.
@@ -167,20 +162,19 @@ impl Runner {
             // Controls and compacts retire no turn, so they record their
             // settlement here once they finish; turns record theirs on retire.
             let settles = work.identity();
-            #[cfg(test)]
-            if let Some((popped, release)) = take_after_pop_hook(&self.inner) {
-                let _ = popped.send(());
-                let _ = release.recv_async().await;
-            }
+            #[cfg(any(test, feature = "test-util"))]
+            self.inner
+                .hooks
+                .checkpoints
+                .hit_async(super::ActorCheckpoint::AfterPop)
+                .await;
             let completion = self.process(work, cancellation_generation).await;
-            #[cfg(test)]
-            {
-                let hook = self.inner.after_work_execution.lock().unwrap().take();
-                if let Some((executed, release)) = hook {
-                    let _ = executed.send(());
-                    let _ = release.recv_async().await;
-                }
-            }
+            #[cfg(any(test, feature = "test-util"))]
+            self.inner
+                .hooks
+                .checkpoints
+                .hit_async(super::ActorCheckpoint::AfterWorkExecution)
+                .await;
             let mut state = self.inner.state.lock_unpoisoned();
             state.processing = None;
             if let Some(identity) = settles {
@@ -198,29 +192,7 @@ impl Runner {
             let mut state = self.inner.state.lock_unpoisoned();
             state.runner_busy = false;
             #[cfg(any(test, feature = "test-util"))]
-            {
-                let probe = super::ActorRuntimeProbe {
-                    operations: state.operations.len(),
-                    queued: if state.input_held {
-                        self.queue.unheld_len()
-                    } else {
-                        self.queue.len()
-                    },
-                    deliveries: if state.input_held {
-                        0
-                    } else {
-                        state.deliveries.len()
-                    },
-                    pending_publications: state.pending_publications,
-                    retained_results: state.retained_order.len(),
-                    processing: state.processing.is_some()
-                        || state.active.is_some()
-                        || state.preparing.is_some(),
-                };
-                for observer in self.inner.runtime_probes.lock_unpoisoned().drain(..) {
-                    let _ = observer.send(probe.clone());
-                }
-            }
+            self.inner.hooks.publish_probe(&state, &self.queue);
             state.lifecycle != ActorLifecycle::Open && state.pending_publications == 0
         };
         self.inner.drained.notify(usize::MAX);
@@ -370,7 +342,7 @@ impl Runner {
         }
 
         // A cancellation that landed between admission and this check (from a
-        // racing cancel_all) is a setup cancellation: synthesize one Cancelled
+        // racing cancel_existing) is a setup cancellation: synthesize one Cancelled
         // outcome and deliver it once.
         if plain.is_cancelled() {
             let reason = reasoned.reason().unwrap_or(TurnCancellationReason::User);

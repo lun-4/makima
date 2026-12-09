@@ -17,6 +17,7 @@ use makima_storage::sessions::SESSIONS_DIR;
 use smol::Task;
 use tracing::warn;
 
+use super::defaults;
 use crate::actor::{PreparedModel, PreparedTransactionSnapshot};
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
@@ -28,19 +29,18 @@ use crate::headless::{
 use crate::journal::{JournalChange, JournalCommit, SessionJournalSnapshot};
 use crate::mcp::McpHandle;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session_checkpoint::stored_agent_config;
-use crate::session_coordinator::{
+use crate::session::checkpoint::stored_agent_config;
+use crate::session::coordinator::{
     ConfigProjector, ModelPreparer, PreparedSessionCoordinator, SessionCheckpoint,
     SessionCoordinatorHandle, SessionCoordinatorParams, SessionOptionCatalog,
     builtin_option_definitions,
 };
-use crate::session_defaults;
-use crate::session_options::MODEL_OPTION_ID;
-use crate::session_recovery::{
+use crate::session::options::MODEL_OPTION_ID;
+use crate::session::recovery::{
     OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, continuation_notice,
     open_session, resolve_legacy_mode,
 };
-use crate::session_writer::{SessionWriter, StoredSession, WriterStatus};
+use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{FileWriteLocks, ToolContext};
 use crate::{
@@ -414,7 +414,7 @@ impl PreparedSession {
         }
         if let Some((storage, save_opening)) = preferences {
             let coordinator = session.coordinator.clone();
-            session_defaults::follow_root(
+            defaults::follow_root(
                 &storage,
                 &session.root.actor().map_err(compose)?,
                 move || coordinator.is_published(),
@@ -531,9 +531,9 @@ pub async fn prepare(
             .get(&Some(root))
             .is_some_and(|scope| scope.config.is_some());
         if permission_base.is_some() && !carries_config {
-            let defaults = session_defaults::resolve(
+            let defaults = defaults::resolve(
                 params.defaults,
-                &session_defaults::saved_prefs(storage),
+                &defaults::saved_prefs(storage),
                 &stored.meta,
                 stored.messages().is_empty(),
                 &params.model,
@@ -572,9 +572,9 @@ pub async fn prepare(
                 thinking: config.thinking,
             }
         } else {
-            session_defaults::resolve(
+            defaults::resolve(
                 params.defaults,
-                &session_defaults::saved_prefs(storage),
+                &defaults::saved_prefs(storage),
                 &stored.meta,
                 snapshot.messages.is_empty(),
                 &params.model,

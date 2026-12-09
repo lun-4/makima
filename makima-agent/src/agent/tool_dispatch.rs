@@ -1703,12 +1703,12 @@ mod tests {
     use crate::mcp::test_support::{stub_session, stub_session_with_result};
     use crate::mcp::tool_names;
     use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
-    use crate::session::{AnswerKey, AnswerRouter};
-    use crate::session_coordinator::{
+    use crate::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
-    use crate::session_writer::{Record, SessionWriter, StoredSession};
+    use crate::session::writer::{Record, SessionWriter, StoredSession};
+    use crate::session::{AnswerKey, AnswerRouter};
     use crate::template::Vars;
     use crate::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore};
     use crate::tools::registry::{ToolRegistry, ToolSource};

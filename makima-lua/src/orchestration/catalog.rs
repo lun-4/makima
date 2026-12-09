@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use makima_agent::actor::{ConfigChange, ConfigPatch, EffectiveAgentConfig};
-use makima_agent::session_coordinator::{SessionCoordinatorHandle, publication_claim};
+use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
 use makima_config::ModelPolicy;
 use makima_providers::provider::ModelBatch;
 use makima_providers::{Model, ProviderRegistry};

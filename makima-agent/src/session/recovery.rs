@@ -1,0 +1,847 @@
+use crate::{
+    AgentId, AgentMode, ModeId, ModeRegistry, ToolOutput,
+    agent::UNAVAILABLE_RESULT,
+    journal::{DeliveryInboxUsage, SessionJournal, SessionJournalSnapshot, restored_preview_bytes},
+    modes, plan_state,
+    session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle},
+    session::writer::{SessionWriter, WriterError},
+};
+use makima_config::ModelPolicy;
+use makima_providers::{
+    ContentBlock, Message, Model, ProviderRegistry, Role, TokenUsage, settle_session,
+};
+use makima_storage::{
+    StateDir, StorageError,
+    checkpoint::{CheckpointClaim, CheckpointError, CheckpointPublication},
+    conversation::{ConversationRelation, ConversationState},
+    id::MakimaId,
+    session_lock::{
+        self, ClaimedSessionLock, LockHeartbeat, OPEN_ELSEWHERE_MSG, ResumeBlock,
+        SessionPublicationGuard,
+    },
+    session_state::{
+        ParentLink, StateChange, StoredCancellationReason, StoredDelivery, StoredDeliveryOp,
+        StoredPayload, StoredStateRecord, StoredTurnFailure, StoredTurnFailureKind,
+        StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
+    },
+    sessions::{HistorySnapshot, SESSIONS_DIR, Session, SessionError, SessionRecord, next_epoch},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, io,
+    path::PathBuf,
+    sync::Arc,
+};
+
+pub(crate) const CONTINUATION_DISABLED: &str =
+    "continuation_disabled: MAKIMA_CONTINUE_ALL_AGENTS=0";
+const CONTINUE_ALL_AGENTS_ENV: &str = "MAKIMA_CONTINUE_ALL_AGENTS";
+const SEQUENCE_EXHAUSTED: &str = "session recovery exhausted the state sequence";
+const RECOVERY_CANCELLED: &str = "session recovery publication cancelled";
+const WRONG_WRITER: &str = "recovery writer belongs to another session";
+
+type StoredSession = Session<Message, TokenUsage, ToolOutput>;
+
+pub enum SessionSource {
+    Existing(MakimaId),
+    New(StoredSession),
+    ExistingOrNew(StoredSession),
+}
+
+pub struct OpenModel<'a> {
+    pub startup: &'a Model,
+    pub explicit: bool,
+    pub providers: &'a ProviderRegistry,
+    pub policy: &'a ModelPolicy,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OpenSessionError {
+    #[error("session {0}: {OPEN_ELSEWHERE_MSG}")]
+    Busy(MakimaId),
+    #[error("session {0} already exists")]
+    Exists(MakimaId),
+    #[error("session {0}: lock ownership was lost")]
+    LockLost(MakimaId),
+    #[error(transparent)]
+    ExistingBlocked(#[from] ResumeBlock),
+    #[error("{0}")]
+    Compose(String),
+    #[error(transparent)]
+    Coordinator(#[from] SessionCoordinatorError),
+    #[error(transparent)]
+    Load(#[from] SessionError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Lock(#[from] io::Error),
+    #[error(transparent)]
+    Writer(#[from] WriterError),
+    #[error(transparent)]
+    Recovery(#[from] CheckpointError),
+}
+
+pub struct SessionOpening {
+    pub session: StoredSession,
+    pub model: Model,
+    pub resumed: bool,
+    pub warning: Option<String>,
+    lease: ClaimedSessionLock,
+    directory: PathBuf,
+}
+
+pub fn open_session(
+    storage: &StateDir,
+    source: SessionSource,
+    model: OpenModel<'_>,
+    resume_cwd: Option<&str>,
+) -> Result<SessionOpening, OpenSessionError> {
+    let id = match &source {
+        SessionSource::Existing(id) => *id,
+        SessionSource::New(seed) | SessionSource::ExistingOrNew(seed) => seed.id,
+    };
+    let directory = storage.ensure_subdir(SESSIONS_DIR)?;
+    let lease = session_lock::claim(&directory, &id)?.ok_or(OpenSessionError::Busy(id))?;
+    let loaded = lease
+        .publication_guard()
+        .publish(|| StoredSession::load_from(id, &directory))?
+        .ok_or(OpenSessionError::LockLost(id))?;
+    let (mut session, resumed) = match (source, loaded) {
+        (SessionSource::New(_), Ok(_)) => return Err(OpenSessionError::Exists(id)),
+        (_, Ok(session)) => {
+            if let Some(cwd) = resume_cwd
+                && let Some(block) = session_lock::resume_block(&session.cwd, cwd, false)
+            {
+                return Err(block.into());
+            }
+            (session, true)
+        }
+        (
+            SessionSource::New(seed) | SessionSource::ExistingOrNew(seed),
+            Err(SessionError::Storage(StorageError::NotFound(_))),
+        ) => (seed, false),
+        (_, Err(error)) => return Err(error.into()),
+    };
+    let (selected, warning) = model.select(&session)?;
+    if resumed
+        && (session.token_usage != TokenUsage::default() || !session.usage_by_model().is_empty())
+    {
+        let view = session.latest_state()?;
+        let fast = view
+            .scopes
+            .get(&session.root_agent_id())
+            .and_then(|scope| scope.config.as_ref())
+            .map_or(session.meta.fast, |config| config.fast);
+        let tokens = session.token_usage;
+        settle_session(
+            &tokens,
+            session.usage_by_model_mut(),
+            &selected,
+            fast,
+            model.providers,
+        );
+    }
+    Ok(SessionOpening {
+        session,
+        model: selected,
+        resumed,
+        warning,
+        lease,
+        directory,
+    })
+}
+
+impl OpenModel<'_> {
+    pub fn select(&self, session: &StoredSession) -> Result<(Model, Option<String>), SessionError> {
+        let view = session.latest_state()?;
+        if self.explicit {
+            return Ok((self.startup.clone(), None));
+        }
+        let recorded = view
+            .scopes
+            .get(&session.root_agent_id())
+            .and_then(|scope| scope.config.as_ref())
+            .map_or(session.model.as_str(), |config| config.model.as_str());
+        if recorded == self.startup.spec() && self.policy.allows(recorded) {
+            return Ok((self.startup.clone(), None));
+        }
+        let reason = match self.providers.model(recorded) {
+            Ok(model) if self.policy.allows(&model.spec()) => return Ok((model, None)),
+            Ok(_) => "rejected by model policy".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        Ok((
+            self.startup.clone(),
+            Some(format!(
+                "failed to restore model {recorded}: {reason}; using {}",
+                self.startup.spec()
+            )),
+        ))
+    }
+}
+
+impl SessionOpening {
+    pub fn into_claimed(self) -> (StoredSession, ClaimedSessionLock) {
+        (self.session, self.lease)
+    }
+
+    pub async fn recover(
+        self,
+        storage: &StateDir,
+        modes: &ModeRegistry,
+    ) -> Result<(Arc<SessionWriter>, Arc<LockHeartbeat>, RecoveredSession), OpenSessionError> {
+        self.recover_with_continuation(storage, modes, continue_all_agents())
+            .await
+    }
+
+    pub(crate) async fn recover_with_continuation(
+        mut self,
+        storage: &StateDir,
+        modes: &ModeRegistry,
+        continue_turns: bool,
+    ) -> Result<(Arc<SessionWriter>, Arc<LockHeartbeat>, RecoveredSession), OpenSessionError> {
+        let id = self.session.id;
+        let root = self
+            .session
+            .root_agent_id()
+            .unwrap_or_else(AgentId::generate);
+        self.session.bind_root_id(root)?;
+        if self.resumed
+            && let Some(warning) = resolve_legacy_mode(&mut self.session, modes, storage)?
+        {
+            tracing::warn!(%warning, "legacy mode restoration fell back to read-only");
+        }
+        let writer = Arc::new(SessionWriter::open_leased(
+            &self.directory,
+            &self.session,
+            &mut self.lease,
+        )?);
+        let lock = Arc::new(LockHeartbeat::spawn(self.lease, move || {
+            if let Ok(coordinator) = SessionCoordinatorHandle::resolve(id) {
+                coordinator.retire();
+            }
+        }));
+        let candidate =
+            RecoveryCandidate::prepare_with_continuation(self.session.clone(), continue_turns)?;
+        let recovered = candidate
+            .publish(
+                &writer,
+                CheckpointPublication::default(),
+                Arc::new(|publication| {
+                    publication
+                        .try_publish()
+                        .then_some(())
+                        .ok_or_else(|| Arc::from(RECOVERY_CANCELLED))
+                }),
+            )
+            .await?;
+        Ok((writer, lock, recovered))
+    }
+}
+
+pub fn continuation_notice(count: usize) -> Option<String> {
+    (count != 0).then(|| {
+        format!(
+            "continuing {count} interrupted turns (set {CONTINUE_ALL_AGENTS_ENV}=0 to stop this)"
+        )
+    })
+}
+
+pub(crate) fn continue_all_agents() -> bool {
+    env::var(CONTINUE_ALL_AGENTS_ENV).as_deref() != Ok("0")
+}
+
+/// Seeds {seed} as a fork of {source} working in {cwd}: its history, a
+/// branched conversation, its root config and session rules, and a parent
+/// link to where {source} stood.
+pub fn seed_fork(
+    seed: &mut StoredSession,
+    source: &StoredSession,
+    cwd: &str,
+) -> Result<(), SessionError> {
+    let mut history = source.history_snapshot();
+    history.conversation = history.conversation.take().map(|conversation| {
+        ConversationState::fresh(
+            conversation.link(ConversationRelation::Branches, history.messages.len()),
+        )
+    });
+    seed.set_model(source.model.clone());
+    seed.meta = source.meta.clone();
+    seed.adopt_history(&history);
+    seed.set_parent(Some(fork_parent(source)));
+    let root = AgentId::generate();
+    seed.bind_root_id(root)?;
+    for mut change in fork_config_and_rules(source)? {
+        let (agent, generation) = if let StateChange::Config(config) = &mut change {
+            config.cwd = cwd.to_owned();
+            (Some(root), history.epoch)
+        } else {
+            (None, 0)
+        };
+        seed.push_state(StoredStateRecord {
+            seq: seed.next_state_seq(),
+            agent,
+            generation,
+            change,
+        });
+    }
+    Ok(())
+}
+
+fn fork_config_and_rules(session: &StoredSession) -> Result<Vec<StateChange>, SessionError> {
+    let mut state = session.latest_state()?;
+    let mut changes = Vec::new();
+    if let Some(root) = session.root_agent_id()
+        && let Some(config) = state
+            .scopes
+            .remove(&Some(root))
+            .and_then(|scope| scope.config)
+    {
+        changes.push(StateChange::Config(config));
+    }
+    if let Some(scope) = state.scopes.remove(&None) {
+        changes.push(StateChange::Rules {
+            rules: scope.rules,
+            yolo: scope.yolo,
+        });
+    }
+    Ok(changes)
+}
+
+fn fork_parent(session: &StoredSession) -> ParentLink {
+    ParentLink {
+        session: session.id,
+        message: session.last_message_id(),
+    }
+}
+
+pub struct RecoveryCandidate {
+    pub(crate) session: StoredSession,
+    pub(crate) journal: Arc<SessionJournal>,
+    records: Vec<SessionRecord<Message, TokenUsage, ToolOutput>>,
+}
+
+pub struct RecoveredSession {
+    session: StoredSession,
+    journal: Arc<SessionJournal>,
+}
+
+pub fn resolve_legacy_mode(
+    session: &mut StoredSession,
+    registry: &ModeRegistry,
+    state_dir: &StateDir,
+) -> Result<Option<String>, CheckpointError> {
+    let session_id = session.id;
+    let failure = |message: String| CheckpointError::Save {
+        session_id,
+        message: message.into(),
+    };
+    let view = session
+        .latest_state()
+        .map_err(|error| failure(error.to_string()))?;
+    if view
+        .scopes
+        .get(&session.root_agent_id())
+        .is_some_and(|scope| scope.config.is_some())
+    {
+        return Ok(None);
+    }
+    let plans = plan_state::plan_entries(&view).map_err(failure)?;
+    let mode = modes::saved(&session.meta).map(|(key, _)| key);
+    let restored = if mode == Some(ModeId::Plan.key()) {
+        let current = session
+            .root_agent_id()
+            .and_then(|root| plans.get(&root))
+            .map_or(AgentMode::Build, |entry| {
+                AgentMode::Plan(entry.path.clone())
+            });
+        modes::resolve(registry, ModeId::Plan.key(), &current, state_dir)
+    } else {
+        modes::restored(registry, &session.meta, state_dir)
+    };
+    let (mode, definition, warning) = match restored {
+        Ok((mode, definition)) => (mode, definition, None),
+        Err(error) => {
+            let fallback = modes::read_only_fallback(error);
+            (fallback.mode, fallback.definition, fallback.warning)
+        }
+    };
+    let restored = modes::prepare_restore(&definition.stored_snapshot(&mode), registry)
+        .map_err(|error| failure(error.to_string()))?;
+    session
+        .resolve_legacy_mode(restored.definition.stored_snapshot(&restored.mode))
+        .map_err(|error| failure(error.to_string()))?;
+    Ok(restored.warning.or(warning))
+}
+
+impl RecoveryCandidate {
+    pub fn from_exact(
+        session: StoredSession,
+        snapshot: SessionJournalSnapshot,
+    ) -> Result<Self, CheckpointError> {
+        let journal = SessionJournal::from_exact_snapshot(&session, snapshot).map_err(|error| {
+            CheckpointError::Save {
+                session_id: session.id,
+                message: Arc::from(error.to_string()),
+            }
+        })?;
+        Ok(Self {
+            session,
+            journal: Arc::new(journal),
+            records: Vec::new(),
+        })
+    }
+
+    pub fn prepare(session: StoredSession) -> Result<Self, CheckpointError> {
+        Self::prepare_with_continuation(session, continue_all_agents())
+    }
+
+    pub fn prepare_with_continuation(
+        mut session: StoredSession,
+        continue_turns: bool,
+    ) -> Result<Self, CheckpointError> {
+        let session_id = session.id;
+        let failure = |message: String| CheckpointError::Save {
+            session_id,
+            message: Arc::from(message),
+        };
+        let mut records = Vec::new();
+        let view = session
+            .latest_state()
+            .map_err(|error| failure(error.to_string()))?;
+        let mut seq = session
+            .state()
+            .iter()
+            .map(|record| record.seq)
+            .chain(session.agent_revisions().iter().map(|(seq, _)| *seq))
+            .chain(session.sequence_high_water())
+            .max()
+            .unwrap_or(0);
+        let previous_epoch = session.history_snapshot().epoch;
+        let covered = session.last_message_id();
+        let history = if continue_turns {
+            session.history_snapshot()
+        } else {
+            sanitize(session.history_snapshot())
+        };
+        session.adopt_history(&history);
+        if history.epoch != previous_epoch
+            && let Some(root) = session.root_agent_id()
+        {
+            let compaction = SessionRecord::Compaction {
+                agent: root,
+                messages: history.messages.as_ref().clone(),
+                ids: history.ids.as_ref().clone(),
+                covered,
+                retained: Vec::new(),
+            };
+            seq = seq
+                .checked_add(1)
+                .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+            let record = StoredStateRecord {
+                seq,
+                agent: Some(root),
+                generation: view
+                    .scopes
+                    .get(&Some(root))
+                    .map_or(0, |scope| scope.generation),
+                change: StateChange::Compaction {
+                    epoch: history.epoch,
+                    reason: None,
+                },
+            };
+            session.push_state(record.clone());
+            records.push(SessionRecord::Group {
+                records: vec![compaction, SessionRecord::State { d: record }],
+            });
+        }
+        let keys: BTreeSet<_> = session
+            .subagent_messages()
+            .keys()
+            .cloned()
+            .chain(
+                view.agents
+                    .values()
+                    .filter(|agent| !agent.transcript_key.is_empty())
+                    .map(|agent| agent.transcript_key.clone()),
+            )
+            .collect();
+        for key in keys {
+            let history = session.subagent_history_snapshot(&key).unwrap_or_default();
+            let previous_epoch = history.epoch;
+            let covered = session.chat_message_ids(Some(&key)).last().copied();
+            let history = if continue_turns {
+                history
+            } else {
+                sanitize(history)
+            };
+            session.adopt_subagent_history(key.clone(), &history);
+            if let Some(agent) = view
+                .agents
+                .values()
+                .find(|agent| agent.transcript_key == key)
+                && history.epoch != previous_epoch
+            {
+                let compaction = SessionRecord::Compaction {
+                    agent: agent.id,
+                    messages: history.messages.as_ref().clone(),
+                    ids: history.ids.as_ref().clone(),
+                    covered,
+                    retained: Vec::new(),
+                };
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                let record = StoredStateRecord {
+                    seq,
+                    agent: Some(agent.id),
+                    generation: view
+                        .scopes
+                        .get(&Some(agent.id))
+                        .map_or(0, |scope| scope.generation),
+                    change: StateChange::Compaction {
+                        epoch: history.epoch,
+                        reason: None,
+                    },
+                };
+                session.push_state(record.clone());
+                records.push(SessionRecord::Group {
+                    records: vec![compaction, SessionRecord::State { d: record }],
+                });
+            }
+        }
+        let mut inbox_usage = BTreeMap::new();
+        for (&agent, scope) in &view.scopes {
+            let Some(agent) = agent else { continue };
+            for (&turn, origin) in &scope.admitted {
+                if continue_turns || scope.holds_input(origin) {
+                    continue;
+                }
+                let child = view
+                    .agents
+                    .get(&agent)
+                    .filter(|record| record.parent.is_some());
+                let status = if child.is_some() {
+                    StoredTurnStatus::Failed {
+                        failure: StoredTurnFailure {
+                            kind: StoredTurnFailureKind::Internal,
+                            diagnostic: CONTINUATION_DISABLED.into(),
+                            user_message: CONTINUATION_DISABLED.into(),
+                            retryable: false,
+                        },
+                    }
+                } else {
+                    StoredTurnStatus::Cancelled {
+                        reason: StoredCancellationReason::Interrupted,
+                    }
+                };
+                let result = StoredTurnResult {
+                    outcome: StoredTurnOutcome {
+                        agent_id: agent,
+                        turn_id: turn,
+                        usage: Default::default(),
+                        num_turns: 0,
+                        cost: None,
+                        list_cost: None,
+                        context_size: 0,
+                        context_window: 0,
+                        measured_tip: None,
+                        status,
+                    },
+                    text: StoredPayload::Inline(String::new()),
+                    output: StoredPayload::Inline(Vec::new()),
+                    provenance: StoredTurnProvenance {
+                        origin: origin.clone(),
+                        plugin: None,
+                        plugin_generation: None,
+                        source_agent: None,
+                        source_turn: None,
+                    },
+                    duration_ms: 0,
+                };
+                let mut commit = Vec::new();
+                if let Some(child) = child
+                    && let Some(parent) = child.parent
+                    && child
+                        .spec
+                        .as_ref()
+                        .is_some_and(|spec| spec.auto_deliver && !spec.silent)
+                {
+                    let parent_scope = view.scopes.get(&Some(parent));
+                    let usage = inbox_usage.entry(parent).or_insert_with(|| {
+                        DeliveryInboxUsage::from_sizes(parent_scope.into_iter().flat_map(|scope| {
+                            scope.deliveries.values().filter_map(|op| match op {
+                                StoredDeliveryOp::Queued(delivery) => {
+                                    Some(restored_preview_bytes(delivery))
+                                }
+                                _ => None,
+                            })
+                        }))
+                    });
+                    let mut report = StoredDelivery {
+                        label: child.label.clone(),
+                        result: result.clone(),
+                        held: false,
+                        preview_bytes: None,
+                    };
+                    let bytes = restored_preview_bytes(&report);
+                    if usage.admit(bytes).is_ok() {
+                        report.preview_bytes = Some(bytes);
+                        seq = seq
+                            .checked_add(1)
+                            .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                        let delivery = StoredStateRecord {
+                            seq,
+                            agent: Some(parent),
+                            generation: parent_scope.map_or(0, |scope| scope.generation),
+                            change: StateChange::Delivery {
+                                id: (agent, turn),
+                                op: StoredDeliveryOp::Queued(Box::new(report)),
+                            },
+                        };
+                        session.push_state(delivery.clone());
+                        commit.push(SessionRecord::State { d: delivery });
+                    }
+                }
+
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                let record = StoredStateRecord {
+                    seq,
+                    agent: Some(agent),
+                    generation: scope.generation,
+                    change: StateChange::Turn { turn, result },
+                };
+                session.push_state(record.clone());
+                commit.push(SessionRecord::State { d: record });
+                records.extend(SessionRecord::group(commit));
+            }
+            if continue_turns {
+                continue;
+            }
+            for &id in scope.compacts.keys() {
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                let record = StoredStateRecord {
+                    seq,
+                    agent: Some(agent),
+                    generation: scope.generation,
+                    change: StateChange::CompactSettled { id },
+                };
+                session.push_state(record.clone());
+                records.push(SessionRecord::State { d: record });
+            }
+        }
+        let journal = Arc::new(
+            SessionJournal::from_session(&session).map_err(|error| failure(error.to_string()))?,
+        );
+        Ok(Self {
+            session,
+            journal,
+            records,
+        })
+    }
+
+    pub async fn publish(
+        self,
+        writer: &SessionWriter,
+        publication: CheckpointPublication,
+        claim: CheckpointClaim,
+    ) -> Result<RecoveredSession, CheckpointError> {
+        let session_id = self.session.id;
+        if writer.session_id() != session_id {
+            return Err(CheckpointError::Save {
+                session_id,
+                message: Arc::from(WRONG_WRITER),
+            });
+        }
+        claim(&publication).map_err(|message| CheckpointError::Save {
+            session_id,
+            message,
+        })?;
+        self.journal
+            .bind_writer(writer.clone())
+            .map_err(|error| CheckpointError::Save {
+                session_id,
+                message: error.to_string().into(),
+            })?;
+        writer
+            .append(self.records)
+            .await
+            .map_err(|error| CheckpointError::Save {
+                session_id,
+                message: Arc::from(error.to_string()),
+            })?;
+        writer.attach_journal(&self.journal);
+        Ok(RecoveredSession {
+            session: self.session,
+            journal: self.journal,
+        })
+    }
+
+    pub(crate) fn journal(&self) -> Arc<SessionJournal> {
+        Arc::clone(&self.journal)
+    }
+
+    pub(crate) async fn publish_staged(
+        mut self,
+        writer: &SessionWriter,
+        guard: SessionPublicationGuard,
+    ) -> Result<(), OpenSessionError> {
+        if writer.session_id() != self.session.id {
+            return Err(OpenSessionError::Compose(WRONG_WRITER.into()));
+        }
+        let snapshot = self.journal.projection();
+        self.records.extend(self.journal.take_unwritten());
+        writer.append_recovery(self.records, guard).await?;
+        self.journal
+            .acknowledge(&snapshot)
+            .and_then(|()| self.journal.bind_writer(writer.clone()))
+            .map_err(|error| OpenSessionError::Compose(error.to_string()))?;
+        writer.attach_journal(&self.journal);
+        Ok(())
+    }
+
+    pub fn session(&self) -> &StoredSession {
+        &self.session
+    }
+
+    pub fn finalize_after_publication(self) -> RecoveredSession {
+        RecoveredSession {
+            session: self.session,
+            journal: self.journal,
+        }
+    }
+}
+
+impl SessionWriter {
+    pub async fn recover(
+        &self,
+        session: StoredSession,
+        publication: CheckpointPublication,
+        claim: CheckpointClaim,
+    ) -> Result<RecoveredSession, CheckpointError> {
+        RecoveryCandidate::prepare(session)?
+            .publish(self, publication, claim)
+            .await
+    }
+}
+
+impl RecoveredSession {
+    pub fn session(&self) -> &StoredSession {
+        &self.session
+    }
+
+    pub fn journal(&self) -> Arc<SessionJournal> {
+        Arc::clone(&self.journal)
+    }
+
+    pub fn into_parts(self) -> (StoredSession, Arc<SessionJournal>) {
+        (self.session, self.journal)
+    }
+}
+
+pub(crate) fn sanitize(mut history: HistorySnapshot<Message>) -> HistorySnapshot<Message> {
+    let mut messages: Vec<Message> = Vec::with_capacity(history.messages.len());
+    let mut ids = Vec::with_capacity(history.messages.len());
+    let mut calls: Vec<(&str, bool)> = Vec::new();
+    for (index, original) in history.messages.iter().enumerate() {
+        let mut message = original.clone();
+        let (mut had_results, mut kept_results) = (false, false);
+        if matches!(message.role, Role::User) {
+            message.content.retain(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => {
+                    had_results = true;
+                    let mut matched = false;
+                    for (id, seen) in &mut calls {
+                        if *id == tool_use_id {
+                            *seen = true;
+                            matched = true;
+                        }
+                    }
+                    kept_results |= matched;
+                    matched
+                }
+                _ => true,
+            });
+            if had_results && !kept_results {
+                message
+                    .content
+                    .retain(|block| !matches!(block, ContentBlock::Image { .. }));
+                if message.content.is_empty() {
+                    continue;
+                }
+            }
+        }
+        if !kept_results {
+            if had_results
+                && messages
+                    .last()
+                    .is_some_and(|last| last.role == Role::Assistant)
+            {
+                message.content.extend(missing_results(&mut calls));
+            } else {
+                complete_tool_results(&mut messages, &mut ids, &mut calls);
+            }
+        }
+        if matches!(message.role, Role::Assistant) {
+            calls.extend(original.tool_uses().map(|(id, _, _)| (id, false)));
+        }
+        if !message.content.is_empty() {
+            messages.push(message);
+            ids.push(history.ids[index]);
+        }
+    }
+    complete_tool_results(&mut messages, &mut ids, &mut calls);
+    if history.messages.as_ref() != &messages {
+        history.epoch = next_epoch();
+        history.covered = history.ids.last().copied();
+        history.ids = Arc::new(ids);
+        history.messages = Arc::new(messages);
+    }
+    history
+}
+
+fn unavailable(tool_use_id: String) -> ContentBlock {
+    ContentBlock::ToolResult {
+        tool_use_id,
+        content: UNAVAILABLE_RESULT.to_owned(),
+        is_error: true,
+    }
+}
+
+fn missing_results<'a>(
+    calls: &'a mut Vec<(&str, bool)>,
+) -> impl Iterator<Item = ContentBlock> + 'a {
+    calls
+        .drain(..)
+        .filter(|(_, seen)| !seen)
+        .map(|(id, _)| unavailable(id.to_owned()))
+}
+
+fn complete_tool_results(
+    messages: &mut Vec<Message>,
+    ids: &mut Vec<MakimaId>,
+    calls: &mut Vec<(&str, bool)>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let missing = missing_results(calls);
+    if let Some(last) = messages.last_mut().filter(|last| last.role == Role::User) {
+        last.content.extend(missing);
+    } else {
+        messages.push(Message {
+            role: Role::User,
+            content: missing.collect(),
+            display_text: Some(String::new()),
+            ..Default::default()
+        });
+        ids.push(MakimaId::generate());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

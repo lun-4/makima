@@ -20,8 +20,10 @@ use makima_providers::{ImageMediaType, ImageSource, Model, ProviderRegistry};
 
 use crate::config_change::ConfigChangeError;
 use crate::headless::InteractiveControlSender;
-use crate::session_coordinator::SessionCoordinatorHandle;
-use crate::session_options::{FAST_OPTION_ID, MODEL_OPTION_ID, WORKFLOW_OPTION_ID, YOLO_OPTION_ID};
+use crate::session::coordinator::SessionCoordinatorHandle;
+use crate::session::options::{
+    FAST_OPTION_ID, MODEL_OPTION_ID, WORKFLOW_OPTION_ID, YOLO_OPTION_ID,
+};
 use crate::{AgentActorHandle, AgentInput, McpPromptRef};
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
 use serde::Deserialize;
@@ -895,7 +897,7 @@ fn parse_command(content: &str, path: &Path, scope: CommandScope) -> Option<Cust
 
 #[cfg(test)]
 mod tests {
-    use crate::session_coordinator::SessionCoordinatorHandle;
+    use crate::session::coordinator::SessionCoordinatorHandle;
     use makima_commands::CommandHost;
     use makima_commands::ModelSelection;
     use makima_config::ModelPolicy;
@@ -949,16 +951,16 @@ mod tests {
         model: &str,
         models: impl IntoIterator<Item = Arc<str>>,
     ) -> (
-        crate::session_coordinator::SessionCoordinatorHandle,
+        crate::session::coordinator::SessionCoordinatorHandle,
         crate::headless::InteractiveHandle,
     ) {
         let checkpoint = ClaimingWriter::accept_all();
         let session_id = makima_storage::id::MakimaId::generate();
-        let coordinator = crate::session_coordinator::SessionCoordinatorHandle::register(
-            crate::session_coordinator::SessionCoordinatorParams {
+        let coordinator = crate::session::coordinator::SessionCoordinatorHandle::register(
+            crate::session::coordinator::SessionCoordinatorParams {
                 session_id,
                 catalog: Default::default(),
-                definitions: crate::session_coordinator::builtin_option_definitions(
+                definitions: crate::session::coordinator::builtin_option_definitions(
                     model,
                     models,
                     false,
@@ -1326,8 +1328,8 @@ mod tests {
             Ok(HostResponse::Completed)
         ));
         assert_eq!(
-            option_value(&coordinator, crate::session_options::YOLO_OPTION_ID),
-            crate::session_options::ENABLED_VALUE.into()
+            option_value(&coordinator, crate::session::options::YOLO_OPTION_ID),
+            crate::session::options::ENABLED_VALUE.into()
         );
         let fast =
             smol::block_on(host.request(request(makima_commands::BuiltinOperation::ToggleFast)));
@@ -1337,8 +1339,8 @@ mod tests {
             fast.err()
         );
         assert_eq!(
-            option_value(&coordinator, crate::session_options::FAST_OPTION_ID),
-            crate::session_options::ENABLED_VALUE.into()
+            option_value(&coordinator, crate::session::options::FAST_OPTION_ID),
+            crate::session::options::ENABLED_VALUE.into()
         );
         assert!(matches!(
             smol::block_on(
@@ -1347,8 +1349,8 @@ mod tests {
             Ok(HostResponse::Completed)
         ));
         assert_eq!(
-            option_value(&coordinator, crate::session_options::WORKFLOW_OPTION_ID),
-            crate::session_options::ENABLED_VALUE.into()
+            option_value(&coordinator, crate::session::options::WORKFLOW_OPTION_ID),
+            crate::session::options::ENABLED_VALUE.into()
         );
 
         let quick = smol::block_on(host.request(HostRequest::Builtin(
@@ -1400,7 +1402,7 @@ mod tests {
         )));
         assert!(matches!(result, Ok(HostResponse::Completed)));
         assert_eq!(
-            option_value(&coordinator, crate::session_options::MODEL_OPTION_ID),
+            option_value(&coordinator, crate::session::options::MODEL_OPTION_ID),
             model.spec().into()
         );
         let registry = CommandRegistry::new();
@@ -1461,8 +1463,8 @@ mod tests {
             )) if message.as_ref() == FAST_UNSUPPORTED
         ));
         assert_eq!(
-            option_value(&coordinator, crate::session_options::FAST_OPTION_ID),
-            crate::session_options::DISABLED_VALUE.into()
+            option_value(&coordinator, crate::session::options::FAST_OPTION_ID),
+            crate::session::options::DISABLED_VALUE.into()
         );
         smol::block_on(handle.task.cancel());
         smol::block_on(coordinator.close()).unwrap();

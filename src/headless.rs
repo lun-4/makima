@@ -5,7 +5,7 @@ use makima_agent::agent::PromptSlotSource;
 use makima_agent::command::CustomCommand;
 use makima_agent::mcp::McpHandle;
 use makima_agent::permissions::PluginRuleStore;
-use makima_agent::session_coordinator::SessionOptionCatalog;
+use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_commands::CommandRegistry;
 use makima_config::{ModelPolicy, ProjectConfig, SessionDefaults};

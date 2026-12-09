@@ -111,7 +111,7 @@ impl SessionMailbox {
     }
 
     pub fn open(session_id: MakimaId) -> Result<Self, MailboxError> {
-        crate::session_coordinator::SessionCoordinatorHandle::resolve(session_id)
+        crate::session::coordinator::SessionCoordinatorHandle::resolve(session_id)
             .and_then(|coordinator| coordinator.mailbox())
             .map_err(|_| MailboxError(session_id))
     }
