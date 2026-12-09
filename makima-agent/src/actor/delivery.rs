@@ -10,6 +10,10 @@ use makima_storage::session_state::{
 };
 use serde_json::{Value, json};
 
+use super::limits::{
+    MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES,
+    MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES,
+};
 use super::{
     ActorEvent, ActorInner, ActorLifecycle, ActorOperation, AgentActorHandle, TurnOrigin,
     TurnResult, TurnTicket, drive_operations,
@@ -19,11 +23,6 @@ use crate::tools::offload::OffloadStore;
 use crate::types::{ActorWorkIdentity, ActorWorkKind};
 use crate::{AgentInput, TurnCancellationReason, TurnId, TurnOutcome};
 
-pub const MAX_PENDING_DELIVERIES: usize = 64;
-pub const MAX_DELIVERY_PREVIEW_BYTES: usize = 16 * 1024;
-pub const MAX_PENDING_PREVIEW_BYTES: usize = 256 * 1024;
-pub const MAX_DELIVERY_BATCH: usize = 8;
-pub const MAX_DELIVERY_BATCH_BYTES: usize = 32 * 1024;
 const PREVIEW_TEXT_BYTES: usize = 256;
 const PREVIEW_METADATA_BYTES: usize = 128;
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";

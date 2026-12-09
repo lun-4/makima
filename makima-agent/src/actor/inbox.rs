@@ -10,9 +10,6 @@ use makima_storage::id::MakimaId;
 use super::{ActorInner, ActorLifecycle, EffectiveAgentConfig, TurnProvenance, TurnTicket};
 use crate::{AgentId, AgentInput, CurrentManagedTurn, TurnId};
 
-pub const MAX_PENDING_INSTRUCTIONS: usize = 64;
-pub const MAX_PENDING_INSTRUCTION_BYTES: usize = 256 * 1024;
-
 /// Safe-boundary input source. All methods are synchronous: draining observations
 /// and inserting them into history must be one no-await commit path.
 pub trait TurnInbox: Send + Sync {

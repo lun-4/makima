@@ -6876,7 +6876,7 @@ fn real_child_settlement_reports_parent_delivery_overflow() {
         actor.configure_parent_delivery(true).unwrap();
         let child_events = actor.subscribe_events();
         let mut pending_turns = Vec::new();
-        for _ in 0..crate::actor::delivery::MAX_PENDING_DELIVERIES {
+        for _ in 0..crate::actor::MAX_PENDING_DELIVERIES {
             let ticket = actor.admit_turn(input(), None, CHILD.into()).unwrap();
             ticket.wait().await;
             let event = loop {
@@ -6930,10 +6930,7 @@ fn real_child_settlement_reports_parent_delivery_overflow() {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            discarded.len(),
-            crate::actor::delivery::MAX_PENDING_DELIVERIES
-        );
+        assert_eq!(discarded.len(), crate::actor::MAX_PENDING_DELIVERIES);
         for turn_id in pending_turns {
             assert!(discarded.contains(&turn_id));
             assert!(!parent.withdraw_child_delivery(turn_id));

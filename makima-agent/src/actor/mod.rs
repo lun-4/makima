@@ -17,13 +17,15 @@ pub use config::{
     ConfigChange, ConfigCommit, ConfigPatch, ModeCeiling, PreparedModel, rediscovered_model,
 };
 pub(crate) mod delivery;
-pub use delivery::{
-    ChildDelivery, DeliveryEvent, DeliveryRejection, DeliveryStatus, MAX_DELIVERY_BATCH,
-    MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES, MAX_PENDING_DELIVERIES,
+pub use delivery::{ChildDelivery, DeliveryEvent, DeliveryRejection, DeliveryStatus};
+mod limits;
+pub use limits::{
+    MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES,
+    MAX_PENDING_DELIVERIES, MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS,
     MAX_PENDING_PREVIEW_BYTES,
 };
 mod inbox;
-pub use inbox::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS, TurnInbox};
+pub use inbox::TurnInbox;
 mod idle;
 pub(crate) mod persistence;
 use idle::IdleReservation;
