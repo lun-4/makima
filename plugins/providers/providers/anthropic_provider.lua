@@ -170,6 +170,11 @@ function M.list_models(ctx, api)
   return rows
 end
 
+-- Overage reads above 100, so unlike `usage.percent` there is no upper bound.
+local function percent(value)
+  return type(value) == "number" and math.max(0, math.floor(value + 0.5)) or nil
+end
+
 local function spent(minor_units, exponent, currency)
   local amount = minor_units / 10 ^ (type(exponent) == "number" and exponent or MONEY_EXPONENT)
   if currency == nil or currency == USD then
@@ -200,10 +205,10 @@ local function credits(body)
   local percentage, detail
   if spend and spend.enabled == true then
     local used = object(spend.used)
-    percentage = usage.percent(spend.percent) or 0
+    percentage = percent(spend.percent) or 0
     detail = used and type(used.amount_minor) == "number" and spent(used.amount_minor, used.exponent, used.currency)
-  elseif not spend and extra and extra.is_enabled == true and usage.percent(extra.utilization) then
-    percentage = usage.percent(extra.utilization)
+  elseif not spend and extra and extra.is_enabled == true and percent(extra.utilization) then
+    percentage = percent(extra.utilization)
     detail = type(extra.used_credits) == "number" and spent(extra.used_credits, extra.decimal_places, extra.currency)
   else
     return nil
@@ -227,7 +232,7 @@ end
 -- when it has no utilization.
 function M.window_limit(kind, window_usage)
   window_usage = object(window_usage)
-  local percentage = window_usage and usage.percent(window_usage.utilization)
+  local percentage = window_usage and percent(window_usage.utilization)
   return percentage and limit_row(kind, percentage, window_usage.resets_at) or nil
 end
 
@@ -237,8 +242,8 @@ function M.parse_usage(body)
   body = object(body) or {}
   local limits = {}
   for _, limit in ipairs(object(body.limits) or {}) do
-    if object(limit) and type(limit.kind) == "string" and usage.percent(limit.percent) then
-      limits[#limits + 1] = limit_row(window(limit), usage.percent(limit.percent), limit.resets_at)
+    if object(limit) and type(limit.kind) == "string" and percent(limit.percent) then
+      limits[#limits + 1] = limit_row(window(limit), percent(limit.percent), limit.resets_at)
     end
   end
   if #limits == 0 then

@@ -75,7 +75,12 @@ function M.key_limit(info)
     end
   end
   local reset_at = clock.parse_rfc3339(info.budget_reset_at)
-  return { kind = usage.CREDITS, percentage = percentage, reset_at = reset_at and math.max(reset_at, 0), detail = detail }
+  return {
+    kind = usage.CREDITS,
+    percentage = percentage,
+    reset_at = reset_at and math.max(reset_at, 0),
+    detail = detail,
+  }
 end
 
 -- Regolo tracks a daily token cap but reports no endpoint for it, so there is
