@@ -68,6 +68,9 @@ use operations::{send_command_turn, send_isolated_turn, send_manual_compaction};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const CANCELLATION_IN_PROGRESS_CODE: i32 = -32001;
+const INVALID_REQUEST_CODE: i32 = -32600;
+const INVALID_PARAMS_CODE: i32 = -32602;
+const INTERNAL_ERROR_CODE: i32 = -32603;
 const CANCELLATION_IN_PROGRESS_MESSAGE: &str =
     "session cancellation is still in progress; retry the prompt";
 const NEW_SESSION_GUIDANCE: &str = "Start a new conversation using the client’s new-session action. This conversation has not been changed.";
@@ -154,7 +157,7 @@ impl Pending {
         match &self.operation {
             None => Ok(false),
             Some(operation) if operation.kind == OperationKind::PrimaryTurn => Ok(true),
-            Some(_) => Err(AcpError::new(-32600, ACTIVE_OPERATION_MESSAGE)),
+            Some(_) => Err(active_operation_error()),
         }
     }
 
@@ -503,7 +506,7 @@ fn respond_request(
 
 fn load_permissions(project_config: &ProjectConfig) -> Result<PermissionsConfig, AcpError> {
     makima_config::load_permissions(project_config)
-        .map_err(|error| AcpError::new(-32603, error.to_string()))
+        .map_err(|error| AcpError::new(INTERNAL_ERROR_CODE, error.to_string()))
 }
 
 fn trusted_project_config(
@@ -1105,14 +1108,14 @@ fn start_prompt(srv: &mut Server, raw: &Value, id: &RequestId) -> Result<(), Acp
     let session = validate_session(srv, req.session_id.0.as_ref())?;
     let content = extract_prompt_content(&req.prompt)?;
     if srv.dispatch.is_some() {
-        return Err(AcpError::new(-32600, ACTIVE_OPERATION_MESSAGE));
+        return Err(active_operation_error());
     }
     if !session
         .manager()
         .same_manager(&session.command_root.target.manager())
         || session.manager().root_id().ok() != Some(session.command_root.target.id())
     {
-        return Err(AcpError::new(-32603, SESSION_ENDED_MESSAGE));
+        return Err(session_ended_error());
     }
     let admission = PinnedCommandTarget::pin(session.command_root.clone())
         .map_err(session_registration_error)?;
@@ -1245,7 +1248,7 @@ async fn run_dispatch(
 }
 
 fn command_error(error: makima_commands::CommandError) -> AcpError {
-    AcpError::new(-32602, error.to_string())
+    AcpError::new(INVALID_PARAMS_CODE, error.to_string())
 }
 
 fn config_error(error: ConfigChangeError) -> AcpError {
@@ -1253,8 +1256,10 @@ fn config_error(error: ConfigChangeError) -> AcpError {
         ConfigChangeError::Coordinator(SessionCoordinatorError::StaleSession(id)) => {
             AcpError::resource_not_found(Some(format!("session/{id}")))
         }
-        _ if error.is_busy() => AcpError::new(-32600, error.to_string()),
-        ConfigChangeError::Mode(ModeError::Unknown(_)) => AcpError::new(-32602, error.to_string()),
+        _ if error.is_busy() => AcpError::new(INVALID_REQUEST_CODE, error.to_string()),
+        ConfigChangeError::Mode(ModeError::Unknown(_)) => {
+            AcpError::new(INVALID_PARAMS_CODE, error.to_string())
+        }
         ConfigChangeError::Option(option)
         | ConfigChangeError::Coordinator(SessionCoordinatorError::Option(option))
             if matches!(
@@ -1593,8 +1598,16 @@ fn session_update(out_tx: &Sender<Value>, sid: &SessionId, update: SessionUpdate
     }
 }
 
+fn active_operation_error() -> AcpError {
+    AcpError::new(INVALID_REQUEST_CODE, ACTIVE_OPERATION_MESSAGE)
+}
+
+fn session_ended_error() -> AcpError {
+    AcpError::new(INTERNAL_ERROR_CODE, SESSION_ENDED_MESSAGE)
+}
+
 fn no_session() -> AcpError {
-    AcpError::new(-32600, "no active session")
+    AcpError::new(INVALID_REQUEST_CODE, "no active session")
 }
 
 fn session_registration_error(error: String) -> AcpError {

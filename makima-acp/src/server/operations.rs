@@ -30,9 +30,9 @@ use std::sync::atomic::Ordering;
 
 use super::content::attachment_images;
 use super::{
-    ACTIVE_OPERATION_MESSAGE, NEXT_OPERATION_ID, OperationKind, PendingOperation, PendingState,
-    SESSION_ENDED_MESSAGE, SessionState, finish_operation, release_operation, respond_prompt, send,
-    session_registration_error, session_update,
+    INTERNAL_ERROR_CODE, NEXT_OPERATION_ID, OperationKind, PendingOperation, PendingState,
+    SessionState, active_operation_error, finish_operation, release_operation, respond_prompt,
+    send, session_ended_error, session_registration_error, session_update,
 };
 
 pub(super) const BTW_TITLE_QUESTION_LIMIT: usize = 80;
@@ -53,7 +53,7 @@ pub(super) async fn send_manual_compaction(
     {
         let mut pending = session.pending.lock().unwrap();
         if pending.operation.is_some() || pending.isolated.is_some() {
-            return Err(AcpError::new(-32600, ACTIVE_OPERATION_MESSAGE));
+            return Err(active_operation_error());
         }
         pending.operation = Some(PendingOperation {
             id: operation_id,
@@ -199,7 +199,7 @@ pub(super) fn send_isolated_turn(
                 .as_ref()
                 .is_some_and(|operation| operation.kind != OperationKind::PrimaryTurn)
         {
-            return Err(AcpError::new(-32600, ACTIVE_OPERATION_MESSAGE));
+            return Err(active_operation_error());
         }
         let events = admission
             .target
@@ -312,7 +312,6 @@ pub(super) async fn send_command_turn(
     let images = attachment_images(&turn.content.attachments);
     let mut input = AgentInput::new(turn.content.text.to_string(), images);
     input.prompt = prompt.map(Box::new);
-    let session_ended = || AcpError::new(-32603, SESSION_ENDED_MESSAGE);
     let submission = session
         .input_tx()
         .admitter()
@@ -323,9 +322,9 @@ pub(super) async fn send_command_turn(
     pending.admits_prompt()?;
     let (ticket, run_id) = submission.submit(input).map_err(|error| {
         if error.is_closed() {
-            session_ended()
+            session_ended_error()
         } else {
-            AcpError::new(-32603, error.to_string())
+            AcpError::new(INTERNAL_ERROR_CODE, error.to_string())
         }
     })?;
     let pending = &mut *pending;
