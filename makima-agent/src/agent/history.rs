@@ -94,13 +94,15 @@ impl History {
     pub(crate) fn with_restored_mirror(mut self, mirror: SharedMessages) -> Self {
         self.mirror = Some(mirror);
         if let Some((_, journal)) = &self.journal {
-            let _ = journal.commit_with_apply(
+            if let Err(error) = journal.commit_with_apply(
                 |_| JournalCommit {
                     incarnations: self.incarnation.clone().into_iter().collect(),
                     ..Default::default()
                 },
                 || self.publish_mirror(),
-            );
+            ) {
+                warn!(%error, "restored history mirror not published");
+            }
         } else {
             self.publish_mirror();
         }

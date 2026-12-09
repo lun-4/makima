@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use event_listener::Event;
-use flume::{Receiver, Sender};
+use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::Post;
 use makima_providers::{
@@ -20,6 +20,7 @@ pub use makima_storage::id::{AgentId, TurnId};
 use makima_storage::session_state::MeasuredTip;
 use serde::{Deserialize, Serialize};
 use strum::Display;
+use tracing::warn;
 
 use crate::paths::relative_path;
 use crate::session::AnswerKey;
@@ -1458,14 +1459,16 @@ impl EventSender {
         self.tx.try_send(envelope).map_err(|_| AgentError::Channel)
     }
 
+    /// A gone receiver is nobody listening; a full channel loses the event,
+    /// which is logged.
     pub fn try_send(&self, event: impl Into<AgentEvent>) {
         let event = event.into();
         self.capture(&event);
-        let _ = self.tx.try_send(Envelope {
+        warn_if_full(self.tx.try_send(Envelope {
             event,
             subagent: None,
             identity: self.identity,
-        });
+        }));
     }
 
     pub fn identity(&self) -> Option<ActorWorkIdentity> {
@@ -1540,11 +1543,17 @@ impl EventStreamGuard {
 
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(Envelope {
+        warn_if_full(self.tx.try_send(Envelope {
             event: AgentEvent::StreamClosed,
             subagent: None,
             identity: None,
-        });
+        }));
+    }
+}
+
+fn warn_if_full(sent: Result<(), TrySendError<Envelope>>) {
+    if let Err(TrySendError::Full(envelope)) = sent {
+        warn!(identity = ?envelope.identity, "event channel full, event dropped");
     }
 }
 

@@ -1413,10 +1413,11 @@ async fn execute_tool_calls(
         event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
-    let mailbox = ctx
-        .session_id
-        .as_ref()
-        .and_then(|session| SessionMailbox::open(session.id()).ok());
+    let mailbox = ctx.session_id.as_ref().and_then(|session| {
+        SessionMailbox::open(session.id())
+            .inspect_err(|error| warn!(%error, "no mailbox for background tool results"))
+            .ok()
+    });
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
