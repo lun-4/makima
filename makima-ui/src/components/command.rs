@@ -563,6 +563,18 @@ impl CommandPalette {
         self.set_argument_completions(range, vec![item]);
     }
 
+    /// Blocks until the background matcher has answered, so a fixture starts
+    /// from a palette that owes no `PENDING` frame.
+    #[cfg(test)]
+    pub(crate) fn settle_matcher(&mut self) {
+        let timeout = u64::try_from(MATCHER_SETTLE_TIMEOUT.as_millis()).unwrap();
+        assert!(
+            !self.nucleo.tick(timeout).running,
+            "command matcher did not settle"
+        );
+        let _ = self.tick_commands();
+    }
+
     #[cfg(test)]
     pub(crate) fn set_argument_completions(
         &mut self,

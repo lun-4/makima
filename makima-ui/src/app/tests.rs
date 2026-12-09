@@ -2708,6 +2708,10 @@ fn warm_splash_host(handle: &makima_lua::EventHandle) {
         .expect("splash rendered a frame");
 }
 
+pub(crate) fn settle_command_matcher(app: &mut App) {
+    app.command_palette.settle_matcher();
+}
+
 fn settle_command_palette(app: &mut App) {
     wait_for(
         || {

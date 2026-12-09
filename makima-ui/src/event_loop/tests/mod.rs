@@ -8974,6 +8974,7 @@ const MIDDLE_SCROLL_HEIGHT: u16 = 60;
 
 fn middle_scroll_app() -> App {
     let mut app = crate::app::tests::test_app();
+    crate::app::tests::settle_command_matcher(&mut app);
     app.main_chat()
         .push_user_message("transcript row\n".repeat(200));
     let mut terminal =
