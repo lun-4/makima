@@ -218,9 +218,7 @@ pub struct ActiveAtToken {
     pub value: String,
     /// Byte range in the source text, including `@` and any quote delimiters.
     pub range: std::ops::Range<usize>,
-    /// Opening quote when the value is quoted.
     pub quote: Option<char>,
-    /// Whether this token is safe to submit.
     pub status: AtTokenStatus,
 }
 
