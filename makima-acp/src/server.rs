@@ -248,11 +248,7 @@ impl OptionProjection {
 struct SessionState {
     handle: SessionHandle,
     #[cfg(test)]
-    test_coordinator: Option<SessionCoordinatorHandle>,
-    #[cfg(test)]
-    test_graph: Option<headless::InteractiveHandle>,
-    #[cfg(test)]
-    _test_storage: Option<tempfile::TempDir>,
+    test: tests::TestOverrides,
     orchestration: Option<Arc<AgentOrchestration>>,
     pending: PendingState,
     command_registry: makima_commands::CommandRegistry,
@@ -269,7 +265,7 @@ struct SessionState {
 impl SessionState {
     fn manager(&self) -> &AgentManagerHandle {
         #[cfg(test)]
-        if let Some(graph) = &self.test_graph {
+        if let Some(graph) = &self.test.graph {
             return &graph.manager;
         }
         &self.handle.manager
@@ -277,7 +273,7 @@ impl SessionState {
 
     fn answers(&self) -> &AnswerRouter {
         #[cfg(test)]
-        if let Some(graph) = &self.test_graph {
+        if let Some(graph) = &self.test.graph {
             return &graph.answers;
         }
         &self.handle.answers
@@ -285,7 +281,7 @@ impl SessionState {
 
     fn input_tx(&self) -> &InteractiveInputSender {
         #[cfg(test)]
-        if let Some(graph) = &self.test_graph {
+        if let Some(graph) = &self.test.graph {
             return &graph.input_tx;
         }
         &self.handle.input_tx
@@ -293,7 +289,7 @@ impl SessionState {
 
     fn cancellation(&self) -> &SessionCancellation {
         #[cfg(test)]
-        if let Some(graph) = &self.test_graph {
+        if let Some(graph) = &self.test.graph {
             return &graph.cancellation;
         }
         &self.handle.cancellation
@@ -301,7 +297,7 @@ impl SessionState {
 
     fn coordinator(&self) -> &SessionCoordinatorHandle {
         #[cfg(test)]
-        if let Some(coordinator) = &self.test_coordinator {
+        if let Some(coordinator) = &self.test.coordinator {
             return coordinator;
         }
         &self.handle.coordinator
@@ -860,13 +856,13 @@ async fn close_session(srv: &mut Server) {
     }
     deny_permissions(state.answers(), permission_answers);
     #[cfg(test)]
-    if let Some(coordinator) = &state.test_coordinator
+    if let Some(coordinator) = &state.test.coordinator
         && let Err(error) = coordinator.close().await
     {
         warn!(%error, "failed to close test coordinator");
     }
     #[cfg(test)]
-    if let Some(graph) = state.test_graph {
+    if let Some(graph) = state.test.graph {
         graph
             .manager
             .suspend(headless::SESSION_SHUTDOWN_TIMEOUT)
@@ -964,11 +960,7 @@ fn install_session(
     let session = srv.session.insert(SessionState {
         handle,
         #[cfg(test)]
-        test_coordinator: None,
-        #[cfg(test)]
-        test_graph: None,
-        #[cfg(test)]
-        _test_storage: None,
+        test: Default::default(),
         orchestration: Some(orchestration),
         pending,
         command_registry,

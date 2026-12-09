@@ -53,6 +53,14 @@ use makima_agent::session::SessionEventPump;
 use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
 
+/// What a test substitutes for the parts of a session it does not open.
+#[derive(Default)]
+pub(super) struct TestOverrides {
+    pub(super) coordinator: Option<SessionCoordinatorHandle>,
+    pub(super) graph: Option<headless::InteractiveHandle>,
+    pub(super) _storage: Option<tempfile::TempDir>,
+}
+
 const QUESTION_TOOL: &str = "acp_ask_probe";
 const SEEDED_QUESTION: &str = "question before compaction";
 const COMPACTED: u32 = 120;
@@ -415,7 +423,8 @@ async fn managed_test_session(
     let session = srv.session.as_mut().unwrap();
     let id = session.handle.session_id.clone();
     session
-        .test_coordinator
+        .test
+        .coordinator
         .take()
         .unwrap()
         .close()
@@ -541,7 +550,7 @@ async fn managed_test_session(
             headless::default_model_preparer(Arc::default()),
         ),
     );
-    session.test_coordinator = Some(coordinator.clone());
+    session.test.coordinator = Some(coordinator.clone());
     session.option_projection = Some(Arc::new(OptionProjection {
         out_tx: srv.out_tx.clone(),
         session_id: SessionId::from(session.handle.session_id.to_string()),
@@ -562,7 +571,7 @@ async fn managed_test_session(
         PUMP_TRUSTED,
         None,
     );
-    session.test_graph = Some(handle);
+    session.test.graph = Some(handle);
     srv.lua_event_handle = host.event_handle();
     (host, received, state, notices)
 }
@@ -1927,9 +1936,11 @@ fn server_with_parked_provider(
                 emitted_version: Mutex::new(coordinator.read().options().version),
             })),
             handle,
-            test_coordinator: Some(coordinator),
-            test_graph: None,
-            _test_storage: Some(directory),
+            test: TestOverrides {
+                coordinator: Some(coordinator),
+                graph: None,
+                _storage: Some(directory),
+            },
             orchestration: None,
             pending: Arc::new(Mutex::new(Pending {
                 permissions: HashMap::from([(ANSWERED_ID, answer_rx.key())]),
@@ -2415,7 +2426,7 @@ fn acp_rejected_plugin_option_does_not_mutate_or_checkpoint() {
     );
     let before = coordinator.read().options();
     let session = srv.session.as_mut().unwrap();
-    session.test_coordinator = Some(coordinator.clone());
+    session.test.coordinator = Some(coordinator.clone());
     session.option_projection = Some(Arc::new(OptionProjection {
         out_tx: srv.out_tx.clone(),
         session_id: SessionId::from(session_id.to_string()),
@@ -5086,7 +5097,7 @@ fn cancel_during_pre_turn_compaction_keeps_joined_prompt() {
         within(journal.flush(), "the journal never flushed")
             .await
             .unwrap();
-        let directory = srv.session.as_mut().unwrap()._test_storage.take().unwrap();
+        let directory = srv.session.as_mut().unwrap().test._storage.take().unwrap();
         close_session(&mut srv).await;
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let reopened = open_stored_session_for_test(&storage, stored_id).unwrap();
