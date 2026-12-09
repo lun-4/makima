@@ -1535,7 +1535,7 @@ fn transcript_keeps_tool_groups(last_messages: usize, max_bytes: usize, expected
         .store(Arc::new(crate::HistorySnapshot::new(messages)));
     let turn_id = crate::TurnId::generate();
     let outcome = super::cancelled_outcome(actor.agent_id(), turn_id, TurnCancellationReason::User);
-    super::retire_and_publish(
+    super::finalize::retire_and_publish(
         &actor.inner,
         turn_id,
         outcome,
@@ -3960,7 +3960,7 @@ fn duplicate_finalize_keeps_the_first_settled_identity() {
         Box::new(ScriptedBackend::new()),
     );
     let settle = |turn_id: TurnId, presentation: u64| {
-        super::retire_and_publish(
+        super::finalize::retire_and_publish(
             &actor.inner,
             turn_id,
             super::cancelled_outcome(actor.agent_id(), turn_id, TurnCancellationReason::User),
