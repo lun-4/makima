@@ -88,8 +88,9 @@ mod wake;
 
 use actions::WakeOperation;
 use approval::{ApprovalStep, PendingPlanApproval};
+use commands::{CommandReply, completed};
 use config::{
-    SessionOpKind, dispatch_mode_commit, dispatch_option_change, dispatch_option_toggle,
+    ConfigTarget, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
 use lifecycle::NewTab;
@@ -102,9 +103,8 @@ use models::{StartupPrepare, discover_models};
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
 use orchestration::OrchestrationRevision;
 use runtime::{
-    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, complete_option_toggle,
-    drain_session_tool_lifecycles, ensure_replacement_lock_available, replace_session_runtime,
-    rollback_startup_runtimes, selected_agent, selected_graph_agent,
+    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, drain_session_tool_lifecycles,
+    ensure_replacement_lock_available, replace_session_runtime, rollback_startup_runtimes,
 };
 use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};

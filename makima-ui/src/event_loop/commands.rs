@@ -5,7 +5,10 @@ use color_eyre::eyre::eyre;
 
 use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
 use makima_agent::session::set_title;
-use makima_commands::{BuiltinOperation, CommandError, HostResponse};
+use makima_commands::{
+    BuiltinOperation, CommandError, CommandOutcome, HostContextRequest, HostContextResponse,
+    HostRequest, HostResponse,
+};
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
 use makima_lua::{SessionRequest, UiReply};
@@ -17,6 +20,7 @@ use crate::app::App;
 use crate::command_runtime::CommandEvent;
 use crate::components::Action;
 
+use super::config::ConfigTarget;
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LockSettlement,
     NOT_LIVE_ERR, NewTab, RenewingDeletionLease, SessionStatus, bounded_session_op, claim_lock,
@@ -37,6 +41,20 @@ pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     })
 }
 
+pub(super) type CommandReply = flume::Sender<Result<HostResponse, CommandError>>;
+
+/// What a command reply carries once a dispatched operation settles.
+pub(super) fn completed(result: Result<(), String>) -> Result<HostResponse, CommandError> {
+    result
+        .map(|()| HostResponse::Completed)
+        .map_err(|error| CommandError::Producer(Arc::from(error)))
+}
+
+/// A dispatched operation answers later; only a failure to dispatch answers now.
+fn deferred(dispatched: Result<(), CommandError>) -> Option<Result<HostResponse, CommandError>> {
+    dispatched.err().map(Err)
+}
+
 pub(super) fn command_target_index(
     targets: impl IntoIterator<Item = makima_commands::InvocationTargetId>,
     target: makima_commands::InvocationTargetId,
@@ -47,30 +65,17 @@ pub(super) fn command_target_index(
 }
 
 impl EventLoop<'_> {
-    /// The one save trigger. A checkpoint writes only on a real change, so
-    /// every tool result reaches disk within a frame while an idle session
-    /// writes nothing.
     pub(super) fn handle_command(&mut self, event: CommandEvent) {
         let target = match &event {
             CommandEvent::Host { target, .. } | CommandEvent::Outcome { target, .. } => *target,
         };
-        let Some(index) = command_target_index(
+        let index = command_target_index(
             self.sessions
                 .iter()
                 .map(|runtime| runtime.app.command_target.id()),
             target,
-        ) else {
-            if let CommandEvent::Host { reply, .. } = event {
-                let _ = reply.send(Err(CommandError::StaleTarget));
-            }
-            return;
-        };
-        if self.sessions[index].app.restore_in_progress {
-            if let CommandEvent::Host { reply, .. } = event {
-                let _ = reply.send(Err(CommandError::StaleTarget));
-            }
-            return;
-        }
+        )
+        .filter(|&index| !self.sessions[index].app.restore_in_progress);
         match event {
             CommandEvent::Host {
                 request,
@@ -78,215 +83,174 @@ impl EventLoop<'_> {
                 reply,
                 ..
             } => {
-                if let Some(pinned) = &admission
-                    && (pinned.validate().is_err() || pinned.target.validate_live().is_err())
-                {
-                    let _ = reply.send(Err(CommandError::StaleTarget));
-                    return;
-                }
-                if let makima_commands::HostRequest::Builtin(operation) = &request {
-                    if matches!(
-                        operation,
-                        BuiltinOperation::ToggleFast | BuiltinOperation::ToggleWorkflow
-                    ) {
-                        let id = if matches!(operation, BuiltinOperation::ToggleFast) {
-                            FAST_OPTION_ID
-                        } else {
-                            WORKFLOW_OPTION_ID
-                        };
-                        let result = admission
-                            .as_ref()
-                            .ok_or(CommandError::StaleTarget)
-                            .and_then(|pinned| {
-                                self.dispatch_pinned_toggle(index, pinned, id, Some(reply.clone()))
-                                    .map_err(|error| CommandError::Producer(Arc::from(error)))
-                            });
-                        if let Err(error) = result {
-                            let _ = reply.send(Err(error));
-                        }
-                        return;
-                    }
-                    if matches!(operation, BuiltinOperation::ReloadContext) {
-                        let result = admission
-                            .as_ref()
-                            .ok_or(CommandError::StaleTarget)
-                            .and_then(|pinned| {
-                                self.dispatch_context_reload(index, pinned, reply.clone())
-                                    .map_err(|error| CommandError::Producer(Arc::from(error)))
-                            });
-                        if let Err(error) = result {
-                            let _ = reply.send(Err(error));
-                        }
-                        return;
-                    }
-                    if let BuiltinOperation::Compact(instructions) = operation {
-                        let result = admission
-                            .as_ref()
-                            .ok_or(CommandError::StaleTarget)
-                            .and_then(|pinned| {
-                                self.pinned_actor(index, pinned)
-                                    .map_err(|error| CommandError::Producer(Arc::from(error)))
-                            })
-                            .and_then(|actor| {
-                                let run_id = actor.reserve_presentation(actor.presentation_id());
-                                actor
-                                    .push_compact(run_id, instructions.clone())
-                                    .map(drop)
-                                    .map_err(|error| {
-                                        CommandError::Producer(Arc::from(error.to_string()))
-                                    })
-                            });
-                        let _ = reply.send(result.map(|()| HostResponse::Completed));
-                        return;
-                    }
-                    let selection = match operation {
-                        BuiltinOperation::SelectModel(selection) => Some(selection.clone()),
-                        BuiltinOperation::SetModel { spec } => {
-                            Some(makima_commands::ModelSelection {
-                                spec: Some(Arc::clone(spec)),
-                                ..Default::default()
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(selection) = selection {
-                        let Some(pinned) = admission else {
-                            let _ = reply.send(Err(CommandError::StaleTarget));
-                            return;
-                        };
-                        self.dispatch_model_selection(index, Some(*pinned), selection, Some(reply));
-                        return;
-                    }
-                }
-                if let makima_commands::HostRequest::Builtin(BuiltinOperation::ChangeDirectory {
-                    path,
-                }) = &request
-                {
-                    let result = admission
-                        .as_ref()
-                        .ok_or(CommandError::StaleTarget)
-                        .and_then(|pinned| {
-                            self.dispatch_pinned_directory(index, pinned, path.clone())
-                                .map_err(|error| CommandError::Producer(Arc::from(error)))
-                        });
-                    let _ = reply.send(result.map(|()| HostResponse::Completed));
-                    return;
-                }
-                if matches!(
-                    request,
-                    makima_commands::HostRequest::Context(
-                        makima_commands::HostContextRequest::WorkingDirectory
-                    )
-                ) {
-                    let result = admission
-                        .as_ref()
-                        .ok_or(CommandError::StaleTarget)
-                        .and_then(|pinned| {
-                            self.pinned_actor(index, pinned)
-                                .map_err(|_| CommandError::StaleTarget)
-                        })
-                        .and_then(|actor| actor.effective_config().ok_or(CommandError::StaleTarget))
-                        .map(|config| {
-                            HostResponse::Context(
-                                makima_commands::HostContextResponse::WorkingDirectory(
-                                    config.context.cwd().to_path_buf(),
-                                ),
-                            )
-                        });
-                    let _ = reply.send(result);
-                    return;
-                }
-                if matches!(
-                    request,
-                    makima_commands::HostRequest::Context(
-                        makima_commands::HostContextRequest::FastModeSupported
-                    )
-                ) {
-                    let result = admission
-                        .as_ref()
-                        .ok_or(CommandError::StaleTarget)
-                        .and_then(|pinned| {
-                            self.pinned_actor(index, pinned)
-                                .map_err(|_| CommandError::StaleTarget)
-                        })
-                        .and_then(|actor| actor.effective_config().ok_or(CommandError::StaleTarget))
-                        .map(|config| {
-                            HostResponse::Context(
-                                makima_commands::HostContextResponse::FastModeSupported(
-                                    config.model.supports_fast() || config.model.fast_pending(),
-                                ),
-                            )
-                        });
-                    let _ = reply.send(result);
-                    return;
-                }
-                if matches!(
-                    request,
-                    makima_commands::HostRequest::Context(
-                        makima_commands::HostContextRequest::ModelSpecs
-                    )
-                ) {
-                    let result = admission
-                        .as_ref()
-                        .ok_or(CommandError::StaleTarget)
-                        .and_then(|pinned| self.target_model_specs(pinned));
-                    let _ = reply.send(result);
-                    return;
-                }
-                if matches!(
-                    request,
-                    makima_commands::HostRequest::Builtin(BuiltinOperation::OpenModelPicker)
-                ) {
-                    let result = admission
-                        .ok_or(CommandError::StaleTarget)
-                        .and_then(|pinned| {
-                            self.pinned_actor(index, &pinned)
-                                .map_err(|_| CommandError::StaleTarget)?;
-                            self.sessions[index].app.open_pinned_model_picker(*pinned)
-                        });
-                    if result.is_ok() {
-                        self.handle_action(index, Action::RefreshModels);
-                        self.sync_model_discovery();
-                    }
-                    let _ = reply.send(result.map(|()| HostResponse::Completed));
-                    return;
-                }
-                let result = self.sessions[index].app.execute_host_request(request);
-                match result {
-                    Ok((response, actions)) => {
-                        self.dispatch(index, actions);
-                        let _ = reply.send(Ok(response));
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                    }
+                let response = match index {
+                    Some(index) => self.host_request(index, request, admission, &reply),
+                    None => Some(Err(CommandError::StaleTarget)),
+                };
+                if let Some(response) = response {
+                    let _ = reply.send(response);
                 }
             }
             CommandEvent::Outcome {
                 outcome, admission, ..
-            } => match outcome {
-                makima_commands::CommandOutcome::AgentTurn(turn) => {
-                    let actions = self.sessions[index]
-                        .app
-                        .submit_command_turn(turn, admission.as_deref());
-                    self.dispatch(index, actions);
+            } => {
+                let Some(index) = index else {
+                    return;
+                };
+                match outcome {
+                    CommandOutcome::AgentTurn(turn) => {
+                        let actions = self.sessions[index]
+                            .app
+                            .submit_command_turn(turn, admission.as_deref());
+                        self.dispatch(index, actions);
+                    }
+                    CommandOutcome::IsolatedTurn(turn) => {
+                        let actions = self.sessions[index]
+                            .app
+                            .submit_isolated_turn(turn, admission.as_deref());
+                        self.dispatch(index, actions);
+                    }
+                    CommandOutcome::FrontendFeedback(feedback) => {
+                        self.sessions[index].app.present_frontend_feedback(feedback);
+                    }
+                    CommandOutcome::Failed(error) => {
+                        self.sessions[index].app.flash(error.to_string());
+                    }
+                    CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => {}
                 }
-                makima_commands::CommandOutcome::IsolatedTurn(turn) => {
-                    let actions = self.sessions[index]
-                        .app
-                        .submit_isolated_turn(turn, admission.as_deref());
-                    self.dispatch(index, actions);
-                }
-                makima_commands::CommandOutcome::FrontendFeedback(feedback) => {
-                    self.sessions[index].app.present_frontend_feedback(feedback);
-                }
-                makima_commands::CommandOutcome::Failed(error) => {
-                    self.sessions[index].app.flash(error.to_string());
-                }
-                makima_commands::CommandOutcome::ManualCompaction(_)
-                | makima_commands::CommandOutcome::Completed => {}
-            },
+            }
         }
+    }
+
+    /// The answer to {request}, or `None` when an operation dispatched off the
+    /// loop answers {reply} once it settles.
+    fn host_request(
+        &mut self,
+        index: usize,
+        request: HostRequest,
+        admission: Option<Box<PinnedCommandTarget>>,
+        reply: &CommandReply,
+    ) -> Option<Result<HostResponse, CommandError>> {
+        if let Some(pinned) = &admission
+            && (pinned.validate().is_err() || pinned.target.validate_live().is_err())
+        {
+            return Some(Err(CommandError::StaleTarget));
+        }
+        let pinned = admission.as_deref().ok_or(CommandError::StaleTarget);
+        let producer = |error: String| CommandError::Producer(Arc::from(error));
+        let stale = |_| CommandError::StaleTarget;
+        let pinned_config = |pinned| {
+            self.target_actor(index, ConfigTarget::Pinned(pinned))
+                .map_err(stale)?
+                .effective_config()
+                .ok_or(CommandError::StaleTarget)
+        };
+        match request {
+            HostRequest::Builtin(BuiltinOperation::ToggleFast) => {
+                deferred(pinned.and_then(|pinned| {
+                    self.dispatch_toggle(index, pinned, FAST_OPTION_ID, reply.clone())
+                        .map_err(producer)
+                }))
+            }
+            HostRequest::Builtin(BuiltinOperation::ToggleWorkflow) => {
+                deferred(pinned.and_then(|pinned| {
+                    self.dispatch_toggle(index, pinned, WORKFLOW_OPTION_ID, reply.clone())
+                        .map_err(producer)
+                }))
+            }
+            HostRequest::Builtin(BuiltinOperation::ReloadContext) => {
+                deferred(pinned.and_then(|pinned| {
+                    self.dispatch_context_reload(index, pinned, reply.clone())
+                        .map_err(producer)
+                }))
+            }
+            HostRequest::Builtin(BuiltinOperation::Compact(instructions)) => Some(
+                pinned
+                    .and_then(|pinned| {
+                        self.target_actor(index, ConfigTarget::Pinned(pinned))
+                            .map_err(producer)
+                    })
+                    .and_then(|actor| {
+                        let run_id = actor.reserve_presentation(actor.presentation_id());
+                        actor
+                            .push_compact(run_id, instructions)
+                            .map(drop)
+                            .map_err(|error| producer(error.to_string()))
+                    })
+                    .map(|()| HostResponse::Completed),
+            ),
+            HostRequest::Builtin(BuiltinOperation::SelectModel(selection)) => {
+                self.select_model(index, admission, selection, reply)
+            }
+            HostRequest::Builtin(BuiltinOperation::SetModel { spec }) => self.select_model(
+                index,
+                admission,
+                makima_commands::ModelSelection {
+                    spec: Some(spec),
+                    ..Default::default()
+                },
+                reply,
+            ),
+            HostRequest::Builtin(BuiltinOperation::ChangeDirectory { path }) => Some(
+                pinned
+                    .and_then(|pinned| {
+                        self.dispatch_directory(index, pinned, path)
+                            .map_err(producer)
+                    })
+                    .map(|()| HostResponse::Completed),
+            ),
+            HostRequest::Context(HostContextRequest::WorkingDirectory) => {
+                Some(pinned.and_then(pinned_config).map(|config| {
+                    HostResponse::Context(HostContextResponse::WorkingDirectory(
+                        config.context.cwd().to_path_buf(),
+                    ))
+                }))
+            }
+            HostRequest::Context(HostContextRequest::FastModeSupported) => {
+                Some(pinned.and_then(pinned_config).map(|config| {
+                    HostResponse::Context(HostContextResponse::FastModeSupported(
+                        config.model.supports_fast() || config.model.fast_pending(),
+                    ))
+                }))
+            }
+            HostRequest::Context(HostContextRequest::ModelSpecs) => {
+                Some(pinned.and_then(|pinned| self.target_model_specs(pinned)))
+            }
+            HostRequest::Builtin(BuiltinOperation::OpenModelPicker) => {
+                let result = admission
+                    .ok_or(CommandError::StaleTarget)
+                    .and_then(|pinned| {
+                        self.target_actor(index, ConfigTarget::Pinned(&pinned))
+                            .map_err(stale)?;
+                        self.sessions[index].app.open_pinned_model_picker(*pinned)
+                    });
+                if result.is_ok() {
+                    self.handle_action(index, Action::RefreshModels);
+                    self.sync_model_discovery();
+                }
+                Some(result.map(|()| HostResponse::Completed))
+            }
+            request => Some(self.sessions[index].app.execute_host_request(request).map(
+                |(response, actions)| {
+                    self.dispatch(index, actions);
+                    response
+                },
+            )),
+        }
+    }
+
+    fn select_model(
+        &mut self,
+        index: usize,
+        admission: Option<Box<PinnedCommandTarget>>,
+        selection: makima_commands::ModelSelection,
+        reply: &CommandReply,
+    ) -> Option<Result<HostResponse, CommandError>> {
+        let Some(pinned) = admission else {
+            return Some(Err(CommandError::StaleTarget));
+        };
+        self.dispatch_model_selection(index, Some(*pinned), selection, Some(reply.clone()));
+        None
     }
 
     /// `List` and `ListAll` reply from a background task (the scan can be

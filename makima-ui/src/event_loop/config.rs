@@ -16,7 +16,6 @@ use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, WORKFLOW_OPTION_ID,
 };
 use makima_agent::{AgentRef, GraphLifecycle};
-use makima_commands::{CommandError, HostResponse};
 use makima_config::ModelPolicy;
 use makima_lua::orchestration::{
     AgentOrchestration, ConfigMutationReserver, DURABLE_CONFIG_UNAVAILABLE, OrchestrationServices,
@@ -29,9 +28,9 @@ use makima_storage::id::MakimaId;
 use crate::command_runtime::CLOSED_TARGET_ERR;
 
 use super::{
-    CONFIG_EXPIRED_ERR, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR,
-    SESSION_OP_TIMEOUT, SessionRuntime, UNSUPPORTED_AGENT_OPTION_PREFIX, approval,
-    complete_option_toggle,
+    CONFIG_EXPIRED_ERR, CommandReply, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR,
+    NOT_LIVE_ERR, SESSION_OP_TIMEOUT, SessionRuntime, UNSUPPORTED_AGENT_OPTION_PREFIX, approval,
+    completed,
 };
 
 /// Commits mode `id` on `target` and reports it as one session op.
@@ -47,7 +46,7 @@ pub(super) fn dispatch_mode_commit(
     let session = runtime.id();
     let identity = runtime.handles.identity();
     let reservation = target.map_err(ConfigChangeError::from).and_then(|target| {
-        reserve_config_change(&target, &runtime.coordinator, services)
+        reserve_config_change(ConfigTarget::Live(&target), &runtime.coordinator, services)
             .map(|reservation| (target, reservation))
     });
     let storage = storage.clone();
@@ -165,56 +164,61 @@ pub(super) fn runtime_config_mutations(
     })
 }
 
-pub(super) fn reserve_pinned_config_change(
-    pinned: &PinnedCommandTarget,
-    coordinator: &SessionCoordinatorHandle,
-    services: Option<Arc<AgentOrchestration>>,
-) -> Result<ConfigChangeTicket<'static>, ConfigChangeError> {
-    let actor = pinned.actor()?;
-    let root = pinned.target.snapshot()?.parent_id.is_none();
-    let coordinator = coordinator.clone();
-    let pinned = pinned.clone();
-    ConfigChangeTicket::reserve_for_actor(
-        actor,
-        CheckpointPublication::default(),
-        move |publication| {
-            pinned.validate()?;
-            if root {
-                return Ok(coordinator
-                    .reserve_transaction(publication)?
-                    .into_config_mutation());
-            }
-            services
-                .as_deref()
-                .ok_or(DURABLE_CONFIG_UNAVAILABLE)?
-                .reserve_config_mutation(&pinned.target, publication)
-        },
-    )
+/// The agent a config change lands on: the one a command pinned at admission,
+/// or the live one a UI action picked.
+#[derive(Clone, Copy)]
+pub(super) enum ConfigTarget<'a> {
+    Pinned(&'a PinnedCommandTarget),
+    Live(&'a AgentRef),
+}
+
+impl ConfigTarget<'_> {
+    pub(super) fn agent(&self) -> &AgentRef {
+        match self {
+            Self::Pinned(pinned) => &pinned.target,
+            Self::Live(target) => target,
+        }
+    }
 }
 
 pub(super) fn reserve_config_change(
-    target: &AgentRef,
+    target: ConfigTarget<'_>,
     coordinator: &SessionCoordinatorHandle,
     services: Option<Arc<AgentOrchestration>>,
 ) -> Result<ConfigChangeTicket<'static>, ConfigChangeError> {
-    let root = target.snapshot()?.parent_id.is_none();
+    let actor = match target {
+        ConfigTarget::Pinned(pinned) => Some(pinned.actor()?),
+        ConfigTarget::Live(_) => None,
+    };
+    let root = target.agent().snapshot()?.parent_id.is_none();
     let coordinator = coordinator.clone();
-    let child = target.clone();
-    ConfigChangeTicket::reserve(
-        target,
-        CheckpointPublication::default(),
-        move |publication| {
-            if root {
-                return Ok(coordinator
-                    .reserve_transaction(publication)?
-                    .into_config_mutation());
-            }
-            services
-                .as_deref()
-                .ok_or(DURABLE_CONFIG_UNAVAILABLE)?
-                .reserve_config_mutation(&child, publication)
-        },
-    )
+    let reserve_mutation = move |agent: &AgentRef, publication| {
+        if root {
+            return Ok(coordinator
+                .reserve_transaction(publication)?
+                .into_config_mutation());
+        }
+        services
+            .as_deref()
+            .ok_or(DURABLE_CONFIG_UNAVAILABLE)?
+            .reserve_config_mutation(agent, publication)
+    };
+    let publication = CheckpointPublication::default();
+    match (target, actor) {
+        (ConfigTarget::Pinned(pinned), Some(actor)) => {
+            let pinned = pinned.clone();
+            ConfigChangeTicket::reserve_for_actor(actor, publication, move |publication| {
+                pinned.validate()?;
+                reserve_mutation(&pinned.target, publication)
+            })
+        }
+        (target, _) => {
+            let agent = target.agent().clone();
+            ConfigChangeTicket::reserve(target.agent(), publication, move |publication| {
+                reserve_mutation(&agent, publication)
+            })
+        }
+    }
 }
 
 pub(super) async fn commit_model_selection(
@@ -255,14 +259,6 @@ pub(super) async fn prepare_config_change<T>(
         None if publication.cancel() => Err(CONFIG_EXPIRED_ERR.into()),
         None => operation.await,
     }
-}
-
-pub(super) fn dispatch_option_toggle(
-    runtime: &SessionRuntime,
-    id: &'static str,
-    internal_tx: &flume::Sender<InternalEvent>,
-) {
-    dispatch_option_change(runtime, id, None, internal_tx);
 }
 
 pub(super) fn dispatch_option_change(
@@ -333,7 +329,7 @@ impl EventLoop<'_> {
             SessionOpKind::OptionToggled { id, committed } => match result {
                 Ok(()) => {
                     if let Some(enabled) = committed.lock_unpoisoned().take() {
-                        complete_option_toggle(&mut self.sessions[idx].app, id, enabled);
+                        self.sessions[idx].app.apply_toggled_option(id, enabled);
                     }
                 }
                 Err(error) => self.sessions[idx].app.flash(error),
@@ -372,29 +368,34 @@ impl EventLoop<'_> {
         self.sessions[idx].app.record_recent_model(spec);
     }
 
-    pub(super) fn pinned_actor(
+    /// The actor behind {target}, once it is checked to live in session {idx}.
+    pub(super) fn target_actor(
         &self,
         idx: usize,
-        pinned: &PinnedCommandTarget,
+        target: ConfigTarget<'_>,
     ) -> Result<makima_agent::AgentActorHandle, String> {
         let (manager, root) = self.sessions[idx].handles.manager_and_root();
-        if !manager.reference(root).same_manager(&pinned.target) {
+        let agent = target.agent();
+        if !manager.reference(root).same_manager(agent) {
             return Err(NOT_LIVE_ERR.into());
         }
-        pinned
-            .target
-            .validate_live()
-            .map_err(|error| error.to_string())?;
-        pinned.actor()
+        agent.validate_live().map_err(|error| error.to_string())?;
+        match target {
+            ConfigTarget::Pinned(pinned) => pinned.actor(),
+            ConfigTarget::Live(agent) => agent
+                .manager()
+                .actor(agent.id())
+                .map_err(|error| error.to_string()),
+        }
     }
 
     pub(super) fn dispatch_context_reload(
         &self,
         idx: usize,
         pinned: &PinnedCommandTarget,
-        reply: flume::Sender<Result<HostResponse, CommandError>>,
+        reply: CommandReply,
     ) -> Result<(), String> {
-        let actor = self.pinned_actor(idx, pinned)?;
+        let actor = self.target_actor(idx, ConfigTarget::Pinned(pinned))?;
         let runtime = &self.sessions[idx];
         let admission = pinned.clone();
         let publication = CheckpointPublication::default();
@@ -414,12 +415,7 @@ impl EventLoop<'_> {
         smol::spawn(async move {
             let _registration = registration;
             let result = ticket.commit().await.map_err(|error| error.to_string());
-            let _ = reply.send(
-                result
-                    .clone()
-                    .map(|()| HostResponse::Completed)
-                    .map_err(|error| CommandError::Producer(Arc::from(error))),
-            );
+            let _ = reply.send(completed(result.clone()));
             let _ = internal.send(InternalEvent::SessionOp {
                 session,
                 runtime: identity,
@@ -431,54 +427,24 @@ impl EventLoop<'_> {
         Ok(())
     }
 
-    pub(super) fn dispatch_pinned_toggle(
-        &mut self,
+    pub(super) fn dispatch_toggle(
+        &self,
         idx: usize,
         pinned: &PinnedCommandTarget,
         id: &'static str,
-        reply: Option<flume::Sender<Result<HostResponse, CommandError>>>,
+        reply: CommandReply,
     ) -> Result<(), String> {
-        self.pinned_actor(idx, pinned)?;
-        self.dispatch_target_toggle_on(idx, &pinned.target, Some(pinned), id, reply)
-    }
-
-    #[cfg(test)]
-    pub(super) fn dispatch_target_toggle(
-        &mut self,
-        idx: usize,
-        target: &AgentRef,
-        id: &'static str,
-        reply: Option<flume::Sender<Result<HostResponse, CommandError>>>,
-    ) -> Result<(), String> {
-        self.dispatch_target_toggle_on(idx, target, None, id, reply)
-    }
-
-    pub(super) fn dispatch_target_toggle_on(
-        &mut self,
-        idx: usize,
-        target: &AgentRef,
-        pinned: Option<&PinnedCommandTarget>,
-        id: &'static str,
-        reply: Option<flume::Sender<Result<HostResponse, CommandError>>>,
-    ) -> Result<(), String> {
-        self.target_actor(idx, target)?;
+        self.target_actor(idx, ConfigTarget::Pinned(pinned))?;
         let change = match id {
             FAST_OPTION_ID => ConfigChange::ToggleFast,
             WORKFLOW_OPTION_ID => ConfigChange::ToggleWorkflow,
             _ => return Err(format!("{UNSUPPORTED_AGENT_OPTION_PREFIX}: {id}")),
         };
-        let ticket = match pinned {
-            Some(pinned) => reserve_pinned_config_change(
-                pinned,
-                &self.sessions[idx].coordinator,
-                Some(Arc::clone(&self.orchestration)),
-            ),
-            None => reserve_config_change(
-                target,
-                &self.sessions[idx].coordinator,
-                Some(Arc::clone(&self.orchestration)),
-            ),
-        }
+        let ticket = reserve_config_change(
+            ConfigTarget::Pinned(pinned),
+            &self.sessions[idx].coordinator,
+            Some(Arc::clone(&self.orchestration)),
+        )
         .map_err(|error| error.to_string())?;
         let session = self.sessions[idx].id();
         let runtime = self.sessions[idx].handles.identity();
@@ -489,14 +455,7 @@ impl EventLoop<'_> {
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string());
-            if let Some(reply) = reply {
-                let _ = reply.send(
-                    result
-                        .clone()
-                        .map(|()| HostResponse::Completed)
-                        .map_err(|error| CommandError::Producer(Arc::from(error))),
-                );
-            }
+            let _ = reply.send(completed(result.clone()));
             let _ = internal_tx.send(InternalEvent::SessionOp {
                 session,
                 runtime,
@@ -508,48 +467,21 @@ impl EventLoop<'_> {
         Ok(())
     }
 
-    pub(super) fn dispatch_pinned_directory(
+    pub(super) fn dispatch_directory(
         &self,
         idx: usize,
         pinned: &PinnedCommandTarget,
         path: PathBuf,
     ) -> Result<(), String> {
-        self.pinned_actor(idx, pinned)?;
-        self.dispatch_target_directory_on(idx, &pinned.target, Some(pinned), path)
-    }
-
-    pub(super) fn dispatch_target_directory(
-        &self,
-        idx: usize,
-        target: &AgentRef,
-        path: PathBuf,
-    ) -> Result<(), String> {
-        self.dispatch_target_directory_on(idx, target, None, path)
-    }
-
-    pub(super) fn dispatch_target_directory_on(
-        &self,
-        idx: usize,
-        target: &AgentRef,
-        pinned: Option<&PinnedCommandTarget>,
-        path: PathBuf,
-    ) -> Result<(), String> {
-        self.target_actor(idx, target)?;
-        let ticket = match pinned {
-            Some(pinned) => reserve_pinned_config_change(
-                pinned,
-                &self.sessions[idx].coordinator,
-                Some(Arc::clone(&self.orchestration)),
-            ),
-            None => reserve_config_change(
-                target,
-                &self.sessions[idx].coordinator,
-                Some(Arc::clone(&self.orchestration)),
-            ),
-        }
+        self.target_actor(idx, ConfigTarget::Pinned(pinned))?;
+        let ticket = reserve_config_change(
+            ConfigTarget::Pinned(pinned),
+            &self.sessions[idx].coordinator,
+            Some(Arc::clone(&self.orchestration)),
+        )
         .map_err(|error| error.to_string())?;
         let root = self.sessions[idx].handles.manager_and_root().1;
-        let is_root = target.id() == root;
+        let is_root = pinned.target.id() == root;
         let session = self.sessions[idx].id();
         let runtime = self.sessions[idx].handles.identity();
         let internal_tx = self.internal_tx.clone();
@@ -622,29 +554,12 @@ impl EventLoop<'_> {
         }))
     }
 
-    pub(super) fn target_actor(
-        &self,
-        idx: usize,
-        target: &AgentRef,
-    ) -> Result<makima_agent::AgentActorHandle, String> {
-        let (manager, root) = self.sessions[idx].handles.manager_and_root();
-        let root = manager.lookup(root).map_err(|error| error.to_string())?;
-        if !root.same_manager(target) {
-            return Err(NOT_LIVE_ERR.to_owned());
-        }
-        target.validate_live().map_err(|error| error.to_string())?;
-        target
-            .manager()
-            .actor(target.id())
-            .map_err(|error| error.to_string())
-    }
-
     pub(super) fn dispatch_model_selection(
         &mut self,
         idx: usize,
         target: Option<PinnedCommandTarget>,
         selection: makima_commands::ModelSelection,
-        reply: Option<flume::Sender<Result<HostResponse, CommandError>>>,
+        reply: Option<CommandReply>,
     ) {
         let (_, root) = self.sessions[idx].handles.manager_and_root();
         let root_spec = target
@@ -657,9 +572,9 @@ impl EventLoop<'_> {
         let reservation = target
             .ok_or_else(|| CLOSED_TARGET_ERR.into())
             .and_then(|target| {
-                self.pinned_actor(idx, &target)?;
-                let ticket = reserve_pinned_config_change(
-                    &target,
+                self.target_actor(idx, ConfigTarget::Pinned(&target))?;
+                let ticket = reserve_config_change(
+                    ConfigTarget::Pinned(&target),
                     &self.sessions[idx].coordinator,
                     Some(Arc::clone(&self.orchestration)),
                 )?;
@@ -693,11 +608,7 @@ impl EventLoop<'_> {
                 });
             }
             if let Some(reply) = reply {
-                let _ = reply.send(
-                    result
-                        .map(|()| HostResponse::Completed)
-                        .map_err(|error| CommandError::Producer(Arc::from(error))),
-                );
+                let _ = reply.send(completed(result));
             } else {
                 let _ = internal_tx.send(InternalEvent::SessionOp {
                     session,

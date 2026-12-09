@@ -17,6 +17,7 @@ use makima_storage::id::MakimaId;
 use makima_storage::session_state::ParentLink;
 use makima_storage::sessions::{HistorySnapshot, StoredRule};
 
+use super::config::ConfigTarget;
 use super::{
     EventLoop, InternalEvent, SESSION_OP_TIMEOUT, SessionLockState, SessionRuntime,
     bounded_session_op,
@@ -246,7 +247,7 @@ impl EventLoop<'_> {
         deadline: impl Future<Output = ()> + Send + 'static,
     ) {
         if let Err(error) = self
-            .target_actor(idx, &prepared.target)
+            .target_actor(idx, ConfigTarget::Live(&prepared.target))
             .and_then(|_| self.sessions[idx].check_plan_approval(&prepared))
         {
             return self.sessions[idx].abort_plan_approval(error);
@@ -517,7 +518,7 @@ impl EventLoop<'_> {
                 .prepare_idle_subtree(selected)
                 .map_err(idle_error_message)?;
             let target = manager.lookup(selected).map_err(idle_error_message)?;
-            let actor = self.target_actor(idx, &target)?;
+            let actor = self.target_actor(idx, ConfigTarget::Live(&target))?;
             let template = makima_lua::orchestration::OrchestrationServices::template(
                 &*self.orchestration,
                 &target,

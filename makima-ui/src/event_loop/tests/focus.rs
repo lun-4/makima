@@ -84,7 +84,7 @@ fn select_restored_chat(event_loop: &mut EventLoop<'_>) {
             .target_agent(&event_loop.sessions[0].app.command_target)
             .is_none()
     );
-    assert!(event_loop.selected_target(0).is_none());
+    assert!(event_loop.sessions[0].selected_live_agent().is_none());
 }
 
 fn dispatch_slash(event_loop: &mut EventLoop<'_>, command: &str) -> CommandOutcome {
@@ -260,24 +260,19 @@ fn restored_context_queries_reject_missing_admission(request: HostContextRequest
     });
 }
 
-#[test_case(Action::Compact(None); "compact")]
-#[test_case(Action::ChangeDirectory("/".into()); "directory")]
-#[test_case(Action::ChangeMode("build".into()); "mode")]
-fn restored_actions_report_closed_target(action: Action) {
+#[test]
+fn restored_mode_change_reports_closed_target() {
     with_event_loop(|event_loop| {
         select_restored_chat(event_loop);
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let config = actor.effective_config().unwrap();
-        let asynchronous = matches!(action, Action::ChangeMode(_));
-        event_loop.handle_action(0, action);
-        if asynchronous {
-            let event = event_loop
-                .internal_rx
-                .recv_timeout(SESSION_OP_TIMEOUT)
-                .unwrap();
-            event_loop.handle_internal(event);
-        }
+        event_loop.handle_action(0, Action::ChangeMode("build".into()));
+        let event = event_loop
+            .internal_rx
+            .recv_timeout(SESSION_OP_TIMEOUT)
+            .unwrap();
+        event_loop.handle_internal(event);
         assert!(
             event_loop.sessions[0]
                 .app

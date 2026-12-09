@@ -1538,8 +1538,7 @@ fn quits(app: &App, actions: &[Action]) -> bool {
 }
 
 fn cancels(app: &App, actions: &[Action]) -> bool {
-    app.exit_request != ExitRequest::Success
-        && matches!(actions.first(), Some(Action::CancelAgent { .. }))
+    app.exit_request != ExitRequest::Success && matches!(actions.first(), Some(Action::CancelAgent))
 }
 
 /// A selection makes `Ctrl+C` copy first, and copying drops it, so the presses
@@ -2548,9 +2547,9 @@ fn explicit_root_presentation_after_prior_ui_turn(cancel: bool) {
     if cancel {
         let actions = app.handle_cancel();
         assert!(
-            actions.iter().any(
-                |action| matches!(action, Action::CancelAgent { turn_id: None, run_id } if *run_id == RUN_ID)
-            )
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::CancelAgent))
         );
         assert_eq!(app.queue.current_run_id(), Some(RUN_ID + 1));
         app.queue.set_run_id(RUN_ID + 2);
@@ -3686,7 +3685,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     ));
 
     let actions = app.handle_cancel();
-    assert!(matches!(actions.as_slice(), [Action::CancelAgent { .. }]));
+    assert!(matches!(actions.as_slice(), [Action::CancelAgent]));
     assert!(!app.task_picker.is_open());
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert_eq!(app.chats[1].in_progress_count(), 1);
@@ -5603,7 +5602,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
 
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(matches!(&actions[0], Action::CancelAgent { .. }));
+    assert!(matches!(&actions[0], Action::CancelAgent));
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
@@ -5756,10 +5755,7 @@ fn ctrl_c_while_streaming_cancels_instead_of_quitting() {
     let cancelled_run = app.run_id;
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(matches!(
-        &actions[0],
-        Action::CancelAgent { turn_id: Some(_), run_id } if *run_id == cancelled_run
-    ));
+    assert!(matches!(&actions[0], Action::CancelAgent));
     assert!(app.run_id > cancelled_run);
     assert_eq!(app.status, Status::Idle);
     assert_ne!(app.exit_request, ExitRequest::Success);
@@ -10271,7 +10267,7 @@ fn streaming_cancel_wins_over_quit_override() {
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
 
     assert!(
-        matches!(&actions[0], Action::CancelAgent { .. }),
+        matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Ctrl+C is overridden"
     );
     assert_eq!(app.status, Status::Idle);
@@ -10308,7 +10304,7 @@ fn streaming_cancel_wins_over_esc_override() {
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
     assert!(
-        matches!(&actions[0], Action::CancelAgent { .. }),
+        matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Esc is overridden"
     );
     assert_eq!(app.status, Status::Idle);
@@ -11203,7 +11199,7 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert_eq!(actions.len(), 1);
-    assert!(matches!(&actions[0], Action::CancelAgent { .. }));
+    assert!(matches!(&actions[0], Action::CancelAgent));
 }
 
 #[test]

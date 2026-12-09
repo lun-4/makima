@@ -2827,7 +2827,7 @@ impl App {
             return Vec::new();
         };
         let run_id = self.run_id;
-        let (turn_id, fence) = match target.manager().local_cancel(target.id(), run_id) {
+        let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
             Ok(cut) => cut,
             Err(error) => {
                 self.flash(error.to_string());
@@ -2851,7 +2851,7 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         self.status = Status::Idle;
-        vec![Action::CancelAgent { turn_id, run_id }]
+        vec![Action::CancelAgent]
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {

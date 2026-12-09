@@ -1,5 +1,5 @@
 use super::commands::{command_target_index, live_session_row};
-use super::config::reserve_pinned_config_change;
+use super::config::{ConfigTarget, reserve_config_change};
 use super::input::{route_terminal_lifecycle, terminal_focus_event, terminal_input_proves_focus};
 use super::lifecycle::new_session_from_slot;
 use super::lock::{
@@ -101,7 +101,8 @@ fn spawn_root_workflow_toggle(
 ) -> smol::Task<Result<ConfigCommit, ConfigChangeError>> {
     let (manager, root) = runtime.handles.manager_and_root();
     let target = manager.lookup(root).unwrap();
-    let reservation = reserve_config_change(&target, &runtime.coordinator, None).unwrap();
+    let reservation =
+        reserve_config_change(ConfigTarget::Live(&target), &runtime.coordinator, None).unwrap();
     smol::spawn(reservation.commit_change(ConfigChange::ToggleWorkflow))
 }
 
@@ -526,9 +527,12 @@ fn queued_config_retry_rejects_reactivated_target() {
         })
         .unwrap();
         let guard = original.prepare_idle().unwrap();
-        let ticket =
-            reserve_pinned_config_change(&pinned, &event_loop.sessions[0].coordinator, None)
-                .unwrap();
+        let ticket = reserve_config_change(
+            ConfigTarget::Pinned(&pinned),
+            &event_loop.sessions[0].coordinator,
+            None,
+        )
+        .unwrap();
         manager.detach_incarnation(&pinned.incarnation()).unwrap();
         let (_start, wait) = flume::bounded(1);
         let replacement = smol::block_on(manager.ensure_resident_with(root, |_| async move {
@@ -716,7 +720,7 @@ fn yolo_toggle_commits_while_actor_operation_is_pending() {
             .unwrap();
         let (internal_tx, internal_rx) = flume::unbounded();
 
-        dispatch_option_toggle(&runtime, YOLO_OPTION_ID, &internal_tx);
+        dispatch_option_change(&runtime, YOLO_OPTION_ID, None, &internal_tx);
 
         let event = bounded_session_op(
             async {
@@ -985,9 +989,9 @@ fn explicit_fast_toggle_replaces_the_restored_wish() {
         |event_loop| {
             let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
             let actor = manager.actor(root).unwrap();
-            let target = manager.lookup(root).unwrap();
+            let (reply, _response) = flume::bounded(1);
             event_loop
-                .dispatch_target_toggle(0, &target, FAST_OPTION_ID, None)
+                .dispatch_toggle(0, &pin_root(event_loop, 0), FAST_OPTION_ID, reply)
                 .unwrap();
             smol::block_on(async {
                 assert!(!settled_config(&actor).await.fast);
@@ -1052,7 +1056,8 @@ fn expired_provider_preparation_releases_successors() {
         let (manager, root) = runtime.handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let target = manager.lookup(root).unwrap();
-        let ticket = reserve_config_change(&target, &runtime.coordinator, None).unwrap();
+        let ticket =
+            reserve_config_change(ConfigTarget::Live(&target), &runtime.coordinator, None).unwrap();
         let (started_tx, started_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
         let (finished_tx, finished_rx) = flume::bounded(1);
@@ -1103,7 +1108,7 @@ fn completion_snapshot_cannot_be_regressed_by_queued_commit(failed: bool) {
             let (queued_tx, queued_rx) = flume::unbounded();
             let observer = std::mem::replace(&mut event_loop.sessions[0].config_commits, queued_rx);
             let reservation = reserve_config_change(
-                &manager.lookup(root).unwrap(),
+                ConfigTarget::Live(&manager.lookup(root).unwrap()),
                 &event_loop.sessions[0].coordinator,
                 None,
             )
@@ -1170,19 +1175,22 @@ fn retired_runtime_completion_and_projection_are_ignored() {
         smol::block_on(async {
             let old = &event_loop.sessions[0];
             let (manager, root) = old.handles.manager_and_root();
-            let commit =
-                reserve_config_change(&manager.lookup(root).unwrap(), &old.coordinator, None)
-                    .unwrap()
-                    .commit_change(ConfigChange::Patch(ConfigPatch {
-                        model: Some(makima_agent::actor::PreparedModel {
-                            model: model_named("retired-model"),
-                            provider: Arc::new(StubProvider),
-                        }),
-                        workflow: Some(true),
-                        ..Default::default()
-                    }))
-                    .await
-                    .unwrap();
+            let commit = reserve_config_change(
+                ConfigTarget::Live(&manager.lookup(root).unwrap()),
+                &old.coordinator,
+                None,
+            )
+            .unwrap()
+            .commit_change(ConfigChange::Patch(ConfigPatch {
+                model: Some(makima_agent::actor::PreparedModel {
+                    model: model_named("retired-model"),
+                    provider: Arc::new(StubProvider),
+                }),
+                workflow: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
             let session = old.id();
             commit_root_plan_mode(event_loop);
             let completion = event_loop.internal_rx.recv_async().await.unwrap();
@@ -1323,13 +1331,13 @@ fn toggle_behind_a_held_lease_waits_and_keeps_both_intents() {
         let reservation = coordinator
             .reserve_transaction(CheckpointPublication::default())
             .unwrap();
-        dispatch_option_toggle(&runtime, YOLO_OPTION_ID, &internal_tx);
+        dispatch_option_change(&runtime, YOLO_OPTION_ID, None, &internal_tx);
         drop(reservation);
 
         let mut committed = Vec::new();
         for index in 0..2 {
             if index > 0 {
-                dispatch_option_toggle(&runtime, YOLO_OPTION_ID, &internal_tx);
+                dispatch_option_change(&runtime, YOLO_OPTION_ID, None, &internal_tx);
             }
             let InternalEvent::SessionOp {
                 session,
@@ -2076,6 +2084,18 @@ pub(super) fn with_event_loop_providers(
         |harness| harness.runtime(harness.session()),
         test,
     );
+}
+
+fn pin_root(event_loop: &EventLoop<'_>, idx: usize) -> PinnedCommandTarget {
+    let (manager, root) = event_loop.sessions[idx].handles.manager_and_root();
+    PinnedCommandTarget::pin(TrustedTarget {
+        target: manager.lookup(root).unwrap(),
+        template: event_loop.sessions[idx]
+            .handles
+            .orchestration_template
+            .clone(),
+    })
+    .unwrap()
 }
 
 fn with_event_loop_runtime(
@@ -5272,7 +5292,8 @@ fn restored_plan_prepares_saved_path_before_actor_admission(blocked: bool) {
     smol::block_on(async {
         let (manager, root) = runtime.handles.manager_and_root();
         let target = manager.lookup(root).unwrap();
-        let ticket = reserve_config_change(&target, &runtime.coordinator, None).unwrap();
+        let ticket =
+            reserve_config_change(ConfigTarget::Live(&target), &runtime.coordinator, None).unwrap();
         ticket
             .commit_change(ConfigChange::ToggleWorkflow)
             .await
@@ -7201,14 +7222,13 @@ fn queued_relative_directory_uses_fifo_predecessor() {
     with_event_loop(|event_loop| {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
-        let target = manager.lookup(root).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let base = directory.path().canonicalize().unwrap();
         let child = base.join("child");
         std::fs::create_dir(&child).unwrap();
         let barrier = actor.reserve_prepared_operation(None).unwrap();
         event_loop
-            .dispatch_target_directory(0, &target, PathBuf::from("child"))
+            .dispatch_directory(0, &pin_root(event_loop, 0), PathBuf::from("child"))
             .unwrap();
         barrier
             .resolve(Some(ConfigChange::WorkingDirectory(base)))
@@ -7361,11 +7381,7 @@ fn failed_directory_persistence_does_not_publish_actor_context() {
         event_loop.sessions[0].coordinator.retire();
         assert!(
             event_loop
-                .dispatch_target_directory(
-                    0,
-                    &manager.lookup(root).unwrap(),
-                    directory.path().to_path_buf(),
-                )
+                .dispatch_directory(0, &pin_root(event_loop, 0), directory.path().to_path_buf(),)
                 .is_err()
         );
         assert!(Arc::ptr_eq(&original, &actor.effective_config().unwrap()));
@@ -7382,11 +7398,19 @@ fn focused_operations_reject_foreign_and_closed_targets() {
         let foreign = test_runtime(model_named("other-model"));
         let (foreign_manager, foreign_root) = foreign.handles.manager_and_root();
         let target = foreign_manager.lookup(foreign_root).unwrap();
-        assert!(event_loop.target_actor(0, &target).is_err());
+        assert!(
+            event_loop
+                .target_actor(0, ConfigTarget::Live(&target))
+                .is_err()
+        );
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let target = manager.lookup(root).unwrap();
         manager.actor(root).unwrap().close();
-        assert!(event_loop.target_actor(0, &target).is_err());
+        assert!(
+            event_loop
+                .target_actor(0, ConfigTarget::Live(&target))
+                .is_err()
+        );
         release_runtime(foreign);
     });
 }
@@ -7801,7 +7825,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 .recv_timeout_for_test(RUNTIME_SHUTDOWN_TIMEOUT)
                 .unwrap();
             if close_before_open {
-                let target = selected_agent(&event_loop.sessions[0]).unwrap();
+                let target = event_loop.sessions[0].selected_live_agent().unwrap();
                 target.manager().actor(target.id()).unwrap().close();
                 event_loop.sync_orchestration();
             }
@@ -7826,7 +7850,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             }
         } else {
             if close_before_open {
-                let target = selected_agent(&event_loop.sessions[0]).unwrap();
+                let target = event_loop.sessions[0].selected_live_agent().unwrap();
                 target.manager().actor(target.id()).unwrap().close();
                 event_loop.sync_orchestration();
                 assert!(
@@ -8238,7 +8262,7 @@ fn unchanged_orchestration_keeps_registered_templates() {
         ));
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let reservation = reserve_config_change(
-            &manager.lookup(root).unwrap(),
+            ConfigTarget::Live(&manager.lookup(root).unwrap()),
             &event_loop.sessions[0].coordinator,
             None,
         )

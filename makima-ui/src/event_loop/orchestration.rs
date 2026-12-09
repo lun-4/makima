@@ -5,7 +5,7 @@ use std::sync::Arc;
 use makima_config::ModelPolicy;
 use makima_lua::orchestration::{OrchestrationServices, TrustedTarget};
 
-use super::{EventLoop, SessionRuntime, runtime_config_mutations, selected_agent};
+use super::{EventLoop, SessionRuntime, runtime_config_mutations};
 
 pub(super) struct OrchestrationRevision {
     pub(super) runtime: u64,
@@ -107,7 +107,7 @@ impl EventLoop<'_> {
                     .command_runtime
                     .command_runner(&runtime.app.command_target),
             );
-            if let Some(target) = selected_agent(runtime) {
+            if let Some(target) = runtime.selected_live_agent() {
                 if let Ok(template) = OrchestrationServices::template(&*self.orchestration, &target)
                 {
                     admissions.insert(
@@ -147,7 +147,8 @@ impl EventLoop<'_> {
                     })
                     .unwrap_or_default()
             } else {
-                selected_agent(runtime)
+                runtime
+                    .selected_live_agent()
                     .and_then(|target| {
                         OrchestrationServices::available_models(&*self.orchestration, &target).ok()
                     })

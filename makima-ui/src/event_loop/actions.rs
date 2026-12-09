@@ -15,9 +15,9 @@ use crate::components::input::Submission;
 use crate::terminal;
 
 use super::{
-    EventLoop, InternalEvent, MOVED_BACKGROUND_PREFIX, NO_MAILBOX_ERR, NOT_LIVE_ERR, SessionStatus,
-    dispatch_mode_commit, dispatch_option_change, dispatch_option_toggle, prepare_terminal_handoff,
-    ring_bell, selected_agent, selected_graph_agent,
+    ConfigTarget, EventLoop, InternalEvent, MOVED_BACKGROUND_PREFIX, NO_MAILBOX_ERR, NOT_LIVE_ERR,
+    SessionStatus, dispatch_mode_commit, dispatch_option_change, prepare_terminal_handoff,
+    ring_bell,
 };
 
 pub(super) enum WakeOperation {
@@ -51,7 +51,7 @@ impl EventLoop<'_> {
         path: &Path,
     ) -> Result<(usize, PathBuf), String> {
         let index = self.target_runtime_index(target)?;
-        let actor = self.target_actor(index, target)?;
+        let actor = self.target_actor(index, ConfigTarget::Live(target))?;
         let config = actor.effective_config().ok_or(NOT_LIVE_ERR)?;
         Ok((index, config.context.cwd().join(path)))
     }
@@ -82,7 +82,7 @@ impl EventLoop<'_> {
 
     pub(super) fn handle_action(&mut self, idx: usize, action: Action) {
         if self.sessions[idx].app.restore_in_progress
-            && !matches!(action, Action::ManualExit | Action::CancelAgent { .. })
+            && !matches!(action, Action::ManualExit | Action::CancelAgent)
         {
             self.sessions[idx]
                 .app
@@ -100,7 +100,7 @@ impl EventLoop<'_> {
                     displayed: Some(run_id),
                 });
             }
-            Action::CancelAgent { .. } => {
+            Action::CancelAgent => {
                 self.sessions[idx].notifications.reset();
             }
             Action::MoveToBackground { agent } => {
@@ -119,7 +119,7 @@ impl EventLoop<'_> {
                 self.wake_agent(idx, target, WakeOperation::Input(submission));
             }
             Action::BeginRewind => {
-                let target = selected_graph_agent(&self.sessions[idx]);
+                let target = self.sessions[idx].selected_graph_agent();
                 if let Some(target) = target.as_ref()
                     && target
                         .snapshot()
@@ -168,19 +168,10 @@ impl EventLoop<'_> {
             }
             Action::ReplaceSession(request) => self.request_replacement(idx, *request),
             Action::ToggleSessionOption { id } => {
-                dispatch_option_toggle(&self.sessions[idx], id, &self.internal_tx);
+                dispatch_option_change(&self.sessions[idx], id, None, &self.internal_tx);
             }
             Action::SetSessionOption { id, enabled } => {
                 dispatch_option_change(&self.sessions[idx], id, Some(enabled), &self.internal_tx);
-            }
-            Action::ChangeDirectory(path) => {
-                let result = self
-                    .selected_target(idx)
-                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
-                    .and_then(|target| self.dispatch_target_directory(idx, &target, path));
-                if let Err(error) = result {
-                    self.sessions[idx].app.flash(format!("cd: {error}"));
-                }
             }
             Action::ChangeModel(spec) => self.dispatch_model_selection(
                 idx,
@@ -202,7 +193,9 @@ impl EventLoop<'_> {
             }
             Action::ChangeMode(mode) => dispatch_mode_commit(
                 &self.sessions[idx],
-                selected_agent(&self.sessions[idx]).ok_or_else(|| CLOSED_TARGET_ERR.to_owned()),
+                self.sessions[idx]
+                    .selected_live_agent()
+                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned()),
                 &self.ctx.storage,
                 self.ctx.lua_event_handle.mode_registry(),
                 Some(Arc::clone(&self.orchestration)),
@@ -225,22 +218,6 @@ impl EventLoop<'_> {
             Action::UnassignTier(spec, tier) => {
                 makima_providers::model_registry::unset_and_persist(&spec, tier, &self.ctx.storage);
             }
-            Action::Compact(instructions) => {
-                let result = self
-                    .selected_target(idx)
-                    .ok_or_else(|| CLOSED_TARGET_ERR.to_owned())
-                    .and_then(|target| self.target_actor(idx, &target))
-                    .and_then(|actor| {
-                        let run_id = actor.reserve_presentation(actor.presentation_id());
-                        actor
-                            .push_compact(run_id, instructions)
-                            .map(drop)
-                            .map_err(|error| error.to_string())
-                    });
-                if let Err(error) = result {
-                    self.sessions[idx].app.flash(error);
-                }
-            }
             Action::ToggleMcp(server_name, enabled) => {
                 self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
                     server: server_name,
@@ -252,7 +229,7 @@ impl EventLoop<'_> {
                 command,
                 visible,
             } => {
-                let Some(target) = self.selected_target(idx) else {
+                let Some(target) = self.sessions[idx].selected_live_agent() else {
                     self.sessions[idx].app.flash(CLOSED_TARGET_ERR.into());
                     return;
                 };
@@ -338,7 +315,7 @@ impl EventLoop<'_> {
     /// pressed, so later focus changes do not retarget it.
     pub(super) fn run_keybind(&mut self, idx: usize, id: u64) {
         self.sync_orchestration();
-        let target = self.selected_target(idx).and_then(|target| {
+        let target = self.sessions[idx].selected_live_agent().and_then(|target| {
             OrchestrationServices::template(&*self.orchestration, &target)
                 .ok()
                 .map(|template| TrustedTarget { target, template })
@@ -365,10 +342,6 @@ impl EventLoop<'_> {
             });
         })
         .detach();
-    }
-
-    pub(super) fn selected_target(&self, idx: usize) -> Option<AgentRef> {
-        selected_agent(&self.sessions[idx])
     }
 
     pub(super) fn selected_pinned_target(&self, idx: usize) -> Option<PinnedCommandTarget> {

@@ -35,9 +35,10 @@ use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateR
 use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
+use super::super::config::{ConfigTarget, reserve_config_change};
 use super::super::lock::{mark_runtime_lock_lost, start_runtime_heartbeat_with};
 use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
-use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG, reserve_config_change};
+use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG};
 use super::ApprovalStep;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -606,8 +607,12 @@ fn managed_child_approval(
         let root_actor = manager.actor(root).unwrap();
         let mode = AgentMode::Build;
         let target = manager.lookup(root).unwrap();
-        let reservation =
-            reserve_config_change(&target, &event_loop.sessions[index].coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&target),
+            &event_loop.sessions[index].coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(reservation.commit_change(ConfigChange::Mode {
             mode: mode.clone(),
             mode_def: Some(host.event_handle().mode_registry().current(&mode)),
@@ -768,7 +773,7 @@ fn managed_child_approval(
         ) {
             let mode = AgentMode::Plan(path.clone());
             let reservation = reserve_config_change(
-                &manager.lookup(root).unwrap(),
+                ConfigTarget::Live(&manager.lookup(root).unwrap()),
                 &event_loop.sessions[index].coordinator,
                 None,
             )
@@ -2052,8 +2057,12 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         event_loop.sessions[index].app.state.plan = PlanState::Ready(relative.clone());
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let mode = AgentMode::Plan(relative);
-        let reservation =
-            reserve_config_change(&manager.lookup(root).unwrap(), &coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&manager.lookup(root).unwrap()),
+            &coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(
             reservation.commit_change(ConfigChange::Mode {
                 mode: mode.clone(),

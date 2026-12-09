@@ -37,21 +37,6 @@ use super::{
 #[cfg(test)]
 use makima_agent::AgentId;
 
-pub(super) fn selected_graph_agent(runtime: &SessionRuntime) -> Option<AgentRef> {
-    let (manager, _) = runtime.handles.manager_and_root();
-    manager.lookup(runtime.app.selected_agent_id()?).ok()
-}
-
-pub(super) fn selected_agent(runtime: &SessionRuntime) -> Option<AgentRef> {
-    let target = selected_graph_agent(runtime)?;
-    target.validate_live().ok()?;
-    Some(target)
-}
-
-pub(super) fn complete_option_toggle(app: &mut App, id: &'static str, enabled: bool) {
-    app.apply_toggled_option(id, enabled);
-}
-
 pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
     for runtime in &mut runtimes {
         runtime.cancel_background_work();
@@ -332,6 +317,17 @@ pub(super) fn replace_session_runtime(
 }
 
 impl SessionRuntime {
+    /// The agent the user has selected, dormant or live.
+    pub(super) fn selected_graph_agent(&self) -> Option<AgentRef> {
+        let (manager, _) = self.handles.manager_and_root();
+        manager.lookup(self.app.selected_agent_id()?).ok()
+    }
+
+    pub(super) fn selected_live_agent(&self) -> Option<AgentRef> {
+        self.selected_graph_agent()
+            .filter(|target| target.validate_live().is_ok())
+    }
+
     pub(super) fn cancel_background_work(&mut self) {
         if let Some(trigger) = self.lifetime_trigger.take() {
             trigger.cancel();

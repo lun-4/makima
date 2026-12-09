@@ -17,8 +17,8 @@ use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::provider_usage::ProviderIdentity;
 
 use super::{
-    EventLoop, InternalEvent, SESSION_OP_TIMEOUT, STARTUP_FALLBACK_NOT_ADOPTED, SessionOpKind,
-    prepare_config_change, reserve_config_change,
+    ConfigTarget, EventLoop, InternalEvent, SESSION_OP_TIMEOUT, STARTUP_FALLBACK_NOT_ADOPTED,
+    SessionOpKind, prepare_config_change, reserve_config_change,
 };
 
 /// A model startup seeded with a [`PendingProvider`] instead of waiting for
@@ -194,7 +194,11 @@ impl EventLoop<'_> {
                     }
                 };
                 let target = manager.lookup(root)?;
-                let ticket = reserve_config_change(&target, &self.sessions[idx].coordinator, None)?;
+                let ticket = reserve_config_change(
+                    ConfigTarget::Live(&target),
+                    &self.sessions[idx].coordinator,
+                    None,
+                )?;
                 Ok((ticket, expected))
             });
         let session = self.sessions[idx].id();
