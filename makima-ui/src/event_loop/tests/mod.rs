@@ -26,9 +26,9 @@ use makima_agent::session::options::{
 };
 use makima_agent::session::{SessionEvent, SessionPersistence};
 use makima_commands::{BuiltinOperation, CommandError, HostResponse};
-use makima_lua::SessionRequest;
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
+use makima_lua::{SessionRequest, UiReply};
 use makima_providers::{Message, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
@@ -36,7 +36,7 @@ use serde_json::json;
 use std::sync::Mutex;
 
 use crate::agent::shared_queue::QueueItem;
-use crate::app::{EMPTY_PROMPT_ERR, Notification};
+use crate::app::{EMPTY_PROMPT_ERR, Notification, SubmitOutcome};
 use crate::components::{SessionReplacementKind, SessionReplacementRequest, Status};
 use makima_agent::context::root_context;
 use makima_agent::permissions::PermissionAnswer;
@@ -68,6 +68,79 @@ use makima_storage::defaults::SavedDefaults;
 use makima_storage::model::read_model;
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, StoredThinking, read_prefs};
+
+const RECOVERY_ACTIVATION_FAILED: &str = "recovery activation failed";
+
+/// Test entry points that leave a runtime running, as the event loop does
+/// once it holds a tab.
+impl SpawnCtx {
+    pub(in crate::event_loop) fn prepare_runtime(
+        &self,
+        session: AppSession,
+    ) -> color_eyre::Result<PreparedSessionRuntime> {
+        self.prepare_runtime_with_provider(session, None)
+    }
+
+    pub(in crate::event_loop) fn spawn_runtime_with_provider(
+        &self,
+        session: AppSession,
+        provider: Option<PreparedProvider>,
+    ) -> color_eyre::Result<SessionRuntime> {
+        let mut runtime = self.spawn_runtime(session, provider)?;
+        runtime.activate_deferred();
+        Ok(runtime)
+    }
+
+    pub(in crate::event_loop) fn spawn_active_runtime(
+        &self,
+        session: AppSession,
+    ) -> color_eyre::Result<SessionRuntime> {
+        self.spawn_runtime_with_provider(session, None)
+    }
+}
+
+impl PreparedSessionRuntime {
+    fn snapshot(&self) -> (MakimaId, makima_commands::InvocationTargetId, AgentId) {
+        (
+            self.app.session_id(),
+            self.app.command_target_id(),
+            self.prepared.session().root().id(),
+        )
+    }
+
+    fn activate_replacing(
+        mut self,
+        startup_model_slot: &ProviderSlot,
+        target_lock: Option<SessionLockState>,
+    ) -> Result<SessionRuntime, (String, Option<SessionLockState>)> {
+        let lock = target_lock.or_else(|| self.take_lease());
+        self.publish(startup_model_slot, lock)
+    }
+}
+
+impl EventLoop<'_> {
+    pub(in crate::event_loop) fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
+        self.sync_orchestration();
+        match self.sessions[idx].submit_text(text)? {
+            SubmitOutcome::Started(actions) => {
+                self.dispatch(idx, actions);
+                Ok(json!("started"))
+            }
+            SubmitOutcome::Queued => Ok(json!("queued")),
+            SubmitOutcome::Rejected(error) => Err(error),
+        }
+    }
+}
+
+fn replace_and_activate(
+    current: &mut SessionRuntime,
+    prepared: PreparedSessionRuntime,
+    model_slot: &ProviderSlot,
+) -> Result<SessionRuntime, String> {
+    let old = replace_session_runtime(current, prepared, model_slot)?;
+    current.activate_deferred();
+    Ok(old)
+}
 
 /// A preparer for tests, from a blocking one over the resolved model,
 /// run off the executor as a real prepare may block.
@@ -2413,7 +2486,7 @@ impl RuntimeHarness {
     }
 
     fn runtime(&self, session: AppSession) -> SessionRuntime {
-        self.ctx().spawn_runtime(session).unwrap()
+        self.ctx().spawn_active_runtime(session).unwrap()
     }
 
     fn append_fixture(&self, session: &AppSession, guard: SessionPublicationGuard) {
@@ -2865,7 +2938,12 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
             );
         } else {
             let (reply, result) = flume::bounded(1);
-            event_loop.focus_session(session.id, reply);
+            event_loop.handle_session_request(
+                SessionRequest::Focus {
+                    id: session.id.to_string(),
+                },
+                reply,
+            );
             assert_eq!(result.try_recv().unwrap().unwrap_err(), expected);
         }
         assert_eq!(event_loop.sessions.len(), 1);
@@ -3048,7 +3126,7 @@ fn journal_spawn_preserves_child_tab_label_after_save_and_reload() {
             Some(CHILD_LABEL)
         );
 
-        let mut runtime = event_loop.ctx.spawn_runtime(loaded).unwrap();
+        let mut runtime = event_loop.ctx.spawn_active_runtime(loaded).unwrap();
         runtime.activate_deferred();
         let app = &runtime.app;
         assert_eq!(app.chats.len(), 2);
@@ -3354,7 +3432,7 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
                 &event_loop.ctx.workspace_cwd,
             );
             session.save(&event_loop.ctx.storage).unwrap();
-            let runtime = event_loop.ctx.spawn_runtime(session).unwrap();
+            let runtime = event_loop.ctx.spawn_active_runtime(session).unwrap();
             let idx = event_loop.push_runtime(runtime);
             event_loop.set_focused(idx);
         }
@@ -3614,8 +3692,7 @@ fn same_id_replacement_serializes_in_flight_offload_put() {
         .ctx()
         .prepare_replacement_runtime(session, None, &runtime)
         .unwrap();
-    let old =
-        replace_session_runtime(&mut runtime, replacement, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, replacement, &harness.ctx().model_slot).unwrap();
     assert!(Arc::ptr_eq(
         &store,
         runtime.handles.offload.as_ref().unwrap()
@@ -3709,7 +3786,7 @@ fn failed_runtime_claim_cannot_rewrite_session_or_approved_plan(replace: bool) {
         );
         release_runtime(current);
     } else {
-        assert!(harness.ctx().spawn_runtime(loser).is_err());
+        assert!(harness.ctx().spawn_active_runtime(loser).is_err());
     }
     assert_eq!(fs::read_to_string(&plan).unwrap(), OWNER_CONTENT);
     assert_eq!(fs::read(&log).unwrap(), log_before);
@@ -5492,7 +5569,7 @@ fn interrupted_session(harness: &RuntimeHarness) -> (AppSession, AgentId, AgentI
 fn recovery_preserves_pending_turns_before_activation(replace: bool) {
     const DRAFT: &str = "unsent draft";
     let harness = RuntimeHarness::new();
-    let mut outgoing = replace.then(|| harness.runtime(harness.session()));
+    let outgoing = replace.then(|| harness.runtime(harness.session()));
     let (mut session, root, child, root_turn, child_turn) = interrupted_session(&harness);
     session.meta.input_draft = Some(DRAFT.into());
     let session_id = session.id;
@@ -5503,9 +5580,9 @@ fn recovery_preserves_pending_turns_before_activation(replace: bool) {
     const NOT_ACTIVATED: &str = "must not enter unpublished mailbox";
     assert!(SessionMailbox::notify(session_id, NOT_ACTIVATED.into(), false).is_err());
     let prepared_history = prepared.prepared.stored().unwrap().history_snapshot();
-    let mut runtime = if let Some(current) = outgoing.as_mut() {
+    let mut runtime = if outgoing.is_some() {
         prepared
-            .activate_replacing(&harness.ctx().model_slot, None, current)
+            .activate_replacing(&harness.ctx().model_slot, None)
             .unwrap_or_else(|(error, _)| panic!("{error}"))
     } else {
         prepared.activate(&harness.ctx().model_slot, None).unwrap()
@@ -5659,7 +5736,7 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
     };
     let runtime = if let Some(mut current) = current.take() {
         let outgoing =
-            replace_session_runtime(&mut current, prepared, &harness.ctx().model_slot).unwrap();
+            replace_and_activate(&mut current, prepared, &harness.ctx().model_slot).unwrap();
         release_runtime(outgoing);
         current
     } else {
@@ -6078,7 +6155,7 @@ fn recovery_publication_failure_does_not_expose_runtime(replace: bool) {
         .expect("closing recovery writer timed out");
         if let Some(current) = current.as_mut() {
             let identity = current.handles.identity();
-            assert!(replace_session_runtime(current, prepared, &harness.ctx().model_slot).is_err());
+            assert!(replace_and_activate(current, prepared, &harness.ctx().model_slot).is_err());
             assert!(Arc::ptr_eq(&current.handles.identity(), &identity));
             assert!(matches!(
                 current.session_lock,
@@ -6171,7 +6248,7 @@ fn guard_loss_after_successful_replacement_initialization_fails_closed() {
         fs::write(lock_path, format!("{} replacement", std::process::id())).unwrap();
         release.send(()).unwrap();
     });
-    let result = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot);
+    let result = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot);
     observer.join().unwrap();
     let error = result
         .err()
@@ -6219,7 +6296,7 @@ fn failed_same_session_initialization_keeps_current_runtime() {
         entering.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
         release.send(()).unwrap();
     });
-    let error = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot)
+    let error = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot)
         .err()
         .expect("initialization must fail");
     observer.join().unwrap();
@@ -6624,7 +6701,7 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
         .prepare_replacement_runtime(replacement, None, &runtime)
         .unwrap();
 
-    let old = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
 
     assert_eq!(runtime.app.permissions.is_yolo(), current_yolo);
     assert_eq!(
@@ -6677,7 +6754,7 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
         .prepare_replacement_runtime(replacement, None, &runtime)
         .unwrap();
 
-    let old = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
     runtime.app.input_box.history_up();
 
     assert_eq!(runtime.app.input_box.buffer.value(), PROMPT);
@@ -8384,7 +8461,7 @@ fn committed_replacement_restores_outgoing_accepted_theme_preview() {
     assert_eq!(provider.current_theme_name(), PREVIEW_THEME);
 
     let prepared = harness.prepare();
-    let old = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
 
     assert_eq!(provider.current_theme_name(), ORIGINAL_THEME);
     release_runtime(old);
@@ -8399,7 +8476,7 @@ fn replacement_preserves_exit_on_done() {
     let cancel = runtime.lifetime_cancel.clone();
     let prepared = harness.prepare();
 
-    let old = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
 
     assert!(runtime.app.exit_on_done);
     assert!(cancel.is_cancelled());
@@ -8635,7 +8712,7 @@ fn same_id_replacement_rejects_in_flight_lease() {
         .ctx()
         .prepare_replacement_runtime(session, None, &runtime)
         .unwrap();
-    let old = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
     assert_eq!(runtime.id(), id);
     assert_ne!(runtime.generation, generation);
     assert_eq!(runtime.app.input_box.buffer.value(), RESTORED_DRAFT);
@@ -8905,7 +8982,7 @@ fn same_id_replacement_transfers_the_exact_lock_without_io() {
         .prepare_replacement_runtime(session, None, &runtime)
         .unwrap();
 
-    let old = replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
 
     assert!(old.session_lock.is_none());
     assert!(runtime.session_lock.is_some());
@@ -8925,8 +9002,7 @@ fn different_id_activation_releases_old_lock_only_after_swap() {
     let target_path = session_lock::lock_path(&harness.ctx().sessions_dir, &target_id);
     let prepared = harness.ctx().prepare_runtime(target).unwrap();
 
-    let mut old =
-        replace_session_runtime(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
+    let mut old = replace_and_activate(&mut runtime, prepared, &harness.ctx().model_slot).unwrap();
 
     assert_eq!(runtime.id(), target_id);
     assert!(runtime.session_lock.is_some());

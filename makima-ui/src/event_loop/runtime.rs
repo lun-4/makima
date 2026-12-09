@@ -35,8 +35,6 @@ use super::{
     NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SESSION_OP_TIMEOUT, SessionLockState,
     SessionStatus, bounded_session_op, release_lock_state, stop_runtime_after_recovery_failure,
 };
-#[cfg(test)]
-use makima_agent::AgentId;
 
 pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
     for runtime in &mut runtimes {
@@ -150,15 +148,6 @@ pub(super) struct PreparedSessionRuntime {
 }
 
 impl PreparedSessionRuntime {
-    #[cfg(test)]
-    pub(super) fn snapshot(&self) -> (MakimaId, makima_commands::InvocationTargetId, AgentId) {
-        (
-            self.app.session_id(),
-            self.app.command_target_id(),
-            self.prepared.session().root().id(),
-        )
-    }
-
     pub(super) fn take_lease(&mut self) -> Option<SessionLockState> {
         self.lease.take().map(SessionLockState::Held)
     }
@@ -247,17 +236,6 @@ impl PreparedSessionRuntime {
             test_storage: None,
         })
     }
-
-    #[cfg(test)]
-    pub(super) fn activate_replacing(
-        mut self,
-        startup_model_slot: &ProviderSlot,
-        target_lock: Option<SessionLockState>,
-        _current: &mut SessionRuntime,
-    ) -> std::result::Result<SessionRuntime, (String, Option<SessionLockState>)> {
-        let lock = target_lock.or_else(|| self.take_lease());
-        self.publish(startup_model_slot, lock)
-    }
 }
 
 pub(super) fn validate_publication_guard(guard: &SessionPublicationGuard) -> Result<(), String> {
@@ -300,8 +278,6 @@ pub(super) fn swap_session_runtime(
     old.app
         .command_runtime
         .finish_theme_preview(old.app.command_target.id(), false);
-    #[cfg(test)]
-    current.activate_deferred();
     Ok(old)
 }
 

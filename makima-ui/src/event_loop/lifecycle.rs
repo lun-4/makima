@@ -151,7 +151,7 @@ impl EventLoop<'_> {
         if provider.is_none() && session.model != self.ctx.model_slot.load().model.spec() {
             return self.prepare_new_tab(session, tab);
         }
-        match self.ctx.spawn_runtime_with_provider(session, provider) {
+        match self.ctx.spawn_runtime(session, provider) {
             Ok(runtime) => self.finish_new_tab(runtime, tab),
             Err(error) => {
                 let _ = tab.reply().send(Err(error.to_string()));
@@ -188,7 +188,7 @@ impl EventLoop<'_> {
                 )
             }
         };
-        match self.ctx.spawn_runtime_with_provider(session, provider) {
+        match self.ctx.spawn_runtime(session, provider) {
             Ok(mut runtime) => {
                 if let Some(warning) = warning {
                     runtime.app.flash(warning);
@@ -606,12 +606,6 @@ impl EventLoop<'_> {
     /// as a new runtime so the session you came from stays live. A stored
     /// session from another directory, or one held open by a live process
     /// elsewhere, is rejected.
-    pub(super) fn focus_session(&mut self, id: MakimaId, reply: flume::Sender<UiReply>) {
-        if let Err(error) = self.request_focus(id, reply.clone()) {
-            let _ = reply.send(Err(error));
-        }
-    }
-
     pub(super) fn request_focus(
         &mut self,
         id: MakimaId,

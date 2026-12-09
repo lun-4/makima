@@ -11,6 +11,7 @@ use makima_commands::{
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
 use makima_lua::{SessionRequest, UiReply};
+use makima_storage::StateDir;
 use makima_storage::id::MakimaId;
 use serde_json::json;
 
@@ -24,8 +25,6 @@ use super::{
     EventLoop, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus, delete_session,
     parse_session_id,
 };
-#[cfg(test)]
-use crate::app::SubmitOutcome;
 
 pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     let projection = app.session_projection();
@@ -259,54 +258,55 @@ impl EventLoop<'_> {
         req: SessionRequest,
         reply_tx: flume::Sender<UiReply>,
     ) {
+        if let Some(reply) = self.session_request(req, &reply_tx) {
+            let _ = reply_tx.send(reply);
+        }
+    }
+
+    /// The answer to {req}, or `None` when work dispatched off the loop
+    /// answers {reply_tx} once it is done. Listing scans storage, so it runs
+    /// in the background too.
+    fn session_request(
+        &mut self,
+        req: SessionRequest,
+        reply_tx: &flume::Sender<UiReply>,
+    ) -> Option<UiReply> {
         match req {
             SessionRequest::List => {
-                let storage = self.ctx.storage.clone();
                 let cwd = self.ctx.workspace_cwd.clone();
-                smol::unblock(move || {
-                    let reply = AppSession::list(&cwd, &storage)
-                        .map_err(|e| e.to_string())
-                        .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
-                    let _ = reply_tx.send(reply);
-                })
-                .detach();
+                self.list_sessions(reply_tx, move |storage| AppSession::list(&cwd, storage));
+                None
             }
             SessionRequest::ListAll => {
-                let storage = self.ctx.storage.clone();
-                smol::unblock(move || {
-                    let reply = AppSession::list_all(&storage)
-                        .map_err(|e| e.to_string())
-                        .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
-                    let _ = reply_tx.send(reply);
-                })
-                .detach();
+                self.list_sessions(reply_tx, AppSession::list_all);
+                None
             }
             SessionRequest::Delete { id } => {
                 let id = match parse_session_id(&id) {
                     Ok(id) => id,
-                    Err(e) => {
-                        let _ = reply_tx.send(Err(e));
-                        return;
-                    }
+                    Err(error) => return Some(Err(error)),
                 };
                 if self
                     .position(id)
                     .is_some_and(|i| i == self.focused && self.sessions.len() == 1)
                 {
-                    return self.open_new_tab(NewTab::ReplacingDeleted {
+                    self.open_new_tab(NewTab::ReplacingDeleted {
                         id: id.to_string(),
-                        reply: reply_tx,
+                        reply: reply_tx.clone(),
                     });
+                    return None;
                 }
                 let runtime = self.position(id).map(|i| self.remove_runtime(i));
                 if let Some(store) = runtime.as_ref().and_then(|rt| rt.handles.offload.as_ref()) {
                     store.request_close();
                 }
                 let sessions_dir = self.ctx.sessions_dir.clone();
+                let reply_tx = reply_tx.clone();
                 smol::spawn(async move {
                     let _ = reply_tx.send(delete_session(runtime, sessions_dir, id).await);
                 })
                 .detach();
+                None
             }
             SessionRequest::Live => {
                 let list: Vec<_> = self
@@ -315,69 +315,62 @@ impl EventLoop<'_> {
                     .enumerate()
                     .map(|(i, rt)| live_session_row(&rt.app, i == self.focused))
                     .collect();
-                let _ = reply_tx.send(Ok(json!(list)));
+                Some(Ok(json!(list)))
             }
-            SessionRequest::Read { id } => {
-                let reply = match self.resolve_session_index(id) {
-                    Ok(idx) => Ok(self.session_snapshot_json(idx)),
-                    Err(e) => Err(e),
-                };
-                let _ = reply_tx.send(reply);
-            }
+            // A plugin holding the id of a tab that has since closed gets
+            // `session not live` back, so it knows to stop.
+            SessionRequest::Read { id } => Some(
+                self.position(id)
+                    .map(|idx| self.session_snapshot_json(idx))
+                    .ok_or_else(|| NOT_LIVE_ERR.into()),
+            ),
             SessionRequest::New { prompt, focus } => {
                 self.open_new_tab(NewTab::Requested {
                     prompt,
                     focus,
-                    reply: reply_tx,
+                    reply: reply_tx.clone(),
                 });
+                None
             }
-            SessionRequest::Focus { id } => match parse_session_id(&id) {
-                Ok(id) => self.focus_session(id, reply_tx),
-                Err(error) => {
-                    let _ = reply_tx.send(Err(error));
-                }
-            },
-            SessionRequest::SetTitle { id, title } => {
-                let reply = (|| {
-                    let id = parse_session_id(&id)?;
-                    if let Some(i) = self.position(id) {
-                        let runtime = &mut self.sessions[i];
-                        if runtime.lock_lost {
-                            return Err(LOCK_LOST_REPLACEMENT_ERR.into());
-                        }
-                        runtime.app.set_title(title);
-                    } else {
-                        smol::block_on(set_title(&self.ctx.sessions_dir, id, title))
-                            .map_err(|error| error.to_string())?;
+            SessionRequest::Focus { id } => parse_session_id(&id)
+                .and_then(|id| self.request_focus(id, reply_tx.clone()))
+                .err()
+                .map(Err),
+            SessionRequest::SetTitle { id, title } => Some((|| {
+                let id = parse_session_id(&id)?;
+                if let Some(i) = self.position(id) {
+                    let runtime = &mut self.sessions[i];
+                    if runtime.lock_lost {
+                        return Err(LOCK_LOST_REPLACEMENT_ERR.into());
                     }
-                    Ok(json!(true))
-                })();
-                let _ = reply_tx.send(reply);
-            }
+                    runtime.app.set_title(title);
+                } else {
+                    smol::block_on(set_title(&self.ctx.sessions_dir, id, title))
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(json!(true))
+            })()),
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn submit_text(&mut self, idx: usize, text: String) -> UiReply {
-        self.sync_orchestration();
-        match self.sessions[idx].submit_text(text)? {
-            SubmitOutcome::Started(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("started"))
-            }
-            SubmitOutcome::Queued => Ok(json!("queued")),
-            SubmitOutcome::Rejected(error) => Err(error),
-        }
+    fn list_sessions<T: serde::Serialize, E: ToString>(
+        &self,
+        reply_tx: &flume::Sender<UiReply>,
+        list: impl FnOnce(&StateDir) -> Result<T, E> + Send + 'static,
+    ) {
+        let storage = self.ctx.storage.clone();
+        let reply_tx = reply_tx.clone();
+        smol::unblock(move || {
+            let reply = list(&storage)
+                .map_err(|e| e.to_string())
+                .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()));
+            let _ = reply_tx.send(reply);
+        })
+        .detach();
     }
 
     pub(super) fn position(&self, id: MakimaId) -> Option<usize> {
         self.sessions.iter().position(|rt| rt.id() == id)
-    }
-
-    /// A plugin holding the id of a tab that has since closed gets `session
-    /// not live` back, so it knows to stop.
-    pub(super) fn resolve_session_index(&self, id: MakimaId) -> Result<usize, String> {
-        self.position(id).ok_or_else(|| NOT_LIVE_ERR.into())
     }
 
     /// The totals live on the session, so a plugin that reloads mid run keeps

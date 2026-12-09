@@ -77,11 +77,6 @@ pub(super) struct UiSessionServices;
 impl FrontendServices for UiSessionServices {}
 
 impl SpawnCtx {
-    #[cfg(test)]
-    pub(super) fn prepare_runtime(&self, session: AppSession) -> Result<PreparedSessionRuntime> {
-        self.prepare_runtime_with_provider(session, None)
-    }
-
     pub(super) fn prepare_replacement_runtime(
         &self,
         session: AppSession,
@@ -359,24 +354,14 @@ impl SpawnCtx {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn spawn_runtime(&self, session: AppSession) -> Result<SessionRuntime> {
-        self.spawn_runtime_with_provider(session, None)
-    }
-
-    pub(super) fn spawn_runtime_with_provider(
+    /// A runtime whose runner waits for `activate_deferred`, which
+    /// `push_runtime` calls once it holds a tab.
+    pub(super) fn spawn_runtime(
         &self,
         session: AppSession,
         provider: Option<PreparedProvider>,
     ) -> Result<SessionRuntime> {
-        let prepared = self.prepare_runtime_with_provider(session, provider)?;
-        let runtime = prepared.activate(&self.model_slot, None)?;
-        #[cfg(test)]
-        let runtime = {
-            let mut runtime = runtime;
-            runtime.activate_deferred();
-            runtime
-        };
-        Ok(runtime)
+        self.prepare_runtime_with_provider(session, provider)?
+            .activate(&self.model_slot, None)
     }
 }

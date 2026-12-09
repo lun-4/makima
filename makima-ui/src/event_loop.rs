@@ -121,8 +121,6 @@ const NO_MAILBOX_ERR: &str = "no live session to move a tool call in";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 const STARTUP_FALLBACK_NOT_ADOPTED: &str =
     "startup model fallback did not replace the pending provider";
-#[cfg(test)]
-const RECOVERY_ACTIVATION_FAILED: &str = "recovery activation failed";
 const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
 const LOCK_LOST_MSG: &str = "Session lock lost to another process; stopping without saving";
 const LOCK_LOST_REPLACEMENT_ERR: &str = "session lock was lost; replacement is disabled";
