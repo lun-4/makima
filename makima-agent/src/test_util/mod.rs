@@ -1,3 +1,7 @@
+mod checkpoints;
+
+pub use checkpoints::Checkpoints;
+
 use crate::CompactionOutcome;
 use crate::{
     ActorBackend, AgentInput, BackendResult, ControlWork, TurnContext, WorkKind,

@@ -197,10 +197,11 @@ impl ActorTurnInbox {
             }
             inputs
         };
-        #[cfg(test)]
-        if let Some(probe) = inner.after_instruction_take.lock_unpoisoned().take() {
-            probe();
-        }
+        #[cfg(any(test, feature = "test-util"))]
+        inner
+            .hooks
+            .checkpoints
+            .hit(super::ActorCheckpoint::AfterInstructionTake);
         inputs
     }
 

@@ -14,6 +14,7 @@ use serde_json::Value;
 use test_case::test_case;
 
 use super::{ScriptedBackend, input, policy, spawn, until};
+use crate::actor::ActorCheckpoint;
 use crate::actor::{
     ActorError, ActorEvent, ConfigChange, ConfigPatch, EffectiveAgentConfig, PendingQueueEntry,
     QueueProjection,
@@ -344,8 +345,9 @@ fn cancel_during_preparation_terminalizes_once() {
             )
             .unwrap();
         entered_rx.recv_async().await.unwrap();
-        let (stale_tx, stale_rx) = flume::bounded(1);
-        *actor.inner.stale_preparation.lock().unwrap() = Some(stale_tx);
+        let stale_rx = actor
+            .checkpoints()
+            .signal(ActorCheckpoint::StalePreparation);
         actor.cancel_turn(ticket.turn_id()).unwrap();
         assert!(matches!(ticket.wait().await, TurnOutcome::Cancelled { .. }));
         release_tx.send(()).unwrap();
@@ -386,7 +388,7 @@ fn prepared_turn_commit_pins_config_and_allocates_one_ticket(displayed: Option<b
             reservation.set_turn_displayed(displayed).unwrap();
         }
         assert!(actor.inner.tickets.lock().unwrap().is_empty());
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let committed = reservation.commit().unwrap();
         assert_eq!(committed.config.generation, before.generation + 1);
         let ticket = committed.ticket.unwrap();
@@ -1154,7 +1156,7 @@ fn control_waits_for_earlier_preparation(root: bool) {
         assert_eq!(snapshot.queue.len(), 2);
         assert_eq!(snapshot.queue[1], QueueProjection::Control(CONTROL.into()));
         assert_eq!(snapshot.queued, 1);
-        let (popped, release_pop) = actor.pause_after_next_pop();
+        let (popped, release_pop) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         release_tx.send(()).unwrap();
         popped.recv_async().await.unwrap();
         assert_eq!(
@@ -1200,8 +1202,9 @@ fn deferred_control_queue_operations(action: &str) {
         assert!(
             matches!(&actor.pending_queue()[..], [PendingQueueEntry::Message(pending)] if pending.turn_id == ticket.turn_id())
         );
-        let (stale_tx, stale_rx) = flume::bounded(1);
-        *actor.inner.stale_preparation.lock().unwrap() = Some(stale_tx);
+        let stale_rx = actor
+            .checkpoints()
+            .signal(ActorCheckpoint::StalePreparation);
         match action {
             "clear" => assert_eq!(actor.clear(), 2),
             "cancel_existing" => actor.cancel_existing(),
@@ -1559,8 +1562,9 @@ fn cancelled_preparation_does_not_block_successors() {
                 .unwrap()
                 .commit_when_ready(Some(ConfigChange::ToggleWorkflow)),
         );
-        let (stale_tx, stale_rx) = flume::bounded(1);
-        *actor.inner.stale_preparation.lock().unwrap() = Some(stale_tx);
+        let stale_rx = actor
+            .checkpoints()
+            .signal(ActorCheckpoint::StalePreparation);
         release_tx.send(()).unwrap();
         stale_rx.recv_async().await.unwrap();
         assert_eq!(actor.inner.state.lock().unwrap().preparing, owner);

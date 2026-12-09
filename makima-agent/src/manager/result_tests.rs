@@ -1,6 +1,7 @@
 use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, GraphLifecycle, ManagerError, ResidentAgent,
 };
+use crate::actor::ActorCheckpoint;
 use crate::{
     AgentId, AgentInput, AgentMode, DoneReason, History, RunSettings, TurnCancellationReason,
     TurnId, TurnOutcome, TurnProvenance, TurnResult, TurnTicket,
@@ -244,7 +245,7 @@ fn latest_ticket_survives_close_before_terminal_result_is_published() {
         fixture.activate().await;
         let agent = fixture.manager.reference(fixture.agent_id());
         let actor = fixture.manager.actor(fixture.agent_id()).unwrap();
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let pending = actor
             .admit_turn(
                 AgentInput {

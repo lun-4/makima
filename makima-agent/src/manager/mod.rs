@@ -13,8 +13,14 @@ mod report_restart_tests;
 mod restore_tests;
 #[cfg(test)]
 mod result_tests;
+#[cfg(any(test, feature = "test-util"))]
+mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-util"))]
+use crate::test_util::Checkpoints;
+#[cfg(any(test, feature = "test-util"))]
+pub use test_support::ManagerCheckpoint;
 mod types;
 mod work;
 pub(crate) use work::{WorkAdmission, WorkLedger, WorkReservation};
@@ -76,8 +82,6 @@ use makima_storage::session_state::{
 const OPAQUE_BACKEND: &str = "agent backend has no stored restoration specification";
 const TOOL_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
-#[cfg(any(test, feature = "test-util"))]
-const MAX_GRAPH_DRAIN_PASSES: usize = 256;
 const UNKNOWN_AGENT: &str = "agent is unknown";
 const HISTORY_UNAVAILABLE: &str = "agent history is unavailable";
 const DURABLE_CHILD_OF_TEMPORARY: &str = "children of a temporary agent must be temporary";
@@ -383,13 +387,6 @@ struct GraphState {
     observers: Vec<(u64, flume::Sender<(AgentId, ActorEvent)>)>,
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-struct TestGate {
-    entered: flume::Sender<()>,
-    release: flume::Receiver<()>,
-}
-
 /// Reactivates a dormant agent through `ensure_resident_with` in the same manager.
 pub trait AgentReactivator: Send + Sync {
     fn reactivate(
@@ -432,18 +429,8 @@ pub(crate) struct ManagerInner {
     shutdown: AtomicBool,
     shutdown_started: Event,
     reaped: Event,
-    #[cfg(test)]
-    commit_gate: Mutex<Option<TestGate>>,
-    #[cfg(test)]
-    prompt_wait_registration_gate: Mutex<Option<TestGate>>,
-    #[cfg(test)]
-    descendant_cut_gate: Mutex<Option<TestGate>>,
-    #[cfg(test)]
-    shutdown_cut_gate: Mutex<Option<TestGate>>,
-    #[cfg(test)]
-    managed_acquire_gate: Mutex<Option<TestGate>>,
-    #[cfg(test)]
-    managed_registration_rejected: Mutex<Option<flume::Sender<()>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    checkpoints: Checkpoints<ManagerCheckpoint>,
 }
 
 #[derive(Clone)]
@@ -506,18 +493,8 @@ impl AgentManagerHandle {
             shutdown: AtomicBool::new(false),
             shutdown_started: Event::new(),
             reaped: Event::new(),
-            #[cfg(test)]
-            commit_gate: Mutex::new(None),
-            #[cfg(test)]
-            prompt_wait_registration_gate: Mutex::new(None),
-            #[cfg(test)]
-            descendant_cut_gate: Mutex::new(None),
-            #[cfg(test)]
-            shutdown_cut_gate: Mutex::new(None),
-            #[cfg(test)]
-            managed_acquire_gate: Mutex::new(None),
-            #[cfg(test)]
-            managed_registration_rejected: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            checkpoints: Checkpoints::default(),
         })))
     }
 }
@@ -2605,32 +2582,12 @@ impl AgentManagerHandle {
             .unwrap_or_default()
     }
 
-    #[cfg(test)]
-    pub fn active_agent_count(&self) -> usize {
-        self.0.work.active_agents()
-    }
-
-    #[cfg(test)]
-    pub fn active_child_count(&self, parent_id: AgentId) -> usize {
-        self.0.work.active_children(parent_id)
-    }
-
     pub fn journal(&self) -> Arc<SessionJournal> {
         Arc::clone(&self.0.journal)
     }
 
     pub(crate) fn from_inner(inner: Arc<ManagerInner>) -> Self {
         Self(inner)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deliver_reserved(
-        &self,
-        parent_id: AgentId,
-        delivery: Arc<ChildDelivery>,
-        work: Vec<WorkReservation>,
-    ) -> Result<(), DeliveryRejection> {
-        self.deliver_reserved_for(parent_id, delivery, work, None)
     }
 
     pub(crate) fn deliver_reserved_for(
@@ -2770,60 +2727,6 @@ impl AgentManagerHandle {
                 .or_default()
                 .extend(work);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deliver(
-        &self,
-        parent_id: AgentId,
-        delivery: Arc<ChildDelivery>,
-    ) -> Result<(), DeliveryRejection> {
-        self.deliver_reserved(parent_id, delivery, Vec::new())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn register_delivery_actor_for_test(&self, actor: &AgentActorHandle) {
-        let id = actor.agent_id();
-        let node = Node {
-            parent_id: None,
-            root_id: id,
-            depth: 0,
-            children: Vec::new(),
-            lifecycle: GraphLifecycle::Live,
-            residency: AgentResidency::Resident,
-            activation: None,
-            activation_finishing: false,
-            revision_pending: false,
-            actor: Some(actor.clone()),
-            task: None,
-            metadata: AgentMetadata::default(),
-            reservation: 0,
-            reservation_pending: false,
-            detach_pending: false,
-            cancel_on_commit: false,
-            turn_owner: None,
-            terminal: Arc::new(Mutex::new(None)),
-            temporary: None,
-            last_request: None,
-        };
-        self.0.work.register(id, None, 0, true);
-        let commit = self.agent_spawn_commit(id, &node, actor, None).unwrap();
-        self.0.journal.commit(commit).unwrap();
-        self.lock_graph().nodes.insert(id, node);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn delivery_admission_for_test(
-        &self,
-        agent_id: AgentId,
-        parent_id: AgentId,
-    ) -> ManagedTurnAdmission {
-        let mut admission = ManagedTurnAdmission::new(Arc::downgrade(&self.0), agent_id);
-        admission.parent_delivery = Some(crate::actor::delivery::ParentDelivery {
-            parent_id,
-            metadata: AgentMetadata::default(),
-        });
-        admission
     }
 
     pub fn transcript_key_in_use(&self, transcript_key: &str) -> bool {
@@ -3991,8 +3894,10 @@ impl AgentManagerHandle {
             });
         }
         drop(graph);
-        #[cfg(test)]
-        self.wait_at_prompt_wait_registration_gate();
+        #[cfg(any(test, feature = "test-util"))]
+        self.0
+            .checkpoints
+            .hit(ManagerCheckpoint::PromptWaitRegistration);
         let result_ticket = ticket.clone();
         Ok(ManagedPromptWait {
             wait: self.lend_permit(lease, timeout, async move { ticket.wait().await })?,
@@ -4293,8 +4198,8 @@ impl AgentManagerHandle {
                 if std::mem::take(&mut graph.nodes.get_mut(&agent_id).unwrap().cancel_on_commit) {
                     drop(graph);
                     actor.cancel_existing();
-                    #[cfg(test)]
-                    self.wait_at_commit_gate();
+                    #[cfg(any(test, feature = "test-util"))]
+                    self.0.checkpoints.hit(ManagerCheckpoint::Commit);
                     continue;
                 }
                 if graph.nodes[&agent_id].temporary.is_some() {
@@ -4512,52 +4417,6 @@ impl AgentManagerHandle {
         }
     }
 
-    #[cfg(test)]
-    pub fn set_agent_transcript_key(
-        &self,
-        agent_id: AgentId,
-        transcript_key: String,
-    ) -> Result<(), ManagerError> {
-        let graph = self.lock_graph();
-        if graph.shutting_down {
-            return Err(ManagerError::GraphShutdown);
-        }
-        if let Some(node) = graph.nodes.get(&agent_id)
-            && (node.reservation_pending
-                || node.revision_pending
-                || node.lifecycle != GraphLifecycle::Live)
-        {
-            return Err(ManagerError::NonLiveAgent(agent_id));
-        }
-        let mut record = self
-            .0
-            .journal
-            .agent(agent_id)
-            .ok_or(ManagerError::UnknownAgent(agent_id))?;
-        if record.parent.is_none() || transcript_key.is_empty() {
-            return Err(ManagerError::Policy(
-                "child transcript key must be nonempty".into(),
-            ));
-        }
-        if record.transcript_key == transcript_key {
-            return Ok(());
-        }
-        if self.transcript_key_in_use_locked(&graph, &transcript_key, Some(agent_id)) {
-            return Err(ManagerError::Policy(
-                "child transcript key is already assigned".into(),
-            ));
-        }
-        record.transcript_key = transcript_key;
-        self.0
-            .journal
-            .commit(JournalCommit {
-                agents: vec![record],
-                ..Default::default()
-            })
-            .map_err(|error| ManagerError::Policy(error.to_string()))?;
-        Ok(())
-    }
-
     pub fn set_agent_restoration(
         &self,
         incarnation: &AgentIncarnation,
@@ -4758,40 +4617,6 @@ impl AgentManagerHandle {
         nodes
     }
 
-    #[cfg(any(test, feature = "test-util"))]
-    pub async fn drain_graph_for_test(
-        &self,
-    ) -> Result<Vec<(AgentId, crate::actor::ActorRuntimeProbe)>, crate::ActorError> {
-        let mut previous = None;
-        for _ in 0..MAX_GRAPH_DRAIN_PASSES {
-            let actors: Vec<_> = self
-                .snapshot()
-                .into_iter()
-                .filter_map(|node| {
-                    let actor = self.actor(node.agent_id).ok()?;
-                    (actor.snapshot().lifecycle == crate::ActorLifecycle::Open)
-                        .then_some((node.agent_id, actor))
-                })
-                .collect();
-            let mut probes = Vec::with_capacity(actors.len());
-            for (id, actor) in actors {
-                match actor.runtime_barrier().await {
-                    Ok(probe) => probes.push((id, probe)),
-                    Err(ActorError::Closed | ActorError::Shutdown) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if probes.iter().all(|(_, probe)| probe.is_quiescent())
-                && previous.as_ref() == Some(&probes)
-            {
-                return Ok(probes);
-            }
-            previous = Some(probes);
-            smol::future::yield_now().await;
-        }
-        Err(crate::ActorError::Busy)
-    }
-
     /// Cuts local work and its managed authority without closing descendants.
     pub fn local_cancel(
         &self,
@@ -4882,15 +4707,6 @@ impl AgentManagerHandle {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn close_descendants(&self, agent_id: AgentId) -> Result<(), ManagerError> {
-        let actors = self.capture_subtree(agent_id, false)?;
-        for (actor, cut) in actors {
-            actor.settle_close(cut);
-        }
-        Ok(())
-    }
-
     /// Cancels one nominal turn and closes only its delegated child subtrees.
     pub fn cancel_turn(
         &self,
@@ -4958,8 +4774,8 @@ impl AgentManagerHandle {
             drop(state);
             (actor, cut, descendants)
         };
-        #[cfg(test)]
-        self.wait_at_descendant_cut_gate();
+        #[cfg(any(test, feature = "test-util"))]
+        self.0.checkpoints.hit(ManagerCheckpoint::DescendantCut);
         actor.settle_turn_cancel(cut, reason);
         for (descendant, close) in descendants {
             descendant.settle_close(close);
@@ -5008,8 +4824,8 @@ impl AgentManagerHandle {
             drop(state);
             (actor, cut, descendants)
         };
-        #[cfg(test)]
-        self.wait_at_descendant_cut_gate();
+        #[cfg(any(test, feature = "test-util"))]
+        self.0.checkpoints.hit(ManagerCheckpoint::DescendantCut);
         actor.settle_correlation_cancel(cut, correlation, reason);
         for (descendant, close) in descendants {
             descendant.settle_close(close);
@@ -5164,8 +4980,8 @@ impl AgentManagerHandle {
         };
         drop(publication);
         drop(completion);
-        #[cfg(test)]
-        self.wait_at_test_gate(&self.0.shutdown_cut_gate);
+        #[cfg(any(test, feature = "test-util"))]
+        self.0.checkpoints.hit(ManagerCheckpoint::ShutdownCut);
         for (actor, cut) in actors {
             actor.settle_close(cut);
         }
@@ -5259,20 +5075,6 @@ impl AgentManagerHandle {
         }
         self.take_watcher_tasks().await;
         self.0.reaped.notify(usize::MAX);
-    }
-
-    #[cfg(test)]
-    async fn wait_until_reaped(&self) {
-        loop {
-            let listener = self.0.reaped.listen();
-            let done = self.lock_graph().nodes.values().all(|node| {
-                !node.reservation_pending && !node.revision_pending && node.task.is_none()
-            });
-            if done && self.cleanup_finished() {
-                return;
-            }
-            listener.await;
-        }
     }
 
     fn reclaim_finished_closings(
@@ -5669,60 +5471,6 @@ impl AgentManagerHandle {
         value
     }
 
-    #[cfg(test)]
-    fn set_commit_gate(&self, entered: flume::Sender<()>, release: flume::Receiver<()>) {
-        *self.0.commit_gate.lock_unpoisoned() = Some(TestGate { entered, release });
-    }
-
-    #[cfg(test)]
-    fn wait_at_commit_gate(&self) {
-        self.wait_at_test_gate(&self.0.commit_gate);
-    }
-
-    #[cfg(test)]
-    fn set_descendant_cut_gate(&self, entered: flume::Sender<()>, release: flume::Receiver<()>) {
-        *self.0.descendant_cut_gate.lock_unpoisoned() = Some(TestGate { entered, release });
-    }
-
-    #[cfg(test)]
-    fn wait_at_descendant_cut_gate(&self) {
-        self.wait_at_test_gate(&self.0.descendant_cut_gate);
-    }
-
-    #[cfg(test)]
-    fn set_managed_acquire_gate(&self, entered: flume::Sender<()>, release: flume::Receiver<()>) {
-        *self.0.managed_acquire_gate.lock_unpoisoned() = Some(TestGate { entered, release });
-    }
-
-    #[cfg(test)]
-    fn wait_at_managed_acquire_gate(&self) {
-        self.wait_at_test_gate(&self.0.managed_acquire_gate);
-    }
-
-    #[cfg(test)]
-    fn set_prompt_wait_registration_gate(
-        &self,
-        entered: flume::Sender<()>,
-        release: flume::Receiver<()>,
-    ) {
-        *self.0.prompt_wait_registration_gate.lock_unpoisoned() =
-            Some(TestGate { entered, release });
-    }
-
-    #[cfg(test)]
-    fn wait_at_prompt_wait_registration_gate(&self) {
-        self.wait_at_test_gate(&self.0.prompt_wait_registration_gate);
-    }
-
-    #[cfg(test)]
-    fn wait_at_test_gate(&self, slot: &Mutex<Option<TestGate>>) {
-        let gate = slot.lock_unpoisoned().take();
-        if let Some(gate) = gate {
-            gate.entered.send(()).unwrap();
-            gate.release.recv().unwrap();
-        }
-    }
-
     fn lock_graph(&self) -> MutexGuard<'_, GraphState> {
         self.0.graph.lock_unpoisoned()
     }
@@ -6072,11 +5820,8 @@ async fn enter_managed(
     let Some(inner) = manager.upgrade() else {
         return Err(crate::TurnCancellationReason::Shutdown);
     };
-    if inner.shutdown.load(Ordering::Acquire) {
-        return Err(crate::TurnCancellationReason::Shutdown);
-    }
-    #[cfg(test)]
-    AgentManagerHandle(Arc::clone(&inner)).wait_at_managed_acquire_gate();
+    #[cfg(any(test, feature = "test-util"))]
+    inner.checkpoints.hit(ManagerCheckpoint::ManagedAcquire);
     let permit = cancel.race(inner.limiter.acquire_arc()).await?;
     if inner.shutdown.load(Ordering::Acquire) {
         return Err(crate::TurnCancellationReason::Shutdown);
@@ -6120,10 +5865,6 @@ async fn enter_managed(
     };
     if !registered {
         drop(permit);
-        #[cfg(test)]
-        if let Some(rejected) = inner.managed_registration_rejected.lock_unpoisoned().take() {
-            rejected.send(()).unwrap();
-        }
         return Err(cancel.cancelled().await);
     }
     let token = types::ManagedTurnToken {

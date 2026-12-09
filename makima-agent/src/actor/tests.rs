@@ -36,6 +36,7 @@ use super::{
     ActorBackend, ActorError, ActorEvent, ActorWork, AgentActorHandle, ChildDelivery,
     CompactionStatus, DeliveryStatus, TurnOrigin, TurnProvenance, run_correlation,
 };
+use crate::actor::ActorCheckpoint;
 use crate::agent::compaction::{CompactionOutcome, CompactionReport};
 use crate::journal::{JournalError, SessionJournal};
 use crate::test_util::poll_until;
@@ -561,7 +562,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
             None,
             None,
         );
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         if control {
             actor
                 .push_control(CORRELATION.into(), CORRELATION.into(), None)
@@ -579,8 +580,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
         } else {
             ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
         }
-        let (probe, settled) = flume::bounded(1);
-        actor.inner.runtime_probes.lock().unwrap().push(probe);
+        let settled = actor.inner.hooks.next_drain();
         release.send(()).unwrap();
         futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
             smol::Timer::after(COMPLETION_TIMEOUT).await;
@@ -805,13 +805,7 @@ fn terminal_checkpoint_holds_exact_wait_settlement_and_runner_exit(fail: bool, s
         assert!(!actor.is_settled());
         let mut exact = Box::pin(actor.wait_outcome(ticket.turn_id()));
         assert!(futures_lite::future::poll_once(&mut exact).await.is_none());
-        let (probe_sender, probe_receiver) = flume::bounded(1);
-        actor
-            .inner
-            .runtime_probes
-            .lock()
-            .unwrap()
-            .push(probe_sender);
+        let probe_receiver = actor.inner.hooks.next_drain();
         if shutdown {
             actor.shutdown();
         }
@@ -1684,7 +1678,7 @@ fn terminal_runner_exits_without_requiring_another_wake() {
     smol::block_on(async {
         const CORRELATION: &str = "terminal runner";
         let (actor, task) = spawn(ScriptedBackend::new());
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let ticket = actor
             .admit_turn(input(CORRELATION), None, CORRELATION.into())
             .unwrap();
@@ -2226,9 +2220,12 @@ fn pending_cancellation_publishes_end_before_single_idle(
                 .admit_turn(input("second"), None, "second".into())
                 .unwrap()
         });
-        let (stale_tx, stale_rx) = flume::bounded(1);
-        *handle.inner.stale_preparation.lock().unwrap() = Some(stale_tx);
-        let (retired, publish) = handle.pause_after_next_finalization_retire();
+        let stale_rx = handle
+            .checkpoints()
+            .signal(ActorCheckpoint::StalePreparation);
+        let (retired, publish) = handle
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let actor = handle.clone();
         let turn_id = ticket.turn_id();
         let cancellation = std::thread::spawn(move || {
@@ -2319,7 +2316,7 @@ fn clearing_pending_work_waits_for_processing_before_idle() {
         let observations = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         assert_eq!(handle.processing_turn_id(), None);
         let active = handle
             .admit_turn(input("active"), None, "active".into())
@@ -2746,7 +2743,7 @@ fn cancel_existing_catches_turn_between_pop_and_active_install() {
         let backend = ScriptedBackend::new();
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         let cancelled = handle
             .admit_turn(input("cancelled"), None, "cancelled".into())
             .unwrap();
@@ -2783,7 +2780,7 @@ fn cancel_existing_catches_control_between_pop_and_backend_entry() {
         let backend = ScriptedBackend::new();
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         handle
             .push_control("cancelled".into(), "cancelled".into(), None)
             .unwrap();
@@ -2903,7 +2900,8 @@ fn compaction_done_emitted_once_per_path(path: CompactPath, expected: Compaction
         if path == CompactPath::Precancel {
             actor.cancel_correlation(&run_correlation(RUN), TurnCancellationReason::User);
         }
-        let paused = (path == CompactPath::EarlyCancel).then(|| actor.pause_after_next_pop());
+        let paused = (path == CompactPath::EarlyCancel)
+            .then(|| actor.checkpoints().pause(ActorCheckpoint::AfterPop));
         let handle = actor.push_compact(RUN, None).unwrap();
         match path {
             CompactPath::EarlyCancel => {
@@ -2976,7 +2974,7 @@ fn cancel_existing_catches_compact_between_pop_and_backend_entry() {
         let state = Arc::clone(&backend.state);
         let (handle, task) = spawn(backend);
         let events = handle.subscribe_events();
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         handle.push_compact(1, None).unwrap();
 
         popped.recv_async().await.unwrap();
@@ -3013,7 +3011,7 @@ fn cancel_turn_catches_exact_turn_between_pop_and_active_install() {
             Err(ActorError::UnknownTurn(_))
         ));
 
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         let cancelled = handle
             .admit_turn(input("cancelled"), None, "same-correlation".into())
             .unwrap();
@@ -3107,7 +3105,9 @@ fn terminal_ticket_is_retired_before_notification(setup_failure: bool, close_bef
             ScriptedBackend::new()
         };
         let (handle, task) = spawn(backend);
-        let (retired, release) = handle.pause_after_next_finalization_retire();
+        let (retired, release) = handle
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let (tx, rx) = flume::unbounded();
         let ticket = handle
             .admit_turn(input("work"), Some(EventSender::new(tx)), "work".into())
@@ -3898,7 +3898,7 @@ fn control_settles_after_a_turn_cancelled_while_it_ran() {
     smol::block_on(async {
         let (handle, task) = spawn(ScriptedBackend::new());
         let events = handle.subscribe_events();
-        let (popped, release) = handle.pause_after_next_pop();
+        let (popped, release) = handle.checkpoints().pause(ActorCheckpoint::AfterPop);
         handle
             .push_control("pin".into(), "c1".into(), None)
             .unwrap();
@@ -5172,7 +5172,9 @@ fn close_cut_wins_over_completed_backend_with_joined_input(shutdown: bool) {
         assert_eq!(first.turn_id(), joined.turn_id());
         let (captured, cut) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
-        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        actor
+            .checkpoints()
+            .pause_with(ActorCheckpoint::AfterCloseCut, captured, released);
         let closing = actor.clone();
         let thread = std::thread::spawn(move || {
             if shutdown {
@@ -5221,7 +5223,9 @@ fn close_reports_queued_compaction_before_close() {
         let compaction = actor.push_compact(1, None).unwrap();
         let (captured, cut) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
-        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        actor
+            .checkpoints()
+            .pause_with(ActorCheckpoint::AfterCloseCut, captured, released);
         let closing = actor.clone();
         let thread = std::thread::spawn(move || closing.close());
         cut.recv_async().await.unwrap();
@@ -5511,7 +5515,7 @@ async fn pause_at_popped_compaction(
         if compact {
             return release;
         }
-        let (next_popped, next_release) = actor.pause_after_next_pop();
+        let (next_popped, next_release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         release.send(()).unwrap();
         (popped, release) = (next_popped, next_release);
     }
@@ -5530,7 +5534,7 @@ fn standalone_compaction_assembles_under_its_pinned_policy() {
                 AgentMode::Build,
             ))
             .unwrap();
-        let pause = actor.pause_after_next_pop();
+        let pause = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let compaction = actor.push_compact(1, None).unwrap();
         let release = pause_at_popped_compaction(&actor, pause).await;
         actor.inner.state.lock().unwrap().policy = Some(Arc::new(
@@ -5550,7 +5554,7 @@ fn standalone_compaction_assembles_under_its_pinned_policy() {
 fn local_cancel_stops_popped_compaction_before_it_starts() {
     smol::block_on(async {
         let (actor, task) = spawn(ScriptedBackend::new());
-        let pause = actor.pause_after_next_pop();
+        let pause = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let compaction = actor.push_compact(1, None).unwrap();
         let release = pause_at_popped_compaction(&actor, pause).await;
         actor.cancel_local(0);
@@ -6503,7 +6507,9 @@ fn nonpersistent_graph_descendants_deliver_oversized_results_without_journaling(
             assert!(agent.actor().unwrap().inner.journal.is_none());
         }
         let actor = descendant.actor().unwrap();
-        let (retired, release) = actor.pause_after_next_finalization_retire();
+        let (retired, release) = actor
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let ticket = actor.admit_turn(input(TOOL), None, TOOL.into()).unwrap();
         smol::unblock(move || retired.recv().unwrap()).await;
         let text = TOOL.repeat(MAX_INLINE_TURN_RESULT_BYTES);
@@ -6677,7 +6683,9 @@ fn delivery_arrival_during_finalization() {
         let scripted = Arc::clone(&backend.state);
         let (parent, task) = spawn(backend);
         let events = parent.subscribe_events();
-        let (retired, release_retire) = parent.pause_after_next_finalization_retire();
+        let (retired, release_retire) = parent
+            .checkpoints()
+            .pause(ActorCheckpoint::AfterFinalizationRetire);
         let finished = parent
             .admit_turn(input(ACTIVE), None, ACTIVE.into())
             .unwrap();
@@ -6717,7 +6725,7 @@ fn delivery_arrival_during_finalization() {
             assert!(state.delivery_runs.is_empty());
         }
 
-        let (popped, release_pop) = parent.pause_after_next_pop();
+        let (popped, release_pop) = parent.checkpoints().pause(ActorCheckpoint::AfterPop);
         release_retire.send(()).unwrap();
         assert!(matches!(
             finished.wait().await,
@@ -6912,7 +6920,7 @@ fn pending_compacts(actor: &AgentActorHandle) -> Vec<u64> {
 fn cancelled_standalone_compaction_journals_before_it_resolves() {
     smol::block_on(async {
         let (_manager, actor, journal) = journaled_root(ScriptedBackend::new()).await;
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let compaction = actor.push_compact(1, None).unwrap();
         popped.recv_async().await.unwrap();
         actor.cancel_existing();
@@ -7216,7 +7224,9 @@ fn compact_removed_while_suspension_drains_stays_removed() {
         };
         let (captured, cut) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
-        *actor.inner.after_close_cut.lock().unwrap() = Some((captured, released));
+        actor
+            .checkpoints()
+            .pause_with(ActorCheckpoint::AfterCloseCut, captured, released);
         let suspending = actor.clone();
         let thread = std::thread::spawn(move || {
             if let Some(cut) = suspending.capture_suspend() {

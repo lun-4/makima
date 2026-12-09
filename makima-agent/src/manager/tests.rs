@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use test_case::test_case;
 
+use super::ManagerCheckpoint;
+use crate::actor::ActorCheckpoint;
 use crate::journal::{JournalChange, JournalCommit, JournalError, SessionJournal};
 use crate::rewind::{RewindError, RewindOutcome, RewindTargetId};
 use crate::session_recovery::tests::for_each_durable_prefix;
@@ -1430,7 +1432,7 @@ fn idle_guard_rejects_popped_work() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
         popped.recv_async().await.unwrap();
         assert!(matches!(
@@ -1480,7 +1482,7 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
         let identity = actor.identity();
         let events = actor.subscribe_events();
         let (event_tx, event_rx) = flume::unbounded();
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let ticket = match work {
             PoppedWork::Admitted => Some(
                 actor
@@ -1632,7 +1634,7 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
         let actor = root.actor().unwrap();
         let identity = actor.identity();
         let events = actor.subscribe_events();
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         for correlation in [EARLIER, LAST] {
             actor
                 .submit(
@@ -2087,7 +2089,9 @@ fn root_cancelled_before_managed_admission_has_no_start_and_resolves_end() {
     let events = actor.subscribe_events();
     let (acquire_tx, acquire_rx) = flume::bounded(1);
     let (release_tx, release_rx) = flume::bounded(1);
-    manager.set_managed_acquire_gate(acquire_tx, release_rx);
+    manager
+        .checkpoints()
+        .pause_with(ManagerCheckpoint::ManagedAcquire, acquire_tx, release_rx);
     actor
         .submit(
             input(),
@@ -2136,7 +2140,11 @@ fn idle_acquisition_rejects_turn_awaiting_managed_registration() {
     let actor = root.actor().unwrap();
     let (acquire_tx, acquire_rx) = flume::bounded(1);
     let (acquire_release_tx, acquire_release_rx) = flume::bounded(1);
-    manager.set_managed_acquire_gate(acquire_tx, acquire_release_rx);
+    manager.checkpoints().pause_with(
+        ManagerCheckpoint::ManagedAcquire,
+        acquire_tx,
+        acquire_release_rx,
+    );
     let events = actor.subscribe_events();
     let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
     acquire_rx.recv_timeout(COMPLETION_TIMEOUT).unwrap();
@@ -2194,12 +2202,18 @@ fn cancel_cut_prevents_late_managed_registration_before_trigger(
     let actor = root.actor().unwrap();
     let (acquire_tx, acquire_rx) = flume::bounded(1);
     let (acquire_release_tx, acquire_release_rx) = flume::bounded(1);
-    manager.set_managed_acquire_gate(acquire_tx, acquire_release_rx);
+    manager.checkpoints().pause_with(
+        ManagerCheckpoint::ManagedAcquire,
+        acquire_tx,
+        acquire_release_rx,
+    );
     let ticket = actor.admit_turn(input(), None, CORRELATION.into()).unwrap();
     acquire_rx.recv_timeout(COMPLETION_TIMEOUT).unwrap();
     let (cut_tx, cut_rx) = flume::bounded(1);
     let (cut_release_tx, cut_release_rx) = flume::bounded(1);
-    manager.set_descendant_cut_gate(cut_tx, cut_release_rx);
+    manager
+        .checkpoints()
+        .pause_with(ManagerCheckpoint::DescendantCut, cut_tx, cut_release_rx);
     let cancelling = manager.clone();
     let root_id = root.id();
     let turn_id = ticket.turn_id();
@@ -2452,7 +2466,9 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     operation.register_publication(&publication).unwrap();
     let (cut_tx, cut_rx) = flume::bounded(1);
     let (release_tx, release_rx) = flume::bounded(1);
-    manager.set_descendant_cut_gate(cut_tx, release_rx);
+    manager
+        .checkpoints()
+        .pause_with(ManagerCheckpoint::DescendantCut, cut_tx, release_rx);
     let cancelling = manager.clone();
     let root_id = root.id();
     let turn_id = current.turn_id();
@@ -2557,7 +2573,7 @@ fn exact_cancel_pop_gap_preserves_same_correlation_successor(
     .unwrap();
     let actor = root.actor().unwrap();
     assert_eq!(actor.processing_turn_id(), None);
-    let (popped, release) = actor.pause_after_next_pop();
+    let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
     let target = if shared_submission {
         actor
             .submit(
@@ -3058,7 +3074,7 @@ fn idle_guard_rejects_busy_child(work: ChildWork) {
     ));
     let child_actor = child.actor().unwrap();
     let events = child_actor.subscribe_events();
-    let (popped, release) = child_actor.pause_after_next_pop();
+    let (popped, release) = child_actor.checkpoints().pause(ActorCheckpoint::AfterPop);
     let ticket = child_actor
         .admit_turn(input(), None, "child".into())
         .unwrap();
@@ -4762,10 +4778,9 @@ fn explicit_close_racing_shutdown_preserves_first_durable_lifecycle(close_first:
         }
         let (entered, captured) = flume::bounded(1);
         let (release, resume) = flume::bounded(1);
-        *manager.0.shutdown_cut_gate.lock().unwrap() = Some(super::TestGate {
-            entered,
-            release: resume,
-        });
+        manager
+            .checkpoints()
+            .pause_with(ManagerCheckpoint::ShutdownCut, entered, resume);
         let shutting_down = manager.clone();
         let shutdown =
             std::thread::spawn(move || smol::block_on(shutting_down.shutdown(COMPLETION_TIMEOUT)));
@@ -6145,7 +6160,11 @@ fn managed_child_cancelled_while_waiting_for_permit_never_enters_backend() {
         let (manager, _, current, root_gate) = active_root(limits);
         let (acquire_entered_tx, acquire_entered_rx) = flume::bounded(1);
         let (acquire_release_tx, acquire_release_rx) = flume::bounded(1);
-        manager.set_managed_acquire_gate(acquire_entered_tx, acquire_release_rx);
+        manager.checkpoints().pause_with(
+            ManagerCheckpoint::ManagedAcquire,
+            acquire_entered_tx,
+            acquire_release_rx,
+        );
         let (backend_entered_tx, backend_entered_rx) = flume::bounded(1);
         let child = manager
             .spawn_child(
@@ -6410,7 +6429,9 @@ fn scoped_cancellation_distinguishes_turn_subtree_and_tool_use() {
 fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
     let (manager, root, current, root_gate) = active_root(AgentLimits::default());
     let root_actor = root.actor().unwrap();
-    let (snapshot_entered, snapshot_release) = root_actor.pause_before_next_snapshot_state();
+    let (snapshot_entered, snapshot_release) = root_actor
+        .checkpoints()
+        .pause(ActorCheckpoint::BeforeSnapshotState);
     let (snapshot_done_tx, snapshot_done_rx) = flume::bounded(1);
     let snapshot_manager = manager.clone();
     let root_id = root.id();
@@ -6423,7 +6444,11 @@ fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
 
     let (cut_entered_tx, cut_entered_rx) = flume::bounded(1);
     let (cut_release_tx, cut_release_rx) = flume::bounded(1);
-    manager.set_descendant_cut_gate(cut_entered_tx, cut_release_rx);
+    manager.checkpoints().pause_with(
+        ManagerCheckpoint::DescendantCut,
+        cut_entered_tx,
+        cut_release_rx,
+    );
     let (cancel_done_tx, cancel_done_rx) = flume::bounded(1);
     let cancel_manager = manager.clone();
     let cancel = std::thread::spawn(move || {
@@ -6537,7 +6562,11 @@ fn reserved_cancellation_precedes_live_publication() {
     manager.cancel_subtree(root.id()).unwrap();
     let (commit_entered_tx, commit_entered_rx) = flume::bounded(1);
     let (commit_release_tx, commit_release_rx) = flume::bounded(1);
-    manager.set_commit_gate(commit_entered_tx, commit_release_rx);
+    manager.checkpoints().pause_with(
+        ManagerCheckpoint::Commit,
+        commit_entered_tx,
+        commit_release_rx,
+    );
     let observing = manager.clone();
     let observer = std::thread::spawn(move || {
         loop {
@@ -7038,7 +7067,7 @@ fn managed_observation_waits_for_a_closing_child(exact: bool) {
             .await
             .unwrap();
         let actor = child.actor().unwrap();
-        let (popped, release) = actor.pause_after_next_pop();
+        let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
         let ticket = actor.admit_turn(input(), None, "child".into()).unwrap();
         popped.recv_timeout(COMPLETION_TIMEOUT).unwrap();
         child.close_subtree().unwrap();
@@ -7325,7 +7354,11 @@ fn parent_cancellation_seals_descendant_wait_registration() {
         .unwrap();
     let (registration_entered_tx, registration_entered_rx) = flume::bounded(1);
     let (registration_release_tx, registration_release_rx) = flume::bounded(1);
-    manager.set_prompt_wait_registration_gate(registration_entered_tx, registration_release_rx);
+    manager.checkpoints().pause_with(
+        ManagerCheckpoint::PromptWaitRegistration,
+        registration_entered_tx,
+        registration_release_rx,
+    );
 
     let lease = current.lease();
     let wait_current = current.clone();

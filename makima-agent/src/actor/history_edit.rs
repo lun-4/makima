@@ -347,6 +347,7 @@ async fn replace(
 #[cfg(test)]
 mod tests {
     use crate::CompactionOutcome;
+    use crate::actor::ActorCheckpoint;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -923,7 +924,9 @@ mod tests {
                 .unwrap();
             let (executed, execution) = flume::bounded(1);
             let (release, released) = flume::bounded(1);
-            *actor.inner.after_work_execution.lock().unwrap() = Some((executed, released));
+            actor
+                .checkpoints()
+                .pause_with(ActorCheckpoint::AfterWorkExecution, executed, released);
             let guard = actor.prepare_idle().unwrap();
             let operation = guard.reserve_prepared_operation(None).unwrap();
             operation.resolve(None).unwrap();

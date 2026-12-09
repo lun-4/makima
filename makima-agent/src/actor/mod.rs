@@ -51,8 +51,14 @@ pub use history_edit::{HistoryChange, HistoryEditWork};
 pub(crate) use tool_lifecycle::ToolMailbox;
 pub use tool_lifecycle::{ToolFact, ToolIdleFence, ToolLifecycleTrigger, ToolTransition};
 
+#[cfg(any(test, feature = "test-util"))]
+mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-util"))]
+use test_support::ActorTestHooks;
+#[cfg(any(test, feature = "test-util"))]
+pub use test_support::{ActorCheckpoint, ActorRuntimeProbe, graph_quiescence_barrier};
 
 pub use actor_error::ActorError;
 pub use inbox::{PendingQueueEntry, PendingSubmission, SubmissionId};
@@ -66,51 +72,6 @@ const ADMISSION_PREPARATION_PANICKED: &str = "admission preparation panicked";
 const REQUEST_ASSEMBLY_UNSUPPORTED: &str = "this agent cannot assemble a request outside a turn";
 const REQUEST_ASSEMBLY_NO_POLICY: &str =
     "this agent has no committed configuration to assemble under";
-
-#[cfg(any(test, feature = "test-util"))]
-const QUIESCENCE_BARRIER_ROUNDS: usize = 128;
-
-#[cfg(any(test, feature = "test-util"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActorRuntimeProbe {
-    pub operations: usize,
-    pub queued: usize,
-    pub deliveries: usize,
-    pub pending_publications: usize,
-    pub retained_results: usize,
-    pub processing: bool,
-}
-
-#[cfg(any(test, feature = "test-util"))]
-impl ActorRuntimeProbe {
-    pub fn is_quiescent(&self) -> bool {
-        self.operations == 0
-            && self.queued == 0
-            && self.deliveries == 0
-            && self.pending_publications == 0
-            && !self.processing
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-pub async fn graph_quiescence_barrier(
-    actors: &[AgentActorHandle],
-) -> Result<Vec<ActorRuntimeProbe>, ActorError> {
-    let mut previous = None;
-    for _ in 0..QUIESCENCE_BARRIER_ROUNDS {
-        let mut probes = Vec::with_capacity(actors.len());
-        for actor in actors {
-            probes.push(actor.runtime_barrier().await?);
-        }
-        if probes.iter().all(ActorRuntimeProbe::is_quiescent) && previous.as_ref() == Some(&probes)
-        {
-            return Ok(probes);
-        }
-        previous = Some(probes);
-        smol::future::yield_now().await;
-    }
-    Err(ActorError::Busy)
-}
 
 /// Sees each committed config in commit order, under the actor lock, so it
 /// must not take that lock. Returning false stops it.
@@ -361,7 +322,7 @@ pub(crate) struct ActorInner {
     pub(crate) agent_id: AgentId,
     pub(crate) identity: Arc<()>,
     #[cfg(any(test, feature = "test-util"))]
-    runtime_probes: Mutex<Vec<flume::Sender<ActorRuntimeProbe>>>,
+    pub(crate) hooks: ActorTestHooks,
     pub(crate) state: Mutex<ActorState>,
     pub(crate) policy_changed: Event,
     /// Notified each time the runner has run out of work.
@@ -391,21 +352,6 @@ pub(crate) struct ActorInner {
     /// The provider measurement of the last turn whose final reply ended the
     /// history, handed to the next turn's check before it takes its input.
     pub(crate) measurement: Mutex<Option<ContextMeasurement>>,
-    #[cfg(test)]
-    pub(crate) after_pop: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
-    #[cfg(test)]
-    after_close_cut: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
-    #[cfg(test)]
-    after_work_execution: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
-    #[cfg(any(test, feature = "test-util"))]
-    after_finalization_retire: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
-    #[cfg(test)]
-    before_snapshot_state: Mutex<Option<(flume::Sender<()>, flume::Receiver<()>)>>,
-    /// Runs once, right after a turn's inbox handed out its instructions.
-    #[cfg(test)]
-    pub(super) after_instruction_take: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    stale_preparation: Mutex<Option<flume::Sender<()>>>,
 }
 
 impl ActorInner {
@@ -1153,10 +1099,11 @@ fn drive_operations(inner: &Arc<ActorInner>, state: &mut ActorState) {
                     || state.preparing != Some(id)
                     || state.operations.front().is_none_or(|head| head.id() != id)
                 {
-                    #[cfg(test)]
-                    if let Some(sender) = inner.stale_preparation.lock().unwrap().take() {
-                        let _ = sender.send(());
-                    }
+                    #[cfg(any(test, feature = "test-util"))]
+                    inner
+                        .hooks
+                        .checkpoints
+                        .hit(ActorCheckpoint::StalePreparation);
                     return;
                 }
                 state.preparing = None;
@@ -1985,10 +1932,10 @@ fn retire_and_publish(
         history_ready,
     ) {
         #[cfg(any(test, feature = "test-util"))]
-        if let Some((retired, release)) = inner.after_finalization_retire.lock_unpoisoned().take() {
-            let _ = retired.send(());
-            let _ = release.recv();
-        }
+        inner
+            .hooks
+            .checkpoints
+            .hit(ActorCheckpoint::AfterFinalizationRetire);
         let terminal = ticket
             .as_ref()
             .and_then(|ticket| {
@@ -2554,7 +2501,7 @@ impl AgentActorHandle {
             agent_id,
             identity: Arc::new(()),
             #[cfg(any(test, feature = "test-util"))]
-            runtime_probes: Mutex::new(Vec::new()),
+            hooks: ActorTestHooks::default(),
             state: Mutex::new(ActorState::idle(initial_config)),
             policy_changed: Event::new(),
             drained: Event::new(),
@@ -2592,20 +2539,6 @@ impl AgentActorHandle {
                     .as_ref()
                     .and_then(|restoration| restoration.measurement),
             ),
-            #[cfg(test)]
-            after_pop: Mutex::new(None),
-            #[cfg(test)]
-            after_close_cut: Mutex::new(None),
-            #[cfg(test)]
-            after_work_execution: Mutex::new(None),
-            #[cfg(any(test, feature = "test-util"))]
-            after_finalization_retire: Mutex::new(None),
-            #[cfg(test)]
-            before_snapshot_state: Mutex::new(None),
-            #[cfg(test)]
-            after_instruction_take: Mutex::new(None),
-            #[cfg(test)]
-            stale_preparation: Mutex::new(None),
         });
         if let Some(restoration) = restoration {
             let mut state = inner.state.lock_unpoisoned();
@@ -2970,20 +2903,6 @@ impl AgentActorHandle {
         settle_deferred(&self.inner, cut.deferred, TurnCancellationReason::User);
         terminalize_work(&self.inner, cut.drained, TurnCancellationReason::User);
         self.clear_empty_input_hold();
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub async fn runtime_barrier(&self) -> Result<ActorRuntimeProbe, ActorError> {
-        let (send, receive) = flume::bounded(1);
-        {
-            let state = self.inner.state.lock_unpoisoned();
-            if state.lifecycle != ActorLifecycle::Open {
-                return Err(lifecycle_error(state.lifecycle));
-            }
-            self.inner.runtime_probes.lock_unpoisoned().push(send);
-            self.inner.queue.notify();
-        }
-        receive.recv_async().await.map_err(|_| ActorError::Closed)
     }
 
     pub fn pending_queue(&self) -> Vec<PendingQueueEntry> {
@@ -3363,41 +3282,6 @@ impl AgentActorHandle {
 
     pub(crate) fn owns_ticket(&self, ticket: &TurnTicket) -> bool {
         ticket.belongs_to(&self.inner.identity)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pause_after_next_pop(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
-        let (popped_tx, popped_rx) = flume::bounded(1);
-        let (release_tx, release_rx) = flume::bounded(1);
-        *self.inner.after_pop.lock_unpoisoned() = Some((popped_tx, release_rx));
-        (popped_rx, release_tx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pause_before_next_snapshot_state(
-        &self,
-    ) -> (flume::Receiver<()>, flume::Sender<()>) {
-        let (entered_tx, entered_rx) = flume::bounded(1);
-        let (release_tx, release_rx) = flume::bounded(1);
-        *self.inner.before_snapshot_state.lock_unpoisoned() = Some((entered_tx, release_rx));
-        (entered_rx, release_tx)
-    }
-
-    /// Runs {probe} once, right after a turn's inbox next hands out its
-    /// instructions and before anything else touches the actor.
-    #[cfg(test)]
-    pub(crate) fn after_next_instruction_take(&self, probe: Box<dyn FnOnce() + Send>) {
-        *self.inner.after_instruction_take.lock_unpoisoned() = Some(probe);
-    }
-
-    /// Pauses the next turn finalization after its final observation is
-    /// published and before its terminal outcome is recorded.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn pause_after_next_finalization_retire(&self) -> (flume::Receiver<()>, flume::Sender<()>) {
-        let (retired_tx, retired_rx) = flume::bounded(1);
-        let (release_tx, release_rx) = flume::bounded(1);
-        *self.inner.after_finalization_retire.lock_unpoisoned() = Some((retired_tx, release_rx));
-        (retired_rx, release_tx)
     }
 
     /// Admits one turn. Preparation runs before the actor state lock; the
@@ -4373,12 +4257,11 @@ impl AgentActorHandle {
     }
 
     pub fn snapshot(&self) -> ActorSnapshot {
-        #[cfg(test)]
-        if let Some((entered, release)) = self.inner.before_snapshot_state.lock_unpoisoned().take()
-        {
-            entered.send(()).unwrap();
-            release.recv().unwrap();
-        }
+        #[cfg(any(test, feature = "test-util"))]
+        self.inner
+            .hooks
+            .checkpoints
+            .hit(ActorCheckpoint::BeforeSnapshotState);
         let state = self.inner.state.lock_unpoisoned();
         let lifecycle = state.lifecycle;
         let status = state.status;
@@ -4537,11 +4420,11 @@ impl AgentActorHandle {
                 }));
             }
         }
-        #[cfg(test)]
-        if let Some((captured, release)) = self.inner.after_close_cut.lock().unwrap().take() {
-            let _ = captured.send(());
-            let _ = release.recv();
-        }
+        #[cfg(any(test, feature = "test-util"))]
+        self.inner
+            .hooks
+            .checkpoints
+            .hit(ActorCheckpoint::AfterCloseCut);
         if let Some(edit) = edit {
             edit.fail(lifecycle_error(lifecycle));
         }

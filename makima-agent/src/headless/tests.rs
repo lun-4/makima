@@ -1,5 +1,5 @@
 use super::*;
-use crate::actor::CompactionStatus;
+use crate::actor::{ActorCheckpoint, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch, PreparedModel};
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
 use crate::agent::compaction::{NO_STRATEGY_ERROR, SETTLEMENT_UNSAVED_ERROR};
@@ -3553,17 +3553,19 @@ fn follow_up_after_final_take_is_not_lost() {
             .unwrap();
         let (late_tx, late) = flume::bounded(1);
         let submitter = actor.clone();
-        actor.after_next_instruction_take(Box::new(move || {
-            let (ticket, _) = submitter
-                .submit_presented(
-                    AgentInput::new(LATE.into(), Vec::new()),
-                    None,
-                    String::new(),
-                    TurnAdmissionOptions::default(),
-                )
-                .unwrap();
-            late_tx.send(ticket).unwrap();
-        }));
+        actor
+            .checkpoints()
+            .probe(ActorCheckpoint::AfterInstructionTake, move || {
+                let (ticket, _) = submitter
+                    .submit_presented(
+                        AgentInput::new(LATE.into(), Vec::new()),
+                        None,
+                        String::new(),
+                        TurnAdmissionOptions::default(),
+                    )
+                    .unwrap();
+                late_tx.send(ticket).unwrap();
+            });
         release.send(()).unwrap();
         assert!(matches!(
             bounded(first.wait()).await,
