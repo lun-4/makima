@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_storage::paths::expand_tilde;
 use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
 
 use crate::api::util::convert::{bytes_arg, opt_bool};
@@ -104,21 +105,8 @@ fn backend(lua: &Lua) -> LuaResult<std::sync::Arc<dyn FsBackend>> {
         .ok_or_else(|| mlua::Error::runtime(NO_FS_BACKEND))
 }
 
-pub(crate) fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = makima_storage::paths::home() {
-            return home.join(rest);
-        }
-    } else if path == "~"
-        && let Some(home) = makima_storage::paths::home()
-    {
-        return home;
-    }
-    PathBuf::from(path)
-}
-
 fn make_absolute(path: &str) -> LuaResult<PathBuf> {
-    let p = expand_tilde(path);
+    let p = expand_tilde(Path::new(path));
     if p.is_absolute() {
         Ok(p)
     } else {
