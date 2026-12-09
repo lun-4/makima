@@ -19,7 +19,6 @@ use makima_agent::command::CustomCommand;
 use makima_agent::headless::default_model_preparer;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::permissions::PermissionManager;
-use makima_agent::session::PrepareOptions;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::tools::FileWriteLocks;
 use makima_agent::{AgentConfig, AgentEvent, mcp};
@@ -96,7 +95,7 @@ use lock::{
     SessionLockState, claim_lock, complete_runtime_heartbeat, release_lock_state,
     settle_lock_state, start_runtime_heartbeat, stop_runtime_after_recovery_failure,
 };
-use models::{StartupPrepare, discover_models};
+use models::discover_models;
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
 use orchestration::OrchestrationRevision;
 pub use runtime::OpenedSessions;
@@ -104,7 +103,7 @@ use runtime::close_coordinator;
 use runtime::{
     PreparedSessionRuntime, RuntimeTarget, SessionRuntime, bounded_session_op,
     drain_session_tool_lifecycles, ensure_replacement_lock_available, replace_session_runtime,
-    rollback_startup_runtimes, tick_session,
+    tick_session,
 };
 use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};

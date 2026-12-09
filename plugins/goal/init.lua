@@ -1,5 +1,4 @@
 local reducer = require("goal_reducer")
-local trim = require("makima.lines").trim
 local KEY = "goal"
 local sessions = {}
 
@@ -208,7 +207,7 @@ makima.api.register_command({
       makima.ui.flash(root_err)
       return
     end
-    local argument = trim(opts.args or "")
+    local argument = reducer.trim(opts.args or "")
     local state, notice, verb = reconcile(root, ctx, "command", argument)
     if not state or notice then
       makima.ui.flash("Goal: " .. tostring(notice))

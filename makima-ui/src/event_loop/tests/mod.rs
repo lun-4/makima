@@ -10,10 +10,12 @@ use super::lock::{
     HeartbeatCompletion, apply_heartbeat_completion, collect_heartbeat,
     start_runtime_heartbeat_with,
 };
+use super::models::StartupPrepare;
 use super::models::restore_warning;
 use super::notify::{PendingCompletion, select_notification};
-use super::runtime::SESSION_OP_TIMEOUT_ERR;
+use super::runtime::{SESSION_OP_TIMEOUT_ERR, rollback_startup_runtimes};
 use super::*;
+use makima_agent::session::PrepareOptions;
 use std::future::pending;
 use std::io;
 use std::path::Path;
