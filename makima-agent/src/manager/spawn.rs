@@ -26,7 +26,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 impl AgentManagerHandle {
     pub async fn create_root(
@@ -187,28 +187,15 @@ impl AgentManagerHandle {
             graph.root_id = Some(agent_id);
             graph.nodes.insert(
                 agent_id,
-                Node {
-                    parent_id: None,
-                    root_id: agent_id,
-                    depth: 0,
-                    children: Vec::new(),
-                    lifecycle: GraphLifecycle::Reserved,
-                    residency: AgentResidency::Activating,
-                    activation: None,
-                    activation_finishing: false,
-                    revision_pending: false,
-                    actor: None,
-                    task: None,
-                    metadata: AgentMetadata::default(),
+                Node::new(
+                    None,
+                    agent_id,
+                    0,
+                    GraphLifecycle::Reserved,
+                    AgentResidency::Activating,
+                    AgentMetadata::default(),
                     reservation,
-                    reservation_pending: true,
-                    detach_pending: false,
-                    cancel_on_commit: false,
-                    turn_owner: None,
-                    terminal: Arc::new(Mutex::new(None)),
-                    temporary: None,
-                    last_request: None,
-                },
+                ),
             );
             graph.revision += 1;
             reservation
@@ -548,26 +535,17 @@ impl AgentManagerHandle {
             graph.nodes.insert(
                 child_id,
                 Node {
-                    parent_id: Some(parent_id),
-                    root_id,
-                    depth,
-                    children: Vec::new(),
-                    lifecycle: GraphLifecycle::Reserved,
-                    residency: AgentResidency::Activating,
-                    activation: None,
-                    activation_finishing: false,
-                    revision_pending: false,
-                    actor: None,
-                    task: None,
-                    metadata,
-                    reservation,
-                    reservation_pending: true,
-                    detach_pending: false,
-                    cancel_on_commit: false,
                     turn_owner: current.map(|current| (parent_id, current.turn_id())),
-                    terminal: Arc::new(Mutex::new(None)),
                     temporary,
-                    last_request: None,
+                    ..Node::new(
+                        Some(parent_id),
+                        root_id,
+                        depth,
+                        GraphLifecycle::Reserved,
+                        AgentResidency::Activating,
+                        metadata,
+                        reservation,
+                    )
                 },
             );
             graph.revision += 1;
@@ -818,7 +796,7 @@ impl AgentManagerHandle {
         }
         let parent_id = node.parent_id;
         graph.nodes.remove(&agent_id);
-        let _ = self.0.work.remove(agent_id);
+        self.0.work.remove(agent_id);
         if let Some(parent_id) = parent_id
             && let Some(parent) = graph.nodes.get_mut(&parent_id)
         {
@@ -854,9 +832,13 @@ impl AgentManagerHandle {
                 && !node.detach_pending
                 && node.lifecycle == GraphLifecycle::Live
             {
-                let _ = manager
-                    .work
-                    .set_open_for_incarnation(agent_id, reservation, false);
+                if let Err(error) =
+                    manager
+                        .work
+                        .set_open_for_incarnation(agent_id, reservation, false)
+                {
+                    debug!(%agent_id, %error, "finished runner's work admission already gone");
+                }
                 node.residency = AgentResidency::Dormant;
                 node.lifecycle = if closed {
                     GraphLifecycle::Closed
@@ -1103,10 +1085,8 @@ impl AgentManagerHandle {
             }
         }
         if !closing {
-            self.0
-                .work
-                .set_open(agent_id, true)
-                .expect("reserved agent has work admission");
+            let opened = self.0.work.set_open(agent_id, true);
+            assert!(opened, "reserved agent has work admission");
             node.lifecycle = GraphLifecycle::Live;
             node.residency = AgentResidency::Resident;
         }
@@ -1299,7 +1279,7 @@ impl AgentManagerHandle {
             {
                 let parent = node.parent_id;
                 graph.nodes.remove(&agent_id);
-                let _ = self.0.work.remove(agent_id);
+                self.0.work.remove(agent_id);
                 if let Some(parent) = parent.and_then(|id| graph.nodes.get_mut(&id)) {
                     parent.children.retain(|id| *id != agent_id);
                 }

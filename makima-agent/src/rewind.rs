@@ -14,6 +14,7 @@ use makima_storage::{
 };
 use std::{collections::HashSet, sync::Arc};
 use thiserror::Error;
+use tracing::warn;
 
 const REWIND_NOTE: &str = "This conversation was rewound.";
 const FILE_WARNING: &str = "Files may differ from what the conversation says. Files, tasks, mode, and session state have not been restored.";
@@ -277,7 +278,9 @@ impl RewindGuard {
         prepared.install_fork(agent, event)?;
         self.idle.install_rewind(history.clone());
         for turn in cleared_turns {
-            let _ = actor.remove(turn);
+            if let Err(error) = actor.remove(turn) {
+                warn!(%turn, %error, "rewind could not remove a cleared turn");
+            }
         }
         Ok(RewindOutcome::Fork {
             history,

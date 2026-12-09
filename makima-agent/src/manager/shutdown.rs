@@ -295,7 +295,7 @@ impl AgentManagerHandle {
                             || node.revision_pending
                             || node.task.as_ref().is_some_and(|task| !task.is_finished());
                         if pending {
-                            let _ = self.0.work.set_open(id, false);
+                            self.0.work.set_open(id, false);
                         }
                         pending.then_some(id)
                     })
@@ -353,7 +353,7 @@ impl AgentManagerHandle {
             for id in &ids {
                 let replacement = Self::next_reservation(&mut graph);
                 if let Some(node) = graph.nodes.get_mut(id) {
-                    let _ = self.0.work.set_open(*id, false);
+                    self.0.work.set_open(*id, false);
                     node.activation_finishing = false;
                     if let Some(attempt) = node.activation.take() {
                         attempt.complete(Err(ManagerError::GraphShutdown));
@@ -551,7 +551,7 @@ impl AgentManagerHandle {
             }
             for (id, parent_id) in reapable {
                 graph.nodes.remove(&id);
-                let _ = work.remove(id);
+                work.remove(id);
                 if let Some(parent) = parent_id.and_then(|parent| graph.nodes.get_mut(&parent)) {
                     parent.children.retain(|child| *child != id);
                 }
@@ -721,7 +721,7 @@ impl AgentManagerHandle {
                 ) {
                     return None;
                 }
-                let _ = work.set_open(id, false);
+                work.set_open(id, false);
                 if let Some(attempt) = node.activation.take() {
                     attempt.complete(Err(ManagerError::NonLiveAgent(id)));
                 }

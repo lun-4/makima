@@ -292,7 +292,7 @@ impl AgentManagerHandle {
         name: &str,
         transition: &ToolTransition,
     ) {
-        let _ = self.with_tool_root(agent_id, |state| {
+        if let Err(error) = self.with_tool_root(agent_id, |state| {
             if let Some(mailbox) = state.tool_mailboxes.get_mut(name)
                 && mailbox.reservation == Some(transition.reservation)
             {
@@ -301,7 +301,9 @@ impl AgentManagerHandle {
                 mailbox.faulted = true;
                 state.tool_attachments.remove(name);
             }
-        });
+        }) {
+            tracing::debug!(%agent_id, tool = name, %error, "abandoned tool transition has no actor to record it");
+        }
     }
 
     /// Select and acknowledge frontend notifications under the actor lock.
@@ -371,7 +373,7 @@ impl AgentManagerHandle {
     }
 
     pub fn fail_tool_lifecycle(&self, agent_id: AgentId, entry: &RegisteredTool) {
-        let _ = self.with_tool_root(agent_id, |state| {
+        if let Err(error) = self.with_tool_root(agent_id, |state| {
             if let Some(mailbox) = state.tool_mailboxes.get_mut(entry.name())
                 && Arc::ptr_eq(&mailbox.entry.tool, &entry.tool)
             {
@@ -379,7 +381,9 @@ impl AgentManagerHandle {
                 mailbox.faulted = true;
                 state.tool_attachments.remove(entry.name());
             }
-        });
+        }) {
+            tracing::debug!(%agent_id, tool = entry.name(), %error, "tool lifecycle failure has no actor to record it");
+        }
     }
 
     pub(crate) async fn reconcile_request_tools(&self, turn: &CurrentManagedTurn) {

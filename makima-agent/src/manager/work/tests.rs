@@ -221,16 +221,16 @@ fn stale_handle_and_closed_root_cannot_admit_new_work() {
         root.try_reserve().unwrap_err(),
         ManagerError::StaleIncarnation(root.agent_id())
     );
-    ledger.set_open(root.agent_id(), false).unwrap();
+    assert!(ledger.set_open(root.agent_id(), false));
     assert_eq!(
         rebound.try_reserve().unwrap_err(),
         ManagerError::NonLiveAgent(root.agent_id())
     );
     drop(admitted);
     assert_eq!(ledger.active_agents(), 0);
-    ledger.set_open(root.agent_id(), true).unwrap();
+    assert!(ledger.set_open(root.agent_id(), true));
     let next = rebound.try_reserve().unwrap();
-    ledger.remove(root.agent_id()).unwrap();
+    ledger.remove(root.agent_id());
     assert_eq!(
         rebound.try_reserve().unwrap_err(),
         ManagerError::UnknownAgent(root.agent_id())
@@ -254,7 +254,7 @@ fn activation_binding_does_not_open_admission() {
         bound.try_reserve().unwrap_err(),
         ManagerError::NonLiveAgent(id)
     );
-    ledger.set_open(id, true).unwrap();
+    assert!(ledger.set_open(id, true));
     let reservation = bound.try_reserve().unwrap();
     assert_eq!(reservation.agent_id(), id);
 }
@@ -266,8 +266,8 @@ fn report_transfer_reuses_reserved_capacity_and_holds_sender() {
     let parent = register(&ledger, Some(root.agent_id()));
     let child = register(&ledger, Some(parent.agent_id()));
     let mut work = child.try_reserve_reporting(true).unwrap();
-    ledger.set_open(root.agent_id(), false).unwrap();
-    ledger.set_open(parent.agent_id(), false).unwrap();
+    assert!(ledger.set_open(root.agent_id(), false));
+    assert!(ledger.set_open(parent.agent_id(), false));
     let mut report = work.take_report().unwrap();
     assert!(work.take_report().is_none());
     assert_eq!(report.agent_id(), parent.agent_id());
@@ -291,7 +291,7 @@ fn reporting_policy_stops_ancestor_reservation() {
     let parent = register(&ledger, Some(root.agent_id()));
     let child = register(&ledger, Some(parent.agent_id()));
     ledger.set_reporting(parent.agent_id(), false).unwrap();
-    ledger.set_open(root.agent_id(), false).unwrap();
+    assert!(ledger.set_open(root.agent_id(), false));
     let mut work = child.try_reserve_reporting(true).unwrap();
     let mut report = work.take_report().unwrap();
     assert!(report.take_report().is_none());
@@ -383,7 +383,7 @@ fn restored_delivery_holds_over_limit_block_only_new_distinct_agents() {
     let second_restore = ledger.restore_hold(sibling.agent_id()).unwrap();
     assert_eq!(ledger.active_agents(), 3);
     assert_eq!(ledger.active_children(root_id), 2);
-    ledger.set_open(child_id, true).unwrap();
+    assert!(ledger.set_open(child_id, true));
     let queued = child.try_reserve().unwrap();
     assert_eq!(
         other.try_reserve().unwrap_err(),

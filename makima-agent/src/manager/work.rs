@@ -6,6 +6,7 @@ use std::{
 
 use crate::{AgentId, cancel::PublicationGuard};
 use makima_storage::checkpoint::CheckpointPublication;
+use tracing::debug;
 
 use super::{AgentLimits, ManagerError};
 
@@ -36,6 +37,17 @@ struct WorkAgent {
     /// A temporary agent's work counts as its creator's, so it takes no
     /// active-agent or child slot of its own.
     rides_on_parent: bool,
+}
+
+impl WorkAgent {
+    fn set_open(&mut self, open: bool) {
+        if !open {
+            PublicationGuard::cancel_all(&mut self.publications);
+        }
+        self.open = open;
+        self.frozen = false;
+        self.revision += 1;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -110,20 +122,20 @@ impl WorkLedger {
         }
     }
 
-    pub(crate) fn set_open(&self, agent_id: AgentId, open: bool) -> Result<(), ManagerError> {
+    /// Returns whether the ledger still tracks {agent_id}; one it already
+    /// forgot has no admission left to open or close.
+    pub(crate) fn set_open(&self, agent_id: AgentId, open: bool) -> bool {
         let mut state = self.state.lock_unpoisoned();
-        let agent = state
+        let Some(agent) = state
             .agents
             .get_mut(&agent_id)
             .filter(|agent| !agent.removed)
-            .ok_or(ManagerError::UnknownAgent(agent_id))?;
-        if !open {
-            PublicationGuard::cancel_all(&mut agent.publications);
-        }
-        agent.open = open;
-        agent.frozen = false;
-        agent.revision += 1;
-        Ok(())
+        else {
+            debug!(%agent_id, open, "work ledger no longer tracks agent");
+            return false;
+        };
+        agent.set_open(open);
+        true
     }
 
     pub(crate) fn set_open_for_incarnation(
@@ -141,12 +153,7 @@ impl WorkLedger {
         if agent.incarnation != incarnation {
             return Err(ManagerError::StaleIncarnation(agent_id));
         }
-        if !open {
-            PublicationGuard::cancel_all(&mut agent.publications);
-        }
-        agent.open = open;
-        agent.frozen = false;
-        agent.revision += 1;
+        agent.set_open(open);
         Ok(())
     }
 
@@ -245,13 +252,16 @@ impl WorkLedger {
         Ok(())
     }
 
-    pub(crate) fn remove(&self, agent_id: AgentId) -> Result<(), ManagerError> {
+    pub(crate) fn remove(&self, agent_id: AgentId) {
         let mut state = self.state.lock_unpoisoned();
-        let agent = state
+        let Some(agent) = state
             .agents
             .get_mut(&agent_id)
             .filter(|agent| !agent.removed)
-            .ok_or(ManagerError::UnknownAgent(agent_id))?;
+        else {
+            debug!(%agent_id, "work ledger already removed agent");
+            return;
+        };
         PublicationGuard::cancel_all(&mut agent.publications);
         agent.open = false;
         agent.removed = true;
@@ -259,7 +269,6 @@ impl WorkLedger {
         if agent.references == 0 {
             state.agents.remove(&agent_id);
         }
-        Ok(())
     }
 
     /// Only restart seeding may bypass limits and closed ordinary admission.
