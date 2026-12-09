@@ -11,6 +11,7 @@ pub mod journal;
 pub mod mailbox;
 pub mod manager;
 pub mod mcp;
+pub mod paths;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
 pub use mcp::protocol::PromptRole;
 pub mod modes;

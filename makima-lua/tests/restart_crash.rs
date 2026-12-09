@@ -2,6 +2,7 @@ use makima_agent::test_util::poll_until;
 mod common;
 
 use common::{RestartHost, TestSession};
+use makima_agent::agent::{CANCEL_MARKER, RESTART_TOOL_INTERRUPTION};
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::{
     ActorLifecycle, AgentEvent, AgentId, AgentInput, TurnAdmissionOptions, TurnCancellationReason,
@@ -54,8 +55,6 @@ const NON_RESUMABLE_ENTERED: &str = "non_resumable_entered";
 const COMPLETED_NON_RESUMABLE: &str = "restart_completed_non_resumable";
 const COMPLETED_NON_RESUMABLE_ENTERED: &str = "completed_non_resumable_entered";
 const COMPLETED_OUTPUT: &str = "  completed sibling\nsecond line: \"verbatim\"  \n";
-const RESTART_RESULT: &str = "This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.";
-const CANCEL_MARKER: &str = "[Cancelled by user]";
 const TASK_PARENT: &str = "parent waiting for disk-backed task";
 const TASK_CHILD: &str = "child awaited across crash";
 const TASK_SOURCE: &str = include_str!("../../plugins/task/init.lua");
@@ -1034,7 +1033,7 @@ register({{
             siblings,
             &[
                 (COMPLETED_NON_RESUMABLE, COMPLETED_OUTPUT, false),
-                (NON_RESUMABLE, RESTART_RESULT, true),
+                (NON_RESUMABLE, RESTART_TOOL_INTERRUPTION, true),
             ]
         );
     } else {

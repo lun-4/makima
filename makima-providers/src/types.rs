@@ -412,6 +412,11 @@ impl Message {
         }
     }
 
+    /// Sent to the model but never shown, as [`Self::synthetic`] made it.
+    pub fn is_synthetic(&self) -> bool {
+        self.display_text.as_deref() == Some("")
+    }
+
     pub fn user_text(&self) -> Option<&str> {
         match &self.display_text {
             Some(t) if t.is_empty() => None,

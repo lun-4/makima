@@ -802,7 +802,7 @@ pub(crate) fn history_to_display_with_notes(
                 turn += 1;
                 // An empty `display_text` marks a message the transcript never
                 // shows, so its attachments must not sneak in either.
-                if msg.display_text.as_deref() == Some("") {
+                if msg.is_synthetic() {
                     continue;
                 }
                 let images = user_images(msg);

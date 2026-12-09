@@ -1860,8 +1860,8 @@ mod tests {
     use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
     use crate::agent::test_support::text_response;
     use crate::agent::{
-        HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, SharedMessages,
-        TurnSetup,
+        CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource,
+        SharedMessages, TurnSetup,
     };
     use crate::context::ContextPolicy;
     use crate::journal::{JournalCommit, SessionJournal};
@@ -4021,9 +4021,7 @@ mod tests {
     fn assert_ends_with_cancel_marker(history: &History) {
         let last = history.as_slice().last().unwrap();
         assert!(matches!(last.role, Role::User));
-        assert!(
-            matches!(&last.content[0], ContentBlock::Text { text } if text == "[Cancelled by user]")
-        );
+        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CANCEL_MARKER));
     }
 
     /// A truncated answer buys another turn, but only until one of the two

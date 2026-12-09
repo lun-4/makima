@@ -16,8 +16,8 @@ pub use admission::{
 };
 pub(crate) use history::CompactSettlements;
 pub use history::{
-    History, HistorySnapshot, RESTART_TOOL_INTERRUPTION, SharedMessages, UNAVAILABLE_RESULT,
-    USER_TOOL_INTERRUPTION, branched_mirror, close_dangling_tool_calls,
+    CANCEL_MARKER, History, HistorySnapshot, RESTART_TOOL_INTERRUPTION, SharedMessages,
+    UNAVAILABLE_RESULT, USER_TOOL_INTERRUPTION, branched_mirror, close_dangling_tool_calls,
     remove_orphaned_tool_results,
 };
 pub use instructions::{

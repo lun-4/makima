@@ -38,7 +38,6 @@ const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
 const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
-const DOOM_LOOP_MESSAGE: &str = "You have called this tool with identical input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
@@ -57,6 +56,12 @@ const UNFILTERABLE_LIMITED_OUTPUT: &str = "output limits with an output hook req
 /// parks and never comes back has to end somewhere short of "when the user
 /// gives up".
 const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
+
+fn doom_loop_message() -> String {
+    format!(
+        "You have called this tool with identical input {DOOM_LOOP_THRESHOLD} times in a row. You are stuck in a loop. Break out and try a different approach."
+    )
+}
 
 pub(super) struct RecentCalls(VecDeque<(String, u64)>);
 
@@ -164,7 +169,7 @@ async fn run_call(
     }
     if repeated {
         warn!(tool = %name, "doom loop detected, skipping execution");
-        return rejected(id, name, DOOM_LOOP_MESSAGE.to_owned());
+        return rejected(id, name, doom_loop_message());
     }
     let hook = Hook::of(ctx, &resolved, origin);
 
@@ -2473,8 +2478,8 @@ mod tests {
 
     /// The agent's hook sees every call, a doom-loop repeat included, and its
     /// verdict wins over the doom-loop stop.
-    #[test_case(pre_hook_allows,  DOOM_LOOP_MESSAGE  ; "allowed_repeat_is_stopped_after_the_hook")]
-    #[test_case(pre_hook_rejects, PRE_HOOK_REJECTION ; "rejected_repeat_keeps_the_hook_reason")]
+    #[test_case(pre_hook_allows,  &doom_loop_message() ; "allowed_repeat_is_stopped_after_the_hook")]
+    #[test_case(pre_hook_rejects, PRE_HOOK_REJECTION  ; "rejected_repeat_keeps_the_hook_reason")]
     fn pre_tool_hook_sees_doom_loop_repeats(answer: fn(&Value) -> PreToolVerdict, expected: &str) {
         const CALL_IDS: [&str; DOOM_LOOP_THRESHOLD] = ["call_1", "call_2", "call_3"];
         use makima_providers::{

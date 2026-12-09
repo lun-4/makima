@@ -17,6 +17,7 @@ use tracing::{info, warn};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
 };
+use crate::paths::resolve_path;
 use crate::session::AnswerRouter;
 use crate::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME, is_file_write_tool};
 use crate::{AgentEvent, AgentId, CancelToken, EventSender, Post, PostLevel};
@@ -470,10 +471,11 @@ impl PermissionManager {
         if !force_prompt && !pending.is_empty() {
             let is_plan_write = plan_path.is_some_and(|pp| {
                 matches!(tool, ToolKey::Native(name) if is_file_write_tool(name)) && {
-                    let normalized_plan = normalize_scope_path(&pp.display().to_string());
+                    let cwd = self.cwd.lock_unpoisoned();
+                    let normalized_plan = normalize_scope_path(&pp.display().to_string(), &cwd);
                     pending
                         .iter()
-                        .all(|s| normalize_scope_path(s) == normalized_plan)
+                        .all(|s| normalize_scope_path(s, &cwd) == normalized_plan)
                 }
             });
             if is_plan_write {
@@ -1159,8 +1161,8 @@ pub fn scope_matches(pattern: &str, value: &str) -> bool {
 /// Use this for display, logging, and scope matching.
 ///
 /// For symlink-aware security checks, use [`physical_boundary_check`].
-pub fn normalize_scope_path(path: &str) -> String {
-    let resolved = crate::tools::resolve_path(path).unwrap_or_else(|_| path.to_string());
+pub fn normalize_scope_path(path: &str, cwd: &Path) -> String {
+    let resolved = resolve_path(path, cwd).unwrap_or_else(|_| path.to_string());
     makima_storage::paths::normalize_path(Path::new(&resolved))
         .to_string_lossy()
         .into_owned()
@@ -1468,7 +1470,7 @@ mod tests {
 
     #[test]
     fn path_traversal_prompts() {
-        let path = normalize_scope_path("/tmp/../etc/passwd");
+        let path = normalize_scope_path("/tmp/../etc/passwd", Path::new("/"));
         assert!(matches!(
             default_mgr().check(&ToolKey::native("write"), &path, None),
             PermissionCheck::NeedsPrompt { .. }

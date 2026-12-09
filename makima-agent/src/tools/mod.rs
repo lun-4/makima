@@ -36,14 +36,11 @@ pub use registry::{
 
 use makima_domain::LockExt;
 use std::collections::HashMap;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use humantime::format_duration;
-use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
@@ -52,6 +49,7 @@ use crate::context::RootContext;
 use crate::mcp::{
     McpPublishedBinding, McpSession, McpToolBinding, TOOL_SEARCH_TOOL_NAME, wire_tool_name,
 };
+use crate::paths;
 use crate::permissions::PermissionManager;
 use crate::session::AnswerRouter;
 use crate::{
@@ -688,14 +686,11 @@ impl ToolContext {
     }
 
     pub fn resolve_path(&self, path: &str) -> Result<String, String> {
-        resolve_path_from(path, &self.cwd)
+        paths::resolve_path(path, &self.cwd)
     }
 
     pub fn resolve_search_path(&self, path: Option<&str>) -> Result<String, String> {
-        match path {
-            Some(path) => self.resolve_path(path),
-            None => Ok(self.cwd.to_string_lossy().into_owned()),
-        }
+        paths::resolve_search_path(path, &self.cwd)
     }
 }
 
@@ -704,109 +699,6 @@ pub enum ToolLive {
     Buf(Arc<SharedBuf>),
     Annotation(String),
     Usage(String),
-}
-
-pub(crate) fn resolve_path(path: &str) -> Result<String, String> {
-    let cwd = env::current_dir().map_err(|error| format!("cwd error: {error}"))?;
-    resolve_path_from(path, &cwd)
-}
-
-fn resolve_path_from(path: &str, cwd: &Path) -> Result<String, String> {
-    let expanded = if let Some(rest) = path.strip_prefix("~/") {
-        let home = HOME.as_deref().ok_or("cannot expand ~: HOME not set")?;
-        home.join(rest).to_string_lossy().into_owned()
-    } else if path == "~" {
-        let home = HOME.as_deref().ok_or("cannot expand ~: HOME not set")?;
-        home.to_string_lossy().into_owned()
-    } else {
-        path.to_string()
-    };
-
-    if Path::new(&expanded).is_relative() {
-        Ok(cwd.join(&expanded).to_string_lossy().into_owned())
-    } else {
-        Ok(expanded)
-    }
-}
-
-pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
-    match path {
-        Some(p) => resolve_path(p),
-        None => env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|e| format!("cwd error: {e}")),
-    }
-}
-
-static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
-static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(makima_storage::paths::home);
-
-pub(crate) fn relative_path(path: &str) -> String {
-    let p = Path::new(path);
-    if let Some(cwd) = CWD.as_deref()
-        && let Ok(rel) = p.strip_prefix(cwd)
-    {
-        return format_rel("", ".", rel);
-    }
-    if let Some(home) = HOME.as_deref()
-        && let Ok(rel) = p.strip_prefix(home)
-    {
-        return format_rel("~/", "~", rel);
-    }
-    path.to_string()
-}
-
-fn format_rel(prefix: &str, fallback: &str, rel: &Path) -> String {
-    let s = rel.to_string_lossy();
-    if s.is_empty() {
-        fallback.into()
-    } else {
-        format!("{prefix}{s}")
-    }
-}
-
-/// Convenience wrapper that always respects gitignore.
-pub fn walk_builder(root: &str, patterns: &[&str]) -> Result<WalkBuilder, String> {
-    walk_builder_opts(root, patterns, true)
-}
-
-/// `.git` is always excluded, even when `gitignore` is false.
-pub fn walk_builder_opts(
-    root: &str,
-    patterns: &[&str],
-    gitignore: bool,
-) -> Result<WalkBuilder, String> {
-    let mut ob = ignore::overrides::OverrideBuilder::new(root);
-
-    for p in patterns {
-        ob.add(p)
-            .map_err(|e| format!("invalid glob pattern: {e}"))?;
-    }
-
-    let overrides = ob
-        .build()
-        .map_err(|e| format!("invalid glob pattern: {e}"))?;
-
-    let mut wb = WalkBuilder::new(root);
-    wb.hidden(false)
-        .require_git(false)
-        .filter_entry(|entry| entry.file_name() != ".git");
-    if !patterns.is_empty() {
-        wb.overrides(overrides);
-    }
-    if !gitignore {
-        wb.ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false);
-    }
-    Ok(wb)
-}
-
-pub fn mtime(path: &Path) -> SystemTime {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 pub const LINE_TRUNCATED_PREFIX: &str = "[line truncated";
@@ -1051,6 +943,8 @@ pub fn cli_tool_ctx(cwd: PathBuf) -> ToolContext {
 
 pub mod test_support {
     use std::borrow::Cow;
+    use std::env;
+    use std::path::Path;
 
     use crate::{Envelope, EventSender, ToolOutput};
 
@@ -1274,7 +1168,9 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::fs::{self, File};
+    use std::time::SystemTime;
 
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1440,7 +1336,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"a.txt"));
         assert!(paths.contains(&"b.rs"));
@@ -1449,13 +1345,13 @@ mod tests {
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
         params.include = Some("*.rs".into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "b.rs");
 
         let mut params = grep::GrepParams::new("zzzznotfound".into());
         params.path = Some(dir_str);
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert!(entries.is_empty());
     }
 
@@ -1467,7 +1363,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("fn main".into());
         params.path = Some(file.to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "demo.rs");
     }
@@ -1477,7 +1373,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut params = grep::GrepParams::new("[invalid".into());
         params.path = Some(dir.path().to_string_lossy().into());
-        let err = grep::grep_search(params).unwrap_err();
+        let err = grep::grep_search(params, dir.path()).unwrap_err();
         assert!(err.contains(grep::INVALID_REGEX), "got: {err}");
     }
 
@@ -1488,7 +1384,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("(?s)foo.*\\n}".into());
         params.path = Some(dir.path().to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries.len(), 1);
         let lines = &entries[0].groups[0].lines;
         assert!(lines.iter().any(|l| l.text.contains("foo") && l.is_match));
@@ -1507,7 +1403,7 @@ mod tests {
         params.path = Some(dir.path().to_string_lossy().into());
         params.context_before = 1;
         params.context_after = 1;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
         assert_eq!(entries[0].groups.len(), 2);
 
         let g0 = &entries[0].groups[0].lines;
@@ -1537,7 +1433,7 @@ mod tests {
             let mut params = grep::GrepParams::new("needle".into());
             params.path = Some(path_str.clone());
             params.limit = 1000;
-            let (_, entries) = grep::grep_search(params).unwrap();
+            let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
 
             let flat: Vec<(String, usize, bool)> = entries
                 .iter()
@@ -1567,75 +1463,10 @@ mod tests {
         let mut params = grep::GrepParams::new("hit".into());
         params.path = Some(root.to_string_lossy().into());
         params.limit = 3;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let (_, entries) = grep::grep_search(params, dir.path()).unwrap();
 
         let total_groups: usize = entries.iter().map(|e| e.groups.len()).sum();
         assert_eq!(total_groups, 3);
-    }
-
-    #[test]
-    fn walk_builder_excludes_dot_git_shows_dotfiles_and_filters_globs() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-
-        fs::create_dir_all(root.join(".git/objects")).unwrap();
-        fs::write(root.join(".git/config"), "stuff").unwrap();
-        fs::write(root.join(".git/objects/abc123"), "blob").unwrap();
-        fs::write(root.join(".env"), "SECRET=42").unwrap();
-        fs::write(root.join("lib.rs"), "pub fn foo() {}").unwrap();
-        fs::write(root.join("main.py"), "print('hi')").unwrap();
-
-        let root_str = root.to_string_lossy();
-        let collect = |patterns: &[&str]| -> Vec<String> {
-            walk_builder(&root_str, patterns)
-                .unwrap()
-                .build()
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-                .map(|e| {
-                    e.path()
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect()
-        };
-
-        let all = collect(&[]);
-        assert!(all.contains(&"lib.rs".into()));
-        assert!(all.contains(&".env".into()), "dotfiles must be shown");
-        assert!(
-            !all.iter().any(|p| p.starts_with(".git")),
-            ".git must be excluded"
-        );
-
-        let rs_only = collect(&["*.rs"]);
-        assert!(rs_only.contains(&"lib.rs".into()));
-        assert!(!rs_only.contains(&"main.py".into()), "glob must filter");
-        assert!(!rs_only.iter().any(|p| p.starts_with(".git")));
-    }
-
-    #[test]
-    fn relative_path_cases() {
-        let cwd = env::current_dir().unwrap();
-        let home = makima_storage::paths::home().unwrap();
-
-        let cases: &[(&str, &str)] = &[
-            (&format!("{}/src/main.rs", cwd.display()), "src/main.rs"),
-            (&cwd.to_string_lossy(), "."),
-            (
-                &format!("{}/.config/something.toml", home.display()),
-                "~/.config/something.toml",
-            ),
-            ("/etc/hosts", "/etc/hosts"),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(relative_path(input), *expected, "input: {input}");
-        }
-
-        let no_partial = format!("{}sibling/file.txt", home.display());
-        assert_eq!(relative_path(&no_partial), no_partial);
     }
 
     #[test]
@@ -1651,94 +1482,6 @@ mod tests {
         assert_eq!(
             ctx.resolve_search_path(None).unwrap(),
             dir.path().to_string_lossy()
-        );
-    }
-
-    #[test]
-    fn resolve_path_cases() {
-        let cwd = env::current_dir().unwrap();
-        let home = makima_storage::paths::home().unwrap();
-
-        assert_eq!(
-            resolve_path("~/foo/bar").unwrap(),
-            home.join("foo/bar").to_string_lossy()
-        );
-        assert_eq!(resolve_path("~").unwrap(), home.to_string_lossy());
-        assert_eq!(
-            resolve_path("src/main.rs").unwrap(),
-            cwd.join("src/main.rs").to_string_lossy()
-        );
-
-        // `/etc/hosts` is absolute on Unix (passed through unchanged) but
-        // root-relative on Windows (no drive prefix, so `is_relative()` is
-        // true and it gets joined with cwd, producing e.g. `C:\etc\hosts`).
-        #[cfg(windows)]
-        {
-            #[allow(clippy::join_absolute_paths)]
-            let expected = cwd.join("/etc/hosts");
-            assert_eq!(
-                resolve_path("/etc/hosts").unwrap(),
-                expected.to_string_lossy()
-            );
-        }
-        #[cfg(not(windows))]
-        assert_eq!(resolve_path("/etc/hosts").unwrap(), "/etc/hosts");
-    }
-
-    #[test]
-    fn walk_builder_opts_gitignore_false_includes_ignored() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-
-        fs::create_dir(root.join(".git")).unwrap();
-        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
-        fs::write(root.join("test.log"), "log data").unwrap();
-        fs::write(root.join("test.txt"), "text data").unwrap();
-
-        let root_str = root.to_string_lossy();
-
-        let collect = |wb: WalkBuilder| -> Vec<String> {
-            wb.build()
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
-                .map(|e| e.into_path().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-        };
-
-        let with_ignored = collect(walk_builder_opts(&root_str, &[], false).unwrap());
-        assert!(
-            with_ignored.iter().any(|p| p.ends_with("test.log")),
-            "gitignore=false should include test.log, got: {with_ignored:?}"
-        );
-        assert!(
-            with_ignored.iter().any(|p| p.ends_with("test.txt")),
-            "gitignore=false should include test.txt, got: {with_ignored:?}"
-        );
-
-        let without_ignored = collect(walk_builder_opts(&root_str, &[], true).unwrap());
-        assert!(
-            !without_ignored.iter().any(|p| p.ends_with("test.log")),
-            "gitignore=true should exclude test.log, got: {without_ignored:?}"
-        );
-        assert!(
-            without_ignored.iter().any(|p| p.ends_with("test.txt")),
-            "gitignore=true should include test.txt, got: {without_ignored:?}"
-        );
-
-        assert!(
-            !with_ignored.iter().any(|p| p.contains(".git/")),
-            ".git/ must be excluded even with gitignore=false, got: {with_ignored:?}"
-        );
-    }
-
-    #[test]
-    fn walk_builder_invalid_pattern_returns_error() {
-        let tmp = TempDir::new().unwrap();
-        let root_str = tmp.path().to_string_lossy();
-        let err = walk_builder(&root_str, &["["]).unwrap_err();
-        assert!(
-            err.contains("invalid glob pattern"),
-            "expected 'invalid glob pattern', got: {err}"
         );
     }
 }
