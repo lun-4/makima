@@ -1,6 +1,6 @@
 use crate::theme;
 
-use makima_highlight::StyledSegment;
+use makima_highlight::{HighlightTheme, StyledSegment};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -17,18 +17,16 @@ pub(crate) fn is_ready() -> bool {
 
 pub(crate) fn refresh_syntax_theme() {
     let theme = theme::current();
-    makima_highlight::set_theme(theme.syntax.clone());
     let rgb = |name: &str, color: Option<Color>| -> Option<(String, (u8, u8, u8))> {
         match color {
             Some(Color::Rgb(r, g, b)) => Some((name.to_owned(), (r, g, b))),
             _ => None,
         }
     };
-    // Seed the core UI colors so `makima.ui.theme_color` resolves them from the
-    // fast map instead of the syntect settings (which only carry fg/bg and
-    // would miss accent / todo_in_progress). Plugins that cache these at load
-    // (e.g. the splash) read the real theme, not a fallback.
-    makima_highlight::set_ui_colors(
+    // The syntect settings only carry fg/bg, so `makima.ui.theme_color` would
+    // miss accent / todo_in_progress without the UI's own colours.
+    makima_highlight::set_theme(HighlightTheme::new(
+        theme.syntax.clone(),
         [
             rgb("background", Some(theme.background)),
             rgb("foreground", Some(theme.foreground)),
@@ -38,9 +36,8 @@ pub(crate) fn refresh_syntax_theme() {
             rgb("diff_new", theme.diff_new.bg),
         ]
         .into_iter()
-        .flatten()
-        .collect(),
-    );
+        .flatten(),
+    ));
 }
 
 pub fn highlight_line(hl: &mut makima_highlight::Highlighter, text: &str) -> Vec<Span<'static>> {

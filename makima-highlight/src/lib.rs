@@ -22,13 +22,50 @@ type Rgb = (u8, u8, u8);
 pub type BlockSegments = Arc<Vec<Vec<StyledSegment>>>;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-static THEME: OnceLock<RwLock<Arc<Theme>>> = OnceLock::new();
-static UI_COLORS: OnceLock<RwLock<HashMap<String, Rgb>>> = OnceLock::new();
+static THEME: OnceLock<RwLock<Arc<HighlightTheme>>> = OnceLock::new();
 static BLOCK_CACHE: OnceLock<RwLock<BlockCache>> = OnceLock::new();
 static THEME_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn theme_lock() -> &'static RwLock<Arc<Theme>> {
-    THEME.get_or_init(|| RwLock::new(Arc::new(Theme::default())))
+/// The syntax theme together with every named colour `theme_color` answers:
+/// the UI's own colours, then the syntax theme's settings of the same name.
+pub struct HighlightTheme {
+    syntax: Arc<Theme>,
+    colors: HashMap<String, Rgb>,
+}
+
+impl HighlightTheme {
+    pub fn new(syntax: Theme, ui_colors: impl IntoIterator<Item = (String, Rgb)>) -> Self {
+        let mut colors = settings_colors(&syntax);
+        colors.extend(ui_colors);
+        Self {
+            syntax: Arc::new(syntax),
+            colors,
+        }
+    }
+}
+
+impl From<Theme> for HighlightTheme {
+    fn from(syntax: Theme) -> Self {
+        Self::new(syntax, [])
+    }
+}
+
+/// The settings syntect names (`background`, `caret`, ...) that hold a colour.
+fn settings_colors(syntax: &Theme) -> HashMap<String, Rgb> {
+    let Ok(serde_json::Value::Object(settings)) = serde_json::to_value(&syntax.settings) else {
+        return HashMap::new();
+    };
+    settings
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let channel = |key: &str| Some(value.get(key)?.as_u64()? as u8);
+            Some((name.clone(), (channel("r")?, channel("g")?, channel("b")?)))
+        })
+        .collect()
+}
+
+fn theme_lock() -> &'static RwLock<Arc<HighlightTheme>> {
+    THEME.get_or_init(|| RwLock::new(Arc::new(Theme::default().into())))
 }
 
 pub fn warmup() {
@@ -42,8 +79,8 @@ pub fn is_ready() -> bool {
     SYNTAX_SET.get().is_some()
 }
 
-pub fn set_theme(theme: Theme) {
-    *theme_lock().write_unpoisoned() = Arc::new(theme);
+pub fn set_theme(theme: impl Into<HighlightTheme>) {
+    *theme_lock().write_unpoisoned() = Arc::new(theme.into());
     THEME_GEN.fetch_add(1, Ordering::Release);
     block_cache_lock().write_unpoisoned().clear();
 }
@@ -141,30 +178,11 @@ impl BlockCache {
 }
 
 pub fn theme() -> Arc<Theme> {
-    theme_lock().read_unpoisoned().clone()
-}
-
-fn ui_colors_lock() -> &'static RwLock<HashMap<String, Rgb>> {
-    UI_COLORS.get_or_init(RwLock::default)
-}
-
-pub fn set_ui_colors(colors: HashMap<String, Rgb>) {
-    *ui_colors_lock().write_unpoisoned() = colors;
+    Arc::clone(&theme_lock().read_unpoisoned().syntax)
 }
 
 pub fn theme_color(name: &str) -> Option<Rgb> {
-    if let Some(&c) = ui_colors_lock().read_unpoisoned().get(name) {
-        return Some(c);
-    }
-    let settings = &theme().settings;
-    let map = serde_json::to_value(settings).ok()?;
-    let obj = map.as_object()?;
-    let val = obj.get(name)?;
-    let obj = val.as_object()?;
-    let r = obj.get("r")?.as_u64()? as u8;
-    let g = obj.get("g")?.as_u64()? as u8;
-    let b = obj.get("b")?.as_u64()? as u8;
-    Some((r, g, b))
+    theme_lock().read_unpoisoned().colors.get(name).copied()
 }
 
 pub fn syntax_set() -> &'static SyntaxSet {
@@ -435,6 +453,7 @@ impl CodeHighlighter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use syntect::highlighting::Color;
     use test_case::test_case;
 
     fn segments_text(segs: &[StyledSegment]) -> String {
@@ -491,6 +510,30 @@ mod tests {
             syntax_for_token("nonexistent_language_xyz").name,
             plain.name
         );
+    }
+
+    #[test]
+    fn ui_colors_win_over_syntax_settings() {
+        const SETTING: Rgb = (1, 2, 3);
+        const UI: Rgb = (4, 5, 6);
+        let setting = Color {
+            r: SETTING.0,
+            g: SETTING.1,
+            b: SETTING.2,
+            a: u8::MAX,
+        };
+        let mut syntax = Theme::default();
+        syntax.settings.background = Some(setting);
+        syntax.settings.foreground = Some(setting);
+        let theme = HighlightTheme::new(
+            syntax,
+            [("background".to_owned(), UI), ("accent".to_owned(), UI)],
+        );
+        let color = |name: &str| theme.colors.get(name).copied();
+        assert_eq!(color("background"), Some(UI));
+        assert_eq!(color("foreground"), Some(SETTING));
+        assert_eq!(color("accent"), Some(UI));
+        assert_eq!(color("caret"), None);
     }
 
     #[test]
