@@ -273,6 +273,43 @@ struct Node {
     last_request: Option<Arc<RequestBaseline>>,
 }
 
+impl Node {
+    /// A node with no actor, task or children yet; a `Reserved` node starts
+    /// with its reservation pending.
+    fn new(
+        parent_id: Option<AgentId>,
+        root_id: AgentId,
+        depth: usize,
+        lifecycle: GraphLifecycle,
+        residency: AgentResidency,
+        metadata: AgentMetadata,
+        reservation: u64,
+    ) -> Self {
+        Self {
+            parent_id,
+            root_id,
+            depth,
+            children: Vec::new(),
+            lifecycle,
+            residency,
+            activation: None,
+            activation_finishing: false,
+            revision_pending: false,
+            actor: None,
+            task: None,
+            metadata,
+            reservation,
+            reservation_pending: lifecycle == GraphLifecycle::Reserved,
+            detach_pending: false,
+            cancel_on_commit: false,
+            turn_owner: None,
+            terminal: Arc::new(Mutex::new(None)),
+            temporary: None,
+            last_request: None,
+        }
+    }
+}
+
 /// A temporary agent's spend sink. Each response is charged once to every
 /// creating ledger up to the first durable ancestor, and once to the
 /// session's per-model spend.

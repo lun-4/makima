@@ -14,7 +14,7 @@ use makima_storage::session_state::{
     SessionStateView, StateChange, StoredAgentLifecycle, StoredDeliveryOp,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tracing::warn;
 
 impl AgentManagerHandle {
@@ -89,36 +89,23 @@ impl AgentManagerHandle {
             }
             nodes.insert(
                 record.id,
-                Node {
-                    parent_id: record.parent,
+                Node::new(
+                    record.parent,
                     root_id,
-                    depth: record.depth as usize,
-                    children: Vec::new(),
-                    lifecycle: match record.lifecycle {
+                    record.depth as usize,
+                    match record.lifecycle {
                         StoredAgentLifecycle::Open => GraphLifecycle::Dormant,
                         StoredAgentLifecycle::Closed => GraphLifecycle::Closed,
                         StoredAgentLifecycle::Retired => GraphLifecycle::Retired,
                     },
-                    residency: AgentResidency::Dormant,
-                    activation: None,
-                    activation_finishing: false,
-                    revision_pending: false,
-                    actor: None,
-                    task: None,
-                    metadata: AgentMetadata {
+                    AgentResidency::Dormant,
+                    AgentMetadata {
                         label: record.label.clone(),
                         spawned_by_tool_use_id: record.spawned_by_tool_use_id.clone(),
                         transcript_key: record.parent.map(|_| record.transcript_key.clone()),
                     },
-                    reservation: 0,
-                    reservation_pending: false,
-                    detach_pending: false,
-                    cancel_on_commit: false,
-                    turn_owner: None,
-                    terminal: Arc::new(Mutex::new(None)),
-                    temporary: None,
-                    last_request: None,
-                },
+                    0,
+                ),
             );
         }
         for record in view.agents.values() {
