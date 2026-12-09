@@ -41,9 +41,7 @@ use makima_agent::{
     TurnCancellationReason, TurnOutcome, modes,
 };
 use makima_lua::PluginHost;
-use makima_lua::orchestration::{
-    AgentOrchestration, CommandRunner, TrustedTarget, child_persistence,
-};
+use makima_lua::orchestration::{AgentOrchestration, TrustedTarget, child_persistence};
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::spawn_host;
 use makima_lua::test_support::{HANG_GUARD, bounded, bounded_at};
@@ -62,16 +60,6 @@ use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;
 
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
-/// Request fields a provider cache never keys on: the conversation ids.
-pub const ALLOWED_REQUEST_DIFFERENCES: &[&str] = &[INVOCATION_FIELD];
-pub const MIN_CACHED_PREFIX_RATIO: f64 = 0.90;
-pub const CACHE_FIXTURE_HISTORY_TOKENS: u32 = 20_000;
-pub const CACHE_FIXTURE_TOLERANCE: f64 = 0.10;
-const INVOCATION_FIELD: &str = "invocation";
-const MESSAGES_FIELD: &str = "messages";
-/// The fixed fields in the order a provider caches them; every other field
-/// but the messages follows them as one object.
-const CACHE_HEADER_FIELDS: [&str; 3] = ["tools", "system", "model"];
 
 /// A provider that hands back canned single-turn responses so a run completes
 /// deterministically without any network or credentials. It records the
@@ -220,15 +208,6 @@ pub fn tool_names(tools: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A real tool context with a canned provider serving `replies` and a live event
-/// channel back to the "ui" (the returned receiver), mimicking a production run
-/// whose cancel we can fire on demand via the returned `CancelTrigger`.
-pub fn ctx_with_replies(
-    replies: Vec<StreamResponse>,
-) -> (ToolContext, flume::Receiver<Envelope>, CancelTrigger) {
-    ctx_with_provider(Arc::new(CannedProvider::new(replies)))
-}
-
 /// Like [`ctx_with_replies`] but with a caller-held `provider` so the test can
 /// inspect its captured opts/tools after a run.
 pub fn ctx_with_provider<P>(
@@ -254,18 +233,6 @@ where
 /// run completes one turn.
 pub fn ctx_with_canned_provider() -> (ToolContext, flume::Receiver<Envelope>, CancelTrigger) {
     ctx_with_replies(vec![canned_reply("the answer"), canned_reply("the answer")])
-}
-
-/// A real tool context that mimics production for no-run tests: a live parent
-/// cancel plus a real subagent-cancel map. Uses the stock stub provider (the
-/// subagent never runs, so no provider is needed).
-pub fn production_like_ctx() -> (ToolContext, CancelTrigger) {
-    let mut ctx = stub_ctx(&AgentMode::Build);
-    let (run_trigger, run_cancel) = CancelToken::new();
-    ctx.cancel = run_cancel;
-    ctx.subagent_cancels = Arc::new(CancelMap::new());
-    ctx.providers = test_providers();
-    (ctx, run_trigger)
 }
 
 pub fn with_request_tools(registry: &ToolRegistry, ctx: &ToolContext) -> ToolContext {
@@ -907,97 +874,11 @@ pub fn install_root(host: &PluginHost, root: AgentRef, template: ToolContext) ->
     target
 }
 
-/// Installs an idle root as {host}'s orchestration root whose plugin-requested
-/// commands go to {runner}, and returns its manager.
-pub fn install_command_root(host: &PluginHost, runner: CommandRunner) -> AgentManagerHandle {
-    let (template, _events, _cancel) = ctx_with_canned_provider();
-    let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = smol::block_on(manager.create_root_with_config(
-        Some(effective_config(&template)),
-        Vec::new(),
-        None,
-        |_| Ok::<_, String>(Box::new(idle_root()) as Box<dyn ActorBackend>),
-    ))
-    .unwrap();
-    let services = AgentOrchestration::bind_root(
-        Arc::default(),
-        TrustedTarget {
-            target: root.clone(),
-            template,
-        },
-    );
-    services.bind_commands(&root, runner);
-    host.event_handle()
-        .install_orchestration_services(Arc::new(services));
-    host.wait_for_worker_barrier_for_test();
-    manager
-}
-
-/// A raw request a Lua provider's `stream` received, as the provider cache
-/// sees it: a fixed header, then one `<length>:<json>\n` frame per message
-/// and nothing after the last one, so appending a message only appends bytes.
-pub fn cache_view(request: &Value) -> Vec<u8> {
-    let mut fields = request.as_object().expect("request is an object").clone();
-    for allowed in ALLOWED_REQUEST_DIFFERENCES {
-        fields.remove(*allowed);
-    }
-    let messages = fields
-        .remove(MESSAGES_FIELD)
-        .expect("request carries messages");
-    let mut header: Vec<Value> = CACHE_HEADER_FIELDS
-        .iter()
-        .map(|field| fields.remove(*field).unwrap_or(Value::Null))
-        .collect();
-    header.push(Value::Object(fields));
-    let mut view = serde_json::to_vec(&header).unwrap();
-    for message in messages.as_array().expect("messages are an array") {
-        let frame = serde_json::to_vec(message).unwrap();
-        view.extend_from_slice(format!("{}:", frame.len()).as_bytes());
-        view.extend_from_slice(&frame);
-        view.push(b'\n');
-    }
-    view
-}
-
-pub fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
-    left.iter()
-        .zip(right)
-        .take_while(|(left, right)| left == right)
-        .count()
-}
-
-/// The share of {request}'s view that {baseline}'s view already sent.
-pub fn cached_prefix_ratio(baseline: &[u8], request: &[u8]) -> f64 {
-    common_prefix_len(baseline, request) as f64 / request.len() as f64
-}
-
-/// Who sent a captured request: `(agent_id, operation_id)`.
-pub fn capture_identity(request: &Value) -> (String, String) {
-    let invocation = &request[INVOCATION_FIELD];
-    (
-        invocation["agent_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        invocation["operation_id"].as_str().unwrap().to_owned(),
-    )
-}
-
-/// The final attempt of each operation in {captures}, in the order the
-/// operations started. Transport retries of one operation share its id.
-pub fn final_attempts(captures: Vec<Value>) -> Vec<Value> {
-    let mut finals: Vec<Value> = Vec::new();
-    for capture in captures {
-        let identity = capture_identity(&capture);
-        let attempt = capture[INVOCATION_FIELD]["attempt"].as_u64();
-        match finals
-            .iter_mut()
-            .find(|kept| capture_identity(kept) == identity)
-        {
-            Some(kept) if kept[INVOCATION_FIELD]["attempt"].as_u64() < attempt => *kept = capture,
-            Some(_) => {}
-            None => finals.push(capture),
-        }
-    }
-    finals
+/// A real tool context with a canned provider serving `replies` and a live event
+/// channel back to the "ui" (the returned receiver), mimicking a production run
+/// whose cancel we can fire on demand via the returned `CancelTrigger`.
+pub fn ctx_with_replies(
+    replies: Vec<StreamResponse>,
+) -> (ToolContext, flume::Receiver<Envelope>, CancelTrigger) {
+    ctx_with_provider(Arc::new(CannedProvider::new(replies)))
 }

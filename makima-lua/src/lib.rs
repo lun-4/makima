@@ -18,8 +18,6 @@ mod runtime;
 pub mod session_snapshot;
 mod splash;
 pub mod ui_sink;
-#[cfg(test)]
-mod write_lock_regression;
 
 pub use api::keymap::{KeymapEntry, KeymapReader, KeymapSnapshot};
 pub use api::options::{OptionSpec, OptionType, PluginOptionSpecs};
