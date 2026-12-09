@@ -22,7 +22,7 @@ use makima_providers::{
 };
 use makima_storage::id::SessionRef;
 use mlua::{
-    AnyUserData, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey,
+    AnyUserData, FromLua, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey,
     SerializeOptions, Table, Value as LuaValue,
 };
 use serde::{Deserialize, Serialize};
@@ -38,16 +38,22 @@ use crate::runtime::{Request, strip_traceback};
 pub(crate) const HOST_STOPPED: &str = "plugin host stopped";
 const NO_STREAM: &str = "provider instance has no stream function";
 const DELIVERY_MARKER_FIELD: &str = "request_delivery_marker";
-const DELIVERY_MARKER_AUTO: &str = "auto";
-const DELIVERY_MARKER_MANUAL: &str = "manual";
+pub(crate) const DELIVERY_MARKER_AUTO: &str = "auto";
+pub(crate) const DELIVERY_MARKER_MANUAL: &str = "manual";
 const DEFAULT_KEY_COUNT: usize = 1;
 const LOGIN_INCOMPLETE: &str = "login did not complete";
-const CONFIG_KIND: &str = "config";
-const RETRY_RATE_LIMIT: &str = "rate_limit";
-const RETRY_TRANSIENT: &str = "transient";
-const RETRY_CONNECT: &str = "connect";
-const RETRY_TIMEOUT: &str = "timeout";
-const RETRY_NONE: &str = "none";
+/// The `kind` of an error only the user can fix, which the host never retries.
+pub(crate) const CONFIG_KIND: &str = "config";
+/// The names an error's `retry` field may take, and the budget each selects.
+pub(crate) const RETRY_CLASSES: [(&str, Option<RetryKind>); 5] = [
+    ("rate_limit", Some(RetryKind::RateLimit)),
+    ("transient", Some(RetryKind::Transient)),
+    ("connect", Some(RetryKind::Connect)),
+    ("timeout", Some(RetryKind::Timeout)),
+    ("none", None),
+];
+const RETRY_AFTER_INVALID: &str =
+    "provider error retry_after must be a non-negative number of seconds";
 pub(crate) type ProviderJob = Box<dyn FnOnce(Lua) -> LocalBoxFuture<'static, ()> + Send>;
 /// The outer error is raised Lua; the inner one is what the provider returned.
 type JobResult<T> = mlua::Result<Result<T, AgentError>>;
@@ -165,44 +171,46 @@ fn returned(values: MultiValue) -> Result<MultiValue, AgentError> {
 }
 
 fn returned_error(error: &LuaValue) -> AgentError {
-    let fields = match error {
-        LuaValue::Table(fields) => fields,
-        LuaValue::String(message) => return transport_error(message.to_string_lossy(), None),
-        other => return transport_error(other.type_name().to_owned(), None),
-    };
-    let message = fields
-        .get::<Option<String>>("message")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let kind = fields.get::<Option<String>>("kind").ok().flatten();
-    if kind.as_deref() == Some(CONFIG_KIND) {
-        return config_error(message);
+    match error {
+        LuaValue::Table(fields) => table_error(fields).unwrap_or_else(|malformed| malformed),
+        LuaValue::String(message) => transport_error(message.to_string_lossy(), None),
+        other => transport_error(other.type_name().to_owned(), None),
     }
-    let retry = fields
-        .get::<Option<String>>("retry")
-        .ok()
-        .flatten()
-        .and_then(|class| retry_class(&class, &message));
-    match fields.get::<LuaValue>("status").unwrap_or(LuaValue::Nil) {
-        LuaValue::Integer(status) if u16::try_from(status).is_ok() => AgentError::Api {
-            status: status as u16,
-            message,
-            retry_after: fields
-                .get::<Option<f64>>("retry_after")
-                .ok()
-                .flatten()
-                .and_then(|secs| Duration::try_from_secs_f64(secs).ok()),
-            overflow: fields
-                .get::<Option<bool>>("overflow")
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            retry,
+}
+
+/// A field of the wrong type is a provider bug; it fails as a config error
+/// naming the field rather than reading as absent.
+fn error_field<T: FromLua>(fields: &Table, name: &str) -> Result<Option<T>, AgentError> {
+    fields
+        .get::<Option<T>>(name)
+        .map_err(|error| config_error(format!("provider error field `{name}`: {error}")))
+}
+
+fn table_error(fields: &Table) -> Result<AgentError, AgentError> {
+    let message = error_field::<String>(fields, "message")?.unwrap_or_default();
+    if error_field::<String>(fields, "kind")?.as_deref() == Some(CONFIG_KIND) {
+        return Ok(config_error(message));
+    }
+    let retry =
+        error_field::<String>(fields, "retry")?.and_then(|class| retry_class(&class, &message));
+    Ok(
+        match fields.get::<LuaValue>("status").unwrap_or(LuaValue::Nil) {
+            LuaValue::Integer(status) if u16::try_from(status).is_ok() => AgentError::Api {
+                status: status as u16,
+                message,
+                retry_after: error_field::<f64>(fields, "retry_after")?
+                    .map(|secs| {
+                        Duration::try_from_secs_f64(secs)
+                            .map_err(|_| config_error(RETRY_AFTER_INVALID))
+                    })
+                    .transpose()?,
+                overflow: error_field::<bool>(fields, "overflow")?.unwrap_or_default(),
+                retry,
+            },
+            LuaValue::Nil => transport_error(message, retry),
+            _ => config_error("provider error status must be an integer from 0 through 65535"),
         },
-        LuaValue::Nil => transport_error(message, retry),
-        _ => config_error("provider error status must be an integer from 0 through 65535"),
-    }
+    )
 }
 
 fn transport_error(message: String, retry: Option<RetryKind>) -> AgentError {
@@ -212,15 +220,11 @@ fn transport_error(message: String, retry: Option<RetryKind>) -> AgentError {
 /// The budget an error's `retry` names. `none` and an unknown name are not
 /// retried; the unknown one is a provider bug worth a log line.
 fn retry_class(class: &str, message: &str) -> Option<RetryKind> {
-    match class {
-        RETRY_RATE_LIMIT => Some(RetryKind::RateLimit),
-        RETRY_TRANSIENT => Some(RetryKind::Transient),
-        RETRY_CONNECT => Some(RetryKind::Connect),
-        RETRY_TIMEOUT => Some(RetryKind::Timeout),
-        RETRY_NONE => None,
-        unknown => {
+    match RETRY_CLASSES.iter().find(|(name, _)| *name == class) {
+        Some((_, kind)) => *kind,
+        None => {
             warn!(
-                retry = unknown,
+                retry = class,
                 error = message,
                 "unknown retry class, not retrying"
             );

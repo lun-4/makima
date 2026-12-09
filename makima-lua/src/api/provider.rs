@@ -10,6 +10,7 @@ use mlua::{DeserializeOptions, Function, Lua, LuaSerdeExt, Result as LuaResult, 
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, Visitor};
 
+use crate::api::registry::PluginRegistry;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::ctx::{Ctx, PluginCtx};
 use crate::plugin_permissions::PluginPermissions;
@@ -50,10 +51,6 @@ impl ProviderStore {
         &self.0
     }
 
-    pub(crate) fn clear_plugin(&mut self, plugin: &str) {
-        self.0.retain(|spec| *spec.plugin != *plugin);
-    }
-
     fn foreign_owner(&self, id: &str, plugin: &str) -> Option<Arc<str>> {
         self.0
             .iter()
@@ -62,6 +59,14 @@ impl ProviderStore {
                     && (*spec.id == *id || spec.auth.aliases.iter().any(|alias| alias.id == id))
             })
             .map(|spec| Arc::clone(&spec.plugin))
+    }
+}
+
+impl PluginRegistry for ProviderStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.0.retain(|spec| *spec.plugin != *plugin);
     }
 }
 
@@ -467,6 +472,42 @@ fn save_provider_config(lua: &Lua, id: String, section: Value) -> LuaResult<Pair
     Ok((Some(true), None))
 }
 
+/// The names the provider host reads in what a provider returns, and the
+/// error texts `makima.net.send` fails with, so providers never spell them
+/// by hand.
+///
+/// @return table `config_kind` (the `kind` of an error only the user can fix),
+/// `retry` (each retry class an error may name, by name), `delivery` (the
+/// `request_delivery_marker` values `auto` and `manual`) and `send_errors`
+/// (`connect`, which starts the error of a connection never made, and
+/// `idle_timeout`, the error of a stalled read).
+/// @example
+/// local contract = makima.api.provider_contract()
+/// return { kind = contract.config_kind, message = "set OPENAI_API_KEY" }
+#[lua_fn]
+fn provider_contract(lua: &Lua) -> LuaResult<Table> {
+    let retry = lua.create_table()?;
+    for (name, _) in crate::provider::RETRY_CLASSES {
+        retry.set(name, name)?;
+    }
+    let delivery = lua.create_table()?;
+    for marker in [
+        crate::provider::DELIVERY_MARKER_AUTO,
+        crate::provider::DELIVERY_MARKER_MANUAL,
+    ] {
+        delivery.set(marker, marker)?;
+    }
+    let send_errors = lua.create_table()?;
+    send_errors.set("connect", crate::api::net::send::CONNECT_FAILED_ERR)?;
+    send_errors.set("idle_timeout", crate::api::net::send::IDLE_TIMEOUT_ERR)?;
+    let contract = lua.create_table()?;
+    contract.set("config_kind", crate::provider::CONFIG_KIND)?;
+    contract.set("retry", retry)?;
+    contract.set("delivery", delivery)?;
+    contract.set("send_errors", send_errors)?;
+    Ok(contract)
+}
+
 lua_table! {
     extend "makima.api" => pub(crate) fn add_provider_fn(
         pending: PendingProviders,
@@ -478,5 +519,6 @@ lua_table! {
         provider_config(perms),
         startup_provider_config(perms, plugin),
         save_provider_config(perms),
+        provider_contract,
     ]
 }
