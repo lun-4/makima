@@ -590,7 +590,7 @@ fn queued_controls_recheck_incarnation_before_backend_entry(control: bool, repla
         } else {
             ledger.set_open_for_incarnation(agent_id, 0, false).unwrap();
         }
-        let settled = actor.inner.hooks.next_drain();
+        let settled = actor.next_drain();
         release.send(()).unwrap();
         futures_lite::future::or(async { settled.recv_async().await.unwrap() }, async {
             smol::Timer::after(HANG_GUARD).await;
@@ -820,7 +820,7 @@ fn terminal_checkpoint_holds_exact_wait_settlement_and_runner_exit(fail: bool, s
         assert!(!actor.is_settled());
         let mut exact = Box::pin(actor.wait_outcome(ticket.turn_id()));
         assert!(futures_lite::future::poll_once(&mut exact).await.is_none());
-        let probe_receiver = actor.inner.hooks.next_drain();
+        let probe_receiver = actor.next_drain();
         if shutdown {
             actor.shutdown();
         }

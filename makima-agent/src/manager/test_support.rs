@@ -1,10 +1,10 @@
 #[cfg(test)]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::AgentManagerHandle;
 #[cfg(test)]
 use super::{AgentMetadata, AgentResidency, GraphLifecycle, ManagerError, Node};
-use crate::actor::ActorRuntimeProbe;
+use crate::actor::{ActorRuntimeProbe, settle_quiescent};
 #[cfg(test)]
 use crate::actor::{AgentActorHandle, ChildDelivery, DeliveryRejection, ManagedTurnAdmission};
 #[cfg(test)]
@@ -13,8 +13,6 @@ use crate::journal::JournalCommit;
 use crate::manager::WorkReservation;
 use crate::test_util::Checkpoints;
 use crate::{ActorError, ActorLifecycle, AgentId};
-
-const MAX_GRAPH_DRAIN_PASSES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ManagerCheckpoint {
@@ -33,8 +31,7 @@ impl AgentManagerHandle {
     pub async fn drain_graph_for_test(
         &self,
     ) -> Result<Vec<(AgentId, ActorRuntimeProbe)>, ActorError> {
-        let mut previous = None;
-        for _ in 0..MAX_GRAPH_DRAIN_PASSES {
+        settle_quiescent(async || {
             let actors: Vec<_> = self
                 .snapshot()
                 .into_iter()
@@ -52,15 +49,9 @@ impl AgentManagerHandle {
                     Err(error) => return Err(error),
                 }
             }
-            if probes.iter().all(|(_, probe)| probe.is_quiescent())
-                && previous.as_ref() == Some(&probes)
-            {
-                return Ok(probes);
-            }
-            previous = Some(probes);
-            smol::future::yield_now().await;
-        }
-        Err(ActorError::Busy)
+            Ok(probes)
+        })
+        .await
     }
 }
 
@@ -94,26 +85,16 @@ impl AgentManagerHandle {
     pub(crate) fn register_delivery_actor_for_test(&self, actor: &AgentActorHandle) {
         let id = actor.agent_id();
         let node = Node {
-            parent_id: None,
-            root_id: id,
-            depth: 0,
-            children: Vec::new(),
-            lifecycle: GraphLifecycle::Live,
-            residency: AgentResidency::Resident,
-            activation: None,
-            activation_finishing: false,
-            revision_pending: false,
             actor: Some(actor.clone()),
-            task: None,
-            metadata: AgentMetadata::default(),
-            reservation: 0,
-            reservation_pending: false,
-            detach_pending: false,
-            cancel_on_commit: false,
-            turn_owner: None,
-            terminal: Arc::new(Mutex::new(None)),
-            temporary: None,
-            last_request: None,
+            ..Node::new(
+                None,
+                id,
+                0,
+                GraphLifecycle::Live,
+                AgentResidency::Resident,
+                AgentMetadata::default(),
+                0,
+            )
         };
         self.0.work.register(id, None, 0, true);
         let commit = self.agent_spawn_commit(id, &node, actor, None).unwrap();

@@ -167,14 +167,12 @@ impl Runner {
             let settles = work.identity();
             #[cfg(any(test, feature = "test-util"))]
             self.inner
-                .hooks
                 .checkpoints
                 .hit_async(super::ActorCheckpoint::AfterPop)
                 .await;
             let completion = self.process(work, cancellation_generation).await;
             #[cfg(any(test, feature = "test-util"))]
             self.inner
-                .hooks
                 .checkpoints
                 .hit_async(super::ActorCheckpoint::AfterWorkExecution)
                 .await;
@@ -194,10 +192,13 @@ impl Runner {
         let can_exit = {
             let mut state = self.inner.state.lock_unpoisoned();
             state.runner_busy = false;
-            #[cfg(any(test, feature = "test-util"))]
-            self.inner.hooks.publish_probe(&state, &self.queue);
             state.lifecycle != ActorLifecycle::Open && state.pending_publications == 0
         };
+        #[cfg(any(test, feature = "test-util"))]
+        self.inner
+            .checkpoints
+            .hit_async(super::ActorCheckpoint::Drained)
+            .await;
         self.inner.drained.notify(usize::MAX);
         if can_exit {
             return Step::Exit;

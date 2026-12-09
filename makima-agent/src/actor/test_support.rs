@@ -1,14 +1,13 @@
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use makima_domain::LockExt;
 
-use super::queue::ActorQueue;
-use super::{ActorError, ActorLifecycle, ActorState, AgentActorHandle, lifecycle_error};
+use super::{ActorError, ActorInner, ActorLifecycle, AgentActorHandle, lifecycle_error};
 use crate::test_util::Checkpoints;
 #[cfg(test)]
 use crate::types::TurnId;
 
-const QUIESCENCE_BARRIER_ROUNDS: usize = 128;
+const QUIESCENCE_BARRIER_ROUNDS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActorCheckpoint {
@@ -23,49 +22,8 @@ pub enum ActorCheckpoint {
     /// anything else touches the actor.
     AfterInstructionTake,
     StalePreparation,
-}
-
-#[derive(Default)]
-pub(crate) struct ActorTestHooks {
-    pub(crate) checkpoints: Checkpoints<ActorCheckpoint>,
-    probes: Mutex<Vec<flume::Sender<ActorRuntimeProbe>>>,
-}
-
-impl ActorTestHooks {
-    /// Receives a probe the next time the runner runs out of work.
-    pub(crate) fn next_drain(&self) -> flume::Receiver<ActorRuntimeProbe> {
-        let (sender, receiver) = flume::bounded(1);
-        self.probes.lock_unpoisoned().push(sender);
-        receiver
-    }
-
-    pub(super) fn publish_probe(&self, state: &ActorState, queue: &ActorQueue) {
-        let mut probes = self.probes.lock_unpoisoned();
-        if probes.is_empty() {
-            return;
-        }
-        let probe = ActorRuntimeProbe {
-            operations: state.operations.len(),
-            queued: if state.input_held {
-                queue.unheld_len()
-            } else {
-                queue.len()
-            },
-            deliveries: if state.input_held {
-                0
-            } else {
-                state.deliveries.len()
-            },
-            pending_publications: state.pending_publications,
-            retained_results: state.retained_order.len(),
-            processing: state.processing.is_some()
-                || state.active.is_some()
-                || state.preparing.is_some(),
-        };
-        for observer in probes.drain(..) {
-            let _ = observer.send(probe.clone());
-        }
-    }
+    /// The runner ran out of work.
+    Drained,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,9 +46,33 @@ impl ActorRuntimeProbe {
     }
 }
 
+impl ActorRuntimeProbe {
+    fn of(inner: &ActorInner) -> Self {
+        let state = inner.state.lock_unpoisoned();
+        Self {
+            operations: state.operations.len(),
+            queued: if state.input_held {
+                inner.queue.unheld_len()
+            } else {
+                inner.queue.len()
+            },
+            deliveries: if state.input_held {
+                0
+            } else {
+                state.deliveries.len()
+            },
+            pending_publications: state.pending_publications,
+            retained_results: state.retained_order.len(),
+            processing: state.processing.is_some()
+                || state.active.is_some()
+                || state.preparing.is_some(),
+        }
+    }
+}
+
 impl AgentActorHandle {
     pub fn checkpoints(&self) -> &Checkpoints<ActorCheckpoint> {
-        &self.inner.hooks.checkpoints
+        &self.inner.checkpoints
     }
 
     /// Resolves the next time the runner runs out of work.
@@ -100,11 +82,23 @@ impl AgentActorHandle {
             if state.lifecycle != ActorLifecycle::Open {
                 return Err(lifecycle_error(state.lifecycle));
             }
-            let receive = self.inner.hooks.next_drain();
+            let receive = self.next_drain();
             self.inner.queue.notify();
             receive
         };
         receive.recv_async().await.map_err(|_| ActorError::Closed)
+    }
+
+    /// Receives a probe the next time the runner runs out of work.
+    pub(crate) fn next_drain(&self) -> flume::Receiver<ActorRuntimeProbe> {
+        let (sender, receiver) = flume::bounded(1);
+        let inner = Arc::downgrade(&self.inner);
+        self.checkpoints().probe(ActorCheckpoint::Drained, move || {
+            if let Some(inner) = inner.upgrade() {
+                let _ = sender.send(ActorRuntimeProbe::of(&inner));
+            }
+        });
+        receiver
     }
 }
 
@@ -121,16 +115,16 @@ impl AgentActorHandle {
     }
 }
 
-pub async fn graph_quiescence_barrier(
-    actors: &[AgentActorHandle],
-) -> Result<Vec<ActorRuntimeProbe>, ActorError> {
+/// Resolves once two consecutive rounds of `probe_round` return the same
+/// probes and every probe is quiescent.
+pub(crate) async fn settle_quiescent<K: PartialEq>(
+    mut probe_round: impl AsyncFnMut() -> Result<Vec<(K, ActorRuntimeProbe)>, ActorError>,
+) -> Result<Vec<(K, ActorRuntimeProbe)>, ActorError> {
     let mut previous = None;
     for _ in 0..QUIESCENCE_BARRIER_ROUNDS {
-        let mut probes = Vec::with_capacity(actors.len());
-        for actor in actors {
-            probes.push(actor.runtime_barrier().await?);
-        }
-        if probes.iter().all(ActorRuntimeProbe::is_quiescent) && previous.as_ref() == Some(&probes)
+        let probes = probe_round().await?;
+        if probes.iter().all(|(_, probe)| probe.is_quiescent())
+            && previous.as_ref() == Some(&probes)
         {
             return Ok(probes);
         }
@@ -138,4 +132,18 @@ pub async fn graph_quiescence_barrier(
         smol::future::yield_now().await;
     }
     Err(ActorError::Busy)
+}
+
+pub async fn graph_quiescence_barrier(
+    actors: &[AgentActorHandle],
+) -> Result<Vec<ActorRuntimeProbe>, ActorError> {
+    let probes = settle_quiescent(async || {
+        let mut probes = Vec::with_capacity(actors.len());
+        for actor in actors {
+            probes.push(((), actor.runtime_barrier().await?));
+        }
+        Ok(probes)
+    })
+    .await?;
+    Ok(probes.into_iter().map(|(_, probe)| probe).collect())
 }

@@ -606,10 +606,7 @@ impl AgentActorHandle {
             }
         }
         #[cfg(any(test, feature = "test-util"))]
-        self.inner
-            .hooks
-            .checkpoints
-            .hit(ActorCheckpoint::AfterCloseCut);
+        self.inner.checkpoints.hit(ActorCheckpoint::AfterCloseCut);
         if let Some(edit) = edit {
             edit.fail(lifecycle_error(lifecycle));
         }

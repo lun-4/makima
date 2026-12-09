@@ -206,7 +206,6 @@ pub(super) fn retire_and_publish(
     ) {
         #[cfg(any(test, feature = "test-util"))]
         inner
-            .hooks
             .checkpoints
             .hit(ActorCheckpoint::AfterFinalizationRetire);
         let terminal = ticket

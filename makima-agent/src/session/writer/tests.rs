@@ -3,7 +3,7 @@ use super::{
     SessionIo, SessionWriter, StoredSession, WriterStatus, forget, open_log,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
-use crate::test_util::{GateIo, GatedCall, HANG_GUARD};
+use crate::test_util::{GateIo, GatedCall, HANG_GUARD, poll_until};
 use makima_providers::Message;
 use makima_storage::conversation::ConversationState;
 use makima_storage::id::{AgentId, MakimaId};
@@ -18,7 +18,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use test_case::test_case;
 
@@ -398,14 +398,14 @@ fn stalled_write_is_flagged_until_it_completes() {
             Arc::new(SessionJournal::from_session(&StoredSession::new("test", "/test")).unwrap());
         writer.attach_journal(&journal);
         let receipt = writer.append(vec![output("stalled")]);
-        let deadline = Instant::now() + HANG_GUARD;
-        while !journal
-            .persistence_error()
-            .is_some_and(|error| error.contains(STALLED))
-        {
-            assert!(Instant::now() < deadline, "stall was never flagged");
-            smol::Timer::after(Duration::from_millis(5)).await;
-        }
+        poll_until(HANG_GUARD, || {
+            journal
+                .persistence_error()
+                .is_some_and(|error| error.contains(STALLED))
+                .then_some(())
+        })
+        .await
+        .expect("stall was never flagged");
         release.send(()).unwrap();
         receipt.await.unwrap();
         assert!(journal.persistence_error().is_none());

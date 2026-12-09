@@ -74,7 +74,9 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(any(test, feature = "test-util"))]
-use test_support::ActorTestHooks;
+use crate::test_util::Checkpoints;
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) use test_support::settle_quiescent;
 #[cfg(any(test, feature = "test-util"))]
 pub use test_support::{ActorCheckpoint, ActorRuntimeProbe, graph_quiescence_barrier};
 
@@ -270,7 +272,7 @@ pub(crate) struct ActorInner {
     pub(crate) agent_id: AgentId,
     pub(crate) identity: ActorIdentity,
     #[cfg(any(test, feature = "test-util"))]
-    pub(crate) hooks: ActorTestHooks,
+    pub(crate) checkpoints: Checkpoints<ActorCheckpoint>,
     pub(crate) state: Mutex<ActorState>,
     pub(crate) policy_changed: Event,
     /// Notified each time the runner has run out of work.
@@ -924,10 +926,7 @@ fn drive_operations(inner: &Arc<ActorInner>, state: &mut ActorState) {
                     || state.operations.front().is_none_or(|head| head.id() != id)
                 {
                     #[cfg(any(test, feature = "test-util"))]
-                    inner
-                        .hooks
-                        .checkpoints
-                        .hit(ActorCheckpoint::StalePreparation);
+                    inner.checkpoints.hit(ActorCheckpoint::StalePreparation);
                     return;
                 }
                 state.preparing = None;
@@ -1388,7 +1387,7 @@ impl AgentActorHandle {
             agent_id,
             identity: ActorIdentity::default(),
             #[cfg(any(test, feature = "test-util"))]
-            hooks: ActorTestHooks::default(),
+            checkpoints: Checkpoints::default(),
             state: Mutex::new(ActorState::idle(initial_config)),
             policy_changed: Event::new(),
             drained: Event::new(),
@@ -2679,7 +2678,6 @@ impl AgentActorHandle {
     pub fn snapshot(&self) -> ActorSnapshot {
         #[cfg(any(test, feature = "test-util"))]
         self.inner
-            .hooks
             .checkpoints
             .hit(ActorCheckpoint::BeforeSnapshotState);
         let state = self.inner.state.lock_unpoisoned();

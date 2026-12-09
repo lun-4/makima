@@ -196,7 +196,6 @@ impl ActorTurnInbox {
         };
         #[cfg(any(test, feature = "test-util"))]
         inner
-            .hooks
             .checkpoints
             .hit(super::ActorCheckpoint::AfterInstructionTake);
         inputs
