@@ -7,8 +7,7 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
-use makima_providers::PreparedProvider;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +36,8 @@ use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::{MakimaId, MakimaIdParseError};
-use makima_storage::session_lock::{self, ClaimedSessionLock};
+use makima_storage::id::MakimaId;
+use makima_storage::session_lock;
 use makima_storage::sessions::SESSIONS_DIR;
 use tracing::{info, warn};
 
@@ -57,15 +56,10 @@ use crate::provider_usage::{ProviderUsageCoordinator, ProviderUsageInput};
 use crate::repaint::{Dirty, IDLE_POLL};
 
 use crate::terminal;
-use crate::theme::ThemesProvider;
 use ratatui::DefaultTerminal;
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
-
-fn claim_lock(dir: &Path, id: &MakimaId) -> Result<ClaimedSessionLock> {
-    session_lock::claim(dir, id)?.ok_or_else(|| eyre!(session_lock::OPEN_ELSEWHERE_MSG))
-}
 
 mod actions;
 mod approval;
@@ -80,6 +74,7 @@ mod notify;
 mod orchestration;
 mod runtime;
 mod spawn;
+mod startup;
 #[cfg(test)]
 mod tests;
 mod ui_actions;
@@ -94,11 +89,12 @@ use config::{
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
 use deletion::{delete_session, discard_session};
+use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::NewTab;
 use lock::{
     LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement,
-    SessionLockState, complete_runtime_heartbeat, release_lock_state, settle_lock_state,
-    start_runtime_heartbeat, stop_runtime_after_recovery_failure,
+    SessionLockState, claim_lock, complete_runtime_heartbeat, release_lock_state,
+    settle_lock_state, start_runtime_heartbeat, stop_runtime_after_recovery_failure,
 };
 use models::{StartupPrepare, discover_models};
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
@@ -106,14 +102,14 @@ use orchestration::OrchestrationRevision;
 pub use runtime::OpenedSessions;
 use runtime::close_coordinator;
 use runtime::{
-    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, drain_session_tool_lifecycles,
-    ensure_replacement_lock_available, replace_session_runtime, rollback_startup_runtimes,
+    PreparedSessionRuntime, RuntimeTarget, SessionRuntime, bounded_session_op,
+    drain_session_tool_lifecycles, ensure_replacement_lock_available, replace_session_runtime,
+    rollback_startup_runtimes, tick_session,
 };
 use spawn::SpawnCtx;
 use wake::{InternalEvent, Wake};
 
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(30);
-const SESSION_OP_TIMEOUT_ERR: &str = "session operation timed out";
 const NOT_LIVE_ERR: &str = "session not live";
 
 pub(crate) struct ShutdownReport {
@@ -160,45 +156,6 @@ pub struct EventLoopParams {
     pub startup_notice: Option<String>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
-}
-
-fn assign_session_focus(outgoing: &mut App, focused: &mut usize, next: usize) {
-    if *focused != next {
-        let dirty = outgoing.cancel_middle_scroll();
-        outgoing.pending_dirty |= dirty;
-        *focused = next;
-    }
-}
-
-fn prepare_terminal_handoff<'a>(
-    apps: impl IntoIterator<Item = &'a mut App>,
-    terminal_focused: &mut bool,
-) {
-    for app in apps {
-        let dirty = app.cancel_middle_scroll();
-        app.pending_dirty |= dirty;
-    }
-    *terminal_focused = false;
-}
-
-fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty, Vec<Action>) {
-    let (mut dirty, actions) = app.poll_login_picker();
-    if focused {
-        dirty |= app.tick_at(now);
-    } else {
-        dirty |= app.float_mgr.tick();
-        dirty |= app.tick_edge_scroll();
-        dirty |= app.tick_error_expiry();
-        dirty |= app.poll_image_paste();
-        dirty |= app.btw_modal.poll();
-        dirty |= app.status_bar.poll_branch_update();
-        dirty |= app.mcp_picker.refresh();
-    }
-    (dirty, actions)
-}
-
-fn parse_session_id(id: &str) -> Result<MakimaId, String> {
-    id.parse().map_err(|e: MakimaIdParseError| e.to_string())
 }
 
 pub(crate) struct EventLoop<'t> {
@@ -279,30 +236,7 @@ impl<'t> EventLoop<'t> {
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
 
-        // Apply the config theme before the warmup thread spawns, or warmup
-        // could bake the syntax palette from the old theme. Only the
-        // in-memory name is set, so the user's saved pick survives.
-        if let Some(ref name) = ui_config.theme {
-            let provider = crate::theme::default_provider();
-            match provider.install(name) {
-                Ok(()) => provider.select(name),
-                Err(e) => startup_warnings.push(format!("config ui.theme: {e}")),
-            }
-        }
-
-        // Seed the highlight palette for the active theme synchronously. For a
-        // saved (non-config) theme `install` never runs, so without this the
-        // palette only lands on the warmup thread and plugins that cache
-        // `theme_color` at load (e.g. the splash) bake the fallback instead of
-        // the real theme. Cheap: it only swaps the theme + a few UI colors; the
-        // expensive syntax-set build stays on the warmup thread.
-        crate::highlight::refresh_syntax_theme();
-
-        static PROCESS_WARMUP: std::sync::Once = std::sync::Once::new();
-        PROCESS_WARMUP.call_once(|| {
-            makima_highlight::pool::spawn(crate::highlight::warmup);
-            crate::update::spawn_check();
-        });
+        startup::apply_config_theme(ui_config.theme.as_deref(), &mut startup_warnings);
 
         let startup_pending = (!needs_login).then(|| Arc::new(PendingProvider::default()));
         let provider = match &startup_pending {
@@ -377,72 +311,9 @@ impl<'t> EventLoop<'t> {
             opened_sessions,
         };
 
-        let (sessions, reloading) = match sessions {
-            StartupSessions::Open(session) => (vec![*session], false),
-            StartupSessions::Reload(ids) => (
-                ids.into_iter()
-                    .map(|id| AppSession::load(id, &ctx.storage))
-                    .collect::<Result<Vec<_>, _>>()?,
-                true,
-            ),
-        };
-        let mut runtimes = Vec::with_capacity(sessions.len());
-        let mut on_startup_provider = Vec::new();
-        let mut prepares = Vec::new();
-        for session in sessions {
-            let pending = Arc::new(PendingProvider::default());
-            let runtime = ctx
-                .prepare_runtime_with_options(
-                    session,
-                    None,
-                    PrepareOptions {
-                        expected_cwd: (!reloading).then(|| ctx.workspace_cwd.clone()),
-                        ..Default::default()
-                    },
-                    Some(Arc::clone(&pending)),
-                )
-                .and_then(|prepared| prepared.activate(&ctx.model_slot, None));
-            let runtime = match runtime {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    rollback_startup_runtimes(runtimes);
-                    return Err(error);
-                }
-            };
-            if let Some(config) = runtime.config() {
-                let seeded = (
-                    runtime.id(),
-                    PreparedProvider {
-                        model: config.model.clone(),
-                        provider: Arc::clone(&config.provider),
-                    },
-                );
-                let spec = config.model.spec();
-                if spec == model.spec() {
-                    on_startup_provider.push(seeded);
-                } else {
-                    prepares.push(StartupPrepare {
-                        spec: Arc::from(spec),
-                        pending,
-                        root: false,
-                        targets: vec![seeded],
-                    });
-                }
-            }
-            runtimes.push(runtime);
-        }
+        let (mut runtimes, prepares) =
+            startup::open_runtimes(&ctx, sessions, &model, startup_pending)?;
         ctx.initial_model_override = false;
-        if let Some(pending) = startup_pending {
-            prepares.push(StartupPrepare {
-                spec: Arc::from(model.spec()),
-                pending,
-                root: true,
-                targets: on_startup_provider,
-            });
-        }
-        if runtimes.is_empty() {
-            return Err(eyre!("event loop needs at least one session"));
-        }
         let startup_prepares = prepares
             .into_iter()
             .map(|prepare| prepare.spawn(Arc::clone(&ctx.prepare_provider), internal_tx.clone()))
@@ -450,19 +321,13 @@ impl<'t> EventLoop<'t> {
         let focused = focused.min(runtimes.len() - 1);
         let app = &mut runtimes[focused].app;
         app.exit_on_done = exit_on_done;
-        if needs_login {
-            app.login_picker.open();
-        }
-        if !ctx.mcp_config_errors.is_empty() {
-            let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
-            app.flash(msg);
-        }
-        if let Some(notice) = startup_notice {
-            app.flash(notice);
-        }
-        for w in startup_warnings {
-            app.flash(w);
-        }
+        startup::flash_notices(
+            app,
+            needs_login,
+            &ctx.mcp_config_errors,
+            startup_notice,
+            startup_warnings,
+        );
 
         let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.specs()));
         ctx.catalog.attach(&orchestration);
@@ -1015,15 +880,4 @@ impl<'t> EventLoop<'t> {
             focused: self.focused,
         }
     }
-}
-
-async fn bounded_session_op<T, F>(op: F, timeout: Duration) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>>,
-{
-    futures_lite::future::or(op, async move {
-        smol::Timer::after(timeout).await;
-        Err(SESSION_OP_TIMEOUT_ERR.to_owned())
-    })
-    .await
 }

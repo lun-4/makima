@@ -1,6 +1,10 @@
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
+use color_eyre::Result;
+use color_eyre::eyre::eyre;
+use makima_storage::id::MakimaId;
 use makima_storage::session_lock::{self, ClaimedSessionLock, SessionPublicationGuard};
 use tracing::warn;
 
@@ -193,4 +197,8 @@ pub(super) fn release_lock_state(state: Option<SessionLockState>) -> io::Result<
             "session lock heartbeat did not finish before shutdown timeout",
         )),
     }
+}
+
+pub(super) fn claim_lock(dir: &Path, id: &MakimaId) -> Result<ClaimedSessionLock> {
+    session_lock::claim(dir, id)?.ok_or_else(|| eyre!(session_lock::OPEN_ELSEWHERE_MSG))
 }

@@ -12,7 +12,7 @@ use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
 use makima_lua::{SessionRequest, UiReply};
 use makima_storage::StateDir;
-use makima_storage::id::MakimaId;
+use makima_storage::id::{MakimaId, MakimaIdParseError};
 use serde_json::json;
 
 use crate::AppSession;
@@ -23,7 +23,6 @@ use crate::components::Action;
 use super::config::ConfigTarget;
 use super::{
     EventLoop, LOCK_LOST_REPLACEMENT_ERR, NOT_LIVE_ERR, NewTab, SessionStatus, delete_session,
-    parse_session_id,
 };
 
 pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
@@ -410,4 +409,8 @@ impl EventLoop<'_> {
             ),
         ))
     }
+}
+
+fn parse_session_id(id: &str) -> Result<MakimaId, String> {
+    id.parse().map_err(|e: MakimaIdParseError| e.to_string())
 }
