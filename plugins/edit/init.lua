@@ -8,7 +8,6 @@ local insert_after = require("edit_helpers").insert_after
 local preserve_line_endings = require("edit_helpers").preserve_line_endings
 
 local SNIPPET_MAX_CHARS = 32
-local FALLBACK_VIEW_LINES = 10
 
 local EDIT_LINES_DESCRIPTION =
   [[Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. Lines longer than `agent.max_line_bytes` may have been shown cut, so a non-empty `new_string` must keep them unchanged; change text inside them with `edit`. Do not use with the batch tool.]]
@@ -48,11 +47,6 @@ local function split_lines(text)
     lines[#lines] = nil
   end
   return lines
-end
-
-local function edit_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.write) or FALLBACK_VIEW_LINES, keep = "head" }
 end
 
 -- Line number of `needle` in `content` (plain find, first match).
@@ -133,26 +127,22 @@ local function apply_highlights(view, fmt, jobs, ext)
   makima.async.run(function()
     for _, job in ipairs(jobs) do
       local bg = makima.ui.theme_color(job.style)
-      local highlighted = bg and makima.ui.highlight(job.text, ext)
-      for i, hl_line in ipairs(highlighted or {}) do
-        local idx = job.first + i - 1
-        if not view.all_lines[idx] then
-          break
-        end
-        local spans = {}
-        if fmt then
-          spans[#spans + 1] = nr_span(fmt, job.start_nr, i)
-        end
-        spans[#spans + 1] = { job.prefix, { bg = bg } }
-        for _, seg in ipairs(hl_line) do
-          local s = type(seg[2]) == "table" and seg[2] or {}
-          s.bg = bg
-          spans[#spans + 1] = { seg[1], s }
-        end
-        view:update_line(idx, spans)
+      if bg then
+        view:highlight(job.text, ext, function(i, hl_line)
+          local spans = {}
+          if fmt then
+            spans[#spans + 1] = nr_span(fmt, job.start_nr, i)
+          end
+          spans[#spans + 1] = { job.prefix, { bg = bg } }
+          for _, seg in ipairs(hl_line) do
+            local s = type(seg[2]) == "table" and seg[2] or {}
+            s.bg = bg
+            spans[#spans + 1] = { seg[1], s }
+          end
+          return job.first + i - 1, spans
+        end)
       end
     end
-    view:flush()
   end)
 end
 
@@ -188,7 +178,7 @@ end
 local function diff_restore(blocks_from)
   return function(input, output, is_error, ctx)
     if is_error then
-      return ToolView.restore(output, edit_view_opts(ctx))
+      return ToolView.restore(output, ToolView.tool_opts(ctx, "write"))
     end
     return diff_view(blocks_from(input), input.path)
   end

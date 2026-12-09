@@ -21,29 +21,9 @@ local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed
 
 local opts = makima.api.register_options(output_limits.extend({}))
 
-local function read_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.read) or 10, keep = "head" }
-end
-
-local function apply_highlights(view, lines, ext)
-  local highlighted = makima.ui.highlight(table.concat(lines, "\n"), ext)
-  if not highlighted then
-    return
-  end
-  for i, hl_spans in ipairs(highlighted) do
-    local plain = view.all_lines[i]
-    if not plain then
-      break
-    end
-    view:update_line(i, { plain[1], table.unpack(hl_spans) })
-  end
-  view:flush()
-end
-
 local function build_file_view(lines, start_line, total_lines, path, ctx)
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, read_view_opts(ctx))
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "read"))
   local nr_fmt = ToolView.line_nr_fmt(start_line + #lines - 1) .. " "
 
   for i, line in ipairs(lines) do
@@ -68,11 +48,10 @@ local function build_file_view(lines, start_line, total_lines, path, ctx)
 
   local ext = path:match("%.([^%.]+)$") or ""
   makima.async.run(function()
-    apply_highlights(view, lines, ext)
-  end)
-
-  buf:on("click", function()
-    view:toggle()
+    view:highlight(table.concat(lines, "\n"), ext, function(i, spans)
+      local plain = view.all_lines[i]
+      return i, plain and { plain[1], table.unpack(spans) }
+    end)
   end)
   return buf
 end
@@ -124,7 +103,7 @@ local function read_file(path, offset, limit, ctx)
       if #instructions > 0 then
         return {
           llm_output = llm_output,
-          body = ToolView.restore(llm_output, read_view_opts(ctx)),
+          body = ToolView.restore(llm_output, ToolView.tool_opts(ctx, "read")),
           annotation = annotation,
           instructions = instructions,
         }
@@ -193,7 +172,7 @@ makima.api.register_tool({
   restore = function(_input, output, _is_error, ctx)
     local st = ctx:state()
     if not (st and type(st.lines) == "table" and st.start_line and st.total_lines and st.path) then
-      return ToolView.restore(output, read_view_opts(ctx))
+      return ToolView.restore(output, ToolView.tool_opts(ctx, "read"))
     end
     return build_file_view(st.lines, st.start_line, st.total_lines, st.path, ctx)
   end,

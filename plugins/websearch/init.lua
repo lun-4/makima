@@ -31,11 +31,6 @@ local function api_key()
   return key ~= "" and key or nil
 end
 
-local function web_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.web) or 3, keep = "head" }
-end
-
 makima.api.register_tool({
   name = "websearch",
   kind = "fetch",
@@ -67,7 +62,7 @@ makima.api.register_tool({
   end,
 
   restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, web_view_opts(ctx))
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
   end,
 
   handler = function(input, ctx)
@@ -130,7 +125,7 @@ makima.api.register_tool({
     return {
       llm_output = llm_output,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = ToolView.restore(text, web_view_opts(ctx)),
+      body = ToolView.restore(text, ToolView.tool_opts(ctx, "web")),
     }
   end,
 })

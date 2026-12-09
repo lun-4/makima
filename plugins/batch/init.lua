@@ -12,15 +12,14 @@
 --      batch.
 
 local ToolView = require("makima.tool_view")
+local tool_text = require("makima.tool_text")
 
 local MAX_BATCH_SIZE = 25
 local SEPARATOR = "──────────────────"
 local BODY_INDENT = "  "
 local ANNOTATION_SEP = " · "
-local ERROR_PREFIX = "[ERROR] "
 local EMPTY_ERROR = "provide at least one tool call"
 local NESTED_ERROR = "cannot nest batch inside batch"
-local CANCELLED_ERROR = "cancelled"
 local DISCARDED_ERROR = string.format("maximum of %d tools per batch", MAX_BATCH_SIZE)
 local SECTION_FMT = "## %s\n"
 local SECTION_PAT = "^## (.+)$"
@@ -264,7 +263,7 @@ local function render_llm(children)
       out[#out + 1] = c.output or ""
     else
       failed = failed + 1
-      out[#out + 1] = ERROR_PREFIX .. (c.output or "")
+      out[#out + 1] = tool_text.ERROR_PREFIX .. (c.output or "")
     end
     out[#out + 1] = "\n\n"
   end
@@ -331,10 +330,10 @@ local function children_from_llm(children, output)
       lines[#lines] = nil
     end
     local text = table.concat(lines, "\n")
-    local failed = text:sub(1, #ERROR_PREFIX) == ERROR_PREFIX
+    local failed = text:sub(1, #tool_text.ERROR_PREFIX) == tool_text.ERROR_PREFIX
     out[i] = {
       status = failed and STATUS.ERROR or STATUS.SUCCESS,
-      output = failed and text:sub(#ERROR_PREFIX + 1) or text,
+      output = failed and text:sub(#tool_text.ERROR_PREFIX + 1) or text,
     }
   end
   return out
@@ -526,7 +525,7 @@ function Batch:run(ctx)
     ctx:finish(self:reply())
   end)
   makima.async.gather(funs)
-  self:sweep_cancelled(self.cut_reason or CANCELLED_ERROR)
+  self:sweep_cancelled(self.cut_reason or tool_text.CANCELLED)
 end
 
 --- Tool entry points --------------------------------------------------------
@@ -558,9 +557,6 @@ local function legacy_restore(children, output, tol)
     view:append(BODY_INDENT .. line)
   end
   view:finish()
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf
 end
 
