@@ -424,8 +424,6 @@ pub fn generate_title<M: TitleSource>(messages: &[M]) -> Option<String> {
     })
 }
 
-// -- JSONL record types --
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum SessionRecord<M, U, T> {
@@ -1569,8 +1567,6 @@ fn visit_history_epochs(
     }
 }
 
-// -- CWD index --
-
 fn load_cwd_index(dir: &Path) -> HashMap<String, String> {
     fs::read(dir.join(CWD_INDEX_FILE))
         .ok()
@@ -1623,8 +1619,6 @@ fn remove_from_cwd_index(dir: &Path, session_id: MakimaId) -> Result<(), Storage
     }
     Ok(())
 }
-
-// -- Header scanning for session list --
 
 #[derive(Deserialize)]
 struct HeaderCompatibility {
@@ -1861,8 +1855,6 @@ where
     session.title = normalize_title(&session.title);
     Ok(session)
 }
-
-// -- Session impl --
 
 impl<M, U, T> Session<M, U, T> {
     fn child_agent(&self, key: &str) -> Option<AgentId> {
@@ -2910,7 +2902,6 @@ where
         self.rewrite();
     }
 
-    /// Header field, see [`Self::set_cwd`].
     pub fn set_model(&mut self, model: String) {
         if self.model == model {
             return;

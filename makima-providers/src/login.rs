@@ -857,7 +857,8 @@ mod tests {
         ]);
         let ui = ScriptedInteraction::new(&[UNKNOWN]);
 
-        let _ = fixture.login(&registry, Arc::clone(&ui), None);
+        let error = fixture.login(&registry, Arc::clone(&ui), None).unwrap_err();
+        assert!(error.to_string().contains(UNKNOWN), "{error}");
 
         let InteractionRequest::Choice { options, .. } = &ui.asked()[0] else {
             panic!("expected the provider choice");
