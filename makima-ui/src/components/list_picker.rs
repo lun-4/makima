@@ -16,6 +16,7 @@ use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
 use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::truncate;
 use crate::repaint::Cadence;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -34,6 +35,7 @@ const LABEL_PREFIX_WIDTH: usize = 2;
 const DEPTH_INDENT_WIDTH: usize = 2;
 const AGE_TITLE_MIN_WIDTH: usize = 4;
 const AGE_ELLIPSIS_MIN_WIDTH: usize = 6;
+const ELLIPSIS: &str = "\u{2026}";
 
 /// The wall clock sampled once per picker draw, so every row ages from the
 /// same instant.
@@ -1133,22 +1135,6 @@ fn find_scroll_offset_for_bottom<T: PickerItem>(
     find_scroll_offset_for(filtered, items, len - 1, viewport_height)
 }
 
-/// Keep the rightmost `max_width` display cells. Ages are ASCII, but the
-/// helper stays display-width aware so it can be reused safely.
-fn tail_by_width(text: &str, max_width: usize) -> String {
-    let mut width = 0;
-    let mut start = text.len();
-    for (idx, ch) in text.char_indices().rev() {
-        let cw = ch.width().unwrap_or(0);
-        if width + cw > max_width {
-            break;
-        }
-        width += cw;
-        start = idx;
-    }
-    text[start..].to_string()
-}
-
 fn join_right(head: &[String], age: &str) -> String {
     if head.is_empty() {
         age.to_string()
@@ -1158,38 +1144,14 @@ fn join_right(head: &[String], age: &str) -> String {
 }
 
 fn elide_left(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if text.width() <= max_width {
-        return text.to_string();
-    }
     if max_width < AGE_ELLIPSIS_MIN_WIDTH {
-        return tail_by_width(text, max_width);
+        return truncate::tail(text, max_width).to_string();
     }
-    format!("\u{2026}{}", tail_by_width(text, max_width - 1))
+    truncate::ellipsize_start(text, max_width, ELLIPSIS).into_owned()
 }
 
 fn truncate_label(label: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if label.width() <= max_width {
-        return label.to_string();
-    }
-    let target = max_width.saturating_sub(1);
-    let mut width = 0;
-    let mut result = String::with_capacity(label.len());
-    for ch in label.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if width + cw > target {
-            break;
-        }
-        width += cw;
-        result.push(ch);
-    }
-    result.push('\u{2026}');
-    result
+    truncate::ellipsize_end(label, max_width, ELLIPSIS).into_owned()
 }
 
 fn label_spans(
@@ -2521,13 +2483,6 @@ mod tests {
         p.handle_key(key(KeyCode::Char('b')));
         let action = p.handle_key(key(KeyCode::Enter));
         assert!(matches!(action, PickerAction::Toggle(1, false)));
-    }
-
-    #[test_case("short", 10 => "short" ; "no_truncation_needed")]
-    #[test_case("abcdefghijklmno", 10 => "abcdefghi\u{2026}" ; "long_ascii_truncated")]
-    #[test_case("ab\u{4e16}\u{754c}cde", 6 => "ab\u{4e16}\u{2026}" ; "wide_chars_truncated")]
-    fn truncate_label_cases(label: &str, max_width: usize) -> String {
-        truncate_label(label, max_width)
     }
 
     #[test]

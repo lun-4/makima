@@ -30,6 +30,7 @@ pub(crate) mod streaming_content;
 pub(crate) mod theme_picker;
 pub(crate) mod thinking;
 pub(crate) mod tool_display;
+mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
