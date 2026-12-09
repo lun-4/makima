@@ -12,7 +12,7 @@ use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
-use crate::setup;
+use crate::{logging, setup};
 
 pub fn run(
     cli: &Cli,
@@ -59,8 +59,7 @@ pub fn run(
     let model_arg = model_arg.as_deref().or(cli.model.as_deref());
     let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
 
-    setup::init_logging(&config.storage);
-    setup::install_panic_log_hook();
+    logging::init(&config.storage);
     for warning in super::unmatched_permission_rules(&config.permissions) {
         eprintln!("warning: {warning}");
     }

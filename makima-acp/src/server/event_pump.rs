@@ -81,8 +81,6 @@ pub(super) fn start_event_pump(
             let Some(SessionEvent::Agent(envelope)) = next else {
                 break;
             };
-            // ACP fences on the presentation the actor stamped, which is the
-            // same identity the rest of the frontend uses.
             let run_id = envelope.presentation().unwrap_or_default();
             let turn_id = envelope.identity.and_then(|identity| identity.turn_id());
             let standalone_compaction = envelope

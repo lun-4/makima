@@ -24,7 +24,7 @@ use makima_ui::{AppSession, RunOutcome, StartupSessions};
 use super::load_config;
 use crate::cli::Cli;
 use crate::headless::HeadlessParams;
-use crate::setup;
+use crate::{logging, setup};
 
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
@@ -333,8 +333,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         build_startup_stack(&cli, &cwd, &storage, |question| {
             can_ask.then(|| makima_ui::ask_trust(question))
         })?;
-    setup::init_logging(&stack.config.storage);
-    setup::install_panic_log_hook();
+    logging::init(&stack.config.storage);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
 
     if cli.is_sdk_mode() || cli.print {
