@@ -21,11 +21,34 @@ use mlua::UserDataRef;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::agent_errors::AgentApiError;
+use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::pair::Pair;
+use crate::runtime::lock_cell;
 use crate::runtime::{TaskCell, TaskScope};
+use makima_agent::actor::{
+    ActorBackend, ActorHistory, AgentContextSnapshot, BackendResult, EffectiveAgentConfig,
+    TurnContext, WorkKind,
+};
+use makima_agent::agent::PromptSlotSource;
+use makima_agent::agent::compaction::{CompactionCall, CompactionOutcome};
 use makima_agent::agent::compaction::{
     CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
     DEFAULT_REPLACE_REASON,
 };
+use makima_agent::cancel::CancelMap;
+use makima_agent::tools::{
+    Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience, ToolLive,
+};
+use makima_agent::{
+    Agent, AgentActorHandle, AgentEvent, AgentInput, AgentMode, AgentRunParams, Envelope,
+    EventSender, History, RunSettings, SubagentCancel, SubagentInfo, TurnCancellationReason,
+};
+use mlua::{Function, Lua, Table, Value as LuaValue};
+use serde_json::Value as JsonValue;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const HANG_GUARD: Duration = Duration::from_secs(30);
