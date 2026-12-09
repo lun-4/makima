@@ -279,7 +279,9 @@ fn all_success_exact_llm_output() {
 /// The grace is a budget, not a licence to hang: a child that never yields
 /// still gets shot, so esc hands the session back instead of wedging it
 /// until the outer backstop timeout. The kill lands inside the child, so
-/// the batch survives and reports it cancelled like any other child.
+/// the batch survives and reports it cancelled like any other child. The
+/// batch is cancelled either way: whether its cancel hook ran before it
+/// returned depends on the clock, and must not decide the reply.
 #[test]
 fn runaway_child_under_cancel_still_terminates() {
     let batch = start_batch(json!([{ "tool": "spin", "parameters": {} }]));
@@ -296,7 +298,7 @@ fn runaway_child_under_cancel_still_terminates() {
         section("spin", &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
         summary_mixed(0, 1, 1)
     );
-    assert_eq!(outcome, Ok(expected));
+    assert_eq!(outcome, Err(expected));
 }
 
 /// A batch running on its own thread, with what a cancel test needs to press
