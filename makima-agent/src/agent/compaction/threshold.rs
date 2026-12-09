@@ -1,14 +1,13 @@
 //! When an agent's context is full enough to compact. How it is compacted is
 //! the strategy's business.
 
-use std::env;
-
 use makima_config::AgentConfig;
-use makima_providers::{Model, TokenUsage};
+use makima_providers::Model;
+
+use super::{CompactionStrategy, selected_strategy};
 
 const MAX_RESERVED_PERCENT: u32 = 50;
 const MIN_OUTPUT_TOKENS: u32 = 4096;
-const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
 
 fn percent_of(tokens: u32, percent: u32) -> u32 {
     (u64::from(tokens) * u64::from(percent) / 100) as u32
@@ -43,19 +42,21 @@ fn usable(model: &Model, config: &AgentConfig, strategy_reserve: u32) -> u32 {
     model.context_window - reserved(model, config, strategy_reserve)
 }
 
-pub(crate) fn is_overflow(
-    usage: &TokenUsage,
+/// Whether a request carrying {context_size} tokens should compact first.
+/// {selected} is the agent's own strategy, `None` for the configured default;
+/// {strategy} is the installed one that knows its reserve, a lookup in its
+/// own mirror with no round trip.
+pub(crate) fn exceeds_threshold(
+    context_size: u32,
     model: &Model,
     config: &AgentConfig,
-    strategy_reserve: u32,
+    strategy: Option<&dyn CompactionStrategy>,
+    selected: Option<&str>,
 ) -> bool {
-    usage.context_tokens() >= usable(model, config, strategy_reserve)
-}
-
-pub(crate) fn auto_compact_enabled() -> bool {
-    env::var(DISABLE_AUTOCOMPACT_ENV)
-        .map(|v| v != "1" && v != "true")
-        .unwrap_or(true)
+    let strategy_reserve = strategy.map_or(0, |strategy| {
+        strategy.reserve(selected_strategy(selected, config))
+    });
+    context_size >= usable(model, config, strategy_reserve)
 }
 
 #[cfg(test)]
@@ -63,9 +64,26 @@ mod tests {
     use makima_config::CompactionBuffer;
     use test_case::test_case;
 
+    use super::super::{CompactionCall, CompactionError, CompactionReplacement};
     use super::*;
+    use crate::tools::registry::BoxFuture;
 
     const HANDOFF_RESERVE: u32 = 16_384;
+
+    struct Reserving(u32);
+
+    impl CompactionStrategy for Reserving {
+        fn run<'a>(
+            &'a self,
+            _call: CompactionCall,
+        ) -> BoxFuture<'a, Result<CompactionReplacement, CompactionError>> {
+            unreachable!("only the reserve is asked")
+        }
+
+        fn reserve(&self, _name: &str) -> u32 {
+            self.0
+        }
+    }
 
     fn small_context_model(context_window: u32) -> Model {
         let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
@@ -73,34 +91,19 @@ mod tests {
         model
     }
 
-    #[test_case(159_999, 0,       0,       0,      200_000, false ; "below_threshold")]
-    #[test_case(160_000, 0,       0,       0,      200_000, true  ; "at_threshold")]
-    #[test_case(100,     0,       0,       0,      100,     true  ; "tiny_context_window")]
-    #[test_case(5_000,   165_000, 10_000,  0,      200_000, true  ; "cached_tokens_count_toward_overflow")]
-    #[test_case(100_000, 0,       0,       80_000, 200_000, true  ; "output_tokens_count_toward_overflow")]
-    #[test_case(262_144, 0,       0,       0,      262_144, true  ; "equal_context_and_max_output")]
-    #[test_case(51_199,  0,       0,       0,      64_000,  false ; "small_window_below_scaled_threshold")]
-    #[test_case(51_200,  0,       0,       0,      64_000,  true  ; "small_window_at_scaled_threshold")]
-    #[test_case(2_047,   0,       0,       0,      4_096,   false ; "llama_cpp_default_window_is_usable")]
-    #[test_case(2_048,   0,       0,       0,      4_096,   true  ; "llama_cpp_default_window_still_compacts")]
-    #[test_case(0,       0,       0,       0,      1_024,   false ; "an_empty_transcript_never_overflows")]
-    fn overflow_detection(
-        input: u32,
-        cache_read: u32,
-        cache_creation: u32,
-        output: u32,
-        ctx_window: u32,
-        expected: bool,
-    ) {
+    #[test_case(159_999, 200_000, false ; "below_threshold")]
+    #[test_case(160_000, 200_000, true  ; "at_threshold")]
+    #[test_case(100,     100,     true  ; "tiny_context_window")]
+    #[test_case(262_144, 262_144, true  ; "equal_context_and_max_output")]
+    #[test_case(51_199,  64_000,  false ; "small_window_below_scaled_threshold")]
+    #[test_case(51_200,  64_000,  true  ; "small_window_at_scaled_threshold")]
+    #[test_case(2_047,   4_096,   false ; "llama_cpp_default_window_is_usable")]
+    #[test_case(2_048,   4_096,   true  ; "llama_cpp_default_window_still_compacts")]
+    #[test_case(0,       1_024,   false ; "an_empty_transcript_never_overflows")]
+    fn overflow_detection(context_size: u32, ctx_window: u32, expected: bool) {
         let model = small_context_model(ctx_window);
-        let usage = TokenUsage {
-            input,
-            output,
-            cache_read,
-            cache_creation,
-        };
         assert_eq!(
-            is_overflow(&usage, &model, &AgentConfig::default(), 0),
+            exceeds_threshold(context_size, &model, &AgentConfig::default(), None, None),
             expected
         );
     }
@@ -108,17 +111,16 @@ mod tests {
     #[test_case(CompactionBuffer::Tokens(10_000), 53_999, false ; "explicit_tokens_below")]
     #[test_case(CompactionBuffer::Tokens(10_000), 54_000, true  ; "explicit_tokens_honored")]
     #[test_case(CompactionBuffer::Percent(50),    32_000, true  ; "explicit_percent_at_threshold")]
-    fn overflow_with_explicit_buffer(buffer: CompactionBuffer, input: u32, expected: bool) {
+    fn overflow_with_explicit_buffer(buffer: CompactionBuffer, context_size: u32, expected: bool) {
         let model = small_context_model(64_000);
-        let usage = TokenUsage {
-            input,
-            ..Default::default()
-        };
         let config = AgentConfig {
             compaction_buffer: buffer,
             ..Default::default()
         };
-        assert_eq!(is_overflow(&usage, &model, &config, 0), expected);
+        assert_eq!(
+            exceeds_threshold(context_size, &model, &config, None, None),
+            expected
+        );
     }
 
     #[test_case(45_056,  HANDOFF_RESERVE, 28_671,  false ; "small_window_below_raised_threshold")]
@@ -131,16 +133,19 @@ mod tests {
     fn strategy_reserve_raises_threshold(
         context_window: u32,
         strategy_reserve: u32,
-        input: u32,
+        context_size: u32,
         expected: bool,
     ) {
         let model = small_context_model(context_window);
-        let usage = TokenUsage {
-            input,
-            ..Default::default()
-        };
+        let strategy = Reserving(strategy_reserve);
         assert_eq!(
-            is_overflow(&usage, &model, &AgentConfig::default(), strategy_reserve),
+            exceeds_threshold(
+                context_size,
+                &model,
+                &AgentConfig::default(),
+                Some(&strategy),
+                None
+            ),
             expected
         );
     }

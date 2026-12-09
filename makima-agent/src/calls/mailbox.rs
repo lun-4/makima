@@ -7,7 +7,7 @@ use makima_providers::Message;
 use makima_storage::id::MakimaId;
 use thiserror::Error;
 
-use crate::call_scope::{CallScope, MoveError, MovedBy};
+use super::call_scope::{CallScope, MoveError, MovedBy};
 use crate::cancel::CancelTrigger;
 use crate::types::AgentId;
 

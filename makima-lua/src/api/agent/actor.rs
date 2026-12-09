@@ -13,7 +13,7 @@ use makima_agent::agent::compaction::{
 use makima_agent::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInputs};
 use makima_agent::agent::{
     LoadedInstructions, PromptSlotSource, TurnAdmissionSnapshot, TurnSetup,
-    build_mode_system_prompt, estimate_message_tokens,
+    build_mode_system_prompt,
 };
 use makima_agent::template::env_vars_for;
 use makima_agent::tools::offload::OffloadStore;
@@ -24,7 +24,7 @@ use makima_agent::{
     SubagentCancel, SubagentInfo, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
     TurnOutcome,
 };
-use makima_providers::{RequestOptions, TokenUsage};
+use makima_providers::{RequestOptions, TokenUsage, estimate_message_tokens};
 use mlua::Lua;
 use serde_json::Value as JsonValue;
 use std::sync::atomic::{AtomicBool, Ordering};

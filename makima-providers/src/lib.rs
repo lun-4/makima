@@ -34,7 +34,9 @@ pub use selection::{
     ModelCapabilities, ModelOption, ModelSelection, ModelSelectionError, parse_fast,
     parse_thinking,
 };
-pub use tokens::{ContextGauge, estimate_message_tokens, estimate_prompt_tokens};
+pub use tokens::{
+    ContextGauge, estimate_message_tokens, estimate_overhead_tokens, estimate_prompt_tokens,
+};
 pub use types::{
     ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER,
     IMAGE_EVICTED_NOTE, IMAGE_OMITTED_NOTE, IMAGE_PLACEHOLDER, IMAGE_UNUSABLE_NOTE, ImageMediaType,

@@ -11,7 +11,8 @@ use grep_searcher::{Sink, SinkContext, SinkFinish, SinkMatch};
 use ignore::WalkState;
 use tracing::debug;
 
-use super::{mtime, resolve_search_path, truncate_line, walk_builder};
+use super::truncate_line;
+use crate::paths::{mtime, resolve_search_path, walk_builder};
 
 pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
@@ -45,10 +46,14 @@ impl GrepParams {
     }
 }
 
-/// Core grep logic. Blocking — caller must run on a thread pool.
+/// Core grep logic. Blocking — caller must run on a thread pool. A relative
+/// `params.path` resolves against {cwd}.
 /// Returns `(base_path, entries)` where entries have paths relative to base.
-pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), String> {
-    let search_path = resolve_search_path(params.path.as_deref())?;
+pub fn grep_search(
+    params: GrepParams,
+    cwd: &Path,
+) -> Result<(PathBuf, Vec<GrepFileEntry>), String> {
+    let search_path = resolve_search_path(params.path.as_deref(), cwd)?;
     let is_multiline = needs_multiline(&params.pattern);
     debug!(
         pattern = %params.pattern,

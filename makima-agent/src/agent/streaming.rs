@@ -14,9 +14,9 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::cancel::CancelToken;
+use crate::tools::canonical_tool_name;
 use crate::{AgentError, AgentEvent, EventSender};
 
-const FUNCTIONS_PREFIX: &str = "functions.";
 const END_CONVERSATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn fresh_id() -> Arc<str> {
@@ -75,13 +75,6 @@ pub fn end_conversation_detached(
         }
     })
     .detach();
-}
-
-/// GPT models sometimes emit `functions.<name>`, a Codex training habit.
-/// Stripped here at the provider boundary so no raw name enters the agent;
-/// the batch plugin mirrors the rule in Lua.
-pub(crate) fn canonical_tool_name(name: &str) -> &str {
-    name.strip_prefix(FUNCTIONS_PREFIX).unwrap_or(name)
 }
 
 fn canonicalize_tool_names(message: &mut Message) {

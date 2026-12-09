@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tracing::{debug, error, warn};
 
 use crate::actor::ActorHistory;
-use crate::call_scope::{CallGuard, CallScope, MovedBy};
+use crate::calls::{CallGuard, CallScope, MovedBy};
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
@@ -23,13 +23,13 @@ use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
     CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext,
-    ToolOutputMode, TurnToolRoute, truncate_scope,
+    ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, SessionMailbox, ToolDoneEvent,
     ToolOutput, ToolStartEvent,
 };
-use makima_config::{FILE_WRITE_TOOLS, ToolKey};
+use makima_config::ToolKey;
 use makima_providers::StreamResponse;
 use makima_storage::id::SessionRef;
 
@@ -38,7 +38,6 @@ const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
 const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
-const DOOM_LOOP_MESSAGE: &str = "You have called this tool with identical input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
@@ -46,8 +45,6 @@ const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 const SOURCE_NATIVE: &str = "native";
 const SOURCE_LOCAL: &str = "local";
 const SOURCE_MCP: &str = "mcp";
-#[cfg(test)]
-const SOURCE_UNKNOWN: &str = "unknown";
 
 const ERROR_CANCELLED: &str = "cancelled";
 const UNFILTERABLE_LIMITED_OUTPUT: &str = "output limits with an output hook require filterable text without instructions, structured state, image, or diff";
@@ -57,6 +54,12 @@ const UNFILTERABLE_LIMITED_OUTPUT: &str = "output limits with an output hook req
 /// parks and never comes back has to end somewhere short of "when the user
 /// gives up".
 const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
+
+fn doom_loop_message() -> String {
+    format!(
+        "You have called this tool with identical input {DOOM_LOOP_THRESHOLD} times in a row. You are stuck in a loop. Break out and try a different approach."
+    )
+}
 
 pub(super) struct RecentCalls(VecDeque<(String, u64)>);
 
@@ -164,7 +167,7 @@ async fn run_call(
     }
     if repeated {
         warn!(tool = %name, "doom loop detected, skipping execution");
-        return rejected(id, name, DOOM_LOOP_MESSAGE.to_owned());
+        return rejected(id, name, doom_loop_message());
     }
     let hook = Hook::of(ctx, &resolved, origin);
 
@@ -552,19 +555,6 @@ enum Route<'a> {
 }
 
 impl Route<'_> {
-    /// Registry tools report the plugin behind them, because "native" alone
-    /// tells whoever reads the metric nothing.
-    #[cfg(test)]
-    fn source(&self) -> Cow<'static, str> {
-        match self {
-            Self::Native(entry) => entry.source.as_log_field(),
-            Self::Local(_) => Cow::Borrowed(SOURCE_LOCAL),
-            Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
-            Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
-            Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
-        }
-    }
-
     /// What hooking this call would lend. Every route answers here, so a new
     /// one cannot reach a hook without naming its price. Only a declared
     /// capability narrows it: reading undeclared as free is what would let an
@@ -598,8 +588,8 @@ struct Resolved<'a> {
 /// executing against another is how a tool escapes its audience.
 fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     // Names coming back from model JSON (batch children, `call_tool`, the
-    // interpreter bridge) never passed through streaming.rs, so clean up here.
-    let name = super::streaming::canonical_tool_name(name);
+    // interpreter bridge) never passed through streaming.rs.
+    let name = canonical_tool_name(name);
     let route = if let Some(local) = ctx.local_tools.get(name) {
         Route::Local(local)
     } else if let Some(entry) = ctx.registry.get(name) {
@@ -615,9 +605,6 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     };
     Resolved { name, route }
 }
-
-#[cfg(test)]
-const STRUCTURED_OUTPUT_TOOL_NAME: &str = "structured_output";
 
 fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
     ToolDoneEvent {
@@ -1189,7 +1176,7 @@ async fn enforce_permission(
         return Err(MOVED_PERMISSION_ERR.into());
     }
     if let Some(scopes) = inv.permission_scopes(ctx.session_id.as_ref()).await {
-        let scopes = if FILE_WRITE_TOOLS.contains(&name) {
+        let scopes = if is_file_write_tool(name) {
             crate::tools::PermissionScopes {
                 scopes: scopes
                     .scopes
@@ -1408,10 +1395,11 @@ async fn execute_tool_calls(
         event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
-    let mailbox = ctx
-        .session_id
-        .as_ref()
-        .and_then(|session| SessionMailbox::open(session.id()).ok());
+    let mailbox = ctx.session_id.as_ref().and_then(|session| {
+        SessionMailbox::open(session.id())
+            .inspect_err(|error| warn!(%error, "no mailbox for background tool results"))
+            .ok()
+    });
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
@@ -1692,7 +1680,7 @@ mod tests {
     use super::*;
     use crate::AgentMode;
     use crate::agent::history::History;
-    use crate::call_scope::CallHome;
+    use crate::calls::CallHome;
     use crate::cancel::CancelToken;
     use crate::journal::SessionJournal;
     use crate::mcp::test_support::{stub_session, stub_session_with_result};
@@ -1730,7 +1718,6 @@ mod tests {
     const PROBE_WIRE: &str = "srv__probe";
     const PROBE_QUALIFIED: &str = "srv.probe";
     const OTHER_WIRE: &str = "srv__other";
-    const OTHER_QUALIFIED: &str = "srv.other";
     const SHADOWED_NAME: &str = "batch";
     const CLIENT_NAME: &str = "client_probe";
     const TEST_PLUGIN: &str = "test";
@@ -1750,7 +1737,7 @@ mod tests {
     const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
     const PRE_HOOK_REJECTION: &str = "not during a handoff";
     const PRE_HOOK_ABORT: &str = "handoff only";
-    const TEST_PLUGIN_SOURCE: &str = "lua:test";
+    const STRUCTURED_OUTPUT_TOOL_NAME: &str = "structured_output";
     const START_PROBE_NAME: &str = "start_probe";
     /// Allowed by the shared stub permissions; nothing is ever written here.
     const TEST_ROOT: &str = "/tmp";
@@ -2473,8 +2460,8 @@ mod tests {
 
     /// The agent's hook sees every call, a doom-loop repeat included, and its
     /// verdict wins over the doom-loop stop.
-    #[test_case(pre_hook_allows,  DOOM_LOOP_MESSAGE  ; "allowed_repeat_is_stopped_after_the_hook")]
-    #[test_case(pre_hook_rejects, PRE_HOOK_REJECTION ; "rejected_repeat_keeps_the_hook_reason")]
+    #[test_case(pre_hook_allows,  &doom_loop_message() ; "allowed_repeat_is_stopped_after_the_hook")]
+    #[test_case(pre_hook_rejects, PRE_HOOK_REJECTION  ; "rejected_repeat_keeps_the_hook_reason")]
     fn pre_tool_hook_sees_doom_loop_repeats(answer: fn(&Value) -> PreToolVerdict, expected: &str) {
         const CALL_IDS: [&str; DOOM_LOOP_THRESHOLD] = ["call_1", "call_2", "call_3"];
         use makima_providers::{
@@ -3473,14 +3460,6 @@ mod tests {
             .await;
             assert_eq!(done.output.as_text(), "local wins");
         });
-    }
-
-    #[test]
-    fn telemetry_source_names_the_plugin_for_registry_tools() {
-        let mut ctx = mcp_ctx(&stub_mcp(&[PROBE_QUALIFIED, OTHER_QUALIFIED]));
-        ctx.registry = registry_with(&[PROBE_WIRE]);
-        assert_eq!(resolve(&ctx, PROBE_WIRE).route.source(), TEST_PLUGIN_SOURCE);
-        assert_eq!(resolve(&ctx, OTHER_WIRE).route.source(), SOURCE_MCP);
     }
 
     #[test]

@@ -24,10 +24,8 @@ use crate::journal::{
 };
 use crate::{AgentId, TurnId};
 
-const CANCEL_MARKER: &str = "[Cancelled by user]";
+pub const CANCEL_MARKER: &str = "[Cancelled by user]";
 pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
-/// The display text `Message::synthetic` gives a note the user never typed.
-const SYNTHETIC_DISPLAY: &str = "";
 pub const USER_TOOL_INTERRUPTION: &str =
     "This tool call was interrupted by the user before it finished. It may have partly run.";
 pub const RESTART_TOOL_INTERRUPTION: &str = "This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.";
@@ -96,13 +94,15 @@ impl History {
     pub(crate) fn with_restored_mirror(mut self, mirror: SharedMessages) -> Self {
         self.mirror = Some(mirror);
         if let Some((_, journal)) = &self.journal {
-            let _ = journal.commit_with_apply(
+            if let Err(error) = journal.commit_with_apply(
                 |_| JournalCommit {
                     incarnations: self.incarnation.clone().into_iter().collect(),
                     ..Default::default()
                 },
                 || self.publish_mirror(),
-            );
+            ) {
+                warn!(%error, "restored history mirror not published");
+            }
         } else {
             self.publish_mirror();
         }
@@ -725,7 +725,7 @@ pub fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
 /// bookkeeping, not conversation.
 fn is_system_padding(m: &Message) -> bool {
     is_empty_marker(m)
-        || (m.display_text.as_deref() == Some("")
+        || (m.is_synthetic()
             && m.content
                 .iter()
                 .all(|b| matches!(b, ContentBlock::Text { .. })))
@@ -801,8 +801,7 @@ pub(crate) fn split_unanswered_tail(
             .iter()
             .position(|message| {
                 message.is_observation()
-                    || History::is_user_input_message(message)
-                        && message.display_text.as_deref() != Some(SYNTHETIC_DISPLAY)
+                    || History::is_user_input_message(message) && !message.is_synthetic()
             })
             .map(|offset| after_reply + offset)
     }) else {

@@ -24,8 +24,9 @@ use std::sync::{Arc, Mutex};
 
 use makima_storage::paths::canonical_key;
 
-use super::{DEADLINE_EXCEEDED, Deadline, resolve_path_from};
+use super::{DEADLINE_EXCEEDED, Deadline};
 use crate::cancel::CancelToken;
+use crate::paths::resolve_path;
 
 pub const SAME_PATH_MUTATION_IN_PROGRESS: &str = "same-path mutation is already in progress";
 pub(crate) const CANCELLED: &str = "cancelled";
@@ -68,7 +69,7 @@ impl FileWriteLocks {
     /// missing tail falls back to lexical normalization. The result is only
     /// a synchronization key and is never used for filesystem access.
     pub(crate) fn lock_key(path: &str, cwd: &Path) -> Result<PathBuf, String> {
-        let resolved = resolve_path_from(path, cwd)?;
+        let resolved = resolve_path(path, cwd)?;
         Ok(canonical_key(Path::new(&resolved)))
     }
 

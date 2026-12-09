@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use makima_providers::provider::Provider;
 use makima_providers::{
     ContentBlock, ConversationEnd, IMAGE_PLACEHOLDER, InvocationPurpose, Message, Model,
     ProviderRegistry, RequestDeliveryTracker, RequestOptions, Role, StopReason, StreamResponse,
-    ThinkingConfig, TokenUsage,
+    estimate_message_tokens,
 };
 
 use super::compaction::{
@@ -22,11 +22,14 @@ use super::compaction::{
 #[cfg(test)]
 use super::history::History;
 use super::instructions::LoadedInstructions;
-use super::request_inputs::{RequestAssembly, RequestBaseline, RequestInputs};
+use super::request_inputs::{
+    ModelRequestTools, RequestAssembly, RequestBaseline, RequestInputs, filter_tools,
+};
 use super::streaming::{Conversation, StreamError, end_conversation_detached, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
+use super::turn_types::{AgentParams, AgentRunParams, TurnAdmissionSnapshot};
 use crate::actor::{ActorHistory, CompactionSettler, HistoryBatch, TurnContext, TurnInbox};
-use crate::cancel::{CancelMap, CancelToken, ReasonedCancelToken};
+use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
 use crate::manager::TemporaryUsage;
 use crate::mcp::McpSession;
@@ -71,123 +74,9 @@ const CANCELLED_TEXT_NOTE: &str = "[Response cut off by user cancel]";
 const INTERRUPT_NOTE: &str =
     "The user sent a new message while you were working. Address it and continue.";
 
-struct ModelRequestTools {
-    definitions: Value,
-    attachments: Option<Arc<HashMap<String, ToolActivation>>>,
-}
-
-impl RequestInputs {
-    /// Records each advertised attachment's exposure and drops the ones whose
-    /// activation was revoked meanwhile.
-    fn publish(&mut self, turn: Option<&crate::CurrentManagedTurn>) -> &Value {
-        if let (Some(turn), Some(attachments)) = (turn, self.attachments.clone()) {
-            let owner = self.attachment_owner.unwrap_or_else(|| turn.agent_id());
-            self.retain_tools(|name| {
-                attachments.get(name).is_none_or(|activation| {
-                    turn.manager()
-                        .record_tool_exposure(owner, turn, name, activation)
-                })
-            });
-        }
-        &self.schemas
-    }
-}
-
 enum TurnProgress {
     Continue,
     Done(DoneReason),
-}
-
-/// Keep only the tool definitions in `all` whose `name` is in `allowed`.
-/// Used for mode-scoped toolsets (`ModeDef.tools`).
-fn filter_tools(all: &Value, allowed: &[String]) -> Value {
-    let Some(arr) = all.as_array() else {
-        return all.clone();
-    };
-    let wanted: HashSet<&str> = allowed.iter().map(String::as_str).collect();
-    Value::Array(
-        arr.iter()
-            .filter(|def| {
-                def.get("name")
-                    .and_then(|n| n.as_str())
-                    .is_some_and(|n| wanted.contains(n))
-            })
-            .cloned()
-            .collect(),
-    )
-}
-
-#[derive(Clone)]
-pub struct TurnAdmissionSnapshot {
-    pub mode_def: Option<Arc<crate::ModeDef>>,
-    pub bindings: Arc<TurnToolBindings>,
-    pub prompt_inputs: Option<Arc<TurnPromptInputs>>,
-    pub mcp_startup_notice: Option<usize>,
-}
-
-#[derive(Clone)]
-pub struct TurnPromptInputs {
-    pub cwd: PathBuf,
-    pub instructions: super::instructions::Instructions,
-    pub mcp_prompt: Option<crate::mcp::McpPromptBinding>,
-    pub resolved: Option<flume::Receiver<Result<ResolvedPromptInputs, String>>>,
-    pub ready: Option<ResolvedPromptInputs>,
-    pub context: Option<super::admission::PromptContext>,
-}
-
-#[derive(Clone)]
-pub struct ResolvedPromptInputs {
-    pub slots: Arc<crate::prompt::ResolvedSlots>,
-    pub slots_error: Option<String>,
-    pub mcp_messages: Option<Vec<Message>>,
-}
-
-/// The settings captured at the start of a run.
-#[derive(Clone)]
-pub struct RunSettings {
-    pub provider: Arc<dyn Provider>,
-    pub model: Model,
-    pub fast: bool,
-    pub workflow: bool,
-    pub thinking: ThinkingConfig,
-}
-
-#[derive(Clone)]
-pub struct AgentParams {
-    pub agent_id: AgentId,
-    pub provider: Arc<dyn Provider>,
-    pub model: Model,
-    pub config: AgentConfig,
-    pub tool_output_lines: ToolOutputLines,
-    pub permissions: Arc<PermissionManager>,
-    pub session_id: Option<SessionRef>,
-    pub mailbox: Option<SessionMailbox>,
-    pub timeouts: makima_providers::Timeouts,
-    pub file_tracker: Arc<FileReadTracker>,
-    pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
-    pub root_context: Option<Arc<RootContext>>,
-    pub modes: Arc<crate::ModeRegistry>,
-    pub subagent_cancels: Arc<CancelMap<String>>,
-    pub registry: Arc<crate::tools::ToolRegistry>,
-    pub audience: ToolAudience,
-    pub question_mode: crate::tools::QuestionMode,
-    pub interactive_reauth: bool,
-    pub model_policy: Arc<ModelPolicy>,
-    pub providers: Arc<ProviderRegistry>,
-    /// Same-process per-path mutation locks, cloned from the parent context
-    /// for subagents so concurrent same-path mutations stay serialized.
-    pub file_write_locks: Arc<crate::tools::FileWriteLocks>,
-    /// One store per session, cloned into subagents so they share its lock
-    /// and quota.
-    pub offload: Option<Arc<OffloadStore>>,
-    pub managed_turn: Option<crate::CurrentManagedTurn>,
-}
-
-pub struct AgentRunParams<'h> {
-    pub history: ActorHistory<'h>,
-    pub system: String,
-    pub event_tx: EventSender,
-    pub tools: RequestTools,
 }
 
 pub struct Agent<'h> {
@@ -212,7 +101,6 @@ pub struct Agent<'h> {
     context_size: u32,
     num_turns: u32,
     recent_calls: RecentCalls,
-    auto_compact: bool,
     loaded_instructions: LoadedInstructions,
     rollback_len: usize,
     mcp: Option<McpSession>,
@@ -374,7 +262,6 @@ impl<'h> Agent<'h> {
             context_size: 0,
             num_turns: 0,
             recent_calls: RecentCalls::new(),
-            auto_compact: compaction::auto_compact_enabled(),
             loaded_instructions: LoadedInstructions::new(),
             rollback_len: 0,
             mcp: None,
@@ -696,10 +583,6 @@ impl<'h> Agent<'h> {
         );
     }
 
-    /// A final reply that crossed the threshold left its compaction to the
-    /// next turn. Runs before the input is journaled; a failure fails the
-    /// turn, whose input then goes to the history for the next turn to retry
-    /// with.
     /// Brings conditional tools up to date as the next request would see
     /// them, so what is measured, compacted or forked uses the same tools.
     async fn reconcile_request_tools(&self) {
@@ -708,12 +591,17 @@ impl<'h> Agent<'h> {
         }
     }
 
+    /// A final reply that crossed the threshold left its compaction to the
+    /// next turn. Runs before the input is journaled; a failure fails the
+    /// turn, whose input then goes to the history for the next turn to retry
+    /// with.
     async fn compact_before_turn(&mut self) -> Result<(), AgentError> {
-        if !self.auto_compact || self.temporary_usage().is_some() || self.history.is_empty() {
+        if !self.config.auto_compact || self.temporary_usage().is_some() || self.history.is_empty()
+        {
             return Ok(());
         }
         self.reconcile_request_tools().await;
-        self.context_size = self.current_context(self.measurement);
+        self.context_size = self.current_context(self.measurement)?;
         if !self.over_threshold() {
             return Ok(());
         }
@@ -1035,7 +923,7 @@ impl<'h> Agent<'h> {
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;
-        let sent_inputs = estimate_request_inputs(&inputs);
+        let sent_inputs = inputs.overhead_tokens();
         if let Some(inbox) = &self.turn_inbox {
             inbox.instructions_submitted();
         }
@@ -1168,12 +1056,11 @@ impl<'h> Agent<'h> {
             // Tools the round changed reach the next request: count them
             // in the measured size before deciding whether to compact.
             self.reconcile_request_tools().await;
-            if let Ok(next) = self.assemble_request_inputs() {
-                self.context_size = self
-                    .context_size
-                    .saturating_sub(sent_inputs)
-                    .saturating_add(estimate_request_inputs(&next));
-            }
+            let next = self.assemble_request_inputs()?;
+            self.context_size = self
+                .context_size
+                .saturating_sub(sent_inputs)
+                .saturating_add(next.overhead_tokens());
         } else {
             if response.message.first_text_content().is_some() {
                 self.history
@@ -1444,7 +1331,7 @@ impl<'h> Agent<'h> {
     /// Temporary agents never compact: an oversized request surfaces as a
     /// context overflow their creator handles.
     async fn try_auto_compact(&mut self) -> Result<bool, AgentError> {
-        if !self.auto_compact || self.temporary_usage().is_some() || !self.over_threshold() {
+        if !self.config.auto_compact || self.temporary_usage().is_some() || !self.over_threshold() {
             return Ok(false);
         }
         info!(context_size = self.context_size, "auto-compacting");
@@ -1458,27 +1345,16 @@ impl<'h> Agent<'h> {
     }
 
     fn exceeds_threshold(&self, context_size: u32) -> bool {
-        compaction::is_overflow(
-            &TokenUsage {
-                input: context_size,
-                ..Default::default()
-            },
+        compaction::exceeds_threshold(
+            context_size,
             &self.model,
             &self.config,
-            self.strategy_reserve(),
+            self.registry
+                .compaction_strategy()
+                .as_deref()
+                .map(Box::as_ref),
+            self.compaction.as_deref(),
         )
-    }
-
-    /// What the selected strategy keeps free to compact in: a lookup in the
-    /// strategy's own mirror, no round trip to where it runs.
-    fn strategy_reserve(&self) -> u32 {
-        let name = self
-            .compaction
-            .as_deref()
-            .unwrap_or(&self.config.compaction_strategy);
-        self.registry
-            .compaction_strategy()
-            .map_or(0, |strategy| strategy.reserve(name))
     }
 
     fn history_starts_with(&self, tip: HistoryTip) -> bool {
@@ -1494,22 +1370,24 @@ impl<'h> Agent<'h> {
     /// request and the next one would be sent with the same inputs; what
     /// came after it, the reply it measured included, is estimated.
     /// Otherwise everything is estimated: messages, system prompt and tools.
-    fn current_context(&self, measurement: Option<ContextMeasurement>) -> u32 {
-        let inputs = self.assemble_request_inputs().ok();
-        match measurement.filter(|measurement| {
-            self.history_starts_with(measurement.tip)
-                && inputs
-                    .as_ref()
-                    .is_some_and(|inputs| inputs.fingerprint() == measurement.request)
-        }) {
-            Some(measurement) => measurement
-                .context_size
-                .saturating_add(estimate_message_tokens(
-                    &self.history.as_slice()[measurement.tip.len..],
-                )),
-            None => estimate_message_tokens(self.history.as_slice())
-                .saturating_add(inputs.as_ref().map_or(0, estimate_request_inputs)),
-        }
+    fn current_context(&self, measurement: Option<ContextMeasurement>) -> Result<u32, AgentError> {
+        let inputs = self.assemble_request_inputs()?;
+        Ok(
+            match measurement.filter(|measurement| {
+                self.history_starts_with(measurement.tip)
+                    && inputs.fingerprint() == measurement.request
+            }) {
+                Some(measurement) => {
+                    measurement
+                        .context_size
+                        .saturating_add(estimate_message_tokens(
+                            &self.history.as_slice()[measurement.tip.len..],
+                        ))
+                }
+                None => estimate_message_tokens(self.history.as_slice())
+                    .saturating_add(inputs.overhead_tokens()),
+            },
+        )
     }
 
     /// The final reply left a compaction pending and the turn sends another
@@ -1518,7 +1396,7 @@ impl<'h> Agent<'h> {
     async fn compact_if_pending(&mut self) -> Result<(), AgentError> {
         if std::mem::take(&mut self.compaction_pending) {
             self.reconcile_request_tools().await;
-            let context_size = self.current_context(self.measured);
+            let context_size = self.current_context(self.measured)?;
             if self.exceeds_threshold(context_size) {
                 self.context_size = context_size;
                 self.try_auto_compact().await?;
@@ -1554,7 +1432,11 @@ impl<'h> Agent<'h> {
             invocation: CompactionInvocation::new(
                 self.agent_id,
                 self.history.snapshot().clone(),
-                self.assemble_request_inputs().ok(),
+                self.assemble_request_inputs()
+                    .inspect_err(|error| {
+                        warn!(agent_id = %self.agent_id, %error, "compacting without request inputs");
+                    })
+                    .ok(),
                 self.managed_turn.clone(),
                 cancel.unwrap_or_else(|| self.cancel.clone()),
             ),
@@ -1840,35 +1722,6 @@ fn consume_presented_inputs(
     Ok(())
 }
 
-const CHARS_PER_TOKEN: usize = 4;
-
-/// Counts message content only. The system prompt and the tool schemas, a five
-/// figure baseline on a full tool set, stay invisible here, so never let this
-/// replace a context size the provider measured.
-pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
-    if messages.is_empty() {
-        return 0;
-    }
-    let total_bytes: usize = messages
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|b| match b {
-            ContentBlock::Text { text } => Some(text.len()),
-            ContentBlock::ToolResult { content, .. } => Some(content.len()),
-            ContentBlock::ToolUse { input, .. } => Some(input.to_string().len()),
-            ContentBlock::Thinking { thinking, .. } => Some(thinking.len()),
-            _ => None,
-        })
-        .sum();
-    (total_bytes.max(CHARS_PER_TOKEN) / CHARS_PER_TOKEN) as u32
-}
-
-/// The system prompt and tool schemas [`estimate_message_tokens`] leaves out.
-fn estimate_request_inputs(inputs: &RequestInputs) -> u32 {
-    let bytes = inputs.system.len() + inputs.schemas.to_string().len();
-    (bytes / CHARS_PER_TOKEN) as u32
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1896,8 +1749,8 @@ mod tests {
     use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
     use crate::agent::test_support::text_response;
     use crate::agent::{
-        HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, SharedMessages,
-        TurnSetup,
+        CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource,
+        RunSettings, SharedMessages, TurnPromptInputs, TurnSetup,
     };
     use crate::context::ContextPolicy;
     use crate::journal::{JournalCommit, SessionJournal};
@@ -1907,6 +1760,7 @@ mod tests {
     use crate::session::AnswerRouter;
     use crate::session::writer::{Record, SessionWriter, StoredSession};
     use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
+    use makima_providers::ThinkingConfig;
     use std::fs::read_to_string;
 
     const TEST_CWD: &str = "/tmp";
@@ -4057,9 +3911,7 @@ mod tests {
     fn assert_ends_with_cancel_marker(history: &History) {
         let last = history.as_slice().last().unwrap();
         assert!(matches!(last.role, Role::User));
-        assert!(
-            matches!(&last.content[0], ContentBlock::Text { text } if text == "[Cancelled by user]")
-        );
+        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CANCEL_MARKER));
     }
 
     /// A truncated answer buys another turn, but only until one of the two
@@ -4226,7 +4078,7 @@ mod tests {
             let (mut agent, event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
             let strategy = ScriptedStrategy::install(&agent.registry);
             agent.model = Arc::new(small_context_model(200_000, 8_192));
-            agent.auto_compact = enabled;
+            agent.config.auto_compact = enabled;
             agent.context_size = context_size;
             let result = agent.try_auto_compact().await.unwrap();
 
@@ -5399,29 +5251,6 @@ mod tests {
         let context = agent.tool_context().unwrap();
         assert_eq!(context.session_id, Some(session));
         assert_eq!(context.cwd, PathBuf::from(TEST_CWD));
-    }
-
-    #[test]
-    fn filter_tools_keeps_only_allowed_names() {
-        let all = serde_json::json!([
-            {"name": "read", "description": "r"},
-            {"name": "write", "description": "w"},
-            {"name": "grep", "description": "g"},
-        ]);
-        let filtered = filter_tools(&all, &["read".to_owned(), "grep".to_owned()]);
-        let names: Vec<&str> = filtered
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|d| d["name"].as_str())
-            .collect();
-        assert_eq!(names, ["read", "grep"]);
-    }
-
-    #[test]
-    fn filter_tools_non_array_passes_through() {
-        let all = serde_json::json!({"name": "read"});
-        assert_eq!(filter_tools(&all, &["write".to_owned()]), all);
     }
 
     #[test]

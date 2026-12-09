@@ -54,6 +54,7 @@ pub const DEFAULT_MAX_ACTIVE_AGENTS: usize = 64;
 pub const DEFAULT_MAX_RETAINED_AGENTS: usize = 1024;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_COMPACTION_STRATEGY: &str = "summary";
+const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
 /// What one turn asks to generate. A number of makima's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
 /// prompt estimate, and an estimate that reads low buys a rejection from every
@@ -1668,6 +1669,12 @@ pub struct AgentConfig {
     )]
     pub shell: Shell,
 
+    /// Off when `MAKIMA_DISABLE_AUTOCOMPACT` is `1` or `true`; a manual
+    /// `/compact` still compacts.
+    #[config(skip, default = "true")]
+    #[serde(skip)]
+    pub auto_compact: bool,
+
     #[config(skip, default = "None")]
     pub max_turns: Option<u32>,
 
@@ -1678,6 +1685,10 @@ pub struct AgentConfig {
     /// registers its tool, so its name stays free for another plugin to claim.
     #[config(skip, default = "Vec::new()")]
     pub disabled_tools: Vec<String>,
+}
+
+fn auto_compact_from_env() -> bool {
+    std::env::var(DISABLE_AUTOCOMPACT_ENV).map_or(true, |value| value != "1" && value != "true")
 }
 
 impl AgentConfig {
@@ -1710,6 +1721,7 @@ impl AgentConfig {
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
+            auto_compact: auto_compact_from_env(),
             max_turns: None,
             allowed_tools: Vec::new(),
             disabled_tools: Vec::new(),

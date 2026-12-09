@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use makima_agent::actor::ActorLifecycle;
-use makima_agent::agent::compaction::{CompactionInvocation, REENTRANT_COMPACTION_ERROR};
+use makima_agent::agent::compaction::{CompactionError, CompactionInvocation};
 use makima_agent::manager::RetainedTurn;
 use makima_agent::{
     AgentActorHandle, AgentId, AgentManagerHandle, AgentRef, CompactionHandle, TurnTicket,
@@ -67,7 +67,7 @@ pub(crate) fn compaction_guard(ctx: &LuaCtx, reentrant: Option<AgentId>) -> mlua
         return Err(mlua::Error::external(CompactionCancelled));
     }
     if reentrant == Some(invocation.agent_id()) {
-        return Err(mlua::Error::runtime(REENTRANT_COMPACTION_ERROR));
+        return Err(mlua::Error::runtime(CompactionError::Reentrant));
     }
     Ok(())
 }

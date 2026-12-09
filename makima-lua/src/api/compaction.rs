@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use makima_agent::AgentId;
 use makima_agent::agent::compaction::{
-    COMPACTION_CANCELLED_ERROR, CompactionCall, CompactionError, CompactionReplacement,
-    CompactionStrategy,
+    CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy,
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_lua_macro::{lua_fn, lua_table};
@@ -30,7 +29,7 @@ pub const FALLBACK_STRATEGY: &str = "summary";
 
 /// Raised by every agent-API call made with the ctx of a cancelled compaction.
 #[derive(Debug, thiserror::Error)]
-#[error("{}", COMPACTION_CANCELLED_ERROR)]
+#[error("{}", CompactionError::Cancelled)]
 pub(crate) struct CompactionCancelled;
 
 /// Rust callbacks can only raise error userdata, so agent-API entry points go

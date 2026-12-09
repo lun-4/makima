@@ -2,7 +2,7 @@ use super::*;
 use crate::actor::{ActorCheckpoint, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch, PreparedModel};
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
-use crate::agent::compaction::{NO_STRATEGY_ERROR, SETTLEMENT_UNSAVED_ERROR};
+use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -3723,7 +3723,7 @@ fn compact_to_no_strategy_reports_error() {
             CancelToken::none(),
         ))
         .await;
-        assert_eq!(result.result, Err(NO_STRATEGY_ERROR.to_owned()));
+        assert_eq!(result.result, Err(CompactionError::NoStrategy.to_string()));
         bounded(actor.runtime_barrier()).await.unwrap();
         assert_eq!(
             compaction_settlements(&settlements),

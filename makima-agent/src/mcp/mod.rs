@@ -21,6 +21,7 @@ pub mod http;
 pub mod oauth;
 pub mod protocol;
 pub mod stdio;
+mod tool_search;
 pub mod transport;
 
 use makima_domain::LockExt;
@@ -50,6 +51,10 @@ use self::config::{
 use self::error::McpError;
 use self::http::HttpTransport;
 use self::stdio::StdioTransport;
+#[cfg(test)]
+pub(crate) use self::tool_search::SEARCH_EMPTY_QUERY;
+pub use self::tool_search::TOOL_SEARCH_TOOL_NAME;
+use self::tool_search::{SearchQuery, render_results, split_loads, tool_search_definition};
 use self::transport::McpTransport;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
@@ -57,24 +62,10 @@ use crate::tools::schema::sanitize_tool_input_schema;
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
-pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
 /// Below this many deferrable tools, a search round-trip plus its
 /// prompt-cache miss cost more than a handful of upfront definitions.
 /// Overridden by `defer_tools` in mcp.toml.
 const DEFAULT_DEFER_TOOLS: usize = 10;
-/// Loads per search are capped so one broad query can't flood the context.
-const MAX_SEARCH_LOADS: usize = 5;
-const NAME_HIT_SCORE: usize = 2;
-const DESCRIPTION_HIT_SCORE: usize = 1;
-/// Overflow names shown to the model so it can re-search by exact name.
-const MAX_OVERFLOW_NAMES: usize = 20;
-const SEARCH_NO_MATCH: &str = "No deferred MCP tools matched";
-const SEARCH_OVERFLOW_PREFIX: &str = "Also matched but not loaded: ";
-/// A nested search loads nothing, so it must not promise a next request that
-/// carries the matches.
-const SEARCH_HEADER_MODEL: (&str, &str) = ("Loaded", ", callable from your next message:");
-const SEARCH_HEADER_NESTED: (&str, &str) = ("Matched", ", callable here by name:");
-pub(crate) const SEARCH_EMPTY_QUERY: &str = "query must not be empty";
 
 /// Convert internal qualified name (`server.tool`) to wire format (`server__tool`)
 /// for LLM provider APIs that reject dots in tool names.
@@ -560,17 +551,10 @@ impl McpSession {
         query: &str,
         origin: CallOrigin,
     ) -> Result<String, String> {
-        let q = query.trim().to_lowercase();
-        let tokens: Vec<&str> = q
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.is_empty() {
-            return Err(SEARCH_EMPTY_QUERY.into());
-        }
-        let idx = &state.index;
+        let query = SearchQuery::parse(query)?;
         let current_tools = current.map(|state| &state.index.tools);
-        let mut matches: Vec<(bool, usize, &ToolDescriptor)> = idx
+        let candidates = state
+            .index
             .descriptors
             .iter()
             .filter(|d| !d.always_load)
@@ -587,78 +571,23 @@ impl McpSession {
                             })
                     })
                 })
-            })
-            .filter_map(|d| {
-                let name = d.wire_name().to_lowercase();
-                let haystack = build_haystack(&d.definition);
-                // The catalog shows bare tool names, so exact match must
-                // accept both `server__tool` and `tool`.
-                let exact = name == q
-                    || d.qualified_name
-                        .split_once(SEPARATOR)
-                        .is_some_and(|(_, raw)| raw.eq_ignore_ascii_case(&q));
-                let score: usize = tokens
-                    .iter()
-                    .map(|t| {
-                        if name.contains(t) {
-                            NAME_HIT_SCORE
-                        } else if haystack.contains(t) {
-                            DESCRIPTION_HIT_SCORE
-                        } else {
-                            0
-                        }
-                    })
-                    .sum();
-                (exact || score > 0).then_some((exact, score, d))
-            })
-            .collect();
-        matches.sort_by(|a, b| {
-            (b.0, b.1)
-                .cmp(&(a.0, a.1))
-                .then_with(|| a.2.wire_name().cmp(b.2.wire_name()))
-        });
-        let (hits, overflow) = matches.split_at(matches.len().min(MAX_SEARCH_LOADS));
+            });
+        let matches = query.rank(candidates);
+        let (hits, overflow) = split_loads(&matches);
         if origin.is_model() {
             let mut loaded = self.lock_loaded();
-            for (_, _, d) in hits {
-                loaded.insert(Arc::clone(&d.qualified_name));
+            for hit in hits {
+                loaded.insert(Arc::clone(&hit.descriptor.qualified_name));
             }
         }
         info!(
-            query = %q,
+            query = %query.text,
             hits = hits.len(),
             overflow = overflow.len(),
             origin = ?origin,
             "MCP tool search"
         );
-        if hits.is_empty() {
-            return Ok(format!(
-                "{SEARCH_NO_MATCH} '{query}'. Try other keywords or an exact name from the catalog."
-            ));
-        }
-        let plural = if hits.len() == 1 { "tool" } else { "tools" };
-        let (verb, tail) = if origin.is_model() {
-            SEARCH_HEADER_MODEL
-        } else {
-            SEARCH_HEADER_NESTED
-        };
-        let mut out = format!("{verb} {} {plural}{tail}", hits.len());
-        for (_, _, d) in hits {
-            out.push_str(&format!("\n- `{}`", d.wire_name()));
-        }
-        if !overflow.is_empty() {
-            let shown = overflow.len().min(MAX_OVERFLOW_NAMES);
-            let names: Vec<String> = overflow[..shown]
-                .iter()
-                .map(|(_, _, d)| format!("`{}`", d.wire_name()))
-                .collect();
-            out.push_str(&format!("\n{SEARCH_OVERFLOW_PREFIX}{}", names.join(", ")));
-            if overflow.len() > shown {
-                out.push_str(&format!(" and {} more", overflow.len() - shown));
-            }
-            out.push_str(". Search an exact tool name to load it.");
-        }
-        Ok(out)
+        Ok(render_results(query.raw, hits, overflow, origin))
     }
 
     /// Every published tool's wire name, deferred ones included. Whoever
@@ -1781,64 +1710,6 @@ pub(crate) fn tool_names(tools: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn build_haystack(definition: &Value) -> String {
-    let mut hay = definition["description"]
-        .as_str()
-        .unwrap_or_default()
-        .to_lowercase();
-    if let Some(props) = definition["input_schema"]["properties"].as_object() {
-        for key in props.keys() {
-            hay.push(' ');
-            hay.push_str(&key.to_lowercase());
-        }
-    }
-    hay
-}
-
-fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
-    // Grouping by server drops the repeated `server__` prefix, a few
-    // tokens per tool. Descriptors arrive grouped because entries are
-    // sorted and published per server.
-    let mut catalog = String::new();
-    let mut current_server = "";
-    for d in deferred {
-        let (server, raw) = d
-            .qualified_name
-            .split_once(SEPARATOR)
-            .unwrap_or((UNKNOWN_MCP, &d.qualified_name));
-        if server == current_server {
-            catalog.push_str(", ");
-        } else {
-            if !catalog.is_empty() {
-                catalog.push('\n');
-            }
-            catalog.push_str(server);
-            catalog.push_str(": ");
-            current_server = server;
-        }
-        catalog.push_str(raw);
-    }
-    json!({
-        "name": TOOL_SEARCH_TOOL_NAME,
-        "description": format!(
-            "Search and load deferred MCP tools; they are not callable until \
-             loaded, from your next message on. Keywords match tool names, \
-             descriptions, and parameter names; an exact tool name always wins.\n\
-             Deferred tools:\n{catalog}"
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Keywords or an exact tool name from the catalog"
-                }
-            },
-            "required": ["query"]
-        }
-    })
-}
-
 fn transport_url(transport: &Transport) -> Option<String> {
     match transport {
         Transport::Http { url, .. } => Some(url.clone()),
@@ -1891,6 +1762,9 @@ fn intern(name: String) -> Arc<str> {
 
 #[cfg(test)]
 mod tests {
+    use super::tool_search::{
+        MAX_SEARCH_LOADS, SEARCH_HEADER_MODEL, SEARCH_NO_MATCH, SEARCH_OVERFLOW_PREFIX,
+    };
     use super::*;
     use async_lock::Mutex as AsyncMutex;
     use config::{RawServerConfig, RawStdioFields, RawTransport};

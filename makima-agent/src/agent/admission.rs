@@ -8,7 +8,7 @@ use makima_providers::{ContentBlock, Message, Role};
 use tracing::warn;
 
 use super::instructions::{Instructions, load_instructions};
-use super::run::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
+use super::turn_types::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
 use crate::actor::{ActorError, AdmissionPreparation, EffectiveAgentConfig, PreparedReadiness};
 use crate::context::{ContextBinding, ContextPolicy, ContextUpdate, RootContext};
 use crate::mcp::McpSession;
@@ -113,7 +113,7 @@ impl TurnSetup {
     fn prompt_inputs(&self, input: &AgentInput, config: &EffectiveAgentConfig) -> TurnPromptInputs {
         let cwd = config.context.cwd().to_path_buf();
         let instructions = if self.instructions {
-            load_instructions(&cwd.to_string_lossy())
+            load_instructions(&cwd, makima_storage::paths::config_dir().ok().as_deref())
         } else {
             Instructions::default()
         };
