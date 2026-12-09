@@ -2,15 +2,19 @@
 //! Sync tool calls resolve immediately; async (`await`) calls are batched via `ResolveFutures`
 //! and dispatched concurrently through [`AsyncResolver`], with results fed back one by one.
 //! `OsCall` is always rejected; the sandbox never touches the OS directly.
+//! monty 1.x still routes its `os`/`pathlib` calls through `OsCall`, so the
+//! rejection keeps the old behavior; `set_cwd` only makes `os.getcwd()` and
+//! relative path spelling inside the VM match the process.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::env::current_dir;
 use std::time::Duration;
 
 use monty::{MontyRun, RunProgress};
 use monty_types::{
     CompileOptions, ExcType, ExtFunctionResult, MontyException, MontyObject, NameLookupResult,
-    PrintWriter, PrintWriterCallback, ResourceLimits, ResourceTracker,
+    PrintWriter, PrintWriterCallback, ResourceLimits, ResourceTracker, normalize_virtual_path,
 };
 use serde_json::Value;
 use tracing::debug;
@@ -21,6 +25,7 @@ use crate::error::InterpreterError;
 
 const DEFAULT_MAX_RECURSION: usize = 100;
 const SCRIPT_NAME: &str = "agent.py";
+const OS_CALLS_DENIED: &str = "OS calls are not permitted";
 
 pub type ToolFn = Box<dyn Fn(&str, Vec<Value>, Vec<(String, Value)>) -> Result<Value, String>>;
 
@@ -114,8 +119,9 @@ fn execute(
     print_writer: &mut PrintWriter<'_>,
 ) -> Result<Option<Value>, InterpreterError> {
     let _sandbox = limits.max_memory.is_some().then(SandboxScope::enter);
-    let runner = MontyRun::new(script, SCRIPT_NAME, vec![], CompileOptions::default())
+    let mut runner = MontyRun::new(script, SCRIPT_NAME, vec![], CompileOptions::default())
         .map_err(|e| InterpreterError::Parse(e.to_string()))?;
+    runner.set_cwd(&sandbox_cwd()?);
 
     let tracker = ResourceTracker::new(limits);
 
@@ -128,18 +134,14 @@ fn execute(
     loop {
         match progress {
             RunProgress::Complete(obj) => {
-                let output = match &obj {
-                    MontyObject::None => None,
-                    _ => Some(monty_to_json(&obj)),
-                };
-                return Ok(output);
+                return Ok((obj != MontyObject::none()).then(|| monty_to_json(obj.as_ref())));
             }
             RunProgress::FunctionCall(call) => {
                 let name = call.function_name.clone();
-                let args_json: Vec<Value> = call.args.iter().map(monty_to_json).collect();
+                let args_json: Vec<Value> = call.args.args().map(monty_to_json).collect();
                 let kwargs_json: Vec<(String, Value)> = call
-                    .kwargs
-                    .iter()
+                    .args
+                    .kwargs()
                     .map(|(k, v)| (k.to_string(), monty_to_json(v)))
                     .collect();
 
@@ -185,10 +187,7 @@ fn execute(
                 debug!(name = %name, "interpreter: name lookup");
 
                 let result = if tools.contains_key(name.as_str()) {
-                    NameLookupResult::Value(MontyObject::Function {
-                        name: name.clone(),
-                        docstring: None,
-                    })
+                    NameLookupResult::Value(MontyObject::function(name.clone(), None))
                 } else {
                     NameLookupResult::Undefined
                 };
@@ -198,9 +197,7 @@ fn execute(
                     .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
             }
             RunProgress::OsCall(_) => {
-                return Err(InterpreterError::Sandboxed(
-                    "OS calls are not permitted".into(),
-                ));
+                return Err(InterpreterError::Sandboxed(OS_CALLS_DENIED.into()));
             }
             RunProgress::ResolveFutures(state) => {
                 let resolver = resolver.ok_or_else(|| {
@@ -270,9 +267,28 @@ fn split_line_number(rest: &str) -> Option<(usize, &str)> {
     rest[..end].parse().ok().map(|n| (n, &rest[end..]))
 }
 
+/// Monty resolves relative paths against its own POSIX cwd, so it gets the
+/// process cwd: `os.getcwd()` is then the real one.
+fn sandbox_cwd() -> Result<String, InterpreterError> {
+    current_dir()
+        .map(|dir| to_sandbox_cwd(&dir.to_string_lossy(), cfg!(windows)))
+        .map_err(|e| InterpreterError::Runtime(format!("cannot resolve cwd: {e}")))
+}
+
+/// Canonical like monty keeps it. Windows `C:\proj` becomes `/C:/proj`,
+/// which monty accepts as an absolute path.
+fn to_sandbox_cwd(host: &str, windows: bool) -> String {
+    let posix = if windows {
+        Cow::Owned(format!("/{}", host.replace('\\', "/")))
+    } else {
+        Cow::Borrowed(host)
+    };
+    normalize_virtual_path(&posix).into_owned()
+}
+
 pub fn limits(timeout: Duration, max_memory: usize) -> ResourceLimits {
     ResourceLimits::default()
-        .max_duration(timeout)
+        .max_feed_duration(timeout)
         .max_memory(max_memory)
         .max_recursion_depth(DEFAULT_MAX_RECURSION)
 }
@@ -491,6 +507,39 @@ mod tests {
         );
         let err = run_code("fail()", &tools, None, default_limits()).unwrap_err();
         assert!(matches!(err, InterpreterError::ToolCall { .. }));
+    }
+
+    #[test]
+    fn getcwd_reports_the_process_cwd() {
+        let result = run_code(
+            "import os\nos.getcwd()",
+            &empty_tools(),
+            None,
+            default_limits(),
+        );
+        assert_eq!(result.unwrap().output, Some(json!(sandbox_cwd().unwrap())));
+    }
+
+    #[test]
+    fn os_calls_are_refused() {
+        let err = run_code(
+            "import os\nos.listdir('.')",
+            &empty_tools(),
+            None,
+            default_limits(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, InterpreterError::Sandboxed(_)), "got {err:?}");
+        assert!(err.to_string().contains(OS_CALLS_DENIED), "got {err:?}");
+    }
+
+    #[test_case("/proj", false, "/proj" ; "unix")]
+    #[test_case(r"C:\proj", true, "/C:/proj" ; "windows")]
+    #[test_case(r"C:\", true, "/C:" ; "windows_drive_root")]
+    #[test_case(r"\\server\share\proj", true, "/server/share/proj" ; "windows_unc")]
+    #[test_case(r"\\?\C:\proj", true, "/?/C:/proj" ; "windows_verbatim")]
+    fn sandbox_cwd_is_canonical(host: &str, windows: bool, expected: &str) {
+        assert_eq!(to_sandbox_cwd(host, windows), expected);
     }
 
     #[test]

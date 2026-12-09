@@ -19,7 +19,7 @@ local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning 
 -- results the model already paid for, so `gather` awaits each call in its own
 -- `try` instead. Awaiting one at a time is still concurrent: every call was made
 -- before the first await, so they all sit pending and the host dispatches them in
--- one batch. Tasks look like the obvious fix, but monty 0.0.21 fails the whole
+-- one batch. Tasks look like the obvious fix, but monty fails the whole
 -- gather on an external call error rather than raising inside the awaiting task,
 -- and a coroutine wrapper is lazy, so a call handed over that way would run alone.
 -- Only `RuntimeError` is caught, the shape a failed tool call arrives in; a

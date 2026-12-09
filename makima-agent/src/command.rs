@@ -349,7 +349,7 @@ fn parse_frontmatter<'a>(content: &'a str, path: &Path) -> (Frontmatter, &'a str
     let yaml = &rest[1..end + 1];
     let body = rest[end + 4..].trim();
 
-    let fm = serde_yaml::from_str(yaml).unwrap_or_else(|error| {
+    let fm = serde_saphyr::from_str(yaml).unwrap_or_else(|error| {
         warn!(path = %path.display(), %error, "command frontmatter ignored");
         Frontmatter::default()
     });
