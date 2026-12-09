@@ -305,7 +305,9 @@ impl AgentManagerHandle {
             drop(completion);
             for &id in &timed_out {
                 if let Ok(incarnation) = self.incarnation(id) {
-                    let _ = self.defer_incarnation_cleanup(&incarnation, false, None);
+                    if let Err(error) = self.defer_incarnation_cleanup(&incarnation, false, None) {
+                        warn!(agent_id = %id, %error, "timed-out agent could not start incarnation cleanup");
+                    }
                 }
             }
             timed_out.sort_by_key(ToString::to_string);

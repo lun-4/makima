@@ -31,6 +31,7 @@ pub(crate) mod persistence;
 pub use idle::{ActorIdleGuard, ActorSourceSnapshot};
 use makima_domain::LockExt;
 pub use persistence::{StoredTurnProgress, TurnResultStorageError};
+use tracing::warn;
 mod prepared;
 pub(crate) use prepared::ConfigPublicationGuard;
 pub use prepared::{
@@ -385,7 +386,7 @@ impl ActorInner {
         generation: u64,
     ) {
         if let Err(error) = self.journal_admission(turn_id, &ticket, input, false, generation) {
-            tracing::warn!(%error, agent_id = %self.agent_id, %turn_id, "turn admission could not be journaled");
+            warn!(%error, agent_id = %self.agent_id, %turn_id, "turn admission could not be journaled");
             if let Some(journal) = &self.journal {
                 journal.set_admission_error(self.agent_id, turn_id, error.to_string());
             }
@@ -533,7 +534,7 @@ impl ActorInner {
             state.policy_generation,
             StateChange::CompactQueued { id, instructions },
         ) {
-            tracing::warn!(%error, agent_id = %self.agent_id, "rolled back compact could not be queued again");
+            warn!(%error, agent_id = %self.agent_id, "rolled back compact could not be queued again");
         }
     }
 
@@ -587,7 +588,7 @@ impl ActorInner {
         let outcome = |saved: Result<(), String>| match saved {
             Ok(()) => CompactionOutcome::Cancelled,
             Err(error) => {
-                tracing::warn!(%error, "queued compact settlement could not be persisted");
+                warn!(%error, "queued compact settlement could not be persisted");
                 CompactionOutcome::Cancelled.unsaved(&error)
             }
         };
@@ -1752,7 +1753,7 @@ impl AgentActorHandle {
             .inner
             .record_compacts_settled(state.policy_generation, [journal_id])
         {
-            tracing::warn!(%error, agent_id = %self.inner.agent_id, operation_id, "queued compact removal could not be journaled");
+            warn!(%error, agent_id = %self.inner.agent_id, operation_id, "queued compact removal could not be journaled");
             return None;
         }
         let Some((index, _)) = deferred else {
@@ -1900,6 +1901,9 @@ impl AgentActorHandle {
                         preambles: Vec::new(),
                     },
                 )
+                .inspect_err(|error| {
+                    warn!(agent_id = %self.inner.agent_id, %turn_id, %error, "queued submission removal could not be journaled");
+                })
                 .ok()?;
         }
         let submission = state.instructions.get_mut(&turn_id)?.initial.take()?;

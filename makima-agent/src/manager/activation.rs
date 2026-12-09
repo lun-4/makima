@@ -721,7 +721,9 @@ impl AgentManagerHandle {
         abandonment: Option<ManagerError>,
     ) {
         let Some(_publication) = self.0.journal.try_publication_read() else {
-            let _ = self.defer_incarnation_cleanup(incarnation, true, abandonment);
+            if let Err(error) = self.defer_incarnation_cleanup(incarnation, true, abandonment) {
+                warn!(agent_id = %incarnation.agent_id, %error, "activation rollback could not start incarnation cleanup");
+            }
             return;
         };
         self.rollback_activation_held(incarnation, abandonment);
