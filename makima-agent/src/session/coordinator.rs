@@ -1617,6 +1617,9 @@ impl SessionReadHandle {
     pub fn session_id(&self) -> MakimaId {
         self.session_id
     }
+    pub fn model_policy(&self) -> &ModelPolicy {
+        &self.model_policy
+    }
     pub fn options(&self) -> SessionOptionsSnapshot {
         let mut snapshot = self.options.snapshot();
         let binding = self.binding.lock_unpoisoned().clone();

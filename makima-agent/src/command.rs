@@ -23,9 +23,7 @@ use makima_providers::{ImageMediaType, ImageSource, ModelId, ProviderRegistry};
 use crate::config_change::ConfigChangeError;
 use crate::headless::InteractiveControlSender;
 use crate::session::coordinator::SessionCoordinatorHandle;
-use crate::session::options::{
-    FAST_OPTION_ID, MODEL_OPTION_ID, WORKFLOW_OPTION_ID, YOLO_OPTION_ID,
-};
+use crate::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID, YOLO_OPTION_ID};
 use crate::{AgentActorHandle, AgentInput, McpPromptRef};
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
 use serde::Deserialize;
@@ -216,19 +214,7 @@ impl makima_commands::CommandHost for SessionCommandHost {
             HostRequest::Context(context) => {
                 let response = match context {
                     HostContextRequest::Models => HostContextResponse::Models(
-                        read.options()
-                            .options
-                            .iter()
-                            .find(|option| option.definition.id.as_ref() == MODEL_OPTION_ID)
-                            .map(|option| {
-                                option
-                                    .definition
-                                    .values
-                                    .iter()
-                                    .filter_map(|value| ModelId::parse(&value.value).ok())
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        self.providers.offline_ids(read.model_policy()).into(),
                     ),
                     HostContextRequest::ThemeNames => HostContextResponse::Unavailable,
                     HostContextRequest::WorkingDirectory => {
