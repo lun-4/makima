@@ -10,12 +10,11 @@
 //! `expand_references`), never touching `Lua` directly.
 
 use makima_domain::LockExt;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
-use makima_commands::{ArgumentValue, PositionalArgument};
+use makima_commands::PositionalArgument;
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{FromLua, Function, Lua, MultiValue, Result as LuaResult, Value};
 use serde::de::IgnoredAny;
@@ -24,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::{InUnloadOrder, PluginRegistry};
 use crate::api::util::command::{
-    CommandArgumentItem, CommandCompletionCallbacks, CommandHandlerMap,
+    ArgumentScalar, ArgumentValues, CommandArgumentItem, CommandCompletionCallbacks,
+    CommandHandlerMap,
 };
 use crate::api::util::convert::lua_to_json;
 use crate::api::util::lua_serde::{from_lua_data, table_expected, to_lua};
@@ -638,35 +638,6 @@ pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> 
     out
 }
 
-/// A typed argument value as Lua sees it.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ArgumentScalar<'a> {
-    Text(Cow<'a, str>),
-    Integer(i64),
-}
-
-impl<'a> From<&'a ArgumentValue> for ArgumentScalar<'a> {
-    fn from(value: &'a ArgumentValue) -> Self {
-        match value {
-            ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
-                Self::Text(Cow::Borrowed(value))
-            }
-            ArgumentValue::Integer(value) => Self::Integer(*value),
-            ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
-                Self::Text(value.to_string_lossy())
-            }
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ArgumentValues<'a> {
-    One(ArgumentScalar<'a>),
-    Many(Vec<ArgumentScalar<'a>>),
-}
-
 /// The `ctx` a command argument completion or lifecycle hook receives.
 #[derive(Serialize)]
 struct CommandArgumentCtx<'a> {
@@ -680,7 +651,7 @@ struct CommandArgumentCtx<'a> {
     argument: Option<&'a str>,
     #[serde(rename = "type")]
     kind: Option<&'a str>,
-    values: BTreeMap<&'a str, ArgumentValues<'a>>,
+    values: BTreeMap<&'a str, ArgumentValues>,
 }
 
 fn command_argument_ctx<'a>(

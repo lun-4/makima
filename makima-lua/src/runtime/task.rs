@@ -9,18 +9,18 @@ use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
-use crate::api::util::convert::json_to_lua;
+use crate::api::util::command::ArgumentValues;
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::{Deadline, ToolLive};
 use makima_agent::{AgentRef, CurrentManagedTurn, MovedBy, SharedBuf};
-use makima_commands::{ArgumentValue, CommandInvocation};
+use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::checkpoint::CheckpointPublication;
-use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
+use mlua::{Function, Lua, RegistryKey};
 use serde::Serialize;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -496,38 +496,10 @@ pub(crate) async fn run_command_scoped<F: Future>(
 pub(super) struct CommandArgs {
     args: String,
     fargs: Option<Vec<String>>,
-    values: Option<BTreeMap<String, Option<CommandValue>>>,
+    values: Option<BTreeMap<String, Option<ArgumentValues>>>,
 }
 
 into_lua_serde!(CommandArgs);
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum CommandValue {
-    One(ArgumentScalar),
-    Many(Vec<ArgumentScalar>),
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum ArgumentScalar {
-    Text(String),
-    Integer(i64),
-}
-
-impl From<&ArgumentValue> for ArgumentScalar {
-    fn from(value: &ArgumentValue) -> Self {
-        match value {
-            ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
-                Self::Text(value.as_ref().to_owned())
-            }
-            ArgumentValue::Integer(value) => Self::Integer(*value),
-            ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
-                Self::Text(value.to_string_lossy().into_owned())
-            }
-        }
-    }
-}
 
 impl CommandArgs {
     pub(super) fn new(invocation: &CommandInvocation) -> Self {
@@ -547,14 +519,14 @@ impl CommandArgs {
                     .iter()
                     .map(|argument| {
                         let value = if argument.variadic {
-                            Some(CommandValue::Many(
+                            Some(ArgumentValues::Many(
                                 argument.values.iter().map(Into::into).collect(),
                             ))
                         } else {
                             argument
                                 .values
                                 .first()
-                                .map(|value| CommandValue::One(value.into()))
+                                .map(|value| ArgumentValues::One(value.into()))
                         };
                         (argument.name.as_ref().to_owned(), value)
                     })

@@ -335,13 +335,6 @@ const TABLE_SITES: &[(&str, &str, &str)] = &[
 /// work package that converts them. Delete an entry once its scope no longer
 /// touches a `Table`; never add one. The scan fails on stale entries.
 const TABLE_SITES_TODO: &[(&str, &str, &str)] = &[
-    ),
-    (
-        "makima-lua/src/runtime/plugins.rs",
-        "LuaRuntime::compute_permission_scopes",
-        "WP4",
-    ),
-    ("makima-lua/src/runtime/worker.rs", "spawn", "WP4"),
     ("makima-lua/src/api/agent.rs", "resolve_model", "identity"),
     (
         "makima-lua/src/api/agent/handles/agent_methods.rs",
