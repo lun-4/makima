@@ -1,3 +1,4 @@
+use crate::model_id::ModelId;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use thiserror::Error;
 
@@ -64,7 +65,9 @@ impl ModelPolicy {
         self.has_allowed_models || !self.excluded.is_empty()
     }
 
-    pub fn allows(&self, spec: &str) -> bool {
-        (!self.has_allowed_models || self.allowed.is_match(spec)) && !self.excluded.is_match(spec)
+    /// Patterns are written against the `provider/model-id` text.
+    pub fn allows(&self, model: &ModelId) -> bool {
+        let text = model.to_string();
+        (!self.has_allowed_models || self.allowed.is_match(&text)) && !self.excluded.is_match(&text)
     }
 }
