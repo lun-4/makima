@@ -16,7 +16,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_domain::Timeouts;
 use makima_lua::{Bundle, PluginHost};
 use makima_providers::{
-    ContentBlock, Invocation, InvocationPurpose, Message, ModelSettings, ModelTiers,
+    ContentBlock, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
     PreparedProvider, RequestDelivery, Role,
 };
 use serde_json::{Value, json};
@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const PLUGIN: &str = "bench_provider";
-const SPEC: &str = "bench/bench-1";
+const PROVIDER: &str = "bench";
+const MODEL: &str = "bench-1";
 const HISTORY_LENGTHS: [usize; 3] = [100, 1_000, 5_000];
 /// A tool result of a few kilobytes, the size of a typical file read.
 const TOOL_OUTPUT_BYTES: usize = 4 * 1024;
@@ -63,7 +64,7 @@ fn prepared() -> (PluginHost, PreparedProvider) {
     let providers = host
         .provider_registry(Timeouts::default(), ModelTiers::default())
         .unwrap();
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     let prepared = smol::block_on(providers.prepare(model)).unwrap();
     (host, prepared)
 }

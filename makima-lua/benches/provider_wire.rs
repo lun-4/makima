@@ -14,7 +14,8 @@ use makima_agent::tools::ToolRegistry;
 use makima_domain::Timeouts;
 use makima_lua::{Bundle, PluginHost};
 use makima_providers::{
-    Invocation, InvocationPurpose, ModelSettings, ModelTiers, PreparedProvider, RequestDelivery,
+    Invocation, InvocationPurpose, ModelId, ModelSettings, ModelTiers, PreparedProvider,
+    RequestDelivery,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -44,7 +45,7 @@ fn provider_wire(c: &mut Criterion) {
     let prepared: Vec<(&str, PreparedProvider)> = [wire::OPENAI, wire::ANTHROPIC]
         .into_iter()
         .map(|id| {
-            let model = providers.model(&format!("{id}/{}", wire::MODEL)).unwrap();
+            let model = providers.model(&ModelId::new(id, wire::MODEL)).unwrap();
             (id, smol::block_on(providers.prepare(model)).unwrap())
         })
         .collect();
