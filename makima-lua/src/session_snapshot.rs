@@ -38,7 +38,7 @@ pub struct SessionSnapshot {
 }
 
 /// The `usage` of a session snapshot: `{total, models}`, models sorted by
-/// total tokens descending, then spec. Costs are what each turn billed, `None`
+/// total tokens descending, then provider and id. Costs are what each turn billed, `None`
 /// when unpriced.
 pub fn session_usage(
     total: &TokenUsage,

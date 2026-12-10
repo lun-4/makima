@@ -5212,7 +5212,7 @@ The returned table:
 
 `usage` includes subagent spend. Costs are the values recorded when each
 turn was billed and stay nil when unpriced. `models` is sorted by total
-tokens, descending, then spec. Model, mode and options are on the agent:
+tokens, descending, then provider and id. Model, mode and options are on the agent:
 `Agent:config(ctx)`; per-turn context size and list price are on the
 `TurnEnd` autocmd.
 
