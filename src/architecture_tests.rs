@@ -331,60 +331,6 @@ const TABLE_SITES: &[(&str, &str, &str)] = &[
         "module table: installs `makima.version`",
     ),
 ];
-/// TODO(#384): structured values still read or built by hand, tagged with the
-/// work package that converts them. Delete an entry once its scope no longer
-/// touches a `Table`; never add one. The scan fails on stale entries.
-const TABLE_SITES_TODO: &[(&str, &str, &str)] = &[
-    ("makima-lua/src/api/agent.rs", "resolve_model", "identity"),
-    (
-        "makima-lua/src/api/agent/handles/agent_methods.rs",
-        "agent_available_models",
-        "identity",
-    ),
-    (
-        "makima-lua/src/api/agent/handles/agent_methods.rs",
-        "agent_config",
-        "identity",
-    ),
-    (
-        "makima-lua/src/api/agent/handles/agent_methods.rs",
-        "agent_set_model",
-        "identity",
-    ),
-    (
-        "makima-lua/src/api/agent/handles/projection.rs",
-        "selection_table",
-        "identity",
-    ),
-    (
-        "makima-lua/src/api/completion.rs",
-        "collect_completion_items",
-        "identity",
-    ),
-    ("makima-lua/src/api/model.rs", "info", "identity"),
-    ("makima-lua/src/api/model.rs", "model_table", "identity"),
-    ("makima-lua/src/api/model.rs", "thinking_levels", "identity"),
-    (
-        "makima-lua/src/api/session.rs",
-        "confirm_default_thinking",
-        "identity",
-    ),
-    (
-        "makima-lua/src/api/session.rs",
-        "set_default_thinking",
-        "identity",
-    ),
-    (
-        "makima-lua/src/api/util/selection.rs",
-        "selection_from_lua",
-        "identity",
-    ),
-    (
-        "makima-lua/src/provider.rs",
-        "LuaBackend::login",
-        "identity",
-    ),
-];
 
 #[test]
 fn frontends_cannot_register_standard_commands() {
@@ -786,7 +732,7 @@ fn terminal_identifier(node: Node<'_>, text: &[u8]) -> Option<String> {
 #[test]
 fn lua_structured_values_are_serde_types() {
     let mut listed = BTreeMap::new();
-    for (path, scope, reason) in TABLE_SITES.iter().chain(TABLE_SITES_TODO) {
+    for (path, scope, reason) in TABLE_SITES {
         assert!(
             !reason.is_empty(),
             "{path} `{scope}` is listed without a reason"
@@ -842,7 +788,6 @@ fn lua_structured_values_are_serde_types() {
 fn listed_site(path: &str, scope: &str) -> Option<(&'static str, &'static str)> {
     TABLE_SITES
         .iter()
-        .chain(TABLE_SITES_TODO)
         .find(|(listed_path, listed_scope, _)| *listed_path == path && *listed_scope == scope)
         .map(|(listed_path, listed_scope, _)| (*listed_path, *listed_scope))
 }
