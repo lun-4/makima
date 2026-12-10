@@ -644,6 +644,8 @@ pub enum UiAction {
         scroll_top: u16,
     },
     Builtin(BuiltinAction),
+    /// A plugin set or withdrew this label's policy: cached labels are stale.
+    MessageLabelChanged(crate::api::ui::label::MessageLabel),
 }
 
 /// Hand an action to the UI event loop. A full or closed channel means the

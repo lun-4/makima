@@ -40,12 +40,14 @@ use crate::api::util::picker::{
 use crate::docs::{FnDoc, ParamDoc};
 pub(crate) mod blit;
 pub(crate) mod buf;
+pub(crate) mod label;
 pub(crate) mod win;
 
 use crate::runtime::{
     current_managed_turn, in_delegated_tool, pinned_target, validate_plugin_effect, with_task_bufs,
 };
 use buf::lines_to_lua;
+use label::{set_assistant_label__doc, set_thinking_label__doc};
 use win::WinHandle;
 
 const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
@@ -1177,7 +1179,7 @@ lua_table! {
         display_width, truncate_text, focused_agent, post,
         manual flash, manual action, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_content, set_root_status_content, manual set_status_hint,
-        manual set_window_title,
+        manual set_window_title, manual set_assistant_label, manual set_thinking_label,
     ]
 }
 
@@ -1255,6 +1257,19 @@ pub(crate) fn create_ui_table(
             Ok(())
         })?,
     )?;
+
+    for (name, kind) in [
+        ("set_assistant_label", label::MessageLabel::Assistant),
+        ("set_thinking_label", label::MessageLabel::Thinking),
+    ] {
+        let p = Arc::clone(&plugin);
+        t.set(
+            name,
+            lua.create_function(move |lua, func: Option<Function>| {
+                label::set_policy(lua, kind, &p, func)
+            })?,
+        )?;
+    }
 
     let p = Arc::clone(&plugin);
     t.set(

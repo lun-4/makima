@@ -1061,7 +1061,10 @@ mod tests {
             encoded.get("after_message").is_some(),
             after_message.is_some()
         );
-        assert_eq!(serde_json::from_value::<StateChange>(encoded).unwrap(), change);
+        assert_eq!(
+            serde_json::from_value::<StateChange>(encoded).unwrap(),
+            change
+        );
     }
 
     #[test_case(false, Some("keep the API notes"); "pending_with_instructions")]
