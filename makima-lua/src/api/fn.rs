@@ -13,17 +13,30 @@ use makima_config::Shell;
 use makima_domain::LockExt;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::expand_tilde;
-use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
+use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 
 use crate::api::env::resolved_shell;
 
 use crate::api::registry::release_keys;
-use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
+use crate::api::util::command::{UiAction, WinView, ui_roundtrip, ui_send};
+use crate::api::util::lua_serde::{
+    from_lua, from_lua_data, from_lua_serde, into_lua_serde, table_expected,
+};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{active_task_id, job_task_id, loading_plugin_generation, with_jobs};
 
 const READER_BUF_SIZE: usize = 8 * 1024;
+const DEFAULT_JOBWAIT_MS: u64 = 30_000;
+const DEFAULT_TOPLINE: i64 = 1;
+const JOBSTART_OPTS_TYPE: &str = "jobstart options";
+const ON_STDOUT_KEY: &str = "on_stdout";
+const ON_STDERR_KEY: &str = "on_stderr";
+const ON_EXIT_KEY: &str = "on_exit";
+const EMPTY_ARGV_ERR: &str = "jobstart: empty argv";
+const COMMAND_TYPE_ERR: &str = "jobstart: command must be string or table of strings";
+const NO_ACTIVE_TASK_ERR: &str = "jobstart: no active task; use owner = \"plugin\"";
 
 #[derive(Clone)]
 pub(crate) enum JobEvent {
@@ -83,6 +96,96 @@ impl JobCommand {
         }
     }
 }
+
+impl FromLua for JobCommand {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        match value {
+            Value::String(cmd) => Ok(Self::Shell(cmd.to_str()?.to_string())),
+            Value::Table(_) => {
+                let argv: Vec<String> = from_lua(value)?;
+                if argv.is_empty() {
+                    return Err(mlua::Error::runtime(EMPTY_ARGV_ERR));
+                }
+                Ok(Self::Argv(argv))
+            }
+            _ => Err(mlua::Error::runtime(COMMAND_TYPE_ERR)),
+        }
+    }
+}
+
+/// `owner` in `jobstart` options: how long the job may outlive its caller.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum JobLifetime {
+    #[default]
+    Task,
+    Plugin,
+}
+
+#[derive(Default, Deserialize)]
+struct JobStartFields {
+    cwd: Option<String>,
+    env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    owner: JobLifetime,
+}
+
+#[derive(Default)]
+struct JobStartOpts {
+    fields: JobStartFields,
+    on_stdout: Option<Function>,
+    on_stderr: Option<Function>,
+    on_exit: Option<Function>,
+}
+
+impl FromLua for JobStartOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(opts) = &value else {
+            return Err(table_expected(&value, JOBSTART_OPTS_TYPE));
+        };
+        Ok(Self {
+            on_stdout: opts.get(ON_STDOUT_KEY)?,
+            on_stderr: opts.get(ON_STDERR_KEY)?,
+            on_exit: opts.get(ON_EXIT_KEY)?,
+            fields: from_lua_data(value)?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct JobResult {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+}
+
+/// The transcript viewport as `winsaveview` reports it; `topline` is 1-based.
+#[derive(Serialize)]
+struct SavedView {
+    topline: i64,
+    line_count: u16,
+    height: u16,
+    auto_scroll: bool,
+}
+
+impl From<WinView> for SavedView {
+    fn from(view: WinView) -> Self {
+        Self {
+            topline: i64::from(view.scroll_top) + 1,
+            line_count: view.line_count,
+            height: view.height,
+            auto_scroll: view.auto_scroll,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoredView {
+    topline: Option<i64>,
+}
+
+from_lua_serde!(RestoredView);
+into_lua_serde!(JobResult, SavedView);
 
 impl From<&str> for JobCommand {
     fn from(s: &str) -> Self {
@@ -434,22 +537,6 @@ fn kill_job(meta: &mut JobMeta) {
     }
 }
 
-fn parse_command(cmd: Value) -> LuaResult<JobCommand> {
-    match cmd {
-        Value::String(cmd) => Ok(JobCommand::Shell(cmd.to_str()?.to_string())),
-        Value::Table(argv) => {
-            let argv: Vec<String> = argv.sequence_values().collect::<LuaResult<_>>()?;
-            if argv.is_empty() {
-                return Err(mlua::Error::runtime("jobstart: empty argv"));
-            }
-            Ok(JobCommand::Argv(argv))
-        }
-        _ => Err(mlua::Error::runtime(
-            "jobstart: command must be string or table of strings",
-        )),
-    }
-}
-
 /// Run a shell command in the background. The command runs through
 /// `bash -c` on Unix, and on Windows through whatever `agent.shell` selects
 /// (Git Bash by default). You get back a job id that you can pass to
@@ -473,56 +560,39 @@ fn parse_command(cmd: Value) -> LuaResult<JobCommand> {
 ///   on_exit = function(_, code) print("exit: " .. code) end,
 /// })
 #[lua_fn(guard = Run)]
-fn jobstart(lua: &Lua, #[ctx] plugin: Arc<str>, cmd: Value, opts: Option<Table>) -> LuaResult<u32> {
-    let cmd = parse_command(cmd)?;
-    let owner_name: Option<String> = opts
-        .as_ref()
-        .map(|opts| opts.get("owner"))
-        .transpose()?
-        .flatten();
-    let owner = match owner_name.as_deref() {
-        None | Some("task") => job_task_id(lua).map(JobOwner::Task).ok_or_else(|| {
-            mlua::Error::runtime("jobstart: no active task; use owner = \"plugin\"")
-        })?,
-        Some("plugin") => loading_plugin_generation(lua, &plugin)
+fn jobstart(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    cmd: JobCommand,
+    opts: Option<JobStartOpts>,
+) -> LuaResult<u32> {
+    let JobStartOpts {
+        fields: JobStartFields { cwd, env, owner },
+        on_stdout,
+        on_stderr,
+        on_exit,
+    } = opts.unwrap_or_default();
+    let owner = match owner {
+        JobLifetime::Task => job_task_id(lua)
+            .map(JobOwner::Task)
+            .ok_or_else(|| mlua::Error::runtime(NO_ACTIVE_TASK_ERR))?,
+        JobLifetime::Plugin => loading_plugin_generation(lua, &plugin)
             .map(|generation| JobOwner::PluginCandidate {
                 plugin: Arc::clone(&plugin),
                 generation,
             })
             .unwrap_or_else(|| JobOwner::Plugin(Arc::clone(&plugin))),
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "jobstart: unknown owner {other:?}; expected \"task\" or \"plugin\""
-            )));
-        }
     };
-
-    let (cwd, env, on_stdout, on_stderr, on_exit) = match opts {
-        Some(ref opts) => {
-            let cwd: Option<String> = opts.get("cwd").ok();
-            let env: Option<HashMap<String, String>> = opts
-                .get::<Table>("env")
-                .ok()
-                .map(|t| t.pairs::<String, String>().filter_map(Result::ok).collect());
-            let on_stdout = opts
-                .get::<Function>("on_stdout")
-                .ok()
-                .map(|f| lua.create_registry_value(f))
-                .transpose()?;
-            let on_stderr = opts
-                .get::<Function>("on_stderr")
-                .ok()
-                .map(|f| lua.create_registry_value(f))
-                .transpose()?;
-            let on_exit = opts
-                .get::<Function>("on_exit")
-                .ok()
-                .map(|f| lua.create_registry_value(f))
-                .transpose()?;
-            (cwd, env, on_stdout, on_stderr, on_exit)
-        }
-        None => (None, None, None, None, None),
+    let register = |callback: Option<Function>| {
+        callback
+            .map(|callback| lua.create_registry_value(callback))
+            .transpose()
     };
+    let (on_stdout, on_stderr, on_exit) = (
+        register(on_stdout)?,
+        register(on_stderr)?,
+        register(on_exit)?,
+    );
 
     let shell = resolved_shell(lua);
     with_jobs(lua, |store| {
@@ -568,12 +638,12 @@ async fn jobwait(
     #[ctx] plugin: Arc<str>,
     job_id: u32,
     timeout_ms: Option<u64>,
-) -> LuaResult<Value> {
+) -> LuaResult<Option<JobResult>> {
     let task_id = active_task_id(&lua);
     let receiver = with_jobs(&lua, |store| store.take_receiver(job_id, task_id, &plugin))
         .ok_or_else(|| mlua::Error::runtime("unknown job id or already waited"))?;
 
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_JOBWAIT_MS));
     let deadline = smol::Timer::after(timeout);
     futures_lite::pin!(deadline);
 
@@ -589,7 +659,7 @@ async fn jobwait(
             .await;
 
         let Some(event) = event else {
-            return Ok(mlua::Value::Nil);
+            return Ok(None);
         };
         deliver_job_event(&lua, job_id, &event)?;
         match event {
@@ -599,11 +669,11 @@ async fn jobwait(
         }
     };
 
-    let result = lua.create_table()?;
-    result.set("stdout", stdout_lines.join("\n"))?;
-    result.set("stderr", stderr_lines.join("\n"))?;
-    result.set("exit_code", exit_code)?;
-    Ok(mlua::Value::Table(result))
+    Ok(Some(JobResult {
+        stdout: stdout_lines.join("\n"),
+        stderr: stderr_lines.join("\n"),
+        exit_code,
+    }))
 }
 
 /// Fire the job's Lua callback for {event} (if any) and mark the job
@@ -677,17 +747,12 @@ fn is_executable(path: &Path) -> bool {
 /// makima.fn.winrestview({ topline = view.topline + 1 })
 #[lua_fn]
 async fn winsaveview(
-    lua: Lua,
+    _lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-) -> LuaResult<Pair<Table>> {
+) -> LuaResult<Pair<SavedView>> {
     let view =
         try_pair!(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::WinSaveView { reply_tx }).await);
-    let t = lua.create_table()?;
-    t.set("topline", i64::from(view.scroll_top) + 1)?;
-    t.set("line_count", view.line_count)?;
-    t.set("height", view.height)?;
-    t.set("auto_scroll", view.auto_scroll)?;
-    Ok((Some(t), None))
+    Ok((Some(view.into()), None))
 }
 
 /// Scroll the focused chat transcript so that the `topline` field of
@@ -706,9 +771,9 @@ async fn winsaveview(
 fn winrestview(
     _lua: &Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-    view: Table,
+    view: RestoredView,
 ) -> LuaResult<Pair<bool>> {
-    let topline = view.get::<Option<i64>>("topline")?.unwrap_or(1);
+    let topline = view.topline.unwrap_or(DEFAULT_TOPLINE);
     let scroll_top = topline.saturating_sub(1).clamp(0, u16::MAX as i64) as u16;
     try_pair!(ui_send(tx.as_ref(), UiAction::WinRestView { scroll_top }));
     Ok((Some(true), None))
@@ -737,7 +802,8 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::util::command::{NO_UI_ERR, WinView};
+    use crate::api::util::command::NO_UI_ERR;
+    use mlua::Table;
 
     use crate::test_support::{HANG_GUARD, poll_until};
 

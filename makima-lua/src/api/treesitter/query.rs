@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Lua, MultiValue, Value as LuaValue};
 use regex::Regex;
+use serde::Serialize;
 use tree_sitter::{Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
+use crate::api::util::lua_serde::to_lua;
 use crate::docs::{FnDoc, ParamDoc};
 use crate::language::Language;
 
@@ -80,6 +82,10 @@ pub(crate) struct LuaQuery {
     pub(crate) inner: Arc<Query>,
 }
 
+/// `Query.info`; Neovim's `captures` and `patterns` are not reported yet.
+#[derive(Serialize)]
+struct QueryInfo {}
+
 fn query_fields<F: mlua::UserDataFields<LuaQuery>>(fields: &mut F) {
     fields.add_field_method_get("captures", |lua, this| {
         let tbl = lua.create_table()?;
@@ -89,7 +95,7 @@ fn query_fields<F: mlua::UserDataFields<LuaQuery>>(fields: &mut F) {
         Ok(tbl)
     });
 
-    fields.add_field_method_get("info", |lua, _| lua.create_table());
+    fields.add_field_method_get("info", |lua, _| to_lua(lua, &QueryInfo {}));
 }
 
 fn query_methods<M: mlua::UserDataMethods<LuaQuery>>(methods: &mut M) {
