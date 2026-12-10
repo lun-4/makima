@@ -53,10 +53,8 @@ async fn check(latest: LatestVersion, url: &str) {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    #[cfg(unix)]
     use std::thread;
 
-    #[cfg(unix)]
     use makima_lua::test_support::refused_addr;
     use test_case::test_case;
 
