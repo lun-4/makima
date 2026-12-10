@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::BUNDLE;
 use crossterm::event::{KeyCode, KeyModifiers};
 use makima_agent::agent::tool_dispatch;
 use makima_agent::context::RootContext;
@@ -74,7 +75,7 @@ fn fresh_registry() -> Arc<ToolRegistry> {
 
 fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_builtins(config).unwrap();
     (reg, host)
 }
@@ -267,7 +268,7 @@ fn configured_shell_is_used_when_builtins_load(
     complex: &str,
 ) {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             format!("makima.setup({{ agent = {{ shell = '{setting}' }} }})"),
@@ -437,7 +438,7 @@ fn exec_tool_with_perms(
     input: serde_json::Value,
 ) -> Result<String, String> {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source_with_permissions("perm_test", src, perms)
         .unwrap();
     exec_tool(&reg, tool, input)

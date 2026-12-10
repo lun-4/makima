@@ -33,8 +33,10 @@ use common::spawn_watchdog;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use makima_agent::tools::ToolRegistry;
 use makima_config::PluginsConfig;
-use makima_lua::PluginHost;
+use makima_lua::{Bundle, PluginHost};
 use mlua::{Compiler, Function, Lua, MultiValue, Table};
+
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const W: u16 = 200;
 const H: u16 = 79;
@@ -231,7 +233,7 @@ fn pull_roundtrip(c: &mut Criterion) {
             serde_json::Value::String(name.to_string()),
         );
         opts.insert("splashes".to_string(), plugin_opts);
-        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_builtins(&PluginsConfig {
             enabled: true,
             names: vec!["splashes_default".to_string(), "splashes".to_string()],

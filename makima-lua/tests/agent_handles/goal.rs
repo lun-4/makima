@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 fn goal_fixture() -> (
     PluginHost,
@@ -36,7 +37,7 @@ fn goal_fixture_with(
         include_str!("../../../plugins/goal/goal_reducer.lua"),
         include_str!("../../../plugins/goal/init.lua")
     );
-    let host = PluginHost::new(registry.clone()).unwrap();
+    let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
     host.load_source("goal", &source).unwrap();
     if compaction.is_some() {
         host.load_source(

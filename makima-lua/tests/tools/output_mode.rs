@@ -1,6 +1,7 @@
 //! Nested calls receive complete tool text; the model and its batch children
 //! keep the presentation limits.
 
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::agent::tool_dispatch;
@@ -93,7 +94,7 @@ makima.api.register_tool({{
 
 fn host() -> (Arc<ToolRegistry>, PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     host.load_source("read", READ_SRC).unwrap();
     host.load_source("batch", BATCH_SRC).unwrap();
     host.load_source("glob", GLOB_SRC).unwrap();

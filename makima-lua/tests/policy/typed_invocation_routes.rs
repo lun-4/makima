@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,7 +73,7 @@ fn setup() -> (
     makima_commands::TargetHandle,
     flume::Receiver<UiAction>,
 ) {
-    let host = PluginHost::new(Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
     host.load_source("typed_routes", COMMAND_PLUGIN).unwrap();
     let registry = host.command_registry();
     let target = registry.bind_target(
@@ -148,7 +149,7 @@ fn assert_registry_rejects(raw_args: &str) {
 
 #[test]
 fn queued_execute_command_rejects_retired_generation_before_worker_consumes_it() {
-    let host = PluginHost::new(Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
     host.load_source("generation", GENERATION_A_PLUGIN).unwrap();
     let registry = host.command_registry();
     let target = registry.bind_target(
@@ -191,7 +192,7 @@ fn queued_execute_command_rejects_retired_generation_before_worker_consumes_it()
 
 #[test]
 fn callbacks_none_lifecycle_rejects_retired_generation() {
-    let host = PluginHost::new(Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
     host.load_source(
         "lifecycle_generation",
         r#"

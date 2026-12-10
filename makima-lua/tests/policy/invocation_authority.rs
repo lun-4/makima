@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
@@ -17,7 +18,7 @@ const PUBLISHED: &str = "/invocation_published";
 const READY: &str = "invocation parked";
 
 fn host(registry: Arc<ToolRegistry>) -> PluginHost {
-    spawn_host(registry, Arc::new(InMemoryFs::new()), None, None)
+    spawn_host(BUNDLE, registry, Arc::new(InMemoryFs::new()), None, None)
 }
 
 #[test_case(true; "accepted_reload_revokes_effects")]

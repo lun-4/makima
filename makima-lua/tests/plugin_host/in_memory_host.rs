@@ -3,6 +3,7 @@
 //! assertions prove the whole host ran disk-free: nothing may create that
 //! path on the real filesystem.
 
+use crate::support::BUNDLE;
 use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ fn memory_write_read_roundtrip_stays_in_memory() {
         "precondition: TEST_STATE_DIR must not exist on disk"
     );
 
-    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["memory"]);
+    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["memory"]);
     let reg = guard.host().registry();
 
     let wrote = exec(
@@ -99,7 +100,8 @@ fn splash_host_boots_disk_free() {
         "precondition: TEST_STATE_DIR must not exist on disk"
     );
 
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let frame = handle.wait_for_splash_frame(None);
     assert!(!frame.is_empty(), "rows must be non-empty");
 
@@ -213,6 +215,7 @@ fn splash_picker_repairs_unknown_selection() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_STALE.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -233,6 +236,7 @@ fn splash_picker_repairs_malformed_selection() {
     // Non-UTF8: the load-time read throws and must be treated as invalid.
     fs.seed(&selection_path(), SELECTION_INVALID.to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -251,6 +255,7 @@ fn splash_picker_default_runs_chain_below() {
     // chain, or the frame would show the starfield instead.
     let fs = Arc::new(InMemoryFs::new());
     let (handle, _guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         fs,
         Some(WRAPPER_SOURCE),
@@ -268,6 +273,7 @@ fn splash_picker_renders_user_contribution() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_STALE.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         Some(CONTRIBUTION_SOURCE),
@@ -288,6 +294,7 @@ fn splash_picker_renders_user_contribution() {
 fn splash_picker_command_persists_selection() {
     let fs = Arc::new(InMemoryFs::new());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -319,6 +326,7 @@ fn splash_picker_accept_survives_late_highlight() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_MATRIX_JSON.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         Some(CONTRIBUTION_SOURCE),
@@ -359,6 +367,7 @@ fn splash_picker_command_switches_to_default() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_MATRIX_JSON.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -403,6 +412,7 @@ makima.store.register("splash", "vortex", {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_STALE.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         fs,
         Some(SOURCE),
@@ -436,8 +446,12 @@ makima.store.register("splash", "matrix", {
 "##;
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_MATRIX_JSON.as_bytes().to_vec());
-    let (handle, guard) =
-        makima_lua::test_support::spawn_host_with_fs_for_tests(&["splashes"], fs, Some(SOURCE));
+    let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
+        &["splashes"],
+        fs,
+        Some(SOURCE),
+    );
     handle.wait_for_splash_frame(Some(SELECTION_MATRIX));
     let switched = run_command(&guard.host().command_registry(), "/splash default", 0, None);
     assert_eq!(switched.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
@@ -503,6 +517,7 @@ fn splash_picker_rollback_serves_reloaded_contribution() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_STALE.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         Some(CONTRIBUTION_SOURCE),
@@ -559,6 +574,7 @@ makima.store.register("splash", "late", {
 fn splash_picker_sees_contribution_loaded_after_picker() {
     let fs = Arc::new(InMemoryFs::new());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         fs,
         None,
@@ -584,6 +600,7 @@ fn splash_picker_re_resolves_after_contribution_unloads() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_STALE.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         Some(CONTRIBUTION_SOURCE),
@@ -624,6 +641,7 @@ fn splash_opts(
 fn splash_picker_startup_option_selects_load_time_contribution() {
     let fs = Arc::new(InMemoryFs::new());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_and_opts_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         Some(CONTRIBUTION_SOURCE),
@@ -643,6 +661,7 @@ fn splash_picker_startup_option_selects_load_time_contribution() {
 fn splash_picker_startup_option_typo_keeps_fallback() {
     let fs = Arc::new(InMemoryFs::new());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_and_opts_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -661,6 +680,7 @@ fn splash_picker_startup_option_typo_keeps_fallback() {
 fn splash_picker_splash_select_commits_and_persists() {
     let fs = Arc::new(InMemoryFs::new());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -681,6 +701,7 @@ fn splash_picker_splash_select_transient_keeps_file() {
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(&selection_path(), SELECTION_MATRIX_JSON.as_bytes().to_vec());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -713,6 +734,7 @@ fn splash_picker_splash_select_transient_keeps_file() {
 fn splash_picker_splash_select_rejects_bad_data() {
     let fs = Arc::new(InMemoryFs::new());
     let (handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &["splashes", "splashes_default"],
         Arc::clone(&fs),
         None,
@@ -798,7 +820,7 @@ fn wait_for_ticks(guard: &makima_lua::test_support::PluginHostGuard, rel: &str, 
 fn timer_fires_repeatedly_until_deleted() {
     let fs = Arc::new(InMemoryFs::new());
     let (_handle, guard) =
-        makima_lua::test_support::spawn_host_with_fs_for_tests(&[], Arc::clone(&fs), None);
+        makima_lua::test_support::spawn_host_with_fs_for_tests(BUNDLE, &[], Arc::clone(&fs), None);
 
     guard
         .host()
@@ -820,7 +842,7 @@ fn timer_fires_repeatedly_until_deleted() {
 fn timer_unload_drops_schedules() {
     let fs = Arc::new(InMemoryFs::new());
     let (_handle, guard) =
-        makima_lua::test_support::spawn_host_with_fs_for_tests(&[], Arc::clone(&fs), None);
+        makima_lua::test_support::spawn_host_with_fs_for_tests(BUNDLE, &[], Arc::clone(&fs), None);
 
     guard
         .host()
@@ -845,6 +867,7 @@ fn timer_unload_drops_schedules() {
 fn timer_registered_from_config_does_not_block_boot() {
     let fs = Arc::new(InMemoryFs::new());
     let (_handle, guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
         &[],
         Arc::clone(&fs),
         Some(TIMER_CONFIG_SOURCE),
@@ -885,7 +908,7 @@ fn wait_for_hint(reader: &makima_lua::HintReader, want: bool) -> Option<String> 
 #[test]
 fn splash_fps_overlay_toggles_through_store_and_readout() {
     let (handle, guard) =
-        makima_lua::test_support::spawn_host_for_tests(&["perf", "splashes_default"]);
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["perf", "splashes_default"]);
     let hints = guard.host().hint_reader();
     assert_eq!(hint_text(&hints), None, "overlay starts off");
 

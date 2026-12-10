@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use makima_agent::{ModeId, tools::ToolRegistry};
 use makima_lua::{PluginHost, test_support::run_command};
 use std::{path::Path, sync::Arc};
@@ -77,7 +78,7 @@ fn directive_preserves_planning_workflow() {
 
 #[test]
 fn plan_mode_inherits_tools_and_keeps_write_restriction() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(MODE_OVERRIDE_PLUGIN, MODE_OVERRIDE_SRC)
         .unwrap();
     let mode = host.mode_registry().get(&ModeId::Plan).unwrap();
@@ -162,7 +163,7 @@ fn plan_spec_is_single_shared_source() {
 #[test_case("/plan" ; "plan")]
 #[test_case("/build" ; "build")]
 fn mode_command_failure_reaches_the_caller(command: &str) {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(MODE_OVERRIDE_PLUGIN, MODE_OVERRIDE_SRC)
         .unwrap();
     let result = run_command(&host.command_registry(), command, 0, None)

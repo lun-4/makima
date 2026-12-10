@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
 use makima_providers::PreparedProvider;
@@ -66,6 +67,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
     const USER_TEXT: &str = "prioritize this first";
     let (requests_tx, requests) = flume::unbounded();
     let mut host = PluginHost::with_command_registry(
+        BUNDLE,
         Arc::new(ToolRegistry::new()),
         makima_commands::CommandRegistry::new(),
         false,

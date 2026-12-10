@@ -25,9 +25,9 @@ use makima_agent::{TurnCancellationReason, TurnOutcome};
 use makima_commands::TargetCapabilities;
 use makima_config::ToolKey;
 use makima_domain::{Effort, StoredThinking};
-use makima_lua::PluginHost;
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
+use makima_lua::{Bundle, PluginHost};
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
@@ -64,6 +64,8 @@ pub(super) struct TestOverrides {
     pub(super) graph: Option<headless::InteractiveHandle>,
     pub(super) _storage: Option<tempfile::TempDir>,
 }
+
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const QUESTION_TOOL: &str = "acp_ask_probe";
 const SEEDED_QUESTION: &str = "question before compaction";
@@ -372,6 +374,7 @@ async fn managed_test_session(
     let registry = Arc::clone(makima_agent::tools::ToolRegistry::global());
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
+        BUNDLE,
         registry,
         Default::default(),
         true,
@@ -2402,7 +2405,8 @@ fn acp_rejected_plugin_option_does_not_mutate_or_checkpoint() {
     smol::block_on(old.close()).unwrap();
 
     let host =
-        makima_lua::PluginHost::new(Arc::new(makima_agent::tools::ToolRegistry::new())).unwrap();
+        makima_lua::PluginHost::new(BUNDLE, Arc::new(makima_agent::tools::ToolRegistry::new()))
+            .unwrap();
     host.load_source("choice", SOURCE).unwrap();
     let lua = host.event_handle();
     let checkpoints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2591,8 +2595,9 @@ fn closing_a_session_releases_its_orchestration() {
     configure_test_paths();
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
-        let host = makima_lua::PluginHost::new(Arc::new(makima_agent::tools::ToolRegistry::new()))
-            .unwrap();
+        let host =
+            makima_lua::PluginHost::new(BUNDLE, Arc::new(makima_agent::tools::ToolRegistry::new()))
+                .unwrap();
         let mut params = test_params(test_model(SPAWN_TEST_SPEC), cwd.path().to_path_buf());
         params.lua_event_handle = host.event_handle();
         let (out_tx, _out_rx) = flume::unbounded();
@@ -3250,6 +3255,7 @@ fn child_authentication_failure_does_not_fail_parent_prompt() {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let host = PluginHost::with_jit(
+            BUNDLE,
             Arc::clone(ToolRegistry::global()),
             true,
             HostUi::Sink(Box::new(HeadlessUi)),
@@ -3917,7 +3923,7 @@ fn cancelled_operation_drops_queued_ask(permission: bool) {
 fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source(
             QUESTION_TOOL,
             &format!(

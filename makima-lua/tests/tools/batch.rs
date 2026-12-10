@@ -1,6 +1,7 @@
 //! Tests the batch plugin's policy end-to-end: real plugin source, real
 //! `makima.async.gather`, with tool dispatch replaced by a scriptable Lua stub.
 
+use crate::support::BUNDLE;
 use makima_lua::test_support::{EventHandleTestExt, wait_for_buf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -166,7 +167,7 @@ fn load_batch_host() -> (Arc<ToolRegistry>, PluginHost) {
 /// test can give a child its own header/restore behaviour.
 fn load_batch_host_with(child_src: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
         .replace("@BOOM_ERR@", BOOM_ERR)
         .replace("@CHILD_USAGE@", CHILD_USAGE)
@@ -1043,7 +1044,7 @@ fn header_click_toggles_all_children() {
 #[test]
 fn edit_child_body_renders_diff_not_summary() {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let lines = restore_snapshot_lines(
         &host,
         json!({ "tool_calls": [{ "tool": "edit", "parameters": {
@@ -1211,7 +1212,7 @@ fn hl_child_src(tool: &str) -> String {
 
 fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("live_batch", &format!("{child_src}\n{BATCH_PLUGIN_SRC}"))
         .unwrap();
     let (_state, snapshots) = exec_batch_live(

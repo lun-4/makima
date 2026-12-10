@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::BUNDLE;
 
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
@@ -148,6 +149,7 @@ fn source(version: u32, migrate: &str) -> String {
 fn state_fixture_copies_cas_tombstones_and_failed_reload() {
     let registry = Arc::new(ToolRegistry::new());
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,
@@ -205,6 +207,7 @@ fn state_fixture_copies_cas_tombstones_and_failed_reload() {
 fn state_fixture_migrates_once_and_preserves_failed_and_newer_values() {
     let registry = Arc::new(ToolRegistry::new());
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,
@@ -291,6 +294,7 @@ fn trusted_dormant_state_and_nonveto_install_notifications() {
 
     let registry = Arc::new(ToolRegistry::new());
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,
@@ -389,6 +393,7 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
 
     let registry = Arc::new(ToolRegistry::new());
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,
@@ -560,6 +565,7 @@ fn retained_fixture() -> (PluginHost, ToolContext, CancelTrigger, AgentRef, Agen
     use makima_agent::AgentMetadata;
     let registry = Arc::new(ToolRegistry::new());
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,
@@ -874,6 +880,7 @@ fn compaction_fences_old_context_but_new_invocation_captures_current_epoch() {
         )
         .unwrap();
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,
@@ -940,6 +947,7 @@ fn resume_callback_keeps_replayed_revision_and_host_notices_keep_commit_order() 
 
     let registry = Arc::new(ToolRegistry::new());
     let host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         Arc::new(InMemoryFs::new()),
         None,

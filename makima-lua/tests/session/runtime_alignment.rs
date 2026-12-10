@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
@@ -298,7 +299,7 @@ impl Fixture {
 
     fn with_context(max_turns: Option<u32>, cwd: Option<&Path>) -> Self {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source_with_opts(
             "runtime_alignment",
             &format!(

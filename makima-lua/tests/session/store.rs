@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
@@ -6,7 +7,7 @@ use makima_lua::PluginHost;
 const COLLISION: &str = "store entry 'renderers.main' is already registered by plugin 'first'";
 
 fn host() -> PluginHost {
-    PluginHost::new(Arc::new(ToolRegistry::new())).unwrap()
+    PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap()
 }
 
 #[test]

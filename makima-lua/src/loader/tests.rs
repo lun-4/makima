@@ -1,6 +1,7 @@
 use super::*;
 use crate::api::agent::create_agent_table;
 use crate::api::util::ctx::LuaCtx;
+use crate::bundle::BUNDLE;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
 use crate::runtime::bind_plugin_owner;
 use crate::test_support::{PluginHostTestExt, run_command};
@@ -269,7 +270,7 @@ fn test_coordinator_with_checkpoint(
 #[test]
 fn with_jit_off_loads_builtins_and_registers_tools() {
     let reg = Arc::new(ToolRegistry::new());
-    let mut host = PluginHost::with_jit(Arc::clone(&reg), false, HostUi::Frontend).unwrap();
+    let mut host = PluginHost::with_jit(BUNDLE, Arc::clone(&reg), false, HostUi::Frontend).unwrap();
     host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
         .unwrap();
     assert!(reg.has("glob"));
@@ -299,7 +300,7 @@ fn global_and_project_init_session_options_coexist_with_stable_owners() {
         "#;
 
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.send_run_init_lua_as(
             GLOBAL_SOURCE.to_owned(),
             "global/init.lua".to_owned(),
@@ -368,7 +369,7 @@ fn session_option_load_reload_failure_and_unload_are_transactional() {
             })
         "#;
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_source("choice", SOURCE).unwrap();
         let coordinator = test_coordinator(host.event_handle().session_option_catalog());
         coordinator.set_option("choice.value", "b").await.unwrap();
@@ -476,7 +477,7 @@ fn tool_conflict_preserves_plugin_catalog_and_commands() {
         "#;
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("choice", ORIGINAL).unwrap();
         host.load_source(
             "other",
@@ -608,7 +609,7 @@ fn agent_set_option_keeps_invocation_publication_owner(
     detach_origin: bool,
 ) {
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_source(OPTION_OWNER, "").unwrap();
         let handle = host.event_handle();
         let (coordinator, writer, entered, release) =
@@ -765,7 +766,7 @@ fn agent_set_option_keeps_invocation_publication_owner(
 #[test_case(true; "drop_after_claim")]
 fn dropped_event_handle_option_request_preserves_publication_order(claim_first: bool) {
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         let handle = host.event_handle();
         let (coordinator, writer, entered, release) =
             staged_option_coordinator(handle.session_option_catalog(), claim_first);
@@ -828,7 +829,7 @@ fn event_handle_validates_and_commits_session_option() {
         "#;
 
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_source("choice", SOURCE).unwrap();
         let handle = host.event_handle();
         let coordinator = test_coordinator(handle.session_option_catalog());
@@ -882,7 +883,7 @@ fn unload_failure_clears_generic_state_and_can_retry_session_options(fail_load: 
         "#;
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         let fail = Arc::new(AtomicBool::new(fail_load));
         let (saved, receipts) = flume::unbounded();
         let checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>> = {
@@ -972,8 +973,8 @@ fn independent_plugin_hosts_do_not_share_session_option_catalogs() {
             })
         "#;
     smol::block_on(async {
-        let first_host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let second_host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let first_host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        let second_host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         first_host.load_source("choice", FIRST).unwrap();
         second_host.load_source("choice", SECOND).unwrap();
 
@@ -1008,13 +1009,8 @@ fn independent_plugin_hosts_do_not_share_session_option_catalogs() {
 #[test]
 fn bash_auto_mode_persisted_value_wins_over_plugin_default() {
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        let source = BUNDLED_PLUGINS
-            .iter()
-            .find(|plugin| plugin.name == "bash")
-            .and_then(|plugin| plugin.dir.get_file("init.lua"))
-            .and_then(|file| file.contents_utf8())
-            .unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        let source = BUNDLE.file("bash", PLUGIN_INIT).unwrap();
         let mut opts = serde_json::Map::new();
         opts.insert("auto_mode".to_string(), serde_json::json!(true));
         host.load_source_with_opts("bash", source, opts).unwrap();
@@ -1038,7 +1034,7 @@ fn bash_auto_mode_persisted_value_wins_over_plugin_default() {
 
 #[test]
 fn begin_shutdown_rejects_later_loads_and_is_idempotent() {
-    let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.begin_shutdown();
     assert!(host.load_source("late", "return {}").is_err());
     host.begin_shutdown();
@@ -1053,7 +1049,7 @@ fn begin_shutdown_rejects_later_loads_and_is_idempotent() {
 /// back to defaults right away.
 #[test]
 fn live_event_handle_does_not_hang_after_begin_shutdown() {
-    let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "hinted",
         r#"makima.api.register_prompt_hint({ slot = "tool_usage", content = "live" })"#,
@@ -1076,7 +1072,7 @@ fn live_event_handle_does_not_hang_after_begin_shutdown() {
 /// Load `src` as one plugin, collect resolved slots.
 /// Panics on failure; use `load_err` to inspect errors.
 fn slots_from(plugin: &str, src: &str) -> (PluginHost, ResolvedSlots) {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(plugin, src).unwrap();
     let slots = host.event_handle().collect_prompt_slots();
     (host, slots)
@@ -1094,7 +1090,7 @@ fn contents(slots: &ResolvedSlots, prompt: PromptId, slot: Slot) -> Vec<&str> {
 #[test_case("/goal")]
 fn builtin_registers_command(command: &str) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let snap = command_snapshot(&host);
     let found = snap
         .commands()
@@ -1113,7 +1109,7 @@ fn builtin_registers_command(command: &str) {
 #[test]
 fn plugin_replacement_changes_tool_binding() {
     let registry = Arc::new(ToolRegistry::new());
-    let mut host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     let names = [
         "read",
         "glob",
@@ -1153,7 +1149,7 @@ fn plugin_replacement_changes_tool_binding() {
 #[test]
 fn usage_builtin_registers_command() {
     let reg = Arc::new(ToolRegistry::new());
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_builtins(&PluginsConfig {
         enabled: true,
         names: vec!["usage".into()],
@@ -1281,7 +1277,7 @@ fn splash_pull_wakes_unknown_when_transport_closes() {
 #[test]
 fn multiple_plugins_register_independent_commands() {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         "plugin_a",
         r#"
@@ -1320,7 +1316,7 @@ fn multiple_plugins_register_independent_commands() {
 
 #[test]
 fn register_command_adds_missing_leading_slash() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "noslash",
         r#"
@@ -1343,7 +1339,7 @@ fn register_command_adds_missing_leading_slash() {
 fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_it() {
     use crate::{ProviderUsageSnapshot, UiAction};
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "usage_observer",
         r#"
@@ -1406,7 +1402,7 @@ fn provider_usage_publication_updates_mirror_before_callback_and_unload_cleans_i
 /// the layers in isolation.
 #[test]
 fn keybind_callback_runs_end_to_end() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "kb",
         r#"
@@ -1456,7 +1452,7 @@ fn slots_prompts_and_status_hints_replace_transactionally() {
             error("reject candidate")
         "#;
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("transaction", OLD).unwrap();
     assert!(host.load_source("transaction", FAILED).is_err());
 
@@ -1485,7 +1481,7 @@ fn keymap_deletion_is_transactional_across_owners() {
             error("reject deletion")
         "#;
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("sessions", BINDING).unwrap();
     assert_eq!(
         host.keymap_reader().load().entries[0].plugin.as_ref(),
@@ -1533,7 +1529,7 @@ fn command_and_keymap_replacement_is_transactional() {
             error("reject candidate")
         "#;
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("transaction", OLD).unwrap();
     assert!(host.load_source("transaction", FAILED).is_err());
 
@@ -1591,7 +1587,7 @@ fn autocmd_failed_replacement_keeps_old_listener() {
             error("reject replacement")
         "#;
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("replacement", OLD).unwrap();
     assert!(host.load_source("replacement", FAILED).is_err());
     host.event_handle()
@@ -1634,7 +1630,7 @@ fn autocmd_successful_replacement_omits_old_listener_and_keeps_others() {
             end })
         "#;
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("retained", LISTENER).unwrap();
     host.load_source("replacement", OLD).unwrap();
     host.load_source("replacement", "return true").unwrap();
@@ -1657,7 +1653,7 @@ fn autocmd_successful_replacement_omits_old_listener_and_keeps_others() {
 
 #[test]
 fn timer_failed_load_never_fires_candidate_callback() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     assert!(
         host.load_source(
             "timer_replacement",
@@ -1686,7 +1682,7 @@ fn timer_failed_load_never_fires_candidate_callback() {
 
 #[test]
 fn committed_timer_keeps_id_and_successful_omission_stops_it() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "timer_replacement",
         r#"
@@ -1740,7 +1736,7 @@ fn committed_timer_keeps_id_and_successful_omission_stops_it() {
         r#"{ id = "late.value", name = "Late", description = "Late", category = "mode", values = {{ value = "a", name = "A" }}, initial_value = "a" }"#
     )]
 fn load_only_registration_apis_reject_runtime_calls(api: &str, spec: &str) {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "late",
         &format!(
@@ -1801,7 +1797,7 @@ fn complete_plugin_replacement_is_transactional() {
         "#;
 
     smol::block_on(async {
-        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_source("transaction", OLD).unwrap();
         assert!(host.load_source("transaction", FAILED).is_err());
 
@@ -1909,7 +1905,7 @@ fn complete_plugin_replacement_is_transactional() {
 
 #[test]
 fn options_and_completion_replacement_is_transactional() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "transaction",
         r#"
@@ -1973,7 +1969,7 @@ fn load_init_files_or_skip_respects_flag() {
     )
     .unwrap();
 
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let mut warnings = Vec::new();
     let project_config = ProjectConfig::for_project(dir.path());
 
@@ -2032,7 +2028,7 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
     const PLUGIN: &str = "observed";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let source = |value: &str, extra: &str| {
         format!(
             r#"
@@ -2102,7 +2098,7 @@ fn prompt_observation_identity_survives_missing_results_and_reload(missing: &str
 #[test]
 fn prompt_observations_preserve_registration_order_and_evaluate_callback_once() {
     const PLUGIN: &str = "ordered";
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let source = |reverse: bool| {
         format!(
             r#"
@@ -2172,7 +2168,7 @@ fn prompt_first_missing_then_successful_is_recorded_and_survives_restore() {
     const PLUGIN: &str = "first_prompt";
     const CONTENT: &str = "first successful prompt contribution";
     const CHANGED: &str = "later unaccepted prompt contribution";
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root(Vec::new(), None, Box::new(MockBackend::STRICT)))
         .unwrap();
@@ -2300,7 +2296,7 @@ fn default_hint_skips_prompts_lacking_the_slot() {
 /// Targeting a prompt that does not have the slot quietly drops the hint.
 #[test]
 fn register_prompt_hint_rejects_incompatible_slot_prompt() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source(
         "drop",
         r#"
@@ -2341,7 +2337,7 @@ fn prompt_list_targets_each_listed_prompt() {
 
 #[test]
 fn multiple_plugins_sorted_by_plugin_name() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     for plugin in ["zzz", "aaa"] {
         host.load_source(
             plugin,
@@ -2364,7 +2360,7 @@ fn multiple_plugins_sorted_by_plugin_name() {
 /// One plugin can register several hints; unloading it clears all of them.
 #[test]
 fn unload_clears_all_hints_from_plugin() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
             "multi",
             r#"
@@ -2401,7 +2397,7 @@ fn unload_clears_all_hints_from_plugin() {
 #[test_case(r#"{ slot = "tool_usage", content = "x", name = "" }"# ; "empty_name")]
 #[test_case(r#"{ slot = "tool_usage", content = "x", name = 42 }"# ; "name_wrong_type")]
 fn invalid_hint_spec_is_rejected(spec: &str) {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let src = format!("makima.api.register_prompt_hint({spec})");
     assert!(host.load_source("bad", &src).is_err());
 }
@@ -2410,7 +2406,7 @@ fn invalid_hint_spec_is_rejected(spec: &str) {
 #[test_case(r#"name = "rule", "#, []; "duplicate_explicit_names_are_rejected")]
 fn aggregate_hint_registrations<const N: usize>(name: &str, expected: [&str; N]) {
     const DUPLICATE: &str = "duplicate prompt hint name";
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let source = format!(
         r#"
             makima.api.register_prompt_hint({{ {name} slot = "tool_usage", prompt = "system", content = "first" }})
@@ -2491,7 +2487,7 @@ fn tone_slot_lands_on_system_only() {
 
 #[test]
 fn singleton_last_wins_across_plugins() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "aaa",
         r#"makima.api.set_prompt({ slot = "identity", content = "AAA" })"#,
@@ -2510,7 +2506,7 @@ fn singleton_last_wins_across_plugins() {
 
 #[test]
 fn content_required() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source("bad", r#"makima.api.set_prompt({ slot = "identity" })"#);
     assert!(r.is_err());
     assert!(r.unwrap_err().to_string().contains("'content' is required"));
@@ -2572,7 +2568,7 @@ fn prompt_field_targets_specific_prompt() {
 
 #[test]
 fn set_prompt_invalid_prompt_rejected() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source(
         "bad",
         r#"makima.api.set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#,
@@ -2582,7 +2578,7 @@ fn set_prompt_invalid_prompt_rejected() {
 
 #[test]
 fn set_prompt_and_register_prompt_hint_coexist() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "hint",
         r#"makima.api.register_prompt_hint({ slot = "tool_usage", content = "HINT" })"#,
@@ -2603,7 +2599,7 @@ fn set_prompt_and_register_prompt_hint_coexist() {
 
 #[test]
 fn set_prompt_rejects_aggregate_slot() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source(
         "bad",
         r#"makima.api.set_prompt({ slot = "tool_usage", content = "nope" })"#,
@@ -2613,7 +2609,7 @@ fn set_prompt_rejects_aggregate_slot() {
 
 #[test]
 fn set_prompt_rejects_incompatible_slot_prompt() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source(
         "bad",
         r#"makima.api.set_prompt({ slot = "identity", prompt = "research", content = "x" })"#,
@@ -2624,7 +2620,7 @@ fn set_prompt_rejects_incompatible_slot_prompt() {
 
 #[test]
 fn empty_prompt_table_is_rejected() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source(
         "bad",
         r#"makima.api.set_prompt({ slot = "identity", prompt = {}, content = "x" })"#,
@@ -2635,7 +2631,7 @@ fn empty_prompt_table_is_rejected() {
 
 #[test]
 fn content_must_not_be_empty() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let r = host.load_source(
         "bad",
         r#"makima.api.set_prompt({ slot = "identity", content = "" })"#,

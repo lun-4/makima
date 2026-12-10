@@ -8,6 +8,7 @@
 //! catch the old last-writer-wins interleaving: identical inputs, no lock,
 //! deterministic lost update.
 
+use crate::support::BUNDLE;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ fn boot_with_backend(
 ) -> (Arc<ToolRegistry>, PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
     let mut host = spawn_host(
+        BUNDLE,
         Arc::clone(&registry),
         backend,
         Some(PathBuf::from(TEST_STATE_DIR)),

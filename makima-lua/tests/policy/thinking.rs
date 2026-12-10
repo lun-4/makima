@@ -3,6 +3,7 @@
 //! The provider records `RequestOptions.thinking`, including the agent layer's
 //! clamp to Off for models that do not support thinking.
 
+use crate::support::BUNDLE;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +44,7 @@ makima.api.register_command({
 
 fn load_thinking_host(ctx: &mut ToolContext) -> (PluginHost, TrustedTarget) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("thinking_policy", PROBE_SRC).unwrap();
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let root = smol::block_on(manager.create_root_with_config(

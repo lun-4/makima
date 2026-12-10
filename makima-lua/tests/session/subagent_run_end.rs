@@ -7,6 +7,7 @@
 //!    the reply back to the main agent (SubagentHistory must be emitted, not
 //!    only on explicit close).
 
+use crate::support::BUNDLE;
 use makima_lua::test_support::PluginHostTestExt;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -142,7 +143,7 @@ impl OrchestrationServices for ProbeServices {
 
 fn load_probe_host(ctx: &ToolContext) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         "probe",
         &PROBE_SRC.replace(

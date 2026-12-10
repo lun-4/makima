@@ -1,9 +1,10 @@
+use crate::support::BUNDLE;
 use makima_lua::UiAction;
 use makima_lua::test_support::spawn_host_for_tests;
 
 #[test]
 fn test_opt_bool_truthiness_visible_window() {
-    let (_handle, guard) = spawn_host_for_tests(&[]);
+    let (_handle, guard) = spawn_host_for_tests(BUNDLE, &[]);
     let actions = guard.host().ui_action_rx();
 
     // 1. Window with omitted `visible` option must default to visible = true.

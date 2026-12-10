@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use makima_lua::test_support::PluginHostTestExt;
 use std::io::Write;
 use std::net::TcpListener;
@@ -125,7 +126,7 @@ fn config_dir() -> PathBuf {
 }
 
 fn host() -> PluginHost {
-    PluginHost::new(Arc::new(ToolRegistry::new())).unwrap()
+    PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap()
 }
 
 fn spec_source(id: &str, extra: &str, instance: &str) -> String {

@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ pub fn run(
     )
     .context("register standard commands")?;
     let mut plugin_host = PluginHost::with_command_registry(
+        BUNDLE,
         Arc::clone(ToolRegistry::global()),
         command_registry.clone(),
         !cli.no_jit,

@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_lua::{PluginError, PluginHost};
@@ -8,7 +9,7 @@ fn registry() -> Arc<makima_agent::tools::ToolRegistry> {
 
 #[test]
 fn typed_completion_policies_accept_documented_forms() {
-    let host = PluginHost::new(registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, registry()).unwrap();
     host.load_source(
         "policies",
         r#"
@@ -55,7 +56,7 @@ fn typed_completion_policies_accept_documented_forms() {
 
 #[test]
 fn typed_completion_policy_rejects_conflicting_mode_and_policy() {
-    let host = PluginHost::new(registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, registry()).unwrap();
     let error = host
         .load_source(
             "conflicting_policy",

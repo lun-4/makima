@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const PARKED_DEADLINE_REPLY: &str = "partial: timeout";
 
@@ -27,7 +28,7 @@ makima.api.register_tool({
 #[test]
 fn parked_handler_reports_its_hook_finish_reply_on_deadline() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("parked_deadline_plugin", PARKED_DEADLINE_PLUGIN)
         .unwrap();
 

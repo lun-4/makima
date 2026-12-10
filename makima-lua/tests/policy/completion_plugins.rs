@@ -3,6 +3,7 @@
 //! `ctx.models` must reach the `get_items` functions, and `@` tokens must
 //! expand through the real Lua expanders at submit time.
 
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::prompt::{PromptId, Slot};
@@ -38,8 +39,8 @@ fn ctx(mode: &str) -> CompletionCtx {
 }
 
 fn host_with_real_plugins() -> (PluginHost, EventHandle) {
-    let host =
-        PluginHost::new(Arc::new(ToolRegistry::new())).unwrap_or_else(|e| panic!("host: {e}"));
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new()))
+        .unwrap_or_else(|e| panic!("host: {e}"));
     for (name, src) in [
         ("skill", SKILL_SRC),
         ("task", TASK_SRC),
@@ -139,7 +140,7 @@ fn project_skill_from_cwd_is_offered_and_expands() {
         &cwd.join(PROJECT_SKILL_REL),
         PROJECT_SKILL_SOURCE.as_bytes().to_vec(),
     );
-    let (handle, _guard) = spawn_host_with_fs_for_tests(&["skill"], Arc::clone(&fs), None);
+    let (handle, _guard) = spawn_host_with_fs_for_tests(BUNDLE, &["skill"], Arc::clone(&fs), None);
 
     let items = handle.collect_completion_items(&CompletionCtx::default());
     let expected = format!("skill:{PROJECT_SKILL}");
@@ -201,7 +202,7 @@ fn unknown_subagent_type_rejects_submit() {
 fn admitted_slot_request_precedes_plugin_replacement() {
     const FIRST: &str = "first admitted slot";
     const SECOND: &str = "replacement slot";
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let source = |content| {
         format!(
             "makima.api.register_prompt_hint({{ slot = 'after_instructions', content = '{content}' }})"

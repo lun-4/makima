@@ -8,6 +8,7 @@
 //! The plan-mode UI flow on a fail verdict is UI behavior, intentionally not
 //! tested here.
 
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::tools::{ToolContext, ToolRegistry};
@@ -73,7 +74,7 @@ fn load_reviewer_host(real_tools: bool) -> (Arc<ToolRegistry>, PluginHost) {
     } else {
         Arc::new(ToolRegistry::new())
     };
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let tools = if real_tools {
         FAKE_READ_WRITE_TOOLS
     } else {

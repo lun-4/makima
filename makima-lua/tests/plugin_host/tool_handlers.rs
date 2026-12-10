@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const SESSION_PLUGIN: &str = r#"
 makima.api.register_tool({
@@ -46,7 +47,7 @@ const PERMISSION_DENIED_MSG: &str = "permission denied";
 #[test]
 fn handler_reads_the_calling_session() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("session_plugin", SESSION_PLUGIN).unwrap();
 
     let session: SessionRef = "CNK1hV6GWoysH3KQMm5wu".parse().expect("valid session id");
@@ -60,7 +61,7 @@ fn handler_reads_the_calling_session() {
 #[test]
 fn handler_without_a_session_gets_nil_and_no_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("session_plugin", SESSION_PLUGIN).unwrap();
 
     let ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
@@ -75,7 +76,7 @@ const NO_RULE_SRC: &str = "local _ = 1";
 #[test]
 fn reload_clears_stale_rules_of_that_plugin_only() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
     host.load_source("perm_a", PERMISSION_RULE_SRC).unwrap();
@@ -100,7 +101,7 @@ fn reload_clears_stale_rules_of_that_plugin_only() {
 #[test]
 fn get_tool_returns_normalized_header_and_restore_handles() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"
@@ -162,7 +163,7 @@ fn get_tool_returns_normalized_header_and_restore_handles() {
 #[test]
 fn handler_state_flows_to_tool_output_and_serde() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "stateful",
@@ -196,7 +197,7 @@ fn restore_snapshot_text(
     clicks: Vec<usize>,
     state: Option<serde_json::Value>,
 ) -> String {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source("restore_plugin", src).unwrap();
     let handle = host.event_handle();
     let (tx, rx) = flume::unbounded();
@@ -298,7 +299,7 @@ fn restore_ctx_is_userdata_with_gated_capabilities() {
 #[test]
 fn get_tool_restore_accepts_table_or_userdata_ctx() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"local probe
 makima.api.register_tool({{
@@ -347,7 +348,7 @@ makima.api.register_tool({{
 #[test]
 fn agent_api_value_failures_return_err_pairs() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "agent_pairs_probe",
@@ -388,7 +389,7 @@ fn system_prompt_uses_admitted_instructions(
     const RECORDED_SLOT: &str = "recorded prompt contribution";
     const LIVE_SLOT: &str = "live prompt contribution must not leak";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         TOOL,
         &format!(
@@ -455,7 +456,7 @@ fn system_prompt_uses_admitted_instructions(
 #[test]
 fn resolve_model_spec_takes_precedence_over_tier() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "spec_precedence_probe",
@@ -519,7 +520,7 @@ fn restore_snapshot_contains_async_run_content(clicks: Vec<usize>, expected: &st
 #[test]
 fn is_error_propagated_as_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -541,7 +542,7 @@ fn is_error_propagated_as_error() {
 #[test]
 fn handler_bad_return_type_is_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "bad_ret_num",
@@ -560,7 +561,7 @@ fn handler_bad_return_type_is_error() {
 #[test]
 fn handler_lua_error_surfaces_as_tool_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -580,7 +581,7 @@ fn handler_lua_error_surfaces_as_tool_error() {
 #[test]
 fn ctx_finish_called_twice_is_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "double_finish",
@@ -601,7 +602,7 @@ fn ctx_finish_called_twice_is_error() {
 #[test]
 fn ctx_finish_with_is_error_propagates() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "finish_err",
@@ -621,7 +622,7 @@ fn ctx_finish_with_is_error_propagates() {
 #[test]
 fn ctx_set_deadline_times_out() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "deadline_test",
@@ -645,7 +646,7 @@ fn ctx_set_deadline_times_out() {
 #[test]
 fn ctx_set_deadline_twice_errors() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "deadline_twice",
@@ -925,7 +926,7 @@ makima.api.register_tool({{
 "#
     );
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("start_hooks", &src).unwrap();
     (reg, host)
 }
@@ -933,7 +934,7 @@ makima.api.register_tool({{
 #[test]
 fn start_annotation_timeout_happy_path() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "sa_to",
@@ -988,7 +989,7 @@ fn run_start_in_mode(
 #[test]
 fn start_annotation_count_happy_path() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "sa_ct",

@@ -2,6 +2,7 @@
 //! A broken restore silently falls back to raw LLM output, so we assert
 //! things only the real views produce (gutters, command headers, truncation).
 
+use crate::support::BUNDLE;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
@@ -681,7 +682,7 @@ fn retirement_backend() -> support::MockBackend {
 
 #[test]
 fn task_retire_command_rejects_busy_nonleaf_and_recovers_retained_quota() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source("task", TASK_SRC).unwrap();
     let limits = AgentLimits {
         max_retained_agents: TASK_RETIRE_RETAINED_LIMIT,
@@ -817,7 +818,7 @@ const BATCH_INPUT_GREP_BASH: &str = r#"{ "tool_calls": [
 
 fn load_host() -> PluginHost {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("bash", BASH_SRC).unwrap();
     host.load_source("glob", GLOB_SRC).unwrap();
     host.load_source("grep", GREP_SRC).unwrap();
@@ -1420,7 +1421,7 @@ fn batch_restore_renders_real_children_and_click_expands_grep() {
 /// Header fn that yields (e.g. highlight) must work, not fall back.
 #[test]
 fn restore_header_fn_may_await_async_apis() {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
         "hdr",
         r#"makima.api.register_tool({
@@ -1460,7 +1461,7 @@ fn multiedit_batch_child_shows_full_numbered_diff() {
     let path = dir.path().join("f.rs");
     std::fs::write(&path, "top\nzzz\nn1\nn2\nn3\nn4\nn5\nbottom\n").unwrap();
 
-    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let input = json!({ "tool_calls": [{ "tool": "multiedit", "parameters": {
         "path": path.to_str().unwrap(),
         "edits": [{ "old_string": "old1\nold2\nold3\nold4\nold5", "new_string": "n1\nn2\nn3\nn4\nn5" }],
@@ -1563,7 +1564,7 @@ fn index_dir_renders_identically_live_and_restored() {
         std::fs::write(dir.path().join(name), "").unwrap();
     }
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let input = json!({ "path": dir.path().to_str().unwrap() });
 
     let live = exec_live(&host, &reg, INDEX_TOOL, input.clone());
@@ -1618,7 +1619,7 @@ fn read_renders_identically_live_and_restored(limit: usize, path_key: &str) {
     let path = dir.path().join("main.rs");
     std::fs::write(&path, RUST_SRC).unwrap();
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let input = json!({ path_key: path.to_str().unwrap(), "offset": 1, "limit": limit });
 
     let live = exec_live(&host, &reg, READ_TOOL, input.clone());
@@ -1660,7 +1661,7 @@ fn grep_renders_identically_live_and_restored() {
     std::fs::write(dir.path().join("a.rs"), "fn one() {}\nfn two() {}\n").unwrap();
     std::fs::write(dir.path().join("b.rs"), "fn three() {}\n").unwrap();
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let input = json!({ "pattern": "fn", "path": dir.path().to_str().unwrap() });
 
     let live = exec_live(&host, &reg, GREP_TOOL, input.clone());
@@ -1682,7 +1683,7 @@ fn grep_renders_identically_live_and_restored() {
 #[test]
 fn grep_restore_keeps_truncation_marker() {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let output = format!("src/a.rs:\n  1: fn main() {{}}\n\n{FILE_TRUNCATED_MARKER}");
     let restored = restore(
         &host,
@@ -1731,7 +1732,7 @@ fn grep_offload_restore_keeps_preview_and_notice() {
         store_dir.path().canonicalize().unwrap(),
     ));
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let input = json!({ "pattern": "fn", "path": dir.path().to_str().unwrap() });
 
     let live = exec_live_with(&host, &reg, GREP_TOOL, input.clone(), offloading(&store));
@@ -1754,7 +1755,7 @@ fn grep_offload_restore_keeps_preview_and_notice() {
 #[test_case::test_case(GREP_ERROR_OUTPUT, true; "error")]
 fn grep_no_matches_restore_unchanged(output: &str, is_error: bool) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let restored = restore_as(
         &host,
         GREP_TOOL,
@@ -1784,7 +1785,7 @@ fn batch_read_child_restores_highlighted_and_click_expands_it() {
         .collect();
     std::fs::write(&path, &src).unwrap();
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
     let read_input = json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 0 });
 
     let read = exec_live(&host, &reg, READ_TOOL, read_input.clone());
@@ -1881,7 +1882,7 @@ fn bash_host_with_classifier(
     stub_code: &str,
 ) -> (PluginHost, Arc<ToolRegistry>, SessionCoordinatorHandle) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     // The classifier stub must reach the same `bash_helpers` instance the
     // handler captured. Every `load_source` gets a fresh per-env require cache,
     // so run the setup in the same source.
@@ -2067,7 +2068,7 @@ fn bash_host_with_real_classifier_auto(
     auto_on: bool,
 ) -> (PluginHost, Arc<ToolRegistry>, SessionCoordinatorHandle) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let mut opts = serde_json::Map::new();
     opts.insert("auto_mode".to_string(), json!(auto_on));
     host.load_source_with_opts("bash", BASH_SRC, opts).unwrap();

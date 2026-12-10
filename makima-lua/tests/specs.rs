@@ -2,8 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use include_dir::{Dir, DirEntry, File};
 use makima_agent::tools::ToolRegistry;
-use makima_lua::PluginHost;
+use makima_lua::{Bundle, PluginHost};
 
 const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../plugins");
 const TESTS_DIR: &str = "tests";
@@ -40,6 +41,37 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Specs run on the plugins as they are on disk, `tests/` included: the
+/// shipped bundle leaves out the support modules specs `require`, like
+/// `tests.support.helpers`.
+fn disk_bundle() -> Bundle {
+    let root = Path::new(PLUGINS_DIR);
+    Bundle::new(Box::leak(Box::new(Dir::new("", disk_entries(root, root)))))
+}
+
+fn disk_entries(root: &Path, dir: &Path) -> &'static [DirEntry<'static>] {
+    let entries = sorted_entries(dir)
+        .into_iter()
+        .map(|path| {
+            let rel = path
+                .strip_prefix(root)
+                .expect("entry under plugins dir")
+                .components()
+                .map(|component| component.as_os_str().to_str().expect("utf-8 plugin path"))
+                .collect::<Vec<_>>()
+                .join("/")
+                .leak();
+            if path.is_dir() {
+                DirEntry::Dir(Dir::new(rel, disk_entries(root, &path)))
+            } else {
+                let contents = fs::read(&path).expect("read plugin file");
+                DirEntry::File(File::new(rel, contents.leak()))
+            }
+        })
+        .collect();
+    Vec::leak(entries)
+}
+
 fn discover_specs() -> Vec<Spec> {
     let mut specs = Vec::new();
     for plugin_dir in sorted_entries(Path::new(PLUGINS_DIR)) {
@@ -68,7 +100,7 @@ fn discover_specs() -> Vec<Spec> {
     specs
 }
 
-fn run_spec(spec: &Spec) -> Result<(), String> {
+fn run_spec(bundle: Bundle, spec: &Spec) -> Result<(), String> {
     let read =
         |path: &Path| fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()));
     let mut source = read(&spec.path)?;
@@ -76,7 +108,7 @@ fn run_spec(spec: &Spec) -> Result<(), String> {
         let init = read(&spec.plugin_init)?;
         source = format!("local function load_plugin()\n{init}\nend\n{source}");
     }
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).map_err(|e| e.to_string())?;
+    let host = PluginHost::new(bundle, Arc::new(ToolRegistry::new())).map_err(|e| e.to_string())?;
     host.load_source(&format!("{}_spec", spec.name), &source)
         .map_err(|e| e.to_string())
 }
@@ -84,11 +116,12 @@ fn run_spec(spec: &Spec) -> Result<(), String> {
 #[test]
 fn plugin_specs_pass() {
     let specs = discover_specs();
+    let bundle = disk_bundle();
     assert!(!specs.is_empty(), "no Lua specs found under {PLUGINS_DIR}");
     let failures: Vec<String> = specs
         .iter()
         .filter_map(|spec| {
-            run_spec(spec)
+            run_spec(bundle, spec)
                 .err()
                 .map(|e| format!("{} spec failed ({}):\n{e}", spec.name, spec.path.display()))
         })

@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use makima_agent::SubmissionPresentation;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
@@ -1129,7 +1130,7 @@ fn ui_submission_fires_one_turn_start() {
         let lifecycle = actor.subscribe_events();
         let manager = root.manager();
         let mut app = crate::app::tests::actor_presentation_app(root, 0);
-        let host = makima_lua::PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = makima_lua::PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_source(
             "turn_start_count",
             r#"
@@ -1220,7 +1221,7 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
         const MCP_DENIED: &str = "MCP denied";
         let expected = if enabled { MCP_EXECUTED } else { MCP_DENIED };
         let (mut backend, _events) = BackendFixture::new();
-        let host = makima_lua::PluginHost::new(Arc::clone(ToolRegistry::global())).unwrap();
+        let host = makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
         backend.options.prompt_slots = host.event_handle().prompt_slot_source();
         backend.params.modes = host.event_handle().mode_registry();
         backend.params.permissions.set_yolo(true);
@@ -1355,7 +1356,7 @@ fn lua_child_standalone_compaction_failure_reaches_its_chat() {
         const STRATEGY_ERROR: &str = "ui strategy gave up";
         const RUN_ID: u64 = 1;
         let (mut backend, events) = BackendFixture::new();
-        let host = makima_lua::PluginHost::new(Arc::clone(ToolRegistry::global())).unwrap();
+        let host = makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
         backend.options.prompt_slots = host.event_handle().prompt_slot_source();
         backend.params.modes = host.event_handle().mode_registry();
         let mut config = stub_policy();

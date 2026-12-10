@@ -2,6 +2,7 @@
 //! source, real `makima.json` / `makima.async`, with model I/O replaced by
 //! scriptable Lua stubs.
 
+use crate::support::BUNDLE;
 use makima_lua::test_support::EventHandleTestExt;
 use std::sync::{
     Arc,
@@ -388,7 +389,7 @@ fn load_task_host_with_opts(
     opts: serde_json::Map<String, serde_json::Value>,
 ) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
         .replace("@PLAIN_TEXT@", PLAIN_TEXT)
         .replace("@PROMPT_ERR@", PROMPT_ERR_MSG)
@@ -409,7 +410,7 @@ fn load_task_host_with_opts(
 
 fn load_task_host_in_mode(mode: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
         .replace("@PLAIN_TEXT@", PLAIN_TEXT)
         .replace("@PROMPT_ERR@", PROMPT_ERR_MSG)
@@ -1379,7 +1380,7 @@ fn load_real_driver_host_with_limits(
     extra_prelude: &str,
 ) -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source_with_opts(
         "task_policy_real",
         &format!("{REAL_DRIVER_PRELUDE}\n{extra_prelude}\n{TASK_PLUGIN_SRC}"),
@@ -1443,7 +1444,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
         slots: Arc::clone(&ctx.prompt_slots),
     }));
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source_with_opts(
         "recorded_task",
         &format!(

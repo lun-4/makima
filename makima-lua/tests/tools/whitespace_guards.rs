@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ const FAILED_SECOND_EDIT: &str = "edits[1]";
 
 fn edit_tools_host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let mut config = PluginsConfig::from_plugins(HashMap::new());
     config.opts.insert(
         "edit".to_owned(),

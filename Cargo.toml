@@ -26,6 +26,7 @@ makima-commands = { workspace = true }
 makima-providers = { workspace = true }
 makima-storage = { workspace = true }
 makima-lua = { workspace = true }
+makima-plugins = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 crossterm = { workspace = true }
@@ -62,6 +63,7 @@ members = [
   "makima-lua",
   "makima-markdown",
   "makima-match",
+  "makima-plugins",
   "makima-providers",
   "makima-storage",
   "makima-config-macro",
@@ -97,6 +99,7 @@ makima-lua-macro = { path = "makima-lua-macro" }
 makima-highlight = { path = "makima-highlight" }
 makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
+makima-plugins = { path = "makima-plugins" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 bs58 = "0.5"

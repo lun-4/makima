@@ -2,6 +2,7 @@
 //! gates both `describe` text and the handler's fn-map, so what the model
 //! sees is exactly what the interpreter can call.
 
+use crate::support::BUNDLE;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -135,7 +136,7 @@ fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
 }
 
 fn setup_source(reg: Arc<ToolRegistry>, source: &str) -> (Arc<ToolRegistry>, PluginHost) {
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("code_execution", source)
         .expect("real plugin should load");
     host.load_source("policy_fixtures", &fixture_plugin())

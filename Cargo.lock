@@ -2947,6 +2947,7 @@ dependencies = [
  "makima-config",
  "makima-domain",
  "makima-lua",
+ "makima-plugins",
  "makima-providers",
  "makima-storage",
  "makima-ui",
@@ -2977,6 +2978,7 @@ dependencies = [
  "makima-config",
  "makima-domain",
  "makima-lua",
+ "makima-plugins",
  "makima-providers",
  "makima-storage",
  "serde",
@@ -3084,6 +3086,7 @@ dependencies = [
  "makima-config",
  "makima-domain",
  "makima-lua",
+ "makima-plugins",
  "makima-providers",
  "makima-ui",
  "regex",
@@ -3165,6 +3168,7 @@ dependencies = [
  "makima-lua-macro",
  "makima-markdown",
  "makima-match",
+ "makima-plugins",
  "makima-providers",
  "makima-storage",
  "mlua",
@@ -3252,6 +3256,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "makima-plugins"
+version = "0.6.0"
+dependencies = [
+ "include_dir",
+]
+
+[[package]]
 name = "makima-providers"
 version = "0.6.0"
 dependencies = [
@@ -3320,6 +3331,7 @@ dependencies = [
  "makima-lua",
  "makima-markdown",
  "makima-match",
+ "makima-plugins",
  "makima-providers",
  "makima-storage",
  "notify",

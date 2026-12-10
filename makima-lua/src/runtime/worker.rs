@@ -32,10 +32,10 @@ use crate::api::util::command::{
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
 use crate::api::{completion, timer};
+use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::splash::SplashPull;
 use futures::future::BoxFuture;
-use include_dir::Dir;
 use makima_agent::cancel::{CancelMap, CancelToken};
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::tools::ToolRegistry;
@@ -129,7 +129,7 @@ pub struct SpawnConfig {
     pub command_registry: CommandRegistry,
     pub modes: Arc<makima_agent::ModeRegistry>,
     pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
-    pub bundled_dirs: &'static [&'static Dir<'static>],
+    pub bundle: Bundle,
     pub jit: bool,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub state_dir: Option<PathBuf>,
@@ -145,7 +145,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         command_registry,
         modes,
         session_options,
-        bundled_dirs,
+        bundle,
         jit,
         plugin_rules,
         state_dir,
@@ -194,7 +194,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                 modes_thread,
                 runtime_lanes,
                 shutdown_thread,
-                bundled_dirs,
+                bundle,
                 Some(ui_action_tx),
                 command_registry,
                 runtime_command_generations,

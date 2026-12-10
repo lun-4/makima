@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
 use makima_providers::PreparedProvider;
@@ -734,7 +735,7 @@ fn parent_policy(context: &ToolContext) -> makima_agent::actor::EffectiveAgentCo
 
 fn load_task_host() -> (Arc<ToolRegistry>, PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     host.load_source(
         "managed-nested-task",
         &format!(
@@ -774,7 +775,7 @@ fn load_task_host() -> (Arc<ToolRegistry>, PluginHost) {
 
 fn load_auto_delivery_host(extra_prelude: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     let source = format!(
         "{AUTO_DELIVERY_PRELUDE}\n{extra_prelude}\n{TASK_PLUGIN_SRC}\n{AUTO_DELIVERY_DRIVER}"
     )
@@ -880,6 +881,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         let prepared_provider = Arc::clone(&selected_provider);
         let (prepared_tx, prepared_rx) = flume::unbounded();
         let host = spawn_host(
+            BUNDLE,
             Arc::clone(&registry),
             Arc::new(InMemoryFs::new()),
             None,
@@ -1965,7 +1967,7 @@ fn incident_coordination_updates_do_not_trigger_post_answer_turns(late_update: b
 fn closing_managed_subtree_closes_retained_nested_session_adapter() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (context, events, _cancel) =
@@ -2054,7 +2056,7 @@ fn closing_managed_subtree_closes_retained_nested_session_adapter() {
 fn managed_join_worker_prompts_existing_child_at_capacity_one() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (context, events, _cancel) =
@@ -2108,7 +2110,7 @@ fn managed_join_worker_prompts_existing_child_at_capacity_one() {
 fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source(
             "managed-session",
             &format!(
@@ -2213,7 +2215,7 @@ fn managed_async_worker_outliving_turn_loses_stale_task_authority() {
 fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (mut context, events, _cancel) = support::ctx_with_canned_provider();
@@ -2297,7 +2299,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
 fn managed_session_uses_root_authority_and_closes_its_node() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let _host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let _host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         _host
             .load_source("managed-session", &session_plugin_source())
             .unwrap();
@@ -2348,7 +2350,7 @@ fn managed_session_uses_root_authority_and_closes_its_node() {
 fn silent_managed_session_returns_result_without_parent_visibility() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (context, events, _cancel) =
@@ -2394,7 +2396,7 @@ fn silent_managed_session_returns_result_without_parent_visibility() {
 fn retained_managed_prompt_outside_turn_is_rejected_without_mutation() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
         let (requests_tx, requests_rx) = flume::unbounded();
@@ -2460,7 +2462,7 @@ fn retained_managed_prompt_outside_turn_is_rejected_without_mutation() {
 fn managed_prompt_timeout_returns_pair_closes_child_and_resumes_parent() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let _host = PluginHost::new(Arc::clone(&registry)).unwrap();
+        let _host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         _host
             .load_source("managed-session", &session_plugin_source())
             .unwrap();

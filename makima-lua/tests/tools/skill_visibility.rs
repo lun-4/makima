@@ -3,6 +3,7 @@
 //! map. A skill with `disable-model-invocation` must leave the description but
 //! keep the other three paths working.
 
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::template::Vars;
@@ -70,7 +71,7 @@ fn boot() -> (EventHandle, PluginHostGuard) {
             SPELLING_BODY,
         ),
     );
-    spawn_host_with_fs_for_tests(&[SKILL_PLUGIN], fs, None)
+    spawn_host_with_fs_for_tests(BUNDLE, &[SKILL_PLUGIN], fs, None)
 }
 
 fn skill_description(registry: &ToolRegistry) -> String {

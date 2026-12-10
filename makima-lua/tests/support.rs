@@ -35,11 +35,11 @@ use makima_agent::{
     TurnCancellationReason, TurnOutcome, modes,
 };
 use makima_domain::id::{MakimaId, SessionRef};
-use makima_lua::PluginHost;
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget, child_persistence};
 use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::spawn_host;
 use makima_lua::test_support::{HANG_GUARD, bounded, bounded_at};
+use makima_lua::{Bundle, PluginHost};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_registry;
 use makima_providers::{
@@ -52,6 +52,8 @@ use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{StateChange, StoredStateRecord};
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;
+
+pub static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const PARKED_ROOT_PROMPT: &str = "parked root turn";
 
@@ -356,6 +358,7 @@ impl RestartHost {
             .expect("load restart session from disk");
         let registry = Arc::new(ToolRegistry::new());
         let host = spawn_host(
+            BUNDLE,
             Arc::clone(&registry),
             fs.clone(),
             Some(state_dir.into()),
@@ -452,6 +455,7 @@ impl RestartHost {
         let registry = Arc::new(ToolRegistry::new());
         let prepared_provider = Arc::clone(&provider);
         let host = spawn_host(
+            BUNDLE,
             Arc::clone(&registry),
             fs.clone(),
             Some(state_dir.into()),

@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -152,6 +153,7 @@ impl Fixture {
             fs::write(config_dir().join(PROVIDERS_FILE), content).unwrap();
         }
         let host = spawn_host(
+            BUNDLE,
             Arc::new(ToolRegistry::new()),
             Arc::new(InMemoryFs::new()),
             Some(state.path().to_path_buf()),

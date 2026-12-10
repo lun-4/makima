@@ -475,6 +475,7 @@ pub enum LoginPickerAction {
 
 #[cfg(test)]
 mod tests {
+    use crate::BUNDLE;
     use makima_lua::test_support::PluginHostTestExt;
     use std::time::Duration;
 
@@ -553,6 +554,7 @@ mod tests {
             let state = TempDir::new().unwrap();
             makima_storage::paths::init_shared_for_test();
             let host = PluginHost::with_session_provider_preparer(
+                BUNDLE,
                 Arc::new(ToolRegistry::new()),
                 Default::default(),
                 true,

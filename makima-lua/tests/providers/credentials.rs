@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -194,6 +195,7 @@ impl Fixture {
 
 fn new_host(state: &Path) -> PluginHost {
     spawn_host(
+        BUNDLE,
         Arc::new(ToolRegistry::new()),
         Arc::new(InMemoryFs::new()),
         Some(state.to_path_buf()),

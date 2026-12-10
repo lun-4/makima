@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const USAGE_TOOL_NAME: &str = "usage_child";
 
@@ -87,7 +88,7 @@ fn live_click_reaches_running_tool() {
     const LIVE_CLICK_ID: &str = "live-click-1";
     const CLICKED_MSG: &str = "clicked";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "live_click",
@@ -119,7 +120,7 @@ fn live_click_routes_to_root_buf_among_many() {
     const ROOT_CLICK_ID: &str = "root-click-1";
     const ROOT_MSG: &str = "root_clicked";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "root_click",
@@ -159,7 +160,7 @@ const WARM_RESTORE_CLICK_LINE: &str = "restore_clicked";
 /// `live_click` wires the handler-side click; restore always wires its own.
 fn warm_host(is_error: bool, live_click: bool) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let ret = if is_error {
         format!(r#"{{ llm_output = "{WARM_ERROR_OUTPUT}", is_error = true }}"#)
     } else {
@@ -436,7 +437,7 @@ fn warm_click_runs_async_jobs() {
     const WARM_ID: &str = "warm-async-1";
     const ASYNC_LINE: &str = "async_appended";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "warm_async",
@@ -502,7 +503,7 @@ fn call_tool_streams_live_buf_and_annotations() {
         },
     )
     .unwrap();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"
 makima.api.register_tool({{

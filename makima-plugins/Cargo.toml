@@ -1,0 +1,12 @@
+[package]
+name = "makima-plugins"
+description = "The built-in Lua plugins, embedded apart from makima-lua so editing one recompiles only this crate and the binaries."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+include_dir = { workspace = true }

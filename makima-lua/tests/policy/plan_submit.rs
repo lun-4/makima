@@ -5,6 +5,7 @@
 //! assert the plugin-level gate reads the executing agent's mode and errors
 //! before touching `makima.ui.action`.
 
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::AgentMode;
@@ -21,7 +22,7 @@ const GATE_ERR: &str = "plan_submit is only available in plan mode";
 #[test]
 fn plan_submit_rejected_outside_plan_mode() {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("plan_submit_policy", PLAN_SUBMIT_SRC)
         .unwrap();
 

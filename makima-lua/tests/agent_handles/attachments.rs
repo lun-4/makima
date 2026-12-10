@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const ATTACHED_TOOL: &str = "attachment_probe";
 
@@ -49,7 +50,7 @@ const ATTACHMENT_LUA: &str = r#"
 fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(registry.clone()).unwrap();
+        let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
         host.load_source("attachment_owner", ATTACHMENT_LUA)
             .unwrap();
         let (requests_tx, requests) = flume::unbounded();
@@ -129,7 +130,7 @@ fn conditional_tool_respects_frontend_and_mode(tui: bool, mode: AgentMode) {
 fn conditional_tool_uses_answering_request_and_strips_nested_claims() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(registry.clone()).unwrap();
+        let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
         host.load_source("attachment_owner", ATTACHMENT_LUA)
             .unwrap();
         host.load_source(
@@ -312,7 +313,7 @@ const FORK_SEED_ANSWER: &str = "seeded attachment answer";
 fn fork_calls_parent_attachment() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(registry.clone()).unwrap();
+        let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
         host.load_source("attachment_owner", ATTACHMENT_LUA)
             .unwrap();
         host.load_source(
@@ -402,7 +403,7 @@ const BTW_ANSWER: &str = "side answer";
 fn btw_sends_the_next_request_with_attachments() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(registry.clone()).unwrap();
+        let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
         host.load_source("attachment_owner", ATTACHMENT_LUA)
             .unwrap();
         let (requests_tx, requests) = flume::unbounded();
@@ -515,7 +516,7 @@ const LIVE_FORK_REPLY: &str = "forked";
 fn fork_from_running_turn_carries_attachment() {
     smol::block_on(async {
         let registry = Arc::new(ToolRegistry::new());
-        let host = PluginHost::new(registry.clone()).unwrap();
+        let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
         host.load_source(
             "attachment_owner",
             &format!(

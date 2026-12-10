@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -192,7 +193,7 @@ impl Gate {
 
 fn host() -> (Arc<ToolRegistry>, PluginHost) {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     host.load_source("output_limit_scheduling", SOURCE).unwrap();
     (registry, host)
 }
@@ -452,7 +453,7 @@ fn handler_set_deadline_bounds_output_finalization() {
 #[test_case(json!({"output_limits": {}, "state": {"nested": true}}); "state")]
 fn malformed_limits_and_unfilterable_sidecars_are_rejected(fields: Value) {
     let registry = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     host.load_source(
         "invalid_limits",
         r#"

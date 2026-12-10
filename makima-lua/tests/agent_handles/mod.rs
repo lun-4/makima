@@ -1,4 +1,5 @@
 use crate::support;
+use crate::support::BUNDLE;
 use makima_agent::CompactionOutcome;
 use makima_agent::SessionMailbox;
 use makima_agent::SubmitWhen;
@@ -758,6 +759,7 @@ impl Fixture {
         let state_dir = tempfile::tempdir().unwrap();
         let fs = Arc::new(InMemoryFs::new());
         let host = spawn_host(
+            BUNDLE,
             Arc::clone(&registry),
             fs.clone(),
             Some(state_dir.path().to_path_buf()),

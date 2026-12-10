@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
@@ -5,7 +6,7 @@ use makima_lua::{PluginHost, PluginPermissions};
 
 fn setup() -> PluginHost {
     let reg = Arc::new(ToolRegistry::new());
-    PluginHost::new(reg).unwrap()
+    PluginHost::new(BUNDLE, reg).unwrap()
 }
 
 #[test]

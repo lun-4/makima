@@ -1,3 +1,4 @@
+use crate::support::BUNDLE;
 use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::future::Future;
@@ -35,7 +36,7 @@ const OUTPUT_HOOK_BODY: &str = "first\nsecond\nthird\nfourth";
 
 fn host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     (reg, host)
 }
 

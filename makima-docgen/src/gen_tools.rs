@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use makima_lua::{OptionType, PluginHost};
 
+use crate::BUNDLE;
+
 const DATE_PLACEHOLDER: &str = "YYYY-MM-DD";
 
 const SECTIONS: &[(&str, &[&str])] = &[
@@ -234,7 +236,7 @@ fn collect_tool_info(
 /// option defaulting to false, so the badge cannot drift from the defaults.
 fn load_registry_with_builtins() -> (Arc<ToolRegistry>, HashSet<String>) {
     let registry = Arc::new(ToolRegistry::new());
-    let mut host = PluginHost::new(Arc::clone(&registry)).expect("plugin host");
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&registry)).expect("plugin host");
 
     let mut plugins = HashMap::new();
     let mut edit = PluginFileConfig::default();

@@ -1,9 +1,10 @@
+use crate::support::BUNDLE;
 use makima_lua::UiAction;
 use makima_lua::test_support::spawn_host_for_tests;
 
 #[test]
 fn test_toast_stacking_and_dismissal() {
-    let (_handle, guard) = spawn_host_for_tests(&[]);
+    let (_handle, guard) = spawn_host_for_tests(BUNDLE, &[]);
     let actions = guard.host().ui_action_rx();
 
     guard
