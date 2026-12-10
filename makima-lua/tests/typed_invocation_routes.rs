@@ -1,13 +1,14 @@
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use std::sync::Arc;
-use std::time::Duration;
 
 use makima_commands::{
     CommandError, CommandHost, CommandOutcome, CommandRegistry, HostResponse, InputDispatch,
 };
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::{EventHandle, PluginHost, UiAction};
+use test_case::test_case;
 
+const NEW_GENERATION_FLASH: &str = "new-generation";
 const COMMAND_PLUGIN: &str = r#"
     makima.api.register_command({
         name = "/typed",
@@ -233,17 +234,19 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
     };
     host.load_source(
         "lifecycle_generation",
-        r#"
-        makima.api.register_command({
+        &format!(
+            r#"
+        makima.api.register_command({{
             name = "/deploy",
             tui_only = false,
-            arguments = { { name = "value", type = "string", completion = {
-                items = {},
-                on_cancel = function() makima.ui.flash("new-generation") end,
-            } } },
+            arguments = {{ {{ name = "value", type = "string", completion = {{
+                items = {{}},
+                on_cancel = function() makima.ui.flash("{NEW_GENERATION_FLASH}") end,
+            }} }} }},
             handler = function() end,
-        })
-        "#,
+        }})
+        "#
+        ),
     )
     .unwrap();
     host.wait_for_worker_barrier_for_test();
@@ -253,9 +256,19 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
     assert_ne!(context.command_generation, new_generation);
     let flashes = host.ui_action_rx();
     while flashes.try_recv().is_ok() {}
+    let current = makima_lua::CommandArgumentContext {
+        command_generation: new_generation,
+        ..context.clone()
+    };
     handle_lifecycle_for_test(&host.event_handle(), context);
-    let result = flashes.recv_timeout(Duration::from_millis(250));
-    assert!(result.is_err(), "unexpected lifecycle action received");
+    handle_lifecycle_for_test(&host.event_handle(), current);
+    let Ok(UiAction::Flash(message)) = flashes.recv_timeout(HANG_GUARD) else {
+        panic!("current generation lifecycle never flashed");
+    };
+    assert_eq!(
+        message, NEW_GENERATION_FLASH,
+        "retired generation ran its hook"
+    );
 }
 
 fn handle_lifecycle_for_test(handle: &EventHandle, context: makima_lua::CommandArgumentContext) {
@@ -267,18 +280,9 @@ fn handle_lifecycle_for_test(handle: &EventHandle, context: makima_lua::CommandA
     );
 }
 
-#[test]
-fn invalid_typed_invocations_never_reach_the_handler() {
-    let invalid_inputs = [
-        (
-            r#""hello world" nope "src/input file.txt" "build output""#,
-            "invalid integer",
-        ),
-        (r#""hello world 42"#, "unterminated quote"),
-        (r#""hello world" 42"#, "missing required paths"),
-    ];
-
-    for (raw_args, _case_name) in invalid_inputs {
-        assert_registry_rejects(raw_args);
-    }
+#[test_case(r#""hello world" nope "src/input file.txt" "build output""# ; "invalid_integer")]
+#[test_case(r#""hello world 42"# ; "unterminated_quote")]
+#[test_case(r#""hello world" 42"# ; "missing_required_paths")]
+fn invalid_typed_invocations_never_reach_the_handler(raw_args: &str) {
+    assert_registry_rejects(raw_args);
 }

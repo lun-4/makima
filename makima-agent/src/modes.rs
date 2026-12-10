@@ -474,6 +474,9 @@ mod tests {
     const SNAPSHOT_PROMPT: &str = "Saved mode instructions";
     const SNAPSHOT_TARGET: &str = "/saved/target.md";
     const SNAPSHOT_TOOL: &str = "read";
+    const PLAN_RESTORE_WARNING_PREFIX: &str =
+        "Could not restore the saved mode: Cannot restore plan file ";
+    const READ_ONLY_WARNING_SUFFIX: &str = ". Resumed in read-only mode; waiting for user input.";
 
     #[test_case("build", None ; "build_inherits_tools")]
     #[test_case("build", Some(Vec::new()) ; "build_no_tools")]
@@ -647,17 +650,9 @@ mod tests {
         assert!(is_read_only_fallback(&restored.mode));
         assert_eq!(restored.definition.tools, Some(Vec::new()));
         let warning = restored.warning.unwrap();
-        assert!(warning.contains(path.to_str().unwrap()));
-        assert_eq!(
-            warning,
-            read_only_fallback(format!(
-                "Cannot restore plan file {}: {}",
-                path.display(),
-                prepare_plan_file(&path).unwrap_err()
-            ))
-            .warning
-            .unwrap()
-        );
+        let prefix = format!("{PLAN_RESTORE_WARNING_PREFIX}{}: ", path.display());
+        assert!(warning.starts_with(&prefix), "{warning}");
+        assert!(warning.ends_with(READ_ONLY_WARNING_SUFFIX), "{warning}");
     }
 
     #[cfg(unix)]

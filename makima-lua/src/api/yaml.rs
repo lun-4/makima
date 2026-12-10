@@ -54,7 +54,7 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use mlua::Lua;
+    use mlua::{Lua, Value};
     use test_case::test_case;
 
     fn lua_with_yaml() -> Lua {
@@ -64,81 +64,27 @@ mod tests {
         lua
     }
 
-    #[test]
-    fn decode_string() {
-        let lua = lua_with_yaml();
-        let result: i64 = lua
-            .load(r#"local t, err = yaml.decode('x: 42'); return t.x"#)
-            .eval()
-            .unwrap();
-        assert_eq!(result, 42);
-    }
-
-    #[test_case("yes", "string" ; "yaml_1_1_boolean_stays_string")]
-    #[test_case("true", "boolean" ; "yaml_1_2_boolean")]
-    #[test_case(".inf", "number" ; "infinity_is_a_float")]
-    fn decode_scalar_type(scalar: &str, expected: &str) {
-        let lua = lua_with_yaml();
-        let result: String = lua
-            .load(format!("return type(yaml.decode('x: {scalar}').x)"))
+    #[test_case("yaml.decode('x: 42').x", "42" ; "decode_mapping")]
+    #[test_case("type(yaml.decode('x: yes').x)", "string" ; "yaml_1_1_boolean_stays_string")]
+    #[test_case("type(yaml.decode('x: true').x)", "boolean" ; "yaml_1_2_boolean")]
+    #[test_case("type(yaml.decode('x: .inf').x)", "number" ; "infinity_is_a_float")]
+    #[test_case("yaml.decode('200: ok')[200]", "ok" ; "decode_keeps_integer_keys")]
+    fn evaluates_to(expr: &str, expected: &str) {
+        let result: String = lua_with_yaml()
+            .load(format!("return tostring({expr})"))
             .eval()
             .unwrap();
         assert_eq!(result, expected);
     }
 
-    #[test]
-    fn decode_keeps_integer_keys() {
-        let lua = lua_with_yaml();
-        let result: String = lua
-            .load("return yaml.decode('200: ok')[200]")
+    #[test_case(r#"yaml.decode(":\n  - :\n  bad")"# ; "decode_invalid")]
+    #[test_case("yaml.encode((function() local bad = {}; bad.self_ref = bad; return bad end)())" ; "encode_cycle")]
+    fn failure_returns_nil_and_message(call: &str) {
+        let (value, err): (Value, Option<String>) = lua_with_yaml()
+            .load(format!("return {call}"))
             .eval()
             .unwrap();
-        assert_eq!(result, "ok");
-    }
-
-    #[test]
-    fn decode_error_returns_nil_and_message() {
-        let lua = lua_with_yaml();
-        let (is_nil, has_err): (bool, bool) = lua
-            .load(r#"local t, err = yaml.decode(":\n  - :\n  bad"); return t == nil, err ~= nil"#)
-            .eval()
-            .unwrap();
-        assert!(is_nil);
-        assert!(has_err);
-    }
-
-    #[test]
-    fn roundtrip() {
-        let lua = lua_with_yaml();
-        let result: String = lua
-            .load(
-                r#"
-                local t = {name = "test", count = 3}
-                local s = yaml.encode(t)
-                local t2 = yaml.decode(s)
-                return t2.name .. ":" .. tostring(t2.count)
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(result, "test:3");
-    }
-
-    #[test]
-    fn encode_error_returns_nil_and_message() {
-        let lua = lua_with_yaml();
-        let (is_nil, has_err): (bool, bool) = lua
-            .load(
-                r#"
-                local bad = {}
-                bad.self_ref = bad
-                local s, err = yaml.encode(bad)
-                return s == nil, err ~= nil
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(is_nil);
-        assert!(has_err);
+        assert!(value.is_nil());
+        assert!(err.is_some());
     }
 }

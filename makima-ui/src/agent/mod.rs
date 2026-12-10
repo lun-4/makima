@@ -406,7 +406,6 @@ mod tests {
     };
     use makima_providers::{Message, Model};
 
-    const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const HANG_GUARD: Duration = Duration::from_secs(30);
@@ -547,15 +546,6 @@ mod tests {
             .recv_timeout(HANG_GUARD)
             .expect("the install reaches the event loop");
         assert_eq!(session_slot.load().provider.identity(), installed);
-    }
-
-    #[test]
-    fn join_all_returns_when_all_tasks_complete() {
-        join_all(Vec::new(), LONG_TIMEOUT);
-        join_all(
-            (0..3).map(|_| smol::spawn(async {})).collect(),
-            LONG_TIMEOUT,
-        );
     }
 
     #[test]

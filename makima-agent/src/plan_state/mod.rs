@@ -14,6 +14,9 @@ use makima_storage::{
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+const APPROVED_SHA_MISMATCH: &str = "Approved plan content does not match its SHA256";
+const PLAN_PATH_MISMATCH: &str = "Plan slot path does not match the active Plan configuration";
+
 mod path;
 #[cfg(test)]
 mod tests;
@@ -198,7 +201,7 @@ pub fn restore_plan_file(entry: &PlanEntry) -> Result<(), String> {
         return Ok(());
     };
     if content_sha256(&approved.content) != approved.sha256 {
-        return Err("Approved plan content does not match its SHA256".into());
+        return Err(APPROVED_SHA_MISMATCH.into());
     }
     restore_approved_file(&entry.path, approved.content.as_bytes())
         .map_err(|error| error.to_string())
@@ -249,7 +252,7 @@ pub(crate) fn validated_plan_path(
             .as_deref()
             .ok_or_else(|| "Active Plan configuration has no plan path".to_owned())?;
         if resolved_plan_path(view, agent, configured)? != path {
-            return Err("Plan slot path does not match the active Plan configuration".into());
+            return Err(PLAN_PATH_MISMATCH.into());
         }
     }
     Ok(path)

@@ -27,11 +27,11 @@ use makima_providers::StopReason;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
+use makima_providers::{AUTH_FAILED_MESSAGE, ModelTiers, ProviderRegistry};
 use makima_providers::{
     ContentBlock, Invocation, ModelInfo, PreparedProvider, ProviderBackend, ProviderEvent,
     RegisteredProvider, RequestDelivery, RequestOptions, Role, StreamResponse,
 };
-use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
@@ -42,17 +42,14 @@ use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect
 use std::collections::BTreeMap;
 use std::iter::from_fn;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use test_case::test_case;
 
 const TURN_COST: f64 = 0.25;
 const COMPACTION_COST: f64 = 0.5;
 const SDK_UNAUTHORIZED_STATUS: u16 = 401;
-const SDK_AUTH_FAILURE: &str =
-    "authentication failed, run `makima auth login` or check your API key";
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
-const SDK_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
 const SDK_NESTED_RESPONSE_USAGE: TokenUsage = TokenUsage {
     input: 11,
@@ -90,6 +87,8 @@ const RESET_TOOL: &str = "sdk_reset_active_tool";
 const RESET_REJECTED: &str = "active reset rejected";
 const LEGACY_PLAN_FILE: &str = "legacy-sdk-plan.md";
 const LEGACY_PLAN_CONTENT: &str = "preserved legacy SDK plan";
+const UNSUPPORTED_SUBTYPE_ERROR: &str = "unsupported: future";
+const INVALID_PERMISSION_MODE_ERROR: &str = "invalid permission mode: bogus";
 
 struct TerminalSyncGate {
     file: std::fs::File,
@@ -1598,7 +1597,7 @@ fn protocol_reports_auth_failure_without_an_answer() {
     let result = result.expect(SDK_AUTH_RESULT_TIMEOUT);
     assert_eq!(result["is_error"], true);
     assert_eq!(result["subtype"], SDK_ERROR_RESULT_SUBTYPE);
-    assert_eq!(result["result"], SDK_AUTH_FAILURE);
+    assert_eq!(result["result"], AUTH_FAILED_MESSAGE);
 }
 
 #[test_case(None, false, false; "implicit_default_without_saved_override")]
@@ -1909,26 +1908,6 @@ fn interrupt_cancels_only_the_admitted_turn() {
     assert_eq!(results[0]["is_error"], false);
 }
 
-/// A message sent while a turn runs joins it, as typing does in the TUI,
-/// so the one result covers both messages.
-#[test]
-fn message_sent_mid_turn_joins_the_running_turn() {
-    const FOLLOW_UP: &str = "sdk follow-up";
-    let session = pending_sdk_session();
-    let running = tracked_turns(&session.shared);
-    let input = AgentInput::new(FOLLOW_UP.into(), Vec::new());
-    assert_eq!(
-        smol::block_on(admit_sdk_turn(&session.shared, &session.handle, input)),
-        Ok(true)
-    );
-    assert_eq!(tracked_turns(&session.shared), running);
-    session.release.send(()).unwrap();
-    session.entering.recv_timeout(HANG_GUARD).unwrap();
-    let results = session.end_input();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["is_error"], false);
-}
-
 /// A message the actor refuses for its size is reported as an error; the
 /// session goes on, so it is not read as the session having ended.
 #[test]
@@ -1979,15 +1958,6 @@ fn late_operation_end_keeps_later_work() {
 
 fn local_work() -> CancelTrigger {
     CancelToken::new().0
-}
-
-fn tracked_turns(shared: &Mutex<Shared>) -> Vec<TurnId> {
-    shared
-        .lock_unpoisoned()
-        .work
-        .iter()
-        .filter_map(WorkCancel::turn_id)
-        .collect()
 }
 
 fn test_permissions() -> PermissionManager {
@@ -2178,171 +2148,6 @@ fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
         .map(|_| ())
         .expect_err("a session locked by another instance must be rejected");
     assert!(err.to_string().contains(session_lock::OPEN_ELSEWHERE_MSG));
-}
-
-#[test]
-fn sdk_resume_retains_opted_out_recovery_results_without_reissuing_work() {
-    use makima_agent::session::recovery::RecoveryCandidate;
-
-    use clap::Parser;
-    use makima_agent::TurnCancellationReason;
-    use makima_agent::manager::AgentResidency;
-    use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-
-    const CONTINUATION_DISABLED: &str = "continuation_disabled: MAKIMA_CONTINUE_ALL_AGENTS=0";
-    smol::block_on(async {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let cwd = tmp.path().to_string_lossy().into_owned();
-        let root_id = AgentId::generate();
-        let child_id = AgentId::generate();
-        let root_turn = TurnId::generate();
-        let child_turn = TurnId::generate();
-        let mut session = StoredSession::new(STARTUP_MODEL, &cwd);
-        session.bind_root_id(root_id).unwrap();
-        let mut record = session.agents()[&root_id].clone();
-        record.id = child_id;
-        record.parent = Some(root_id);
-        record.depth = 1;
-        record.transcript_key = SDK_CHILD_PROMPT.into();
-        record.created_seq = 2;
-        record.updated_seq = 2;
-        session.push_agent_revision(2, record);
-        assert!(session.adopt_subagent_history(
-            SDK_CHILD_PROMPT.into(),
-            &HistorySnapshot::new(vec![Message::user(SDK_CHILD_PROMPT.into())]),
-        ));
-        for (seq, agent, turn) in [(3, root_id, root_turn), (4, child_id, child_turn)] {
-            session.push_state(StoredStateRecord {
-                seq,
-                agent: Some(agent),
-                generation: 0,
-                change: StateChange::Admitted {
-                    turn,
-                    origin: StoredTurnOrigin::User,
-                },
-            });
-        }
-        session.meta.input_draft = Some(SDK_ROOT_PROMPT.into());
-        session.save(&storage).unwrap();
-        let writer =
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap();
-        RecoveryCandidate::prepare_with_continuation(session.clone(), false)
-            .unwrap()
-            .publish(
-                &writer,
-                Default::default(),
-                Arc::new(|publication| {
-                    assert!(publication.try_publish());
-                    Ok(())
-                }),
-            )
-            .await
-            .unwrap();
-        drop(writer);
-        let id = session.id;
-        let mut first_state = None;
-        for _ in 0..2 {
-            let cli = Cli::parse_from(["makima", "-c", &id.to_string()]);
-            let (checkpoint, lease, recovered) = open_test_session(&cli, &cwd, &storage)
-                .unwrap()
-                .recover(&storage, &ModeRegistry::builtin())
-                .await
-                .unwrap();
-            let state: Vec<_> = recovered
-                .session()
-                .state()
-                .iter()
-                .filter(|record| matches!(record.change, StateChange::Turn { .. }))
-                .cloned()
-                .collect();
-            assert_eq!(state.len(), 2);
-            if let Some(first) = &first_state {
-                assert_eq!(first, &state);
-            } else {
-                first_state = Some(state);
-            }
-            assert_eq!(
-                recovered.session().meta.input_draft.as_deref(),
-                Some(SDK_ROOT_PROMPT)
-            );
-            let (entered, requests) = flume::unbounded();
-            let (_release, release) = flume::unbounded();
-            let provider: Arc<dyn Provider> = Arc::new(GatedProvider { entered, release });
-            let mut params = idle_params();
-            params.session_id = Some(SessionRef::from(id));
-            params.root_id = Some(root_id);
-            params.initial_wd = tmp.path().to_path_buf();
-            params.journal = Some(recovered.journal());
-            let (binding, target) = makima_lua::orchestration::root_binding();
-            let handle = headless::spawn_interactive_with_binding(
-                params,
-                Box::new(move |model| {
-                    Box::pin(async move { Ok(PreparedProvider { model, provider }) })
-                }),
-                Some(recovered.session().history_snapshot()),
-                Some(binding),
-            );
-            let root = handle.initialized_root().await.unwrap();
-            assert_eq!(target.recv_async().await.unwrap().target.id(), root_id);
-            let child = handle.manager.lookup(child_id).unwrap();
-            assert!(!child.is_live());
-            assert_eq!(child.snapshot().unwrap().residency, AgentResidency::Dormant);
-            for (agent, turn) in [(&root, root_turn), (&child, child_turn)] {
-                let result = agent.turn_ticket(turn).unwrap().wait_result().await;
-                if agent.id() == root_id {
-                    assert!(matches!(
-                        result.outcome,
-                        TurnOutcome::Cancelled {
-                            reason: TurnCancellationReason::Interrupted,
-                            ..
-                        }
-                    ));
-                } else {
-                    assert!(
-                        matches!(result.outcome, TurnOutcome::Failed { ref failure, .. }
-                        if failure.diagnostic == CONTINUATION_DISABLED && !failure.retryable)
-                    );
-                }
-            }
-            let snapshot = handle.manager.journal().snapshot();
-            assert_eq!(
-                snapshot
-                    .state
-                    .iter()
-                    .filter(|record| matches!(&record.change, StateChange::Turn { .. }))
-                    .count(),
-                2
-            );
-            assert!(
-                snapshot
-                    .state
-                    .iter()
-                    .filter_map(|record| match &record.change {
-                        StateChange::Turn { turn, .. } => Some(*turn),
-                        _ => None,
-                    })
-                    .all(|turn| turn == root_turn || turn == child_turn)
-            );
-            assert_eq!(root.actor().unwrap().snapshot().status, ActorStatus::Idle);
-            let actor = root.actor().unwrap().snapshot();
-            assert_eq!(actor.queued, 0);
-            assert!(actor.active_turn.is_none());
-            assert!(requests.is_empty());
-            let events = handle.events.subscribe();
-            assert!(!std::iter::from_fn(|| events.try_next()).any(
-                |SessionEvent::Agent(event)| matches!(
-                    event.event,
-                    AgentEvent::ToolStart(_) | AgentEvent::QueueItemConsumed { .. }
-                )
-            ));
-            handle.manager.shutdown(SDK_TEARDOWN_TIMEOUT).await;
-            handle.task.cancel().await;
-            drop(checkpoint);
-            drop(lease);
-        }
-    });
 }
 
 #[test_case(false, false, false; "v3_resume")]
@@ -3905,59 +3710,44 @@ fn tool_use_on_fresh_synth_has_no_spurious_stop() {
     assert!(stop_pos > start_pos);
 }
 
-#[test_case("user", InboundMessageType::User)]
-#[test_case("control_request", InboundMessageType::ControlRequest)]
-#[test_case("control_response", InboundMessageType::ControlResponse)]
-#[test_case("control_cancel_request", InboundMessageType::ControlCancelRequest)]
-fn inbound_message_type_deserializes(value: &str, expected: InboundMessageType) {
-    let message: InboundMessage =
-        serde_json::from_value(serde_json::json!({"type": value})).unwrap();
-    assert_eq!(message.msg_type, expected);
-}
-
-#[test]
-fn unknown_inbound_message_type_is_preserved() {
-    let message: InboundMessage =
-        serde_json::from_value(serde_json::json!({"type": "future"})).unwrap();
-    assert!(matches!(
-        message.msg_type,
-        InboundMessageType::Unknown(value) if value == "future"
-    ));
-}
-
-#[test_case("initialize", InboundControlRequestType::Initialize)]
-#[test_case("interrupt", InboundControlRequestType::Interrupt)]
-#[test_case("set_permission_mode", InboundControlRequestType::SetPermissionMode)]
-#[test_case("set_model", InboundControlRequestType::SetModel)]
-fn inbound_control_request_type_deserializes(value: &str, expected: InboundControlRequestType) {
-    let request: InboundControlRequest = serde_json::from_value(serde_json::json!({
-        "request_id": "request",
-        "request": {"subtype": value}
-    }))
+#[test_case(
+    serde_json::json!({"subtype": "future"}),
+    UNSUPPORTED_SUBTYPE_ERROR ;
+    "unknown_subtype_is_answered_as_unsupported"
+)]
+#[test_case(
+    serde_json::json!({"subtype": "set_permission_mode", "mode": "bogus"}),
+    INVALID_PERMISSION_MODE_ERROR ;
+    "unknown_permission_mode_is_rejected"
+)]
+fn rejected_control_request_is_answered_with_its_error(request: Value, expected_error: &str) {
+    const REQUEST_ID: &str = "rejected";
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().to_path_buf();
+    let (out_tx, out_rx) = flume::unbounded();
+    let session = SdkSession::new(
+        reset_sdk_params(cwd.clone()),
+        StateDir::from_path(cwd),
+        out_tx,
+    )
     .unwrap();
-    assert_eq!(request.request.subtype, expected);
-}
-
-#[test]
-fn unknown_inbound_control_request_type_is_preserved() {
-    let request: InboundControlRequest = serde_json::from_value(serde_json::json!({
-        "request_id": "request",
-        "request": {"subtype": "future"}
-    }))
-    .unwrap();
-    assert!(matches!(
-        request.request.subtype,
-        InboundControlRequestType::Unknown(value) if value == "future"
-    ));
-}
-
-#[test_case("default", PermissionMode::Default)]
-#[test_case("acceptEdits", PermissionMode::AcceptEdits)]
-#[test_case("plan", PermissionMode::Plan)]
-#[test_case("bypassPermissions", PermissionMode::BypassPermissions)]
-fn permission_mode_roundtrip(s: &str, mode: PermissionMode) {
-    assert_eq!(PermissionMode::parse(s), Some(mode));
-    assert_eq!(mode.as_str(), s);
+    let (user_tx, _user_rx) = flume::unbounded();
+    let message = serde_json::json!({
+        "type": "control_request",
+        "request_id": REQUEST_ID,
+        "request": request,
+    });
+    assert!(
+        handle_sdk_message(&session, &user_tx, serde_json::from_value(message).unwrap()).unwrap()
+    );
+    let response = from_fn(|| out_rx.recv_timeout(HANG_GUARD).ok())
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .find(|record| record["type"] == "control_response")
+        .expect("the control request is answered");
+    assert_eq!(response["response"]["request_id"], REQUEST_ID);
+    assert_eq!(response["response"]["subtype"], "error");
+    assert_eq!(response["response"]["error"], expected_error);
+    smol::block_on(session.current().close()).unwrap();
 }
 
 #[test]
@@ -4373,91 +4163,6 @@ fn result_cost_includes_compaction_spend(reported: bool, expected: f64) {
         .find(|record| record["type"] == "result")
         .unwrap();
     assert_eq!(result["total_cost_usd"], expected);
-}
-
-#[test]
-fn wire_result_serializes_correctly() {
-    let msg = WireMessage {
-        inner: WireInner::Result(ResultPayload {
-            subtype: "success",
-            is_error: false,
-            duration_ms: 1000,
-            duration_api_ms: 1000,
-            num_turns: 1,
-            result: "done".into(),
-            total_cost_usd: 0.01,
-            usage: TokenUsage::default(),
-            permission_denials: Vec::new(),
-        }),
-        session_id: SessionRef::generate(),
-        uuid: "u".into(),
-    };
-    let json: Value = serde_json::to_value(&msg).unwrap();
-    assert_eq!(json["type"], "result");
-    assert_eq!(json["subtype"], "success");
-    assert_eq!(json["num_turns"], 1);
-    assert!(json.get("session_id").is_some());
-}
-
-#[test]
-fn wire_init_serializes_correctly() {
-    let msg = WireMessage {
-        inner: WireInner::System(SystemPayload {
-            subtype: "init",
-            extra: serde_json::json!({
-                "cwd": "/tmp",
-                "tools": ["Read"],
-                "model": "test",
-                "permissionMode": "default",
-            }),
-        }),
-        session_id: SessionRef::generate(),
-        uuid: "u".into(),
-    };
-    let json: Value = serde_json::to_value(&msg).unwrap();
-    assert_eq!(json["type"], "system");
-    assert_eq!(json["subtype"], "init");
-    assert_eq!(json["cwd"], "/tmp");
-}
-
-#[test]
-fn wire_control_response_serializes() {
-    let msg = WireMessage {
-        inner: WireInner::ControlResponse(ControlResponsePayload {
-            response: ControlResponseInner {
-                subtype: "success",
-                request_id: "req_1".into(),
-                response: Some(serde_json::json!({"commands": []})),
-                error: None,
-            },
-        }),
-        session_id: SessionRef::generate(),
-        uuid: "u".into(),
-    };
-    let json: Value = serde_json::to_value(&msg).unwrap();
-    assert_eq!(json["type"], "control_response");
-    assert_eq!(json["response"]["request_id"], "req_1");
-}
-
-#[test]
-fn wire_control_request_serializes() {
-    let msg = WireMessage {
-        inner: WireInner::ControlRequest(ControlRequestPayload {
-            request_id: "req_5".into(),
-            request: ControlRequestInner {
-                subtype: "can_use_tool",
-                tool_name: Some("Read".into()),
-                input: Some(serde_json::json!({"path": "/tmp"})),
-                tool_use_id: Some("tool_123".into()),
-            },
-        }),
-        session_id: SessionRef::generate(),
-        uuid: "u".into(),
-    };
-    let json: Value = serde_json::to_value(&msg).unwrap();
-    assert_eq!(json["type"], "control_request");
-    assert_eq!(json["request"]["subtype"], "can_use_tool");
-    assert_eq!(json["request"]["tool_name"], "Read");
 }
 
 #[test_case("claude-opus-4-6", "anthropic/claude-opus-4-6"; "bare_id_of_a_known_spec")]

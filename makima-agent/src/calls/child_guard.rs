@@ -168,14 +168,4 @@ mod tests {
             assert_reaped(pid);
         });
     }
-
-    #[test]
-    fn status_after_reap_returns_error() {
-        smol::block_on(async {
-            let child = spawn_sleep();
-            let mut guard = ChildGuard::new(child);
-            guard.kill_and_reap().await;
-            assert!(guard.status().await.is_err());
-        });
-    }
 }

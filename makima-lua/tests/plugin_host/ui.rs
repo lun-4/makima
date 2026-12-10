@@ -125,7 +125,7 @@ fn host_list_picker_roundtrip_with_age() {
 fn host_list_picker_ui_drop_drains_callbacks() {
     use makima_lua::{PickerEvent, UiAction};
 
-    const QUIET: Duration = Duration::from_millis(200);
+    const LIVE_CHANGE_FLASH: &str = "change:1";
     let host = PluginHost::new(fresh_registry()).unwrap();
     host.load_source(
         "p",
@@ -148,14 +148,17 @@ fn host_list_picker_ui_drop_drains_callbacks() {
     .unwrap();
     let rx = host.ui_action_rx();
     let handle = host.event_handle();
-    let completion = run_command(&host.command_registry(), "/pick", 0, None);
-
-    let UiAction::OpenListPicker { id, reply_tx, .. } = rx
-        .recv_timeout(HANG_GUARD)
-        .expect("OpenListPicker action never arrived")
-    else {
-        panic!("expected an OpenListPicker action");
+    let open_picker = || {
+        let completion = run_command(&host.command_registry(), "/pick", 0, None);
+        let UiAction::OpenListPicker { id, reply_tx, .. } = rx
+            .recv_timeout(HANG_GUARD)
+            .expect("OpenListPicker action never arrived")
+        else {
+            panic!("expected an OpenListPicker action");
+        };
+        (completion, id, reply_tx)
     };
+    let (completion, id, reply_tx) = open_picker();
 
     drop(reply_tx);
     completion
@@ -170,9 +173,14 @@ fn host_list_picker_ui_drop_drains_callbacks() {
         "a dropped UI must report a clean dismiss"
     );
 
+    let (_live_completion, live_id, _live_reply_tx) = open_picker();
     handle.picker_event(id, PickerEvent::Change { index: 0 });
-    assert!(
-        rx.recv_timeout(QUIET).is_err(),
+    handle.picker_event(live_id, PickerEvent::Change { index: 0 });
+    let UiAction::Flash(msg) = rx.recv_timeout(HANG_GUARD).unwrap() else {
+        panic!("expected the live picker's on_change flash");
+    };
+    assert_eq!(
+        msg, LIVE_CHANGE_FLASH,
         "drained entry must not fire on_change"
     );
 }

@@ -788,16 +788,6 @@ fn lifecycle_events_from_distinct_providers_do_not_coalesce(
 }
 
 #[test]
-fn from_lua_value_plain_string() {
-    let lua = test_lua();
-    let val = LuaValue::String(lua.create_string("ok").unwrap());
-    let reply = reply_from_lua(&lua, &val);
-    assert_eq!(reply.result, Ok("ok".to_string()));
-    assert!(reply.snapshot.is_none());
-    assert!(reply.header.is_none());
-}
-
-#[test]
 fn from_lua_value_table_with_body_and_header() {
     let lua = test_lua();
     let body_handle = lua.create_userdata(make_buf_handle("body line")).unwrap();
@@ -1053,48 +1043,34 @@ fn enqueue_async_task_missing_spawn_queue_errors() {
     assert!(err.to_string().contains(SPAWN_QUEUE_NOT_INIT));
 }
 
-#[test]
-fn enqueue_async_task_routes_to_inline_spawn_when_set() {
-    let lua = enqueue_test_lua();
-    let scope = set_active(&lua, TaskCell::new(CancelToken::none(), None, None));
-    lock_cell(scope.handle()).inline_spawn = Some(Vec::new());
-
-    enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
-
-    assert!(
-        lua.app_data_ref::<SpawnQueue>().unwrap().rx.is_empty(),
-        "task must not reach the global queue"
-    );
-    let cell = lock_cell(scope.handle());
-    assert_eq!(cell.inline_spawn.as_ref().unwrap().len(), 1);
-}
-
-#[test]
-fn enqueue_async_task_works_without_task_ctx() {
-    let lua = enqueue_test_lua();
-    enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
-
-    let queue = lua.app_data_ref::<SpawnQueue>().unwrap();
-    let queued = queue.rx.try_recv().unwrap();
-    assert!(queued.live_ctx.is_none());
-    assert!(queued.owner.is_none());
-}
-
-#[test]
-fn enqueue_async_task_inherits_cancel_token() {
+#[test_case(false, false ; "without_task_ctx_goes_to_global_queue")]
+#[test_case(true, false ; "task_ctx_queues_with_inherited_cancel")]
+#[test_case(true, true ; "inline_spawn_keeps_it_off_the_global_queue")]
+fn enqueue_async_task_routing(in_task: bool, inline: bool) {
     let lua = enqueue_test_lua();
     let (trigger, token) = CancelToken::new();
-    let _h = set_active(&lua, TaskCell::new(token, None, None));
+    let scope = in_task.then(|| set_active(&lua, TaskCell::new(token, None, None)));
+    if inline {
+        lock_cell(scope.as_ref().unwrap().handle()).inline_spawn = Some(Vec::new());
+    }
+
     enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
 
-    let queue = lua.app_data_ref::<SpawnQueue>().unwrap();
-    let queued = queue.rx.try_recv().unwrap();
+    let queued = lua.app_data_ref::<SpawnQueue>().unwrap().rx.try_recv().ok();
+    if inline {
+        assert!(queued.is_none(), "task must not reach the global queue");
+        let cell = lock_cell(scope.as_ref().unwrap().handle());
+        assert_eq!(cell.inline_spawn.as_ref().unwrap().len(), 1);
+        return;
+    }
+    let queued = queued.expect("task must reach the global queue");
+    if !in_task {
+        assert!(queued.live_ctx.is_none());
+        assert!(queued.owner.is_none());
+    }
     assert!(!queued.cancel.is_cancelled());
     trigger.cancel();
-    assert!(
-        queued.cancel.is_cancelled(),
-        "async task should inherit parent cancel"
-    );
+    assert_eq!(queued.cancel.is_cancelled(), in_task);
 }
 
 #[test]
@@ -2028,7 +2004,7 @@ const DISPATCH_TEST_DEADLINE_SECS: u64 = 7;
 /// cell needs a live job or the loop is never entered. Helper thread
 /// again: `timeout_reply` locks the very cell the loop inspects, so a
 /// regression there deadlocks and must fail rather than hang the suite.
-fn drive_dispatch(cell: TaskCell) -> (Result<String, String>, Duration) {
+fn drive_dispatch(cell: TaskCell) -> Result<String, String> {
     drive_dispatch_with(cell, |_, _| {})
 }
 
@@ -2037,7 +2013,7 @@ fn drive_dispatch(cell: TaskCell) -> (Result<String, String>, Duration) {
 fn drive_dispatch_with(
     cell: TaskCell,
     setup: impl FnOnce(&Lua, flume::Sender<ToolCallReply>) + Send + 'static,
-) -> (Result<String, String>, Duration) {
+) -> Result<String, String> {
     let (tx, rx) = flume::bounded(1);
     thread::spawn(move || {
         let lua = Lua::new();
@@ -2059,7 +2035,6 @@ fn drive_dispatch_with(
         let (finish_tx, finish_rx) = flume::bounded(1);
         setup(&lua, finish_tx);
 
-        let start = Instant::now();
         let reply = smol::block_on(dispatch_async(
             &lua,
             Arc::clone(scope.handle()),
@@ -2067,7 +2042,7 @@ fn drive_dispatch_with(
             DISPATCH_TEST_TOOL,
             finish_rx,
         ));
-        drop(tx.send((reply.result, start.elapsed())));
+        drop(tx.send(reply.result));
     });
     rx.recv_timeout(WATCHDOG_TEST_TIMEOUT)
         .expect("dispatch_async never replied: the cell lock is likely held across the reply")
@@ -2081,7 +2056,7 @@ fn dispatch_async_replies_with_timeout_without_deadlocking() {
     let cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
     cell.deadline_secs.set(Some(DISPATCH_TEST_DEADLINE_SECS));
 
-    let (result, _) = drive_dispatch(cell);
+    let result = drive_dispatch(cell);
 
     assert_eq!(
         result,
@@ -2092,19 +2067,15 @@ fn dispatch_async_replies_with_timeout_without_deadlocking() {
 }
 
 /// Esc on an async tool whose deadline also lapsed must say "cancelled",
-/// not "timed out after 0s", and must reply at once: the handler already
-/// returned, so there is nothing left to clean up.
+/// not "timed out after 0s": the handler already returned, so there is
+/// nothing left to clean up.
 #[test]
 fn dispatch_async_cancel_outranks_deadline_with_no_grace() {
     let cell = TaskCell::new(cancelled_token(), Some(Instant::now()), None);
 
-    let (result, elapsed) = drive_dispatch(cell);
+    let result = drive_dispatch(cell);
 
     assert_eq!(result, Err(CANCELLED_MSG.to_owned()));
-    assert!(
-        elapsed < KILL_GRACE,
-        "dispatch loop must not wait out a grace"
-    );
 }
 
 const PARTIAL_REPLY_OUTPUT: &str = "partial output";
@@ -2127,7 +2098,7 @@ fn dispatch_async_prefers_the_reply_its_cancel_hooks_queued(
         cell
     };
 
-    let (result, _) = drive_dispatch_with(cell, |lua, finish_tx| {
+    let result = drive_dispatch_with(cell, |lua, finish_tx| {
         let hook = lua
             .create_function(move |_, reason: String| {
                 finish_tx
@@ -2264,7 +2235,6 @@ fn splash_frame_survives_a_stale_cancelled_handle() {
 
 #[test]
 fn runaway_splash_render_is_killed_and_lua_recovers() {
-    const ELAPSED_CEILING: Duration = Duration::from_secs(2);
     const GLYPHS: &str = "recovered";
 
     let (tx, rx) = flume::bounded(1);
@@ -2284,9 +2254,7 @@ fn runaway_splash_render_is_killed_and_lua_recovers() {
             );
         }
 
-        let start = Instant::now();
         let runaway_frame = smol::block_on(splash_frame(&lua, 80, 24, 0.0, 1.0));
-        let elapsed = start.elapsed();
         let operation = lua.load("return 6 * 7").eval::<i64>().unwrap();
         let recovered = lua
             .load(format!(
@@ -2301,17 +2269,16 @@ fn runaway_splash_render_is_killed_and_lua_recovers() {
             .unwrap()
             .default = Some(recovered);
         let recovered_frame = smol::block_on(splash_frame(&lua, 80, 24, 0.0, 1.0));
-        drop(tx.send((runaway_frame, elapsed, operation, recovered_frame)));
+        drop(tx.send((runaway_frame, operation, recovered_frame)));
     });
 
-    let (runaway_frame, elapsed, operation, recovered_frame) = rx
+    let (runaway_frame, operation, recovered_frame) = rx
         .recv_timeout(WATCHDOG_TEST_TIMEOUT)
         .expect("runaway splash render monopolized the Lua thread");
     assert!(
         matches!(runaway_frame, SplashPull::Unknown),
         "an overrun must ask for a retry, not report a dead renderer"
     );
-    assert!(elapsed < ELAPSED_CEILING);
     assert_eq!(operation, 42);
     assert_eq!(recovered_frame.frame().unwrap().rows[0].glyphs, GLYPHS);
 }

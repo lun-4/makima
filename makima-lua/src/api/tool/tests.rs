@@ -79,8 +79,14 @@ fn collect_twice(lua: &Lua) {
     lua.gc_collect().unwrap();
 }
 
-#[test]
-fn failed_completion_hook_validation_releases_callback_capture() {
+#[test_case::test_case("on_accept = true", true; "invalid_completion_hook")]
+#[test_case::test_case(r#"policy = "replace", mode = "replace""#, true; "conflicting_mode_and_policy")]
+#[test_case::test_case(r#"policy = "invalid""#, true; "invalid_policy")]
+#[test_case::test_case("", false; "missing_handler")]
+fn rejected_command_registration_releases_completion_capture(
+    completion_fields: &str,
+    with_handler: bool,
+) {
     let lua = Lua::new();
     lua.set_app_data(CommandHandlerMap::new());
     let captured = Arc::new(());
@@ -92,94 +98,28 @@ fn failed_completion_hook_validation_releases_callback_capture() {
                 lua.create_table()
             })
             .unwrap();
-        let completion = lua.create_table().unwrap();
-        completion.set("get_items", get_items).unwrap();
-        completion.set("on_accept", true).unwrap();
-        let descriptor = lua.create_table().unwrap();
-        descriptor.set("name", "value").unwrap();
-        descriptor.set("type", "string").unwrap();
-        descriptor.set("completion", completion).unwrap();
-        let arguments = lua.create_table().unwrap();
-        arguments.raw_set(1, descriptor).unwrap();
-        let spec = lua.create_table().unwrap();
-        spec.set("name", "/test").unwrap();
-        spec.set("tui_only", false).unwrap();
-        spec.set("arguments", arguments).unwrap();
-        spec.set("handler", lua.create_function(|_, ()| Ok(())).unwrap())
+        let spec: Table = lua
+            .load(format!(
+                r#"return {{
+                    name = "/test",
+                    tui_only = false,
+                    arguments = {{ {{ name = "value", type = "string", completion = {{ {completion_fields} }} }} }},
+                }}"#
+            ))
+            .eval()
             .unwrap();
-        register_command_from_lua(&lua, &spec, Arc::from("test"), Arc::default())
-            .expect_err("invalid completion hook");
-    }
-    collect_twice(&lua);
-    assert_eq!(Arc::strong_count(&captured), 1);
-}
-
-#[test_case::test_case(true, "replace"; "conflicting_mode_and_policy")]
-#[test_case::test_case(false, "invalid"; "invalid_policy")]
-fn failed_completion_policy_validation_releases_callback_capture(include_mode: bool, policy: &str) {
-    let lua = Lua::new();
-    lua.set_app_data(CommandHandlerMap::new());
-    let captured = Arc::new(());
-    {
-        let held = Arc::clone(&captured);
-        let get_items = lua
-            .create_function(move |lua, ()| {
-                let _ = &held;
-                lua.create_table()
-            })
+        let completion: Table = spec
+            .get::<Table>("arguments")
+            .and_then(|arguments| arguments.get::<Table>(1))
+            .and_then(|descriptor| descriptor.get("completion"))
             .unwrap();
-        let completion = lua.create_table().unwrap();
         completion.set("get_items", get_items).unwrap();
-        completion.set("policy", policy).unwrap();
-        if include_mode {
-            completion.set("mode", "replace").unwrap();
+        if with_handler {
+            spec.set("handler", lua.create_function(|_, ()| Ok(())).unwrap())
+                .unwrap();
         }
-        let descriptor = lua.create_table().unwrap();
-        descriptor.set("name", "value").unwrap();
-        descriptor.set("type", "string").unwrap();
-        descriptor.set("completion", completion).unwrap();
-        let arguments = lua.create_table().unwrap();
-        arguments.raw_set(1, descriptor).unwrap();
-        let spec = lua.create_table().unwrap();
-        spec.set("name", "/test").unwrap();
-        spec.set("tui_only", false).unwrap();
-        spec.set("arguments", arguments).unwrap();
-        spec.set("handler", lua.create_function(|_, ()| Ok(())).unwrap())
-            .unwrap();
         register_command_from_lua(&lua, &spec, Arc::from("test"), Arc::default())
-            .expect_err("invalid completion policy");
-    }
-    collect_twice(&lua);
-    assert_eq!(Arc::strong_count(&captured), 1);
-}
-
-#[test]
-fn missing_handler_releases_parsed_completion_capture() {
-    let lua = Lua::new();
-    lua.set_app_data(CommandHandlerMap::new());
-    let captured = Arc::new(());
-    {
-        let held = Arc::clone(&captured);
-        let get_items = lua
-            .create_function(move |lua, ()| {
-                let _ = &held;
-                lua.create_table()
-            })
-            .unwrap();
-        let completion = lua.create_table().unwrap();
-        completion.set("get_items", get_items).unwrap();
-        let descriptor = lua.create_table().unwrap();
-        descriptor.set("name", "value").unwrap();
-        descriptor.set("type", "string").unwrap();
-        descriptor.set("completion", completion).unwrap();
-        let arguments = lua.create_table().unwrap();
-        arguments.raw_set(1, descriptor).unwrap();
-        let spec = lua.create_table().unwrap();
-        spec.set("name", "/test").unwrap();
-        spec.set("tui_only", false).unwrap();
-        spec.set("arguments", arguments).unwrap();
-        register_command_from_lua(&lua, &spec, Arc::from("test"), Arc::default())
-            .expect_err("missing handler");
+            .expect_err("invalid command spec");
     }
     collect_twice(&lua);
     assert_eq!(Arc::strong_count(&captured), 1);
@@ -749,15 +689,6 @@ fn from_lua_value_table_with_markdown_format_and_is_error_captures_format() {
 }
 
 #[test]
-fn from_lua_value_table_without_format_defaults_to_plain() {
-    let lua = Lua::new();
-    let val = reply_table(&lua, "hi", None, false);
-    let reply = reply_from_lua(&lua, &val);
-    assert_eq!(reply.result, Ok("hi".to_string()));
-    assert_eq!(reply.format, LuaOutputFormat::Plain);
-}
-
-#[test]
 fn from_lua_value_non_table_defaults_to_plain() {
     let lua = Lua::new();
     let string_val = LuaValue::String(lua.create_string("hello").unwrap());
@@ -846,14 +777,4 @@ fn start_annotation_count(field: &str, input: Value, expected: Option<&str>) {
         ..invocation(input)
     };
     assert_eq!(inv.start_annotation(), expected.map(String::from));
-}
-
-#[test]
-fn start_without_tool_use_id_is_noop() {
-    let inv = LuaToolInvocation {
-        has_start_fn: true,
-        ..invocation(serde_json::json!({"code": "x"}))
-    };
-    let ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
-    smol::block_on(inv.start(&ctx));
 }

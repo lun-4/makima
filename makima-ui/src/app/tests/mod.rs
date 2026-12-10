@@ -1135,15 +1135,6 @@ fn wait_for_receiver<T>(receiver: &flume::Receiver<T>, what: &str) -> T {
         .unwrap_or_else(|_| panic!("timed out waiting: {what}"))
 }
 
-fn warm_splash_host(handle: &makima_lua::EventHandle) {
-    handle
-        .request_splash_frame(80, 20, 0.0, 1.0)
-        .expect("splash host is running")
-        .recv_timeout(SETTLE_TIMEOUT)
-        .expect("splash host replied")
-        .expect("splash rendered a frame");
-}
-
 pub(crate) fn settle_command_matcher(app: &mut App) {
     app.command_palette.settle_matcher();
 }

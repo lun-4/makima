@@ -7,7 +7,7 @@ pub mod request_inputs;
 mod run;
 mod streaming;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 pub mod tool_dispatch;
 mod turn_types;
 

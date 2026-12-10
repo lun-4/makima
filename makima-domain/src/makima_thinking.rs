@@ -448,16 +448,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn optional_stored_thinking_into_config_none() {
-        assert_eq!(ThinkingConfig::from(None), ThinkingConfig::Off);
-    }
-
-    #[test]
-    fn optional_stored_thinking_into_config_some() {
-        assert_eq!(
-            ThinkingConfig::from(Some(StoredThinking::Adaptive)),
-            ThinkingConfig::Adaptive
-        );
+    #[test_case::test_case(None => ThinkingConfig::Off ; "none_is_off")]
+    #[test_case::test_case(Some(StoredThinking::Adaptive) => ThinkingConfig::Adaptive ; "some_converts")]
+    fn optional_stored_thinking_into_config(stored: Option<StoredThinking>) -> ThinkingConfig {
+        ThinkingConfig::from(stored)
     }
 }

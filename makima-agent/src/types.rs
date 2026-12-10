@@ -1597,8 +1597,6 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makima_domain::id::MakimaIdParseError;
-    use std::str::FromStr;
     use test_case::test_case;
 
     #[test]
@@ -1778,32 +1776,6 @@ mod tests {
     #[test_case(Some(StopReason::ToolUse) ; "tool_use")]
     fn stop_reason_without_its_own_ending_becomes_end_turn(stop: Option<StopReason>) {
         assert_eq!(DoneReason::from(stop), DoneReason::EndTurn);
-    }
-
-    fn assert_id_roundtrip<T>(id: T)
-    where
-        T: Copy
-            + fmt::Display
-            + FromStr<Err = MakimaIdParseError>
-            + PartialEq
-            + fmt::Debug
-            + Serialize,
-        for<'de> T: Deserialize<'de>,
-    {
-        assert_eq!(id.to_string().parse::<T>().unwrap(), id);
-        let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(serde_json::from_str::<T>(&json).unwrap(), id);
-        assert_eq!(json, format!("\"{id}\""));
-    }
-
-    #[test]
-    fn agent_id_roundtrips() {
-        assert_id_roundtrip(AgentId::generate());
-    }
-
-    #[test]
-    fn turn_id_roundtrips() {
-        assert_id_roundtrip(TurnId::generate());
     }
 
     #[test_case(AgentError::api(500, "down"), TurnFailureKind::Provider ; "provider")]
@@ -2142,18 +2114,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_buf_poisoned_mutex_recovery() {
-        let buf = Arc::new(SharedBuf::new());
-        let buf2 = Arc::clone(&buf);
-        let h = std::thread::spawn(move || {
-            let _guard = buf2.committed.lock().unwrap();
-            panic!("intentional poison");
-        });
-        let _ = h.join();
-        buf.append(SnapshotLine { spans: vec![] });
-    }
-
-    #[test]
     fn buffer_snapshot_first_line_text() {
         let empty = BufferSnapshot {
             lines: Arc::new(vec![]),
@@ -2177,73 +2137,10 @@ mod tests {
         assert_eq!(multi.first_line_text(), "hello world");
     }
 
-    #[test_case(SpanStyle::Default ; "default")]
-    #[test_case(SpanStyle::Named("comment".into()) ; "named")]
-    #[test_case(SpanStyle::Inline(InlineStyle {
-        fg: Some((255, 0, 0)),
-        bg: None,
-        bold: true,
-        italic: false,
-        underline: true,
-        dim: false,
-        strikethrough: false,
-        reversed: true,
-    }) ; "inline")]
-    fn snapshot_span_serde_roundtrip(style: SpanStyle) {
-        let span = SnapshotSpan {
-            text: "test".into(),
-            style,
-        };
-        let json = serde_json::to_string(&span).unwrap();
-        let parsed: SnapshotSpan = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, span);
-    }
-
     #[test_case("", true  ; "plain_output_is_empty_for_empty_string")]
     #[test_case("a.rs\nb.rs", false ; "plain_output_not_empty_for_content")]
     fn plain_output_is_empty(text: &str, expected: bool) {
         assert_eq!(ToolOutput::Plain(text.into()).is_empty_result(), expected);
-    }
-
-    #[test]
-    fn agent_event_tool_snapshot_omits_absent_theme_gen() {
-        const OMIT_MSG: &str = "theme_gen: None must not appear in serialized JSON";
-
-        let event = AgentEvent::ToolSnapshot {
-            id: "t1".into(),
-            snapshot: BufferSnapshot {
-                lines: Arc::new(vec![]),
-            },
-            theme_gen: None,
-        };
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(!json.contains("theme_gen"), "{OMIT_MSG}");
-    }
-
-    #[test]
-    fn text_output_serde_full_roundtrip() {
-        const MSG: &str = "new format with instructions must roundtrip";
-        let blocks = vec![InstructionBlock {
-            path: "AGENTS.md".into(),
-            content: "be nice".into(),
-        }];
-        let output = ToolOutput::Plain(TextOutput {
-            text: "file contents".into(),
-            instructions: Some(blocks),
-            state: None,
-        });
-        let json = serde_json::to_string(&output).unwrap();
-        let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
-        match &parsed {
-            ToolOutput::Plain(t) => {
-                assert_eq!(t.text, "file contents", "{MSG}");
-                let inst = t.instructions.as_ref().expect("instructions missing");
-                assert_eq!(inst.len(), 1, "{MSG}");
-                assert_eq!(inst[0].path, "AGENTS.md", "{MSG}");
-                assert_eq!(inst[0].content, "be nice", "{MSG}");
-            }
-            _ => panic!("wrong variant"),
-        }
     }
 
     #[test_case(

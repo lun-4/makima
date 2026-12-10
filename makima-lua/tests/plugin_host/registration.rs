@@ -53,7 +53,6 @@ fn register_echo_tool() {
     assert!(
         matches!(entry.source, ToolSource::Lua { ref plugin } if plugin.as_ref() == "echo_plugin"),
     );
-    assert_eq!(entry.tool.tool_kind(), None);
 
     let out = exec_tool(&reg, "echo_", serde_json::json!({"msg": "hello"})).unwrap();
     assert_eq!(out, "hello");
@@ -188,45 +187,30 @@ fn permission_scopes_valid_string_field_accepted() {
     assert!(reg.has("ok_scope"));
 }
 
-#[test]
-fn tool_kind_flows_to_trait() {
+#[test_case::test_case("", None, None ; "defaults")]
+#[test_case::test_case(r#"kind = "fetch","#, Some("fetch"), None ; "kind")]
+#[test_case::test_case(r#"examples = { { url = "https://example.com" } },"#, None, Some(serde_json::json!([{"url": "https://example.com"}])) ; "examples")]
+fn optional_tool_fields_flow_to_trait(
+    fields: &str,
+    kind: Option<&str>,
+    examples: Option<serde_json::Value>,
+) {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
-            name = "my_fetcher",
-            description = "fetches things",
-            schema = {MINIMAL_SCHEMA},
-            kind = "fetch",
-            handler = function() return "" end
-        }})"#,
-    );
-    host.load_source("kind_plugin", &src).unwrap();
-    let entry = reg.get("my_fetcher").expect("tool not registered");
-    assert_eq!(entry.tool.tool_kind(), Some("fetch"));
-}
-
-#[test]
-fn examples_table_flows_to_trait() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-
-    let src = format!(
-        r#"makima.api.register_tool({{
-            name = "with_examples",
+            name = "optional_fields",
             description = "test",
             schema = {STRING_FIELD_SCHEMA},
-            examples = {{ {{ url = "https://example.com" }} }},
+            {fields}
             handler = function() return "" end
         }})"#,
     );
-    host.load_source("examples_plugin", &src).unwrap();
-    let entry = reg.get("with_examples").expect("tool not registered");
-    assert_eq!(
-        entry.tool.examples(),
-        Some(serde_json::json!([{"url": "https://example.com"}]))
-    );
+    host.load_source("optional_fields_plugin", &src).unwrap();
+    let entry = reg.get("optional_fields").expect("tool not registered");
+    assert_eq!(entry.tool.tool_kind(), kind);
+    assert_eq!(entry.tool.examples(), examples);
 }
 
 #[test]

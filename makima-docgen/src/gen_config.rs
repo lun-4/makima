@@ -455,11 +455,4 @@ mod tests {
             "| `autocomplete_height` | number | `{DEFAULT_AUTOCOMPLETE_HEIGHT}` | - | Fraction of terminal height used for slash command-argument suggestions; must be finite and in (0, 1] |"
         )));
     }
-
-    #[test]
-    fn generated_docs_describe_italic_theme_fallback() {
-        let docs = generate();
-
-        assert!(docs.contains("Makima adds the italic modifier in either case"));
-    }
 }

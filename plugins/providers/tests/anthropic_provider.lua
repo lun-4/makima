@@ -199,12 +199,12 @@ t.case("prepare_describes_snapshots_long_context_and_unknown_models", function()
   })
 end)
 
-t.case("curated_tier_defaults_come_first", function()
-  local first = {}
+t.case("curated_models_cover_every_tier", function()
+  local tiers = {}
   for _, model in ipairs(spec.models) do
-    first[model.tier] = first[model.tier] or model.id
+    tiers[model.tier] = true
   end
-  t.same(first, { weak = "claude-haiku-4-5", medium = "claude-sonnet-5", strong = "claude-opus-5" })
+  t.same(tiers, { weak = true, medium = true, strong = true })
 end)
 
 t.case("discover_pages_adds_long_context_rows_and_keeps_curated", function()

@@ -363,13 +363,6 @@ fn cancel_preserves_descendant_chats_and_indices() {
     assert!(!app.chats[1].streaming_text_is_empty());
 }
 
-#[test]
-fn subagent_done_only_in_subagent_chat() {
-    let mut app = app_with_subagent();
-    finish_subagent_task(&mut app, false);
-    assert_ne!(app.chats[0].last_message_role(), Some(&DisplayRole::Done));
-}
-
 #[test_case(|app: &mut App| finish_subagent_task(app, false), DONE_TEXT,      &DisplayRole::Done  ; "task_success")]
 #[test_case(|app: &mut App| finish_subagent_task(app, true),  "result",       &DisplayRole::Error ; "task_failure")]
 fn subagent_terminal_marker(
@@ -381,6 +374,7 @@ fn subagent_terminal_marker(
     terminate(&mut app);
     assert_eq!(app.chats[1].last_message_text(), expected_text);
     assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
+    assert_ne!(app.chats[0].last_message_role(), Some(expected_role));
 }
 
 #[test_case(error_app  as fn(&mut App) ; "error")]
@@ -392,15 +386,6 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     terminate(&mut app);
     assert_eq!(app.chats[1].message_count(), count_before);
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
-}
-
-#[test_case(false, DONE_TEXT,  &DisplayRole::Done  ; "batch_subagent_success")]
-#[test_case(true,  "result",   &DisplayRole::Error ; "batch_subagent_failure")]
-fn batch_subagent_done_marker(is_error: bool, expected_text: &str, expected_role: &DisplayRole) {
-    let mut app = app_with_subagent_id("batch1__0");
-    finish_subagent(&mut app, "batch1__0", is_error);
-    assert_eq!(app.chats[1].last_message_text(), expected_text);
-    assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
 }
 
 #[test]

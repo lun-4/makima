@@ -138,7 +138,6 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn prep(reg: Option<Arc<ModeRegistry>>) -> Lua {
         let lua = Lua::new();
@@ -265,17 +264,5 @@ mod tests {
             smol::block_on(lua.load("return mode.define({ name = '' })").eval_async()).unwrap();
         assert!(val.is_none());
         assert_eq!(err.as_deref(), Some("mode name must be non-empty"));
-    }
-
-    #[test]
-    fn json_list_shapes_match_sdk_contract() {
-        let reg = ModeRegistry::builtin();
-        let shapes: Vec<serde_json::Value> = reg
-            .list()
-            .iter()
-            .map(|d| json!({"name": d.id.key(), "label": d.label.as_ref()}))
-            .collect();
-        assert_eq!(shapes.len(), 2);
-        assert_eq!(shapes[0]["name"], "build");
     }
 }

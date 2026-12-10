@@ -518,6 +518,22 @@ case("click_opens_the_session_under_the_pointer", function()
   eq(closed, true)
 end)
 
+case("typing_a_filter_keeps_or_clamps_the_selection", function()
+  local kept = picker({
+    { type = "key", key = "down" },
+    { type = "key", key = "s" },
+    { type = "key", key = "enter" },
+  })
+  eq(kept, "two", "a selection still in the filtered rows stays")
+  local clamped = picker({
+    { type = "key", key = "s" },
+    { type = "key", key = "e" },
+    { type = "key", key = "c" },
+    { type = "key", key = "enter" },
+  })
+  eq(clamped, "two", "a selection filtered out moves to a remaining row")
+end)
+
 case("rename_caret_click_edits_without_opening_a_session", function()
   local focused, renamed, closed = picker({
     { type = "key", key = "ctrl+r" },

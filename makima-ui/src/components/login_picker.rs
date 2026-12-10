@@ -12,6 +12,7 @@ use ratatui::widgets::Wrap;
 use smol::Task;
 
 use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
+use makima_config::providers::file_path;
 use makima_domain::ModelPolicy;
 use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
@@ -160,7 +161,15 @@ impl LoginPicker {
         let request = LoginRequest { provider: None };
         let task = smol::spawn(async move {
             let ui = Arc::new(TuiInteraction(events_tx.clone()));
-            let outcome = drive_login(&providers, ui, &storage, &model_policy, request).await;
+            let outcome = drive_login(
+                &providers,
+                ui,
+                &storage,
+                &file_path(),
+                &model_policy,
+                request,
+            )
+            .await;
             let _ = events_tx.send(LoginEvent::Finished(outcome));
         });
         self.login = Some(LoginTask {

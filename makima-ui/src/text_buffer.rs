@@ -714,7 +714,7 @@ mod tests {
         let mut buf = TextBuffer::new(String::new());
         buf.push_char('a');
         buf.push_char('c');
-        buf.raw_x = 1;
+        buf.set_cursor(0, 1);
         buf.push_char('b');
         assert_eq!(buf.value(), "abc");
     }
@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn split_then_merge_is_identity() {
         let mut buf = TextBuffer::new("abcd".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.add_line();
         assert_eq!(buf.lines(), &["ab", "cd"]);
 
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn delete_char_merges_lines() {
         let mut buf = TextBuffer::new("ab\ncd".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.delete_char();
         assert_eq!(buf.value(), "abcd");
     }
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn cursor_wraps_across_lines() {
         let mut buf = TextBuffer::new("ab\ncd".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.move_right();
         assert_eq!((buf.y(), buf.x()), (1, 0));
 
@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn insert_text_at_cursor_middle() {
         let mut buf = TextBuffer::new("abcd".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.insert_text("X\nY");
         assert_eq!(buf.lines(), &["abX", "Ycd"]);
     }
@@ -776,7 +776,7 @@ mod tests {
     #[test]
     fn remove_word() {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 11;
+        buf.set_cursor(0, 11);
         buf.remove_word_before_cursor();
         assert_eq!(buf.value(), "hello ");
 
@@ -784,8 +784,7 @@ mod tests {
         assert_eq!(buf.value(), "");
 
         let mut buf = TextBuffer::new("ab\ncd".into());
-        buf.cursor_y = 1;
-        buf.raw_x = 0;
+        buf.set_cursor(1, 0);
         buf.remove_word_before_cursor();
         assert_eq!(buf.value(), "abcd");
 
@@ -810,8 +809,7 @@ mod tests {
         assert_eq!(buf.x(), 2);
 
         let mut buf = TextBuffer::new("ab\ncd".into());
-        buf.cursor_y = 1;
-        buf.raw_x = 0;
+        buf.set_cursor(1, 0);
         buf.move_word_left();
         assert_eq!((buf.y(), buf.x()), (0, 2));
     }
@@ -829,7 +827,7 @@ mod tests {
         assert_eq!(buf.x(), 5);
 
         let mut buf = TextBuffer::new("ab\ncd".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.move_word_right();
         assert_eq!((buf.y(), buf.x()), (1, 0));
     }
@@ -857,17 +855,17 @@ mod tests {
         assert_eq!(buf.x(), 2);
 
         let mut buf = TextBuffer::new("a●b".into());
-        buf.raw_x = 1;
+        buf.set_cursor(0, 1);
         buf.delete_char();
         assert_eq!(buf.value(), "ab");
 
         let mut buf = TextBuffer::new("a●b".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.add_line();
         assert_eq!(buf.lines(), &["a●", "b"]);
 
         let mut buf = TextBuffer::new("a●b".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.insert_text("X");
         assert_eq!(buf.value(), "a●Xb");
     }
@@ -886,7 +884,7 @@ mod tests {
     #[test]
     fn sticky_x_with_multibyte() {
         let mut buf = TextBuffer::new("a●cd\nhi\na●cd".into());
-        buf.raw_x = 4;
+        buf.set_cursor(0, 4);
         buf.move_down();
         assert_eq!(buf.x(), 2);
         buf.move_down();
@@ -900,17 +898,17 @@ mod tests {
         assert_eq!(buf.value(), " world");
 
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 6;
+        buf.set_cursor(0, 6);
         buf.delete_word_after_cursor();
         assert_eq!(buf.value(), "hello ");
 
         let mut buf = TextBuffer::new("ab\ncd".into());
-        buf.raw_x = 2;
+        buf.set_cursor(0, 2);
         buf.delete_word_after_cursor();
         assert_eq!(buf.value(), "abcd");
 
         let mut buf = TextBuffer::new("end".into());
-        buf.raw_x = 3;
+        buf.set_cursor(0, 3);
         buf.delete_word_after_cursor();
         assert_eq!(buf.value(), "end");
     }
@@ -918,7 +916,7 @@ mod tests {
     #[test]
     fn kill_to_end_of_line() {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 5;
+        buf.set_cursor(0, 5);
         buf.kill_to_end_of_line();
         assert_eq!(buf.value(), "hello");
 
@@ -927,7 +925,7 @@ mod tests {
         assert_eq!(buf.lines(), &["", "cd"]);
 
         let mut buf = TextBuffer::new("●text".into());
-        buf.raw_x = 1;
+        buf.set_cursor(0, 1);
         buf.kill_to_end_of_line();
         assert_eq!(buf.value(), "●");
     }
@@ -965,7 +963,7 @@ mod tests {
     #[test_case(plain(KeyCode::Down),            EditResult::Moved   ; "plain_down")]
     fn handle_key_returns_correct_result(key: KeyEvent, expected: EditResult) {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 5;
+        buf.set_cursor(0, 5);
         assert_eq!(buf.handle_key(key), expected);
     }
 
@@ -976,7 +974,7 @@ mod tests {
     #[test]
     fn shift_motions_select_and_plain_motions_drop_it() {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 5;
+        buf.set_cursor(0, 5);
         assert_eq!(buf.handle_key(shift(KeyCode::Left)), EditResult::Moved);
         assert_eq!(buf.handle_key(shift(KeyCode::Left)), EditResult::Moved);
         assert_eq!(buf.selected_text().as_deref(), Some("lo"));
@@ -1025,7 +1023,7 @@ mod tests {
     /// Selects chars 3..5 of `hello world`, the `lo`.
     fn with_selection() -> TextBuffer {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 5;
+        buf.set_cursor(0, 5);
         buf.handle_key(shift(KeyCode::Left));
         buf.handle_key(shift(KeyCode::Left));
         assert_eq!(buf.selected_text().as_deref(), Some("lo"));
@@ -1065,7 +1063,7 @@ mod tests {
     #[test]
     fn insert_text_and_kills_take_the_selection_first() {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 5;
+        buf.set_cursor(0, 5);
         buf.handle_key(shift(KeyCode::End));
         buf.insert_text("!");
         assert_eq!(buf.value(), "hello!");
@@ -1096,7 +1094,7 @@ mod tests {
     #[test]
     fn ctrl_backspace_deletes_a_word() {
         let mut buf = TextBuffer::new("hello world".into());
-        buf.raw_x = 11;
+        buf.set_cursor(0, 11);
         assert_eq!(
             buf.handle_key(ctrl(KeyCode::Backspace)),
             EditResult::Changed
@@ -1107,7 +1105,7 @@ mod tests {
     #[test]
     fn kill_to_start_of_line() {
         let mut buf = TextBuffer::new("●hello world".into());
-        buf.raw_x = 1;
+        buf.set_cursor(0, 1);
         buf.kill_to_start_of_line();
         assert_eq!(buf.value(), "hello world");
         assert_eq!(buf.x(), 0);

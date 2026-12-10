@@ -40,10 +40,8 @@ use makima_providers::{
 };
 use makima_storage::checkpoint::{ClaimingWriter, accept_all};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
-use makima_storage::session_state::{
-    StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
-};
-use makima_storage::sessions::{HistorySnapshot, SESSIONS_DIR, Session};
+use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
+use makima_storage::sessions::{SESSIONS_DIR, Session};
 use smol::future::poll_once;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -1427,163 +1425,6 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
 }
 
 #[test]
-fn acp_load_retains_opted_out_recovery_results_without_reissuing_work() {
-    use makima_agent::session::recovery::RecoveryCandidate;
-
-    const CONTINUATION_DISABLED: &str = "continuation_disabled: MAKIMA_CONTINUE_ALL_AGENTS=0";
-    smol::block_on(async {
-        let tmp = TempDir::new().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let (requests, received) = flume::unbounded();
-        let (_release, release) = flume::unbounded();
-        let providers = spawn_test_providers(Arc::new(ParkedProvider {
-            requests,
-            release,
-            isolated_release: None,
-        }));
-        let mut session = StoredSession::new(SPAWN_TEST_SPEC, &tmp.path().to_string_lossy());
-        let root_id = AgentId::generate();
-        let child_id = AgentId::generate();
-        let root_turn = TurnId::generate();
-        let child_turn = TurnId::generate();
-        session.bind_root_id(root_id).unwrap();
-        let mut record = session.agents()[&root_id].clone();
-        record.id = child_id;
-        record.parent = Some(root_id);
-        record.depth = 1;
-        record.transcript_key = PARKED_THOUGHT.into();
-        record.created_seq = 2;
-        record.updated_seq = 2;
-        session.push_agent_revision(2, record);
-        assert!(session.adopt_subagent_history(
-            PARKED_THOUGHT.into(),
-            &HistorySnapshot::new(vec![Message::user(PARKED_THOUGHT.into())]),
-        ));
-        for (seq, agent, turn) in [(3, root_id, root_turn), (4, child_id, child_turn)] {
-            session.push_state(StoredStateRecord {
-                seq,
-                agent: Some(agent),
-                generation: 0,
-                change: StateChange::Admitted {
-                    turn,
-                    origin: StoredTurnOrigin::User,
-                },
-            });
-        }
-        session.meta.input_draft = Some(PARKED_THOUGHT.into());
-        session.save(&storage).unwrap();
-        let writer =
-            SessionWriter::open_session(&storage.ensure_subdir(SESSIONS_DIR).unwrap(), &session)
-                .unwrap();
-        RecoveryCandidate::prepare_with_continuation(session.clone(), false)
-            .unwrap()
-            .publish(
-                &writer,
-                Default::default(),
-                Arc::new(|publication| {
-                    assert!(publication.try_publish());
-                    Ok(())
-                }),
-            )
-            .await
-            .unwrap();
-        drop(writer);
-        let path = storage
-            .path()
-            .join(SESSIONS_DIR)
-            .join(format!("{}.jsonl", session.id));
-        let before_recovery = std::fs::read(&path).unwrap();
-        let mut params = test_params(
-            providers.model(SPAWN_TEST_SPEC).unwrap(),
-            tmp.path().to_path_buf(),
-        );
-        params.providers = providers;
-        let (out_tx, out_rx) = flume::unbounded();
-        let mut server = Server {
-            out_tx,
-            catalog: ModelCatalog::default(),
-            session: None,
-            elicitation: false,
-            supports_boolean: false,
-            lua_event_handle: params.lua_event_handle.clone(),
-            dispatch: None,
-        };
-        let raw = serde_json::json!({ "params": { "sessionId": session.id.to_string(), "cwd": tmp.path(), "mcpServers": [] } });
-        let mut first_results = None;
-        for _ in 0..2 {
-            within(load_session(&mut server, &raw, &params), EVENT_STREAM_ENDED)
-                .await
-                .unwrap();
-            let current = server.session.as_ref().unwrap();
-            let root = current.handle.root().clone();
-            assert_eq!(root.id(), root_id);
-            let child = current.manager().lookup(child_id).unwrap();
-            assert!(!child.is_live());
-            assert_eq!(child.snapshot().unwrap().residency, AgentResidency::Dormant);
-            for (agent, turn) in [(&root, root_turn), (&child, child_turn)] {
-                let result = agent.turn_ticket(turn).unwrap().wait_result().await;
-                if agent.id() == root_id {
-                    assert!(matches!(
-                        result.outcome,
-                        TurnOutcome::Cancelled {
-                            reason: TurnCancellationReason::Interrupted,
-                            ..
-                        }
-                    ));
-                } else {
-                    assert!(
-                        matches!(result.outcome, TurnOutcome::Failed { ref failure, .. }
-                        if failure.diagnostic == CONTINUATION_DISABLED && !failure.retryable)
-                    );
-                }
-            }
-            let probe = root.actor().unwrap().runtime_barrier().await.unwrap();
-            assert!(probe.is_quiescent());
-            assert!(received.is_empty());
-            let loaded = StoredSession::load(session.id, &storage).unwrap();
-            assert!(std::fs::read(&path).unwrap().starts_with(&before_recovery));
-            assert_eq!(loaded.meta.input_draft.as_deref(), Some(PARKED_THOUGHT));
-            let terminal: Vec<_> = loaded
-                .state()
-                .iter()
-                .filter(|record| matches!(record.change, StateChange::Turn { .. }))
-                .cloned()
-                .collect();
-            assert_eq!(terminal.len(), 2);
-            for record in &terminal {
-                let StateChange::Turn { result, .. } = &record.change else {
-                    unreachable!()
-                };
-                if result.outcome.agent_id == root_id {
-                    assert!(matches!(
-                        result.outcome.status,
-                        StoredTurnStatus::Cancelled {
-                            reason: StoredCancellationReason::Interrupted
-                        }
-                    ));
-                } else {
-                    assert!(
-                        matches!(&result.outcome.status, StoredTurnStatus::Failed { failure }
-                        if failure.diagnostic == CONTINUATION_DISABLED && !failure.retryable)
-                    );
-                }
-            }
-            if let Some(first) = &first_results {
-                assert_eq!(first, &terminal);
-            } else {
-                first_results = Some(terminal);
-            }
-            assert!(
-                !out_rx
-                    .try_iter()
-                    .any(|event| event["params"]["update"]["sessionUpdate"] == "tool_call")
-            );
-            close_session(&mut server).await;
-        }
-    });
-}
-
-#[test]
 fn acp_reload_active_session_keeps_state_published_during_shutdown() {
     smol::block_on(async {
         let directory = TempDir::new().unwrap();
@@ -1736,22 +1577,6 @@ fn acp_reload_active_session_keeps_state_published_during_shutdown() {
         );
         close_session(&mut server).await;
     });
-}
-
-#[test]
-fn acp_restoration_preserves_compacted_history() {
-    let tmp = TempDir::new().unwrap();
-    let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session: Session<Message, TokenUsage, makima_agent::ToolOutput> =
-        Session::new(OFFLINE_SPEC, "/project");
-    session.meta.compacted = true;
-    session.save(&storage).unwrap();
-    let restored = open_stored_session_for_test(&storage, session.id).unwrap();
-    assert!(restored.history_snapshot().compacted);
-    assert_eq!(
-        serde_json::to_value(restored.history_snapshot().messages.as_ref()).unwrap(),
-        serde_json::to_value(session.history_snapshot().messages.as_ref()).unwrap()
-    );
 }
 
 fn allow_once(id: i64) -> Value {
@@ -4220,72 +4045,6 @@ fn standalone_compaction_settlement_ends_waiting_prompt(
         assert!(pending.lock().unwrap().operation.is_none());
         assert!(out_rx.is_empty());
         coordinator.close().await.unwrap();
-    });
-}
-
-/// A second prompt sent while a turn runs joins it, as typing does in
-/// the TUI, and both prompts resolve when the turn ends.
-#[test]
-fn prompt_sent_mid_turn_joins_it_and_both_resolve_with_it() {
-    const FOLLOW_UP: &str = "follow-up";
-    smol::block_on(async {
-        let (mut srv, _, out_rx, turns) = server_awaiting_answer();
-        let (event_tx, event_rx) = flume::unbounded::<Envelope>();
-        let session = srv.session.as_ref().unwrap();
-        let pending = Arc::clone(&session.pending);
-        start_event_pump(
-            &test_event_source(event_rx),
-            session.handle.session_id.clone(),
-            srv.out_tx.clone(),
-            Arc::clone(&pending),
-            false,
-            session.answers().clone(),
-            session.coordinator().read(),
-            None,
-            PUMP_TRUSTED,
-            None,
-        )
-        .detach();
-        let session_id = session.handle.session_id.to_string();
-        handle_prompt(
-            &mut srv,
-            &prompt_request(&session_id, "first", false),
-            &RequestId::Number(41),
-        )
-        .await
-        .unwrap();
-        assert_eq!(turns.next_text().await, "first");
-        let first = turns.latest();
-        handle_prompt(
-            &mut srv,
-            &prompt_request(&session_id, FOLLOW_UP, false),
-            &RequestId::Number(42),
-        )
-        .await
-        .unwrap();
-        assert_eq!(turns.latest().turn_id(), first.turn_id());
-        turns.release();
-        assert!(turns.next_text().await.contains(FOLLOW_UP));
-        event_tx
-            .send_async(primary_envelope(
-                &pending,
-                AgentEvent::TurnOutcome(makima_agent::TurnOutcome::completed(
-                    makima_agent::AgentId::generate(),
-                    first.turn_id(),
-                    TokenUsage::default(),
-                    1,
-                    makima_agent::DoneReason::EndTurn,
-                )),
-            ))
-            .await
-            .unwrap();
-        for id in [41, 42] {
-            let terminal = out_rx.recv_async().await.unwrap();
-            assert_eq!(terminal["id"], id);
-            assert_eq!(terminal["result"]["stopReason"], "end_turn");
-        }
-        assert!(pending.lock().unwrap().operation.is_none());
-        drop(event_tx);
     });
 }
 

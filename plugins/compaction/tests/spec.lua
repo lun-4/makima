@@ -18,7 +18,6 @@ local INCOMPLETE_HANDOFF = "the handoff note is missing required sections"
 local NO_STRATEGY = "no compaction strategy is available"
 local CHECKPOINT_QUESTION = "What did we do so far?"
 local HANDOFF = table.concat(prompts.required_headings, "\n- x\n")
-local HANDOFF_RESERVE = 16384
 -- The PR #369 session: a 45,056-token window whose fork request measured
 -- 40,423 tokens. A typical round crossing the raised threshold grows the
 -- context by about 6k and leaves about 10k free; a round over 8k leaves less
@@ -30,11 +29,9 @@ local BIG_ROUND_REQUEST = 37500
 local TOOL_ABORTED = "tool call aborted"
 
 local strategies = {}
-local reserves = {}
 makima.compaction = {
-  register = function(name, run, opts)
+  register = function(name, run)
     strategies[name] = run
-    reserves[name] = opts and opts.reserve
   end,
   get = function(name)
     return strategies[name]
@@ -314,10 +311,6 @@ case("auto_reports_no_strategy_when_strategies_are_missing", function()
   eq(err, NO_STRATEGY)
   eq(#log.spawns, 0)
   eq(log.replaced, nil)
-end)
-
-case("strategies_declare_the_handoff_reserve", function()
-  same(reserves, { instruct = HANDOFF_RESERVE, auto = HANDOFF_RESERVE })
 end)
 
 case("truncated_handoff_is_not_nudged_and_summarizes", function()

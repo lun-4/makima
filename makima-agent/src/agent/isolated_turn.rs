@@ -329,6 +329,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::test_support::Captured;
 
     const SOURCE_CONVERSATION: &str = "source";
     const SOURCE_SHARED: usize = 4;
@@ -341,16 +342,6 @@ mod tests {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
     };
-
-    #[derive(Clone)]
-    struct Captured {
-        messages: Vec<Message>,
-        tools: Value,
-        system: String,
-        model: String,
-        options: RequestOptions,
-        invocation: Invocation,
-    }
 
     enum ProviderOutcome {
         Success,

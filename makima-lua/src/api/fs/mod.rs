@@ -679,6 +679,13 @@ mod tests {
     const BINARY_CONTENT: &[u8] = b"\0\xff\x80\r\n";
     const REPLACEMENT_CONTENT: &str = "replacement";
     const FS_WRITE_PERMISSION: &str = "fs_write";
+    const RM_TARGET: &str = "target";
+    #[cfg(unix)]
+    const LINKED_FILE: &str = "real.txt";
+    #[cfg(unix)]
+    const LINKED_DIR: &str = "real";
+    #[cfg(unix)]
+    const LINKED_DIR_FILE: &str = "real/sub/keep.txt";
 
     fn real_fs_table(lua: &Lua) -> Table {
         lua.set_app_data(FsBackendHandle(std::sync::Arc::new(RealFs)));
@@ -1027,219 +1034,109 @@ mod tests {
         assert!(!file.exists());
     }
 
-    #[test]
-    fn rm_deletes_file() {
-        let tmp = TempDir::new().unwrap();
-        let file = tmp.path().join("doomed.txt");
-        std::fs::write(&file, "bye").unwrap();
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async(file.to_str().unwrap())).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(!file.exists());
+    enum RmFixture {
+        File,
+        Missing,
+        EmptyDir,
+        NonEmptyDir,
+        Tree,
+        #[cfg(unix)]
+        FileLink,
+        #[cfg(unix)]
+        DirLink,
     }
 
-    #[test]
-    fn rm_nonexistent_returns_error() {
-        let tmp = TempDir::new().unwrap();
-        let file = tmp.path().join("ghost.txt");
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let (ok, err): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async(file.to_str().unwrap())).unwrap();
-        assert!(
-            matches!(ok, mlua::Value::Nil),
-            "should fail for nonexistent"
-        );
-        assert!(matches!(err, mlua::Value::String(_)));
+    impl RmFixture {
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        fn build(&self, root: &Path, target: &Path) {
+            match self {
+                Self::File => std::fs::write(target, "bye").unwrap(),
+                Self::Missing => {}
+                Self::EmptyDir => std::fs::create_dir(target).unwrap(),
+                Self::NonEmptyDir => {
+                    std::fs::create_dir(target).unwrap();
+                    std::fs::write(target.join("child.txt"), "x").unwrap();
+                }
+                Self::Tree => {
+                    std::fs::create_dir_all(target.join("sub/deeper")).unwrap();
+                    std::fs::write(target.join("a.txt"), "a").unwrap();
+                    std::fs::write(target.join("sub/deeper/c.txt"), "c").unwrap();
+                }
+                #[cfg(unix)]
+                Self::FileLink => {
+                    std::fs::write(root.join(LINKED_FILE), "data").unwrap();
+                    std::os::unix::fs::symlink(root.join(LINKED_FILE), target).unwrap();
+                }
+                #[cfg(unix)]
+                Self::DirLink => {
+                    std::fs::create_dir_all(root.join(LINKED_DIR_FILE).parent().unwrap()).unwrap();
+                    std::fs::write(root.join(LINKED_DIR_FILE), "data").unwrap();
+                    std::os::unix::fs::symlink(root.join(LINKED_DIR), target).unwrap();
+                }
+            }
+        }
     }
 
-    #[test]
-    fn rm_force_ignores_missing() {
-        let tmp = TempDir::new().unwrap();
-        let file = tmp.path().join("ghost.txt");
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
+    fn call_fs(
+        lua: &Lua,
+        name: &str,
+        path: &Path,
+        flags: &[(&str, bool)],
+    ) -> (mlua::Value, mlua::Value) {
+        let function: mlua::Function = real_fs_table(lua).get(name).unwrap();
         let opts = lua.create_table().unwrap();
-        opts.set("force", true).unwrap();
-        let (ok, err): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async((file.to_str().unwrap(), opts))).unwrap();
-        assert!(
-            matches!(ok, mlua::Value::Boolean(true)),
-            "force should suppress NotFound"
+        for &(flag, value) in flags {
+            opts.set(flag, value).unwrap();
+        }
+        smol::block_on(function.call_async((path.to_str().unwrap(), opts))).unwrap()
+    }
+
+    #[test_case(RmFixture::File, false, false, true, &[] ; "file")]
+    #[test_case(RmFixture::Missing, false, false, false, &[] ; "missing_fails")]
+    #[test_case(RmFixture::Missing, false, true, true, &[] ; "missing_with_force")]
+    #[test_case(RmFixture::Missing, true, true, true, &[] ; "missing_with_recursive_force")]
+    #[test_case(RmFixture::EmptyDir, false, false, true, &[] ; "empty_dir")]
+    #[test_case(RmFixture::NonEmptyDir, false, false, false, &[] ; "nonempty_dir_without_recursive_fails")]
+    #[test_case(RmFixture::Tree, true, false, true, &[] ; "recursive_tree")]
+    #[cfg_attr(unix, test_case(RmFixture::FileLink, false, false, true, &[LINKED_FILE] ; "symlink_keeps_target"))]
+    #[cfg_attr(unix, test_case(RmFixture::DirLink, true, false, true, &[LINKED_DIR_FILE] ; "recursive_dir_symlink_does_not_follow"))]
+    fn rm(fixture: RmFixture, recursive: bool, force: bool, succeeds: bool, kept: &[&str]) {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join(RM_TARGET);
+        fixture.build(tmp.path(), &target);
+        let existed = target.symlink_metadata().is_ok();
+
+        let lua = Lua::new();
+        let (ok, err) = call_fs(
+            &lua,
+            "rm",
+            &target,
+            &[("recursive", recursive), ("force", force)],
         );
-        assert!(matches!(err, mlua::Value::Nil));
+        if succeeds {
+            assert!(matches!(ok, mlua::Value::Boolean(true)), "{err:?}");
+            assert!(target.symlink_metadata().is_err(), "target must be gone");
+        } else {
+            assert!(ok.is_nil());
+            assert!(matches!(err, mlua::Value::String(_)));
+            assert_eq!(target.symlink_metadata().is_ok(), existed);
+        }
+        for path in kept {
+            assert!(tmp.path().join(path).exists(), "{path} must survive");
+        }
     }
 
-    #[test]
-    fn rm_force_ignores_missing_dir() {
+    #[test_case("newdir", false, true ; "single_dir")]
+    #[test_case("a/b/c", false, false ; "deep_path_without_parents_fails")]
+    #[test_case("x/y/z", true, true ; "deep_path_with_parents")]
+    fn mkdir(path: &str, parents: bool, succeeds: bool) {
         let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("never_existed");
-
+        let dir = tmp.path().join(path);
         let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let opts = lua.create_table().unwrap();
-        opts.set("recursive", true).unwrap();
-        opts.set("force", true).unwrap();
-        let (ok, err): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async((dir.to_str().unwrap(), opts))).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(matches!(err, mlua::Value::Nil));
-    }
-
-    #[test]
-    fn rm_empty_dir_without_recursive() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("emptydir");
-        std::fs::create_dir(&dir).unwrap();
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async(dir.to_str().unwrap())).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn rm_nonempty_dir_without_recursive_fails() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("nonempty");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("child.txt"), "x").unwrap();
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let (ok, err): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async(dir.to_str().unwrap())).unwrap();
-        assert!(
-            matches!(ok, mlua::Value::Nil),
-            "should fail without recursive"
-        );
-        assert!(matches!(err, mlua::Value::String(_)));
-        assert!(dir.exists(), "non-empty dir should still exist");
-    }
-
-    #[test]
-    fn rm_recursive_removes_tree() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("tree");
-        std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
-        std::fs::write(dir.join("a.txt"), "a").unwrap();
-        std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
-        std::fs::write(dir.join("sub/deeper/c.txt"), "c").unwrap();
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let opts = lua.create_table().unwrap();
-        opts.set("recursive", true).unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async((dir.to_str().unwrap(), opts))).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(!dir.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rm_symlink_removes_link_not_target() {
-        let tmp = TempDir::new().unwrap();
-        let target = tmp.path().join("target.txt");
-        std::fs::write(&target, "data").unwrap();
-        let link = tmp.path().join("link.txt");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async(link.to_str().unwrap())).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(!link.exists(), "symlink should be removed");
-        assert!(target.exists(), "target should remain");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rm_recursive_symlink_to_dir_does_not_follow() {
-        let tmp = TempDir::new().unwrap();
-        let real_dir = tmp.path().join("real");
-        std::fs::create_dir_all(real_dir.join("sub")).unwrap();
-        std::fs::write(real_dir.join("sub/keep.txt"), "data").unwrap();
-        let link = tmp.path().join("link");
-        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let rm: mlua::Function = tbl.get("rm").unwrap();
-        let opts = lua.create_table().unwrap();
-        opts.set("recursive", true).unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(rm.call_async((link.to_str().unwrap(), opts))).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(!link.exists(), "symlink should be removed");
-        assert!(real_dir.exists(), "target dir should remain");
-        assert!(
-            real_dir.join("sub/keep.txt").exists(),
-            "target dir contents should remain"
-        );
-    }
-
-    #[test]
-    fn mkdir_creates_single_dir() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("newdir");
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(mkdir.call_async(dir.to_str().unwrap())).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(dir.is_dir());
-    }
-
-    #[test]
-    fn mkdir_without_parents_fails_on_deep_path() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("a/b/c");
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
-        let (ok, err): (mlua::Value, mlua::Value) =
-            smol::block_on(mkdir.call_async(dir.to_str().unwrap())).unwrap();
-        assert!(
-            matches!(ok, mlua::Value::Nil),
-            "should fail without parents option"
-        );
-        assert!(matches!(err, mlua::Value::String(_)));
-    }
-
-    #[test]
-    fn mkdir_with_parents_creates_nested() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("x/y/z");
-
-        let lua = Lua::new();
-        let tbl = real_fs_table(&lua);
-        let mkdir: mlua::Function = tbl.get("mkdir").unwrap();
-        let opts = lua.create_table().unwrap();
-        opts.set("parents", true).unwrap();
-        let (ok, _): (mlua::Value, mlua::Value) =
-            smol::block_on(mkdir.call_async((dir.to_str().unwrap(), opts))).unwrap();
-        assert!(matches!(ok, mlua::Value::Boolean(true)));
-        assert!(dir.is_dir());
+        let (ok, err) = call_fs(&lua, "mkdir", &dir, &[("parents", parents)]);
+        assert_eq!(matches!(ok, mlua::Value::Boolean(true)), succeeds);
+        assert_eq!(matches!(err, mlua::Value::String(_)), !succeeds);
+        assert_eq!(dir.is_dir(), succeeds);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig, PendingSubmission
 use crate::agent::admission::resolve_prompt_inputs;
 use crate::agent::compaction::CompactionStatus;
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
-use crate::agent::test_support::text_response;
+use crate::agent::test_support::{Captured, Ended, MockProvider, text_response};
 use crate::agent::{
     CANCEL_MARKER, HistorySnapshot, InstructionSource, Instructions, PromptSlotSource, RunSettings,
     SharedMessages, TurnPromptInputs, TurnSetup,
@@ -62,54 +62,6 @@ impl InterruptSource for MockInterruptSource {
     }
 }
 
-struct MockProvider {
-    responses: Mutex<Vec<StreamResponse>>,
-    captured_tools: Arc<Mutex<Vec<Value>>>,
-    captured_messages: Arc<Mutex<Vec<Vec<Message>>>>,
-    captured_systems: Arc<Mutex<Vec<String>>>,
-}
-
-impl MockProvider {
-    fn new(responses: Vec<StreamResponse>) -> Self {
-        Self {
-            responses: Mutex::new(responses),
-            captured_tools: Arc::default(),
-            captured_messages: Arc::default(),
-            captured_systems: Arc::default(),
-        }
-    }
-}
-
-impl Provider for MockProvider {
-    fn stream_message<'a>(
-        &'a self,
-        _: &'a Model,
-        messages: &'a [Message],
-        system: &'a str,
-        tools: &'a Value,
-        _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _invocation: &'a Invocation,
-        _delivery: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(async {
-            self.captured_messages
-                .lock()
-                .unwrap()
-                .push(messages.to_vec());
-            self.captured_tools.lock().unwrap().push(tools.clone());
-            self.captured_systems
-                .lock()
-                .unwrap()
-                .push(system.to_owned());
-            let mut responses = self.responses.lock().unwrap();
-            assert!(!responses.is_empty(), "MockProvider: no more responses");
-            Ok(responses.remove(0))
-        })
-    }
-}
-
 struct MutatingModeProvider {
     modes: Arc<crate::ModeRegistry>,
     advertised: Arc<Mutex<Vec<Value>>>,
@@ -144,33 +96,6 @@ impl Provider for MutatingModeProvider {
             } else {
                 Ok(text_response(StopReason::EndTurn))
             }
-        })
-    }
-}
-
-struct ScriptedProvider {
-    results: Mutex<VecDeque<Result<StreamResponse, AgentError>>>,
-}
-
-impl Provider for ScriptedProvider {
-    fn stream_message<'a>(
-        &'a self,
-        _: &'a Model,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a Value,
-        _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _invocation: &'a Invocation,
-        _delivery: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(async {
-            self.results
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("ScriptedProvider: no more results")
         })
     }
 }
@@ -212,8 +137,6 @@ impl Provider for StubStreamProvider {
         })
     }
 }
-
-type Ended = (Arc<str>, ConversationEnd);
 
 fn api_error(status: u16, retry: Option<RetryKind>) -> AgentError {
     AgentError::Api {
@@ -318,6 +241,10 @@ impl Provider for DeliveringProvider {
     }
 }
 
+fn sent_messages(requests: &flume::Receiver<Captured>) -> Vec<Vec<Message>> {
+    requests.drain().map(|request| request.messages).collect()
+}
+
 fn default_model() -> Model {
     Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
 }
@@ -378,7 +305,7 @@ async fn run_admitted(agent: &mut Agent<'_>, turn_id: TurnId, input: AgentInput)
 }
 
 fn make_agent(
-    provider: impl Provider + 'static,
+    provider: Arc<dyn Provider>,
     history: &mut History,
 ) -> (Agent<'_>, flume::Receiver<Envelope>) {
     let (raw_tx, event_rx) = flume::unbounded();
@@ -398,9 +325,7 @@ fn terminal_delivery_is_explicitly_deferred(deferred: bool, failed: bool, cancel
         } else {
             Ok(text_response(StopReason::EndTurn))
         };
-        let provider = ScriptedProvider {
-            results: Mutex::new(VecDeque::from([result])),
-        };
+        let provider = MockProvider::new(vec![result]);
         let mut history = History::new(Vec::new());
         let (mut agent, events) = make_agent(provider, &mut history);
         if deferred {
@@ -513,15 +438,15 @@ fn disconnected_presentation_preserves_all_drained_instructions_and_fails() {
             inject_on_finish: Mutex::new(false),
             submitted: Mutex::new(false),
         });
-        let provider = MockProvider::new(Vec::new());
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(Vec::new());
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, events) = make_agent(provider, &mut history);
         drop(events);
         let mut agent = agent.with_turn_inbox(Some(inbox.clone()));
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Failed { .. }));
-        assert!(requests.lock().unwrap().is_empty());
+        assert!(requests.is_empty());
         assert!(!*inbox.submitted.lock().unwrap());
         assert!(inbox.pending.lock().unwrap().is_empty());
         drop(agent);
@@ -584,7 +509,7 @@ fn input_gate_precedes_consumption(joined: bool) {
             inject_on_finish: Mutex::new(false),
             submitted: Mutex::new(true),
         });
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
         let (agent, events) = make_agent(provider, &mut history);
         let source: Arc<dyn TurnInbox> = if joined {
             inbox.clone()
@@ -637,11 +562,11 @@ fn accepted_instruction_request_coverage(max_turns: Option<u32>) {
             inject_on_finish: Mutex::new(true),
             submitted: Mutex::new(true),
         });
-        let provider = MockProvider::new(vec![
+        let provider = MockProvider::replying(vec![
             text_response(StopReason::EndTurn),
             text_response(StopReason::EndTurn),
         ]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, events) = make_agent(provider, &mut history);
         let mut agent = agent.with_turn_inbox(Some(inbox));
@@ -652,10 +577,10 @@ fn accepted_instruction_request_coverage(max_turns: Option<u32>) {
         if max_turns.is_some() {
             assert!(matches!(outcome, TurnOutcome::Failed { failure, .. }
                 if failure.diagnostic.contains(INSTRUCTION_BUDGET_EXHAUSTED)));
-            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(requests.len(), 1);
         } else {
             assert!(matches!(outcome, TurnOutcome::Completed { .. }));
-            let requests = requests.lock().unwrap();
+            let requests = sent_messages(&requests);
             assert_eq!(requests.len(), 2);
             assert!(requests[1].iter().any(|message| {
                 matches!(message.role, Role::User)
@@ -677,12 +602,10 @@ fn accepted_instruction_request_coverage(max_turns: Option<u32>) {
 #[test]
 fn interactive_reauth_waits_for_its_own_answer() {
     smol::block_on(async {
-        let provider = ScriptedProvider {
-            results: Mutex::new(VecDeque::from([
-                Err(api_error(401, None)),
-                Ok(text_response(StopReason::EndTurn)),
-            ])),
-        };
+        let provider = MockProvider::new(vec![
+            Err(api_error(401, None)),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
         let mut history = History::new(Vec::new());
         let (agent, events) = make_agent(provider, &mut history);
         let answers = AnswerRouter::default();
@@ -749,7 +672,7 @@ fn pending_completion_at_turn_budget_is_not_instruction_failure() {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::MaxTokens)]),
+            MockProvider::replying(vec![text_response(StopReason::MaxTokens)]),
             &mut history,
         );
         let mut agent = agent.with_turn_inbox(Some(Arc::new(PendingCompletionInbox)));
@@ -819,8 +742,8 @@ const LATE_REPORT: &str = "late child report";
 #[test]
 fn late_report_at_turn_budget_keeps_done_reason() {
     smol::block_on(async {
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
         let inbox = Arc::new(LateReportInbox::new(true));
@@ -834,7 +757,7 @@ fn late_report_at_turn_budget_keeps_done_reason() {
                 ..
             }
         ));
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.len(), 1);
         assert!(inbox.report.lock().unwrap().is_some());
     });
 }
@@ -849,11 +772,11 @@ fn late_reports_after_final_answer(managed_child: bool) {
         let capture = Arc::new(Mutex::new(Some(serde_json::json!({"stale": true}))));
         let invalidations = Arc::new(Mutex::new(0));
         let called = Arc::clone(&invalidations);
-        let provider = MockProvider::new(vec![
+        let provider = MockProvider::replying(vec![
             text_response(StopReason::EndTurn),
             text_response(StopReason::EndTurn),
         ]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
         let mut agent = agent
@@ -864,7 +787,7 @@ fn late_reports_after_final_answer(managed_child: bool) {
             }));
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
-        let requests = requests.lock().unwrap();
+        let requests = sent_messages(&requests);
         assert_eq!(requests.len(), 2);
         let texts: Vec<_> = requests[1]
             .iter()
@@ -945,8 +868,8 @@ fn steering_capture_freshness(observation_only: bool) {
         let capture = Arc::new(Mutex::new(Some(serde_json::json!({"old": true}))));
         let invalidations = Arc::new(Mutex::new(0));
         let called = Arc::clone(&invalidations);
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
         let mut agent = agent
@@ -962,7 +885,7 @@ fn steering_capture_freshness(observation_only: bool) {
             *invalidations.lock().unwrap(),
             usize::from(!observation_only)
         );
-        assert!(requests.lock().unwrap()[0].iter().any(|message| {
+        assert!(sent_messages(&requests)[0].iter().any(|message| {
             message.first_text_content().is_some_and(|text| {
                 text.contains(STEERING_MESSAGE)
                     && (observation_only || text.starts_with("<user-interrupt>"))
@@ -980,7 +903,7 @@ fn completion_recovery_stays_in_one_turn_and_emits_one_outcome(exhaust: bool) {
         let checks = Arc::new(Mutex::new(0));
         let mut history = History::new(Vec::new());
         let (agent, events) = make_agent(
-            MockProvider::new((0..3).map(|_| text_response(StopReason::EndTurn)).collect()),
+            MockProvider::replying((0..3).map(|_| text_response(StopReason::EndTurn)).collect()),
             &mut history,
         );
         let count = Arc::clone(&checks);
@@ -1029,7 +952,7 @@ fn completion_recovery_bounds_an_always_nudging_check(max_turns: Option<u32>) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (agent, events) = make_agent(
-            MockProvider::new(
+            MockProvider::replying(
                 (0..=MAX_COMPLETION_RECOVERY_ATTEMPTS)
                     .map(|_| text_response(StopReason::EndTurn))
                     .collect(),
@@ -1082,7 +1005,7 @@ fn completion_exhaustion_uses_specific_diagnostic(max_turns: Option<u32>) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(
-            MockProvider::new(
+            MockProvider::replying(
                 (0..=MAX_COMPLETION_RECOVERY_ATTEMPTS)
                     .map(|_| text_response(StopReason::EndTurn))
                     .collect(),
@@ -1118,7 +1041,7 @@ fn cancellation_does_not_attempt_missing_report_recovery() {
         let (trigger, cancel) = CancelToken::new();
         trigger.cancel();
         let mut history = History::new(Vec::new());
-        let (agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let (agent, events) = make_agent(MockProvider::replying(Vec::new()), &mut history);
         let mut agent = agent
             .with_cancel(cancel)
             .with_completion_check(Arc::new(|| {
@@ -1146,7 +1069,7 @@ fn completion_recovery_respects_turn_budget(max_turns: u32) {
         let checks = Arc::new(Mutex::new(0));
         let mut history = History::new(Vec::new());
         let (agent, events) = make_agent(
-            MockProvider::new(
+            MockProvider::replying(
                 (0..max_turns)
                     .map(|_| text_response(StopReason::EndTurn))
                     .collect(),
@@ -1202,7 +1125,7 @@ fn completion_check_preserves_result_at_turn_limit(fail: bool) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
         let mut agent = agent.with_completion_check(Arc::new(move || {
@@ -1245,8 +1168,8 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
     const MODEL_SPEC: &str = "openai/gpt-4o";
     const MODEL_IDENTITY: &str = "# Model identity\n- Model: gpt-4o\n- Provider: openai";
     let mut history = History::new(Vec::new());
-    let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-    let captured_systems = Arc::clone(&provider.captured_systems);
+    let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+    let requests = provider.requests.clone();
     let params = test_params(provider);
     let plan = AgentMode::Plan(PathBuf::from(TEST_PLAN_PATH));
     let policy = EffectiveAgentConfig::new(
@@ -1306,7 +1229,8 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
     } else {
         format!("{system}\n\n{MODEL_IDENTITY}")
     };
-    assert_eq!(*captured_systems.lock().unwrap(), [expected_system]);
+    let systems: Vec<_> = requests.drain().map(|request| request.system).collect();
+    assert_eq!(systems, [expected_system]);
     assert_eq!(agent.mode, plan);
     assert!(agent.workflow && agent.opts.fast);
     assert_eq!(
@@ -1341,7 +1265,7 @@ fn root_context_fixture(content: &str) -> Arc<RootContext> {
 fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
-        let mut params = test_params(MockProvider::new(Vec::new()));
+        let mut params = test_params(MockProvider::replying(Vec::new()));
         let inherited = root_context_fixture(INHERITED_CONTEXT);
         params.root_context = Some(Arc::clone(&inherited));
         params.prompt_slots = Arc::clone(&inherited.slots);
@@ -1455,10 +1379,10 @@ fn actor_turn_carries_effective_root_context_into_tools(root_admission: bool) {
     });
 }
 
-fn test_params(provider: impl Provider + 'static) -> AgentParams {
+fn test_params(provider: Arc<dyn Provider>) -> AgentParams {
     AgentParams {
         agent_id: AgentId::generate(),
-        provider: Arc::new(provider),
+        provider,
         model: default_model(),
         config: AgentConfig::default(),
         tool_output_lines: ToolOutputLines::default(),
@@ -1493,7 +1417,7 @@ fn test_params(provider: impl Provider + 'static) -> AgentParams {
 }
 
 fn make_agent_with_sender(
-    provider: impl Provider + 'static,
+    provider: Arc<dyn Provider>,
     history: &mut History,
     raw_tx: flume::Sender<Envelope>,
     event_rx: flume::Receiver<Envelope>,
@@ -1524,7 +1448,7 @@ fn startup_notice_is_appended_to_user_turn_for_model_and_display() {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
         admit(&mut agent);
@@ -1555,8 +1479,8 @@ fn internal_child_observation_reaches_provider_without_empty_user_message() {
             agent_id: AgentId::generate().to_string(),
             turn_id: TurnId::generate().to_string(),
         };
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (mut agent, _events) = make_agent(provider, &mut history);
         let mut input = default_input();
@@ -1567,7 +1491,7 @@ fn internal_child_observation_reaches_provider_without_empty_user_message() {
         }];
         run_admitted(&mut agent, TurnId::generate(), input).await;
         drop(agent);
-        let requests = requests.lock().unwrap();
+        let requests = sent_messages(&requests);
         assert_eq!(requests.len(), 1);
         let messages = &requests[0];
         assert_eq!(messages.len(), 1);
@@ -1587,7 +1511,7 @@ fn run_ingests_preamble_then_mailbox_then_user_message() {
         mailbox.push("mailbox".into(), false);
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
         agent.mailbox = Some(mailbox);
@@ -1613,7 +1537,7 @@ fn queued_input_drains_preamble_and_mailbox() {
         input.preamble = vec![Message::observation("preamble".into())];
         let source = MockInterruptSource::new(vec![ExtractedCommand::Interrupt(vec![input])]);
         let mut history = History::new(Vec::new());
-        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let (mut agent, _event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
         agent.mailbox = Some(mailbox);
         let mut agent = agent.with_interrupt_source(source);
 
@@ -1639,7 +1563,7 @@ fn wake_only_run_does_not_insert_an_empty_user_turn() {
         mailbox.push("failed".into(), true);
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
         agent.mailbox = Some(mailbox);
@@ -1663,7 +1587,7 @@ fn drain_events(rx: &flume::Receiver<Envelope>) -> Vec<Envelope> {
     events
 }
 
-async fn run_agent(provider: MockProvider, max_turns: Option<u32>) -> (u32, DoneReason) {
+async fn run_agent(provider: Arc<MockProvider>, max_turns: Option<u32>) -> (u32, DoneReason) {
     let mut history = History::new(Vec::new());
     let (mut agent, _event_rx) = make_agent(provider, &mut history);
     agent.config.max_turns = max_turns;
@@ -1695,7 +1619,7 @@ fn run_emits_same_completed_outcome_once() {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (mut agent, event_rx) = make_agent(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
         let turn_id = TurnId::generate();
@@ -1711,10 +1635,10 @@ fn run_emits_same_completed_outcome_once() {
 fn run_emits_same_failed_outcome_once() {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
-        let provider = StubStreamProvider {
+        let provider = Arc::new(StubStreamProvider {
             fail: Some((400, None)),
             ..Default::default()
-        };
+        });
         let (mut agent, event_rx) = make_agent(provider, &mut history);
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Failed { .. }));
@@ -1726,12 +1650,10 @@ fn run_emits_same_failed_outcome_once() {
 #[test]
 fn reused_agent_fails_then_succeeds() {
     smol::block_on(async {
-        let provider = ScriptedProvider {
-            results: Mutex::new(VecDeque::from([
-                Err(AgentError::api(400, "bad request")),
-                Ok(text_response(StopReason::EndTurn)),
-            ])),
-        };
+        let provider = MockProvider::new(vec![
+            Err(AgentError::api(400, "bad request")),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
         let mut history = History::new(Vec::new());
         let (mut agent, event_rx) = make_agent(provider, &mut history);
 
@@ -1757,7 +1679,7 @@ fn reused_agent_reports_per_turn_usage_and_turn_count() {
         second.usage.input = 22;
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) =
-            make_agent(MockProvider::new(vec![first, second]), &mut history);
+            make_agent(MockProvider::replying(vec![first, second]), &mut history);
 
         let first = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         let second = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
@@ -1794,7 +1716,7 @@ fn root_and_child_completions_write_cumulative_usage_once() {
             let mut response = text_response(StopReason::EndTurn);
             response.usage.input = input;
             let mut history = History::new(Vec::new()).with_journal(id, Arc::clone(&journal));
-            let mut params = test_params(MockProvider::new(vec![response]));
+            let mut params = test_params(MockProvider::replying(vec![response]));
             params.agent_id = id;
             let (tx, _rx) = flume::unbounded();
             let mut agent = Agent::new(
@@ -1843,7 +1765,7 @@ fn terminal_delivery_failure_does_not_change_outcome() {
         let mut history = History::new(Vec::new());
         let (raw_tx, event_rx) = flume::bounded(1);
         let (mut agent, event_rx) = make_agent_with_sender(
-            MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+            MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
             raw_tx,
             event_rx,
@@ -1915,12 +1837,10 @@ fn owed_temporary_charge_lands_in_turn_total() {
         cache_creation: 0,
     };
     smol::block_on(async {
-        let provider = ScriptedProvider {
-            results: Mutex::new(VecDeque::from([
-                Ok(tool_use_response(TOOL, serde_json::json!({}))),
-                Ok(text_response(StopReason::EndTurn)),
-            ])),
-        };
+        let provider = MockProvider::new(vec![
+            Ok(tool_use_response(TOOL, serde_json::json!({}))),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
         let mut history = History::new(Vec::new());
         let (mut agent, events) = make_agent(provider, &mut history);
         let (owed_tx, owed) = flume::bounded(1);
@@ -1971,9 +1891,7 @@ fn pre_tool_hook_budget_covers_unavailable_tools() {
             .map(|_| serde_json::json!({}))
             .chain([serde_json::json!({ LAST_CALL: true })])
             .map(|input| Ok(tool_use_response(MISSING, input)));
-        let provider = ScriptedProvider {
-            results: Mutex::new(calls.collect()),
-        };
+        let provider = MockProvider::new(calls.collect());
         let mut history = History::new(Vec::new());
         let (mut agent, _events) = make_agent(provider, &mut history);
         let hook = crate::tools::test_support::ScriptedPreToolHook::new(|input| {
@@ -2014,9 +1932,7 @@ fn pre_tool_hook_abort_fails_turn() {
             usage: TokenUsage::default(),
             stop_reason: Some(StopReason::ToolUse),
         };
-        let provider = ScriptedProvider {
-            results: Mutex::new(VecDeque::from([Ok(calls)])),
-        };
+        let provider = MockProvider::new(vec![Ok(calls)]);
         let mut history = History::new(Vec::new());
         let (mut agent, _events) = make_agent(provider, &mut history);
         let ran = Arc::new(Mutex::new(0));
@@ -2070,17 +1986,15 @@ fn retained_runs_preserve_presentation_channel_failure(full: bool, tools: bool, 
     smol::block_on(async {
         const TOOL: &str = "report_result";
         const TEXT: &str = "response";
-        let mut results = VecDeque::new();
+        let mut results = Vec::new();
         if retry {
-            results.push_back(Err(api_error(429, Some(RetryKind::RateLimit))));
+            results.push(Err(api_error(429, Some(RetryKind::RateLimit))));
         }
         if tools {
-            results.push_back(Ok(tool_use_response(TOOL, serde_json::json!({"ok":true}))));
+            results.push(Ok(tool_use_response(TOOL, serde_json::json!({"ok":true}))));
         }
-        results.push_back(Ok(text_response(StopReason::EndTurn)));
-        let provider = ScriptedProvider {
-            results: Mutex::new(results),
-        };
+        results.push(Ok(text_response(StopReason::EndTurn)));
+        let provider = MockProvider::new(results);
         let (tx, rx) = flume::bounded(1);
         if full {
             tx.send(Envelope {
@@ -2146,14 +2060,14 @@ fn retained_runs_preserve_presentation_channel_failure(full: bool, tools: bool, 
 #[test]
 fn mcp_definitions_refresh_per_request() {
     smol::block_on(async {
-        let provider = MockProvider::new(vec![
+        let provider = MockProvider::replying(vec![
             tool_use_response(
                 crate::mcp::TOOL_SEARCH_TOOL_NAME,
                 serde_json::json!({"query": "fetch issue"}),
             ),
             text_response(StopReason::EndTurn),
         ]);
-        let captured = Arc::clone(&provider.captured_tools);
+        let captured = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(provider, &mut history);
         let mut agent = agent.with_mcp(Some(crate::mcp::test_support::stub_session(&[(
@@ -2162,7 +2076,7 @@ fn mcp_definitions_refresh_per_request() {
         )])));
         run_admitted(&mut agent, TurnId::generate(), default_input()).await;
 
-        let captured = captured.lock().unwrap();
+        let captured: Vec<_> = captured.drain().map(|request| request.tools).collect();
         assert_eq!(captured.len(), 2);
         let first = tool_names(&captured[0]);
         assert!(first.contains(&crate::mcp::TOOL_SEARCH_TOOL_NAME));
@@ -2199,7 +2113,7 @@ fn turn_counting(
 ) {
     smol::block_on(async {
         let responses: Vec<_> = stops.iter().map(|s| text_response(*s)).collect();
-        let provider = MockProvider::new(responses);
+        let provider = MockProvider::replying(responses);
         let (turns, reason) = run_agent(provider, max_turns).await;
         assert_eq!(turns, expected_turns);
         assert_eq!(reason, expected_reason);
@@ -2233,7 +2147,7 @@ fn interrupt_handling(queued: Option<bool>, expect_consumed: bool, expect_inject
         };
 
         let mut history = History::new(Vec::new());
-        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let (mut agent, event_rx) = make_agent(MockProvider::replying(responses), &mut history);
         if let Some(s) = source {
             agent = agent.with_interrupt_source(s);
         }
@@ -2297,8 +2211,8 @@ fn compaction_through_interrupt(
 
         let mut history =
             History::new((0..10).map(|i| Message::user(format!("msg {i}"))).collect());
-        let provider = MockProvider::new(responses);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(responses);
+        let requests = provider.requests.clone();
         let (agent, _event_rx) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
         let mut agent = agent.with_interrupt_source(source);
@@ -2307,7 +2221,7 @@ fn compaction_through_interrupt(
 
         assert!(matches!(result, TurnOutcome::Completed { .. }));
         assert_eq!(strategy.calls.lock().unwrap().len(), compactions);
-        let last = requests.lock().unwrap().last().unwrap().clone();
+        let last = sent_messages(&requests).pop().unwrap();
         assert_eq!(
             last.first().and_then(Message::first_text_content) == Some(SCRIPTED_CHECKPOINT),
             compacted
@@ -2326,8 +2240,8 @@ fn cancelled_extracted_compaction_after_final_reply_ends_the_turn() {
             op: None,
             cancel: Some(cancelled_token()),
         }]);
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
@@ -2335,7 +2249,7 @@ fn cancelled_extracted_compaction_after_final_reply_ends_the_turn() {
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
         assert!(strategy.calls.lock().unwrap().is_empty());
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.len(), 1);
     });
 }
 
@@ -2345,7 +2259,7 @@ fn cancelled_extracted_compaction_after_final_reply_ends_the_turn() {
 fn try_auto_compact_behavior(enabled: bool, context_size: u32, expected: bool) {
     smol::block_on(async {
         let mut history = History::new(vec![Message::user("go".into()), reply_text("done".into())]);
-        let (mut agent, event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let (mut agent, event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
         agent.model = Arc::new(small_context_model(200_000, 8_192));
         agent.config.auto_compact = enabled;
@@ -2370,7 +2284,7 @@ fn do_compact_appends_post_instructions_to_continue_message() {
     smol::block_on(async {
         const POST: &str = "Re-read plan.md";
         let mut history = History::new(vec![Message::user("go".into()), reply_text("done".into())]);
-        let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let (mut agent, _event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
         ScriptedStrategy::install(&agent.registry);
         agent.config.post_compaction_instructions = Some(POST.into());
         agent
@@ -2524,7 +2438,7 @@ const PREPARATION_FAILURE: &str = "model preparation failed";
 
 /// Fails its first model preparation, then streams through {inner}.
 struct FlakyPreparation {
-    inner: MockProvider,
+    inner: Arc<MockProvider>,
     failed: AtomicBool,
 }
 
@@ -2585,8 +2499,8 @@ fn restored_pending_call_is_answered_before_new_input(restart: Restart) {
                 Message::user("x".repeat(OVER_THRESHOLD_CHARS))
             }
         };
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::restored_exact(HistorySnapshot::new(vec![
             first,
             reply_text(NEXT_INPUT.into()),
@@ -2595,10 +2509,10 @@ fn restored_pending_call_is_answered_before_new_input(restart: Restart) {
         ]));
         let (mut agent, _events) = match restart {
             Restart::PreparationRetried => make_agent(
-                FlakyPreparation {
+                Arc::new(FlakyPreparation {
                     inner: provider,
                     failed: AtomicBool::new(false),
-                },
+                }),
                 &mut history,
             ),
             _ => make_agent(provider, &mut history),
@@ -2635,7 +2549,7 @@ fn restored_pending_call_is_answered_before_new_input(restart: Restart) {
             histories.is_empty(),
             matches!(restart, Restart::Plain | Restart::PreparationRetried)
         );
-        let requests = requests.lock().unwrap();
+        let requests = sent_messages(&requests);
         assert!(
             histories
                 .iter()
@@ -2672,8 +2586,8 @@ fn final_text_over_threshold_defers_compaction(
     measured: Option<u32>,
 ) {
     smol::block_on(async {
-        let provider = MockProvider::new(vec![reply(), text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![reply(), text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (mut agent, events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
@@ -2698,7 +2612,7 @@ fn final_text_over_threshold_defers_compaction(
         assert!(matches!(second, TurnOutcome::Completed { .. }));
         drop(agent);
         assert_eq!(strategy.calls.lock().unwrap().len(), 1);
-        let requests = requests.lock().unwrap();
+        let requests = sent_messages(&requests);
         assert_eq!(
             texts(&requests[1]),
             [SCRIPTED_CHECKPOINT, POST_COMPACTION, NEXT_INPUT]
@@ -2724,8 +2638,8 @@ enum Continuation {
 fn continued_turn_compacts_in_turn(continuation: Continuation, appended: &str) {
     smol::block_on(async {
         let provider =
-            MockProvider::new(vec![measured_reply(), text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+            MockProvider::replying(vec![measured_reply(), text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let mut history = History::new(Vec::new());
         let (mut agent, _events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
@@ -2750,7 +2664,7 @@ fn continued_turn_compacts_in_turn(continuation: Continuation, appended: &str) {
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
         drop(agent);
         assert_eq!(strategy.calls.lock().unwrap().len(), 1);
-        let requests = requests.lock().unwrap();
+        let requests = sent_messages(&requests);
         let continued = texts(&requests[1]);
         assert_eq!(continued.len(), 3);
         assert_eq!(continued[0], SCRIPTED_CHECKPOINT);
@@ -2805,11 +2719,11 @@ fn failed_in_turn_compaction_keeps_joined_instruction(joins_during_reply: bool) 
             submitted: Mutex::new(false),
         });
         let requests = Arc::new(AtomicUsize::new(0));
-        let provider = JoiningProvider {
+        let provider = Arc::new(JoiningProvider {
             inbox: Arc::clone(&inbox),
             joins: joins_during_reply,
             requests: Arc::clone(&requests),
-        };
+        });
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::new(Script::Raise(COMPACTION_RAISED.into()));
@@ -2896,8 +2810,8 @@ fn pre_turn_check(
             }
             Measured::Absent | Measured::Matching | Measured::RequestChanged => {}
         }
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let (mut agent, _events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
         agent.model = Arc::new(compacting_model());
@@ -2919,7 +2833,7 @@ fn pre_turn_check(
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
         drop(agent);
         assert_eq!(strategy.calls.lock().unwrap().len(), usize::from(compacts));
-        let first = requests.lock().unwrap()[0]
+        let first = sent_messages(&requests)[0]
             .first()
             .and_then(|message| message.first_text_content().map(str::to_owned));
         assert_eq!(first.as_deref() == Some(SCRIPTED_CHECKPOINT), compacts);
@@ -2941,8 +2855,8 @@ fn pre_turn_compaction_failure_keeps_input_and_retries() {
             reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
         ]);
         let before = history.snapshot().clone();
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
         let (mut agent, events) = make_agent(provider, &mut history);
         let failing = ScriptedStrategy::new(Script::Raise(COMPACTION_RAISED.into()));
         agent.registry.set_compaction_strategy(Arc::clone(&failing));
@@ -2976,7 +2890,7 @@ fn pre_turn_compaction_failure_keeps_input_and_retries() {
             before.messages[..]
         );
         assert_eq!(
-            texts(&requests.lock().unwrap()[0]),
+            texts(&sent_messages(&requests)[0]),
             [
                 SCRIPTED_CHECKPOINT,
                 POST_COMPACTION,
@@ -3031,14 +2945,14 @@ fn pre_turn_check_uses_prepared_model_window() {
             Message::user("question".into()),
             reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
         ]);
-        let prepared = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let requests = Arc::clone(&prepared.captured_messages);
-        let provider = PreparingProvider {
+        let prepared = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = prepared.requests.clone();
+        let provider = Arc::new(PreparingProvider {
             prepared: PreparedProvider {
                 model: compacting_model(),
-                provider: Arc::new(prepared),
+                provider: prepared,
             },
-        };
+        });
         let (mut agent, events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
         agent.context_size = estimate_message_tokens(agent.history.as_slice());
@@ -3052,7 +2966,7 @@ fn pre_turn_check_uses_prepared_model_window() {
         drop(agent);
         assert_eq!(strategy.calls.lock().unwrap().len(), 1);
         assert_eq!(
-            requests.lock().unwrap()[0][0].first_text_content(),
+            sent_messages(&requests)[0][0].first_text_content(),
             Some(SCRIPTED_CHECKPOINT)
         );
         let events = drain_events(&events);
@@ -3073,7 +2987,7 @@ fn cancel_token_aborts_during_api_call() {
         trigger.cancel();
 
         let mut history = History::new(Vec::new());
-        let (agent, event_rx) = make_agent(StubStreamProvider::default(), &mut history);
+        let (agent, event_rx) = make_agent(Arc::new(StubStreamProvider::default()), &mut history);
         let mut agent = agent.with_cancel(cancel);
 
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
@@ -3102,12 +3016,12 @@ fn cancelled_turn_ends_its_conversation_and_the_next_turn_starts_another(deliver
         let mut history = History::new(Vec::new());
         let original = Arc::clone(history.conversation_id());
         let (trigger, cancel) = CancelToken::new();
-        let probe = ConversationProbe {
+        let probe = Arc::new(ConversationProbe {
             cancel_first: Mutex::new(Some(trigger)),
             deliver_before_cancel: delivered,
             conversations: Arc::clone(&conversations),
             ended: ended_tx,
-        };
+        });
         let (agent, _events) = make_agent(probe, &mut history);
         let mut agent = agent.with_cancel(cancel);
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
@@ -3120,12 +3034,12 @@ fn cancelled_turn_ends_its_conversation_and_the_next_turn_starts_another(deliver
             delivered.then(|| (Arc::clone(&original), ConversationEnd::Cancelled))
         );
 
-        let probe = ConversationProbe {
+        let probe = Arc::new(ConversationProbe {
             cancel_first: Mutex::new(None),
             deliver_before_cancel: false,
             conversations: Arc::clone(&conversations),
             ended: flume::unbounded().0,
-        };
+        });
         let (mut agent, _events) = make_agent(probe, &mut history);
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
@@ -3160,11 +3074,11 @@ fn failed_turn_records_only_a_delivered_request(prior: bool, delivered: bool, se
             history.push(Message::user("earlier".into()));
             history.mark_sent();
         }
-        let provider = DeliveringProvider {
+        let provider = Arc::new(DeliveringProvider {
             marks: delivered,
             marked: None,
             release: None,
-        };
+        });
         let (mut agent, _events) = make_agent(provider, &mut history);
         let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         assert!(matches!(outcome, TurnOutcome::Failed { .. }));
@@ -3180,11 +3094,11 @@ fn delivery_is_published_before_the_stream_ends() {
         let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
         let (marked_tx, marked_rx) = flume::bounded(1);
         let (release_tx, release_rx) = flume::bounded(1);
-        let provider = DeliveringProvider {
+        let provider = Arc::new(DeliveringProvider {
             marks: true,
             marked: Some(marked_tx),
             release: Some(release_rx),
-        };
+        });
         let (mut agent, _events) = make_agent(provider, &mut history);
         let published = async {
             marked_rx.recv_async().await.unwrap();
@@ -3206,8 +3120,8 @@ fn delivery_is_published_before_the_stream_ends() {
 fn restart_closes_pending_calls_before_the_provider_request() {
     smol::block_on(async {
         const CALL_ID: &str = "interrupted-call";
-        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
-        let captured = Arc::clone(&provider.captured_messages);
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let captured = provider.requests.clone();
         let assistant = Message {
             role: Role::Assistant,
             content: vec![ContentBlock::tool_use(
@@ -3232,7 +3146,7 @@ fn restart_closes_pending_calls_before_the_provider_request() {
         )
         .await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
-        let captured = captured.lock().unwrap();
+        let captured = sent_messages(&captured);
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].len(), 3);
         assert_eq!(captured[0][1], assistant);
@@ -3246,10 +3160,10 @@ fn restart_closes_pending_calls_before_the_provider_request() {
 fn dropping_a_partial_stream_does_not_publish_the_response() {
     const PARTIAL: &str = "uncommitted answer";
     smol::block_on(async {
-        let provider = StubStreamProvider {
+        let provider = Arc::new(StubStreamProvider {
             delta: Some(PARTIAL),
             ..Default::default()
-        };
+        });
         let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
         let mut history = History::new(Vec::new()).with_mirror(Arc::clone(&mirror));
         let (mut agent, events) = make_agent(provider, &mut history);
@@ -3289,11 +3203,11 @@ fn cancel_mid_stream_keeps_partial_text_in_history() {
     const PARTIAL: &str = "partial answer";
     smol::block_on(async {
         let (trigger, cancel) = CancelToken::new();
-        let provider = StubStreamProvider {
+        let provider = Arc::new(StubStreamProvider {
             delta: Some(PARTIAL),
             cancel_after_delta: Mutex::new(Some(trigger)),
             ..Default::default()
-        };
+        });
         let mut history = History::new(Vec::new());
         let (agent, _event_rx) = make_agent(provider, &mut history);
         let mut agent = agent.with_cancel(cancel);
@@ -3320,11 +3234,11 @@ fn cancel_during_retry_backoff_discards_failed_attempt_text() {
     const PARTIAL: &str = "doomed attempt";
     smol::block_on(async {
         let (trigger, cancel) = CancelToken::new();
-        let provider = StubStreamProvider {
+        let provider = Arc::new(StubStreamProvider {
             delta: Some(PARTIAL),
             fail: Some((529, Some(RetryKind::Transient))),
             ..Default::default()
-        };
+        });
         let mut history = History::new(Vec::new());
         let (agent, event_rx) = make_agent(provider, &mut history);
         let mut agent = agent.with_cancel(cancel);
@@ -3369,7 +3283,7 @@ fn cancel_during_retry_backoff_discards_failed_attempt_text() {
 fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id: &str) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
-        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let (mut agent, event_rx) = make_agent(MockProvider::replying(responses), &mut history);
         let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         drop(agent);
         let events = drain_events(&event_rx);
@@ -3417,7 +3331,7 @@ fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id
 fn nudge_behavior(responses: Vec<StreamResponse>, expected_turns: u32, expected_nudges: usize) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
-        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let (mut agent, event_rx) = make_agent(MockProvider::replying(responses), &mut history);
         let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         drop(agent);
         let events = drain_events(&event_rx);
@@ -3460,7 +3374,7 @@ fn nudge_budget_resets_on_new_run() {
             .chain([empty_response(), text_response(StopReason::EndTurn)])
             .collect();
         let mut history = History::new(Vec::new());
-        let (mut agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let (mut agent, event_rx) = make_agent(MockProvider::replying(responses), &mut history);
         let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         let _ = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
         drop(agent);
@@ -3479,7 +3393,7 @@ fn nudge_budget_resets_on_new_run() {
 #[test]
 fn tool_context_preserves_admitted_tool_definitions_and_filter() {
     let mut history = History::new(Vec::new());
-    let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+    let (mut agent, _event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
     let definitions = serde_json::json!([{ "name": "read", "description": "pinned description" }]);
     agent.tools =
         crate::tools::RequestTools::assembled(definitions.clone(), &agent.config, &agent.model);
@@ -3495,7 +3409,7 @@ fn tool_context_preserves_admitted_tool_definitions_and_filter() {
 #[test]
 fn tool_context_needs_an_admitted_cwd() {
     let mut history = History::new(Vec::new());
-    let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+    let (mut agent, _event_rx) = make_agent(MockProvider::replying(Vec::new()), &mut history);
     let error = agent.tool_context().err().expect("no admission, no cwd");
     assert_eq!(error.to_string(), NO_ADMITTED_CWD_ERR);
 
@@ -3541,7 +3455,7 @@ fn mode_tools_swaps_requested_toolset() {
 #[test]
 fn missing_custom_mode_fails_closed() {
     let mut history = History::new(Vec::new());
-    let (mut agent, _rx) = make_agent(MockProvider::new(vec![]), &mut history);
+    let (mut agent, _rx) = make_agent(MockProvider::replying(vec![]), &mut history);
     agent.mode = AgentMode::Custom(crate::ModeId::Custom("removed".into()));
     assert!(matches!(
         agent.request_tools(),
@@ -3571,10 +3485,10 @@ fn mode_policy_stays_pinned_across_continuation_and_context_clones() {
         })
         .unwrap();
     let advertised = Arc::new(Mutex::new(Vec::new()));
-    let provider = MutatingModeProvider {
+    let provider = Arc::new(MutatingModeProvider {
         modes: Arc::clone(&modes),
         advertised: Arc::clone(&advertised),
-    };
+    });
     let (mut agent, _rx) = make_agent(provider, &mut history);
     agent.modes = Arc::clone(&modes);
     for name in ["read", "write"] {
@@ -3623,7 +3537,7 @@ fn mode_policy_stays_pinned_across_continuation_and_context_clones() {
 #[test]
 fn mode_allowlist_filters_mcp_tools() {
     let mut history = History::new(Vec::new());
-    let (mut agent, _rx) = make_agent(MockProvider::new(vec![]), &mut history);
+    let (mut agent, _rx) = make_agent(MockProvider::replying(vec![]), &mut history);
     agent
         .modes
         .define(crate::ModeDefSpec {
@@ -3668,7 +3582,7 @@ fn mode_allowlist_filters_mcp_tools() {
 #[test]
 fn plan_mode_advertises_mcp_search_and_loaded_tools() {
     let mut history = History::new(Vec::new());
-    let (mut agent, _rx) = make_agent(MockProvider::new(vec![]), &mut history);
+    let (mut agent, _rx) = make_agent(MockProvider::replying(vec![]), &mut history);
     agent.mode = AgentMode::Plan(PathBuf::from("/tmp/plan"));
     agent.mode_def = Some(Arc::new(agent.modes.current(&agent.mode)));
     agent.mcp = Some(crate::mcp::test_support::stub_session(&[(

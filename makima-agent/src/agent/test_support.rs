@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use makima_domain::id::SessionRef;
@@ -12,21 +13,58 @@ const RESPONSE_TEXT: &str = "response";
 
 pub(crate) type Ended = (Arc<str>, ConversationEnd);
 
+/// One request as the provider received it.
+#[derive(Clone)]
+pub(crate) struct Captured {
+    pub(crate) model: String,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) system: String,
+    pub(crate) tools: Value,
+    pub(crate) options: RequestOptions,
+    pub(crate) invocation: Invocation,
+}
+
+/// Answers each request with the next scripted result, then with what
+/// `fallback` builds once the script runs out, panicking when there is none.
+/// Every request lands in `requests` as it is polled.
 pub(crate) struct MockProvider {
-    responses: Mutex<Vec<Result<StreamResponse, AgentError>>>,
-    pub(crate) requests: Mutex<Vec<Vec<Message>>>,
-    pub(crate) sessions: Mutex<Vec<Option<SessionRef>>>,
-    pub(crate) invocations: Mutex<Vec<Invocation>>,
+    script: Mutex<VecDeque<Result<StreamResponse, AgentError>>>,
+    fallback: Option<fn() -> StreamResponse>,
+    capture: flume::Sender<Captured>,
+    pub(crate) requests: flume::Receiver<Captured>,
     pub(crate) ended: (flume::Sender<Ended>, flume::Receiver<Ended>),
 }
 
 impl MockProvider {
-    pub(crate) fn new(responses: Vec<Result<StreamResponse, AgentError>>) -> Arc<Self> {
+    pub(crate) fn new(script: Vec<Result<StreamResponse, AgentError>>) -> Arc<Self> {
+        Self::build(script, None)
+    }
+
+    pub(crate) fn replying(responses: Vec<StreamResponse>) -> Arc<Self> {
+        Self::build(responses.into_iter().map(Ok).collect(), None)
+    }
+
+    pub(crate) fn replying_then(
+        responses: Vec<StreamResponse>,
+        fallback: fn() -> StreamResponse,
+    ) -> Arc<Self> {
+        Self::build(responses.into_iter().map(Ok).collect(), Some(fallback))
+    }
+
+    pub(crate) fn repeating(response: fn() -> StreamResponse) -> Arc<Self> {
+        Self::build(Vec::new(), Some(response))
+    }
+
+    fn build(
+        script: Vec<Result<StreamResponse, AgentError>>,
+        fallback: Option<fn() -> StreamResponse>,
+    ) -> Arc<Self> {
+        let (capture, requests) = flume::unbounded();
         Arc::new(Self {
-            responses: Mutex::new(responses),
-            requests: Mutex::new(Vec::new()),
-            sessions: Mutex::new(Vec::new()),
-            invocations: Mutex::new(Vec::new()),
+            script: Mutex::new(script.into()),
+            fallback,
+            capture,
+            requests,
             ended: flume::unbounded(),
         })
     }
@@ -39,23 +77,28 @@ pub(crate) fn dyn_provider(provider: &Arc<MockProvider>) -> Arc<dyn Provider> {
 impl Provider for MockProvider {
     fn stream_message<'a>(
         &'a self,
-        _: &'a Model,
+        model: &'a Model,
         messages: &'a [Message],
-        _: &'a str,
-        _: &'a Value,
+        system: &'a str,
+        tools: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
-        session_id: Option<&'a SessionRef>,
+        options: RequestOptions,
+        _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        self.invocations.lock().unwrap().push(invocation.clone());
         Box::pin(async move {
-            self.requests.lock().unwrap().push(messages.to_vec());
-            self.sessions.lock().unwrap().push(session_id.cloned());
-            let mut responses = self.responses.lock().unwrap();
-            assert!(!responses.is_empty(), "MockProvider: no more responses");
-            responses.remove(0)
+            let _ = self.capture.send(Captured {
+                model: model.spec(),
+                messages: messages.to_vec(),
+                system: system.to_owned(),
+                tools: tools.clone(),
+                options,
+                invocation: invocation.clone(),
+            });
+            let next = self.script.lock().unwrap().pop_front();
+            next.or_else(|| self.fallback.map(|reply| Ok(reply())))
+                .expect("MockProvider: no more responses")
         })
     }
 

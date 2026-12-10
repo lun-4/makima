@@ -369,6 +369,8 @@ mod tests {
     use test_case::test_case;
 
     const PREFS_FILE: &str = "prefs.json";
+    const WRONG_TYPE_ERR: &str = "error converting Lua string to table";
+    const INVALID_ID_ERR: &str = "invalid base58";
 
     fn lua_with_session(tx: Option<flume::Sender<UiAction>>) -> Lua {
         let lua = Lua::new();
@@ -566,7 +568,7 @@ mod tests {
             .load("return session.notify('built', { session = 'invalid' })")
             .eval()
             .unwrap();
-        assert!(invalid.is_some_and(|error| error.contains("invalid base58")));
+        assert!(invalid.is_some_and(|error| error.contains(INVALID_ID_ERR)));
     }
 
     #[test]
@@ -574,6 +576,7 @@ mod tests {
         let lua = lua_with_session(None);
         let result: LuaResult<Value> =
             smol::block_on(lua.load("return session.set_title('oops')").eval_async());
-        assert!(result.unwrap_err().to_string().contains("table"));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(WRONG_TYPE_ERR), "{error}");
     }
 }

@@ -10,59 +10,34 @@ const ALREADY_CALLED_ERR: &str = "already called";
 
 const UNKNOWN_FIELD_ERR: &str = "unknown field";
 
-#[test]
-fn setup_happy_path() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let raw = host
-        .send_run_init_lua(
-            "makima.setup({ agent = { max_output_lines = 3000 } })".to_owned(),
-            "test_init.lua".to_owned(),
-            None,
-        )
-        .unwrap();
-    let raw = raw.expect("expected Some(RawConfig)");
-    assert_eq!(raw.agent.max_output_lines, Some(3000));
-}
-
-#[test]
-fn lua_setup_accepts_autocomplete_height() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    let raw = host
-        .send_run_init_lua(
-            format!(
-                "makima.setup({{ ui = {{ autocomplete_height = {DEFAULT_AUTOCOMPLETE_HEIGHT} }} }})"
-            ),
-            "test_init.lua".to_owned(),
-            None,
-        )
-        .unwrap()
-        .expect("expected Some(RawConfig)");
-    assert_eq!(
-        raw.ui.autocomplete_height,
-        Some(DEFAULT_AUTOCOMPLETE_HEIGHT)
-    );
-}
-
 #[test_case::test_case(
-    r#"makima.setup({ agent = { compaction_buffer = 10000 } })"#,
-    makima_config::CompactionBuffer::Tokens(10_000)
+    "makima.setup({ agent = { max_output_lines = 3000 } })",
+    |raw| raw.agent.max_output_lines == Some(3000)
+    ; "agent_max_output_lines"
+)]
+#[test_case::test_case(
+    "makima.setup({ ui = { autocomplete_height = 0.5 } })",
+    |raw| raw.ui.autocomplete_height == Some(0.5)
+    ; "ui_autocomplete_height"
+)]
+#[test_case::test_case(
+    "makima.setup({ agent = { compaction_buffer = 10000 } })",
+    |raw| raw.agent.compaction_buffer == Some(makima_config::CompactionBuffer::Tokens(10_000))
     ; "compaction_buffer_tokens"
 )]
 #[test_case::test_case(
     r#"makima.setup({ agent = { compaction_buffer = "15%" } })"#,
-    makima_config::CompactionBuffer::Percent(15)
+    |raw| raw.agent.compaction_buffer == Some(makima_config::CompactionBuffer::Percent(15))
     ; "compaction_buffer_percent"
 )]
-fn setup_compaction_buffer(lua_src: &str, expected: makima_config::CompactionBuffer) {
+fn setup_reads_field(lua_src: &str, holds: fn(&makima_config::RawConfig) -> bool) {
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(lua_src.to_owned(), "test_init.lua".to_owned(), None)
         .unwrap()
         .expect("expected Some(RawConfig)");
-    assert_eq!(raw.agent.compaction_buffer, Some(expected));
+    assert!(holds(&raw));
 }
 
 #[test_case::test_case(

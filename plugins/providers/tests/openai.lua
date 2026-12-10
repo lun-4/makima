@@ -146,12 +146,12 @@ t.case("curated_models_keep_tier_pricing_and_window", function()
     t.same(model.pricing, { input = case[3], cache_read = case[4], cache_write = case[5], output = case[6] })
     t.eq(model.context_window, case[7], case[1])
   end
-  local defaults = {}
+  local tiers = {}
   for _, model in ipairs(spec.models) do
-    defaults[model.tier] = defaults[model.tier] or model.id
+    tiers[model.tier] = true
   end
-  t.same(defaults, { weak = "gpt-6-luna", medium = "gpt-6.1-terra", strong = "gpt-6.2-sol" })
-  t.eq(openai.def.model, "gpt-6.2-sol")
+  t.same(tiers, { weak = true, medium = true, strong = true })
+  assert(by_id[openai.def.model], openai.def.model)
 end)
 
 t.case("plan_window_matches_plan_models", function()

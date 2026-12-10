@@ -1,4 +1,6 @@
-use super::{content_sha256, plan_entries, restore_plan_file};
+use super::{
+    APPROVED_SHA_MISMATCH, PLAN_PATH_MISMATCH, content_sha256, plan_entries, restore_plan_file,
+};
 use crate::{
     ToolOutput,
     journal::{JournalCommit, SessionJournal},
@@ -265,9 +267,9 @@ fn missing_plan_slot_never_restores_plan_authority(build: bool) {
     assert_eq!(restored.warning.is_some(), !build);
 }
 
-#[test_case(false; "active_plan_path_mismatch")]
-#[test_case(true; "failed_build_projection")]
-fn restore_failure_returns_visible_build_without_replacing_slot(build: bool) {
+#[test_case(false, PLAN_PATH_MISMATCH; "active_plan_path_mismatch")]
+#[test_case(true, APPROVED_SHA_MISMATCH; "build_with_tampered_approved_plan")]
+fn restore_failure_falls_back_to_read_only_without_replacing_slot(build: bool, reason: &str) {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let root = AgentId::generate();
@@ -309,7 +311,8 @@ fn restore_failure_returns_visible_build_without_replacing_slot(build: bool) {
     let before = view.clone();
     let restored = super::prepare_restore_for_agent(&view, root, &snapshot, &registry).unwrap();
     assert!(crate::modes::is_read_only_fallback(&restored.mode));
-    assert!(restored.warning.is_some());
+    let warning = restored.warning.unwrap();
+    assert!(warning.contains(reason), "{warning}");
     assert_eq!(fs::read_to_string(path).unwrap(), MUTATED_CONTENT);
     assert_eq!(view, before);
 }

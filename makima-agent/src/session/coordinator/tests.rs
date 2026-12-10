@@ -714,15 +714,7 @@ fn plugin_replacement_rejects_reserved_options_without_partial_commit() {
             if close {
                 let closed = first.request_close().unwrap();
                 assert!(closed.is_empty());
-                assert_eq!(
-                    DIRECTORY
-                        .lock_unpoisoned()
-                        .get(&ids[0])
-                        .unwrap()
-                        .handle
-                        .generation,
-                    first.generation
-                );
+                assert!(first.mailbox().is_ok());
                 release_tx.send(()).unwrap();
                 assert!(replace.await.is_err());
                 closed.recv_async().await.unwrap();

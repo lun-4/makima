@@ -49,15 +49,16 @@ use super::{
 };
 use crate::CompactionOutcome;
 use crate::actor::{
-    ActorEvent, ActorHistory, ActorStatus, ChildDelivery, CompactionStatus, DeliveryRejection,
-    MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, PreparedTransaction, PreparedTurn,
-    TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
+    ActorEvent, ActorHistory, ActorStatus, ChildDelivery, CompactionStatus, DeliveryEvent,
+    DeliveryRejection, MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, PreparedTransaction,
+    PreparedTurn, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
 };
 use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
 use crate::{
-    ActorBackend, ActorError, AgentEvent, AgentId, AgentInput, AgentMode, BackendResult, CancelMap,
-    CancelScope, CancelToken, ConfigChange, ConfigPatch, EventSender, History, RunLedger,
-    SessionCancellation, TurnAdmissionOptions, TurnContext, TurnOutcome, WorkKind,
+    ActorBackend, ActorError, AgentActorHandle, AgentEvent, AgentId, AgentInput, AgentMode,
+    BackendResult, CancelMap, CancelScope, CancelToken, ConfigChange, ConfigPatch,
+    CurrentManagedTurn, EffectiveAgentConfig, EventSender, History, RunLedger, SessionCancellation,
+    TurnAdmissionOptions, TurnContext, TurnOutcome, TurnTicket, WorkKind,
 };
 
 const GRAPH_SUBSCRIBER: u64 = 1;
@@ -188,11 +189,7 @@ fn root_spawn_waits_for_writer_receipt_before_opening_admission() {
         let spawning = manager.clone();
         let (done, spawned) = flume::bounded(1);
         smol::spawn(async move {
-            let _ = done.send(
-                spawning
-                    .create_root(Vec::new(), None, TestBackend::boxed())
-                    .await,
-            );
+            let _ = done.send(plain_root(&spawning).await);
         })
         .detach();
         syncing.recv_async().await.unwrap();
@@ -325,11 +322,7 @@ fn compaction_result_waits_for_its_settlement_on_disk(settlement: Settlement) {
                 settlement,
                 Settlement::Extracted | Settlement::UnsavedFailure
             );
-        let running = busy.then(|| {
-            actor
-                .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-                .unwrap()
-        });
+        let running = busy.then(|| queue(&actor, String::new()));
         let unsaved = matches!(settlement, Settlement::Unsaved | Settlement::UnsavedFailure);
         if unsaved {
             manager
@@ -634,12 +627,7 @@ fn spawn_waits_for_staged_journal_change(cancelled: bool) {
             assert_eq!(spawn.await.unwrap().id(), root_id);
         } else {
             assert!(journal.agent(root_id).is_none());
-            assert!(
-                manager
-                    .create_root(Vec::new(), None, TestBackend::boxed())
-                    .await
-                    .is_ok()
-            );
+            assert!(plain_root(&manager).await.is_ok());
         }
         manager.shutdown(HANG_GUARD).await;
         writer.close().await.unwrap();
@@ -651,10 +639,7 @@ fn spawn_waits_for_staged_journal_change(cancelled: bool) {
 fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bool) {
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let spec = StoredAgentSpec {
             model: Default::default(),
             system: String::new(),
@@ -771,10 +756,7 @@ fn lifecycle_revision_waits_for_earlier_receipt(
         let journal = manager.journal();
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         journal.bind_writer(writer.clone()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let spawn = async |entered: &Sender<AgentId>| {
             manager
                 .spawn_child_trusted_with_config(
@@ -906,21 +888,16 @@ fn lifecycle_revision_waiter_observes_shutdown_before_earlier_receipt(retires: b
             |record| matches!(record, Record::Agent { d, .. } if d.label.as_deref() == Some(GATED_SPAWN_LABEL)),
         );
         journal.bind_writer(writer.clone()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let spawn = |label| {
-            manager.spawn_child_trusted_with_config(
+            trusted_child(
+                &manager,
                 &root,
-                config(SPAWN_MODEL, false),
                 AgentMetadata {
                     label,
                     ..Default::default()
                 },
                 Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
             )
         };
         let child = if retires {
@@ -953,24 +930,6 @@ fn lifecycle_revision_waiter_observes_shutdown_before_earlier_receipt(retires: b
         manager.wait_until_reaped().await;
         writer.close().await.unwrap();
     });
-}
-
-#[test]
-fn spawn_on_global_executor_receives_durable_acknowledgment() {
-    let task = smol::spawn(async {
-        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let session = crate::session::writer::StoredSession::new("spawn-test", "/");
-        let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
-        manager.journal().bind_writer(writer).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
-        assert!(root.actor().is_ok());
-        manager.shutdown(HANG_GUARD).await;
-    });
-    smol::block_on(task);
 }
 
 #[test]
@@ -1045,19 +1004,14 @@ fn durable_admission_prefix_preserves_user_input() {
 fn generic_terminal_waits_for_writer_receipt_before_end() {
     receipt_test(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let actor = root.actor().unwrap();
         let events = actor.subscribe_events();
         let (writer, syncing, release) = ReceiptGateIo::writer(
             |record| matches!(record, Record::State { d } if matches!(d.change, StateChange::Turn { .. })),
         );
         manager.journal().bind_writer(writer).unwrap();
-        let ticket = actor
-            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, String::new());
         syncing.recv_async().await.unwrap();
         assert!(ticket.peek_result().is_some());
         assert!(ticket.peek().is_none());
@@ -1091,9 +1045,7 @@ fn closed_resident_transcript_uses_journal_before_writer_receipt() {
             .await
             .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor
-            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, String::new());
         ticket.wait_result().await;
         graph_quiescence_barrier(&[actor]).await.unwrap();
         let request = crate::actor::TranscriptRequest {
@@ -1157,15 +1109,8 @@ fn held_ticket_observation_checks_manager_and_survives_graph_removal() {
         const CORRELATION: &str = "retained";
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let other = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
-        let ticket = root
-            .actor()
-            .unwrap()
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
+        let ticket = queue(&root.actor().unwrap(), CORRELATION);
         let result = ticket.wait_result().await;
         assert!(matches!(
             other.retained_turn_ticket(&root, ticket.turn_id()),
@@ -1199,13 +1144,9 @@ fn held_ticket_observation_checks_manager_and_survives_graph_removal() {
 #[test_case(true; "closed_parent")]
 fn trusted_spawn_checks_runtime_identity_and_parent_liveness(close_parent: bool) {
     smol::block_on(async {
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let other = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         assert!(root.manager().same_manager(&manager));
         assert!(root.same_manager(&manager.root().unwrap()));
         assert_eq!(manager.list().len(), 1);
@@ -1215,32 +1156,14 @@ fn trusted_spawn_checks_runtime_identity_and_parent_liveness(close_parent: bool)
             Err(ManagerError::WrongManager)
         ));
         assert!(matches!(
-            other
-                .spawn_child_trusted_with_config(
-                    &root,
-                    config(MODEL, false),
-                    AgentMetadata::default(),
-                    Vec::new(),
-                    None,
-                    |_| Ok::<_, String>(TestBackend::boxed())
-                )
-                .await,
+            trusted_child(&other, &root, AgentMetadata::default(), Vec::new()).await,
             Err(ManagerError::WrongManager)
         ));
         if close_parent {
             root.actor().unwrap().close();
             yield_until(|| manager.runner_finished(root.id()).unwrap()).await;
         }
-        let result = manager
-            .spawn_child_trusted_with_config(
-                &root,
-                config(MODEL, false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
-            )
-            .await;
+        let result = trusted_child(&manager, &root, AgentMetadata::default(), Vec::new()).await;
         if close_parent {
             assert!(matches!(result, Err(ManagerError::NonLiveAgent(id)) if id == root.id()));
             let retained = manager.lookup(root.id()).unwrap();
@@ -1288,9 +1211,7 @@ fn deferred_runtime_does_not_execute_before_activation() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let ticket = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, CORRELATION);
         yield_until(|| actor.inner.policy_changed.total_listeners() > 0).await;
         assert_eq!(actor.snapshot().queued, 1);
         assert!(entered_rx.is_empty());
@@ -1324,9 +1245,7 @@ fn deferred_runtime_drop_settles_admissions() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let ticket = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, CORRELATION);
         drop(start_tx);
         let outcome = futures_lite::future::or(async { Some(ticket.wait().await) }, async {
             smol::Timer::after(HANG_GUARD).await;
@@ -1373,9 +1292,7 @@ fn deferred_runtime_terminal_lifecycle_exits_with_start_sender_retained(shutdown
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let ticket = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, CORRELATION);
         if !shutdown {
             manager.close_subtree(root.id()).unwrap();
         }
@@ -1401,15 +1318,10 @@ fn idle_guard_rejects_popped_work() {
     smol::block_on(async {
         const CORRELATION: &str = "popped";
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let actor = root.actor().unwrap();
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-        let ticket = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, CORRELATION);
         popped.recv_async().await.unwrap();
         assert!(matches!(
             manager.prepare_idle_subtree(root.id()),
@@ -1445,15 +1357,15 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
     smol::block_on(async {
         const CORRELATION: &str = "cancelled-after-pop";
         const UNRELATED: &str = "unrelated";
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (entered_tx, entered_rx) = flume::unbounded();
-        let root = manager
-            .create_root_with_config(Some(config(MODEL, false)), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(entered_tx, None))
-            })
-            .await
-            .unwrap();
+        let root = configured_root(
+            &manager,
+            config(SPAWN_MODEL, false),
+            Vec::new(),
+            TestBackend::reporting(entered_tx, None),
+        )
+        .await;
         let actor = root.actor().unwrap();
         let identity = actor.identity();
         let events = actor.subscribe_events();
@@ -1496,14 +1408,7 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
         popped.recv_async().await.unwrap();
         let (successor_ticket, successor_operation) = match successor {
             MatchingSuccessor::None => (None, None),
-            MatchingSuccessor::Admitted => (
-                Some(
-                    actor
-                        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-                        .unwrap(),
-                ),
-                None,
-            ),
+            MatchingSuccessor::Admitted => (Some(queue(&actor, CORRELATION)), None),
             MatchingSuccessor::Prepared => {
                 let operation = actor
                     .reserve_prepared_operation(Some(PreparedTurn {
@@ -1517,9 +1422,7 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
                 (None, Some(operation))
             }
         };
-        let unrelated = actor
-            .submit(input(), None, UNRELATED.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let unrelated = queue(&actor, UNRELATED);
         manager
             .cancel_correlation(root.id(), CORRELATION, reason)
             .unwrap();
@@ -1574,9 +1477,7 @@ fn correlation_cancel_settles_popped_work_without_backend_entry(
         }
         assert!(event_rx.is_empty());
         assert_eq!(identity, actor.identity());
-        let reused = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let reused = queue(&actor, CORRELATION);
         assert!(matches!(reused.wait().await, TurnOutcome::Completed { .. }));
         assert_eq!(
             entered_rx.recv_async().await.unwrap().turn_id(),
@@ -1596,13 +1497,12 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
         const EARLIER: &str = "earlier-root";
         const LAST: &str = "last-root";
         const UNRELATED: &str = "unrelated";
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (start_tx, start_rx) = flume::bounded(1);
         let (entered_tx, entered_rx) = flume::unbounded();
         let root = manager
             .create_root_deferred_with_config(
-                Some(config(MODEL, false)),
+                Some(config(SPAWN_MODEL, false)),
                 Vec::new(),
                 None,
                 |_| Ok::<_, String>(TestBackend::reporting(entered_tx, None)),
@@ -1627,9 +1527,7 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
         start_tx.send(()).unwrap();
         popped.recv_async().await.unwrap();
         assert_eq!(actor.snapshot().queued, 0);
-        let unrelated = actor
-            .submit(input(), None, UNRELATED.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let unrelated = queue(&actor, UNRELATED);
         manager
             .cancel_correlation(root.id(), EARLIER, reason)
             .unwrap();
@@ -1661,9 +1559,7 @@ fn correlation_cancel_drops_popped_batch_when_earlier_root_matches(
         ) {}
         assert!(actor.inner.state.lock().unwrap().processing.is_none());
         for correlation in [EARLIER, LAST] {
-            let reused = actor
-                .submit(input(), None, correlation.into(), SubmitWhen::Queue.into())
-                .unwrap();
+            let reused = queue(&actor, correlation);
             assert!(matches!(reused.wait().await, TurnOutcome::Completed { .. }));
             assert_eq!(
                 entered_rx.recv_async().await.unwrap().turn_id(),
@@ -1694,9 +1590,7 @@ fn queued_only_correlation_cancel_does_not_precancel_later_work() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let cancelled = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let cancelled = queue(&actor, CORRELATION);
         manager
             .cancel_correlation(root.id(), CORRELATION, crate::TurnCancellationReason::User)
             .unwrap();
@@ -1716,9 +1610,7 @@ fn queued_only_correlation_cancel_does_not_precancel_later_work() {
                 .cancelled_correlations
                 .is_empty()
         );
-        let reused = actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let reused = queue(&actor, CORRELATION);
         start_tx.send(()).unwrap();
         assert!(matches!(reused.wait().await, TurnOutcome::Completed { .. }));
         assert_eq!(
@@ -1751,12 +1643,8 @@ fn idle_guard_permission_for_retired_turn_does_not_hold_actor(permitted_first: b
             .unwrap();
         let actor = root.actor().unwrap();
         let guard = manager.prepare_idle_subtree(root.id()).unwrap();
-        let approved = actor
-            .submit(input(), None, APPROVED.into(), SubmitWhen::Queue.into())
-            .unwrap();
-        let later = actor
-            .submit(input(), None, LATER.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let approved = queue(&actor, APPROVED);
+        let later = queue(&actor, LATER);
         if permitted_first {
             guard.allow_turn(&approved).unwrap();
             actor.cancel_turn(approved.turn_id()).unwrap();
@@ -1786,21 +1674,10 @@ fn idle_guard_permission_for_retired_turn_does_not_hold_actor(permitted_first: b
 fn graph_events_tag_every_actor_and_end_with_the_graph() {
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let events = manager.subscribe_events(GRAPH_SUBSCRIBER).unwrap();
         assert!(manager.subscribe_events(GRAPH_SUBSCRIBER).is_none());
-        let child = manager
-            .spawn_child_trusted_with_config(
-                &root,
-                config("anthropic/claude-sonnet-4-20250514", false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
-            )
+        let child = trusted_child(&manager, &root, AgentMetadata::default(), Vec::new())
             .await
             .unwrap();
         for agent in [&child, &root] {
@@ -1837,10 +1714,7 @@ fn temporary_child_writes_no_journal_records() {
             cache_read: 0,
         };
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let events = manager.subscribe_events(GRAPH_SUBSCRIBER).unwrap();
         let journal = manager.journal();
         let before = journal.snapshot();
@@ -1860,11 +1734,7 @@ fn temporary_child_writes_no_journal_records() {
             .unwrap();
         assert!(manager.is_temporary(child.id()));
         assert_eq!(manager.full_history(child.id(), true).unwrap().len(), 1);
-        let child_ticket = child
-            .actor()
-            .unwrap()
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child_ticket = queue(&child.actor().unwrap(), CORRELATION);
         let current = child_current.recv_async().await.unwrap();
         let durable = manager
             .spawn_child_with_config(
@@ -1893,11 +1763,7 @@ fn temporary_child_writes_no_journal_records() {
             )
             .await
             .unwrap();
-        let grandchild_ticket = grandchild
-            .actor()
-            .unwrap()
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let grandchild_ticket = queue(&grandchild.actor().unwrap(), CORRELATION);
         grandchild_current
             .recv_async()
             .await
@@ -2020,9 +1886,7 @@ fn idle_guard_reports_closed_actor_as_non_live(managed: bool) {
             .unwrap();
         let actor = root.actor().unwrap();
         let guard = manager.prepare_idle_subtree(root.id()).unwrap();
-        let approved = actor
-            .submit(input(), None, "approved".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let approved = queue(&actor, "approved");
         if managed {
             manager.close_subtree(root.id()).unwrap();
         } else {
@@ -2080,11 +1944,7 @@ fn root_cancelled_before_managed_admission_has_no_start_and_resolves_end() {
         smol::block_on(ticket.wait()),
         TurnOutcome::Cancelled { .. }
     ));
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
     let retained = events.drain().collect::<Vec<_>>();
     assert!(
         !retained
@@ -2115,9 +1975,7 @@ fn idle_acquisition_rejects_turn_awaiting_managed_registration() {
         acquire_release_rx,
     );
     let events = actor.subscribe_events();
-    let ticket = actor
-        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&actor, CORRELATION);
     acquire_rx.recv_timeout(HANG_GUARD).unwrap();
     assert!(manager.lock_graph().active_turns.is_empty());
     assert_eq!(actor.snapshot().active_turn, Some(ticket.turn_id()));
@@ -2134,16 +1992,9 @@ fn idle_acquisition_rejects_turn_awaiting_managed_registration() {
         smol::block_on(ticket.wait()),
         TurnOutcome::Completed { .. }
     ));
-    while !matches!(
-        events.recv_timeout(HANG_GUARD).unwrap(),
-        crate::actor::ActorEvent::Idle { .. }
-    ) {}
+    wait_idle(&events);
     drop(manager.prepare_idle_subtree(root.id()).unwrap());
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
 }
 
 #[test_case(crate::TurnCancellationReason::User, false; "correlation_user")]
@@ -2175,9 +2026,7 @@ fn cancel_cut_prevents_late_managed_registration_before_trigger(
         acquire_tx,
         acquire_release_rx,
     );
-    let ticket = actor
-        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&actor, CORRELATION);
     acquire_rx.recv_timeout(HANG_GUARD).unwrap();
     let (cut_tx, cut_rx) = flume::bounded(1);
     let (cut_release_tx, cut_release_rx) = flume::bounded(1);
@@ -2217,11 +2066,7 @@ fn cancel_cut_prevents_late_managed_registration_before_trigger(
     ));
     assert!(entered_rx.is_empty());
     assert!(manager.lock_graph().active_turns.is_empty());
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
 }
 
 #[test_case(false; "correlation")]
@@ -2236,13 +2081,11 @@ fn turn_cancel_preserves_trusted_child(nominal: bool) {
         TestBackend::boxed(),
     ))
     .unwrap();
-    let trusted = smol::block_on(manager.spawn_child_trusted_with_config(
+    let trusted = smol::block_on(trusted_child(
+        &manager,
         &root,
-        config("anthropic/claude-sonnet-4-20250514", false),
         AgentMetadata::default(),
         Vec::new(),
-        None,
-        |_| Ok::<_, String>(TestBackend::boxed()),
     ))
     .unwrap();
     if nominal {
@@ -2287,9 +2130,7 @@ fn runner_finished_observes_reclaimed_resources_after_gated_close() {
     ))
     .unwrap();
     let actor = child.actor().unwrap();
-    let ticket = actor
-        .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&actor, String::new());
     smol::block_on(async {
         running.recv_async().await.unwrap();
         child.close_subtree().unwrap();
@@ -2365,11 +2206,7 @@ fn spawn_close_cycles_reclaim_tasks_and_retain_terminal_nodes() {
         assert!(terminal.upgrade().is_some());
     }
     gate.release(1);
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
     assert_eq!(manager.snapshot().len(), CYCLES + 1);
     assert_eq!(root.snapshot().unwrap().children, children);
     assert_eq!(
@@ -2390,7 +2227,7 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     let (cancel_tx, cancel_rx) = flume::bounded(1);
     let root_gate = Gate::new();
     let root = smol::block_on(manager.create_root_with_config(
-        Some(config("anthropic/claude-sonnet-4-20250514", false)),
+        Some(config(SPAWN_MODEL, false)),
         Vec::new(),
         None,
         |_| {
@@ -2403,9 +2240,7 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     ))
     .unwrap();
     let root_actor = root.actor().unwrap();
-    let ticket = root_actor
-        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&root_actor, CORRELATION);
     let current = current_rx.recv_timeout(HANG_GUARD).unwrap();
     let root_cancel = cancel_rx.recv_timeout(HANG_GUARD).unwrap();
     let root_publication = CheckpointPublication::default();
@@ -2418,14 +2253,7 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     independent_operation
         .register_publication(&independent_publication)
         .unwrap();
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     let child_actor = child.actor().unwrap();
     let operation = child_actor.reserve_prepared_operation(None).unwrap();
     let publication = CheckpointPublication::default();
@@ -2466,13 +2294,7 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     assert!(operation.register_publication(&late_publication).is_err());
     assert!(late_publication.is_cancelled());
     assert!(child_actor.reserve_prepared_operation(None).is_err());
-    let post_cut_spawn = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ));
+    let post_cut_spawn = smol::block_on(plain_child(&manager, &current, TestBackend::boxed()));
     release_tx.send(()).unwrap();
     cancel.join().unwrap().unwrap();
     assert!(matches!(
@@ -2495,29 +2317,17 @@ fn cancel_cut_retires_authority_and_captures_children_before_close(nominal: bool
     drop(independent_operation);
     root_gate.release(1);
     smol::block_on(ticket.wait());
-    let later = root_actor
-        .submit(input(), None, "later".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let later = queue(&root_actor, "later");
     let later_current = current_rx.recv_timeout(HANG_GUARD).unwrap();
-    let later_child = smol::block_on(manager.spawn_child(
-        &later_current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let later_child =
+        smol::block_on(plain_child(&manager, &later_current, TestBackend::boxed())).unwrap();
     assert_eq!(later_child.snapshot().unwrap().parent_id, Some(root.id()));
     root_gate.release(1);
     assert!(matches!(
         smol::block_on(later.wait()),
         TurnOutcome::Completed { .. }
     ));
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
 }
 
 #[test_case(crate::TurnCancellationReason::User, false; "exact_admission_user")]
@@ -2551,11 +2361,7 @@ fn exact_cancel_pop_gap_preserves_same_correlation_successor(
             .unwrap();
         None
     } else {
-        Some(
-            actor
-                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-                .unwrap(),
-        )
+        Some(queue(&actor, CORRELATION))
     };
     popped.recv_timeout(HANG_GUARD).unwrap();
     let target_id = actor.processing_turn_id().unwrap();
@@ -2564,9 +2370,7 @@ fn exact_cancel_pop_gap_preserves_same_correlation_successor(
     assert!(actor.turn_ticket(target_id).is_some());
     assert!(target.peek().is_none());
     assert!(entered_rx.is_empty());
-    let successor = actor
-        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let successor = queue(&actor, CORRELATION);
     manager
         .cancel_turn(root.id(), target.turn_id(), reason)
         .unwrap();
@@ -2583,20 +2387,15 @@ fn exact_cancel_pop_gap_preserves_same_correlation_successor(
         successor.turn_id()
     );
     assert!(entered_rx.is_empty());
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
 fn late_exact_cancel_closes_children_of_a_turn_cut_first() {
-    const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let (entered_tx, entered_rx) = flume::unbounded();
     let root = smol::block_on(manager.create_root_with_config(
-        Some(config(MODEL, false)),
+        Some(config(SPAWN_MODEL, false)),
         Vec::new(),
         None,
         |_| {
@@ -2611,18 +2410,9 @@ fn late_exact_cancel_closes_children_of_a_turn_cut_first() {
     ))
     .unwrap();
     let actor = root.actor().unwrap();
-    let ticket = actor
-        .submit(input(), None, "cut".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&actor, "cut");
     let current = entered_rx.recv_timeout(HANG_GUARD).unwrap();
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     actor.cancel_turn(ticket.turn_id()).unwrap();
     smol::block_on(ticket.wait());
     assert_eq!(
@@ -2643,11 +2433,10 @@ fn late_exact_cancel_closes_children_of_a_turn_cut_first() {
 #[test_case(true; "shared_submission")]
 fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submission: bool) {
     const CORRELATION: &str = "reused";
-    const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let (entered_tx, entered_rx) = flume::unbounded();
     let root = smol::block_on(manager.create_root_with_config(
-        Some(config(MODEL, false)),
+        Some(config(SPAWN_MODEL, false)),
         Vec::new(),
         None,
         |_| {
@@ -2673,11 +2462,7 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
             .unwrap();
         None
     } else {
-        Some(
-            actor
-                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-                .unwrap(),
-        )
+        Some(queue(&actor, CORRELATION))
     };
     let first_current = entered_rx.recv_timeout(HANG_GUARD).unwrap();
     let captured = actor.processing_turn_id().unwrap();
@@ -2704,22 +2489,11 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
             .unwrap();
         None
     } else {
-        Some(
-            actor
-                .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-                .unwrap(),
-        )
+        Some(queue(&actor, CORRELATION))
     };
     let current = entered_rx.recv_timeout(HANG_GUARD).unwrap();
     let successor = successor.unwrap_or_else(|| actor.turn_ticket(current.turn_id()).unwrap());
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     let stale = manager.cancel_turn(root.id(), captured, crate::TurnCancellationReason::User);
     assert_eq!(
         stale,
@@ -2738,20 +2512,9 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
         child.actor().unwrap().snapshot().lifecycle,
         crate::ActorLifecycle::Open
     );
-    let another = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let another = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     let another_actor = another.actor().unwrap();
-    let child_turn = child
-        .actor()
-        .unwrap()
-        .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let child_turn = queue(&child.actor().unwrap(), CORRELATION);
     assert!(matches!(
         smol::block_on(child_turn.wait()),
         TurnOutcome::Completed { .. }
@@ -2771,11 +2534,7 @@ fn delayed_exact_cancel_preserves_successor_authority_and_children(shared_submis
         another_actor.snapshot().lifecycle,
         crate::ActorLifecycle::Closed
     );
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -2812,22 +2571,12 @@ fn idle_root_with_child(
     child_backend: Box<dyn ActorBackend>,
 ) -> (AgentManagerHandle, super::AgentRef, super::AgentRef) {
     let (manager, root, current, gate) = active_root(AgentLimits::default());
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        child_backend,
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, child_backend)).unwrap();
     let root_actor = root.actor().unwrap();
     let events = root_actor.subscribe_events();
     gate.release(1);
     smol::block_on(root_actor.wait_outcome(current.turn_id())).unwrap();
-    while !matches!(
-        events.recv_timeout(HANG_GUARD).unwrap(),
-        crate::actor::ActorEvent::Idle { .. }
-    ) {}
+    wait_idle(&events);
     assert_eq!(
         child.snapshot().unwrap().graph_lifecycle,
         GraphLifecycle::Live
@@ -2841,7 +2590,6 @@ fn idle_root_with_child(
 #[test_case(true, true; "abort_preserves_explicit_fifo")]
 fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
     smol::block_on(async {
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         const SOURCE: &str = "source history";
         const CHILD: &str = "child after source acquisition";
         const FIRST: &str = "first explicit admission";
@@ -2851,7 +2599,7 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
         let (root_tx, root_rx) = flume::unbounded();
         let root = manager
             .create_root_with_config(
-                Some(config(MODEL, false)),
+                Some(config(SPAWN_MODEL, false)),
                 vec![makima_providers::Message::user(SOURCE.into())],
                 None,
                 |_| {
@@ -2864,29 +2612,21 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let initial = actor
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let initial = queue(&actor, "root");
         let current = root_rx.recv_async().await.unwrap();
         let child_gate = Gate::new();
         let (child_tx, child_rx) = flume::unbounded();
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
         let events = actor.subscribe_events();
         root_gate.release(1);
         initial.wait().await;
-        while !matches!(
-            events.recv_timeout(HANG_GUARD).unwrap(),
-            crate::ActorEvent::Idle { .. }
-        ) {}
+        wait_idle(&events);
         let guard = manager.prepare_idle_subtree(root.id()).unwrap();
         let source = guard.source_snapshot().unwrap();
         assert_eq!(source.agent_id, root.id());
@@ -2894,7 +2634,7 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
         assert_eq!(source.config.identity, config.identity);
         assert!(Arc::ptr_eq(&source.config.config, &config.config));
         assert_eq!(source.config.generation, config.generation);
-        assert_eq!(source.config.config.settings.model.spec(), MODEL);
+        assert_eq!(source.config.config.settings.model.spec(), SPAWN_MODEL);
         assert_eq!(
             source.history.messages[0].first_text_content(),
             Some(SOURCE)
@@ -2915,20 +2655,14 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
         let queued: Vec<_> = if explicit {
             [FIRST, SECOND]
                 .into_iter()
-                .map(|correlation| {
-                    actor
-                        .submit(input(), None, correlation.into(), SubmitWhen::Queue.into())
-                        .unwrap()
-                })
+                .map(|correlation| queue(&actor, correlation))
                 .collect()
         } else {
             Vec::new()
         };
         let child_actor = child.actor().unwrap();
         child_actor.configure_parent_delivery(true).unwrap();
-        let child_ticket = child_actor
-            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child_ticket = queue(&child_actor, CHILD);
         child_rx.recv_timeout(HANG_GUARD).unwrap();
         child_gate.release(1);
         assert!(matches!(
@@ -3054,9 +2788,7 @@ fn idle_guard_rejects_busy_child(work: ChildWork) {
     let child_actor = child.actor().unwrap();
     let events = child_actor.subscribe_events();
     let (popped, release) = child_actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-    let ticket = child_actor
-        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&child_actor, "child");
     popped.recv_timeout(HANG_GUARD).unwrap();
     if matches!(work, ChildWork::Running) {
         release.send(()).unwrap();
@@ -3071,10 +2803,7 @@ fn idle_guard_rejects_busy_child(work: ChildWork) {
     }
     child_gate.release(1);
     smol::block_on(ticket.wait());
-    while !matches!(
-        events.recv_timeout(HANG_GUARD).unwrap(),
-        crate::actor::ActorEvent::Idle { .. }
-    ) {}
+    wait_idle(&events);
     drop(manager.prepare_idle_subtree(root.id()).unwrap());
     smol::block_on(manager.shutdown(HANG_GUARD));
 }
@@ -3342,8 +3071,8 @@ impl Provider for ConfigTestProvider {
     }
 }
 
-fn config(model: &str, fast: bool) -> crate::actor::EffectiveAgentConfig {
-    crate::actor::EffectiveAgentConfig::new(
+fn config(model: &str, fast: bool) -> EffectiveAgentConfig {
+    EffectiveAgentConfig::new(
         crate::RunSettings {
             provider: Arc::new(ConfigTestProvider),
             model: Model::from_spec(model).unwrap(),
@@ -3361,6 +3090,88 @@ fn input() -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+    }
+}
+
+fn queue(actor: &AgentActorHandle, correlation: impl Into<String>) -> TurnTicket {
+    actor
+        .submit(input(), None, correlation.into(), SubmitWhen::Queue.into())
+        .unwrap()
+}
+
+fn assert_clean_shutdown(manager: &AgentManagerHandle) {
+    assert!(
+        smol::block_on(manager.shutdown(HANG_GUARD))
+            .timed_out
+            .is_empty()
+    );
+}
+
+async fn plain_root(manager: &AgentManagerHandle) -> Result<AgentRef, ManagerError> {
+    manager
+        .create_root(Vec::new(), None, TestBackend::boxed())
+        .await
+}
+
+async fn configured_root(
+    manager: &AgentManagerHandle,
+    config: EffectiveAgentConfig,
+    history: Vec<Message>,
+    backend: Box<dyn ActorBackend>,
+) -> AgentRef {
+    manager
+        .create_root_with_config(Some(config), history, None, |_| Ok::<_, String>(backend))
+        .await
+        .unwrap()
+}
+
+async fn plain_child(
+    manager: &AgentManagerHandle,
+    current: &CurrentManagedTurn,
+    backend: Box<dyn ActorBackend>,
+) -> Result<AgentRef, ManagerError> {
+    manager
+        .spawn_child(current, AgentMetadata::default(), Vec::new(), None, backend)
+        .await
+}
+
+async fn trusted_child(
+    manager: &AgentManagerHandle,
+    parent: &AgentRef,
+    metadata: AgentMetadata,
+    history: Vec<Message>,
+) -> Result<AgentRef, ManagerError> {
+    manager
+        .spawn_child_trusted_with_config(
+            parent,
+            config(SPAWN_MODEL, false),
+            metadata,
+            history,
+            None,
+            |_| Ok::<_, String>(TestBackend::boxed()),
+        )
+        .await
+}
+
+fn labelled(label: &str) -> AgentMetadata {
+    AgentMetadata {
+        label: Some(label.into()),
+        ..Default::default()
+    }
+}
+
+fn wait_idle(events: &Receiver<ActorEvent>) {
+    while !matches!(
+        events.recv_timeout(HANG_GUARD).unwrap(),
+        ActorEvent::Idle { .. }
+    ) {}
+}
+
+async fn next_delivery(events: &Receiver<ActorEvent>) -> DeliveryEvent {
+    loop {
+        if let ActorEvent::Delivery(event) = events.recv_async().await.unwrap() {
+            return event;
+        }
     }
 }
 
@@ -3386,19 +3197,14 @@ async fn active_root_async(
     let manager = AgentManagerHandle::new(limits).unwrap();
     let (tx, rx) = flume::bounded(1);
     let gate = Gate::new();
-    let root = manager
-        .create_root_with_config(
-            Some(config("anthropic/claude-sonnet-4-20250514", false)),
-            Vec::new(),
-            None,
-            |_| Ok::<_, String>(TestBackend::reporting(tx, Some(Arc::clone(&gate)))),
-        )
-        .await
-        .unwrap();
-    root.actor()
-        .unwrap()
-        .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let root = configured_root(
+        &manager,
+        config(SPAWN_MODEL, false),
+        Vec::new(),
+        TestBackend::reporting(tx, Some(Arc::clone(&gate))),
+    )
+    .await;
+    queue(&root.actor().unwrap(), "root");
     let current = rx.recv_async().await.unwrap();
     (manager, root, current, gate)
 }
@@ -3568,28 +3374,16 @@ fn nonpersistent_actor_history_fences_old_invocation_and_accepts_new(compact: bo
             AgentManagerHandle::new_with_journal(AgentLimits::default(), Arc::clone(&journal))
                 .unwrap();
         let root = manager
-            .create_root_with_config(
-                Some(config("anthropic/claude-sonnet-4-20250514", false)),
-                Vec::new(),
-                None,
-                |_| {
-                    Ok::<Box<dyn ActorBackend>, String>(Box::new(
-                        NonpersistentHistoryFenceBackend { compact },
-                    ))
-                },
-            )
+            .create_root_with_config(Some(config(SPAWN_MODEL, false)), Vec::new(), None, |_| {
+                Ok::<Box<dyn ActorBackend>, String>(Box::new(NonpersistentHistoryFenceBackend {
+                    compact,
+                }))
+            })
             .await
             .unwrap();
         let actor = root.actor().unwrap();
         assert!(actor.inner.journal.is_none());
-        let ticket = actor
-            .submit(
-                input(),
-                None,
-                "runtime-fence".into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
+        let ticket = queue(&actor, "runtime-fence");
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         assert!(!journal.snapshot().state.iter().any(|record| matches!(
             record.change,
@@ -3652,17 +3446,15 @@ fn actor_owned_config_inherits_and_isolates_nodes() {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (tx, rx) = flume::bounded(1);
         let gate = Gate::new();
-        let initial = config("anthropic/claude-sonnet-4-20250514", false);
-        let root = manager
-            .create_root_with_config(Some(initial.clone()), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx, Some(Arc::clone(&gate))))
-            })
-            .await
-            .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let initial = config(SPAWN_MODEL, false);
+        let root = configured_root(
+            &manager,
+            initial.clone(),
+            Vec::new(),
+            TestBackend::reporting(tx, Some(Arc::clone(&gate))),
+        )
+        .await;
+        queue(&root.actor().unwrap(), "root");
         let current = rx.recv_async().await.unwrap();
         let captured = current.policy_snapshot().unwrap();
         assert_eq!(captured.model.id, initial.model.id);
@@ -3696,25 +3488,25 @@ fn agent_config_isolation_and_failed_switch() {
         let second = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (tx, rx) = flume::unbounded();
         let gate = Gate::new();
-        let initial = config("anthropic/claude-sonnet-4-20250514", false);
+        let initial = config(SPAWN_MODEL, false);
         let other = config("anthropic/claude-opus-4-20250514", true);
-        let first_root = first
-            .create_root_with_config(Some(initial.clone()), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx.clone(), Some(Arc::clone(&gate))))
-            })
-            .await
-            .unwrap();
-        let second_root = second
-            .create_root_with_config(Some(other.clone()), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx.clone(), None))
-            })
-            .await
-            .unwrap();
+        let first_root = configured_root(
+            &first,
+            initial.clone(),
+            Vec::new(),
+            TestBackend::reporting(tx.clone(), Some(Arc::clone(&gate))),
+        )
+        .await;
+        let second_root = configured_root(
+            &second,
+            other.clone(),
+            Vec::new(),
+            TestBackend::reporting(tx.clone(), None),
+        )
+        .await;
         let first_actor = first_root.actor().unwrap();
         let second_actor = second_root.actor().unwrap();
-        let first_ticket = first_actor
-            .submit(input(), None, "first".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let first_ticket = queue(&first_actor, "first");
         let first_turn = rx.recv_async().await.unwrap();
         let child = first_turn
             .spawn_child(
@@ -3725,9 +3517,7 @@ fn agent_config_isolation_and_failed_switch() {
             )
             .await
             .unwrap();
-        let second_ticket = second_actor
-            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let second_ticket = queue(&second_actor, "second");
         let second_turn = rx.recv_async().await.unwrap();
         assert!(Arc::ptr_eq(
             &first_turn.policy_snapshot().unwrap().provider,
@@ -3783,21 +3573,12 @@ fn child_spawn_without_parent_policy_fails_closed() {
             TestBackend::reporting(tx, Some(Arc::clone(&gate))),
         ))
         .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        queue(&root.actor().unwrap(), "root");
         let current = smol::block_on(rx.recv_async()).unwrap();
         (manager, root, current, gate)
     };
     assert!(matches!(
-        smol::block_on(manager.spawn_child(
-            &current,
-            AgentMetadata::default(),
-            Vec::new(),
-            None,
-            TestBackend::boxed()
-        )),
+        smol::block_on(plain_child(&manager, &current, TestBackend::boxed())),
         Err(ManagerError::Policy(_))
     ));
     assert!(root.snapshot().unwrap().children.is_empty());
@@ -3811,17 +3592,15 @@ fn child_configuration_can_change_independently() {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (tx, rx) = flume::bounded(1);
         let gate = Gate::new();
-        let initial = config("anthropic/claude-sonnet-4-20250514", false);
-        let root = manager
-            .create_root_with_config(Some(initial.clone()), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx, Some(Arc::clone(&gate))))
-            })
-            .await
-            .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let initial = config(SPAWN_MODEL, false);
+        let root = configured_root(
+            &manager,
+            initial.clone(),
+            Vec::new(),
+            TestBackend::reporting(tx, Some(Arc::clone(&gate))),
+        )
+        .await;
+        queue(&root.actor().unwrap(), "root");
         let current = rx.recv_async().await.unwrap();
         let child = current
             .spawn_child(
@@ -3936,18 +3715,17 @@ fn restrictive_parent_delegates_without_broadening_child_mode() {
         let (tx, rx) = flume::bounded(1);
         let gate = Gate::new();
         let plan_mode = AgentMode::Plan("plan.md".into());
-        let mut root_config = config("anthropic/claude-sonnet-4-20250514", false);
+        let mut root_config = config(SPAWN_MODEL, false);
         root_config.mode = plan_mode.clone();
-        let root = manager
-            .create_root_with_config(Some(root_config), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx, Some(Arc::clone(&gate))))
-            })
-            .await
-            .unwrap();
+        let root = configured_root(
+            &manager,
+            root_config,
+            Vec::new(),
+            TestBackend::reporting(tx, Some(Arc::clone(&gate))),
+        )
+        .await;
         let actor = root.actor().unwrap();
-        actor
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        queue(&actor, "root");
         let current = rx.recv_async().await.unwrap();
         let child = current
             .spawn_child(
@@ -3977,25 +3755,19 @@ fn custom_parent_mode_is_admitted_by_managed_child() {
         let (tx, rx) = flume::bounded(1);
         let gate = Gate::new();
         let custom_mode = AgentMode::Custom(crate::ModeId::parse("review"));
-        let mut root_config = config("anthropic/claude-sonnet-4-20250514", false).with_mode_def(
-            Some(crate::ModeDef::default_for(crate::ModeId::parse("review"))),
-        );
+        let mut root_config = config(SPAWN_MODEL, false).with_mode_def(Some(
+            crate::ModeDef::default_for(crate::ModeId::parse("review")),
+        ));
         root_config.mode = custom_mode.clone();
-        let root = manager
-            .create_root_with_config(Some(root_config), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx, Some(Arc::clone(&gate))))
-            })
-            .await
-            .unwrap();
+        let root = configured_root(
+            &manager,
+            root_config,
+            Vec::new(),
+            TestBackend::reporting(tx, Some(Arc::clone(&gate))),
+        )
+        .await;
         let actor = root.actor().unwrap();
-        actor
-            .submit(
-                input(),
-                None,
-                "root-custom".into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
+        queue(&actor, "root-custom");
         let current = rx.recv_async().await.unwrap();
         let child = current
             .spawn_child(
@@ -4075,10 +3847,7 @@ fn backend_poll_holds_physical_permit_while_suspension_races() {
             )
             .await
             .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        queue(&root.actor().unwrap(), "root");
         let current = current_rx.recv_async().await.unwrap();
 
         assert!(checked_rx.recv_async().await.unwrap());
@@ -4090,26 +3859,13 @@ fn backend_poll_holds_physical_permit_while_suspension_races() {
         current.lease.inner.retire(u64::MAX);
 
         root.actor().unwrap().shutdown();
-        loop {
-            let closed = {
-                let state = current.lease.inner.state.lock().unwrap();
-                state.closing && state.watcher_cancels.is_empty()
-            };
-            if closed {
-                break;
-            }
-            smol::future::yield_now().await;
-        }
+        yield_until(|| {
+            let state = current.lease.inner.state.lock().unwrap();
+            state.closing && state.watcher_cancels.is_empty()
+        })
+        .await;
         assert!(matches!(
-            manager
-                .spawn_child(
-                    &current,
-                    AgentMetadata::default(),
-                    Vec::new(),
-                    None,
-                    TestBackend::boxed(),
-                )
-                .await,
+            plain_child(&manager, &current, TestBackend::boxed()).await,
             Err(ManagerError::InactiveTurn { .. })
         ));
         let permit = manager.0.limiter.acquire_arc().await;
@@ -4131,7 +3887,7 @@ fn install_active_turn(
 }
 
 fn initialize_delegating_turn(current: &mut crate::CurrentManagedTurn) {
-    let config = config("anthropic/claude-sonnet-4-20250514", false).with_mode_def(Some(
+    let config = config(SPAWN_MODEL, false).with_mode_def(Some(
         crate::modes::ModeRegistry::builtin().current(&AgentMode::Build),
     ));
     current.policy = Some(Arc::new(config.settings));
@@ -4145,10 +3901,7 @@ fn local_cancel_retires_unpolled_turn_authority_without_closing_live_child() {
     const DISPLAYED: u64 = 7;
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let turn_id = crate::TurnId::generate();
         install_active_turn(&manager, root.id(), turn_id);
         let (_cancel, token) = crate::ReasonedCancelToken::new();
@@ -4233,10 +3986,7 @@ fn local_cancel_preserves_successor_authority_after_retired_execution_drops() {
     const DISPLAYED: u64 = 7;
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let turn_id = crate::TurnId::generate();
         install_active_turn(&manager, root.id(), turn_id);
         let (_cancel, token) = crate::ReasonedCancelToken::new();
@@ -4287,10 +4037,7 @@ fn local_cancel_preserves_successor_authority_after_retired_execution_drops() {
 fn completed_waiter_observes_ownership_during_backend_poll() {
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let turn_id = crate::TurnId::generate();
         install_active_turn(&manager, root.id(), turn_id);
         let (_cancel, token) = crate::ReasonedCancelToken::new();
@@ -4344,10 +4091,7 @@ fn cancellation_wakes_pending_managed_execution_and_runs_cleanup() {
 
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let turn_id = crate::TurnId::generate();
         install_active_turn(&manager, root.id(), turn_id);
         let (cancel, token) = crate::ReasonedCancelToken::new();
@@ -4430,10 +4174,7 @@ fn dropping_pending_managed_execution_closes_lease_and_releases_permit() {
             ..AgentLimits::default()
         };
         let manager = AgentManagerHandle::new(limits).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let turn_id = crate::TurnId::generate();
         install_active_turn(&manager, root.id(), turn_id);
         let (_cancel, token) = crate::ReasonedCancelToken::new();
@@ -4480,23 +4221,17 @@ fn child_spawn_inherits_running_turn_cwd_not_later_config() {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (tx, rx) = flume::bounded(1);
         let gate = Gate::new();
-        let initial = config("anthropic/claude-sonnet-4-20250514", false)
+        let initial = config(SPAWN_MODEL, false)
             .with_context(crate::actor::AgentContextSnapshot::new(original.clone()));
-        let root = manager
-            .create_root_with_config(Some(initial), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(tx, Some(Arc::clone(&gate))))
-            })
-            .await
-            .unwrap();
+        let root = configured_root(
+            &manager,
+            initial,
+            Vec::new(),
+            TestBackend::reporting(tx, Some(Arc::clone(&gate))),
+        )
+        .await;
         let actor = root.actor().unwrap();
-        actor
-            .submit(
-                input(),
-                None,
-                original.display().to_string(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
+        queue(&actor, original.display().to_string());
         let current = rx.recv_async().await.unwrap();
         let update = actor.reserve_prepared_operation(None).unwrap();
         update
@@ -4532,28 +4267,16 @@ fn root_and_nested_children_use_one_factory() {
     let (manager, root, current, gate) = active_root(AgentLimits::default());
     let (tx, rx) = flume::bounded(1);
     let child_gate = Gate::new();
-    let child = smol::block_on(manager.spawn_child(
+    let child = smol::block_on(plain_child(
+        &manager,
         &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
         TestBackend::reporting(tx, Some(Arc::clone(&child_gate))),
     ))
     .unwrap();
-    child
-        .actor()
-        .unwrap()
-        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    queue(&child.actor().unwrap(), "child");
     let child_turn = smol::block_on(rx.recv_async()).unwrap();
-    let grandchild = smol::block_on(manager.spawn_child(
-        &child_turn,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let grandchild =
+        smol::block_on(plain_child(&manager, &child_turn, TestBackend::boxed())).unwrap();
     let root_node = root.snapshot().unwrap();
     let child_node = child.snapshot().unwrap();
     let grandchild_node = grandchild.snapshot().unwrap();
@@ -4569,14 +4292,12 @@ fn root_and_nested_children_use_one_factory() {
     assert_eq!(grandchild_node.depth, 2);
     gate.release(1);
     child_gate.release(1);
-    let shutdown = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(shutdown.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test_case(false; "immediate")]
 #[test_case(true; "deferred")]
 fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferred: bool) {
-    const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const INITIAL: &str = "initial root history";
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
     let id = crate::AgentId::generate();
@@ -4585,7 +4306,7 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
     let root = if deferred {
         smol::block_on(manager.create_root_deferred_with_id_and_config(
             id,
-            Some(config(MODEL, false)),
+            Some(config(SPAWN_MODEL, false)),
             messages,
             None,
             |actual| {
@@ -4597,7 +4318,7 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
     } else {
         smol::block_on(manager.create_root_with_id_and_config(
             id,
-            Some(config(MODEL, false)),
+            Some(config(SPAWN_MODEL, false)),
             messages,
             None,
             |actual| {
@@ -4622,9 +4343,9 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
         .created_seq;
     assert_eq!(snapshot.state.iter().len(), 1);
     assert!(
-        matches!(&snapshot.state.iter().next().unwrap().change, StateChange::Config(saved) if saved.model == MODEL)
+        matches!(&snapshot.state.iter().next().unwrap().change, StateChange::Config(saved) if saved.model == SPAWN_MODEL)
     );
-    let mut session = Session::new(MODEL, ".");
+    let mut session = Session::new(SPAWN_MODEL, ".");
     session.adopt_history(&snapshot.histories[&id]);
     snapshot.apply_to(&mut session).unwrap();
     assert_eq!(session.messages().len(), 1);
@@ -4648,7 +4369,7 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
         AgentManagerHandle::new_with_journal(AgentLimits::default(), Arc::clone(&journal)).unwrap();
     smol::block_on(restored.create_root_with_id_and_config(
         id,
-        Some(config(MODEL, true)),
+        Some(config(SPAWN_MODEL, true)),
         session.messages().to_vec(),
         None,
         |_| Ok::<_, String>(TestBackend::boxed()),
@@ -5272,10 +4993,9 @@ fn unresolved_root_config_fails_without_publishing_agent_or_history() {
 #[test]
 fn duplicate_root_is_rejected_without_mutating_graph() {
     let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let root = smol::block_on(manager.create_root(Vec::new(), None, TestBackend::boxed())).unwrap();
+    let root = smol::block_on(plain_root(&manager)).unwrap();
 
-    let error =
-        smol::block_on(manager.create_root(Vec::new(), None, TestBackend::boxed())).unwrap_err();
+    let error = smol::block_on(plain_root(&manager)).unwrap_err();
 
     assert_eq!(error, ManagerError::DuplicateRoot);
     assert_eq!(manager.snapshot().len(), 1);
@@ -5287,14 +5007,7 @@ fn duplicate_root_is_rejected_without_mutating_graph() {
 fn wrong_manager_capability_is_rejected() {
     let (manager, _, current, gate) = active_root(AgentLimits::default());
     let other = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let error = smol::block_on(other.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap_err();
+    let error = smol::block_on(plain_child(&other, &current, TestBackend::boxed())).unwrap_err();
     assert_eq!(error, ManagerError::WrongManager);
     gate.release(1);
     smol::block_on(manager.shutdown(HANG_GUARD));
@@ -5304,26 +5017,13 @@ fn wrong_manager_capability_is_rejected() {
 fn retained_context_clone_cannot_spawn_after_guard_drop() {
     let (manager, _, current, gate) = active_root(AgentLimits::default());
     gate.release(1);
-    smol::block_on(async {
-        loop {
-            let active = manager
-                .lock_graph()
-                .active_turns
-                .contains_key(&(current.agent_id(), current.turn_id()));
-            if !active {
-                break;
-            }
-            smol::future::yield_now().await;
-        }
-    });
-    let error = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap_err();
+    smol::block_on(yield_until(|| {
+        !manager
+            .lock_graph()
+            .active_turns
+            .contains_key(&(current.agent_id(), current.turn_id()))
+    }));
+    let error = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap_err();
     assert!(matches!(error, ManagerError::InactiveTurn { .. }));
     smol::block_on(manager.shutdown(HANG_GUARD));
 }
@@ -5337,7 +5037,7 @@ fn factory_failure_rolls_back_reservation() {
     .unwrap_err();
     assert_eq!(error, ManagerError::Factory("boom".into()));
     assert!(manager.snapshot().is_empty());
-    smol::block_on(manager.create_root(Vec::new(), None, TestBackend::boxed())).unwrap();
+    smol::block_on(plain_root(&manager)).unwrap();
 }
 
 #[test]
@@ -5355,7 +5055,7 @@ fn panicking_root_factory_rolls_back_reservation() {
         ManagerError::Factory("agent factory panicked".into())
     );
     assert!(manager.snapshot().is_empty());
-    smol::block_on(manager.create_root(Vec::new(), None, TestBackend::boxed())).unwrap();
+    smol::block_on(plain_root(&manager)).unwrap();
 }
 
 #[test]
@@ -5381,14 +5081,7 @@ fn panicking_child_factory_restores_capacity() {
     );
     assert_eq!(manager.snapshot().len(), 1);
     assert!(root.snapshot().unwrap().children.is_empty());
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     assert_eq!(manager.snapshot().len(), 2);
 
     child.close_subtree().unwrap();
@@ -5408,44 +5101,20 @@ fn suspend_preserves_active_and_queued_root_and_child_admissions(
         let (manager, root, current, root_gate) = active_root(AgentLimits::default());
         let child_gate = Gate::new();
         let (entered, contexts) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(entered, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(entered, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
         let root_actor = root.actor().unwrap();
         let child_actor = child.actor().unwrap();
         let root_active = root_actor.latest_ticket().unwrap();
-        let child_active = child_actor
-            .submit(
-                input(),
-                None,
-                "child-active".into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
+        let child_active = queue(&child_actor, "child-active");
         contexts.recv_async().await.unwrap();
-        let root_queued = root_actor
-            .submit(
-                input(),
-                None,
-                "root-queued".into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
-        let child_queued = child_actor
-            .submit(
-                input(),
-                None,
-                "child-queued".into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
+        let root_queued = queue(&root_actor, "root-queued");
+        let child_queued = queue(&child_actor, "child-queued");
         let before = manager.journal().checkpoint_snapshot().unwrap();
         for ticket in [&root_active, &root_queued, &child_active, &child_queued] {
             assert!(before.state.iter().any(|record| matches!(
@@ -5553,13 +5222,9 @@ fn shutdown_still_terminalizes_active_and_queued_turns() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let active = actor
-            .submit(input(), None, "active".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let active = queue(&actor, "active");
         running.recv_async().await.unwrap();
-        let queued = actor
-            .submit(input(), None, "queued".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let queued = queue(&actor, "queued");
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         for ticket in [&active, &queued] {
             assert!(matches!(
@@ -5638,14 +5303,7 @@ fn close_owns_runner_when_reserved_root_factory_succeeds() {
 #[test]
 fn shutdown_excludes_finished_child_runner_and_preserves_retained_node() {
     let (manager, root, current, gate) = active_root(AgentLimits::default());
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     child.close_subtree().unwrap();
     smol::block_on(yield_until(|| manager.runner_finished(child.id()).unwrap()));
     assert_eq!(
@@ -5706,40 +5364,21 @@ fn idle_spawn_ignores_active_and_child_limits_but_enforces_depth() {
     let (manager, root, current, gate) = active_root(limits);
     let child_gate = Gate::new();
     let (entered, contexts) = flume::bounded(1);
-    let child = smol::block_on(manager.spawn_child(
+    let child = smol::block_on(plain_child(
+        &manager,
         &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
         TestBackend::reporting(entered, Some(Arc::clone(&child_gate))),
     ))
     .unwrap();
-    child
-        .actor()
-        .unwrap()
-        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    queue(&child.actor().unwrap(), "child");
     let child_current = smol::block_on(contexts.recv_async()).unwrap();
-    let idle = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let idle = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     assert_eq!(
         root.snapshot().unwrap().children,
         vec![child.id(), idle.id()]
     );
-    let error = smol::block_on(manager.spawn_child(
-        &child_current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap_err();
+    let error =
+        smol::block_on(plain_child(&manager, &child_current, TestBackend::boxed())).unwrap_err();
     assert_eq!(error, ManagerError::DepthExceeded { depth: 2, max: 1 });
     assert_eq!(manager.snapshot().len(), 3);
     child_gate.release(1);
@@ -5769,9 +5408,7 @@ fn completed_children_preserve_early_open_actor(task_count: usize, retained_quot
                 .await
                 .unwrap();
             let actor = child.actor().unwrap();
-            let ticket = actor
-                .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-                .unwrap();
+            let ticket = queue(&actor, String::new());
             assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
             children.push((child, actor.identity()));
             graph_quiescence_barrier(&[actor]).await.unwrap();
@@ -5782,9 +5419,7 @@ fn completed_children_preserve_early_open_actor(task_count: usize, retained_quot
         let (early, identity) = &children[0];
         let actor = early.actor().unwrap();
         assert_eq!(*identity, actor.identity());
-        let ticket = actor
-            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, String::new());
         assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
         graph_quiescence_barrier(&[actor]).await.unwrap();
         assert_eq!(*identity, early.actor().unwrap().identity());
@@ -5833,23 +5468,9 @@ fn retained_agent_limit_is_atomic() {
         ..AgentLimits::default()
     };
     let (manager, _, current, gate) = active_root(limits);
-    smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
 
-    let error = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap_err();
+    let error = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap_err();
 
     assert_eq!(error, ManagerError::RetentionLimit { max: 2 });
     assert_eq!(manager.snapshot().len(), 2);
@@ -5871,10 +5492,7 @@ fn temporary_agents_bypass_retention_quota() {
             ..AgentLimits::default()
         })
         .unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let temporary = || {
             manager.spawn_child_trusted_with_publication(
                 &root,
@@ -5893,16 +5511,7 @@ fn temporary_agents_bypass_retention_quota() {
         );
         manager.close_subtree(first.id()).unwrap();
         temporary().await.unwrap();
-        let durable = manager
-            .spawn_child_trusted_with_config(
-                &root,
-                config(SPAWN_MODEL, false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
-            )
-            .await;
+        let durable = trusted_child(&manager, &root, AgentMetadata::default(), Vec::new()).await;
         assert_eq!(
             durable.err(),
             Some(ManagerError::RetentionLimit { max: QUOTA })
@@ -5918,24 +5527,11 @@ fn closing_idle_child_retains_identity_quota_until_retired() {
         ..AgentLimits::default()
     };
     let (manager, root, current, gate) = active_root(limits);
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     manager.close_subtree(child.id()).unwrap();
     smol::block_on(yield_until(|| manager.runner_finished(child.id()).unwrap()));
     assert!(matches!(
-        smol::block_on(manager.spawn_child(
-            &current,
-            AgentMetadata::default(),
-            Vec::new(),
-            None,
-            TestBackend::boxed(),
-        )),
+        smol::block_on(plain_child(&manager, &current, TestBackend::boxed())),
         Err(ManagerError::RetentionLimit { max: 2 })
     ));
     assert_eq!(root.snapshot().unwrap().children, vec![child.id()]);
@@ -5944,14 +5540,8 @@ fn closing_idle_child_retains_identity_quota_until_retired() {
         child.snapshot().unwrap().graph_lifecycle,
         GraphLifecycle::Retired
     );
-    let replacement = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let replacement =
+        smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     assert_ne!(child.id(), replacement.id());
     assert_eq!(
         root.snapshot().unwrap().children,
@@ -5973,14 +5563,7 @@ fn closing_idle_child_retains_identity_quota_until_retired() {
 #[test]
 fn closing_closed_child_does_not_resurrect_its_tombstone() {
     let (manager, _root, current, gate) = active_root(AgentLimits::default());
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
     child.close_subtree().unwrap();
     smol::block_on(yield_until(|| manager.runner_finished(child.id()).unwrap()));
     assert_eq!(
@@ -5997,8 +5580,7 @@ fn closing_closed_child_does_not_resurrect_its_tombstone() {
     );
     assert_eq!(manager.lock_graph().revision, revision);
     gate.release(1);
-    let report = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(report.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -6008,14 +5590,7 @@ fn direct_actor_close_retains_identity_quota_when_runner_finishes() {
         ..AgentLimits::default()
     };
     let (manager, _, current, gate) = active_root(limits);
-    let child = smol::block_on(manager.spawn_child(
-        &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
-        TestBackend::boxed(),
-    ))
-    .unwrap();
+    let child = smol::block_on(plain_child(&manager, &current, TestBackend::boxed())).unwrap();
 
     child.actor().unwrap().close();
     smol::block_on(yield_until(|| manager.runner_finished(child.id()).unwrap()));
@@ -6024,13 +5599,7 @@ fn direct_actor_close_retains_identity_quota_when_runner_finishes() {
         GraphLifecycle::Closed
     );
     assert!(matches!(
-        smol::block_on(manager.spawn_child(
-            &current,
-            AgentMetadata::default(),
-            Vec::new(),
-            None,
-            TestBackend::boxed(),
-        )),
+        smol::block_on(plain_child(&manager, &current, TestBackend::boxed())),
         Err(ManagerError::RetentionLimit { max: 2 })
     ));
     assert_eq!(manager.lookup(child.id()).unwrap().id(), child.id());
@@ -6049,21 +5618,14 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         let (manager, _, current, root_gate) = active_root(limits);
         let child_gate = Gate::new();
         let (entered_tx, entered_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(entered_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
-        let ticket = child
-            .actor()
-            .unwrap()
-            .submit(input(), None, "active".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(entered_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
+        let ticket = queue(&child.actor().unwrap(), "active");
         entered_rx.recv_async().await.unwrap();
 
         let actor = child.actor().unwrap();
@@ -6076,15 +5638,7 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
             GraphLifecycle::Closing
         );
         assert!(matches!(
-            manager
-                .spawn_child(
-                    &current,
-                    AgentMetadata::default(),
-                    Vec::new(),
-                    None,
-                    TestBackend::boxed(),
-                )
-                .await,
+            plain_child(&manager, &current, TestBackend::boxed()).await,
             Err(ManagerError::RetentionLimit { max: 2 })
         ));
 
@@ -6100,15 +5654,7 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         ));
         assert!(events.is_empty());
         assert!(matches!(
-            manager
-                .spawn_child(
-                    &current,
-                    AgentMetadata::default(),
-                    Vec::new(),
-                    None,
-                    TestBackend::boxed(),
-                )
-                .await,
+            plain_child(&manager, &current, TestBackend::boxed()).await,
             Err(ManagerError::RetentionLimit { max: 2 })
         ));
         assert_eq!(
@@ -6147,20 +5693,17 @@ fn managed_child_cancelled_while_waiting_for_permit_never_enters_backend() {
             acquire_release_rx,
         );
         let (backend_entered_tx, backend_entered_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                Box::new(CancellableBackend {
-                    entered: move |_: &TurnContext| {
-                        backend_entered_tx.send(()).unwrap();
-                    },
-                }),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            Box::new(CancellableBackend {
+                entered: move |_: &TurnContext| {
+                    backend_entered_tx.send(()).unwrap();
+                },
+            }),
+        )
+        .await
+        .unwrap();
         let actor = child.actor().unwrap();
         let (event_tx, event_rx) = flume::unbounded();
         let ticket = actor
@@ -6209,45 +5752,31 @@ fn cancel_agent_is_reusable_and_isolates_siblings() {
     smol::block_on(async {
         let (manager, _, current, root_gate) = active_root(AgentLimits::default());
         let (first_tx, first_rx) = flume::bounded(2);
-        let first = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                Box::new(CancellableBackend {
-                    entered: move |_: &TurnContext| {
-                        first_tx.send(()).unwrap();
-                    },
-                }),
-            )
-            .await
-            .unwrap();
+        let first = plain_child(
+            &manager,
+            &current,
+            Box::new(CancellableBackend {
+                entered: move |_: &TurnContext| {
+                    first_tx.send(()).unwrap();
+                },
+            }),
+        )
+        .await
+        .unwrap();
         let (second_tx, second_rx) = flume::bounded(1);
-        let second = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                Box::new(CancellableBackend {
-                    entered: move |_: &TurnContext| {
-                        second_tx.send(()).unwrap();
-                    },
-                }),
-            )
-            .await
-            .unwrap();
-        let first_ticket = first
-            .actor()
-            .unwrap()
-            .submit(input(), None, "first".into(), SubmitWhen::Queue.into())
-            .unwrap();
-        let second_ticket = second
-            .actor()
-            .unwrap()
-            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let second = plain_child(
+            &manager,
+            &current,
+            Box::new(CancellableBackend {
+                entered: move |_: &TurnContext| {
+                    second_tx.send(()).unwrap();
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let first_ticket = queue(&first.actor().unwrap(), "first");
+        let second_ticket = queue(&second.actor().unwrap(), "second");
         first_rx.recv_async().await.unwrap();
         second_rx.recv_async().await.unwrap();
 
@@ -6266,11 +5795,7 @@ fn cancel_agent_is_reusable_and_isolates_siblings() {
                 .is_none()
         );
 
-        let reused = first
-            .actor()
-            .unwrap()
-            .submit(input(), None, "reused".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let reused = queue(&first.actor().unwrap(), "reused");
         first_rx.recv_async().await.unwrap();
         manager.cancel_agent(first.id()).unwrap();
         assert!(matches!(reused.wait().await, TurnOutcome::Cancelled { .. }));
@@ -6314,19 +5839,14 @@ fn cancel_subtree_marks_reserved_descendant_and_preserves_reuse() {
     release_tx.send(()).unwrap();
     let child = factory.join().unwrap().unwrap();
     assert!(!manager.lock_graph().nodes[&child_id].cancel_on_commit);
-    let ticket = child
-        .actor()
-        .unwrap()
-        .submit(input(), None, "after-cut".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let ticket = queue(&child.actor().unwrap(), "after-cut");
     assert!(matches!(
         smol::block_on(ticket.wait()),
         TurnOutcome::Completed { .. }
     ));
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(report.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -6337,11 +5857,9 @@ fn scoped_cancellation_distinguishes_turn_subtree_and_tool_use() {
     let (manager, root, current, root_gate) = active_root(AgentLimits::default());
     let root_ticket = root.turn_ticket(current.turn_id()).unwrap();
     let (entered, entering) = flume::bounded(1);
-    let child = smol::block_on(manager.spawn_child(
+    let child = smol::block_on(plain_child(
+        &manager,
         &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
         Box::new(CancellableBackend {
             entered: move |_: &TurnContext| {
                 entered.send(()).unwrap();
@@ -6350,13 +5868,9 @@ fn scoped_cancellation_distinguishes_turn_subtree_and_tool_use() {
     ))
     .unwrap();
     let actor = child.actor().unwrap();
-    let active = actor
-        .submit(input(), None, ACTIVE.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let active = queue(&actor, ACTIVE);
     entering.recv_timeout(HANG_GUARD).unwrap();
-    let queued = actor
-        .submit(input(), None, QUEUED.into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let queued = queue(&actor, QUEUED);
     let tools = Arc::new(CancelMap::new());
     let (startup, initializing) = CancelToken::new();
     let cancellation = SessionCancellation::new(
@@ -6404,11 +5918,7 @@ fn scoped_cancellation_distinguishes_turn_subtree_and_tool_use() {
         .unwrap();
     assert!(initializing.is_cancelled());
     root_gate.release(1);
-    assert!(
-        smol::block_on(manager.shutdown(HANG_GUARD))
-            .timed_out
-            .is_empty()
-    );
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -6446,11 +5956,9 @@ fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
 
     let cut_entered = cut_entered_rx.recv_timeout(HANG_GUARD);
     let spawn = if cut_entered.is_ok() {
-        Some(smol::block_on(manager.spawn_child(
+        Some(smol::block_on(plain_child(
+            &manager,
             &current,
-            AgentMetadata::default(),
-            Vec::new(),
-            None,
             TestBackend::boxed(),
         )))
     } else {
@@ -6476,8 +5984,7 @@ fn root_snapshot_does_not_block_atomic_correlation_cancel_cut() {
     assert!(snapshot.actor.is_some());
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(report.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -6519,8 +6026,7 @@ fn closing_reserved_child_rejects_its_creation_and_preserves_root() {
     assert!(root.actor().is_ok());
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(report.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -6558,14 +6064,7 @@ fn reserved_cancellation_precedes_live_publication() {
         loop {
             match observing.actor(child_id) {
                 Ok(actor) => {
-                    break actor
-                        .submit(
-                            input(),
-                            None,
-                            "after-publication".into(),
-                            SubmitWhen::Queue.into(),
-                        )
-                        .unwrap();
+                    break queue(&actor, "after-publication");
                 }
                 Err(ManagerError::NonLiveAgent(id)) if id == child_id => {
                     std::thread::yield_now();
@@ -6596,16 +6095,14 @@ fn reserved_cancellation_precedes_live_publication() {
     ));
 
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(report.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
 fn descendant_preflight_rejects_before_suspension() {
     let (manager, root, current, gate) = active_root(AgentLimits::default());
     let other = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-    let other_root =
-        smol::block_on(other.create_root(Vec::new(), None, TestBackend::boxed())).unwrap();
+    let other_root = smol::block_on(plain_root(&other)).unwrap();
 
     assert!(matches!(
         current.validate_descendant(root.id()),
@@ -6633,20 +6130,15 @@ fn unauthorized_descendant_wait_does_not_cancel_child_turn() {
         let (manager, _, current, root_gate) = active_root(AgentLimits::default());
         let child_gate = Gate::new();
         let (child_tx, child_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor
-            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, "child");
         child_rx.recv_async().await.unwrap();
         let (wrong_manager, _, wrong_current, wrong_gate) = active_root(AgentLimits::default());
 
@@ -6681,36 +6173,22 @@ fn unauthorized_descendant_wait_does_not_cancel_child_turn() {
 fn descendant_wait_rejects_ticket_from_another_actor_without_suspending() {
     smol::block_on(async {
         let (manager, _, current, root_gate) = active_root(AgentLimits::default());
-        let first = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::boxed(),
-            )
+        let first = plain_child(&manager, &current, TestBackend::boxed())
             .await
             .unwrap();
         let second_gate = Gate::new();
-        let second = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                Box::new(TestBackend {
-                    current: None,
-                    cancel: None,
-                    gate: Some(Arc::clone(&second_gate)),
-                }),
-            )
-            .await
-            .unwrap();
-        let ticket = second
-            .actor()
-            .unwrap()
-            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let second = plain_child(
+            &manager,
+            &current,
+            Box::new(TestBackend {
+                current: None,
+                cancel: None,
+                gate: Some(Arc::clone(&second_gate)),
+            }),
+        )
+        .await
+        .unwrap();
+        let ticket = queue(&second.actor().unwrap(), "second");
 
         let error = current
             .lease()
@@ -6737,33 +6215,16 @@ fn descendant_wait_rejects_ticket_from_another_actor_without_suspending() {
 #[test_case(true; "reject_closed_parent")]
 fn real_nested_child_completion_targets_recorded_parent(closed: bool) {
     smol::block_on(async {
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         const CORRELATION: &str = "nested child";
         let (manager, root, current, root_gate) = active_root(AgentLimits::default());
-        let parent = manager
-            .spawn_child_trusted_with_config(
-                &root,
-                config(MODEL, false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
-            )
+        let parent = trusted_child(&manager, &root, AgentMetadata::default(), Vec::new())
             .await
             .unwrap();
         let parent_actor = parent.actor().unwrap();
         let barrier = parent_actor.reserve_prepared_operation(None).unwrap();
         let parent_events = parent_actor.subscribe_events();
         let root_events = root.actor().unwrap().subscribe_events();
-        let child = manager
-            .spawn_child_trusted_with_config(
-                &parent,
-                config(MODEL, false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
-            )
+        let child = trusted_child(&manager, &parent, AgentMetadata::default(), Vec::new())
             .await
             .unwrap();
         let child_actor = child.actor().unwrap();
@@ -6772,17 +6233,10 @@ fn real_nested_child_completion_targets_recorded_parent(closed: bool) {
         if closed {
             parent_actor.close();
         }
-        let ticket = child_actor
-            .submit(input(), None, CORRELATION.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&child_actor, CORRELATION);
         ticket.wait().await;
         if closed {
-            let event = loop {
-                if let crate::ActorEvent::Delivery(event) = child_events.recv_async().await.unwrap()
-                {
-                    break event;
-                }
-            };
+            let event = next_delivery(&child_events).await;
             assert_eq!(event.delivery.result.outcome.agent_id(), child.id());
             assert_eq!(event.delivery.result.outcome.turn_id(), ticket.turn_id());
             assert_eq!(
@@ -6792,26 +6246,14 @@ fn real_nested_child_completion_targets_recorded_parent(closed: bool) {
                 )
             );
         } else {
-            let event = loop {
-                if let crate::ActorEvent::Delivery(event) =
-                    parent_events.recv_async().await.unwrap()
-                {
-                    break event;
-                }
-            };
+            let event = next_delivery(&parent_events).await;
             assert_eq!(event.delivery.result.outcome.agent_id(), child.id());
             assert_eq!(event.delivery.result.outcome.turn_id(), ticket.turn_id());
             let crate::actor::DeliveryStatus::Accepted = event.status else {
                 panic!("delivery was not admitted")
             };
             parent_actor.clear();
-            let event = loop {
-                if let crate::ActorEvent::Delivery(event) =
-                    parent_events.recv_async().await.unwrap()
-                {
-                    break event;
-                }
-            };
+            let event = next_delivery(&parent_events).await;
             assert_eq!(
                 event.status,
                 crate::actor::DeliveryStatus::Discarded(crate::TurnCancellationReason::User)
@@ -6832,25 +6274,13 @@ fn real_nested_child_completion_targets_recorded_parent(closed: bool) {
 #[test]
 fn real_child_settlement_reports_parent_delivery_overflow() {
     smol::block_on(async {
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         const CHILD: &str = "overflow child";
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-        let root = manager
-            .create_root(Vec::new(), None, TestBackend::boxed())
-            .await
-            .unwrap();
+        let root = plain_root(&manager).await.unwrap();
         let parent = root.actor().unwrap();
         let barrier = parent.reserve_prepared_operation(None).unwrap();
         let parent_events = parent.subscribe_events();
-        let child = manager
-            .spawn_child_trusted_with_config(
-                &root,
-                config(MODEL, false),
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::boxed()),
-            )
+        let child = trusted_child(&manager, &root, AgentMetadata::default(), Vec::new())
             .await
             .unwrap();
         let actor = child.actor().unwrap();
@@ -6858,17 +6288,9 @@ fn real_child_settlement_reports_parent_delivery_overflow() {
         let child_events = actor.subscribe_events();
         let mut pending_turns = Vec::new();
         for _ in 0..crate::actor::MAX_PENDING_DELIVERIES {
-            let ticket = actor
-                .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
-                .unwrap();
+            let ticket = queue(&actor, CHILD);
             ticket.wait().await;
-            let event = loop {
-                if let crate::ActorEvent::Delivery(event) =
-                    parent_events.recv_async().await.unwrap()
-                {
-                    break event;
-                }
-            };
+            let event = next_delivery(&parent_events).await;
             assert!(matches!(
                 event.status,
                 crate::actor::DeliveryStatus::Accepted
@@ -6878,15 +6300,9 @@ fn real_child_settlement_reports_parent_delivery_overflow() {
             assert_eq!(parent.snapshot().queued, 0);
             assert!(parent.latest_ticket().is_none());
         }
-        let rejected = actor
-            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let rejected = queue(&actor, CHILD);
         rejected.wait().await;
-        let event = loop {
-            if let crate::ActorEvent::Delivery(event) = child_events.recv_async().await.unwrap() {
-                break event;
-            }
-        };
+        let event = next_delivery(&child_events).await;
         assert_eq!(
             event.status,
             crate::actor::DeliveryStatus::Rejected(crate::actor::DeliveryRejection::Overflow)
@@ -6933,7 +6349,6 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
     smol::block_on(async {
         const CHILD: &str = "delivery child";
         const USER: &str = "queued user";
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         let limits = AgentLimits {
             max_concurrent_agent_turns: 1,
             ..Default::default()
@@ -6941,41 +6356,30 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
         let manager = AgentManagerHandle::new(limits).unwrap();
         let root_gate = Gate::new();
         let (root_tx, root_rx) = flume::unbounded();
-        let root = manager
-            .create_root_with_config(Some(config(MODEL, false)), Vec::new(), None, |_| {
-                Ok::<_, String>(TestBackend::reporting(
-                    root_tx,
-                    Some(Arc::clone(&root_gate)),
-                ))
-            })
-            .await
-            .unwrap();
+        let root = configured_root(
+            &manager,
+            config(SPAWN_MODEL, false),
+            Vec::new(),
+            TestBackend::reporting(root_tx, Some(Arc::clone(&root_gate))),
+        )
+        .await;
         let parent = root.actor().unwrap();
-        let root_ticket = parent
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let root_ticket = queue(&parent, "root");
         let current = root_rx.recv_async().await.unwrap();
         let events = parent.subscribe_events();
         let child_gate = Gate::new();
         let (tx, rx) = flume::unbounded();
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
         let child_actor = child.actor().unwrap();
         child_actor.configure_parent_delivery(true).unwrap();
-        let user = parent
-            .submit(input(), None, USER.into(), SubmitWhen::Queue.into())
-            .unwrap();
-        let ticket = child_actor
-            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let user = queue(&parent, USER);
+        let ticket = queue(&child_actor, CHILD);
         let wait = current
             .lease()
             .observe_descendant(&current, child.id(), ticket.clone(), None)
@@ -6984,11 +6388,7 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
         child_gate.release(1);
         let result = wait.wait_result().await.unwrap();
         assert_eq!(result.outcome, ticket.peek().unwrap());
-        let delivery = loop {
-            if let crate::ActorEvent::Delivery(event) = events.recv_async().await.unwrap() {
-                break event;
-            }
-        };
+        let delivery = next_delivery(&events).await;
         assert_eq!(delivery.delivery.result.outcome.agent_id(), child.id());
         assert_eq!(delivery.delivery.result.outcome.turn_id(), ticket.turn_id());
         assert_eq!(delivery.delivery.result.outcome, result.outcome);
@@ -7032,21 +6432,12 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
 fn managed_observation_waits_for_a_closing_child(exact: bool) {
     smol::block_on(async {
         let (manager, _, current, root_gate) = active_root(AgentLimits::default());
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::boxed(),
-            )
+        let child = plain_child(&manager, &current, TestBackend::boxed())
             .await
             .unwrap();
         let actor = child.actor().unwrap();
         let (popped, release) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-        let ticket = actor
-            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, "child");
         popped.recv_timeout(HANG_GUARD).unwrap();
         child.close_subtree().unwrap();
         assert!(!manager.is_live(child.id()));
@@ -7091,25 +6482,15 @@ fn managed_observation_preserves_child_on_timeout_or_drop(drop_wait: bool) {
         assert!(current.agent_ref().unwrap().same_manager(&root));
         let child_gate = Gate::new();
         let (child_tx, child_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor
-            .submit(
-                input(),
-                None,
-                CHILD_CORRELATION.into(),
-                SubmitWhen::Queue.into(),
-            )
-            .unwrap();
+        let ticket = queue(&actor, CHILD_CORRELATION);
         child_rx.recv_async().await.unwrap();
         let wait = current
             .lease()
@@ -7184,9 +6565,7 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
             .await
             .unwrap();
         let actor = child.actor().unwrap();
-        let ticket = actor
-            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let ticket = queue(&actor, "child");
         let observe = || {
             current
                 .lease()
@@ -7242,41 +6621,26 @@ fn parent_waiting_for_child_yields_permit() {
         let root_gate = Gate::new();
         let (root_tx, root_rx) = flume::bounded(1);
         let root = manager
-            .create_root_with_config(
-                Some(config("anthropic/claude-sonnet-4-20250514", false)),
-                Vec::new(),
-                None,
-                |_| {
-                    Ok::<_, String>(TestBackend::reporting(
-                        root_tx,
-                        Some(Arc::clone(&root_gate)),
-                    ))
-                },
-            )
+            .create_root_with_config(Some(config(SPAWN_MODEL, false)), Vec::new(), None, |_| {
+                Ok::<_, String>(TestBackend::reporting(
+                    root_tx,
+                    Some(Arc::clone(&root_gate)),
+                ))
+            })
             .await
             .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        queue(&root.actor().unwrap(), "root");
         let current = root_rx.recv_async().await.unwrap();
         let child_gate = Gate::new();
         let (child_tx, child_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
-        let ticket = child
-            .actor()
-            .unwrap()
-            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
+        let ticket = queue(&child.actor().unwrap(), "child");
         let wait = current
             .lease()
             .observe_descendant(&current, child.id(), ticket, None)
@@ -7301,11 +6665,9 @@ fn parent_cancellation_seals_descendant_wait_registration() {
     };
     let (manager, root, current, root_gate) = active_root(limits);
     let child_gate = Gate::new();
-    let child = smol::block_on(manager.spawn_child(
+    let child = smol::block_on(plain_child(
+        &manager,
         &current,
-        AgentMetadata::default(),
-        Vec::new(),
-        None,
         Box::new(TestBackend {
             current: None,
             cancel: None,
@@ -7314,9 +6676,7 @@ fn parent_cancellation_seals_descendant_wait_registration() {
     ))
     .unwrap();
     let child_actor = child.actor().unwrap();
-    let child_ticket = child_actor
-        .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-        .unwrap();
+    let child_ticket = queue(&child_actor, "child");
     let (registration_entered_tx, registration_entered_rx) = flume::bounded(1);
     let (registration_release_tx, registration_release_rx) = flume::bounded(1);
     manager.checkpoints().pause_with(
@@ -7335,12 +6695,9 @@ fn parent_cancellation_seals_descendant_wait_registration() {
     registration_entered_rx.recv().unwrap();
 
     manager.cancel_agent(root.id()).unwrap();
-    loop {
-        if current.lease.inner.state.lock().unwrap().suspensions_sealed {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    smol::block_on(yield_until(|| {
+        current.lease.inner.state.lock().unwrap().suspensions_sealed
+    }));
     registration_release_tx.send(()).unwrap();
     assert!(matches!(
         registration.join().unwrap(),
@@ -7362,8 +6719,7 @@ fn parent_cancellation_seals_descendant_wait_registration() {
         TurnOutcome::Completed { .. }
     ));
     root_gate.release(1);
-    let report = smol::block_on(manager.shutdown(HANG_GUARD));
-    assert!(report.timed_out.is_empty());
+    assert_clean_shutdown(&manager);
 }
 
 #[test]
@@ -7376,45 +6732,29 @@ fn parent_cancellation_while_suspended_retires_wait_and_releases_permit() {
         let manager = AgentManagerHandle::new(limits).unwrap();
         let (current_tx, current_rx) = flume::bounded(1);
         let root = manager
-            .create_root_with_config(
-                Some(config("anthropic/claude-sonnet-4-20250514", false)),
-                Vec::new(),
-                None,
-                |_| {
-                    Ok::<_, String>(Box::new(CancellableBackend {
-                        entered: move |context: &TurnContext| {
-                            current_tx
-                                .send(context.managed_turn.clone().unwrap())
-                                .unwrap();
-                        },
-                    }) as Box<dyn ActorBackend>)
-                },
-            )
+            .create_root_with_config(Some(config(SPAWN_MODEL, false)), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(CancellableBackend {
+                    entered: move |context: &TurnContext| {
+                        current_tx
+                            .send(context.managed_turn.clone().unwrap())
+                            .unwrap();
+                    },
+                }) as Box<dyn ActorBackend>)
+            })
             .await
             .unwrap();
-        let root_ticket = root
-            .actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let root_ticket = queue(&root.actor().unwrap(), "root");
         let current = current_rx.recv_async().await.unwrap();
         let child_gate = Gate::new();
         let (child_entered_tx, child_entered_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_entered_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
-        let child_ticket = child
-            .actor()
-            .unwrap()
-            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(child_entered_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
+        let child_ticket = queue(&child.actor().unwrap(), "child");
         let wait = current
             .lease()
             .observe_descendant(&current, child.id(), child_ticket.clone(), None)
@@ -7487,42 +6827,27 @@ fn two_child_waits_share_one_parent_suspension() {
         let root_gate = Gate::new();
         let (root_tx, root_rx) = flume::bounded(1);
         let root = manager
-            .create_root_with_config(
-                Some(config("anthropic/claude-sonnet-4-20250514", false)),
-                Vec::new(),
-                None,
-                |_| {
-                    Ok::<_, String>(TestBackend::reporting(
-                        root_tx,
-                        Some(Arc::clone(&root_gate)),
-                    ))
-                },
-            )
+            .create_root_with_config(Some(config(SPAWN_MODEL, false)), Vec::new(), None, |_| {
+                Ok::<_, String>(TestBackend::reporting(
+                    root_tx,
+                    Some(Arc::clone(&root_gate)),
+                ))
+            })
             .await
             .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        queue(&root.actor().unwrap(), "root");
         let current = root_rx.recv_async().await.unwrap();
 
         let first_gate = Gate::new();
         let (first_tx, first_rx) = flume::bounded(1);
-        let first = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(first_tx, Some(Arc::clone(&first_gate))),
-            )
-            .await
-            .unwrap();
-        let first_ticket = first
-            .actor()
-            .unwrap()
-            .submit(input(), None, "first".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let first = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(first_tx, Some(Arc::clone(&first_gate))),
+        )
+        .await
+        .unwrap();
+        let first_ticket = queue(&first.actor().unwrap(), "first");
         let first_wait = current
             .lease()
             .observe_descendant(&current, first.id(), first_ticket, None)
@@ -7531,21 +6856,14 @@ fn two_child_waits_share_one_parent_suspension() {
 
         let second_gate = Gate::new();
         let (second_tx, second_rx) = flume::bounded(1);
-        let second = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(second_tx, Some(Arc::clone(&second_gate))),
-            )
-            .await
-            .unwrap();
-        let second_ticket = second
-            .actor()
-            .unwrap()
-            .submit(input(), None, "second".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let second = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(second_tx, Some(Arc::clone(&second_gate))),
+        )
+        .await
+        .unwrap();
+        let second_ticket = queue(&second.actor().unwrap(), "second");
         let second_wait = current
             .lease()
             .observe_descendant(&current, second.id(), second_ticket, None)
@@ -7606,10 +6924,7 @@ fn shutdown_timeout_reaper_eventually_joins_timed_out_node() {
             )
             .await
             .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "held".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        queue(&root.actor().unwrap(), "held");
         entered_rx.recv_async().await.unwrap();
 
         let report = manager.shutdown(std::time::Duration::ZERO).await;
@@ -7637,36 +6952,24 @@ fn active_turns_never_exceed_manager_limit() {
         let manager = AgentManagerHandle::new(limits).unwrap();
         let gate = Gate::new();
         let (root_tx, root_rx) = flume::bounded(1);
-        let root = manager
-            .create_root_with_config(
-                Some(config("anthropic/claude-sonnet-4-20250514", false)),
-                Vec::new(),
-                None,
-                |_| Ok::<_, String>(TestBackend::reporting(root_tx, Some(Arc::clone(&gate)))),
-            )
-            .await
-            .unwrap();
-        root.actor()
-            .unwrap()
-            .submit(input(), None, "root".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let root = configured_root(
+            &manager,
+            config(SPAWN_MODEL, false),
+            Vec::new(),
+            TestBackend::reporting(root_tx, Some(Arc::clone(&gate))),
+        )
+        .await;
+        queue(&root.actor().unwrap(), "root");
         let current = root_rx.recv_async().await.unwrap();
         let (child_tx, child_rx) = flume::bounded(1);
-        let child = manager
-            .spawn_child(
-                &current,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_tx, Some(Arc::clone(&gate))),
-            )
-            .await
-            .unwrap();
-        child
-            .actor()
-            .unwrap()
-            .submit(input(), None, "child".into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &current,
+            TestBackend::reporting(child_tx, Some(Arc::clone(&gate))),
+        )
+        .await
+        .unwrap();
+        queue(&child.actor().unwrap(), "child");
         assert!(child_rx.try_recv().is_err());
         gate.release(1);
         child_rx.recv_async().await.unwrap();
@@ -7752,7 +7055,6 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
         const ROOT: &str = "root";
         const JOINER: &str = "joiner";
         const CHILD: &str = "child";
-        const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
         let manager = AgentManagerHandle::new(AgentLimits {
             max_concurrent_agent_turns: 1,
             ..Default::default()
@@ -7769,80 +7071,53 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
             }) as Box<dyn ActorBackend>
         };
         let (joiner, joiner_ticket) = if matches!(case, JoinCase::ChildOfRoot) {
-            let root = manager
-                .create_root_with_config(Some(config(MODEL, false)), Vec::new(), None, |_| {
-                    Ok::<_, String>(joiner_backend())
-                })
-                .await
-                .unwrap();
-            let ticket = root
-                .actor()
-                .unwrap()
-                .submit(input(), None, JOINER.into(), SubmitWhen::Queue.into())
-                .unwrap();
+            let root = configured_root(
+                &manager,
+                config(SPAWN_MODEL, false),
+                Vec::new(),
+                joiner_backend(),
+            )
+            .await;
+            let ticket = queue(&root.actor().unwrap(), JOINER);
             (root, ticket)
         } else {
             let (root_tx, root_rx) = flume::unbounded();
             let root_gate = Gate::new();
-            let root = manager
-                .create_root_with_config(Some(config(MODEL, false)), Vec::new(), None, |_| {
-                    Ok::<_, String>(TestBackend::reporting(
-                        root_tx,
-                        Some(Arc::clone(&root_gate)),
-                    ))
-                })
-                .await
-                .unwrap();
-            let root_ticket = root
-                .actor()
-                .unwrap()
-                .submit(input(), None, ROOT.into(), SubmitWhen::Queue.into())
-                .unwrap();
+            let root = configured_root(
+                &manager,
+                config(SPAWN_MODEL, false),
+                Vec::new(),
+                TestBackend::reporting(root_tx, Some(Arc::clone(&root_gate))),
+            )
+            .await;
+            let root_ticket = queue(&root.actor().unwrap(), ROOT);
             let root_turn = root_rx.recv_async().await.unwrap();
-            let joiner = manager
-                .spawn_child(
-                    &root_turn,
-                    AgentMetadata::default(),
-                    Vec::new(),
-                    None,
-                    joiner_backend(),
-                )
+            let joiner = plain_child(&manager, &root_turn, joiner_backend())
                 .await
                 .unwrap();
             root_gate.release(1);
             root_ticket.wait().await;
-            let ticket = joiner
-                .actor()
-                .unwrap()
-                .submit(input(), None, JOINER.into(), SubmitWhen::Queue.into())
-                .unwrap();
+            let ticket = queue(&joiner.actor().unwrap(), JOINER);
             (joiner, ticket)
         };
         let joiner_turn = current_rx.recv_async().await.unwrap();
         let (child_tx, child_rx) = flume::unbounded();
         let child_gate = Gate::new();
-        let child = manager
-            .spawn_child(
-                &joiner_turn,
-                AgentMetadata::default(),
-                Vec::new(),
-                None,
-                TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
-            )
-            .await
-            .unwrap();
+        let child = plain_child(
+            &manager,
+            &joiner_turn,
+            TestBackend::reporting(child_tx, Some(Arc::clone(&child_gate))),
+        )
+        .await
+        .unwrap();
         let child_actor = child.actor().unwrap();
         child_actor
             .configure_parent_delivery(!matches!(case, JoinCase::NonReportingChildOfChild))
             .unwrap();
-        let child_ticket = child_actor
-            .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child_ticket = queue(&child_actor, CHILD);
         let cancelled_successor = matches!(case, JoinCase::CancelledSuccessorOfRunningTurn);
         if cancelled_successor {
-            let successor = child_actor
-                .submit(input(), None, CHILD.into(), SubmitWhen::Queue.into())
-                .unwrap();
+            let successor = queue(&child_actor, CHILD);
             child_actor.cancel_turn(successor.turn_id()).unwrap();
             assert!(matches!(
                 successor.wait().await,
@@ -7883,7 +7158,6 @@ fn subagent_turn_joins_reporting_children_at_capacity_one(case: JoinCase) {
 
 #[test]
 fn rewind_admission_preserves_running_children_and_delivery_consumption() {
-    const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const REPORT_TEXT: &str = "rewind delivery regression report";
     const RUNNING_LABEL: &str = "inspect running child";
     const IDLE_LABEL: &str = "inspect idle child";
@@ -7896,14 +7170,14 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(MODEL, ".");
+        let session = StoredSession::new(SPAWN_MODEL, ".");
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         manager.journal().bind_writer(writer).unwrap();
         let root_gate = Gate::new();
         let (root_tx, root_rx) = flume::unbounded();
         let root = manager
             .create_root_with_config(
-                Some(config(MODEL, false)),
+                Some(config(SPAWN_MODEL, false)),
                 vec![makima_providers::Message::user(input().message)],
                 None,
                 |_| {
@@ -7916,9 +7190,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let initial = actor
-            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-            .unwrap();
+        let initial = queue(&actor, String::new());
         root_rx.recv_async().await.unwrap();
         assert!(matches!(root.begin_rewind(), Err(RewindError::Busy)));
         root_gate.release(1);
@@ -7932,11 +7204,8 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
         let child = manager
             .spawn_child_trusted_with_config(
                 &root,
-                config(MODEL, false),
-                AgentMetadata {
-                    label: Some(RUNNING_LABEL.into()),
-                    ..Default::default()
-                },
+                config(SPAWN_MODEL, false),
+                labelled(RUNNING_LABEL),
                 Vec::new(),
                 None,
                 |_| {
@@ -7949,18 +7218,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
             .await
             .unwrap();
         let spawn = async |parent: &AgentRef, label: &str| {
-            manager
-                .spawn_child_trusted_with_config(
-                    parent,
-                    config(MODEL, false),
-                    AgentMetadata {
-                        label: Some(label.into()),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                    None,
-                    |_| Ok::<_, String>(TestBackend::boxed()),
-                )
+            trusted_child(&manager, parent, labelled(label), Vec::new())
                 .await
                 .unwrap()
         };
@@ -7971,9 +7229,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
         let grandchild = spawn(&idle, GRANDCHILD_LABEL).await;
         let child_actor = child.actor().unwrap();
         child_actor.configure_parent_delivery(false).unwrap();
-        let child_ticket = child_actor
-            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-            .unwrap();
+        let child_ticket = queue(&child_actor, String::new());
         child_rx.recv_async().await.unwrap();
         let child_before = manager.journal().snapshot().histories[&child.id()].clone();
 
@@ -7996,9 +7252,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
         let report_id = (child.id(), envelope.result.outcome.turn_id());
         let guard = root.begin_rewind().unwrap();
         manager.deliver(root.id(), Arc::clone(&envelope)).unwrap();
-        let queued = actor
-            .submit(input(), None, String::new(), SubmitWhen::Queue.into())
-            .unwrap();
+        let queued = queue(&actor, String::new());
         actor.runtime_barrier().await.unwrap();
         assert!(root_rx.is_empty());
         assert!(queued.peek().is_none());
@@ -8114,18 +7368,7 @@ fn rewinding_a_child_preserves_root_history_and_reopens() {
             .await
             .unwrap();
         let spawn = async |parent: &AgentRef, label: &str, messages| {
-            manager
-                .spawn_child_trusted_with_config(
-                    parent,
-                    config(SPAWN_MODEL, false),
-                    AgentMetadata {
-                        label: Some(label.into()),
-                        ..Default::default()
-                    },
-                    messages,
-                    None,
-                    |_| Ok::<_, String>(TestBackend::boxed()),
-                )
+            trusted_child(&manager, parent, labelled(label), messages)
                 .await
                 .unwrap()
         };

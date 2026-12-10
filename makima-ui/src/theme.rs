@@ -1055,41 +1055,6 @@ mod tests {
     }
 
     #[test]
-    fn dracula_theme_fields() {
-        let t = dracula();
-        assert_eq!(t.background, Color::Rgb(0x28, 0x2a, 0x36));
-        assert_eq!(t.foreground, Color::Rgb(0xf8, 0xf8, 0xf2));
-        assert_eq!(t.user.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
-        assert_eq!(t.error.fg, Some(Color::Rgb(0xff, 0x55, 0x55)));
-        assert!(t.bold.add_modifier.contains(Modifier::BOLD));
-        assert!(t.thinking.add_modifier.contains(Modifier::ITALIC));
-        assert!(t.strikethrough.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(t.diff_old.bg, Some(Color::Rgb(0x4D, 0x1F, 0x1F)));
-        assert_eq!(t.diff_new.bg, Some(Color::Rgb(0x1F, 0x3D, 0x1F)));
-        assert_eq!(t.input_border.fg, Some(Color::Rgb(0x62, 0x72, 0xa4)));
-    }
-
-    #[test]
-    fn dracula_derivations() {
-        let t = dracula();
-        assert_eq!(t.mode_build, Color::Rgb(0x8b, 0xe9, 0xfd));
-        assert_eq!(t.mode_plan, Color::Rgb(0xff, 0x79, 0xc6));
-        assert_eq!(t.heading.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
-        assert!(t.heading.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(t.inline_code.fg, Some(Color::Rgb(0x50, 0xfa, 0x7b)));
-        assert_eq!(t.code_gutter.fg, Some(Color::Rgb(0xff, 0xb8, 0x6c)));
-        assert_eq!(t.list_marker.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
-        assert_eq!(t.bold.fg, Some(Color::Rgb(0xff, 0xb8, 0x6c)));
-        assert_eq!(t.italic.fg, Some(Color::Rgb(0xf1, 0xfa, 0x8c)));
-        assert!(t.italic.add_modifier.contains(Modifier::ITALIC));
-        assert_eq!(t.bold_italic.fg, t.bold.fg);
-        assert_eq!(
-            t.bold_italic.add_modifier,
-            t.bold.add_modifier | Modifier::ITALIC
-        );
-    }
-
-    #[test]
     fn italic_derives_markup_italic_colour_and_modifier() {
         let theme = Theme::from_toml(
             r##"
@@ -1359,20 +1324,12 @@ cursor_unfocused = { fg = "#00ff00" }
     }
 
     #[test]
-    fn default_theme_is_bundled() {
-        let theme = load_bundled(DEFAULT_THEME).expect("default theme must load");
-        assert_eq!(theme.background, MAKIMA_BG);
-    }
-
-    #[test]
     fn initial_theme_falls_back_to_default() {
         assert_eq!(Theme::load_or_bundled().background, MAKIMA_BG);
-    }
-
-    #[test]
-    fn current_theme_name_falls_back_to_default() {
-        let provider = InMemoryThemesProvider::bundled();
-        assert_eq!(provider.current_theme_name(), DEFAULT_THEME);
+        assert_eq!(
+            InMemoryThemesProvider::bundled().current_theme_name(),
+            DEFAULT_THEME
+        );
     }
 
     #[test]

@@ -47,14 +47,6 @@ mod tests {
     #[test_case("fatal", None ; "unknown")]
     fn parse_post_level(name: &str, expected: Option<PostLevel>) {
         assert_eq!(PostLevel::parse(name), expected);
-    }
-
-    #[test]
-    fn every_listed_level_parses() {
-        assert!(
-            POST_LEVELS
-                .iter()
-                .all(|name| PostLevel::parse(name).is_some())
-        );
+        assert_eq!(POST_LEVELS.contains(&name), expected.is_some());
     }
 }

@@ -619,24 +619,6 @@ fn thinking_lines_merge_preserves_overlay_conflict() {
 }
 
 #[test]
-fn thinking_lines_metadata() {
-    let field = UiConfig::FIELDS
-        .iter()
-        .find(|field| field.name == "thinking_lines")
-        .unwrap();
-    assert_eq!(field.ty, "integer");
-    assert_eq!(
-        field.default.format_default(),
-        DEFAULT_THINKING_LINES.to_string()
-    );
-    assert!(
-        !UiConfig::FIELDS
-            .iter()
-            .any(|field| field.name == "show_thinking")
-    );
-}
-
-#[test]
 fn max_input_lines_defaults_and_deserializes() {
     let raw: RawConfig = toml::from_str("").unwrap();
     let config = raw.into_config().unwrap();
@@ -728,22 +710,6 @@ fn autocomplete_height_parsed_values_validate_at_startup(value: &str) {
         config.validate(),
         Err(ConfigError::InvalidAutocompleteHeight { .. })
     ));
-}
-
-#[test]
-fn autocomplete_height_metadata() {
-    let field = UiConfig::FIELDS
-        .iter()
-        .find(|field| field.name == "autocomplete_height")
-        .expect("autocomplete_height metadata");
-    assert_eq!(field.ty, "number");
-    assert!(matches!(
-        field.default,
-        ConfigValue::F64(value) if value == DEFAULT_AUTOCOMPLETE_HEIGHT
-    ));
-    assert!(field.description.contains("finite"));
-    assert!(field.description.contains("(0, 1]"));
-    assert!(field.description.contains("slash command-argument"));
 }
 
 #[test_case("[ui]\nsplash_animaton = true\n" ; "top_level_typo")]

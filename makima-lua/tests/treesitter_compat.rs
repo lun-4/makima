@@ -2,17 +2,7 @@ use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
-
-fn setup() -> (Arc<ToolRegistry>, PluginHost) {
-    let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    (reg, host)
-}
-
-fn run_lua(host: &PluginHost, name: &str, src: &str) {
-    host.load_source(name, src)
-        .unwrap_or_else(|e| panic!("lua error in {name}: {e}"));
-}
+use test_case::test_case;
 
 const RUST_SOURCE: &str = r#"
 use std::sync::Arc;
@@ -35,16 +25,8 @@ fn helper(x: &str) -> bool {
 }
 "#;
 
-#[test]
-fn parse_and_walk_nodes() {
-    let (_reg, host) = setup();
-    let src = format!(
-        r#"
-local source = [==[{RUST_SOURCE}]==]
-local parser = makima.treesitter.get_parser(source, "rust")
-local trees = parser:parse()
-local tree = trees[1]
-local root = tree:root()
+const WALK_NODES: &str = r#"
+local tree = parser:parse()[1]
 
 assert(root:type() == "source_file", "expected source_file, got " .. root:type())
 assert(root:child_count() > 0)
@@ -79,20 +61,9 @@ assert(root:equal(root2), "root from tree() should equal original root")
 local tree_copy = tree:copy()
 local root_copy = tree_copy:root()
 assert(root_copy:type() == "source_file")
-"#
-    );
-    run_lua(&host, "parse_walk", &src);
-}
+"#;
 
-#[test]
-fn query_iter_captures() {
-    let (_reg, host) = setup();
-    let src = format!(
-        r#"
-local source = [==[{RUST_SOURCE}]==]
-local parser = makima.treesitter.get_parser(source, "rust")
-local root = parser:parse()[1]:root()
-
+const QUERY_CAPTURES: &str = r#"
 local query = makima.treesitter.query.parse("rust", [[
   (function_item name: (identifier) @fn_name)
   (struct_item name: (type_identifier) @struct_name)
@@ -102,7 +73,7 @@ assert(#query.captures == 2)
 assert(query.captures[1] == "fn_name")
 assert(query.captures[2] == "struct_name")
 
-local names = {{}}
+local names = {}
 for id, node, metadata in query:iter_captures(root, source) do
     local name = query.captures[id]
     local text = makima.treesitter.get_node_text(node, source)
@@ -111,20 +82,9 @@ end
 
 assert(names["fn_name:helper"], "did not find fn_name:helper")
 assert(names["struct_name:Config"], "did not find struct_name:Config")
-"#
-    );
-    run_lua(&host, "query_captures", &src);
-}
+"#;
 
-#[test]
-fn query_iter_matches() {
-    let (_reg, host) = setup();
-    let src = format!(
-        r#"
-local source = [==[{RUST_SOURCE}]==]
-local parser = makima.treesitter.get_parser(source, "rust")
-local root = parser:parse()[1]:root()
-
+const QUERY_MATCHES: &str = r#"
 local query = makima.treesitter.query.parse("rust", [[
   (function_item
     name: (identifier) @fn_name
@@ -138,20 +98,9 @@ for pattern_idx, captures, metadata in query:iter_matches(root, source) do
     assert(type(captures) == "table")
 end
 assert(match_count > 0, "should find at least one match")
-"#
-    );
-    run_lua(&host, "iter_matches", &src);
-}
+"#;
 
-#[test]
-fn node_navigation() {
-    let (_reg, host) = setup();
-    let src = format!(
-        r#"
-local source = [==[{RUST_SOURCE}]==]
-local parser = makima.treesitter.get_parser(source, "rust")
-local root = parser:parse()[1]:root()
-
+const NODE_NAVIGATION: &str = r#"
 local first = root:child(0)
 assert(first ~= nil)
 assert(first:parent():equal(root), "parent should be root")
@@ -190,20 +139,9 @@ for _, node in id_query:iter_captures(root, source) do
         break
     end
 end
-"#
-    );
-    run_lua(&host, "node_navigation", &src);
-}
+"#;
 
-#[test]
-fn module_functions() {
-    let (_reg, host) = setup();
-    let src = format!(
-        r#"
-local source = [==[{RUST_SOURCE}]==]
-local parser = makima.treesitter.get_parser(source, "rust")
-local root = parser:parse()[1]:root()
-
+const MODULE_FUNCTIONS: &str = r#"
 local sr, sc, er, ec = root:range()
 assert(sr == 0 and sc == 0)
 assert(er > 0)
@@ -220,7 +158,7 @@ assert(range6[1] == sr and range6[3] == sb)
 
 assert(makima.treesitter.is_in_node_range(root, 1, 0) == true)
 
-assert(makima.treesitter.node_contains(root, {{1, 0, 2, 0}}) == true)
+assert(makima.treesitter.node_contains(root, {1, 0, 2, 0}) == true)
 
 local child = root:named_child(0)
 assert(child ~= nil)
@@ -229,19 +167,9 @@ assert(makima.treesitter.is_ancestor(child, root) == false)
 
 local text = makima.treesitter.get_node_text(child, source)
 assert(type(text) == "string" and #text > 0)
-"#
-    );
-    run_lua(&host, "module_functions", &src);
-}
+"#;
 
-#[test]
-fn language_tree_methods() {
-    let (_reg, host) = setup();
-    let src = format!(
-        r#"
-local source = [==[{RUST_SOURCE}]==]
-local parser = makima.treesitter.get_parser(source, "rust")
-
+const LANGUAGE_TREE: &str = r#"
 assert(parser:lang() == "rust")
 assert(parser:source() == source)
 assert(parser:is_valid() == true)
@@ -249,7 +177,7 @@ assert(parser:is_valid() == true)
 local children = parser:children()
 assert(next(children) == nil, "children should be empty (no injections)")
 
-assert(parser:contains({{0, 0, 1, 0}}) == true)
+assert(parser:contains({0, 0, 1, 0}) == true)
 
 local regions = parser:included_regions()
 assert(regions[1] ~= nil)
@@ -268,18 +196,9 @@ end)
 assert(tree_count == 1)
 
 parser:destroy()
-"#
-    );
-    run_lua(&host, "language_tree", &src);
-}
+"#;
 
-#[test]
-fn language_module() {
-    let (_reg, host) = setup();
-    run_lua(
-        &host,
-        "language_mod",
-        r#"
+const LANGUAGE_MODULE: &str = r#"
 makima.treesitter.language.add("rust")
 
 makima.treesitter.language.register("rust", "rs")
@@ -298,17 +217,9 @@ local info = makima.treesitter.language.inspect("rust")
 assert(type(info.abi_version) == "number")
 assert(#info.node_types > 0)
 assert(#info.fields > 0)
-"#,
-    );
-}
+"#;
 
-#[test]
-fn python_parse_and_query() {
-    let (_reg, host) = setup();
-    run_lua(
-        &host,
-        "python_parse",
-        r#"
+const PYTHON_PARSE_AND_QUERY: &str = r#"
 local source = [[
 def greet(name):
     return f"Hello, {name}!"
@@ -336,17 +247,9 @@ end
 
 assert(names["fn_name:greet"], "should find greet function")
 assert(names["class_name:Greeter"], "should find Greeter class")
-"#,
-    );
-}
+"#;
 
-#[test]
-fn typescript_parse_and_query() {
-    let (_reg, host) = setup();
-    run_lua(
-        &host,
-        "typescript_parse",
-        r#"
+const TYPESCRIPT_PARSE_AND_QUERY: &str = r#"
 local source = [[
 interface Config {
     name: string;
@@ -377,6 +280,32 @@ end
 
 assert(found["iface_name:Config"], "should find Config interface")
 assert(found["fn_name:processConfig"], "should find processConfig function")
-"#,
+"#;
+
+fn run_lua(name: &str, src: &str) {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(name, src)
+        .unwrap_or_else(|e| panic!("lua error in {name}: {e}"));
+}
+
+#[test_case(WALK_NODES ; "walk_nodes")]
+#[test_case(QUERY_CAPTURES ; "query_captures")]
+#[test_case(QUERY_MATCHES ; "query_matches")]
+#[test_case(NODE_NAVIGATION ; "node_navigation")]
+#[test_case(MODULE_FUNCTIONS ; "module_functions")]
+#[test_case(LANGUAGE_TREE ; "language_tree")]
+#[test_case(LANGUAGE_MODULE ; "language_module")]
+fn rust_tree_api(body: &str) {
+    run_lua(
+        "rust_tree_api",
+        &format!(
+            "local source = [==[{RUST_SOURCE}]==]\nlocal parser = makima.treesitter.get_parser(source, \"rust\")\nlocal root = parser:parse()[1]:root()\n{body}"
+        ),
     );
+}
+
+#[test_case(PYTHON_PARSE_AND_QUERY ; "python")]
+#[test_case(TYPESCRIPT_PARSE_AND_QUERY ; "typescript")]
+fn parse_and_query(src: &str) {
+    run_lua("parse_and_query", src);
 }

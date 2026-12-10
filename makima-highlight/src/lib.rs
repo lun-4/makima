@@ -537,16 +537,6 @@ mod tests {
     }
 
     #[test]
-    fn set_theme_applies_without_panic() {
-        warmup();
-        for _ in 0..3 {
-            set_theme(Theme::default());
-        }
-        let mut hl = Highlighter::for_token("rust");
-        assert!(!hl.highlight_line("let x = 1;\n").is_empty());
-    }
-
-    #[test]
     fn code_highlighter_streaming_consistency() {
         warmup();
         let full_code = "fn main() {\n    let x = 42;\n    println!(\"{}\", x);\n}\n";

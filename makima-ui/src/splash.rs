@@ -4,7 +4,7 @@ use makima_lua::{SplashFrame, SplashStyle};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use makima_lua::SplashRow;
 
@@ -53,7 +53,7 @@ impl ColorTransition {
         Self {
             from: rgb,
             to: rgb,
-            start: Instant::now() - std::time::Duration::from_secs_f32(COLOR_TRANSITION_SECS),
+            start: Instant::now() - Duration::from_secs_f32(COLOR_TRANSITION_SECS),
         }
     }
 
@@ -125,7 +125,13 @@ impl Splash {
     /// Push the entry-fade clock forward (test helper for "settled" states).
     #[cfg(test)]
     pub fn advance_past_fade(&mut self) {
-        self.start -= std::time::Duration::from_secs_f32(FADE_DURATION);
+        self.advance(Duration::from_secs_f32(FADE_DURATION));
+    }
+
+    /// Moves the splash clock forward by `by` (test helper for timelines).
+    #[cfg(test)]
+    pub fn advance(&mut self, by: Duration) {
+        self.start -= by;
     }
 
     /// `(elapsed_secs, fade)` handed to the Lua renderer each pull.
@@ -256,10 +262,12 @@ fn ease_out_cubic(t: f32) -> f32 {
 mod tests {
     use super::*;
     use makima_lua::SplashRow;
+    use ratatui::buffer::Cell;
     use std::time::Duration;
     use test_case::test_case;
 
     const EXPLICIT_FG: (u8, u8, u8) = (10, 20, 30);
+    const SENTINEL: &str = "x";
 
     fn transition_at(from: (u8, u8, u8), to: (u8, u8, u8), offset: Duration) -> (u8, u8, u8) {
         let mut ct = ColorTransition::new(Color::Rgb(from.0, from.1, from.2));
@@ -326,13 +334,19 @@ mod tests {
         splash.cadence()
     }
 
-    fn blit_frame(frame: SplashFrame) -> String {
-        use crate::components::buffer_text;
+    /// Row 0 after blitting one segment over a buffer prefilled with
+    /// `SENTINEL`, so unpainted cells stay visible.
+    fn blit_first_row(glyphs: &str, style: SplashStyle) -> String {
         let area = Rect::new(0, 0, 80, 20);
-        let mut buf = Buffer::empty(area);
-        let splash = Splash::new(true);
-        splash.blit(area, &mut buf, &frame, Color::Blue);
-        buffer_text(&buf)
+        let mut buf = Buffer::filled(area, Cell::new(SENTINEL));
+        let rows = frame(vec![SplashRow {
+            glyphs: glyphs.into(),
+            style,
+        }]);
+        Splash::new(true).blit(area, &mut buf, &rows, Color::Blue);
+        (0..glyphs.chars().count() as u16)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect()
     }
 
     fn frame(rows: Vec<SplashRow>) -> SplashFrame {
@@ -343,27 +357,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blit_skips_field_spaces_but_paints_text_segments() {
-        // one background row: field glyphs with spaces in between
-        let rows = frame(vec![SplashRow {
-            glyphs: ". : + *".into(),
-            style: SplashStyle::Field,
-        }]);
-        let text = blit_frame(rows);
-        assert!(!text.contains('\u{0}'), "no null bytes");
-        // '.', ':', '+', '*' land, the spaces between them do not
-        assert!(text.contains('.'), "field glyphs painted");
-        // A second, text row paints every char incl. a styled space.
-        let rows = frame(vec![SplashRow {
-            glyphs: "ab cd".into(),
-            style: SplashStyle::Rgba {
-                fg: Some(EXPLICIT_FG),
-                bold: false,
-            },
-        }]);
-        let text = blit_frame(rows);
-        assert!(text.contains('a') && text.contains(' ') && text.contains('d'));
+    #[test_case(". : + *", SplashStyle::Field, ".x:x+x*" ; "field_skips_spaces")]
+    #[test_case("ab cd", SplashStyle::Rgba { fg: Some(EXPLICIT_FG), bold: false }, "ab cd" ; "text_paints_spaces")]
+    fn blit_skips_field_spaces_but_paints_text_segments(
+        glyphs: &str,
+        style: SplashStyle,
+        expected: &str,
+    ) {
+        assert_eq!(blit_first_row(glyphs, style), expected);
     }
 
     /// A segment without `fg` degrades to the host theme's foreground on the

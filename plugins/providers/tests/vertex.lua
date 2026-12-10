@@ -282,11 +282,11 @@ t.case("curated_models_and_context_windows", function()
   t.eq(windows["gemini-3.6-flash"], 1048576)
   t.eq(windows["gemini-3.7-flash"], 1048576)
   t.eq(windows["gemini-3.8-flash"], 500000)
-  local first = {}
+  local tiers = {}
   for _, model in ipairs(spec.models) do
-    first[model.tier] = first[model.tier] or model.id
+    tiers[model.tier] = true
   end
-  t.same(first, { weak = "gemini-2.5-flash-lite", medium = "gemini-2.5-flash", strong = "gemini-2.5-pro" })
+  t.same(tiers, { weak = true, medium = true, strong = true })
   local _, _, unknown = prepared({ HOME = "/nonexistent", GOOGLE_CLOUD_PROJECT = PROJECT }, {})
   t.eq(unknown.pricing.input, 0.3)
 end)

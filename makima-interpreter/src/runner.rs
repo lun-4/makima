@@ -622,11 +622,11 @@ await main()
 
     #[test]
     fn resolver_wait_does_not_count_against_timeout() {
-        const TIMEOUT: Duration = Duration::from_millis(1000);
-        const WAIT: Duration = Duration::from_millis(1100);
+        const TIMEOUT: Duration = Duration::from_millis(250);
+        const WAIT: Duration = Duration::from_millis(300);
         // Monty's tracker must stop the clock while we sit in the resolver.
-        // Two awaits so a clock paused only for the first wait still fails,
-        // and generous durations so a busy machine cannot tip the balance.
+        // Its clock is real time, so only a real wait past the budget proves it.
+        // Two awaits so a clock paused only for the first wait still fails.
         let code = r#"
 async def main():
     a = await slow()

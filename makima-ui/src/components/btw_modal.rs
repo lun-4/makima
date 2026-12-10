@@ -264,6 +264,7 @@ mod tests {
         tx.send(BtwEvent::Done).unwrap();
         let _ = m.poll();
         assert!(!m.is_streaming());
+        assert!(tx.is_disconnected());
     }
 
     #[test]

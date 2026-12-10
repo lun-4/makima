@@ -23,8 +23,8 @@ use makima_agent::{
 };
 use makima_commands::{CommandOutcome, InputDispatch, TargetCapabilities};
 use makima_config::{
-    AlwaysThinking, DEFAULT_AUTOCOMPLETE_HEIGHT, Effect, PermissionRule, PermissionsConfig,
-    PluginsConfig, ProjectConfig, ToolKey, ToolOutputLines,
+    AlwaysThinking, Effect, PermissionRule, PermissionsConfig, PluginsConfig, ProjectConfig,
+    ToolKey, ToolOutputLines,
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;
@@ -470,45 +470,27 @@ fn recv_live_buf(
 /// read tool requires offset and limit; missing fields should fail schema validation.
 mod read_tool_required_params {
     use super::*;
+    use test_case::test_case;
 
     const MISSING_OFFSET_ERR: &str = "invalid parameter 'offset': required";
     const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
     const MAX_OUTPUT_LINES: i32 = 2000;
+    const FILE_TRUNCATED_HINT: &str = "[file truncated";
 
-    #[test]
-    fn missing_offset_fails_parse() {
+    #[test_case(json!({ "path": "/tmp/foo.txt", "limit": 10 }), Some(MISSING_OFFSET_ERR) ; "missing_offset_fails")]
+    #[test_case(json!({ "path": "/tmp/foo.txt", "offset": 1 }), Some(MISSING_LIMIT_ERR) ; "missing_limit_fails")]
+    #[test_case(json!({ "path": "/tmp/foo.txt", "offset": 1, "limit": 10 }), None ; "offset_and_limit_parse")]
+    fn parse(input: Value, expected_err: Option<&str>) {
         let (reg, _host) = builtins_host();
         let entry = reg.get("read").expect("read registered");
-        let err = entry
-            .tool
-            .parse(&serde_json::json!({ "path": "/tmp/foo.txt", "limit": 10 }))
-            .err()
-            .expect("missing offset should fail");
-        assert!(err.to_string().contains(MISSING_OFFSET_ERR), "got: {err}");
-    }
-
-    #[test]
-    fn missing_limit_fails_parse() {
-        let (reg, _host) = builtins_host();
-        let entry = reg.get("read").expect("read registered");
-        let err = entry
-            .tool
-            .parse(&serde_json::json!({ "path": "/tmp/foo.txt", "offset": 1 }))
-            .err()
-            .expect("missing limit should fail");
-        assert!(err.to_string().contains(MISSING_LIMIT_ERR), "got: {err}");
-    }
-
-    #[test]
-    fn both_offset_and_limit_present_parses() {
-        let (reg, _host) = builtins_host();
-        let entry = reg.get("read").expect("read registered");
-        let result = entry.tool.parse(&serde_json::json!({
-            "path": "/tmp/foo.txt",
-            "offset": 1,
-            "limit": 10
-        }));
-        assert!(result.is_ok(), "valid input should parse");
+        let err = entry.tool.parse(&input).err().map(|err| err.to_string());
+        match expected_err {
+            Some(expected) => assert!(
+                err.as_deref().is_some_and(|err| err.contains(expected)),
+                "got: {err:?}"
+            ),
+            None => assert_eq!(err, None),
+        }
     }
 
     #[test]
@@ -542,48 +524,9 @@ mod read_tool_required_params {
         );
     }
 
-    #[test]
-    fn limit_zero_respects_2000_cap() {
-        let (reg, _host) = builtins_host();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("huge.txt");
-        // Write 2500 lines
-        let content = (1..=2500i32)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(&path, &content).unwrap();
-
-        let out = exec_tool(
-            &reg,
-            "read",
-            serde_json::json!({
-                "path": path.to_str().unwrap(),
-                "offset": 1,
-                "limit": 0
-            }),
-        );
-        let out = out.expect("read should succeed");
-        // limit=0 capped at 2000, so should have lines 1-2000
-        assert!(out.contains("1: line 1"), "should start at line 1");
-        assert!(
-            out.contains("2000: line 2000"),
-            "should include line 2000, got last lines: {}",
-            out.split('\n').rev().take(5).collect::<Vec<_>>().join("\n")
-        );
-        assert!(
-            !out.contains("2001: line 2001"),
-            "should not include line 2001"
-        );
-        // Should have truncation hint
-        assert!(
-            out.contains("[file truncated"),
-            "should mention truncation, got: {out}"
-        );
-    }
-
-    #[test]
-    fn explicit_limit_above_cap_is_clamped() {
+    #[test_case(0 ; "limit_zero")]
+    #[test_case(MAX_OUTPUT_LINES + 500 ; "explicit_limit_above_cap")]
+    fn read_is_clamped_to_the_line_cap(limit: i32) {
         let (reg, _host) = builtins_host();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.txt");
@@ -596,25 +539,17 @@ mod read_tool_required_params {
         let out = exec_tool(
             &reg,
             "read",
-            serde_json::json!({
-                "path": path.to_str().unwrap(),
-                "offset": 1,
-                "limit": MAX_OUTPUT_LINES + 500
-            }),
-        );
-        let out = out.expect("read should succeed");
+            json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": limit }),
+        )
+        .expect("read should succeed");
+        let last_kept = format!("{MAX_OUTPUT_LINES}: line {MAX_OUTPUT_LINES}");
+        let first_cut = format!("{}: line {}", MAX_OUTPUT_LINES + 1, MAX_OUTPUT_LINES + 1);
         assert!(
-            out.contains(&format!("{MAX_OUTPUT_LINES}: line {MAX_OUTPUT_LINES}")),
-            "should include the last line within the cap, got: {out}"
+            out.contains(&last_kept),
+            "missing the last line within the cap"
         );
-        assert!(
-            !out.contains(&format!(
-                "{}: line {}",
-                MAX_OUTPUT_LINES + 1,
-                MAX_OUTPUT_LINES + 1
-            )),
-            "explicit limit must be clamped to the cap, got: {out}"
-        );
+        assert!(!out.contains(&first_cut), "read past the cap");
+        assert!(out.contains(FILE_TRUNCATED_HINT), "no truncation hint");
     }
 
     #[test]

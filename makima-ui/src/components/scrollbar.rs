@@ -81,7 +81,23 @@ pub fn render_vertical_scrollbar(
     content_len: u16,
     position: u16,
 ) -> Option<ScrollbarHit> {
-    if !ENABLED.load(Ordering::Relaxed) || area.width == 0 || area.height == 0 {
+    render_scrollbar_if(
+        ENABLED.load(Ordering::Relaxed),
+        frame,
+        area,
+        content_len,
+        position,
+    )
+}
+
+fn render_scrollbar_if(
+    enabled: bool,
+    frame: &mut Frame,
+    area: Rect,
+    content_len: u16,
+    position: u16,
+) -> Option<ScrollbarHit> {
+    if !enabled || area.width == 0 || area.height == 0 {
         return None;
     }
     let max_scroll = content_len.saturating_sub(area.height);
@@ -201,17 +217,15 @@ mod tests {
 
     #[test]
     fn disabled_scrollbar_registers_no_hit() {
-        set_enabled(false);
         let mut hit = None;
         let backend = TestBackend::new(4, 4);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                hit = render_vertical_scrollbar(frame, area, 10, 0);
+                hit = render_scrollbar_if(false, frame, area, 10, 0);
             })
             .unwrap();
         assert!(hit.is_none());
-        set_enabled(true);
     }
 }

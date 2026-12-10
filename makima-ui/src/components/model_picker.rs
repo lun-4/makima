@@ -715,7 +715,7 @@ fn parse_model_entry(spec: &str, providers: &ProviderRegistry) -> Option<ModelEn
 #[cfg(test)]
 mod tests {
     use super::{
-        FREE_PREFIX, LOADING_OPTIONS, ModelPicker, ModelPickerAction, RECENT_SECTION,
+        CONFIRM_HINTS, LOADING_OPTIONS, ModelPicker, ModelPickerAction, RECENT_SECTION,
         parse_model_entry,
     };
     use crate::click::ClickTarget;
@@ -726,10 +726,10 @@ mod tests {
     use crate::repaint::Dirty;
     use arc_swap::ArcSwapOption;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use makima_providers::test_util::offline_ids;
+    use makima_providers::test_util::{offline_ids, offline_registry};
     use makima_providers::{
-        CompleteModelSelection, Effort, ModelCapabilities, ModelOption, ModelSelection, ModelTier,
-        ProviderRegistry, ThinkingConfig, ThinkingSupport,
+        CompleteModelSelection, Effort, ModelCapabilities, ModelInfo, ModelOption, ModelSelection,
+        ModelTier, ProviderRegistry, ThinkingConfig, ThinkingSupport,
     };
     use ratatui::{Terminal, backend::TestBackend, layout::Position};
     use std::sync::Arc;
@@ -738,6 +738,7 @@ mod tests {
     const ANTHROPIC: &str = "anthropic";
     const ZAI: &str = "zai";
     const CURRENT: &str = "anthropic/claude-sonnet-4-20250514";
+    const CURRENT_ID: &str = "claude-sonnet-4-20250514";
     const OTHER: &str = "anthropic/claude-opus-4-6-20260101";
     const THIRD: &str = "zai/glm-5";
     const UNRESOLVED: &str = "openai/gpt-5";
@@ -1313,13 +1314,19 @@ mod tests {
         assert_eq!(picker.picker.selected_item().unwrap().provider_display, ZAI);
     }
 
-    #[test]
-    fn parse_model_entry_preserves_provider_tier_and_price() {
-        let entry = parse_model_entry(CURRENT, &test_providers()).unwrap();
-        assert_eq!(entry.id, "claude-sonnet-4-20250514");
+    #[test_case(None, "weak" ; "paid_model_shows_tier")]
+    #[test_case(Some(true), "Free · weak" ; "free_model_prefixes_tier")]
+    fn parse_model_entry_preserves_provider_tier_and_price(free: Option<bool>, expected: &str) {
+        let info = ModelInfo {
+            tier: Some(ModelTier::Weak),
+            free,
+            ..ModelInfo::id_only(CURRENT_ID.into())
+        };
+        let providers = offline_registry(vec![(ANTHROPIC, vec![info])]);
+        let entry = parse_model_entry(CURRENT, &providers).unwrap();
+        assert_eq!(entry.id, CURRENT_ID);
         assert_eq!(entry.provider_display, ANTHROPIC);
-        assert!(!entry.tier.is_empty());
-        assert!(!entry.tier.starts_with(FREE_PREFIX));
+        assert_eq!(entry.tier, expected);
         assert!(parse_model_entry("no-slash", &ProviderRegistry::default()).is_none());
     }
 
@@ -1333,6 +1340,13 @@ mod tests {
         let text = render(&mut picker, width, height);
         assert!(text.contains("Thinking: off"));
         assert!(text.contains("Fast: Use current"));
-        assert!(text.contains("Enter"));
+        let hint_row: String = CONFIRM_HINTS.iter().map(|(text, _)| *text).collect();
+        let first_hint = CONFIRM_HINTS[0].0;
+        let line = text.lines().find(|line| line.contains(first_hint)).unwrap();
+        let visible = line[line.find(first_hint).unwrap()..].trim_end_matches(['│', ' ']);
+        assert!(
+            hint_row.starts_with(visible),
+            "{visible:?} is not the hint row"
+        );
     }
 }

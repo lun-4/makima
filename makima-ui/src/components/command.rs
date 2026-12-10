@@ -2006,6 +2006,23 @@ mod tests {
         }
     }
 
+    /// Parks on the completion's own reply channel instead of spinning; the
+    /// reply is queued back so `poll_arguments` applies it as it would live.
+    fn settle_arguments(palette: &mut CommandPalette) {
+        while let Some(pending) = palette.pending_arguments.as_mut() {
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            match pending.rx.recv_timeout(MATCHER_SETTLE_TIMEOUT) {
+                Ok(result) => reply_tx.send(result).unwrap(),
+                Err(flume::RecvTimeoutError::Disconnected) => {}
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    panic!("argument completion did not settle")
+                }
+            }
+            pending.rx = reply_rx;
+            let _ = palette.poll_arguments();
+        }
+    }
+
     fn settle(palette: &mut CommandPalette) {
         let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
         while palette.command_publication.is_pending() {
@@ -2165,10 +2182,7 @@ mod tests {
         );
         let input = format!("/cd {typed_argument}");
         palette.sync_arguments(&input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         let action = palette.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &input);
         if exact {
@@ -2198,10 +2212,7 @@ mod tests {
         let publisher = started.recv().unwrap();
         publisher.finish_with(Vec::new()).unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), input),
@@ -2219,10 +2230,7 @@ mod tests {
             gated_directory_palette_with_policy(CompletionPolicy::Disabled);
         let input = "/cd missing";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), input),
@@ -2243,10 +2251,7 @@ mod tests {
         settle(&mut palette);
         assert!(!palette.filtered.is_empty());
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         let rows = rendered_rows(&mut palette, 40, 10, 8).join("\n");
         assert!(!rows.contains("/cd"));
@@ -2261,10 +2266,7 @@ mod tests {
         let publisher = started.recv().unwrap();
         publisher.finish_with(Vec::new()).unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         palette.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), input);
         assert_eq!(
@@ -2309,10 +2311,7 @@ mod tests {
             .unwrap();
         publisher.finish().unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
         assert!(palette.argument_items.is_empty());
         assert!(!palette.argument_publication.is_pending());
         for key in [KeyCode::Left, KeyCode::Up, KeyCode::Down] {
@@ -2381,10 +2380,7 @@ mod tests {
             .cancel()
             .unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(palette.argument_items.is_empty());
         assert!(palette.argument_range.is_none());
@@ -2610,10 +2606,7 @@ mod tests {
             .unwrap();
         let _ = palette.poll_arguments();
         release_tx.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         let CommandAction::Complete { text, cursor } =
             palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input)
@@ -2774,10 +2767,7 @@ mod tests {
         let mut palette = provider_free_typed_palette();
         let input = "/sessions anything";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(palette.typed_argument_owned);
         assert!(palette.argument_items.is_empty());
@@ -3148,12 +3138,7 @@ mod tests {
         );
         let mut palette = CommandPalette::with_defaults(registry, target, defaults, Arc::from(""));
         palette.sync_arguments(input, input.len(), "insert");
-        let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
         let items = palette.argument_match_items();
         let wanted = expected.rsplit([' ', '{']).next().unwrap_or(expected);
         let item = items
@@ -3224,12 +3209,7 @@ mod tests {
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
         let mut palette = CommandPalette::new(registry, target);
         palette.sync_arguments(input, cursor.unwrap_or(input.len()), "insert");
-        let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
         let items = palette.argument_match_items();
         let item = items
             .iter()
@@ -3285,10 +3265,7 @@ mod tests {
         let mut palette = CommandPalette::new(registry, target);
         let input = "/choose choice640";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert_eq!(palette.argument_items.len(), 1);
         assert_eq!(palette.argument_items[0].item.label.as_ref(), "choice640");
@@ -3339,10 +3316,7 @@ mod tests {
         );
         let input = "/choose special";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert_eq!(palette.argument_items.len(), 1);
         assert_eq!(palette.argument_items[0].item.label.as_ref(), "special");

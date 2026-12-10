@@ -1376,11 +1376,15 @@ fn one_manager_per_runtime() {
     let harness = RuntimeHarness::new();
     let first = harness.runtime(harness.session());
     let second = harness.runtime(harness.session());
-    let (first_manager, first_root_id) = first.handles.manager_and_root();
-    let (second_manager, second_root_id) = second.handles.manager_and_root();
-
+    for runtime in [&first, &second] {
+        let (manager, root_id) = runtime.handles.manager_and_root();
+        let (again, _) = runtime.handles.manager_and_root();
+        assert_eq!(manager.generation(), again.generation());
+        assert_eq!(manager.root_id().unwrap(), root_id);
+    }
+    let (first_manager, _) = first.handles.manager_and_root();
+    let (second_manager, _) = second.handles.manager_and_root();
     assert_ne!(first_manager.generation(), second_manager.generation());
-    assert_ne!(first_root_id, second_root_id);
 
     release_runtime(first);
     release_runtime(second);

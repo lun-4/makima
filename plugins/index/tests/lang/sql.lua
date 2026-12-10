@@ -63,29 +63,30 @@ case("sql_create_index", function()
   has(out, { "INDEX idx_users_email ON users(email)" })
 end)
 
-case("sql_create_index_with_modifiers", function()
-  local src = "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);\n"
-  local out = idx(src, "sql")
-  has(out, { "INDEX idx_users_email ON users(email)" })
-end)
+local CREATE_INDEX_CASES = {
+  {
+    name = "with_modifiers",
+    src = "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email);\n",
+    want = "INDEX idx_users_email ON users(email)",
+  },
+  { name = "unnamed", src = "CREATE INDEX ON users (email, name);\n", want = "INDEX ON users(email, name)" },
+  {
+    name = "schema_qualified",
+    src = "CREATE INDEX public.idx_users_email ON public.users (email);\n",
+    want = "INDEX ON public.users(email)",
+  },
+  {
+    name = "quoted_schema",
+    src = 'CREATE INDEX "public"."idx_users_email" ON public.users (email);\n',
+    want = "INDEX ON public.users(email)",
+  },
+}
 
-case("sql_create_index_unnamed", function()
-  local src = "CREATE INDEX ON users (email, name);\n"
-  local out = idx(src, "sql")
-  has(out, { "INDEX ON users(email, name)" })
-end)
-
-case("sql_create_index_schema_qualified", function()
-  local src = "CREATE INDEX public.idx_users_email ON public.users (email);\n"
-  local out = idx(src, "sql")
-  has(out, { "INDEX ON public.users(email)" })
-end)
-
-case("sql_create_index_quoted_schema", function()
-  local src = 'CREATE INDEX "public"."idx_users_email" ON public.users (email);\n'
-  local out = idx(src, "sql")
-  has(out, { "INDEX ON public.users(email)" })
-end)
+for _, c in ipairs(CREATE_INDEX_CASES) do
+  case("sql_create_index_" .. c.name, function()
+    has(idx(c.src, "sql"), { c.want })
+  end)
+end
 
 case("sql_create_trigger", function()
   local src = [[

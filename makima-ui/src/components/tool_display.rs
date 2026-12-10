@@ -826,6 +826,7 @@ mod tests {
     use crate::theme::ThemesProvider;
 
     const TOL: ToolOutputLines = ToolOutputLines::DEFAULT;
+    const EXPAND_NOTICE: &str = "click to expand";
     use crate::components::{DisplayRole, ToolRole};
     use crate::markdown::TRUNCATION_PREFIX;
     use makima_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
@@ -864,6 +865,14 @@ mod tests {
         })
     }
 
+    fn tool_role(status: ToolStatus, name: &str) -> DisplayRole {
+        DisplayRole::Tool(Box::new(ToolRole {
+            id: "t1".into(),
+            status,
+            name: name.into(),
+        }))
+    }
+
     fn plain_output() -> Option<ToolOutput> {
         Some(ToolOutput::Plain("ok".into()))
     }
@@ -875,30 +884,9 @@ mod tests {
         output: Option<ToolOutput>,
     ) -> DisplayMessage {
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status,
-                name: BASH_TOOL_NAME.into(),
-            })),
-            text: text.into(),
-            images: Vec::new(),
             tool_input: input.map(Arc::new),
-            tool_raw_input: None,
             tool_output: output.map(Arc::new),
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            truncated_lines: 0,
-            timestamp: None,
-            turn_usage: None,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(tool_role(status, BASH_TOOL_NAME), text.into())
         }
     }
 
@@ -1018,30 +1006,11 @@ mod tests {
 
     fn task_msg(output: String) -> DisplayMessage {
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: TASK_SPAWN_TOOL_NAME.into(),
-            })),
-            text: "Find auth".into(),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Markdown(output.into()))),
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::Success, TASK_SPAWN_TOOL_NAME),
+                "Find auth".into(),
+            )
         }
     }
 
@@ -1118,30 +1087,11 @@ mod tests {
 
     fn index_msg(body: &str) -> DisplayMessage {
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: "index".into(),
-            })),
-            text: format!("src/lib.rs\n{body}"),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Plain(body.to_owned().into()))),
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::Success, "index"),
+                format!("src/lib.rs\n{body}"),
+            )
         }
     }
 
@@ -1163,30 +1113,12 @@ mod tests {
 
     fn snapshot_msg(snapshot: BufferSnapshot) -> DisplayMessage {
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: "index".into(),
-            })),
-            text: "src/lib.rs\nplain fallback".into(),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Plain("plain fallback".into()))),
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
             render_snapshot: Some(snapshot),
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::Success, "index"),
+                "src/lib.rs\nplain fallback".into(),
+            )
         }
     }
 
@@ -1290,11 +1222,7 @@ mod tests {
 
     fn error_snapshot_msg(snapshot_lines: &[&str], output: &str) -> DisplayMessage {
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Error,
-                name: "code_execution".into(),
-            })),
+            role: tool_role(ToolStatus::Error, "code_execution"),
             text: "2 lines".into(),
             tool_output: Some(Arc::new(ToolOutput::Plain(output.into()))),
             ..snapshot_msg(make_snapshot(
@@ -1470,30 +1398,10 @@ mod tests {
             )
         };
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status,
-                name: BASH_TOOL_NAME.into(),
-            })),
-            text,
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
             tool_output,
             live_output,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
             truncated_lines,
-            timestamp: None,
-            turn_usage: None,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(tool_role(status, BASH_TOOL_NAME), text)
         }
     }
 
@@ -1512,40 +1420,30 @@ mod tests {
         assert!(!collapsed_text.contains("line 199"));
     }
 
-    #[test_case(200, true,  false, false ; "expanded_shows_all")]
-    #[test_case(200, false, true,  true  ; "collapsed_truncates")]
-    #[test_case(3,   false, false, false ; "short_no_truncation")]
-    fn bash_output_truncation(
-        line_count: usize,
-        expanded: bool,
-        expect_truncation: bool,
-        expect_expand_notice: bool,
-    ) {
-        let msg = bash_output_msg(line_count, false);
-        let tl = build_tool_lines(&msg, ToolStatus::Success, &test_rctx(80), exp(expanded));
-        let text = lines_text(&tl);
-        assert_eq!(tl.truncation.any(), expect_truncation);
-        assert_eq!(text.contains("click to expand"), expect_expand_notice);
+    fn bash_lines_msg(line_count: usize) -> DisplayMessage {
+        bash_output_msg(line_count, false)
     }
 
     fn read_output_msg(line_count: usize) -> DisplayMessage {
         read_output_msg_with(line_count, "line", None)
     }
 
-    #[test_case(20, false, true,  true  ; "read_collapsed_truncates")]
-    #[test_case(20, true,  false, false ; "read_expanded_shows_all")]
-    #[test_case(3,  false, false, false ; "read_short_no_truncation")]
-    fn read_output_truncation(
+    #[test_case(bash_lines_msg, 200, true, false ; "bash_expanded_shows_all")]
+    #[test_case(bash_lines_msg, 200, false, true ; "bash_collapsed_truncates")]
+    #[test_case(bash_lines_msg, 3, false, false ; "bash_short_no_truncation")]
+    #[test_case(read_output_msg, 20, false, true ; "read_collapsed_truncates")]
+    #[test_case(read_output_msg, 20, true, false ; "read_expanded_shows_all")]
+    #[test_case(read_output_msg, 3, false, false ; "read_short_no_truncation")]
+    fn output_truncation(
+        make_msg: fn(usize) -> DisplayMessage,
         line_count: usize,
         expanded: bool,
-        expect_truncation: bool,
-        expect_expand_notice: bool,
+        truncated: bool,
     ) {
-        let msg = read_output_msg(line_count);
+        let msg = make_msg(line_count);
         let tl = build_tool_lines(&msg, ToolStatus::Success, &test_rctx(80), exp(expanded));
-        assert_eq!(tl.truncation.any(), expect_truncation);
-        let text = lines_text(&tl);
-        assert_eq!(text.contains("click to expand"), expect_expand_notice);
+        assert_eq!(tl.truncation.any(), truncated);
+        assert_eq!(lines_text(&tl).contains(EXPAND_NOTICE), truncated);
     }
 
     fn read_msg_with_instructions(code_lines: usize, instruction_lines: usize) -> DisplayMessage {
@@ -1570,15 +1468,6 @@ mod tests {
     ) -> DisplayMessage {
         let lines: Vec<String> = (0..line_count).map(|i| format!("{prefix} {i}")).collect();
         DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: READ_TOOL_NAME.into(),
-            })),
-            text: "read /src/main.rs".into(),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::ReadCode {
                 path: "main.rs".into(),
                 start_line: 1,
@@ -1586,20 +1475,10 @@ mod tests {
                 total_lines: line_count,
                 instructions,
             })),
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            truncated_lines: 0,
-            timestamp: None,
-            turn_usage: None,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::Success, READ_TOOL_NAME),
+                "read /src/main.rs".into(),
+            )
         }
     }
 
@@ -1691,30 +1570,12 @@ mod tests {
             style: SpanStyle::Default,
         }]]);
         let msg = DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: "index".into(),
-            })),
-            text: "src/lib.rs\nbody_text_here".into(),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
             tool_output: Some(Arc::new(ToolOutput::Plain("llm_output_here".into()))),
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
             render_snapshot: Some(snapshot),
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::Success, "index"),
+                "src/lib.rs\nbody_text_here".into(),
+            )
         };
         let _tl = build_tool_lines(
             &msg,
@@ -1735,30 +1596,11 @@ mod tests {
             style: SpanStyle::Default,
         }]]);
         let msg = DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: "index".into(),
-            })),
-            text: "header\nbody_fallback".into(),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
-            tool_output: None,
-            live_output: None,
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
             render_snapshot: Some(snapshot),
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::Success, "index"),
+                "header\nbody_fallback".into(),
+            )
         };
         assert!(
             search_text_for(&msg).contains("body_fallback"),
@@ -1770,30 +1612,11 @@ mod tests {
     fn search_text_reaches_the_live_buffer_of_a_running_tool() {
         const LIVE_TEXT: &str = "streaming_line";
         let msg = DisplayMessage {
-            role: DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::InProgress,
-                name: "bash".into(),
-            })),
-            text: "cargo build".into(),
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
-            tool_output: None,
             live_output: Some(LIVE_TEXT.into()),
-            annotation: None,
-            plan_path: None,
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            post_agent: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
+            ..DisplayMessage::new(
+                tool_role(ToolStatus::InProgress, "bash"),
+                "cargo build".into(),
+            )
         };
         assert!(
             search_text_for(&msg).contains(LIVE_TEXT),

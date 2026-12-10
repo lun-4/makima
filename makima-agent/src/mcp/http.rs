@@ -760,29 +760,10 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn config_authorization_header_is_sent() {
-        let base = spawn_server(|_| {
-            move |req: &Req| {
-                if req.auth.as_deref() == Some(OLD_BEARER) {
-                    (200, rpc_ok(1))
-                } else {
-                    (401, String::new())
-                }
-            }
-        });
-
-        let headers = HashMap::from([("Authorization".to_string(), OLD_BEARER.to_string())]);
-        let transport = transport_with(&format!("{base}/mcp"), headers, None);
-        let result = smol::block_on(transport.send_request("tools/list", None)).unwrap();
-        assert_eq!(result, json!({"ok": true}));
-    }
-
-    #[test]
-    fn stored_token_injected_at_startup() {
+    #[test_case(false ; "config_authorization_header")]
+    #[test_case(true ; "stored_token_at_startup")]
+    fn bearer_is_sent(stored: bool) {
         let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-
         let base = spawn_server(|_| {
             move |req: &Req| {
                 if req.auth.as_deref() == Some(OLD_BEARER) {
@@ -793,9 +774,16 @@ mod tests {
             }
         });
         let url = format!("{base}/mcp");
-        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+        let (headers, storage) = if stored {
+            let storage = StateDir::from_path(tmp.path().to_path_buf());
+            save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+            (HashMap::new(), Some(storage))
+        } else {
+            let headers = HashMap::from([("Authorization".to_string(), OLD_BEARER.to_string())]);
+            (headers, None)
+        };
 
-        let transport = transport_with(&url, HashMap::new(), Some(storage));
+        let transport = transport_with(&url, headers, storage);
         let result = smol::block_on(transport.send_request("tools/list", None)).unwrap();
         assert_eq!(result, json!({"ok": true}));
     }

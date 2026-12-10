@@ -46,6 +46,9 @@ end
 
 local function ensure_win(visible)
   if buf and win and win:is_open() then
+    if visible then
+      win:show()
+    end
     return
   end
   buf = makima.ui.buf()

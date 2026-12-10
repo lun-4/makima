@@ -25,13 +25,15 @@ use crate::selection::Selection;
 use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
-use crate::update;
+use crate::update::LatestVersion;
 use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
 use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
@@ -111,6 +113,7 @@ pub struct MessagesPanel {
     thinking_collapsed: bool,
     streaming_thinking_height: u16,
     clock_format: ClockFormat,
+    latest_version: LatestVersion,
     /// Last-seen reported latest version; drives the Lua-side version store and
     /// a one-shot repull when a newer version arrives.
     last_seen_latest: Option<&'static str>,
@@ -191,6 +194,7 @@ impl MessagesPanel {
             thinking_collapsed: ui_config.thinking_lines != -1,
             streaming_thinking_height: 0,
             clock_format: ui_config.clock_format,
+            latest_version: LatestVersion::default(),
             last_seen_latest: None,
             force_pull_once: false,
             version_seeded: false,
@@ -941,7 +945,7 @@ impl MessagesPanel {
     /// Poll and request Lua `splash.render` frames without waiting for the host.
     /// A dead renderer returns `None` once and is suppressed until `SplashShown`.
     fn pull_splash_frame(&mut self) -> Dirty {
-        let latest = update::latest_version();
+        let latest = self.latest_version.get();
         let version_changed = !self.version_seeded || latest != self.last_seen_latest;
         if version_changed {
             self.version_seeded = true;
@@ -1013,18 +1017,36 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn splash_pull_suppressed(&self) -> bool {
-        self.splash_pull_suppressed
-    }
-
-    #[cfg(test)]
-    pub fn splash_shown_flag(&self) -> bool {
-        self.splash_shown
-    }
-
-    #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.idle_splash.advance_past_fade();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_splash(&mut self, by: Duration) {
+        self.idle_splash.advance(by);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latest_version(&mut self, latest_version: LatestVersion) {
+        self.latest_version = latest_version;
+    }
+
+    /// Blocks until the outstanding `splash.render` request is answered, and
+    /// keeps the answer queued so the next [`Self::tick`] applies it.
+    #[cfg(test)]
+    pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
+        let Some(pending) = self.pending_splash_frame.as_mut() else {
+            return;
+        };
+        let frame = pending
+            .receiver
+            .recv_timeout(timeout)
+            .expect("splash host answered the pull");
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        reply_tx
+            .send(frame)
+            .expect("the receiver outlives the send");
+        pending.receiver = reply_rx;
     }
 
     pub fn cadence(&self) -> Cadence {

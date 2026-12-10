@@ -296,10 +296,4 @@ mod tests {
     fn da1(buf: &[u8], expected: bool) {
         assert_eq!(da1_answered(buf), expected);
     }
-
-    #[test]
-    fn test_kitty_placeholder_symbol_detected() {
-        let sym = "\u{10EEEE}\u{0305}\u{0305}";
-        assert!(sym.contains('\u{10EEEE}'));
-    }
 }

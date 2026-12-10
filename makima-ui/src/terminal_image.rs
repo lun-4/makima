@@ -573,8 +573,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DetectedGraphics, FALLBACK_FONT_SIZE, ImageState, InlineImage, ProbeResult, create_picker,
-        encode, parse_probe_stream, protocol_from_env,
+        DSR_RESPONSE, DetectedGraphics, FALLBACK_FONT_SIZE, ImageState, InlineImage, ProbeResult,
+        create_picker, encode, parse_probe_stream, protocol_from_env,
     };
     use crate::repaint::Dirty;
     use ratatui::buffer::Buffer;
@@ -605,6 +605,12 @@ mod tests {
     const UNKNOWN_DCS_STREAM: &[u8] = b"\x1bPsomething_unknown\x1b\\\x1b_Gi=31;OK\x1b\\\x1b[0n";
     const BEL_TERMINATED_RESPONSE: &[u8] = b"\x1b_Gi=31;OK\x07\x1b[0n";
     const INCOMPLETE_KITTY_RESPONSE: &[u8] = b"\x1b_Gi=31;O";
+    const TMUX_KITTY_WITHOUT_TRAILING_DSR: &[u8] = b"\x1b[>84;0;0c\x1b[0n\x1b_Gi=32;OK\x1b\\";
+    const TMUX_SIXEL_DA1_RESPONSE: &[u8] = b"\x1b[>84;0;0c\x1b[?1;2;4c\x1b[0n";
+
+    fn detected(protocol: ProtocolType, is_tmux: bool) -> ProbeResult {
+        ProbeResult::Detected(DetectedGraphics { protocol, is_tmux })
+    }
 
     fn protocol(inline_images: bool, env: &[(&str, &str)]) -> Option<ProtocolType> {
         protocol_from_env(inline_images, |key| {
@@ -772,179 +778,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_parse_probe_direct_kitty() {
-        assert_eq!(
-            parse_probe_stream(DIRECT_PROBE_RESPONSE, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: false,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_direct_reply_wins_over_wrapped() {
-        let mut stream = DIRECT_PROBE_RESPONSE.to_vec();
-        stream.extend_from_slice(GHOSTTY_KITTY_RESPONSE);
-        assert_eq!(
-            parse_probe_stream(&stream, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: false,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_wrapped_reply_needs_tmux() {
-        assert_eq!(
-            parse_probe_stream(GHOSTTY_KITTY_RESPONSE, false),
-            ProbeResult::Unsupported
-        );
-        assert_eq!(
-            parse_probe_stream(GHOSTTY_KITTY_RESPONSE, true),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_tmux_kitty() {
-        assert_eq!(
-            parse_probe_stream(TMUX_PROBE_RESPONSE, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_tmux_kitty_waits_for_trailing_sentinel() {
-        let stream_without_trailing_dsr = b"\x1b[>84;0;0c\x1b[0n\x1b_Gi=32;OK\x1b\\";
-        assert_eq!(
-            parse_probe_stream(stream_without_trailing_dsr, false),
-            ProbeResult::Pending,
-        );
-
-        let stream_with_trailing_dsr = b"\x1b[>84;0;0c\x1b[0n\x1b_Gi=32;OK\x1b\\\x1b[0n";
-        assert_eq!(
-            parse_probe_stream(stream_with_trailing_dsr, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_tmux_kitty_without_leading_underscore() {
-        assert_eq!(
-            parse_probe_stream(TMUX_PROBE_RESPONSE_NO_UNDERSCORE, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_delayed_dcs_response_after_local_dsr() {
-        let mut stream = TMUX_LOCAL_DSR_RESPONSE.to_vec();
-        assert_eq!(parse_probe_stream(&stream, false), ProbeResult::Pending);
-        stream.extend_from_slice(GHOSTTY_KITTY_RESPONSE);
-        assert_eq!(
-            parse_probe_stream(&stream, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_tmux_kitty_not_preempted_by_sixel_da1() {
-        // Real tmux DA2 + DA1 with Sixel (1;2;4c) + local DSR (0n)
-        let mut stream = b"\x1b[>84;0;0c\x1b[?1;2;4c\x1b[0n".to_vec();
-        // Must stay Pending rather than falsely detecting Sixel before outer Kitty response arrives
-        assert_eq!(parse_probe_stream(&stream, false), ProbeResult::Pending);
-        stream.extend_from_slice(GHOSTTY_KITTY_RESPONSE);
-        assert_eq!(
-            parse_probe_stream(&stream, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_direct_sixel() {
-        assert_eq!(
-            parse_probe_stream(SIXEL_PROBE_RESPONSE, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Sixel,
-                is_tmux: false,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_tmux_sixel() {
-        assert_eq!(
-            parse_probe_stream(TMUX_SIXEL_PROBE_RESPONSE, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Sixel,
-                is_tmux: true,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_direct_unsupported_terminal_immediate() {
-        assert_eq!(
-            parse_probe_stream(DIRECT_DSR_RESPONSE, false),
-            ProbeResult::Unsupported
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_tmux_unsupported_terminal_both_dsrs() {
-        let stream = b"\x1b[>84;0;0c\x1b[0n\x1b[0n";
-        assert_eq!(parse_probe_stream(stream, false), ProbeResult::Unsupported);
-    }
-
-    #[test]
-    fn test_parse_probe_unknown_dcs_ignored() {
-        assert_eq!(
-            parse_probe_stream(UNKNOWN_DCS_STREAM, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: false,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_bel_terminated_response() {
-        assert_eq!(
-            parse_probe_stream(BEL_TERMINATED_RESPONSE, false),
-            ProbeResult::Detected(DetectedGraphics {
-                protocol: ProtocolType::Kitty,
-                is_tmux: false,
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_probe_incomplete_response_pending() {
-        assert_eq!(
-            parse_probe_stream(INCOMPLETE_KITTY_RESPONSE, false),
-            ProbeResult::Pending
-        );
+    #[test_case(&[DIRECT_PROBE_RESPONSE], false => detected(ProtocolType::Kitty, false) ; "direct_kitty")]
+    #[test_case(&[DIRECT_PROBE_RESPONSE, GHOSTTY_KITTY_RESPONSE], false => detected(ProtocolType::Kitty, false) ; "direct_reply_wins_over_wrapped")]
+    #[test_case(&[GHOSTTY_KITTY_RESPONSE], false => ProbeResult::Unsupported ; "wrapped_reply_outside_tmux_is_unsupported")]
+    #[test_case(&[GHOSTTY_KITTY_RESPONSE], true => detected(ProtocolType::Kitty, true) ; "wrapped_reply_inside_tmux_is_kitty")]
+    #[test_case(&[TMUX_PROBE_RESPONSE], false => detected(ProtocolType::Kitty, true) ; "tmux_kitty")]
+    #[test_case(&[TMUX_KITTY_WITHOUT_TRAILING_DSR], false => ProbeResult::Pending ; "tmux_kitty_waits_for_trailing_sentinel")]
+    #[test_case(&[TMUX_KITTY_WITHOUT_TRAILING_DSR, DSR_RESPONSE], false => detected(ProtocolType::Kitty, true) ; "tmux_kitty_with_trailing_sentinel")]
+    #[test_case(&[TMUX_PROBE_RESPONSE_NO_UNDERSCORE], false => detected(ProtocolType::Kitty, true) ; "tmux_kitty_without_leading_underscore")]
+    #[test_case(&[TMUX_LOCAL_DSR_RESPONSE], false => ProbeResult::Pending ; "local_dsr_waits_for_delayed_dcs")]
+    #[test_case(&[TMUX_LOCAL_DSR_RESPONSE, GHOSTTY_KITTY_RESPONSE], false => detected(ProtocolType::Kitty, true) ; "delayed_dcs_response_after_local_dsr")]
+    #[test_case(&[TMUX_SIXEL_DA1_RESPONSE], false => ProbeResult::Pending ; "tmux_sixel_da1_waits_for_outer_kitty")]
+    #[test_case(&[TMUX_SIXEL_DA1_RESPONSE, GHOSTTY_KITTY_RESPONSE], false => detected(ProtocolType::Kitty, true) ; "tmux_kitty_not_preempted_by_sixel_da1")]
+    #[test_case(&[SIXEL_PROBE_RESPONSE], false => detected(ProtocolType::Sixel, false) ; "direct_sixel")]
+    #[test_case(&[TMUX_SIXEL_PROBE_RESPONSE], false => detected(ProtocolType::Sixel, true) ; "tmux_sixel")]
+    #[test_case(&[DIRECT_DSR_RESPONSE], false => ProbeResult::Unsupported ; "direct_unsupported_terminal_immediate")]
+    #[test_case(&[TMUX_LOCAL_DSR_RESPONSE, DSR_RESPONSE], false => ProbeResult::Unsupported ; "tmux_unsupported_terminal_both_dsrs")]
+    #[test_case(&[UNKNOWN_DCS_STREAM], false => detected(ProtocolType::Kitty, false) ; "unknown_dcs_ignored")]
+    #[test_case(&[BEL_TERMINATED_RESPONSE], false => detected(ProtocolType::Kitty, false) ; "bel_terminated_response")]
+    #[test_case(&[INCOMPLETE_KITTY_RESPONSE], false => ProbeResult::Pending ; "incomplete_response_pending")]
+    fn parse_probe(parts: &[&[u8]], in_tmux: bool) -> ProbeResult {
+        parse_probe_stream(&parts.concat(), in_tmux)
     }
 
     #[test]

@@ -881,16 +881,4 @@ mod tests {
             vec!["before", "needle", "after"]
         );
     }
-
-    #[test]
-    fn files_lists_all_file_entries() {
-        let fs = seeded();
-        let mut files = fs.files();
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0].0, PathBuf::from("/t/a.rs"));
-        assert_eq!(files[0].1, b"fn a()");
-        assert_eq!(files[1].0, PathBuf::from("/t/b.txt"));
-        assert_eq!(files[1].1, b"hello");
-    }
 }

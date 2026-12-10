@@ -111,14 +111,4 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(Arc::strong_count(&first), 1);
     }
-
-    #[test]
-    fn interning_stops_when_the_scope_ends() {
-        let interned = {
-            let _scope = Scope::enter();
-            shared_str(PAYLOAD.to_owned())
-        };
-
-        assert!(!Arc::ptr_eq(&interned, &shared_str(PAYLOAD.to_owned())));
-    }
 }

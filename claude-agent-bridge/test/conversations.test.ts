@@ -73,11 +73,13 @@ test("waiting tools without their process restart from the history", async () =>
 test("a repeated operation and a second concurrent step are conflicts", async () => {
   const h = harness([[[sdk.start("m")]]])
   const first = request("c", [GO])
-  const running = h.step(first, new AbortController().signal).catch(() => {})
+  const abort = new AbortController()
+  const running = h.step(first, abort.signal)
   await rejects(h.step(first), (error) => assert.equal(error.httpStatus, 409))
   await rejects(h.step(request("c", [GO])), (error) => assert.equal(error.httpStatus, 409))
+  abort.abort()
+  await assert.rejects(running, { name: "AbortError" })
   await h.conversations.close()
-  void running
 })
 
 test("a successor that continues takes over the process", async () => {

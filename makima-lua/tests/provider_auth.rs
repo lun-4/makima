@@ -8,7 +8,7 @@ use std::thread;
 use flume::{Receiver, Sender};
 use makima_agent::login::{LoginOutcome, LoginRequest, auth_status, drive_login, logout};
 use makima_agent::tools::ToolRegistry;
-use makima_config::providers::ProvidersConfig;
+use makima_config::providers::{ProvidersConfig, file_path};
 use makima_lua::PluginHost;
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
@@ -197,6 +197,7 @@ impl Fixture {
                 &registry,
                 ui,
                 &storage,
+                &file_path(),
                 &makima_domain::ModelPolicy::default(),
                 request,
             )))
@@ -205,16 +206,20 @@ impl Fixture {
     }
 
     fn states(&self) -> Vec<(String, AuthState, Option<String>)> {
-        smol::block_on(bounded(auth_status(&self.registry, &self.storage)))
-            .into_iter()
-            .map(|provider| {
-                (
-                    provider.id.to_string(),
-                    provider.status.state,
-                    provider.status.detail,
-                )
-            })
-            .collect()
+        smol::block_on(bounded(auth_status(
+            &self.registry,
+            &self.storage,
+            &file_path(),
+        )))
+        .into_iter()
+        .map(|provider| {
+            (
+                provider.id.to_string(),
+                provider.status.state,
+                provider.status.detail,
+            )
+        })
+        .collect()
     }
 }
 
@@ -321,6 +326,7 @@ fn default_auth_status_and_logout_use_credentials_file() {
     let name = smol::block_on(bounded(logout(
         &fixture.registry,
         &fixture.storage,
+        &file_path(),
         PROVIDER,
     )));
 
