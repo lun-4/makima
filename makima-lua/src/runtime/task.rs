@@ -10,6 +10,7 @@ use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
 use crate::api::util::convert::json_to_lua;
+use crate::api::util::lua_serde::into_lua_serde;
 use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
@@ -20,9 +21,10 @@ use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::checkpoint::CheckpointPublication;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
+use serde::Serialize;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::panic::catch_unwind;
 use std::pin::Pin;
@@ -489,52 +491,78 @@ pub(crate) async fn run_command_scoped<F: Future>(
     run_scoped(lua, scope, fut).await
 }
 
-pub(super) fn set_lua_command_options(
-    lua: &Lua,
-    opts: &mlua::Table,
-    invocation: &CommandInvocation,
-) -> mlua::Result<()> {
-    opts.set("args", invocation.arguments.as_ref())?;
-    let Some(parsed) = invocation.parsed_arguments.as_ref() else {
-        return Ok(());
-    };
-    let fargs = parsed
-        .tokens()
-        .iter()
-        .map(|token| token.value.as_ref())
-        .collect::<Vec<_>>();
-    opts.set("fargs", lua.create_sequence_from(fargs)?)?;
-    let values = lua.create_table()?;
-    for argument in parsed.arguments() {
-        let to_lua = |value: &ArgumentValue| -> mlua::Result<mlua::Value> {
-            Ok(match value {
-                ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
-                    mlua::Value::String(lua.create_string(value.as_ref())?)
-                }
-                ArgumentValue::Integer(value) => mlua::Value::Integer(*value),
-                ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
-                    mlua::Value::String(lua.create_string(value.to_string_lossy().as_ref())?)
-                }
-            })
-        };
-        let value = if argument.variadic {
-            let items = lua.create_table()?;
-            for (index, value) in argument.values.iter().enumerate() {
-                items.set(index + 1, to_lua(value)?)?;
+/// The `opts` a command handler receives: the raw argument remainder, plus
+/// the decoded tokens and name-keyed values of a typed command.
+#[derive(Serialize)]
+pub(super) struct CommandArgs {
+    args: String,
+    fargs: Option<Vec<String>>,
+    values: Option<BTreeMap<String, Option<CommandValue>>>,
+}
+
+into_lua_serde!(CommandArgs);
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CommandValue {
+    One(ArgumentScalar),
+    Many(Vec<ArgumentScalar>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ArgumentScalar {
+    Text(String),
+    Integer(i64),
+}
+
+impl From<&ArgumentValue> for ArgumentScalar {
+    fn from(value: &ArgumentValue) -> Self {
+        match value {
+            ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
+                Self::Text(value.as_ref().to_owned())
             }
-            mlua::Value::Table(items)
-        } else {
-            argument
-                .values
-                .first()
-                .map(to_lua)
-                .transpose()?
-                .unwrap_or(mlua::Value::Nil)
-        };
-        values.set(argument.name.as_ref(), value)?;
+            ArgumentValue::Integer(value) => Self::Integer(*value),
+            ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
+                Self::Text(value.to_string_lossy().into_owned())
+            }
+        }
     }
-    opts.set("values", values)?;
-    Ok(())
+}
+
+impl CommandArgs {
+    pub(super) fn new(invocation: &CommandInvocation) -> Self {
+        let parsed = invocation.parsed_arguments.as_ref();
+        Self {
+            args: invocation.arguments.as_ref().to_owned(),
+            fargs: parsed.map(|parsed| {
+                parsed
+                    .tokens()
+                    .iter()
+                    .map(|token| token.value.as_ref().to_owned())
+                    .collect()
+            }),
+            values: parsed.map(|parsed| {
+                parsed
+                    .arguments()
+                    .iter()
+                    .map(|argument| {
+                        let value = if argument.variadic {
+                            Some(CommandValue::Many(
+                                argument.values.iter().map(Into::into).collect(),
+                            ))
+                        } else {
+                            argument
+                                .values
+                                .first()
+                                .map(|value| CommandValue::One(value.into()))
+                        };
+                        (argument.name.as_ref().to_owned(), value)
+                    })
+                    .collect()
+            }),
+        }
+    }
 }
 
 pub(super) async fn run_command_completion_scoped<F: Future>(
@@ -910,23 +938,43 @@ pub(crate) fn event_depth(lua: &Lua) -> u8 {
         .map_or(0, |handle| lock_cell(&handle).event_depth)
 }
 
-/// Names the session and its option values in a permission_scopes context;
-/// the callback runs before the tool has a ctx to read them from.
-pub(super) fn permission_scopes_session(
-    lua: &Lua,
-    context: &mlua::Table,
-    session: &SessionRef,
-) -> mlua::Result<()> {
-    context.set("session_id", session.to_string())?;
-    let options = lua.create_table()?;
-    if let Ok(coordinator) =
-        makima_agent::session::coordinator::SessionCoordinatorHandle::resolve(session.id())
-    {
-        for state in coordinator.read().options().options.iter() {
-            options.set(state.definition.id.as_ref(), state.current_value.as_ref())?;
+/// The context a permission_scopes callback receives: the session and its
+/// option values, since the callback runs before the tool has a ctx.
+#[derive(Default, Serialize)]
+pub(super) struct PermissionScopesContext {
+    session_id: Option<String>,
+    options: Option<BTreeMap<String, String>>,
+}
+
+into_lua_serde!(PermissionScopesContext);
+
+impl PermissionScopesContext {
+    pub(super) fn new(session: Option<&SessionRef>) -> Self {
+        let Some(session) = session else {
+            return Self::default();
+        };
+        let options =
+            makima_agent::session::coordinator::SessionCoordinatorHandle::resolve(session.id())
+                .map(|coordinator| {
+                    coordinator
+                        .read()
+                        .options()
+                        .options
+                        .iter()
+                        .map(|state| {
+                            (
+                                state.definition.id.as_ref().to_owned(),
+                                state.current_value.as_ref().to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        Self {
+            session_id: Some(session.to_string()),
+            options: Some(options),
         }
     }
-    context.set("options", options)
 }
 
 /// Queues an event callback {work} as its own task, owned by {plugin} and

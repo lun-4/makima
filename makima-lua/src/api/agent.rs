@@ -57,7 +57,7 @@ use serde_json::Value as JsonValue;
 use tracing::info;
 
 use crate::agent_errors::AgentApiError;
-use crate::api::tool::audiences_to_lua;
+use crate::api::tool::ToolAudiences;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -393,7 +393,7 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
             t.set("alias", alias)?;
         }
         t.set("source", tool.source)?;
-        t.set("audiences", audiences_to_lua(&lua, tool.audience)?)?;
+        t.set("audiences", ToolAudiences(tool.audience))?;
         if let Some(schema) = tool.schema {
             t.set("schema", json_to_lua(&lua, &schema)?)?;
         }

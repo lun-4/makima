@@ -13,15 +13,21 @@ use makima_interpreter::error::InterpreterError;
 use makima_interpreter::runner::{self, ToolFn};
 use makima_interpreter::{AsyncResolver, PendingCall};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, Result as LuaResult, Table};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::util::convert::{json_to_lua, lua_tool_result};
+use crate::api::util::lua_serde::{from_lua_data, into_lua_serde, table_expected};
 use crate::api::util::pair::Pair;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{TaskHandle, lock_cell};
 
 const BRIDGE_CLOSED: &str = "tool bridge closed (cancelled)";
+const OPTS_TYPE: &str = "interpreter.run opts";
+const ON_OUTPUT_KEY: &str = "on_output";
+const TOOLS_KEY: &str = "tools";
+const ON_OUTPUT_REQUIRED: &str = "interpreter.run: 'on_output' is required";
 
 type CallResults = Vec<(u32, Result<Value, String>)>;
 
@@ -30,10 +36,46 @@ enum BridgeMsg {
     Calls(Vec<PendingCall>, flume::Sender<CallResults>),
 }
 
-fn required<T: mlua::FromLua>(opts: &Table, key: &str) -> LuaResult<T> {
-    opts.get::<Option<T>>(key)?
-        .ok_or_else(|| mlua::Error::runtime(format!("interpreter.run: '{key}' is required")))
+#[derive(Deserialize)]
+struct InterpreterRunFields {
+    timeout: u64,
+    max_memory_mb: usize,
+    #[serde(default)]
+    preamble: String,
 }
+
+struct InterpreterRunOpts {
+    fields: InterpreterRunFields,
+    on_output: Function,
+    tools: HashMap<String, Function>,
+}
+
+impl FromLua for InterpreterRunOpts {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(opts) = &value else {
+            return Err(table_expected(&value, OPTS_TYPE));
+        };
+        let on_output = opts
+            .get::<Option<Function>>(ON_OUTPUT_KEY)?
+            .ok_or_else(|| mlua::Error::runtime(ON_OUTPUT_REQUIRED))?;
+        let tools = opts
+            .get::<Option<HashMap<String, Function>>>(TOOLS_KEY)?
+            .unwrap_or_default();
+        Ok(Self {
+            fields: from_lua_data(value)?,
+            on_output,
+            tools,
+        })
+    }
+}
+
+#[derive(Default, Serialize)]
+struct InterpreterResult {
+    stdout: Option<String>,
+    output: Option<String>,
+}
+
+into_lua_serde!(InterpreterResult);
 
 fn forward_calls(
     tx: &flume::Sender<BridgeMsg>,
@@ -91,20 +133,21 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
 /// if err then error(err) end
 /// if result.stdout then print(result.stdout) end
 #[lua_fn(guard = Run, name = "run")]
-async fn interpreter_run(lua: Lua, code: String, opts: Table) -> LuaResult<Pair<Table>> {
-    let timeout_secs: u64 = required(&opts, "timeout")?;
-    let max_memory_mb: usize = required(&opts, "max_memory_mb")?;
-    let on_output: Function = required(&opts, "on_output")?;
-    let preamble: String = opts.get::<Option<String>>("preamble")?.unwrap_or_default();
-    let tools_tbl: Option<Table> = opts.get("tools")?;
-
-    let mut fns: HashMap<String, Function> = HashMap::new();
-    if let Some(t) = tools_tbl {
-        for pair in t.pairs::<String, Function>() {
-            let (name, f) = pair?;
-            fns.insert(name, f);
-        }
-    }
+async fn interpreter_run(
+    lua: Lua,
+    code: String,
+    opts: InterpreterRunOpts,
+) -> LuaResult<Pair<InterpreterResult>> {
+    let InterpreterRunOpts {
+        fields:
+            InterpreterRunFields {
+                timeout: timeout_secs,
+                max_memory_mb,
+                preamble,
+            },
+        on_output,
+        tools: fns,
+    } = opts;
     let names: Vec<String> = fns.keys().cloned().collect();
 
     let cancel = lua
@@ -197,18 +240,15 @@ async fn interpreter_run(lua: Lua, code: String, opts: Table) -> LuaResult<Pair<
     };
     cb?;
 
-    let tbl = lua.create_table()?;
     match result {
-        Ok(ir) => {
-            if !ir.stdout.is_empty() {
-                tbl.set("stdout", ir.stdout.trim_end())?;
-            }
-            if let Some(val) = ir.output {
-                tbl.set("output", val.to_string())?;
-            }
-            Ok((Some(tbl), None))
-        }
-        Err(e) => Ok((Some(tbl), Some(e))),
+        Ok(ir) => Ok((
+            Some(InterpreterResult {
+                stdout: (!ir.stdout.is_empty()).then(|| ir.stdout.trim_end().to_owned()),
+                output: ir.output.map(|val| val.to_string()),
+            }),
+            None,
+        )),
+        Err(e) => Ok((Some(InterpreterResult::default()), Some(e))),
     }
 }
 

@@ -6,8 +6,8 @@ use super::commands::{
 use super::modules::{BundledModules, CodegenQueue, ModuleLoader, install_compiler, queue_codegen};
 use super::request::{Request, RequestLanes, RequestTx};
 use super::task::{
-    LiveTasks, TaskCell, TaskScope, WarmTools, permission_scopes_session, run_callback,
-    run_detached, validate_plugin_effect, with_jobs,
+    LiveTasks, PermissionScopesContext, TaskCell, TaskScope, WarmTools, run_callback, run_detached,
+    validate_plugin_effect, with_jobs,
 };
 use super::tool_call::{plugin_fn, run_describe};
 use super::watchdog::Watchdog;
@@ -1001,19 +1001,7 @@ impl LuaRuntime {
             // No callback to ask: fail closed to a prompt.
             None => return Some(PermissionScopes::force_prompt(input.to_string())),
         };
-        let context = match self.lua.create_table() {
-            Ok(context) => context,
-            Err(error) => {
-                tracing::warn!(plugin, tool, %error, "failed to build permission_scopes context");
-                return Some(PermissionScopes::force_prompt(input.to_string()));
-            }
-        };
-        if let Some(session_id) = session_id
-            && let Err(error) = permission_scopes_session(&self.lua, &context, &session_id)
-        {
-            tracing::warn!(plugin, tool, %error, "failed to build permission_scopes context");
-            return Some(PermissionScopes::force_prompt(input.to_string()));
-        }
+        let context = PermissionScopesContext::new(session_id.as_ref());
         let result: LuaValue =
             match run_callback(&self.lua, func.call_async((lua_input, context))).await {
                 Ok(v) => v,

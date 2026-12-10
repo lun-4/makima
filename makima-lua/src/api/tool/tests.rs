@@ -1,13 +1,16 @@
-use super::command::register_command_from_lua;
-use super::reply::{
-    LUA_FORMAT_MARKDOWN, LUA_FORMAT_PLAIN, OUTPUT_PREVIEW_HEAD_TAIL, coerce_tool_result,
-    extract_format,
-};
+use super::command::{CommandSpec, register_command_from_lua};
+use super::reply::{LUA_FORMAT_MARKDOWN, LUA_FORMAT_PLAIN, OUTPUT_PREVIEW_HEAD_TAIL};
 use super::*;
 use crate::api::util::command::CommandHandlerMap;
+use crate::api::util::lua_serde::from_lua;
 use crate::runtime::test_util::reply_from_lua;
 use makima_agent::tools::offload::PreviewShape;
 use test_case::test_case;
+
+const RESUMABLE_TYPE_ERR: &str = "resumable: invalid type";
+const IMAGE_MEDIA_TYPE_MISSING: &str = "image: missing field `media_type`";
+const IMAGE_DATA_MISSING: &str = "image: missing field `data`";
+const IMAGE_NOT_TABLE: &str = "image: invalid type: string, expected table";
 
 #[test_case(false; "request_disconnected")]
 #[test_case(true; "reply_disconnected")]
@@ -119,7 +122,10 @@ fn rejected_command_registration_releases_completion_capture(
             spec.set("handler", lua.create_function(|_, ()| Ok(())).unwrap())
                 .unwrap();
         }
-        register_command_from_lua(&lua, &spec, Arc::from("test"), Arc::default())
+        lua.unpack::<CommandSpec>(LuaValue::Table(spec))
+            .and_then(|spec| {
+                register_command_from_lua(&lua, spec, Arc::from("test"), Arc::default())
+            })
             .expect_err("invalid command spec");
     }
     collect_twice(&lua);
@@ -164,16 +170,16 @@ fn tool_name_validation(name: &str, expected: bool) {
 
 #[test_case(
         r#"{ llm_output = "c", image = { data = "aGVsbG8=" } }"#,
-        "missing 'media_type'" ; "missing_media_type")]
+        IMAGE_MEDIA_TYPE_MISSING ; "missing_media_type")]
 #[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png" } }"#,
-        "missing base64 'data'" ; "missing_data")]
+        IMAGE_DATA_MISSING ; "missing_data")]
 #[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png", data = "" } }"#,
         "'data' is empty" ; "empty_data")]
 #[test_case(
         r#"{ llm_output = "c", image = "nope" }"#,
-        "must be a table" ; "image_not_a_table")]
+        IMAGE_NOT_TABLE ; "image_not_a_table")]
 #[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/bmp", data = "aGVsbG8=" } }"#,
         "unsupported tool image media_type" ; "unsupported_media_type")]
@@ -251,7 +257,12 @@ fn register_tool_parses_resumable(value: Option<bool>, expected: bool) {
         spec.set("resumable", value).unwrap();
     }
     let pending = Arc::new(Mutex::new(Vec::new()));
-    register_tool_from_lua(&lua, &spec, Arc::clone(&pending)).unwrap();
+    register_tool_from_lua(
+        &lua,
+        lua.unpack(LuaValue::Table(spec)).unwrap(),
+        Arc::clone(&pending),
+    )
+    .unwrap();
     let tools = pending.lock().unwrap();
     assert_eq!(tools[0].resumable, expected);
     let tool = LuaTool {
@@ -278,11 +289,11 @@ fn register_tool_rejects_non_boolean_resumable(value: &str) {
     spec.set("resumable", lua.load(value).eval::<LuaValue>().unwrap())
         .unwrap();
     let pending = Arc::new(Mutex::new(Vec::new()));
-    let error = register_tool_from_lua(&lua, &spec, Arc::clone(&pending)).unwrap_err();
-    assert!(
-        matches!(&error, mlua::Error::RuntimeError(message) if message == RESUMABLE_PARSE_ERR),
-        "{error:#}"
-    );
+    let error = lua
+        .unpack::<ToolSpec>(LuaValue::Table(spec))
+        .and_then(|spec| register_tool_from_lua(&lua, spec, Arc::clone(&pending)))
+        .unwrap_err();
+    assert!(error.to_string().contains(RESUMABLE_TYPE_ERR), "{error:#}");
     assert!(pending.lock().unwrap().is_empty());
 }
 
@@ -387,20 +398,13 @@ fn permission_scope_none_when_unconfigured() {
 }
 
 #[test]
-fn coerce_string_returns_ok() {
-    let lua = Lua::new();
-    let val = LuaValue::String(lua.create_string("hello").unwrap());
-    assert_eq!(coerce_tool_result(&val), Ok("hello".to_string()));
-}
-
-#[test]
 fn coerce_table_with_is_error_true() {
     let lua = Lua::new();
     let t = lua.create_table().unwrap();
     t.set("llm_output", "boom").unwrap();
     t.set("is_error", true).unwrap();
     assert_eq!(
-        coerce_tool_result(&LuaValue::Table(t)),
+        reply_from_lua(&lua, &LuaValue::Table(t)).result,
         Err("boom".to_string())
     );
 }
@@ -409,31 +413,19 @@ fn coerce_table_with_is_error_true() {
 fn coerce_error_paths() {
     let lua = Lua::new();
     assert_eq!(
-        coerce_tool_result(&LuaValue::Nil),
+        reply_from_lua(&lua, &LuaValue::Nil).result,
         Err(TOOL_HANDLER_RETURN_ERR.to_string())
     );
-    assert_eq!(
-        coerce_tool_result(&LuaValue::Boolean(true)),
-        Err(TOOL_HANDLER_RETURN_ERR.to_string())
-    );
-    assert!(coerce_tool_result(&LuaValue::Table(lua.create_table().unwrap())).is_err());
+    let empty = LuaValue::Table(lua.create_table().unwrap());
+    assert!(reply_from_lua(&lua, &empty).result.is_err());
 }
 
-#[test_case(LUA_FORMAT_MARKDOWN, LuaOutputFormat::Markdown ; "markdown")]
-#[test_case(LUA_FORMAT_PLAIN,    LuaOutputFormat::Plain    ; "plain")]
-#[test_case("unknown",           LuaOutputFormat::Plain    ; "unknown_defaults_to_plain")]
-fn extract_format_known_values(value: &str, expected: LuaOutputFormat) {
-    let lua = Lua::new();
-    let t = lua.create_table().unwrap();
-    t.set("format", value).unwrap();
-    assert_eq!(extract_format(&t), expected);
-}
-
-#[test]
-fn extract_format_missing_defaults_to_plain() {
-    let lua = Lua::new();
-    let t = lua.create_table().unwrap();
-    assert_eq!(extract_format(&t), LuaOutputFormat::Plain);
+#[test_case(Some(LUA_FORMAT_MARKDOWN), LuaOutputFormat::Markdown ; "markdown")]
+#[test_case(Some(LUA_FORMAT_PLAIN),    LuaOutputFormat::Plain    ; "plain")]
+#[test_case(Some("unknown"),           LuaOutputFormat::Plain    ; "unknown_defaults_to_plain")]
+#[test_case(None,                      LuaOutputFormat::Plain    ; "missing_defaults_to_plain")]
+fn output_format_from_name(name: Option<&str>, expected: LuaOutputFormat) {
+    assert_eq!(LuaOutputFormat::from_name(name), expected);
 }
 
 #[test]
@@ -520,20 +512,14 @@ fn needs_compute_returns_callback_result() {
     assert!(!scopes.force_prompt);
 }
 
-fn timeout_spec(lua: &Lua, value: LuaValue) -> Table {
-    let t = lua.create_table().unwrap();
-    if !matches!(value, LuaValue::Nil) {
-        t.set("timeout", value).unwrap();
-    }
-    t
+fn timeout_ok(_lua: &Lua, value: LuaValue) -> Option<Duration> {
+    from_lua::<Option<ToolTimeout>>(value)
+        .unwrap()
+        .and_then(|ToolTimeout(timeout)| timeout)
 }
 
-fn timeout_ok(lua: &Lua, value: LuaValue) -> Option<Duration> {
-    parse_timeout(&timeout_spec(lua, value)).unwrap()
-}
-
-fn timeout_err(lua: &Lua, value: LuaValue) {
-    let err = parse_timeout(&timeout_spec(lua, value)).unwrap_err();
+fn timeout_err(_lua: &Lua, value: LuaValue) {
+    let err = from_lua::<ToolTimeout>(value).err().unwrap();
     assert!(err.to_string().contains(TIMEOUT_PARSE_ERR));
 }
 
