@@ -2,17 +2,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, Result as LuaResult, Value};
+use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::PluginRegistry;
 use crate::api::util::command::{ProviderUsageSnapshot, UiAction, ui_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::dispatch::call_isolated;
+use crate::api::util::lua_serde::from_lua_serde;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::TaskScope;
 
 const CALLBACK_SEAM: &str = "makima.usage.on_change";
+
+#[derive(Deserialize, Default)]
+struct FetchOpts {
+    #[serde(default)]
+    force: bool,
+}
+
+from_lua_serde!(FetchOpts);
 
 #[derive(Default)]
 pub(crate) struct UsageMirror {
@@ -92,12 +102,9 @@ fn get(lua: &Lua) -> LuaResult<Value> {
 async fn fetch(
     _lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Option<Table>,
+    opts: Option<FetchOpts>,
 ) -> LuaResult<Pair<Value>> {
-    let force = match opts {
-        Some(opts) => opts.get::<Option<bool>>("force")?.unwrap_or(false),
-        None => false,
-    };
+    let FetchOpts { force } = opts.unwrap_or_default();
     let snapshot = try_pair!(
         ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::UsageFetch {
             force,
@@ -163,6 +170,8 @@ mod tests {
     use serde_json::json;
 
     use makima_agent::cancel::CancelToken;
+
+    use mlua::Table;
 
     use super::*;
     use crate::api::util::command::{NO_UI_ERR, ProviderUsageLimit, ProviderUsageWindow};

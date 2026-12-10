@@ -198,15 +198,25 @@ end)
 case("match_compare_rejects_malformed_operands", function()
   local cases = {
     { 1, {}, "match.compare: left" },
-    { {}, {}, "left.ranking" },
-    { { ranking = {} }, {}, "left.ranking.quality_rank" },
-    { { ranking = { quality_rank = 1 } }, {}, "left.ranking.boundary_rank" },
+    { {}, {}, "left: missing field `ranking`" },
+    { { ranking = {} }, {}, "left: ranking: missing field `quality_rank`" },
+    { { ranking = { quality_rank = 1 } }, {}, "left: ranking: missing field `boundary_rank`" },
     {
-      { ranking = { quality_rank = 1, boundary_rank = 0, start_index = 0 } },
+      {
+        ranking = {
+          quality_rank = 1,
+          boundary_rank = 0,
+          start_index = 0,
+          gap_count = 0,
+          span_length = 0,
+          unmatched_suffix = 0,
+          fuzzy_score = 0,
+        },
+      },
       {},
-      "left.ranking.start_index",
+      "left: ranking.start_index",
     },
-    { { score = 1, indices = {} }, {}, "left.ranking" },
+    { { score = 1, indices = {} }, {}, "left: missing field `ranking`" },
   }
   for _, c in ipairs(cases) do
     local ok, err = pcall(makima.match.compare, c[1], c[2])

@@ -5,7 +5,7 @@ use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
     KILL_GRACE, LiveCtx,
 };
-use crate::api::autocmd;
+use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
@@ -431,8 +431,7 @@ pub(super) fn dispatch_host_autocmd(
     agent: Option<&AgentRef>,
 ) {
     let _scope = TaskScope::detached(lua);
-    let data = json_to_lua(lua, data).unwrap_or(LuaValue::Nil);
-    autocmd::dispatch(lua, event, None, data, agent);
+    autocmd::dispatch(lua, event, None, EventData::Host(data), agent);
 }
 
 pub(super) async fn run_callback<F: Future>(lua: &Lua, fut: F) -> F::Output {

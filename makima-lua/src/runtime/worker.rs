@@ -30,6 +30,7 @@ use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, HintWriter, StatusContentWriter, UiAction,
 };
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::into_lua_serde;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
 use crate::api::{completion, timer};
 use crate::bundle::Bundle;
@@ -43,6 +44,7 @@ use makima_agent::{AgentReactivator, WakeError};
 use makima_commands::CommandRegistry;
 use makima_domain::LockExt;
 use mlua::{Function, Lua, Value as LuaValue};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +57,14 @@ use std::time::{Duration, Instant};
 /// Lua dispatcher for more than a couple of frame intervals.
 const SPLASH_RENDER_DEADLINE: Duration = Duration::from_millis(100);
 const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
+
+/// The argument a tool buffer's click handler receives.
+#[derive(Serialize)]
+struct ClickPayload {
+    row: usize,
+}
+
+into_lua_serde!(ClickPayload);
 
 pub(crate) struct LuaThread {
     pub lanes: RequestLanes,
@@ -755,13 +765,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             };
                             let lua = rt.lua.clone();
                             let g = Rc::clone(&gate);
-                            let arg = match rt.lua.create_table() {
-                                Ok(t) => {
-                                    let _ = t.set("row", row);
-                                    LuaValue::Table(t)
-                                }
-                                Err(_) => LuaValue::Nil,
-                            };
+                            let arg = ClickPayload { row };
                             ex.spawn(async move {
                                 let slot = Some(g.acquire().await);
                                 let call = covered(

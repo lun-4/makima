@@ -218,7 +218,8 @@ const OPTION_DESC_ERR: &str = "option \"timeout_secs\": desc is required";
 
 const OPTION_NO_TYPE_ERR: &str = "option \"bare\": type is required when there is no default";
 
-const OPTION_SPEC_KEY_ERR: &str = "option \"timeout_secs\": unknown spec key \"mins\"";
+const OPTION_SPEC_KEY_ERR: &str =
+    "register_options: invalid spec: timeout_secs.mins: unknown field `mins`";
 
 const OPTION_DEFAULT_TYPE_ERR: &str =
     "option \"timeout_secs\": default 120 does not match type string";

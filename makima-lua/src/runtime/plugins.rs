@@ -36,6 +36,7 @@ use crate::api::util::command::{
     RetiredCommandHandlerMap, StatusContentWriter, UiAction,
 };
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::from_lua;
 use crate::api::util::picker::PickerCallbacks;
 use crate::api::util::setup::ConfigStore;
 use crate::api::{completion, create_makima_global};
@@ -1010,33 +1011,24 @@ impl LuaRuntime {
                     return Some(PermissionScopes::force_prompt(input.to_string()));
                 }
             };
-        let table = match result {
-            LuaValue::Table(t) => t,
+        if !result.is_table() {
             // Returning nil means "nothing to enforce": skip the gate
             // entirely (bash auto mode, blank command).
-            _ => return None,
-        };
-        let scopes_table: mlua::Table = table.get("scopes").ok()?;
-        let mut scopes = Vec::new();
-        for (_, s) in scopes_table.pairs::<usize, String>().flatten() {
-            scopes.push(s);
+            return None;
         }
-        let deny_scopes = match table.get::<Option<Vec<String>>>("deny_scopes") {
-            Ok(scopes) => scopes.unwrap_or_default(),
+        let scopes = match from_lua::<PermissionScopes>(result) {
+            Ok(scopes) => scopes,
             Err(error) => {
-                tracing::warn!(plugin, tool, %error, "invalid deny scopes");
+                tracing::warn!(plugin, tool, %error, "invalid permission scopes");
                 return Some(PermissionScopes::force_prompt(input.to_string()));
             }
         };
-        if scopes.is_empty() && deny_scopes.is_empty() {
+        if scopes.scopes.is_empty() && scopes.deny_scopes.is_empty() {
             return None;
         }
-        let force_prompt: bool = table.get("force_prompt").unwrap_or(false);
         Some(PermissionScopes {
-            scopes,
-            deny_scopes,
-            force_prompt,
             ignore_command_head_case: crate::api::env::uses_native_windows_shell(&self.lua, tool),
+            ..scopes
         })
     }
 

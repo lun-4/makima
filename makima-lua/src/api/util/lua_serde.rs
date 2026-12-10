@@ -78,6 +78,15 @@ pub(crate) fn table_expected(value: &Value, to: &str) -> mlua::Error {
     }
 }
 
+/// The text of an error without mlua's `runtime error: ` prefix, for callers
+/// that put their own context in front of a decode error.
+pub(crate) fn error_text(error: &mlua::Error) -> String {
+    match error {
+        mlua::Error::RuntimeError(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// `FromLua` through [`from_lua`] for serde types that hold only data.
 macro_rules! from_lua_serde {
     ($($ty:ty),+ $(,)?) => {$(
