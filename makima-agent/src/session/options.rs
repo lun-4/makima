@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use event_listener::{Event, EventListener};
 use makima_providers::ThinkingConfig;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(test)]
@@ -26,13 +27,14 @@ pub enum SessionOptionOwner {
     Plugin { plugin: Arc<str>, generation: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionOptionCategory {
     Model,
     Mode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOptionValue {
     pub value: Arc<str>,
     pub name: Arc<str>,

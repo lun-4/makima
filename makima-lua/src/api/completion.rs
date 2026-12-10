@@ -10,24 +10,30 @@
 //! `expand_references`), never touching `Lua` directly.
 
 use makima_domain::LockExt;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
+use makima_commands::{ArgumentValue, PositionalArgument};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
-use serde::Deserialize;
+use mlua::{FromLua, Function, Lua, MultiValue, Result as LuaResult, Value};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::{InUnloadOrder, PluginRegistry};
 use crate::api::util::command::{
     CommandArgumentItem, CommandCompletionCallbacks, CommandHandlerMap,
 };
-use crate::api::util::convert::{json_to_lua, lua_to_json};
+use crate::api::util::convert::lua_to_json;
+use crate::api::util::lua_serde::{from_lua_data, table_expected, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{
     CommandArgumentContext, CommandArgumentLifecycle, CommandArgumentLifecycleRequest,
 };
+const SOURCE_SPEC_TYPE: &str = "completion source spec";
+const GET_ITEMS_KEY: &str = "get_items";
 const TRAILING_PUNCTUATION: &[char] = &[
     ',', '.', '!', '?', ')', ']', '}', '"', '\'', '\u{ff0c}', '\u{ff0e}', '\u{3002}', '\u{ff01}',
     '\u{ff1f}', '\u{ff09}', '\u{ff3d}', '\u{ff5d}', '\u{ff02}', '\u{ff07}',
@@ -100,6 +106,28 @@ pub(crate) type CompletionStore = PrefixFns<Sources>;
 pub(crate) type ExpanderStore = PrefixFns<Expanders>;
 pub(crate) type PendingPrefixFns = Arc<Mutex<HashMap<String, Function>>>;
 
+/// `register_completion_source` spec: `{ get_items = function(ctx) }`.
+struct CompletionSourceSpec {
+    get_items: Function,
+}
+
+impl FromLua for CompletionSourceSpec {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(spec) = &value else {
+            return Err(table_expected(&value, SOURCE_SPEC_TYPE));
+        };
+        Ok(Self {
+            get_items: spec.get(GET_ITEMS_KEY)?,
+        })
+    }
+}
+
+/// What an expander receives for one `@prefix:value` token.
+#[derive(Serialize)]
+struct ExpanderRef<'a> {
+    value: &'a str,
+}
+
 fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
     if lua.app_data_ref::<T>().is_none() {
         lua.set_app_data(T::default());
@@ -127,14 +155,14 @@ fn register_completion_source(
     #[ctx] plugin: Arc<str>,
     #[ctx] pending: PendingPrefixFns,
     prefix: String,
-    spec: Table,
+    spec: CompletionSourceSpec,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {
-        let get_items: Function = spec.get("get_items")?;
+        let get_items = spec.get_items;
         let mut store = lua
             .app_data_mut::<CompletionStore>()
             .ok_or_else(|| mlua::Error::runtime("completion store not available"))?;
@@ -523,11 +551,13 @@ pub(crate) async fn expand_references(lua: &Lua, text: &str) -> Result<String, S
             .cloned();
         match f {
             Some(f) => {
-                let ctx = lua
-                    .create_table()
-                    .map_err(|e| format!("expander ctx failed: {e}"))?;
-                ctx.set("value", tok.value.as_str())
-                    .map_err(|e| format!("expander ctx failed: {e}"))?;
+                let ctx = to_lua(
+                    lua,
+                    &ExpanderRef {
+                        value: tok.value.as_str(),
+                    },
+                )
+                .map_err(|e| format!("expander ctx failed: {e}"))?;
                 let mv: MultiValue = f.call_async(ctx).await.map_err(|e| {
                     format!("expander for '@{}:{}' failed: {e}", tok.prefix, tok.value)
                 })?;
@@ -608,54 +638,95 @@ pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> 
     out
 }
 
-fn command_argument_ctx(
-    lua: &Lua,
-    context: &CommandArgumentContext,
-    schema: Option<&[makima_commands::PositionalArgument]>,
-) -> LuaResult<Table> {
-    let ctx = lua.create_table()?;
-    ctx.set("command", context.command.as_ref())?;
-    ctx.set("args", context.args.as_str())?;
-    ctx.set("arg", context.arg.as_str())?;
-    ctx.set("index", context.index)?;
-    ctx.set("mode", context.mode.as_str())?;
-    ctx.set("session", context.session)?;
-    ctx.set("generation", context.generation)?;
-    if let Some(name) = &context.argument_name {
-        ctx.set("argument", name.as_ref())?;
-    }
-    if let Some(kind) = &context.argument_kind {
-        ctx.set("type", kind.as_str())?;
-    }
-    let values = lua.create_table()?;
-    let value = |value: &makima_commands::ArgumentValue| -> LuaResult<Value> {
-        Ok(match value {
-            makima_commands::ArgumentValue::String(value)
-            | makima_commands::ArgumentValue::Enum(value) => {
-                Value::String(lua.create_string(value.as_ref())?)
+/// A typed argument value as Lua sees it.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ArgumentScalar<'a> {
+    Text(Cow<'a, str>),
+    Integer(i64),
+}
+
+impl<'a> From<&'a ArgumentValue> for ArgumentScalar<'a> {
+    fn from(value: &'a ArgumentValue) -> Self {
+        match value {
+            ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
+                Self::Text(Cow::Borrowed(value))
             }
-            makima_commands::ArgumentValue::Integer(value) => Value::Integer(*value),
-            makima_commands::ArgumentValue::File(value)
-            | makima_commands::ArgumentValue::Directory(value) => {
-                Value::String(lua.create_string(value.to_string_lossy().as_ref())?)
-            }
-        })
-    };
-    if schema.is_some() {
-        for argument in context.preceding_arguments.iter() {
-            if argument.variadic {
-                let sequence = lua.create_table()?;
-                for (index, item) in argument.values.iter().enumerate() {
-                    sequence.set(index + 1, value(item)?)?;
-                }
-                values.set(argument.name.as_ref(), sequence)?;
-            } else if let Some(item) = argument.values.first() {
-                values.set(argument.name.as_ref(), value(item)?)?;
+            ArgumentValue::Integer(value) => Self::Integer(*value),
+            ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
+                Self::Text(value.to_string_lossy())
             }
         }
     }
-    ctx.set("values", values)?;
-    Ok(ctx)
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ArgumentValues<'a> {
+    One(ArgumentScalar<'a>),
+    Many(Vec<ArgumentScalar<'a>>),
+}
+
+/// The `ctx` a command argument completion or lifecycle hook receives.
+#[derive(Serialize)]
+struct CommandArgumentCtx<'a> {
+    command: &'a str,
+    args: &'a str,
+    arg: &'a str,
+    index: usize,
+    mode: &'a str,
+    session: u64,
+    generation: u64,
+    argument: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    values: BTreeMap<&'a str, ArgumentValues<'a>>,
+}
+
+fn command_argument_ctx<'a>(
+    context: &'a CommandArgumentContext,
+    schema: Option<&[PositionalArgument]>,
+) -> CommandArgumentCtx<'a> {
+    let values = schema
+        .is_some()
+        .then(|| {
+            context.preceding_arguments.iter().filter_map(|argument| {
+                let values = if argument.variadic {
+                    ArgumentValues::Many(argument.values.iter().map(ArgumentScalar::from).collect())
+                } else {
+                    ArgumentValues::One(argument.values.first()?.into())
+                };
+                Some((argument.name.as_ref(), values))
+            })
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+    CommandArgumentCtx {
+        command: &context.command,
+        args: &context.args,
+        arg: &context.arg,
+        index: context.index,
+        mode: &context.mode,
+        session: context.session,
+        generation: context.generation,
+        argument: context.argument_name.as_deref(),
+        kind: context.argument_kind.as_deref(),
+        values,
+    }
+}
+
+/// One entry a command argument completion returns. Malformed entries are
+/// skipped rather than failing the whole list.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ArgumentItemEntry {
+    Item {
+        label: String,
+        insertion: String,
+        description: Option<String>,
+    },
+    Malformed(IgnoredAny),
 }
 
 pub(crate) async fn collect_command_argument_items(
@@ -688,50 +759,36 @@ pub(crate) async fn collect_command_argument_items(
     let Some(value) = value else {
         return Vec::new();
     };
-    let result = match value {
-        Value::Table(items) => Ok(items),
-        Value::Function(function) => match command_argument_ctx(lua, context, schema.as_deref()) {
-            Ok(ctx) => function
-                .call_async::<Value>(ctx)
-                .await
-                .and_then(|value| match value {
-                    Value::Table(items) => Ok(items),
-                    _ => Err(mlua::Error::runtime(
-                        "argument completion must return a table",
-                    )),
-                }),
-            Err(error) => Err(error),
-        },
-        _ => Err(mlua::Error::runtime(
-            "argument completion must be a table or function",
-        )),
-    };
-    let items = match result {
+    let items = match value {
+        Value::Function(function) => {
+            match to_lua(lua, &command_argument_ctx(context, schema.as_deref())) {
+                Ok(ctx) => function.call_async::<Value>(ctx).await,
+                Err(error) => Err(error),
+            }
+        }
+        items => Ok(items),
+    }
+    .and_then(from_lua_data::<Vec<ArgumentItemEntry>>);
+    let items = match items {
         Ok(items) => items,
         Err(error) => {
             tracing::warn!(plugin = %context.plugin, command = %context.command, error = %error, "command completion get_items failed");
             return Vec::new();
         }
     };
-    let Ok(json) = lua_to_json(lua, &Value::Table(items)) else {
-        return Vec::new();
-    };
-    let Ok(raw) = serde_json::from_value::<Vec<serde_json::Value>>(json) else {
-        return Vec::new();
-    };
-    raw.into_iter()
-        .filter_map(|item| {
-            let label = item.get("label")?.as_str()?.to_owned();
-            let insertion = item.get("insertion")?.as_str()?.to_owned();
-            let description = item
-                .get("description")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned);
-            Some(CommandArgumentItem {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            ArgumentItemEntry::Item {
                 label,
                 insertion,
                 description,
-            })
+            } => Some(CommandArgumentItem {
+                label,
+                insertion,
+                description,
+            }),
+            ArgumentItemEntry::Malformed(_) => None,
         })
         .collect()
 }
@@ -777,13 +834,15 @@ pub(crate) async fn run_command_argument_lifecycle(
         })
     };
     let Some(function) = function else { return };
-    let ctx = match command_argument_ctx(
+    let ctx = match to_lua(
         lua,
-        &request.context,
-        request
-            .callbacks
-            .as_deref()
-            .and_then(|callbacks| callbacks.argument_schema.as_deref()),
+        &command_argument_ctx(
+            &request.context,
+            request
+                .callbacks
+                .as_deref()
+                .and_then(|callbacks| callbacks.argument_schema.as_deref()),
+        ),
     ) {
         Ok(ctx) => ctx,
         Err(error) => {
@@ -792,10 +851,7 @@ pub(crate) async fn run_command_argument_lifecycle(
         }
     };
     let result = if let Some(item) = &request.item {
-        let item = match serde_json::to_value(item)
-            .map_err(mlua::Error::external)
-            .and_then(|value| json_to_lua(lua, &value))
-        {
+        let item = match to_lua(lua, item) {
             Ok(item) => item,
             Err(error) => {
                 tracing::warn!(plugin = %request.context.plugin, command = %request.context.command, hook = ?request.event, error = %error, "command completion hook item failed");
@@ -819,7 +875,8 @@ pub(crate) fn install(lua: &Lua) {
 
 #[cfg(test)]
 mod tests {
-    use makima_commands::{ArgumentKind, CommandArguments, PositionalArgument};
+    use makima_commands::{ArgumentKind, CommandArguments};
+    use mlua::Table;
 
     use super::*;
     use crate::api::util::pair::Pair;
@@ -871,8 +928,8 @@ mod tests {
             preceding_arguments: preceding_values,
         };
 
-        let ctx = command_argument_ctx(&lua, &context, Some(&schema)).unwrap();
-        let values: Table = ctx.get("values").unwrap();
+        let ctx = to_lua(&lua, &command_argument_ctx(&context, Some(&schema))).unwrap();
+        let values: Table = ctx.as_table().unwrap().get("values").unwrap();
         assert_eq!(values.get::<Value>("count").unwrap(), Value::Nil);
         assert_eq!(values.get::<String>("source").unwrap(), "source.txt");
         let paths: Table = values.get("paths").unwrap();

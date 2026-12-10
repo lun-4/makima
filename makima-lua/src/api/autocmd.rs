@@ -6,13 +6,21 @@ use std::sync::{Arc, Mutex, Weak};
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::{AgentId, AgentManagerHandle, AgentRef};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, Result as LuaResult, Table, UserData, UserDataRef, Value};
+use mlua::{
+    AnyUserData, FromLua, Function, IntoLua, Lua, Result as LuaResult, UserData, UserDataRef, Value,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use crate::agent_autocmd::AGENT_CLOSED_EVENT;
 use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, lookup_agent};
 use crate::api::registry::PluginRegistry;
+use crate::api::util::convert::json_to_lua;
 use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+use crate::api::util::lua_serde::{
+    OneOrMany, error_text, from_lua, from_lua_data, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{self, TrustedTarget};
 use crate::runtime::{enqueue_callback, event_depth};
@@ -20,6 +28,12 @@ use crate::runtime::{enqueue_callback, event_depth};
 static NEXT_AUTOCMD_ID: AtomicU64 = AtomicU64::new(1);
 
 const WILDCARD_PATTERN: &str = "*";
+const CREATE_OPTS_TYPE: &str = "autocmd options";
+const EXEC_OPTS_TYPE: &str = "exec_autocmds options";
+const CALLBACK_KEY: &str = "callback";
+const AGENT_KEY: &str = "agent";
+const PATTERN_KEY: &str = "pattern";
+const DATA_KEY: &str = "data";
 const CALLBACK_WRAPPER: &str = r#"
 local callback, ev, keep = ...
 return function(ctx)
@@ -218,7 +232,7 @@ pub(crate) fn dispatch(
     lua: &Lua,
     event: &str,
     pattern: Option<&str>,
-    data: Value,
+    data: EventData<'_>,
     agent: Option<&AgentRef>,
 ) {
     let snapshot = {
@@ -280,11 +294,89 @@ fn event_target(lua: &Lua, agent: &AgentRef) -> Option<TrustedTarget> {
     })
 }
 
+/// An event's `ev.data`: a host event's JSON document, or whatever Lua value
+/// a plugin passed to `exec_autocmds`.
+pub(crate) enum EventData<'a> {
+    Host(&'a JsonValue),
+    Plugin(Value),
+}
+
+/// The ids every agent event adds to its `data`; `None` clears the key.
+#[derive(Serialize)]
+struct AgentEventIds {
+    agent_id: String,
+    parent_id: Option<String>,
+    session_id: Option<String>,
+}
+
+impl EventData<'_> {
+    fn into_lua_for(
+        self,
+        lua: &Lua,
+        agent: Option<&AgentRef>,
+        target: Option<&TrustedTarget>,
+    ) -> LuaResult<Value> {
+        let json = match self {
+            Self::Plugin(value) => return Ok(value),
+            Self::Host(json) => json,
+        };
+        let Some(agent) = agent else {
+            return json_to_lua(lua, json);
+        };
+        let JsonValue::Object(fields) = json else {
+            return json_to_lua(lua, json);
+        };
+        let ids = AgentEventIds {
+            agent_id: agent.id().to_string(),
+            parent_id: agent
+                .snapshot()
+                .ok()
+                .and_then(|node| node.parent_id)
+                .map(|id| id.to_string()),
+            session_id: target
+                .and_then(|target| target.template.session_id.as_ref())
+                .map(ToString::to_string),
+        };
+        let mut fields = fields.clone();
+        if let JsonValue::Object(ids) = serde_json::to_value(ids).map_err(mlua::Error::external)? {
+            fields.extend(ids);
+        }
+        json_to_lua(lua, &JsonValue::Object(fields))
+    }
+}
+
+#[derive(Serialize)]
+struct AutocmdEventFields<'a> {
+    id: u64,
+    event: &'a str,
+    #[serde(rename = "match")]
+    pattern: Option<&'a str>,
+}
+
+/// The `ev` a callback receives: `{ id, event, match, data, agent }`. `data`
+/// is any Lua value and `agent` a handle, so both are set by hand.
+struct AutocmdEvent<'a> {
+    fields: AutocmdEventFields<'a>,
+    data: Value,
+    agent: Option<AnyUserData>,
+}
+
+impl IntoLua for AutocmdEvent<'_> {
+    fn into_lua(self, lua: &Lua) -> LuaResult<Value> {
+        let value = to_lua(lua, &self.fields)?;
+        if let Value::Table(ev) = &value {
+            ev.set(DATA_KEY, self.data)?;
+            ev.set(AGENT_KEY, self.agent)?;
+        }
+        Ok(value)
+    }
+}
+
 fn dispatch_snapshot(
     lua: &Lua,
     event: &str,
     pattern: Option<&str>,
-    data: Value,
+    data: EventData<'_>,
     agent: Option<&AgentRef>,
     snapshot: Vec<AutocmdEntry>,
 ) -> LuaResult<()> {
@@ -300,37 +392,23 @@ fn dispatch_snapshot(
     }
     let target = agent.and_then(|agent| event_target(lua, agent));
     let handle = match agent {
-        Some(agent) => match lookup_agent(agent.manager(), agent.id(), lua) {
-            Ok(handle) => Value::UserData(lua.create_userdata(handle)?),
-            Err(_) => Value::Nil,
-        },
-        None => Value::Nil,
+        Some(agent) => lookup_agent(agent.manager(), agent.id(), lua)
+            .ok()
+            .map(|handle| lua.create_userdata(handle))
+            .transpose()?,
+        None => None,
     };
-    if let (Some(agent), Value::Table(data)) = (agent, &data) {
-        data.set("agent_id", agent.id().to_string())?;
-        data.set(
-            "parent_id",
-            agent
-                .snapshot()
-                .ok()
-                .and_then(|node| node.parent_id)
-                .map(|id| id.to_string()),
-        )?;
-        data.set(
-            "session_id",
-            target
-                .as_ref()
-                .and_then(|target| target.template.session_id.as_ref())
-                .map(ToString::to_string),
-        )?;
-    }
+    let data = data.into_lua_for(lua, agent, target.as_ref())?;
     for entry in snapshot {
-        let ev = lua.create_table()?;
-        ev.set("id", entry.id)?;
-        ev.set("event", event)?;
-        ev.set("match", pattern)?;
-        ev.set("data", data.clone())?;
-        ev.set("agent", handle.clone())?;
+        let ev = AutocmdEvent {
+            fields: AutocmdEventFields {
+                id: entry.id,
+                event,
+                pattern,
+            },
+            data: data.clone(),
+            agent: handle.clone(),
+        };
         let keep = RevocationKeepalive {
             _revocation: entry.revocation,
         };
@@ -343,13 +421,62 @@ fn dispatch_snapshot(
     Ok(())
 }
 
-fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
-    match value {
-        Value::String(s) => Ok(vec![s.to_str()?.to_owned()]),
-        Value::Table(t) => t.sequence_values::<String>().collect(),
-        _ => Err(mlua::Error::runtime(format!(
-            "{what} must be a string or string[]"
-        ))),
+fn event_names(value: Value) -> LuaResult<Vec<String>> {
+    from_lua::<OneOrMany<String>>(value).map(|OneOrMany(names)| names)
+}
+
+#[derive(Deserialize)]
+struct AutocmdFields {
+    #[serde(default)]
+    once: bool,
+    pattern: Option<OneOrMany<String>>,
+}
+
+/// `create_autocmd` options; `callback` and `agent` are read by hand.
+struct AutocmdOpts {
+    callback: Function,
+    agent: Option<UserDataRef<LuaAgent>>,
+    once: bool,
+    patterns: Option<Vec<String>>,
+}
+
+impl FromLua for AutocmdOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(opts) = &value else {
+            return Err(table_expected(&value, CREATE_OPTS_TYPE));
+        };
+        let callback = opts.get(CALLBACK_KEY)?;
+        let agent = opts.get(AGENT_KEY)?;
+        let fields: AutocmdFields = from_lua_data(value)?;
+        Ok(Self {
+            callback,
+            agent,
+            once: fields.once,
+            patterns: fields.pattern.map(|OneOrMany(patterns)| patterns),
+        })
+    }
+}
+
+/// `exec_autocmds` options. `data` is any Lua value and is passed on as is,
+/// so neither key goes through a whole-table decode.
+#[derive(Default)]
+struct ExecOpts {
+    pattern: Option<String>,
+    data: Value,
+}
+
+impl FromLua for ExecOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(opts) = &value else {
+            return Err(table_expected(&value, EXEC_OPTS_TYPE));
+        };
+        let pattern = from_lua(opts.get(PATTERN_KEY)?).map_err(|error| {
+            mlua::Error::runtime(format!("{PATTERN_KEY}: {}", error_text(&error)))
+        })?;
+        Ok(Self {
+            pattern,
+            data: opts.get(DATA_KEY)?,
+        })
     }
 }
 
@@ -415,27 +542,20 @@ fn create_autocmd(
     #[ctx] pending: PendingAutocmdStore,
     #[ctx] plugin: Arc<str>,
     event: Value,
-    opts: Table,
+    opts: AutocmdOpts,
 ) -> LuaResult<Pair<u64>> {
     if crate::runtime::in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let events = parse_string_or_seq(event, "event")?;
-    let patterns = match opts.get::<Value>("pattern")? {
-        Value::Nil => None,
-        v => Some(parse_string_or_seq(v, "pattern")?),
-    };
-    let agent = opts
-        .get::<Option<UserDataRef<LuaAgent>>>("agent")?
-        .map(|agent| agent.listen(lua));
+    let events = event_names(event)?;
     let entry = AutocmdEntry::new(
         next_autocmd_id(),
-        opts.get("callback")?,
+        opts.callback,
         Arc::clone(&plugin),
-        opts.get::<Option<bool>>("once")?.unwrap_or(false),
-        patterns,
-        agent,
+        opts.once,
+        opts.patterns,
+        opts.agent.map(|agent| agent.listen(lua)),
     );
     let id = entry.id;
     let register = |store: &mut AutocmdStore| {
@@ -496,20 +616,10 @@ fn exec_autocmds(
     #[ctx] pending: PendingAutocmdStore,
     #[ctx] plugin: Arc<str>,
     event: Value,
-    opts: Option<Table>,
+    opts: Option<ExecOpts>,
 ) -> LuaResult<()> {
-    let events = parse_string_or_seq(event, "event")?;
-    let (pattern, data) = match opts {
-        Some(opts) => {
-            let pattern = match opts.get::<Value>("pattern")? {
-                Value::Nil => None,
-                Value::String(s) => Some(s.to_str()?.to_owned()),
-                _ => return Err(mlua::Error::runtime("pattern must be a string")),
-            };
-            (pattern, opts.get::<Value>("data")?)
-        }
-        None => (None, Value::Nil),
-    };
+    let events = event_names(event)?;
+    let ExecOpts { pattern, data } = opts.unwrap_or_default();
     for event in events {
         if crate::runtime::loading_plugin_is(lua, &plugin) {
             let snapshot = {
@@ -520,12 +630,18 @@ fn exec_autocmds(
                 lua,
                 &event,
                 pattern.as_deref(),
-                data.clone(),
+                EventData::Plugin(data.clone()),
                 None,
                 snapshot,
             )?;
         } else {
-            dispatch(lua, &event, pattern.as_deref(), data.clone(), None);
+            dispatch(
+                lua,
+                &event,
+                pattern.as_deref(),
+                EventData::Plugin(data.clone()),
+                None,
+            );
         }
     }
     Ok(())

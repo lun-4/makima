@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use makima_agent::tools::HookStage;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, MultiValue, Result as LuaResult, Value};
+use serde::Serialize;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::PluginRegistry;
 use crate::api::util::dispatch::{DepthGuard, call_swallowing};
+use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 
 /// Slot names the host fires itself. A plugin declaring one would shadow a
@@ -479,35 +481,44 @@ fn set_slot(
     Ok((Some(true), None))
 }
 
+#[derive(Serialize)]
+struct SlotInfo<'a> {
+    owner: Option<&'a str>,
+    declared: bool,
+    fillers: Vec<&'a str>,
+}
+
 /// List all known slots and their current state. Useful for debugging
 /// which plugins own or wrap each slot.
 ///
 /// @return table<string, { owner: string?, has_default: boolean, layers: { plugin: string }[] }>
 #[lua_fn]
-fn get_slots(lua: &Lua) -> LuaResult<Table> {
-    let out = lua.create_table()?;
+fn get_slots(lua: &Lua) -> LuaResult<Value> {
     let pending = lua.app_data_ref::<PendingSlotStore>();
     let store_guard = lua.app_data_ref::<SlotStore>();
     let pending_guard = pending.as_ref().map(|p| p.lock_unpoisoned());
-    let slots_map: &HashMap<String, SlotEntry> = if let Some(p) = pending_guard.as_ref() {
-        &p.slots
-    } else if let Some(s) = store_guard.as_ref() {
-        &s.slots
+    let slots_map: Option<&HashMap<String, SlotEntry>> = if let Some(p) = pending_guard.as_ref() {
+        Some(&p.slots)
     } else {
-        return Ok(out);
+        store_guard.as_ref().map(|s| &s.slots)
     };
-    for (name, entry) in slots_map {
-        let info = lua.create_table()?;
-        info.set("owner", entry.owner.as_deref())?;
-        info.set("declared", entry.default.is_some())?;
-        let fillers = lua.create_table()?;
-        for layer in &entry.layers {
-            fillers.push(layer.plugin.as_ref())?;
-        }
-        info.set("fillers", fillers)?;
-        out.set(name.as_str(), info)?;
-    }
-    Ok(out)
+    let slots: HashMap<&str, SlotInfo<'_>> = slots_map
+        .into_iter()
+        .flatten()
+        .map(|(name, entry)| {
+            let info = SlotInfo {
+                owner: entry.owner.as_deref(),
+                declared: entry.default.is_some(),
+                fillers: entry
+                    .layers
+                    .iter()
+                    .map(|layer| layer.plugin.as_ref())
+                    .collect(),
+            };
+            (name.as_str(), info)
+        })
+        .collect();
+    to_lua(lua, &slots)
 }
 
 lua_table! {

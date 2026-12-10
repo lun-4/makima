@@ -5,11 +5,10 @@ use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
     KILL_GRACE, LiveCtx,
 };
-use crate::api::autocmd;
+use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
-use crate::api::util::convert::json_to_lua;
 use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
@@ -19,7 +18,7 @@ use makima_commands::{ArgumentValue, CommandInvocation};
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::checkpoint::CheckpointPublication;
-use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
+use mlua::{Function, Lua, RegistryKey};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -429,8 +428,7 @@ pub(super) fn dispatch_host_autocmd(
     agent: Option<&AgentRef>,
 ) {
     let _scope = TaskScope::detached(lua);
-    let data = json_to_lua(lua, data).unwrap_or(LuaValue::Nil);
-    autocmd::dispatch(lua, event, None, data, agent);
+    autocmd::dispatch(lua, event, None, EventData::Host(data), agent);
 }
 
 pub(super) async fn run_callback<F: Future>(lua: &Lua, fut: F) -> F::Output {
