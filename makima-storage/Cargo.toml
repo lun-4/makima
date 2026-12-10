@@ -3,9 +3,6 @@ name = "makima-storage"
 version.workspace = true
 edition.workspace = true
 
-[features]
-test-util = []
-
 [dependencies]
 imbl = { workspace = true }
 event-listener = { workspace = true }

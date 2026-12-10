@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use futures_lite::future;
 use futures_lite::io::AsyncReadExt;
-#[cfg(unix)]
-use isahc::config::Dialer;
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::error::ErrorKind;
+#[cfg(unix)]
+use isahc::net::Dialer;
 use isahc::{AsyncBody, HttpClient, Request};
 use makima_lua_macro::{lua_class, lua_fn};
 use mlua::{

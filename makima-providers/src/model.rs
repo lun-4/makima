@@ -376,7 +376,7 @@ impl Model {
     /// A model that supports thinking, vision, fast mode and tool examples,
     /// for tests that need one without a registry. Production code resolves
     /// through `ProviderRegistry`.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn from_spec(spec: &str) -> Result<Self, ModelError> {
         let (provider, model_id) = Self::parse_spec(spec)?;
         Ok(Self::from_info(

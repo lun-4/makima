@@ -232,11 +232,13 @@ fn compaction_strategy_contract_and_handles() {
             request_with_command_diagnostics(&fixture.requests, &command, "first turn").await;
         request
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         let busy = request_with_command_diagnostics(&fixture.requests, &command, "busy turn").await;
         assert!(busy.mentions(ONCE_CHECKPOINT) && busy.mentions(BUSY_PROMPT));
-        busy.reply.send(common::canned_reply(SECOND_REPLY)).unwrap();
+        busy.reply
+            .send(support::canned_reply(SECOND_REPLY))
+            .unwrap();
         let continued =
             request_with_command_diagnostics(&fixture.requests, &command, "continued turn").await;
         assert!(continued.mentions(ONCE_CHECKPOINT));
@@ -244,7 +246,7 @@ fn compaction_strategy_contract_and_handles() {
         assert!(!continued.mentions(BUSY_PROMPT));
         continued
             .reply
-            .send(common::canned_reply(THIRD_REPLY))
+            .send(support::canned_reply(THIRD_REPLY))
             .unwrap();
         let held = request_with_command_diagnostics(&fixture.requests, &command, "held turn").await;
         assert!(held.mentions(HELD_PROMPT));
@@ -334,7 +336,7 @@ fn missing_strategy_warns_once_and_fails_compaction() {
         let request =
             request_with_command_diagnostics(&fixture.requests, &command, "overflowing turn").await;
         assert!(request.mentions(OVERFLOW_PROMPT));
-        let mut reply = common::canned_reply(FIRST_REPLY);
+        let mut reply = support::canned_reply(FIRST_REPLY);
         reply.usage = MEASURED_OVER_THRESHOLD;
         request.reply.send(reply).unwrap();
         command_result(&fixture, &command).await;
@@ -420,7 +422,7 @@ fn invalidated_compaction_ctx_calls_raise_cancelled() {
         request_with_command_diagnostics(&fixture.requests, &command, "first turn")
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         let helper = request_with_command_diagnostics(&fixture.requests, &command, "helper").await;
         assert!(helper.mentions(HELPER_PROMPT));
@@ -485,7 +487,7 @@ fn compaction_ctx_kept_past_completion_raises_cancelled() {
         request_with_command_diagnostics(&fixture.requests, &command, "first turn")
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         command_result(&fixture, &command).await;
         shutdown_manager(&fixture.manager).await;
@@ -574,7 +576,7 @@ fn deferred_compaction_keeps_final_answer_and_runs_before_next_input() {
         });
         let command = run_command(&fixture._host.command_registry(), "/pr_deferred", 0, None);
         let first = request_with_command_diagnostics(&fixture.requests, &command, "first").await;
-        let mut reply = common::canned_reply(FIRST_REPLY);
+        let mut reply = support::canned_reply(FIRST_REPLY);
         reply.usage = MEASURED_OVER_THRESHOLD;
         first.reply.send(reply).unwrap();
 
@@ -584,7 +586,9 @@ fn deferred_compaction_keeps_final_answer_and_runs_before_next_input() {
             [DEFERRED_CHECKPOINT, POST_COMPACTION, NEXT_PROMPT]
         );
         assert_request_inputs(&captured.try_recv().unwrap(), &next);
-        next.reply.send(common::canned_reply(SECOND_REPLY)).unwrap();
+        next.reply
+            .send(support::canned_reply(SECOND_REPLY))
+            .unwrap();
 
         let last = request_with_command_diagnostics(&fixture.requests, &command, "last").await;
         assert_eq!(
@@ -592,7 +596,7 @@ fn deferred_compaction_keeps_final_answer_and_runs_before_next_input() {
             [DEFERRED_CHECKPOINT, POST_COMPACTION, LAST_PROMPT]
         );
         assert_request_inputs(&captured.try_recv().unwrap(), &last);
-        last.reply.send(common::canned_reply(THIRD_REPLY)).unwrap();
+        last.reply.send(support::canned_reply(THIRD_REPLY)).unwrap();
         command_result(&fixture, &command).await;
         let settled: Vec<_> = events
             .try_iter()
@@ -632,7 +636,7 @@ fn compaction_wait_lends_managed_permit() {
             .request()
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -881,7 +885,7 @@ fn split_cache_requests(requests: Vec<(String, Value)>) -> (Value, Vec<Value>) {
 }
 
 fn request_tool_names(request: &Value) -> Vec<String> {
-    let mut names = common::tool_names(&request["tools"]);
+    let mut names = support::tool_names(&request["tools"]);
     names.sort();
     names
 }
@@ -1033,7 +1037,7 @@ const SUMMARY_TEXT: &str = "the bundled summary";
 const MISSING_TOOL: &str = "pr_missing_tool";
 
 fn thinking_reply(text: &str, usage: TokenUsage) -> StreamResponse {
-    let mut reply = common::canned_reply(text);
+    let mut reply = support::canned_reply(text);
     reply.message.content.insert(
         0,
         ContentBlock::Thinking {
@@ -1182,11 +1186,11 @@ fn bundled_summary_compacts_under_saturated_limits(path: SummaryPath, limit: Sat
                 assert_summary_request(&retry, &rounds[2..]);
                 retry
                     .reply
-                    .send(common::canned_reply(SUMMARY_TEXT))
+                    .send(support::canned_reply(SUMMARY_TEXT))
                     .unwrap();
             }
             SummaryPath::InTurn => {
-                let mut call = common::canned_tool_use(MISSING_TOOL, json!({}));
+                let mut call = support::canned_tool_use(MISSING_TOOL, json!({}));
                 call.usage = MEASURED_OVER_THRESHOLD;
                 first.reply.send(call).unwrap();
                 let summary = fixture.request().await;
@@ -1201,7 +1205,7 @@ fn bundled_summary_compacts_under_saturated_limits(path: SummaryPath, limit: Sat
                 );
                 summary
                     .reply
-                    .send(common::canned_reply(SUMMARY_TEXT))
+                    .send(support::canned_reply(SUMMARY_TEXT))
                     .unwrap();
                 let continued = fixture.request().await;
                 let continued_texts = texts(&continued);
@@ -1210,7 +1214,7 @@ fn bundled_summary_compacts_under_saturated_limits(path: SummaryPath, limit: Sat
                 assert!(continued_texts[2].ends_with(POST_COMPACTION));
                 continued
                     .reply
-                    .send(common::canned_reply(FINAL_REPLY))
+                    .send(support::canned_reply(FINAL_REPLY))
                     .unwrap();
             }
         }
@@ -1282,7 +1286,7 @@ fn bundled_auto_falls_back_to_summary_after_instruct_aborts() {
                 })
                 .count();
             assert_eq!(rejections, attempt);
-            let mut call = common::canned_tool_use(FORK_TOOL_NAME, json!({}));
+            let mut call = support::canned_tool_use(FORK_TOOL_NAME, json!({}));
             call.usage = usage(FORK_INPUT);
             fork.reply.send(call).unwrap();
         }
@@ -1294,7 +1298,7 @@ fn bundled_auto_falls_back_to_summary_after_instruct_aborts() {
             summary.messages.last()
         );
         assert_eq!(summary.tools, json!([]));
-        let mut reply = common::canned_reply(SUMMARY_TEXT);
+        let mut reply = support::canned_reply(SUMMARY_TEXT);
         reply.usage = usage(SUMMARY_INPUT);
         summary.reply.send(reply).unwrap();
         fixture.finish().await;
@@ -1347,7 +1351,7 @@ fn auto_cancel_never_starts_summary() {
         request_with_command_diagnostics(&fixture.requests, &start, "first turn")
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("start", start.recv_async()).await.unwrap(),
@@ -1396,10 +1400,10 @@ fn bundled_instruct_fork_over_threshold_reaches_provider_without_nested_compacti
         assert!(fork_texts[0].starts_with(SEED));
         assert_eq!(fork_texts[1], FIRST_REPLY);
         assert!(fork_texts[2].starts_with(INSTRUCT_PREFIX));
-        fork.reply.send(common::canned_reply(HANDOFF)).unwrap();
+        fork.reply.send(support::canned_reply(HANDOFF)).unwrap();
         let next = fixture.request().await;
         assert_eq!(texts(&next), [CHECKPOINT_QUESTION, HANDOFF, NEXT_PROMPT]);
-        next.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        next.reply.send(support::canned_reply(FINAL_REPLY)).unwrap();
         fixture.finish().await;
     });
 }
@@ -1439,7 +1443,7 @@ fn bundled_summary_runs_with_standard_options_and_keeps_a_truncated_reply() {
         assert!(summary.system.starts_with(SUMMARY_SYSTEM_PREFIX));
         assert_eq!(summary.model, FAST_MODEL);
         assert_eq!(summary.options, RequestOptions::default());
-        let mut truncated = common::canned_reply(SUMMARY_TEXT);
+        let mut truncated = support::canned_reply(SUMMARY_TEXT);
         truncated.stop_reason = Some(StopReason::MaxTokens);
         summary.reply.send(truncated).unwrap();
         fixture.finish().await;

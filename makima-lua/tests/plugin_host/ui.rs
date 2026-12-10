@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 /// `makima.ui.open_list_picker` blocks the command handler until the host
 /// dialog replies; `on_change`/`on_timeout` fire from picker events sent by
@@ -9,7 +10,7 @@ fn host_list_picker_roundtrip_with_age() {
     use makima_lua::{PickerEvent, PickerResult, UiAction};
 
     const PICKER_TIMEOUT_MS: i64 = 5000;
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -126,7 +127,7 @@ fn host_list_picker_ui_drop_drains_callbacks() {
     use makima_lua::{PickerEvent, UiAction};
 
     const LIVE_CHANGE_FLASH: &str = "change:1";
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -195,7 +196,8 @@ fn frame_has_text(frame: &makima_lua::SplashFrame, needle: &str) -> bool {
 
 #[test]
 fn test_splash_host_boots_and_serves_frames() {
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let frame = handle.wait_for_splash_frame(Some("makima"));
     assert_eq!(frame.width, 80);
     assert_eq!(frame.height, 20);
@@ -204,7 +206,8 @@ fn test_splash_host_boots_and_serves_frames() {
 
 #[test]
 fn test_splash_slot_default() {
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     handle.set_version("0.4.8-makima", None);
     let frame = handle.wait_for_splash_frame(Some("makima"));
     assert!(frame_has_text(&frame, "makima"), "{frame:?}");
@@ -232,7 +235,8 @@ fn test_splash_slot_default() {
 #[test]
 fn test_splash_default_degrades_without_theme_colors() {
     const LOGO: &str = "makima";
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let frame = handle.wait_for_splash_frame(Some(LOGO));
     // The test host never seeds theme colors, so every semantic name is nil
     // and the frame degrades to the host foreground instead of baking a
@@ -257,7 +261,8 @@ fn test_splash_default_degrades_without_theme_colors() {
 
 #[test]
 fn test_splash_slot_override() {
-    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     guard
         .host()
         .load_source(
@@ -292,7 +297,8 @@ end)
 
 #[test]
 fn test_splash_renderer_error_suppresses() {
-    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     guard
         .host()
         .load_source(
@@ -313,7 +319,7 @@ end)
 #[test]
 fn test_version_api() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let handle = host.event_handle();
     host.load_source(
         "vprobe",
@@ -343,7 +349,7 @@ fn test_color_dim_is_identity_without_theme_colors() {
     const PROBE_COLOR: &str = "#8899aa";
     const DIM_FACTOR: &str = "0.5";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let source = format!(
         r#"
 makima.api.register_tool({{

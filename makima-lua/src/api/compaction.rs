@@ -12,6 +12,7 @@ use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 
 use crate::api::registry::PluginRegistry;
+use crate::bundle::Bundle;
 use crate::runtime::{Request, loading_plugin_is, require_plugin_load};
 
 pub const RESERVED_STRATEGY_ERROR: &str =
@@ -377,7 +378,10 @@ fn register(
     if name.trim().is_empty() {
         return Err(mlua::Error::runtime(BLANK_STRATEGY_ERROR));
     }
-    if RESERVED_STRATEGIES.contains(&name.as_str()) && !crate::loader::is_bundled(&plugin) {
+    let bundled = lua
+        .app_data_ref::<Bundle>()
+        .is_some_and(|bundle| bundle.contains(&plugin));
+    if RESERVED_STRATEGIES.contains(&name.as_str()) && !bundled {
         return Err(mlua::Error::runtime(format!(
             "{name:?} {RESERVED_STRATEGY_ERROR}"
         )));

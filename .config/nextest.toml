@@ -11,7 +11,7 @@ default-filter = """
 (package(makima-agent) & kind(lib) & (test(tools::offload) | test(session::writer) | test(shell::tests) | test(plan_state::tests::windows_) | test(modes::tests::prepare_restore)))
 | (package(makima-storage) & kind(lib) & (test(sessions::tests) | test(paths::tests) | test(release_waits_for_in_flight_publication)))
 | (package(makima-lua) & kind(lib) & test(shell_reflects_platform_and_config))
-| (package(makima-lua) & binary(plugin_host) & test(configured_shell_is_used_when_builtins_load))
+| (package(makima-lua) & binary(integration) & test(/^plugin_host::/) & test(configured_shell_is_used_when_builtins_load))
 | (package(makima-ui) & kind(lib) & (test(file_completion::tests::windows_) | test(project_file_queries_match_on_open_and_update) | test(picker_matches_path_without_rewriting_search)))
 """
 
@@ -24,6 +24,6 @@ default-filter = """
 | (package(makima-storage) & kind(lib))
 | (package(makima-match) & kind(lib))
 | (package(makima-lua) & kind(lib))
-| (package(makima-lua) & binary(plugin_host) & test(configured_shell_is_used_when_builtins_load))
+| (package(makima-lua) & binary(integration) & test(/^plugin_host::/) & test(configured_shell_is_used_when_builtins_load))
 | (package(makima-ui) & kind(lib) & (test(/(clock|keybindings|plan_form|arg_completion|list_picker|color_compat)::/) | test(project_file_queries_match_on_open_and_update) | test(picker_matches_path_without_rewriting_search)))
 """

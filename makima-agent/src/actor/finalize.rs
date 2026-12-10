@@ -1,4 +1,4 @@
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use super::test_support::ActorCheckpoint;
 use super::tickets::{TurnResult, TurnTicket};
 use super::types::{TerminalCheckpointSnapshot, TurnAdmission};
@@ -204,7 +204,7 @@ pub(super) fn retire_and_publish(
         settle_runner,
         history_ready,
     ) {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         inner
             .checkpoints
             .hit(ActorCheckpoint::AfterFinalizationRetire);

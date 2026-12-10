@@ -36,11 +36,13 @@ use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
+use crate::bundle::Bundle;
 use crate::coalesced_latest::CoalescedLatest;
 use crate::plugin_permissions::PluginPermissions;
 use crate::splash::SplashPull;
 use crate::test_support::block_on_bounded;
 use futures_lite::future::{pending, poll_once};
+use include_dir::Dir;
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::{Deadline, ToolRegistry};
@@ -65,6 +67,8 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 use test_case::test_case;
+
+static EMPTY_BUNDLE: Dir<'static> = Dir::new("", &[]);
 
 /// A call the bridge sent because the agent had a hook is rejected, and
 /// its tool never runs, when the hook was cleared before the runtime
@@ -309,7 +313,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
             command_registry: CommandRegistry::new(),
             modes: Arc::new(makima_agent::ModeRegistry::builtin()),
             session_options: Default::default(),
-            bundled_dirs: &[],
+            bundle: Bundle::new(&EMPTY_BUNDLE),
             jit: false,
             plugin_rules: Arc::default(),
             state_dir: Some(directory.path().to_path_buf()),

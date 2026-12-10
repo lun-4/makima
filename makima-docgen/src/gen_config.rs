@@ -8,6 +8,7 @@ use makima_config::{
 };
 use makima_lua::{PluginHost, PluginOptionSpecs};
 
+use crate::BUNDLE;
 use crate::gen_folder_trust::POLICY_EXAMPLE;
 use crate::gen_providers::{builtin_registry, example_specs};
 
@@ -94,8 +95,8 @@ fn write_plugin_options(out: &mut String, specs: &PluginOptionSpecs) {
 }
 
 fn collect_plugin_options() -> PluginOptionSpecs {
-    let host =
-        PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins");
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new()))
+        .expect("loading builtins");
     let specs = host.plugin_options().expect("collecting plugin options");
     assert!(
         !specs.is_empty(),

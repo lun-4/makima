@@ -19,7 +19,7 @@ mod resources;
 pub mod session_lock;
 pub mod session_state;
 pub mod sessions;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 pub mod test_util;
 pub mod theme;
 pub mod trusted_folders;

@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use include_dir::{Dir, include_dir};
 use makima_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::{ToolRegistry, ToolSource};
@@ -20,10 +19,11 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
 use crate::api::util::picker::PickerEvent;
+use crate::bundle::Bundle;
 use crate::error::PluginError;
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
@@ -36,10 +36,11 @@ use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::prompt::ResolvedSlots;
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 use std::sync::Mutex;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const PLUGIN_INIT: &str = "init.lua";
 pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
 const PROJECT_INIT_OWNER: &str = "makima_init.project";
 const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
@@ -68,163 +69,9 @@ impl InitFiles {
     }
 }
 
-struct BundledPlugin {
-    name: &'static str,
-    dir: Dir<'static>,
-}
-
-/// `lib` is not a default builtin; it exists so plugins can
-/// `require()` shared modules across boundaries.
-static BUNDLED_PLUGINS: &[BundledPlugin] = &[
-    BundledPlugin {
-        name: "goal",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/goal"),
-    },
-    BundledPlugin {
-        name: "sessions",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/sessions"),
-    },
-    BundledPlugin {
-        name: "usage",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/usage"),
-    },
-    BundledPlugin {
-        name: "index",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/index"),
-    },
-    BundledPlugin {
-        name: "webfetch",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/webfetch"),
-    },
-    BundledPlugin {
-        name: "websearch",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/websearch"),
-    },
-    BundledPlugin {
-        name: "bash",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/bash"),
-    },
-    BundledPlugin {
-        name: "batch",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/batch"),
-    },
-    BundledPlugin {
-        name: "compaction",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/compaction"),
-    },
-    BundledPlugin {
-        name: "grep",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/grep"),
-    },
-    BundledPlugin {
-        name: "glob",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/glob"),
-    },
-    BundledPlugin {
-        name: "skill",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/skill"),
-    },
-    BundledPlugin {
-        name: "memory",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/memory"),
-    },
-    BundledPlugin {
-        name: "question",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/question"),
-    },
-    BundledPlugin {
-        name: "todo_write",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/todo_write"),
-    },
-    BundledPlugin {
-        name: "read",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/read"),
-    },
-    BundledPlugin {
-        name: "write",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/write"),
-    },
-    BundledPlugin {
-        name: "edit",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/edit"),
-    },
-    BundledPlugin {
-        name: "task",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/task"),
-    },
-    BundledPlugin {
-        name: "model",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/model"),
-    },
-    BundledPlugin {
-        name: "thinking",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/thinking"),
-    },
-    BundledPlugin {
-        name: "mode_plan_override",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/mode_plan_override"),
-    },
-    BundledPlugin {
-        name: "options",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/options"),
-    },
-    BundledPlugin {
-        name: "perf",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/perf"),
-    },
-    BundledPlugin {
-        name: "plan_submit_tool",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/plan_submit_tool"),
-    },
-    BundledPlugin {
-        name: "code_execution",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/code_execution"),
-    },
-    BundledPlugin {
-        name: "view_image",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/view_image"),
-    },
-    BundledPlugin {
-        name: "lib",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lib"),
-    },
-    BundledPlugin {
-        name: "list",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/list"),
-    },
-    BundledPlugin {
-        name: "providers",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/providers"),
-    },
-    BundledPlugin {
-        name: "splashes_default",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes_default"),
-    },
-    BundledPlugin {
-        name: "splashes",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/splashes"),
-    },
-];
-
-pub(crate) fn is_bundled(plugin: &str) -> bool {
-    BUNDLED_PLUGINS.iter().any(|bundled| bundled.name == plugin)
-}
-
-pub(crate) fn lib_dir() -> &'static Dir<'static> {
-    &BUNDLED_PLUGINS
-        .iter()
-        .find(|p| p.name == "lib")
-        .expect("lib plugin bundled")
-        .dir
-}
-
-static BUNDLED_DIRS: LazyLock<&'static [&'static Dir<'static>]> = LazyLock::new(|| {
-    let dirs: Vec<&'static Dir<'static>> = BUNDLED_PLUGINS.iter().map(|p| &p.dir).collect();
-    Vec::leak(dirs)
-});
-
 pub struct PluginHost {
     pub(crate) inner: LuaThread,
+    bundle: Bundle,
     plugin_rules: Arc<PluginRuleStore>,
     registry: Arc<ToolRegistry>,
     command_registry: CommandRegistry,
@@ -261,17 +108,19 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 impl PluginHost {
     /// A host whose UI actions the caller drains itself, for tests and
     /// tools that never show them.
-    pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        Self::with_jit(registry, true, HostUi::Frontend)
+    pub fn new(bundle: Bundle, registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
+        Self::with_jit(bundle, registry, true, HostUi::Frontend)
     }
 
     pub fn with_command_registry(
+        bundle: Bundle,
         registry: Arc<ToolRegistry>,
         command_registry: CommandRegistry,
         jit: bool,
         ui: HostUi,
     ) -> Result<Self, PluginError> {
         Self::spawn(
+            bundle,
             registry,
             command_registry,
             jit,
@@ -285,14 +134,17 @@ impl PluginHost {
     /// `jit: false` (`--no-jit`) runs plugin Lua on the O1 interpreter with
     /// full debug info, for every chunk including init.lua files.
     pub fn with_jit(
+        bundle: Bundle,
         registry: Arc<ToolRegistry>,
         jit: bool,
         ui: HostUi,
     ) -> Result<Self, PluginError> {
-        Self::with_command_registry(registry, CommandRegistry::new(), jit, ui)
+        Self::with_command_registry(bundle, registry, CommandRegistry::new(), jit, ui)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
+        bundle: Bundle,
         registry: Arc<ToolRegistry>,
         command_registry: CommandRegistry,
         jit: bool,
@@ -309,7 +161,7 @@ impl PluginHost {
             runtime::SpawnConfig {
                 command_registry: command_registry.clone(),
                 modes,
-                bundled_dirs: *BUNDLED_DIRS,
+                bundle,
                 jit,
                 plugin_rules: Arc::clone(&plugin_rules),
                 session_options: session_options.clone(),
@@ -325,6 +177,7 @@ impl PluginHost {
         }
         Ok(Self {
             inner: lua,
+            bundle,
             plugin_rules,
             registry,
             command_registry,
@@ -354,8 +207,11 @@ impl PluginHost {
     }
 
     /// Loads every default bundled plugin without a config, for tests and docgen.
-    pub fn with_all_builtins(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        let mut host = Self::new(registry)?;
+    pub fn with_all_builtins(
+        bundle: Bundle,
+        registry: Arc<ToolRegistry>,
+    ) -> Result<Self, PluginError> {
+        let mut host = Self::new(bundle, registry)?;
         host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))?;
         Ok(host)
     }
@@ -480,7 +336,7 @@ impl PluginHost {
     fn send_builtin_loads(&self, config: &PluginsConfig) -> Result<(), PluginError> {
         for (plugin, opts) in &config.opts {
             let keys: Vec<&str> = opts.keys().map(String::as_str).collect();
-            if !BUNDLED_PLUGINS.iter().any(|p| p.name == plugin.as_str()) {
+            if !self.bundle.contains(plugin) {
                 return Err(PluginError::UnknownPluginOptions {
                     plugin: plugin.clone(),
                     keys: keys.join(", "),
@@ -496,17 +352,14 @@ impl PluginHost {
             }
         }
         for builtin in &config.names {
-            let dir = match BUNDLED_PLUGINS.iter().find(|p| p.name == builtin.as_str()) {
-                Some(p) => &p.dir,
-                None => {
-                    return Err(PluginError::UnknownPlugin {
-                        plugin: builtin.clone(),
-                    });
-                }
-            };
-            let init = dir
-                .get_file("init.lua")
-                .and_then(|f| f.contents_utf8())
+            if !self.bundle.contains(builtin) {
+                return Err(PluginError::UnknownPlugin {
+                    plugin: builtin.clone(),
+                });
+            }
+            let init = self
+                .bundle
+                .file(builtin, PLUGIN_INIT)
                 .ok_or_else(|| PluginError::Lua {
                     plugin: builtin.clone(),
                     source: mlua::Error::runtime("bundled plugin missing init.lua"),
@@ -707,7 +560,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
-            #[cfg(feature = "test-support")]
+            #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
     }
@@ -748,7 +601,7 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
-    #[cfg(feature = "test-support")]
+    #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }
 

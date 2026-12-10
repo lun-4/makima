@@ -1,0 +1,80 @@
+//! The built-in Lua plugins, embedded for the binaries that boot a plugin
+//! host. Kept out of `makima-lua` so a plugin edit rebuilds only this crate
+//! and its dependents.
+
+use include_dir::{Dir, include_dir};
+
+/// One top-level directory per plugin, holding every file under `plugins/`
+/// except `tests/` directories and READMEs.
+pub static PLUGINS: Dir<'static> = include_dir!("$OUT_DIR/plugins");
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Component, Path};
+
+    use include_dir::Dir;
+
+    use super::PLUGINS;
+
+    const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../plugins");
+    const TESTS_DIR: &str = "tests";
+    const README_PREFIX: &str = "README";
+
+    fn is_runtime(rel: &Path) -> bool {
+        let in_tests = rel
+            .components()
+            .any(|component| component == Component::Normal(TESTS_DIR.as_ref()));
+        let readme = rel
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(README_PREFIX));
+        !in_tests && !readme
+    }
+
+    fn slash_path(rel: &Path) -> String {
+        rel.components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn disk_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).expect("read plugins dir") {
+            let path = entry.expect("plugins dir entry").path();
+            if path.is_dir() {
+                disk_files(root, &path, out);
+                continue;
+            }
+            let rel = path.strip_prefix(root).expect("path under plugins dir");
+            if is_runtime(rel) {
+                out.insert(slash_path(rel), fs::read(&path).expect("read plugin file"));
+            }
+        }
+    }
+
+    fn bundled_files(dir: &Dir<'static>, out: &mut BTreeMap<String, Vec<u8>>) {
+        for file in dir.files() {
+            out.insert(slash_path(file.path()), file.contents().to_vec());
+        }
+        for sub in dir.dirs() {
+            bundled_files(sub, out);
+        }
+    }
+
+    #[test]
+    fn bundle_holds_exactly_the_runtime_files() {
+        let root = Path::new(PLUGINS_DIR);
+        let mut expected = BTreeMap::new();
+        disk_files(root, root, &mut expected);
+        let mut bundled = BTreeMap::new();
+        bundled_files(&PLUGINS, &mut bundled);
+
+        assert!(!expected.is_empty(), "no plugin files under {PLUGINS_DIR}");
+        let names = |files: &BTreeMap<String, Vec<u8>>| files.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(names(&bundled), names(&expected));
+        for (path, contents) in &expected {
+            assert!(bundled[path] == *contents, "{path} differs from disk");
+        }
+    }
+}

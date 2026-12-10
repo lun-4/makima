@@ -18,6 +18,7 @@ makima-config = { workspace = true }
 makima-commands = { workspace = true }
 makima-domain = { workspace = true }
 makima-lua = { workspace = true }
+makima-plugins = { workspace = true }
 makima-providers = { workspace = true }
 makima-ui = { workspace = true }
 regex = { workspace = true }

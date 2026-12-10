@@ -95,11 +95,16 @@ local function send(ctx, socket, method, path, body)
   })
 end
 
--- A refused connection means the bridge is not running, which only the
--- user can fix. Other transport failures keep their message for
--- `http.classify`.
-local function unreachable(socket, err)
+-- A refused connection on the first attempt means the bridge is not
+-- running, which only the user can fix. On a retry the step was already
+-- accepted, so the bridge is restarting and the step can replay. Other
+-- transport failures keep their message for `http.classify`.
+local function unreachable(socket, err, attempt)
+  attempt = attempt or 0
   if tostring(err):find(CONNECT_FAILED, 1, true) then
+    if attempt > 0 then
+      return { message = BRIDGE_DOWN:format(socket), retry = CONTRACT.retry.connect }
+    end
     return http.config_error(BRIDGE_DOWN:format(socket))
   end
   return err
@@ -181,16 +186,16 @@ function M.parse_usage(body)
 end
 
 -- Reads the step's event stream: events go to {emit}, and the one terminal
--- frame is the result or the bridge's error table. The step may have
--- advanced Claude's session by the time the stream breaks, so a broken
--- stream is not retried.
+-- frame is the result or the bridge's error table. A stream that ends
+-- without one lost its bridge, and the bridge replays the step from its
+-- saved record when it accepts it again.
 function M.read_step(response, emit)
   local next_event = sse.events(response)
   while true do
     local event, read_err = next_event()
     if not event then
       response:close()
-      return nil, { message = read_err or NO_RESULT, retry = NO_RETRY }
+      return nil, { message = read_err or NO_RESULT, retry = CONTRACT.retry.connect }
     end
     local data, decode_err = makima.json.decode(event.data)
     if decode_err then
@@ -229,7 +234,7 @@ function M.provider(cache)
     },
     docs = {
       endpoint = "unix:<state dir>/claude-agent/bridge.sock",
-      notes = "Uses your Claude Code login through the Claude Agent SDK. Start the bridge first: `npm install --omit=optional` and then `node src/main.ts` in `claude-agent-bridge/` (Node 24 or later). It runs your installed `claude` with its own tools, settings, hooks, MCP servers and CLAUDE.md files turned off, and offers Claude Makima's tools instead, so Makima's permissions apply to every call. `socket` in the `[claude-agent]` section of `providers.toml` points at a bridge listening elsewhere. Claude Code retries failed requests itself, so Makima does not retry this provider. With a Claude subscription login, the usage view shows your plan's 5-hour and weekly limits; an API key login has none.",
+      notes = "Uses your Claude Code login through the Claude Agent SDK. Start the bridge first: `npm install --omit=optional` and then `node src/main.ts` in `claude-agent-bridge/` (Node 24 or later). It runs your installed `claude` with its own tools, settings, hooks, MCP servers and CLAUDE.md files turned off, and offers Claude Makima's tools instead, so Makima's permissions apply to every call. `socket` in the `[claude-agent]` section of `providers.toml` points at a bridge listening elsewhere. Claude Code retries failed requests itself; Makima retries only a step whose bridge connection was lost, replaying it from the saved conversation. With a Claude subscription login, the usage view shows your plan's 5-hour and weekly limits; an API key login has none.",
     },
   }
 
@@ -298,7 +303,7 @@ function M.provider(cache)
       local response, err =
         send(ctx, socket, "POST", STEPS_PATH, { protocol_version = M.PROTOCOL_VERSION, request = request })
       if not response then
-        return nil, unreachable(socket, err)
+        return nil, unreachable(socket, err, request.invocation.attempt)
       end
       if response.status ~= 200 then
         return nil, refused(response)

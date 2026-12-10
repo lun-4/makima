@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
 use test_case::test_case;
@@ -1457,6 +1458,7 @@ fn queued_relative_directory_uses_fifo_predecessor() {
 fn cwd_changed_fires_only_when_the_move_succeeds() {
     with_event_loop(|event_loop| {
         let host = PluginHost::with_command_registry(
+            BUNDLE,
             Arc::new(ToolRegistry::new()),
             event_loop.ctx.command_runtime.registry.clone(),
             false,

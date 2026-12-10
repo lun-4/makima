@@ -204,6 +204,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BUNDLE;
     use std::sync::Arc;
 
     use clap::Parser;
@@ -383,6 +384,7 @@ mod tests {
 
         let dir = tempdir().expect("tempdir");
         let mut plugin_host = PluginHost::with_jit(
+            BUNDLE,
             Arc::new(ToolRegistry::new()),
             true,
             HostUi::Sink(Box::new(HeadlessUi)),

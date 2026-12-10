@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use test_case::test_case;
 
 #[test]
@@ -1653,7 +1654,8 @@ fn permission_request_bell_disabled() {
 
 #[test]
 fn test_idle_splash_pulls_lua_frame() {
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
     rendered(&mut app); // assigns the splash area in view

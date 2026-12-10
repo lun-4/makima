@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
@@ -295,8 +296,13 @@ pub fn provider_host(
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let mut host = PluginHost::with_jit(Arc::clone(ToolRegistry::global()), !no_jit, headless())
-        .context("initialize lua plugin host")?;
+    let mut host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let config = load_effective_config(&host, no_plugins, &trust.project_config, &mut warnings)?;
     host.load_configured_builtins(&config)
@@ -366,8 +372,13 @@ pub fn index(
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let mut host = PluginHost::with_jit(Arc::clone(ToolRegistry::global()), !no_jit, headless())
-        .context("initialize lua plugin host")?;
+    let mut host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
 
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let raw_config = host
@@ -469,7 +480,7 @@ pub fn prompt(
 
     let vars = template::env_vars_for(cwd);
     let reg = ToolRegistry::global();
-    let mut host = PluginHost::with_jit(Arc::clone(reg), !no_jit, headless())
+    let mut host = PluginHost::with_jit(BUNDLE, Arc::clone(reg), !no_jit, headless())
         .context("initialize lua plugin host")?;
     let mut warnings: Vec<String> = trust.warning.clone().into_iter().collect();
     let raw_config = host
@@ -637,6 +648,7 @@ mod tests {
         makima_storage::paths::init_shared_for_test();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let host = PluginHost::with_session_provider_preparer(
+            BUNDLE,
             Arc::new(ToolRegistry::new()),
             Default::default(),
             true,

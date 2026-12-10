@@ -261,6 +261,7 @@ fn ease_out_cubic(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BUNDLE;
     use makima_lua::SplashRow;
     use ratatui::buffer::Cell;
     use std::time::Duration;
@@ -460,7 +461,7 @@ mod tests {
 
         let golden = cells_map(include_str!("splash_golden.txt"));
         assert!(!golden.is_empty(), "golden fixture missing");
-        let (handle, _guard) = spawn_host_for_tests(&["splashes_default"]);
+        let (handle, _guard) = spawn_host_for_tests(BUNDLE, &["splashes_default"]);
         handle.set_version(CURRENT, None);
 
         // The version rides the priority lane ahead of this request, so the

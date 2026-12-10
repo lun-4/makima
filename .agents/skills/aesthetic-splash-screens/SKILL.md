@@ -166,16 +166,13 @@ Checklist (using `mysplash` as the example):
 3. Add the splash to the table in `site/docs/content/splash/_index.md`.
 4. Verify in order:
    - `lua5.1 .agents/skills/aesthetic-splash-screens/scripts/smoke_test.lua plugins/splashes_default/splash/mysplash.lua`
-   - `cargo test -p makima-lua --test plugin_host` (runs the real VM: boots the
+   - `cargo test -p makima-lua --test integration plugin_host::` (runs the real VM: boots the
      bundled renderers, checks the slot default, overrides, and error paths).
    `just ci` covers all of it on a full run.
 
-Build-env gotcha: if the vendored OpenSSL build fails and the host has system
-`libssl-dev`, export `OPENSSL_NO_VENDOR=1`.
-
 ## Making frame tests non-flaky
 
-Frame-asserting tests (the splash tests in `makima-lua/tests/plugin_host.rs`)
+Frame-asserting tests (the splash tests in `makima-lua/tests/plugin_host/ui.rs`)
 assert things about frames, and stateful or RNG-driven splashes make naive
 thresholds flaky. Rules learned the expensive way:
 

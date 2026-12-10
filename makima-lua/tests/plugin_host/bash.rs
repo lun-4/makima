@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const PARKED_DEADLINE_REPLY: &str = "partial: timeout";
 
@@ -27,7 +28,7 @@ makima.api.register_tool({
 #[test]
 fn parked_handler_reports_its_hook_finish_reply_on_deadline() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("parked_deadline_plugin", PARKED_DEADLINE_PLUGIN)
         .unwrap();
 
@@ -100,8 +101,8 @@ fn task_stop_stops_a_moved_call_by_its_id() {
     let (mut ctx, scope, mailbox, _session) = background_bash_ctx(&host, "sleep 30");
     let (_invocation_cancel, cancel) = CancelToken::new();
     ctx.cancel = cancel;
-    let config = common::effective_config(&ctx);
-    common::bind_parked_root(&host, &reg, &mut ctx, config, Default::default());
+    let config = support::effective_config(&ctx);
+    support::bind_parked_root(&host, &reg, &mut ctx, config, Default::default());
     mailbox.move_latest().unwrap();
     assert!(scope.is_moved());
 

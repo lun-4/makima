@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 use test_case::test_case;
 
 const STRATEGY_PLUGIN: &str = "pr_strategies";
@@ -46,7 +47,7 @@ const STRING_NAME_SCHEMA: &str = r#"{
 #[test]
 fn register_echo_tool() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("echo_plugin", ECHO_PLUGIN).unwrap();
 
     let entry = reg.get("echo_").expect("echo_ tool not registered");
@@ -62,7 +63,7 @@ fn register_echo_tool() {
 #[test]
 fn unload_round_trip() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     host.load_source("unload_test", ECHO_PLUGIN).unwrap();
     assert!(reg.has("echo_"));
@@ -74,7 +75,7 @@ fn unload_round_trip() {
 #[test]
 fn permission_rule_lands_in_store_and_unload_clears() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
     host.load_source("perm_plugin", PERMISSION_RULE_SRC)
@@ -92,7 +93,7 @@ fn permission_rule_lands_in_store_and_unload_clears() {
 #[test]
 fn permission_rule_failed_load_leaves_store_empty() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
     let src = format!("{PERMISSION_RULE_SRC}\nerror('boom after rule')");
@@ -106,7 +107,7 @@ fn permission_rule_failed_load_leaves_store_empty() {
 #[test]
 fn permission_rule_without_capability_is_dropped() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     host.load_source("tool_owner", EDIT_TOOL_SRC).unwrap();
     host.load_source("perm_trusted", PERMISSION_RULE_SRC)
@@ -132,7 +133,7 @@ fn permission_rule_without_capability_is_dropped() {
 #[test_case(r#"{ tool = "edit", scope = "/x/**", bogus = 1 }"#, "unknown key 'bogus'" ; "unknown_key")]
 fn permission_rule_validation_rejects(spec: &str, expected_err: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_source(
             "perm_invalid",
@@ -155,7 +156,7 @@ fn permission_rule_validation_rejects(spec: &str, expected_err: &str) {
 #[test_case(WRONG_TYPE_SCOPES_SRC, MINIMAL_SCHEMA, "'permission_scopes' must be a string field name or a function" ; "permission_scopes_wrong_type")]
 fn registration_validation_rejects(fields: &str, schema: &str, expected_err: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             {fields},
@@ -173,7 +174,7 @@ fn registration_validation_rejects(fields: &str, schema: &str, expected_err: &st
 #[test]
 fn permission_scopes_valid_string_field_accepted() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -197,7 +198,7 @@ fn optional_tool_fields_flow_to_trait(
     examples: Option<serde_json::Value>,
 ) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -217,7 +218,7 @@ fn optional_tool_fields_flow_to_trait(
 #[test]
 fn lua_tool_schema_rejects_bad_input() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = r#"
 makima.api.register_tool({
@@ -252,7 +253,7 @@ makima.api.register_tool({
 #[test]
 fn multi_tool_plugin_registers_and_unloads_all() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"
@@ -283,7 +284,7 @@ makima.api.register_tool({{
 #[test]
 fn conflict_from_different_plugin_preserves_original() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -308,7 +309,7 @@ fn conflict_from_different_plugin_preserves_original() {
 #[test_case(START_ANNOTATION_COUNT_NON_ARRAY_SRC, STRING_NAME_SCHEMA, "not in schema properties or not type 'array'" ; "start_annotation_count_non_array")]
 fn registration_with_schema_rejects(fields: &str, schema: &str, expected_err: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             {fields},
@@ -325,7 +326,7 @@ fn registration_with_schema_rejects(fields: &str, schema: &str, expected_err: &s
 
 #[test]
 fn compaction_strategies_reserve_names_and_follow_plugin_generations() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let probe = |check: &str| host.load_source(STRATEGY_PROBE, check);
     let reserved = host
         .load_source(

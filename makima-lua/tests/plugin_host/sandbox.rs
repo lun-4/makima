@@ -1,9 +1,10 @@
 use super::*;
+use crate::support::BUNDLE;
 
 #[test]
 fn stdlib_globals_accessible() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     for global in &["os", "debug", "string", "table", "math"] {
         let source =
@@ -16,7 +17,7 @@ fn stdlib_globals_accessible() {
 #[test]
 fn dangerous_globals_blocked() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     for global in &["io", "package"] {
         let source =
@@ -29,7 +30,7 @@ fn dangerous_globals_blocked() {
 #[test]
 fn interrupt_kills_infinite_loop_and_vm_recovers() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"
@@ -98,7 +99,7 @@ greet.setup()
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
 
     assert!(reg.has("greet"));
@@ -125,7 +126,7 @@ assert(a == b, "require should return cached module")
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
 }
 
@@ -139,7 +140,7 @@ fn require_sandbox_escape_blocked() {
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_plugin_file(&init_path)
         .expect_err("expected sandbox error");
@@ -184,7 +185,7 @@ assert(b2.name == "b", "cached value should have name='b'")
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
 }
 
@@ -198,7 +199,7 @@ fn require_nonexistent_module_errors() {
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_plugin_file(&init_path)
         .expect_err("expected error for missing module");
@@ -235,14 +236,14 @@ assert(g.ok == true)
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
 }
 
 #[test]
 fn vm_recovers_after_async_job_tool() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"
 makima.api.register_tool({{
@@ -275,7 +276,7 @@ makima.api.register_tool({{
 #[test]
 fn required_raw_arguments_reject_empty_dispatch() {
     let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     host.load_source(
         "required_raw",
         r#"makima.api.register_command({ name = "/required", tui_only = false, arguments = { raw = true, required = true }, handler = function() end })"#,
@@ -344,7 +345,7 @@ fn runaway_allocation_hits_memory_limit_instead_of_oom() {
         end
     "#;
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(LIMITED, src)
         .expect("plugin should hit the memory limit and recover, not crash the process");
 }

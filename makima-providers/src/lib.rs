@@ -10,7 +10,7 @@ pub mod registry;
 pub(crate) mod request_delivery;
 pub mod retry;
 pub mod selection;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 pub mod test_util;
 pub mod tokens;
 pub(crate) mod types;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 use test_case::test_case;
 
 const SHADOWED_TOOL: &str = "skill";
@@ -33,7 +34,7 @@ const UNKNOWN_FIELD_ERR: &str = "unknown field";
 )]
 fn setup_reads_field(lua_src: &str, holds: fn(&makima_config::RawConfig) -> bool) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(lua_src.to_owned(), "test_init.lua".to_owned(), None)
         .unwrap()
@@ -63,7 +64,7 @@ fn setup_reads_field(lua_src: &str, holds: fn(&makima_config::RawConfig) -> bool
 )]
 fn setup_rejects_bad_input(lua_src: &str, expected_substr: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .send_run_init_lua(lua_src.to_owned(), "test_init.lua".to_owned(), None)
         .expect_err("expected error");
@@ -76,7 +77,7 @@ fn setup_rejects_bad_input(lua_src: &str, expected_substr: &str) {
 #[test]
 fn setup_model_policy_lists() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             r#"makima.setup({ provider = {
@@ -102,7 +103,7 @@ fn setup_model_policy_lists() {
 #[test]
 fn setup_double_call_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .send_run_init_lua(
             "makima.setup({})\nmakima.setup({})".to_owned(),
@@ -116,7 +117,7 @@ fn setup_double_call_error() {
 #[test]
 fn setup_not_called_returns_none() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             "-- no setup call".to_owned(),
@@ -130,7 +131,7 @@ fn setup_not_called_returns_none() {
 #[test]
 fn setup_all_sections_at_once() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             r#"makima.setup({
@@ -254,7 +255,7 @@ fn register_options_merges(
     label: serde_json::Value,
 ) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source_with_opts("opts_plugin", OPTS_PROBE_PLUGIN, json_obj(opts))
         .unwrap();
 
@@ -269,7 +270,7 @@ fn register_options_merges(
 #[test_case(serde_json::json!({ "timeout_secs": 1 }), OPTION_MIN_ERR ; "below_min")]
 fn register_options_rejects_bad_user_opts(opts: serde_json::Value, expected: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_source_with_opts("opts_plugin", OPTS_PROBE_PLUGIN, json_obj(opts))
         .expect_err("plugin load should fail");
@@ -321,7 +322,7 @@ fn register_options_rejects_bad_user_opts(opts: serde_json::Value, expected: &st
 )]
 fn register_options_rejects_bad_spec(src: &str, expected: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_source("opts_plugin", src)
         .expect_err("plugin load should fail");
@@ -331,7 +332,7 @@ fn register_options_rejects_bad_spec(src: &str, expected: &str) {
 #[test]
 fn builtin_opts_flow_from_setup_plugins() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             "makima.setup({ plugins = { grep = { search_result_limit = 42 } } })".to_owned(),
@@ -366,7 +367,7 @@ fn builtin_opts_flow_from_setup_plugins() {
 )]
 fn edit_sub_tools_follow_edit_opts(opts: serde_json::Value, on: &[&str], off: &[&str]) {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let config = PluginsConfig {
         enabled: true,
         names: vec!["edit".to_owned()],
@@ -384,7 +385,7 @@ fn edit_sub_tools_follow_edit_opts(opts: serde_json::Value, on: &[&str], off: &[
 #[test]
 fn undeclared_opts_fail_the_load() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_source_with_opts(
             "bare_plugin",
@@ -398,7 +399,7 @@ fn undeclared_opts_fail_the_load() {
 #[test]
 fn opts_for_unknown_plugin_fail_load_builtins() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let mut config = PluginsConfig::from_plugins(HashMap::new());
     config.opts.insert(
         "bsah".to_owned(),
@@ -417,7 +418,7 @@ fn opts_for_unknown_plugin_fail_load_builtins() {
 #[test]
 fn unknown_plugin_name_fails_load_builtins() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let mut config = PluginsConfig::from_plugins(HashMap::new());
     config.names.push("gerp".to_string());
     let err = host
@@ -453,7 +454,7 @@ fn websearch_provider_option_selects_the_backend(provider: &str, expected: &str)
 #[test]
 fn websearch_unknown_provider_fails_the_load() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_builtins(&websearch_config("altavista"))
         .expect_err("unknown provider should fail");
@@ -479,7 +480,7 @@ fn shadow_src() -> String {
 #[test]
 fn disabled_builtin_hands_its_tool_name_to_a_user_plugin() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             format!("makima.setup({{ plugins = {{ {SHADOWED_TOOL} = {{ enabled = false }} }} }})"),
@@ -512,7 +513,7 @@ fn enabled_builtin_still_rejects_a_shadowing_plugin() {
 #[test]
 fn disabled_plugin_opts_are_ignored_not_rejected() {
     let reg = fresh_registry();
-    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let config = PluginsConfig {
         enabled: true,
         names: vec!["grep".to_owned()],
@@ -531,7 +532,7 @@ fn disabled_plugin_opts_are_ignored_not_rejected() {
 #[test_case("\"adaptive\"", AlwaysThinking::Mode("adaptive".into()) ; "string")]
 fn setup_always_thinking_variants(lua_val: &str, expected: AlwaysThinking) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(
             format!("makima.setup({{ always_thinking = {lua_val} }})"),
@@ -546,7 +547,7 @@ fn setup_always_thinking_variants(lua_val: &str, expected: AlwaysThinking) {
 #[test]
 fn setup_no_tool_registration_in_init_env() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .send_run_init_lua(
             r#"makima.register_tool({

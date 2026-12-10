@@ -1,5 +1,5 @@
+use crate::bundle::Bundle;
 use crate::docs_render;
-use include_dir::Dir;
 use mlua::{Chunk, ChunkMode, Compiler, Function, Lua, Table, Value as LuaValue};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,7 +37,7 @@ pub(super) fn install_compiler(lua: &Lua, jit: bool) -> Compiler {
 /// VM rather than once per plugin.
 #[derive(Clone)]
 pub(super) struct BundledModules {
-    pub(super) dirs: &'static [&'static Dir<'static>],
+    pub(super) bundle: Bundle,
     pub(super) compiler: Compiler,
     pub(super) bytecode: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
 }
@@ -48,11 +48,7 @@ impl BundledModules {
         if let Some(cached) = cache.get(rel_path) {
             return Ok(Some(Arc::clone(cached)));
         }
-        let Some(source) = self
-            .dirs
-            .iter()
-            .find_map(|dir| dir.get_file(rel_path).and_then(|f| f.contents_utf8()))
-        else {
+        let Some(source) = self.bundle.module(rel_path) else {
             return Ok(None);
         };
         let compiled = Arc::new(self.compiler.compile(source)?);
@@ -161,7 +157,7 @@ impl ModuleLoader {
             return Ok(LuaValue::Boolean(true));
         }
 
-        if let Some(module) = docs_render::virtual_module(lua, modname) {
+        if let Some(module) = docs_render::virtual_module(lua, modname, self.bundled.bundle) {
             let module = module?;
             self.loaded.set(modname, module.clone())?;
             return Ok(LuaValue::Table(module));

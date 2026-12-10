@@ -1,6 +1,7 @@
 pub mod agent_autocmd;
 pub mod agent_errors;
 mod api;
+mod bundle;
 mod coalesced_latest;
 mod credentials;
 mod ctx;
@@ -30,6 +31,7 @@ pub use api::util::command::{
     StatusEntry, TitlePos, UiAction, UiReply, WinCommand, WinEvent, WinView,
 };
 pub use api::util::picker::{PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
+pub use bundle::Bundle;
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::{PluginError, SessionOptionMutationError};
 pub use loader::{EventHandle, PluginHost};
@@ -45,5 +47,5 @@ pub use api::completion::{
 };
 pub use api::net::set_allowed_private_hosts;
 
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 pub mod test_support;

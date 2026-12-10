@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 #[test]
 fn user_plugin_with_fs_read_can_read_but_not_write() {
@@ -72,7 +73,7 @@ const PATH_FIELD_SCHEMA: &str = r#"{
 #[test_case::test_case(NON_STRING_FIELD_SCHEMA, "count" ; "non_string_field")]
 fn mutable_path_invalid_rejected(schema: &str, scope_field: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -98,7 +99,7 @@ fn mutable_path_invalid_rejected(schema: &str, scope_field: &str) {
 #[test]
 fn mutable_path_returns_path_from_input() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"makima.api.register_tool({{
@@ -134,7 +135,7 @@ fn mutable_path_callback_failure_prevents_tool_side_effects(callback: &str, erro
     const PROBE: &str = "mutable_probe";
     const PATH: &str = "/tmp/mutable-callback.txt";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         TOOL,
         &format!(
@@ -184,7 +185,7 @@ makima.api.register_tool({{
             done.output.as_text()
         );
     }
-    let counters = common::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap();
+    let counters = support::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap();
     assert_eq!(
         counters,
         if error.is_some() {
@@ -202,7 +203,7 @@ fn mutable_path_callback_result_is_cached(callback: &str, fails: bool) {
     const TOOL: &str = "cached_mutable";
     const PATH: &str = "/tmp/cached-mutable.txt";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         TOOL,
         &format!(
@@ -232,7 +233,7 @@ makima.api.register_tool({{
     assert_eq!(first.is_err(), fails);
     assert_eq!(smol::block_on(invocation.mutable_path(&ctx)), first);
     assert_eq!(
-        common::exec_tool_text(&reg, &ctx, TOOL, json!({ "path": PATH })).unwrap(),
+        support::exec_tool_text(&reg, &ctx, TOOL, json!({ "path": PATH })).unwrap(),
         "1"
     );
 }
@@ -242,7 +243,7 @@ fn mutable_path_unloaded_callback_is_an_error() {
     const TOOL: &str = "unloaded_mutable";
     const EXPECTED: &str = "mutable_path callback is unavailable";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         TOOL,
         &format!(
@@ -273,7 +274,7 @@ fn mutable_path_callback_dispatch_can_yield(nested: bool) {
     const PATH: &str = "/tmp/yielding-mutable.txt";
     const REPLY: &str = "computed path executed";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         TOOL,
         &format!(
@@ -319,7 +320,7 @@ fn mutable_path_reloaded_callback_rejects_retained_generation() {
     const TOOL: &str = "generation_mutable";
     const EXPECTED: &str = "tool binding changed: generation_mutable";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let source = format!(
         r#"
 makima.api.register_tool({{
@@ -346,7 +347,7 @@ fn mutable_path_callback_cannot_register_trusted_entrypoints(registration: &str)
     const TOOL: &str = "authority_mutable";
     const PROBE: &str = "authority_mutable_probe";
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         TOOL,
         &format!(
@@ -388,7 +389,7 @@ makima.api.register_tool({{
     )));
     assert!(!done.is_error, "{}", done.output.as_text());
     assert_eq!(
-        common::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap(),
+        support::exec_tool(&reg, &ctx, PROBE, json!({})).unwrap(),
         json!([true, true])
     );
 }
@@ -396,7 +397,7 @@ makima.api.register_tool({{
 #[test]
 fn registration_rejects_fs_write_without_mutable_path() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = r#"makima.api.register_tool({
         name = "bad_write_tool",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
@@ -1584,6 +1585,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
             app.command_target = command_runtime.bind_target();
             app.command_runtime = Arc::clone(&command_runtime);
             let host = PluginHost::with_session_provider_preparer(
+                BUNDLE,
                 Arc::new(ToolRegistry::new()),
                 command_runtime.registry.clone(),
                 false,

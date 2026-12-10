@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use test_case::test_case;
 
 #[test_case(Mode::Plan,  true  ; "plan_mode_tooldone_opens_form")]
@@ -111,7 +112,7 @@ fn plan_submit_availability_gates_auto_open(
     disabled_tools: &[&str],
     expect_form: bool,
 ) {
-    let host = makima_lua::PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = makima_lua::PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     if registered {
         host.load_source(
             "plan_submit_tool",

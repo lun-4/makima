@@ -42,7 +42,7 @@ pub(crate) use self::task::{
 pub(crate) use self::tool_call::strip_traceback;
 pub(crate) use self::worker::{LuaThread, SpawnConfig, spawn};
 
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 pub(crate) use self::commands::LuaCommandBehavior;
 pub use self::commands::{CommandArgumentContext, CommandArgumentLifecycle};
 pub(crate) use self::commands::{

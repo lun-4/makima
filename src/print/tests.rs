@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use flume::{Receiver, Sender};
 use makima_agent::command;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
@@ -637,6 +638,7 @@ fn print_root_starts_on_its_discovered_provider() {
     let registry = CommandRegistry::new();
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
+        BUNDLE,
         Arc::clone(ToolRegistry::global()),
         registry.clone(),
         true,
@@ -780,6 +782,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
     let child_provider = Arc::clone(&provider);
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
+        BUNDLE,
         Arc::clone(ToolRegistry::global()),
         registry.clone(),
         true,

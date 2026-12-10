@@ -47,10 +47,15 @@ use std::time::Instant;
 use color_eyre::Result;
 use makima_agent::ToolOutput;
 use makima_domain::id::MakimaId;
+#[cfg(test)]
+use makima_lua::Bundle;
 use makima_providers::Message;
 use makima_providers::TokenUsage;
 
 pub type AppSession = makima_storage::sessions::Session<Message, TokenUsage, ToolOutput>;
+
+#[cfg(test)]
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 pub use event_loop::{EventLoopParams, OpenedSessions, StartupSessions};
 

@@ -69,15 +69,15 @@ pub use history_edit::{HistoryChange, HistoryEditWork};
 pub(crate) use tool_lifecycle::ToolMailbox;
 pub use tool_lifecycle::{ToolFact, ToolIdleFence, ToolLifecycleTrigger, ToolTransition};
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 mod test_support;
 #[cfg(test)]
 mod tests;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use crate::test_util::Checkpoints;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 pub(crate) use test_support::settle_quiescent;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 pub use test_support::{ActorCheckpoint, ActorRuntimeProbe, graph_quiescence_barrier};
 
 pub use actor_error::ActorError;
@@ -267,7 +267,7 @@ impl ActorWork {
 pub(crate) struct ActorInner {
     pub(crate) agent_id: AgentId,
     pub(crate) identity: ActorIdentity,
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub(crate) checkpoints: Checkpoints<ActorCheckpoint>,
     pub(crate) state: Mutex<ActorState>,
     pub(crate) policy_changed: Event,
@@ -921,7 +921,7 @@ fn drive_operations(inner: &Arc<ActorInner>, state: &mut ActorState) {
                     || state.preparing != Some(id)
                     || state.operations.front().is_none_or(|head| head.id() != id)
                 {
-                    #[cfg(any(test, feature = "test-util"))]
+                    #[cfg(debug_assertions)]
                     inner.checkpoints.hit(ActorCheckpoint::StalePreparation);
                     return;
                 }
@@ -1386,7 +1386,7 @@ impl AgentActorHandle {
         let inner = Arc::new(ActorInner {
             agent_id,
             identity: ActorIdentity::default(),
-            #[cfg(any(test, feature = "test-util"))]
+            #[cfg(debug_assertions)]
             checkpoints: Checkpoints::default(),
             state: Mutex::new(ActorState::idle(initial_config)),
             policy_changed: Event::new(),
@@ -2606,7 +2606,7 @@ impl AgentActorHandle {
     }
 
     pub fn snapshot(&self) -> ActorSnapshot {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.inner
             .checkpoints
             .hit(ActorCheckpoint::BeforeSnapshotState);

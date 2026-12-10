@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use makima_agent::rewind::RewindOutcome;
 
 use super::actions::REWIND_UNCERTAIN;
@@ -618,6 +619,7 @@ impl RuntimeHarness {
             Arc::default(),
         ));
         let host = PluginHost::with_command_registry(
+            BUNDLE,
             Arc::new(ToolRegistry::new()),
             command_runtime.registry.clone(),
             false,

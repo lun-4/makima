@@ -1,5 +1,7 @@
 use makima_lua::docs_render;
 
+use crate::BUNDLE;
+
 const FRONTMATTER: &str = r#"+++
 title = "Lua API"
 weight = 10
@@ -10,7 +12,7 @@ group = "Reference"
 "#;
 
 pub fn generate() -> String {
-    format!("{FRONTMATTER}{}", docs_render::site_page())
+    format!("{FRONTMATTER}{}", docs_render::site_page(BUNDLE))
 }
 
 #[cfg(test)]
