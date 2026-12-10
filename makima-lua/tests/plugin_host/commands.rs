@@ -7,6 +7,8 @@ use makima_lua::test_support::PluginHostTestExt;
 
 const PICKER_TITLE: &str = " Sessions ";
 
+const TYPO_FIELD_UNKNOWN: &str = "unknown field `typo`";
+
 const PICKER_COMMAND: &str = "/sessions";
 
 const PICKER_MATCH_TITLE: &str = "Orchid";
@@ -539,13 +541,13 @@ fn register_command_removed_fields_include_migration_hint(field: &str, expected:
     assert!(error.contains(expected), "{error}");
 }
 
-#[test_case::test_case("{ name = 'value', type = 'string', typo = true }", "unknown argument field 'typo'"; "unknown_scalar_field")]
+#[test_case::test_case("{ name = 'value', type = 'string', typo = true }", TYPO_FIELD_UNKNOWN; "unknown_scalar_field")]
 #[test_case::test_case("{ name = 'value', type = 'model', choices = { 'x' } }", "unknown argument field 'choices'"; "choices_on_model")]
 #[test_case::test_case("{ name = 'value', type = 'bogus' }", "argument 'type' must be string, integer, enum, file, directory, or model"; "unknown_type")]
 #[test_case::test_case("{ name = 'value', type = 'string', choices = { 'x' } }", "unknown argument field 'choices'"; "choices_on_scalar")]
-#[test_case::test_case("{ name = 'value', type = 'enum', choices = { 'x' }, typo = true }", "unknown argument field 'typo'"; "unknown_enum_field")]
+#[test_case::test_case("{ name = 'value', type = 'enum', choices = { 'x' }, typo = true }", TYPO_FIELD_UNKNOWN; "unknown_enum_field")]
 #[test_case::test_case("{ name = 'value', type = 'enum', choices = { 'x', 'x' } }", "non-empty array of strings"; "duplicate_enum_choice")]
-#[test_case::test_case("{ name = 'value', type = 'string', completion = { items = {}, typo = true } }", "unknown completion field 'typo'"; "unknown_completion_field")]
+#[test_case::test_case("{ name = 'value', type = 'string', completion = { items = {}, typo = true } }", TYPO_FIELD_UNKNOWN; "unknown_completion_field")]
 fn register_command_rejects_unknown_typed_argument_fields(descriptor: &str, expected: &str) {
     let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let error = host

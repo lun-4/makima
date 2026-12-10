@@ -11,18 +11,15 @@ use makima_agent::session::options::{
     SessionOptionState, SessionOptionValue,
 };
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
+use mlua::{FromLua, Function, Lua, MultiValue, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 
-const SPEC_KEYS: &[&str] = &[
-    "id",
-    "name",
-    "description",
-    "category",
-    "values",
-    "initial_value",
-    "persistent",
-    "validate",
-];
+use crate::api::util::lua_serde::{error_text, from_lua_data, table_expected, to_lua};
+
+const SPEC_TYPE: &str = "session option spec";
+const VALIDATE_KEY: &str = "validate";
+const UNKNOWN_ID: &str = "<unknown>";
+const BUILTIN_OWNER: &str = "builtin";
 const VALIDATION_REENTRANT_ERR: &str = "session option validation is already in progress";
 
 #[derive(Clone)]
@@ -103,35 +100,67 @@ fn spec_error(id: &str, message: impl AsRef<str>) -> mlua::Error {
     ))
 }
 
-fn required_string(spec: &Table, id: &str, key: &str) -> LuaResult<Arc<str>> {
-    spec.get::<Option<String>>(key)?
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionOptionFields {
+    id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    category: Option<String>,
+    #[serde(default)]
+    values: Vec<SessionOptionValue>,
+    initial_value: Option<String>,
+    #[serde(default)]
+    persistent: bool,
+}
+
+/// `register_session_option` spec; `validate` is a function, read by hand.
+struct SessionOptionDef {
+    fields: SessionOptionFields,
+    validate: Option<Function>,
+}
+
+impl FromLua for SessionOptionDef {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(spec) = &value else {
+            return Err(table_expected(&value, SPEC_TYPE));
+        };
+        let validate = spec.get(VALIDATE_KEY)?;
+        let fields =
+            from_lua_data(value).map_err(|error| spec_error(UNKNOWN_ID, error_text(&error)))?;
+        Ok(Self { fields, validate })
+    }
+}
+
+fn required(value: Option<String>, id: &str, key: &str) -> LuaResult<Arc<str>> {
+    value
         .filter(|value| !value.is_empty())
         .map(Arc::from)
         .ok_or_else(|| spec_error(id, format!("{key} is required")))
 }
 
-fn required_category(spec: &Table, id: &str) -> LuaResult<SessionOptionCategory> {
-    match required_string(spec, id, "category")?.as_ref() {
+fn required_category(category: Option<String>, id: &str) -> LuaResult<SessionOptionCategory> {
+    match required(category, id, "category")?.as_ref() {
         "model" => Ok(SessionOptionCategory::Model),
         "mode" => Ok(SessionOptionCategory::Mode),
         category => Err(spec_error(id, format!("unknown category {category:?}"))),
     }
 }
 
-fn parse_values(spec: &Table, id: &str) -> LuaResult<Arc<[SessionOptionValue]>> {
-    let values = spec
-        .get::<Table>("values")?
-        .sequence_values::<Table>()
-        .map(|entry| {
-            let entry = entry?;
-            Ok(SessionOptionValue {
-                value: required_string(&entry, id, "value")?,
-                name: required_string(&entry, id, "name")?,
-            })
-        })
-        .collect::<LuaResult<Vec<_>>>()?;
+fn validate_values(
+    values: Vec<SessionOptionValue>,
+    id: &str,
+) -> LuaResult<Arc<[SessionOptionValue]>> {
     if values.is_empty() {
         return Err(spec_error(id, "values must not be empty"));
+    }
+    for value in &values {
+        if value.value.is_empty() {
+            return Err(spec_error(id, "value is required"));
+        }
+        if value.name.is_empty() {
+            return Err(spec_error(id, "name is required"));
+        }
     }
     let unique = values
         .iter()
@@ -145,34 +174,29 @@ fn parse_values(spec: &Table, id: &str) -> LuaResult<Arc<[SessionOptionValue]>> 
 
 fn parse_definition(
     pending: &PendingSessionOptions,
-    spec: &Table,
+    spec: SessionOptionDef,
 ) -> LuaResult<(SessionOptionDefinition, Option<Function>)> {
-    let id = required_string(spec, "<unknown>", "id")?;
-    for pair in spec.clone().pairs::<String, Value>() {
-        let (key, _) = pair.map_err(|_| spec_error(&id, "spec keys must be strings"))?;
-        if !SPEC_KEYS.contains(&key.as_str()) {
-            return Err(spec_error(&id, format!("unknown spec key {key:?}")));
-        }
-    }
-    let category = required_category(spec, &id)?;
+    let fields = spec.fields;
+    let id = required(fields.id, UNKNOWN_ID, "id")?;
+    let category = required_category(fields.category, &id)?;
     let definition = SessionOptionDefinition {
         id: Arc::clone(&id),
         owner: SessionOptionOwner::Plugin {
             plugin: Arc::clone(&pending.plugin),
             generation: pending.generation,
         },
-        name: required_string(spec, &id, "name")?,
-        description: required_string(spec, &id, "description")?,
+        name: required(fields.name, &id, "name")?,
+        description: required(fields.description, &id, "description")?,
         category,
-        values: parse_values(spec, &id)?,
+        values: validate_values(fields.values, &id)?,
         free_value: None,
-        initial_value: required_string(spec, &id, "initial_value")?,
-        persistent: spec.get::<Option<bool>>("persistent")?.unwrap_or(false),
+        initial_value: required(fields.initial_value, &id, "initial_value")?,
+        persistent: fields.persistent,
     };
     definition
         .validate()
         .map_err(|error| spec_error(&id, error.to_string()))?;
-    Ok((definition, spec.get("validate")?))
+    Ok((definition, spec.validate))
 }
 
 fn validation_guard(lua: &Lua) -> Result<ValidationGuard, SessionOptionError> {
@@ -298,10 +322,10 @@ fn validate_value(
 fn register_session_option(
     lua: &Lua,
     #[ctx] pending: PendingSessionOptions,
-    spec: Table,
+    spec: SessionOptionDef,
 ) -> LuaResult<()> {
     crate::runtime::require_plugin_load(lua, &pending.plugin, "register_session_option")?;
-    let (definition, validator) = parse_definition(&pending, &spec)?;
+    let (definition, validator) = parse_definition(&pending, spec)?;
     let mut definitions = pending.definitions.lock_unpoisoned();
     if definitions
         .iter()
@@ -333,48 +357,46 @@ fn register_session_option(
 ///   print(option.id, option.name)
 /// end
 #[lua_fn]
-fn get_session_options(lua: &Lua) -> LuaResult<Table> {
+fn get_session_options(lua: &Lua) -> LuaResult<Value> {
     let plugins = lua
         .app_data_ref::<SessionOptionCatalog>()
         .map(|catalog| catalog.definitions())
         .unwrap_or_default();
-    let definitions = settable_builtin_definitions().into_iter().chain(plugins);
-    let list = lua.create_table()?;
-    for definition in definitions {
-        list.push(definition_table(lua, &definition)?)?;
-    }
-    Ok(list)
+    let definitions: Vec<SessionOptionDefinition> = settable_builtin_definitions()
+        .into_iter()
+        .chain(plugins)
+        .collect();
+    let infos: Vec<SessionOptionInfo<'_>> =
+        definitions.iter().map(SessionOptionInfo::from).collect();
+    to_lua(lua, &infos)
 }
 
-fn definition_table(lua: &Lua, definition: &SessionOptionDefinition) -> LuaResult<Table> {
-    let option = lua.create_table()?;
-    option.set("id", definition.id.as_ref())?;
-    option.set("name", definition.name.as_ref())?;
-    option.set("description", definition.description.as_ref())?;
-    option.set(
-        "category",
-        match definition.category {
-            SessionOptionCategory::Model => "model",
-            SessionOptionCategory::Mode => "mode",
-        },
-    )?;
-    option.set("persistent", definition.persistent)?;
-    option.set(
-        "owner",
-        match &definition.owner {
-            SessionOptionOwner::Builtin => "builtin",
-            SessionOptionOwner::Plugin { plugin, .. } => plugin.as_ref(),
-        },
-    )?;
-    let values = lua.create_table()?;
-    for value in definition.values.iter() {
-        let item = lua.create_table()?;
-        item.set("value", value.value.as_ref())?;
-        item.set("name", value.name.as_ref())?;
-        values.push(item)?;
+#[derive(Serialize)]
+struct SessionOptionInfo<'a> {
+    id: &'a str,
+    name: &'a str,
+    description: &'a str,
+    category: SessionOptionCategory,
+    persistent: bool,
+    owner: &'a str,
+    values: &'a [SessionOptionValue],
+}
+
+impl<'a> From<&'a SessionOptionDefinition> for SessionOptionInfo<'a> {
+    fn from(definition: &'a SessionOptionDefinition) -> Self {
+        Self {
+            id: &definition.id,
+            name: &definition.name,
+            description: &definition.description,
+            category: definition.category,
+            persistent: definition.persistent,
+            owner: match &definition.owner {
+                SessionOptionOwner::Builtin => BUILTIN_OWNER,
+                SessionOptionOwner::Plugin { plugin, .. } => plugin,
+            },
+            values: &definition.values,
+        }
     }
-    option.set("values", values)?;
-    Ok(option)
 }
 
 lua_table! {
@@ -485,6 +507,7 @@ mod tests {
     use makima_domain::ModelId;
     use makima_domain::id::MakimaId;
     use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
+    use mlua::Table;
     use test_case::test_case;
 
     use super::*;

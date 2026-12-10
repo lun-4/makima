@@ -7,7 +7,7 @@ use makima_storage::{
     session_state::StateChange, session_state::StoredAgentLifecycle,
     session_state::StoredAgentRecord, session_state::validate_plugin_value,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -17,7 +17,8 @@ use std::{
 };
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StateScope {
     Agent,
     Session,
@@ -46,7 +47,8 @@ pub struct RawStateSnapshot {
     pub version: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum StateChangeReason {
     Commit,
     Resume,

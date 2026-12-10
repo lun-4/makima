@@ -11,9 +11,11 @@ use makima_domain::Timeouts;
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_storage::auth::PLUGIN_STORES_DIR;
 use mlua::{Function, Lua, Result as LuaResult, UserDataFields};
+use serde::Serialize;
 use tracing::warn;
 
 use crate::api::provider::valid_id;
+use crate::api::util::lua_serde::to_lua;
 use crate::credentials::Store;
 
 pub(crate) const NET_TIMEOUT_ENV: &str = "MAKIMA_NET_TIMEOUT_SECS";
@@ -140,6 +142,14 @@ fn net_timeout(raw: Option<&str>) -> Duration {
     }
 }
 
+/// The `makima.net.send` timeout fields a ctx `send` fills in, in seconds.
+#[derive(Serialize)]
+struct SendTimeouts {
+    connect_timeout: f64,
+    low_speed_timeout: f64,
+    idle_timeout: f64,
+}
+
 fn with_timeouts(
     lua: &Lua,
     send: &Function,
@@ -147,10 +157,14 @@ fn with_timeouts(
     low_speed: Duration,
     idle: Duration,
 ) -> LuaResult<Function> {
-    let defaults = lua.create_table()?;
-    defaults.set("connect_timeout", connect.as_secs_f64())?;
-    defaults.set("low_speed_timeout", low_speed.as_secs_f64())?;
-    defaults.set("idle_timeout", idle.as_secs_f64())?;
+    let defaults = to_lua(
+        lua,
+        &SendTimeouts {
+            connect_timeout: connect.as_secs_f64(),
+            low_speed_timeout: low_speed.as_secs_f64(),
+            idle_timeout: idle.as_secs_f64(),
+        },
+    )?;
     lua.load(SEND_WITH_DEFAULTS)
         .set_name("=ctx send")
         .call((send.clone(), defaults))

@@ -198,7 +198,7 @@ fn list(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
 ///   Any other option key is an error.
 /// @return (Agent?, string?) Nonowning child handle. Garbage collection does not close it.
 #[lua_fn]
-async fn spawn(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> mlua::Result<Pair<LuaAgent>> {
+async fn spawn(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: LuaValue) -> mlua::Result<Pair<LuaAgent>> {
     compaction_guard(&ctx, None)?;
     let (_, parent) = try_pair!(context_graph(&lua, &ctx));
     try_pair!(scope(&lua, &ctx, parent));

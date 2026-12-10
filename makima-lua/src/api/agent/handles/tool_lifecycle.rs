@@ -1,19 +1,27 @@
 use std::sync::Arc;
 
-use makima_agent::actor::{ToolIdleFence, ToolTransition};
+use makima_agent::actor::{ToolFact, ToolIdleFence, ToolTransition};
 use makima_agent::tools::{ToolRegistry, ToolSource};
 use makima_agent::{AgentId, AgentManagerHandle, CancelToken, TurnId};
 use makima_domain::id::MakimaId;
 use makima_storage::plugin_session::{PluginRecord, PluginSession};
-use mlua::{Function, Lua, LuaSerdeExt, Table, UserData, UserDataMethods, UserDataRef};
+use mlua::{
+    FromLua, Function, IntoLua, Lua, UserData, UserDataMethods, UserDataRef, Value as LuaValue,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use super::LuaAgent;
 use crate::api::session_option::ensure_validation_not_in_progress;
 use crate::api::util::command::{UiAction, ui_send};
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
 use crate::api::util::pair::{err_pair, try_pair};
 use crate::docs::{FnDoc, ParamDoc};
 use crate::runtime::{active_task_id, current_plugin, in_delegated_tool, validate_plugin_effect};
+
+const RECORD_NOT_OBJECT: &str = "session record must be a table with string keys";
+const BOUNDARY_NOT_TABLE: &str = "tool transition boundary is not a table";
 
 struct RecordAccess {
     session: PluginSession,
@@ -41,16 +49,66 @@ impl UserData for RecordAccess {
             try_pair!(this.validate(lua));
             let record = try_pair!(this.session.read(&this.owner, &key));
             Ok((
-                record.map(|record| lua.to_value(&record)).transpose()?,
+                record.map(|record| LuaJson(JsonValue::Object(record))),
                 None,
             ))
         });
-        methods.add_method("write", |lua, this, (key, record): (String, Table)| {
+        methods.add_method("write", |lua, this, (key, record): (String, LuaValue)| {
             try_pair!(this.validate(lua));
-            let record: PluginRecord = lua.from_value(mlua::Value::Table(record))?;
+            let LuaJson(JsonValue::Object(record)) = LuaJson::from_lua(record, lua)? else {
+                return Err(mlua::Error::runtime(RECORD_NOT_OBJECT));
+            };
+            let record: PluginRecord = record;
             try_pair!(this.session.write(&this.owner, &key, &record));
             Ok((Some(true), None))
         });
+    }
+}
+
+/// The facts a tool lifecycle reducer folds, with its record access.
+struct TransitionBoundary<'a> {
+    facts: TransitionFacts<'a>,
+    record: RecordAccess,
+}
+
+#[derive(Serialize)]
+struct TransitionFacts<'a> {
+    facts: &'a [ToolFact],
+    latest: Option<String>,
+    plan: bool,
+    faulted: bool,
+    closing: bool,
+}
+
+impl IntoLua for TransitionBoundary<'_> {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<LuaValue> {
+        let LuaValue::Table(boundary) = to_lua(lua, &self.facts)? else {
+            return Err(mlua::Error::runtime(BOUNDARY_NOT_TABLE));
+        };
+        boundary.set("record", self.record)?;
+        Ok(LuaValue::Table(boundary))
+    }
+}
+
+/// A reducer's answer: the revision to publish and its counter scope.
+#[derive(Deserialize)]
+struct ActiveRevision {
+    revision: MakimaId,
+    scope: MakimaId,
+}
+
+from_lua_serde!(ActiveRevision);
+
+/// `tool_transition`'s result: `{ wake? }`.
+struct TransitionReply {
+    wake: Option<IdleWake>,
+}
+
+impl IntoLua for TransitionReply {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<LuaValue> {
+        let reply = lua.create_table()?;
+        reply.set("wake", self.wake)?;
+        Ok(LuaValue::Table(reply))
     }
 }
 
@@ -193,60 +251,47 @@ pub(crate) fn register_methods<M: UserDataMethods<LuaAgent>>(methods: &mut M) {
                 _cancel: cancel,
             };
             let transition = &reservation.transition;
-            let boundary = lua.create_table()?;
-            boundary.set("facts", lua.to_value(&transition.facts)?)?;
-            boundary.set("latest", transition.latest.map(|id| id.to_string()))?;
-            boundary.set("plan", transition.plan)?;
-            boundary.set("faulted", transition.faulted)?;
-            boundary.set("closing", transition.closing)?;
-            boundary.set(
-                "record",
-                RecordAccess {
+            let boundary = TransitionBoundary {
+                facts: TransitionFacts {
+                    facts: &transition.facts,
+                    latest: transition.latest.map(|id| id.to_string()),
+                    plan: transition.plan,
+                    faulted: transition.faulted,
+                    closing: transition.closing,
+                },
+                record: RecordAccess {
                     session,
                     owner: trusted.plugin.clone(),
                     task: active_task_id(lua),
                     cancel: token,
                 },
-            )?;
+            };
             // A reducer must not yield across the transition reservation. In
             // particular no other Lua command can interleave with record publication.
-            let active: Option<Table> = try_pair!(
+            let active: Option<ActiveRevision> = try_pair!(
                 smol::block_on(futures_lite::future::poll_once(reduce.call_async(boundary)))
                     .unwrap_or_else(|| Err(mlua::Error::runtime("tool reducer cannot yield")))
             );
-            let active = active
-                .map(|active| -> mlua::Result<_> {
-                    let parse = |key| {
-                        active
-                            .get::<String>(key)?
-                            .parse::<MakimaId>()
-                            .map_err(mlua::Error::runtime)
-                    };
-                    Ok((parse("revision")?, parse("scope")?))
-                })
-                .transpose()?;
+            let active = active.map(|active| (active.revision, active.scope));
             try_pair!(trusted.validate_target(lua, &trusted.target));
             let fence = try_pair!(
                 agent
                     .manager
                     .finish_tool_transition(agent.id, &name, transition, active)
             );
-            let reply = lua.create_table()?;
-            if let (Some(fence), Some(after)) = (fence, transition.latest) {
-                reply.set(
-                    "wake",
-                    IdleWake {
-                        fence,
-                        agent: agent.id,
-                        manager: agent.manager.clone(),
-                        after,
-                        owner: trusted.plugin.clone(),
-                        generation: trusted.generation,
-                        revoke: trusted.plugin_revocation().clone(),
-                    },
-                )?;
-            }
-            Ok((Some(reply), None))
+            let wake = match (fence, transition.latest) {
+                (Some(fence), Some(after)) => Some(IdleWake {
+                    fence,
+                    agent: agent.id,
+                    manager: agent.manager.clone(),
+                    after,
+                    owner: trusted.plugin.clone(),
+                    generation: trusted.generation,
+                    revoke: trusted.plugin_revocation().clone(),
+                }),
+                _ => None,
+            };
+            Ok((Some(TransitionReply { wake }), None))
         },
     );
     methods.add_method(

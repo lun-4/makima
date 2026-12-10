@@ -21,9 +21,10 @@ use smol::unblock;
 use tracing::warn;
 
 use crate::api::env::host_state_dir;
+use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, pair, try_pair};
 use crate::ctx::Ctx;
-use crate::provider::{HOST_STOPPED, ProviderJob, serialize_options};
+use crate::provider::{HOST_STOPPED, ProviderJob};
 use crate::runtime::{LoadingPlugin, Request, RequestTx, strip_traceback};
 
 const EMPTY_REFRESH: &str = "refresh returned nil with no stored credentials";
@@ -63,7 +64,7 @@ async fn read(lua: Lua, this: UserDataRef<Store>) -> LuaResult<Pair<LuaValue>> {
     let (dir, name) = try_pair!(location(&lua, &this));
     drop(this);
     match unblock(move || load_credentials(&dir, &name)).await {
-        Some(value) => Ok((Some(lua.to_value_with(&value, serialize_options())?), None)),
+        Some(value) => Ok((Some(to_lua(&lua, &value)?), None)),
         None => Ok((None, None)),
     }
 }
@@ -135,11 +136,10 @@ async fn refresh(
             Err(error) => Err(error.into()),
         },
     };
-    let to_lua = |value: &Value| lua.to_value_with(value, serialize_options());
     match result {
-        Ok(Some(value)) => Ok((to_lua(&value)?, LuaValue::Nil)),
+        Ok(Some(value)) => Ok((to_lua(&lua, &value)?, LuaValue::Nil)),
         Ok(None) => Ok((LuaValue::Nil, LuaValue::Nil)),
-        Err(error) => Ok((LuaValue::Nil, to_lua(&error)?)),
+        Err(error) => Ok((LuaValue::Nil, to_lua(&lua, &error)?)),
     }
 }
 
@@ -233,7 +233,7 @@ async fn run_refresh(lua: &Lua, name: &Arc<str>, refresh: Function) -> RefreshRe
     let (read_dir, read_name) = (dir.clone(), Arc::clone(name));
     let current = unblock(move || load_credentials(&read_dir, &read_name)).await;
     let current_lua = match &current {
-        Some(value) => lua.to_value_with(value, serialize_options()),
+        Some(value) => to_lua(lua, value),
         None => Ok(LuaValue::Nil),
     }
     .map_err(|error| error.to_string())?;

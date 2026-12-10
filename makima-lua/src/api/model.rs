@@ -4,12 +4,12 @@
 use makima_lua_macro::{lua_fn, lua_table};
 use std::sync::Arc;
 
-use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
-use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
+use makima_providers::{ProviderRegistry, ThinkingConfig};
+use mlua::{Lua, Result as LuaResult, Value};
 
+use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::selection::model_id_from_lua;
-use crate::provider::serialize_options;
 
 const REGISTRY_UNAVAILABLE: &str = "provider registry unavailable";
 
@@ -32,19 +32,14 @@ fn info(lua: &Lua, model: Value) -> LuaResult<Pair<Value>> {
     let Some(providers) = lua.app_data_ref::<Arc<ProviderRegistry>>() else {
         return Ok(err_pair(REGISTRY_UNAVAILABLE));
     };
-    let model = match model_id_from_lua(lua, model) {
+    let model = match model_id_from_lua(model) {
         Ok(model) => model,
         Err(error) => return Ok(err_pair(error)),
     };
     match providers.model(&model) {
-        Ok(model) => Ok((Some(model_value(lua, &model)?), None)),
+        Ok(model) => Ok((Some(to_lua(lua, &model)?), None)),
         Err(error) => Ok(err_pair(error.to_string())),
     }
-}
-
-/// A model as Lua sees it, shared by every API that reports one.
-pub(crate) fn model_value(lua: &Lua, model: &Model) -> LuaResult<Value> {
-    lua.to_value_with(model, serialize_options())
 }
 
 /// Lists the thinking levels a selection accepts, from `off` to `max`. A
@@ -54,8 +49,8 @@ pub(crate) fn model_value(lua: &Lua, model: &Model) -> LuaResult<Value> {
 /// @example
 /// local levels = makima.model.thinking_levels()
 #[lua_fn]
-fn thinking_levels(lua: &Lua) -> LuaResult<Table> {
-    lua.create_sequence_from(ThinkingConfig::options().iter().copied())
+fn thinking_levels(_lua: &Lua) -> LuaResult<Vec<&'static str>> {
+    Ok(ThinkingConfig::options().to_vec())
 }
 
 lua_table! {

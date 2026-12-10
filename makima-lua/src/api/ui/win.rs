@@ -2,13 +2,12 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use makima_lua_macro::{lua_class, lua_fn};
-use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
+use mlua::{AnyUserData, IntoLua, Lua, Result as LuaResult};
+use serde::Serialize;
 
-use super::{parse_footer, try_parse_dimension};
-use crate::api::util::command::{
-    Anchor, Border, FloatConfigPatch, Split, TitlePos, WinCommand, WinEvent,
-};
-use crate::api::util::convert::opt_bool;
+use super::WinOpts;
+use crate::api::util::command::{WinCommand, WinEvent};
+use crate::api::util::lua_serde::into_lua_serde;
 use crate::docs::{FnDoc, ParamDoc};
 
 /// All mutable state is in `Cell`s so every Lua method takes a shared
@@ -62,39 +61,43 @@ impl Drop for WinHandle {
     }
 }
 
-fn tagged(lua: &Lua, ty: &str) -> LuaResult<Table> {
-    let tbl = lua.create_table()?;
-    tbl.set("type", ty)?;
-    Ok(tbl)
+/// What `win:recv()` answers: a [`WinEvent`], or a timeout when the caller
+/// passed `timeout_ms`.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RecvEvent {
+    Key {
+        key: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Paste {
+        text: String,
+    },
+    /// `row` is 1-based; 0 means the border, title or footer.
+    Click {
+        row: u16,
+        col: u16,
+    },
+    Close,
+    Timeout,
 }
 
-fn event_table(lua: &Lua, event: WinEvent) -> LuaResult<Table> {
-    match event {
-        WinEvent::Key { key } => {
-            let tbl = tagged(lua, "key")?;
-            tbl.set("key", key)?;
-            Ok(tbl)
+impl From<WinEvent> for RecvEvent {
+    fn from(event: WinEvent) -> Self {
+        match event {
+            WinEvent::Key { key } => Self::Key { key },
+            WinEvent::Resize { width, height } => Self::Resize { width, height },
+            WinEvent::Paste { text } => Self::Paste { text },
+            WinEvent::Click { row, col } => Self::Click { row, col },
+            WinEvent::Close => Self::Close,
         }
-        WinEvent::Resize { width, height } => {
-            let tbl = tagged(lua, "resize")?;
-            tbl.set("width", width)?;
-            tbl.set("height", height)?;
-            Ok(tbl)
-        }
-        WinEvent::Paste { text } => {
-            let tbl = tagged(lua, "paste")?;
-            tbl.set("text", text)?;
-            Ok(tbl)
-        }
-        WinEvent::Click { row, col } => {
-            let tbl = tagged(lua, "click")?;
-            tbl.set("row", row)?;
-            tbl.set("col", col)?;
-            Ok(tbl)
-        }
-        WinEvent::Close => tagged(lua, "close"),
     }
 }
+
+into_lua_serde!(RecvEvent);
 
 #[allow(non_upper_case_globals)]
 const recv__doc: FnDoc = FnDoc {
@@ -150,7 +153,7 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
                     };
                     match smol::future::or(recv, timeout).await {
                         Some(res) => res,
-                        None => return Ok(mlua::Value::Table(tagged(&lua, "timeout")?)),
+                        None => return RecvEvent::Timeout.into_lua(&lua),
                     }
                 }
                 None => rx.recv_async().await,
@@ -160,7 +163,7 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
                     if matches!(event, WinEvent::Close) {
                         ud.borrow::<WinHandle>()?.closed.set(true);
                     }
-                    Ok(mlua::Value::Table(event_table(&lua, event)?))
+                    RecvEvent::from(event).into_lua(&lua)
                 }
                 Err(_) => {
                     ud.borrow::<WinHandle>()?.closed.set(true);
@@ -192,45 +195,11 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
 /// @example
 /// win:set_config({ title = "Updated!", width = "80%" })
 #[lua_fn]
-fn set_config(_lua: &Lua, this: &WinHandle, opts: Table) -> LuaResult<()> {
+fn set_config(_lua: &Lua, this: &WinHandle, opts: WinOpts) -> LuaResult<()> {
     if this.closed.get() {
         return Ok(());
     }
-    let mut patch = FloatConfigPatch::default();
-    if let Ok(t) = opts.get::<String>("title") {
-        patch.title = Some(t);
-    }
-    if let Ok(f) = parse_footer(&opts)
-        && !f.is_empty()
-    {
-        patch.footer = Some(f);
-    }
-    if let Ok(b) = opts.get::<String>("border") {
-        patch.border = Some(Border::parse(&b));
-    }
-    if let Ok(tp) = opts.get::<String>("title_pos") {
-        patch.title_pos = Some(TitlePos::parse(&tp));
-    }
-    if let Ok(a) = opts.get::<String>("anchor") {
-        patch.anchor = Some(Anchor::parse(&a));
-    }
-    if let Ok(z) = opts.get::<u16>("zindex") {
-        patch.zindex = Some(z);
-    }
-    patch.cursor_line = opt_bool(&opts, "cursor_line");
-    if let Ok(rt) = opts.get::<usize>("reserved_top") {
-        patch.reserved_top = Some(rt);
-    }
-    if let Ok(s) = opts.get::<String>("split") {
-        patch.split = Some(Split::parse(&s));
-    }
-    if let Ok(o) = opts.get::<u16>("order") {
-        patch.order = Some(o);
-    }
-    patch.needs_input = opt_bool(&opts, "needs_input");
-    patch.width = try_parse_dimension(&opts, "width");
-    patch.height = try_parse_dimension(&opts, "height");
-    this.send(WinCommand::SetConfig(patch));
+    this.send(WinCommand::SetConfig(opts.into_patch()));
     Ok(())
 }
 
@@ -522,7 +491,13 @@ mod tests {
     #[test]
     fn click_event_table_maps_row_and_col() {
         let lua = mlua::Lua::new();
-        let table = event_table(&lua, WinEvent::Click { row: 3, col: 4 }).unwrap();
+        let table: mlua::Table = lua
+            .unpack(
+                RecvEvent::from(WinEvent::Click { row: 3, col: 4 })
+                    .into_lua(&lua)
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(table.get::<String>("type").unwrap(), "click");
         assert_eq!(table.get::<u16>("row").unwrap(), 3);
         assert_eq!(table.get::<u16>("col").unwrap(), 4);

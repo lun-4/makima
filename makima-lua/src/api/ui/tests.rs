@@ -1,7 +1,6 @@
 use super::*;
+use crate::api::util::lua_serde::from_lua;
 use makima_agent::SubmitWhen;
-use makima_highlight::StyledSegment;
-use mlua::Lua;
 use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -178,41 +177,44 @@ fn standalone_editor_roundtrip_preserves_exit_code() {
     });
 }
 
-fn footer_entry(lua: &Lua, key: &str, label: &str) -> Table {
-    let t = lua.create_table().unwrap();
-    t.raw_set(1, key).unwrap();
-    t.raw_set(2, label).unwrap();
-    t
+fn win_opts(lua: &Lua, source: &str) -> LuaResult<WinOpts> {
+    from_lua(lua.load(format!("return {source}")).eval().unwrap())
+}
+
+fn field_opts(lua: &Lua, key: &str, value: Option<&str>) -> WinOpts {
+    let table = lua.create_table().unwrap();
+    table.raw_set(key, value).unwrap();
+    from_lua(LuaValue::Table(table)).unwrap()
 }
 
 #[test]
-fn parse_footer_missing_returns_empty() {
+fn footer_missing_is_empty() {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    assert!(parse_footer(&tbl).unwrap().is_empty());
+    assert!(
+        win_opts(&lua, "{}")
+            .unwrap()
+            .into_config()
+            .footer
+            .is_empty()
+    );
 }
 
 #[test]
-fn parse_footer_non_table_value_returns_empty() {
+fn footer_non_table_value_errors() {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("footer", "not a table").unwrap();
-    assert!(parse_footer(&tbl).unwrap().is_empty());
+    assert!(win_opts(&lua, r#"{ footer = "not a table" }"#).is_err());
 }
 
 #[test]
-fn parse_footer_preserves_entry_order() {
+fn footer_preserves_entry_order() {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    let entries = lua.create_table().unwrap();
-    entries.raw_set(1, footer_entry(&lua, "q", "quit")).unwrap();
-    entries.raw_set(2, footer_entry(&lua, "j", "down")).unwrap();
-    entries.raw_set(3, footer_entry(&lua, "k", "up")).unwrap();
-    tbl.raw_set("footer", entries).unwrap();
-
-    let parsed = parse_footer(&tbl).unwrap();
+    let opts = win_opts(
+        &lua,
+        r#"{ footer = { { "q", "quit" }, { "j", "down" }, { "k", "up" } } }"#,
+    )
+    .unwrap();
     assert_eq!(
-        parsed,
+        opts.into_config().footer,
         vec![
             ("q".into(), "quit".into()),
             ("j".into(), "down".into()),
@@ -221,41 +223,11 @@ fn parse_footer_preserves_entry_order() {
     );
 }
 
-#[test]
-fn parse_footer_missing_label_errors() {
+#[test_case(r#"{ footer = { { "q" } } }"# ; "missing_label")]
+#[test_case(r#"{ footer = { { "q", {} } } }"# ; "non_string_element")]
+fn footer_bad_entry_errors(source: &str) {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    let entries = lua.create_table().unwrap();
-    let one_elem = lua.create_table().unwrap();
-    one_elem.raw_set(1, "q").unwrap();
-    entries.raw_set(1, one_elem).unwrap();
-    tbl.raw_set("footer", entries).unwrap();
-
-    assert!(parse_footer(&tbl).is_err());
-}
-
-#[test]
-fn parse_footer_non_string_element_errors() {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    let entries = lua.create_table().unwrap();
-    let bad = lua.create_table().unwrap();
-    bad.raw_set(1, "q").unwrap();
-    bad.raw_set(2, lua.create_table().unwrap()).unwrap();
-    entries.raw_set(1, bad).unwrap();
-    tbl.raw_set("footer", entries).unwrap();
-
-    assert!(parse_footer(&tbl).is_err());
-}
-
-fn lua_table(lua: &Lua, source: &str) -> Table {
-    lua.load(format!("return {source}")).eval().unwrap()
-}
-
-fn field_table(lua: &Lua, key: &str, value: Option<&str>) -> Table {
-    let table = lua.create_table().unwrap();
-    table.raw_set(key, value).unwrap();
-    table
+    assert!(win_opts(&lua, source).is_err());
 }
 
 #[test_case("{ width = 42 }", Some(Dimension::Abs(42)) ; "numeric_is_abs")]
@@ -266,22 +238,27 @@ fn field_table(lua: &Lua, key: &str, value: Option<&str>) -> Table {
 #[test_case("{}", None ; "missing_key")]
 #[test_case(r#"{ width = "abc" }"#, None ; "non_numeric_string")]
 #[test_case(r#"{ width = "xx%" }"#, None ; "malformed_percent")]
-fn try_parse_dimension_cases(source: &str, expected: Option<Dimension>) {
+fn patch_dimension_cases(source: &str, expected: Option<Dimension>) {
+    let lua = Lua::new();
+    assert_eq!(win_opts(&lua, source).unwrap().into_patch().width, expected);
+}
+
+#[test_case("{}" ; "missing_key")]
+#[test_case(r#"{ width = "garbage" }"# ; "invalid_value")]
+fn config_dimension_falls_back_to_default(source: &str) {
     let lua = Lua::new();
     assert_eq!(
-        try_parse_dimension(&lua_table(&lua, source), "width"),
-        expected
+        win_opts(&lua, source).unwrap().into_config().width,
+        FloatConfig::default().width
     );
 }
 
-#[test_case("{}", Dimension::Percent(60) ; "missing_key")]
-#[test_case(r#"{ width = "garbage" }"#, Dimension::Abs(80) ; "invalid_value")]
-fn parse_dimension_falls_back_to_default(source: &str, default: Dimension) {
+#[test_case("{ width = -1 }" ; "negative")]
+#[test_case("{ width = 1.5 }" ; "fractional")]
+#[test_case("{ width = true }" ; "boolean")]
+fn dimension_wrong_type_errors(source: &str) {
     let lua = Lua::new();
-    assert_eq!(
-        parse_dimension(&lua_table(&lua, source), "width", default),
-        default
-    );
+    assert!(win_opts(&lua, source).is_err());
 }
 
 #[test_case(Some("NW"), Anchor::NW ; "nw")]
@@ -292,7 +269,10 @@ fn parse_dimension_falls_back_to_default(source: &str, default: Dimension) {
 #[test_case(None, Anchor::default() ; "missing_uses_default")]
 fn parse_anchor_cases(input: Option<&str>, expected: Anchor) {
     let lua = Lua::new();
-    assert_eq!(parse_anchor(&field_table(&lua, "anchor", input)), expected);
+    assert_eq!(
+        field_opts(&lua, "anchor", input).into_config().anchor,
+        expected
+    );
 }
 
 #[test_case(Some("none"), Border::None ; "none")]
@@ -303,7 +283,10 @@ fn parse_anchor_cases(input: Option<&str>, expected: Anchor) {
 #[test_case(None, Border::default() ; "missing_uses_default")]
 fn parse_border_cases(input: Option<&str>, expected: Border) {
     let lua = Lua::new();
-    assert_eq!(parse_border(&field_table(&lua, "border", input)), expected);
+    assert_eq!(
+        field_opts(&lua, "border", input).into_config().border,
+        expected
+    );
 }
 
 #[test_case(None, TitlePos::default() ; "missing_uses_default")]
@@ -314,9 +297,14 @@ fn parse_border_cases(input: Option<&str>, expected: Border) {
 fn parse_title_pos_cases(input: Option<&str>, expected: TitlePos) {
     let lua = Lua::new();
     assert_eq!(
-        parse_title_pos(&field_table(&lua, "title_pos", input)),
+        field_opts(&lua, "title_pos", input).into_config().title_pos,
         expected
     );
+}
+
+fn segments_to_lua_lines(lua: &Lua, lines: &[Vec<StyledSegment>]) -> Table {
+    lua.unpack(lines_to_lua(lua, &highlighted_lines(lines.to_vec())).unwrap())
+        .unwrap()
 }
 
 fn seg(text: &str, bold: bool) -> StyledSegment {
@@ -332,7 +320,7 @@ fn seg(text: &str, bold: bool) -> StyledSegment {
 #[test]
 fn segments_to_lua_lines_empty_input() {
     let lua = Lua::new();
-    let result = segments_to_lua_lines(&lua, &[]).unwrap();
+    let result = segments_to_lua_lines(&lua, &[]);
     assert_eq!(result.len().unwrap(), 0);
 }
 
@@ -340,7 +328,7 @@ fn segments_to_lua_lines_empty_input() {
 fn segments_to_lua_lines_shape_and_fg_hex() {
     let lua = Lua::new();
     let lines = vec![vec![seg("fn ", true), seg("main", false)]];
-    let result = segments_to_lua_lines(&lua, &lines).unwrap();
+    let result = segments_to_lua_lines(&lua, &lines);
 
     assert_eq!(result.len().unwrap(), 1);
     let line: Table = result.get(1).unwrap();
@@ -368,7 +356,7 @@ fn segments_to_lua_lines_preserves_utf8() {
     let lua = Lua::new();
     let utf8 = "héllo 🦀 ✨";
     let lines = vec![vec![seg(utf8, false)]];
-    let result = segments_to_lua_lines(&lua, &lines).unwrap();
+    let result = segments_to_lua_lines(&lua, &lines);
     let line: Table = result.get(1).unwrap();
     let span: Table = line.get(1).unwrap();
     let text: String = span.get(1).unwrap();
@@ -390,7 +378,8 @@ const MD_WIDTH: u16 = 80;
 
 fn render_markdown(lua: &Lua, input: &str) -> Table {
     let lines = makima_markdown::render::render(input, MD_WIDTH);
-    markdown_lines_to_lua(lua, &lines).unwrap()
+    lua.unpack(lines_to_lua(lua, &markdown_lines(lines)).unwrap())
+        .unwrap()
 }
 
 fn span_style(line: &Table, idx: usize) -> String {
@@ -510,7 +499,7 @@ fn segments_to_lua_lines_modifier_flags_only_present_when_true() {
         seg_full("a", false, true, true),
         seg_full("b", false, false, false),
     ]];
-    let result = segments_to_lua_lines(&lua, &lines).unwrap();
+    let result = segments_to_lua_lines(&lua, &lines);
     let line: Table = result.get(1).unwrap();
     let s1: Table = line.get(1).unwrap();
     let st1: Table = s1.get(2).unwrap();
@@ -526,7 +515,7 @@ fn segments_to_lua_lines_modifier_flags_only_present_when_true() {
 fn segments_to_lua_lines_preserves_line_order() {
     let lua = Lua::new();
     let lines = vec![vec![seg("a", false)], vec![seg("b", false)]];
-    let result = segments_to_lua_lines(&lua, &lines).unwrap();
+    let result = segments_to_lua_lines(&lua, &lines);
     assert_eq!(result.len().unwrap(), 2);
     let l1: Table = result.get(1).unwrap();
     let l2: Table = result.get(2).unwrap();
@@ -615,8 +604,7 @@ fn emphasis_style_name_combos(
 }
 
 #[test]
-fn span_style_to_lua_highlight() {
-    let lua = Lua::new();
+fn markdown_style_highlight_is_inline() {
     for (bold, italic, underline) in [(true, false, false), (true, true, true)] {
         let span = makima_markdown::render::Span {
             text: "tok".into(),
@@ -628,22 +616,15 @@ fn span_style_to_lua_highlight() {
             },
             emphasis: makima_markdown::Emphasis::default(),
         };
-        let val = span_style_to_lua(&lua, &span).unwrap();
-        let tbl = match val {
-            mlua::Value::Table(t) => t,
-            other => panic!("expected table, got {other:?}"),
-        };
-        assert_eq!(tbl.get::<String>("fg").unwrap(), ORANGE_HEX);
-        assert_eq!(tbl.get::<bool>("bold").unwrap(), bold);
         assert_eq!(
-            tbl.get::<Option<bool>>("italic").unwrap().unwrap_or(false),
-            italic
-        );
-        assert_eq!(
-            tbl.get::<Option<bool>>("underline")
-                .unwrap()
-                .unwrap_or(false),
-            underline
+            markdown_style(&span),
+            SpanStyle::Inline(InlineStyle {
+                fg: Some((255, 128, 0)),
+                bold,
+                italic,
+                underline,
+                ..InlineStyle::default()
+            })
         );
     }
 }
