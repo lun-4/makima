@@ -352,21 +352,18 @@ lua_class! {
 #[cfg(test)]
 pub(super) mod tests {
     use std::io::{Read, Write};
-    #[cfg(unix)]
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::net::{TcpListener, TcpStream};
     use std::thread::{self, JoinHandle};
 
     use flume::{Receiver, Sender};
     use futures_lite::future::poll_once;
-    #[cfg(unix)]
-    use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
     use test_case::test_case;
 
     use super::*;
     use crate::api::net::{NON_HTTP_URL_ERR, create_net_table};
     use crate::plugin_permissions::PluginPermissions;
     use crate::runtime::TaskScope;
+    use crate::test_support::refused_addr;
     use crate::test_support::{HANG_GUARD, bounded};
 
     const SHORT_IDLE_SECS: f64 = 0.2;
@@ -633,15 +630,10 @@ pub(super) mod tests {
         server.join().unwrap();
     }
 
-    /// Bound but never listening: the port stays ours for the whole test and
-    /// the kernel refuses every connect to it.
-    #[cfg(unix)]
     #[test]
     fn refused_connection_is_a_connect_failure() {
-        let bound = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
-        bind(&bound, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = SocketAddr::try_from(getsockname(&bound).unwrap()).unwrap();
-        let url = format!("http://{addr}/");
+        let refused = refused_addr();
+        let url = format!("http://{}/", refused.addr);
         let err = smol::block_on(bounded(open(params(&url)))).err().unwrap();
         assert!(err.starts_with(CONNECT_FAILED_ERR), "{err}");
     }

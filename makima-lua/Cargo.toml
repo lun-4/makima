@@ -8,7 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-test-support = ["dep:globset"]
+test-support = ["dep:globset", "rustix/net"]
 
 [dependencies]
 makima-domain = { workspace = true }
@@ -94,9 +94,6 @@ tree-sitter-make = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
-
-[target.'cfg(unix)'.dev-dependencies]
-rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 makima-storage = { workspace = true, features = ["test-util"] }

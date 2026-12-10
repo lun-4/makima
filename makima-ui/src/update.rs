@@ -54,11 +54,10 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     #[cfg(unix)]
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::thread;
 
     #[cfg(unix)]
-    use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
+    use makima_lua::test_support::refused_addr;
     use test_case::test_case;
 
     use super::*;
@@ -108,16 +107,11 @@ mod tests {
         assert_eq!(latest.get(), expected);
     }
 
-    /// Bound but never listening: the port stays ours for the whole test and
-    /// the kernel refuses every connect to it.
-    #[cfg(unix)]
     #[test]
     fn unreachable_server_publishes_nothing() {
-        let bound = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
-        bind(&bound, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = SocketAddr::try_from(getsockname(&bound).unwrap()).unwrap();
+        let refused = refused_addr();
         let latest = LatestVersion::isolated();
-        smol::block_on(check(latest, &format!("http://{addr}/")));
+        smol::block_on(check(latest, &format!("http://{}/", refused.addr)));
         assert_eq!(latest.get(), None);
     }
 }
