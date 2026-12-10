@@ -12,11 +12,12 @@ use makima_agent::{
     TurnTicket,
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use mlua::UserDataRef;
 use serde_json::{Value, json};
@@ -150,12 +151,12 @@ pub(super) fn canned_reply_with_usage(text: &str, usage: TokenUsage) -> StreamRe
 #[test]
 fn inherit_provider_selects_reuse_branch_over_model_spec() {
     let ctx = stub_ctx(&AgentMode::Build);
-    let parent_model = ctx.model.spec();
+    let parent_model = ctx.model.id.clone();
     let parent_provider = Arc::clone(&ctx.provider);
     let agent = AgentContext::from(&ctx);
 
     let (model, provider) = smol::block_on(build_session_provider(
-        &Some("anthropic/claude-opus-4-20250514".into()),
+        Some(&ModelId::new("anthropic", "claude-opus-4-20250514")),
         true,
         &agent,
         None,
@@ -166,7 +167,7 @@ fn inherit_provider_selects_reuse_branch_over_model_spec() {
         Arc::ptr_eq(&provider, &parent_provider),
         "must reuse parent provider"
     );
-    assert_eq!(model.spec(), parent_model, "must reuse parent model");
+    assert_eq!(model.id, parent_model, "must reuse parent model");
 }
 
 #[test]
@@ -175,7 +176,7 @@ fn absent_model_spec_reuses_parent_provider() {
     let parent_provider = Arc::clone(&ctx.provider);
     let agent = AgentContext::from(&ctx);
 
-    let (_, provider) = smol::block_on(build_session_provider(&None, false, &agent, None)).unwrap();
+    let (_, provider) = smol::block_on(build_session_provider(None, false, &agent, None)).unwrap();
     assert!(Arc::ptr_eq(&provider, &parent_provider));
 }
 
@@ -235,7 +236,7 @@ fn turn(usage: TokenUsage, cost: f64) -> AgentEvent {
     AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
         message: Message::default(),
         usage,
-        model: "test-model".into(),
+        model: ModelId::new("test", "model"),
         cost: Some(cost),
         context_size: None,
         context_window: 0,
@@ -358,7 +359,7 @@ impl Provider for HangingProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -419,7 +420,7 @@ impl Provider for StreamOnceProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -528,7 +529,7 @@ fn session_fixture(
         custom_system: String::new(),
         replace_system: false,
         tools: RequestTools::default(),
-        opts: makima_providers::RequestOptions {
+        opts: makima_providers::ModelSettings {
             thinking: ThinkingConfig::Off,
             fast: false,
         },
@@ -826,7 +827,7 @@ fn executed_cancelled_turn_relays_history_once() {
             _system: &'a str,
             _tools: &'a Value,
             _event_tx: &'a flume::Sender<ProviderEvent>,
-            _opts: RequestOptions,
+            _opts: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -1353,7 +1354,7 @@ impl Provider for FailOnceProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,

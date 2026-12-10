@@ -118,7 +118,7 @@ function M.spawn_opts(opts)
     silent = true,
   }
   if opts.auto_model then
-    out.model = { spec = opts.auto_model }
+    out.model = opts.auto_model
   end
   return out
 end

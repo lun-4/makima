@@ -50,9 +50,10 @@ use makima_lua::{
 };
 use makima_providers::PreparedProvider;
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model, ModelTiers,
-    ObservationSource, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
-    StreamResponse, ThinkingConfig, TokenUsage, provider::BoxFuture, provider::Provider,
+    AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model, ModelId,
+    ModelSettings, ModelTiers, ObservationSource, ProviderEvent, RequestDelivery, RetryKind, Role,
+    StopReason, StreamResponse, ThinkingConfig, TokenUsage, provider::BoxFuture,
+    provider::Provider,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
@@ -90,7 +91,7 @@ const BUNDLED_TASK_INSTRUCTIONS: &str = "admitted bundled task fixture instructi
 struct CapturedRequest {
     model: String,
     messages: Vec<Message>,
-    options: RequestOptions,
+    options: ModelSettings,
     system: String,
     tools: Value,
     operation_id: Arc<str>,
@@ -176,7 +177,7 @@ impl CheckpointWriter<SessionCheckpoint> for GatedConfigCheckpoint {
         Box::pin(async move {
             let config = &request.snapshot.config.as_ref().unwrap().config;
             let candidate = json!({
-                "model": config.model.spec(),
+                "model": config.model.id.to_string(),
                 "thinking": config.thinking.to_string(),
                 "fast": config.fast,
                 "mode": config.mode.id().key(),
@@ -221,8 +222,8 @@ fn gated_config_mutations(
                 session_id: id,
                 catalog: SessionOptionCatalog::default(),
                 definitions: builtin_option_definitions(
-                    config.model.spec(),
-                    [Arc::from(config.model.spec()), Arc::from(FAST_MODEL)],
+                    &config.model.id,
+                    [config.model.id.clone(), support::model_id(FAST_MODEL)],
                     false,
                     false,
                     false,
@@ -238,9 +239,9 @@ fn gated_config_mutations(
             *committed.lock().unwrap() = Some(Arc::clone(&config));
             handle.bind_actor(
                 target.clone(),
-                Arc::new(move |spec| {
+                Arc::new(move |id| {
                     let provider = Arc::clone(&provider);
-                    let model = Model::from_spec(&spec).unwrap();
+                    let model = Model::from_id(id);
                     Box::pin(async move { Ok(PreparedProvider { model, provider }) })
                 }),
                 Arc::new(move |commit| {
@@ -260,7 +261,7 @@ fn gated_config_mutations(
 struct RegisteredOrchestrationTargets {
     targets: Mutex<Vec<TrustedTarget>>,
     selected: AtomicUsize,
-    models: Result<Vec<String>, String>,
+    models: Result<Vec<ModelId>, String>,
     config_mutations: Option<ConfigMutationReserver>,
     completion: Option<TurnCompletion>,
 }
@@ -344,12 +345,13 @@ impl OrchestrationServices for RegisteredOrchestrationTargets {
         }
     }
 
-    fn available_models(&self, target: &makima_agent::AgentRef) -> Result<Vec<String>, String> {
+    fn available_models(&self, target: &makima_agent::AgentRef) -> Result<Vec<Model>, String> {
         let template = self.template(target)?;
         self.models.clone().map(|models| {
             models
-                .into_iter()
-                .filter(|spec| template.model_policy.allows(spec))
+                .iter()
+                .filter(|id| template.model_policy.allows(id))
+                .filter_map(|id| template.providers.model(id).ok())
                 .collect()
         })
     }
@@ -389,7 +391,7 @@ impl Provider for ScriptedProvider {
         system: &'a str,
         tools: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        options: RequestOptions,
+        options: ModelSettings,
         _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -399,7 +401,7 @@ impl Provider for ScriptedProvider {
             let (fail, failure) = flume::bounded(1);
             self.requests
                 .send(CapturedRequest {
-                    model: model.spec(),
+                    model: model.id.to_string(),
                     messages: messages.to_vec(),
                     options,
                     system: system.into(),
@@ -863,8 +865,10 @@ impl Fixture {
             let providers = host
                 .provider_registry(Timeouts::default(), ModelTiers::default())
                 .unwrap();
-            let prepared =
-                smol::block_on(providers.prepare(providers.model(spec).unwrap())).unwrap();
+            let prepared = smol::block_on(
+                providers.prepare(providers.model(&support::model_id(spec)).unwrap()),
+            )
+            .unwrap();
             *prepared_provider.lock().unwrap() = Arc::clone(&prepared.provider);
             context.provider = prepared.provider;
             context.model = Arc::new(prepared.model);

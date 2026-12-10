@@ -8,7 +8,7 @@ use makima_agent::actor::{ConfigChange, ConfigPatch, EffectiveAgentConfig};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, publication_claim};
 use makima_domain::ModelPolicy;
 use makima_providers::provider::ModelBatch;
-use makima_providers::{Model, ProviderRegistry};
+use makima_providers::{Model, ModelId, ProviderRegistry};
 use tracing::warn;
 
 use super::{AgentOrchestration, commit_config_change};
@@ -18,12 +18,12 @@ use super::{AgentOrchestration, commit_config_change};
 /// refresh lands whenever discovery does.
 pub const ACTIVE_DISCOVERY_BOUND: Duration = Duration::from_secs(3);
 
-/// The process's one model catalog. Discovery merges every provider's specs
+/// The process's one model catalog. Discovery merges every provider's models
 /// into it, refreshes the agents of each attached orchestration and
 /// republishes their sessions' model values.
 #[derive(Clone, Default)]
 pub struct ModelCatalog {
-    specs: Arc<ArcSwapOption<Vec<String>>>,
+    models: Arc<ArcSwapOption<Vec<ModelId>>>,
     attached: Arc<Mutex<Vec<Weak<AgentOrchestration>>>>,
     providers: Arc<ProviderRegistry>,
 }
@@ -59,28 +59,27 @@ impl Discovery {
 }
 
 impl ModelCatalog {
-    /// Seeded with the specs known without a network round trip.
+    /// Seeded with the models known without a network round trip.
     pub fn offline(providers: Arc<ProviderRegistry>, policy: &ModelPolicy) -> Self {
         let catalog = Self {
             providers,
             ..Self::default()
         };
         catalog
-            .specs
-            .store(Some(Arc::new(catalog.providers.offline_specs(policy))));
+            .models
+            .store(Some(Arc::new(catalog.providers.offline_ids(policy))));
         catalog
     }
 
-    pub fn specs(&self) -> Arc<ArcSwapOption<Vec<String>>> {
-        Arc::clone(&self.specs)
+    pub fn models(&self) -> Arc<ArcSwapOption<Vec<ModelId>>> {
+        Arc::clone(&self.models)
     }
 
-    pub fn snapshot(&self) -> Vec<Arc<str>> {
-        self.specs
+    pub fn snapshot(&self) -> Vec<ModelId> {
+        self.models
             .load()
             .iter()
-            .flat_map(|specs| specs.iter())
-            .map(|spec| Arc::from(spec.as_str()))
+            .flat_map(|models| models.iter().cloned())
             .collect()
     }
 
@@ -144,20 +143,20 @@ impl ModelCatalog {
 
     /// Merges {models}, listed by {provider} when one, in; the returned
     /// future commits a metadata refresh for every attached agent on a listed
-    /// spec or on {provider} whose model prepares differently now and, when
+    /// model or on {provider} whose model prepares differently now and, when
     /// the catalog grew, republishes each attached session's model values.
     /// A refresh is decided before its change is reserved, so an agent that
     /// is already right is never held; one that a change in flight overtook
     /// is refreshed from the config it commits over rather than lost.
     pub fn apply(
         &self,
-        models: Vec<String>,
+        models: Vec<ModelId>,
         provider: Option<Arc<str>>,
     ) -> impl Future<Output = ()> + Send + use<> {
         let mut grown = false;
-        self.specs.rcu(|current| {
+        self.models.rcu(|current| {
             let known = current.as_deref().map_or(&[][..], Vec::as_slice);
-            let fresh = models.iter().filter(|spec| !known.contains(spec));
+            let fresh = models.iter().filter(|model| !known.contains(model));
             let mut merged = known.to_vec();
             merged.extend(fresh.cloned());
             grown = merged.len() > known.len();
@@ -166,7 +165,7 @@ impl ModelCatalog {
             }
             Some(Arc::new(merged))
         });
-        let specs = grown.then(|| self.snapshot());
+        let known = grown.then(|| self.snapshot());
         let orchestrations = self
             .attached
             .lock_unpoisoned()
@@ -175,7 +174,7 @@ impl ModelCatalog {
             .collect::<Vec<_>>();
         let providers = Arc::clone(&self.providers);
         let listed = move |model: &Model| {
-            provider.as_deref() == Some(&*model.provider) || models.contains(&model.spec())
+            provider.as_deref() == Some(&*model.id.provider) || models.contains(&model.id)
         };
         async move {
             for orchestration in orchestrations {
@@ -210,15 +209,15 @@ impl ModelCatalog {
                             warn!(agent = %target.id(), %error, "failed to refresh discovered model");
                         }
                     }
-                    let Some((coordinator, specs)) = root
+                    let Some((coordinator, known)) = root
                         .template
                         .session_id
                         .and_then(|session| SessionCoordinatorHandle::resolve(session.id()).ok())
-                        .zip(specs.clone())
+                        .zip(known.clone())
                     else {
                         continue;
                     };
-                    if let Err(error) = coordinator.update_model_values(specs).await {
+                    if let Err(error) = coordinator.update_model_values(known).await {
                         warn!(session = %coordinator.session_id(), %error, "failed to publish discovered models");
                     }
                 }
@@ -228,5 +227,5 @@ impl ModelCatalog {
 }
 
 fn same_target(left: &EffectiveAgentConfig, right: &EffectiveAgentConfig) -> bool {
-    Arc::ptr_eq(&left.provider, &right.provider) && left.model.spec() == right.model.spec()
+    Arc::ptr_eq(&left.provider, &right.provider) && left.model.id == right.model.id
 }

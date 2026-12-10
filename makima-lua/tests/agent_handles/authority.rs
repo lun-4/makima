@@ -31,9 +31,9 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
                     local root = assert(ctx:agent())
                     local before = assert(root:config(ctx)).model
                     local models, err = root:available_models(ctx)
-                    assert(err == nil and #models == 1 and models[1] == "{FAST_MODEL}")
+                    assert(err == nil and #models == 1 and models[1].provider .. "/" .. models[1].id == "{FAST_MODEL}")
                     local after = assert(root:config(ctx)).model
-                    assert(before.spec == after.spec and before.thinking == after.thinking and before.fast == after.fast)
+                    assert(before.provider == after.provider and before.id == after.id and before.thinking == after.thinking and before.fast == after.fast)
                     assert(assert(ctx:agent()):id() == root:id())
                 end,
             }})
@@ -59,9 +59,9 @@ fn trusted_model_catalog_filters_destination_policy_and_preserves_error_pair() {
             template,
         }]);
         services.models = Ok(vec![
-            UPDATED_MODEL.into(),
-            FAST_MODEL.into(),
-            "openai/gpt-4.1".into(),
+            support::model_id(UPDATED_MODEL),
+            support::model_id(FAST_MODEL),
+            support::model_id("openai/gpt-4.1"),
         ]);
         handle.install_orchestration_services(Arc::new(services));
         fixture._host.wait_for_worker_barrier_for_test();
@@ -107,19 +107,19 @@ fn trusted_config_callback_survives_subscription_gc_and_revocation(shutdown: boo
                 name = "/pr7_gc_config", tui_only = false,
                 handler = function(_, ctx)
                     local root = assert(ctx:agent())
-                    local selection = assert(root:set_model(ctx, {{ spec = "{FAST_MODEL}", thinking = "low", fast = true }}))
-                    assert(selection.spec == "{FAST_MODEL}" and selection.thinking == "low" and selection.fast == true)
+                    local selection = assert(root:set_model(ctx, {{ {fast_model}, thinking = "low", fast = true }}))
+                    assert(selection.provider .. "/" .. selection.id == "{FAST_MODEL}" and selection.thinking == "low" and selection.fast == true)
                     local disabled, selection_err = root:set_model(ctx, {{ fast = false }})
                     assert(disabled and selection_err == nil, selection_err)
-                    assert(disabled.spec == selection.spec and disabled.thinking == selection.thinking and disabled.fast == false)
+                    assert(disabled.provider == selection.provider and disabled.id == selection.id and disabled.thinking == selection.thinking and disabled.fast == false)
                     local restored = assert(root:set_model(ctx, selection))
-                    for _, key in ipairs({{ "spec", "thinking", "fast" }}) do assert(restored[key] == selection[key]) end
+                    for _, key in ipairs({{ "provider", "id", "thinking", "fast" }}) do assert(restored[key] == selection[key]) end
                     local roundtrip = assert(root:config(ctx)).model
-                    for _, key in ipairs({{ "spec", "thinking", "fast" }}) do assert(selection[key] == roundtrip[key]) end
+                    for _, key in ipairs({{ "provider", "id", "thinking", "fast" }}) do assert(selection[key] == roundtrip[key]) end
                     assert(assert(root:config(ctx)).mode == "build")
                     local subscription = assert(root:on_config_change(ctx, function(event, callback_ctx)
                         assert(event.data.agent_id == root:id() and event.data.mode == "plan" and event.data.generation > 0)
-                        for _, key in ipairs({{ "spec", "thinking", "fast" }}) do assert(event.data.selection[key] == selection[key]) end
+                        for _, key in ipairs({{ "provider", "id", "thinking", "fast" }}) do assert(event.data.selection[key] == selection[key]) end
                         assert(assert(root:config(callback_ctx)).mode == "plan")
                         local child = assert(makima.agent.spawn(callback_ctx, {{ inherit_provider = true, silent = true, tools = {{}} }}))
                         assert(child:defer_close(callback_ctx))
@@ -146,13 +146,14 @@ fn trusted_config_callback_survives_subscription_gc_and_revocation(shutdown: boo
                         if agent:id() == root:id() then
                             found = true
                             assert(assert(agent:config(ctx)).mode == "plan")
-                            assert(assert(agent:config(ctx)).model.spec == selection.spec)
+                            local listed = assert(agent:config(ctx)).model
+                            assert(listed.provider == selection.provider and listed.id == selection.id)
                         end
                     end
                     assert(found)
                 end,
             }})
-        "#)).unwrap();
+        "#, fast_model = support::lua_model(FAST_MODEL))).unwrap();
         let setup = run_command(&fixture._host.command_registry(), "/pr7_gc_config", 0, None);
         assert_eq!(setup.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
         fixture._host.collect_garbage_for_test().unwrap();
@@ -457,17 +458,17 @@ fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
                 name = "/pr5_spawn_config", tui_only = false,
                 handler = function(_, ctx)
                     local parent = assert(ctx:agent())
-                    assert(parent:set_model(ctx, {{ spec = "{FAST_MODEL}", thinking = "low", fast = true }}))
+                    assert(parent:set_model(ctx, {{ {fast_model}, thinking = "low", fast = true }}))
                     assert(parent:set_mode(ctx, "plan") == "plan")
                     local child = assert(makima.agent.spawn(ctx, {{ silent = true, tools = {{}} }}))
                     local selection = assert(child:config(ctx)).model
-                    assert(selection.spec == "{FAST_MODEL}")
+                    assert(selection.provider .. "/" .. selection.id == "{FAST_MODEL}")
                     assert(selection.thinking == "low" and selection.fast == true)
                     assert(assert(assert(child:send(ctx, "inherited configuration", {{ when = "idle" }})):wait(ctx)).text == "{FIRST_REPLY}")
                     assert(child:close(ctx))
                 end,
             }})
-        "#)).unwrap();
+        "#, fast_model = support::lua_model(FAST_MODEL))).unwrap();
         fixture._host.wait_for_worker_barrier_for_test();
         let command = run_command(
             &fixture._host.command_registry(),
@@ -494,7 +495,7 @@ fn trusted_spawn_inherits_configuration_committed_in_same_invocation() {
             .effective_config()
             .unwrap()
             .unwrap();
-        assert_eq!(config.model.spec(), FAST_MODEL);
+        assert_eq!(config.model.id.to_string(), FAST_MODEL);
         assert_eq!(config.thinking, ThinkingConfig::Effort(Effort::Low));
         assert!(config.fast);
         assert!(
@@ -798,7 +799,8 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
         let mut restricted_template = build_template.clone();
         restricted_template.mode = AgentMode::Plan("/test/destination-plan.md".into());
         restricted_template.model_policy = Arc::new(
-            makima_domain::ModelPolicy::new(&[support::default_model().spec()], &[]).unwrap(),
+            makima_domain::ModelPolicy::new(&[support::default_model().id.to_string()], &[])
+                .unwrap(),
         );
         let services = Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -834,7 +836,7 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
                     local before = assert(target:config(ctx)).model
                     local selection, selection_err = target:set_model(ctx, {{ thinking = "low" }})
                     assert(selection and selection_err == nil, selection_err)
-                    assert(selection.spec == before.spec and selection.fast == before.fast and selection.thinking == "low")
+                    assert(selection.provider == before.provider and selection.id == before.id and selection.fast == before.fast and selection.thinking == "low")
                     assert(assert(target:config(ctx)).model.thinking == selection.thinking)
                 end,
             }})
@@ -863,7 +865,10 @@ fn trusted_mode_changes_preserve_registered_target_model_policy() {
             .effective_config()
             .unwrap();
         assert!(matches!(config.mode, AgentMode::Build));
-        assert_eq!(config.model.spec(), support::default_model().spec());
+        assert_eq!(
+            config.model.id.to_string(),
+            support::default_model().id.to_string()
+        );
         assert_eq!(config.thinking, ThinkingConfig::Effort(Effort::Low));
         shutdown_manager(&owner.manager).await;
         shutdown_manager(&restricted.manager).await;
@@ -978,7 +983,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
         let coordinator = Arc::new(Mutex::new(None));
         let path = disk.path().join("config.json");
         let baseline = json!({
-            "model": support::default_model().spec(),
+            "model": support::default_model().id.to_string(),
             "thinking": "off", "fast": false, "mode": "build",
         });
         std::fs::write(&path, serde_json::to_vec(&baseline).unwrap()).unwrap();
@@ -1006,7 +1011,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
             local admitted = assert(ctx:model())
             assert(admitted.thinking == "off", tostring(admitted.thinking))
             local sentinel = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true, tools = {{}} }}))
-            local changed, err = agent:set_model(ctx, {{ spec = "{FAST_MODEL}", thinking = "high", fast = true }})
+            local changed, err = agent:set_model(ctx, {{ {fast_model}, thinking = "high", fast = true }})
             assert(changed, err)
             if {keep_authority} then
                 assert(assert(agent:config(ctx)).model.thinking == "high")
@@ -1014,6 +1019,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
                 assert(sentinel:close(ctx))
             end
         "#,
+                fast_model = support::lua_model(FAST_MODEL),
                 keep_authority = revoke_plugin.is_none(),
             ),
         );
@@ -1028,7 +1034,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
         let handle = coordinator.lock().unwrap().clone().unwrap();
         let previous_options = handle.read().options();
         for (id, expected) in [
-            ("model", support::default_model().spec().as_str()),
+            ("model", support::default_model().id.to_string().as_str()),
             ("thinking", "off"),
             ("fast", "disabled"),
         ] {
@@ -1039,7 +1045,10 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
                 .unwrap();
             assert_eq!(option.current_value.as_ref(), expected);
         }
-        assert_eq!(previous.model.spec(), support::default_model().spec());
+        assert_eq!(
+            previous.model.id.to_string(),
+            support::default_model().id.to_string()
+        );
         assert_eq!(previous.thinking, ThinkingConfig::Off);
         assert!(!previous.fast);
         assert_eq!(previous.mode, AgentMode::Build);
@@ -1101,7 +1110,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
             assert_eq!(options, previous_options);
             assert_eq!(saved, baseline);
         } else {
-            assert_eq!(current.model.spec(), FAST_MODEL);
+            assert_eq!(current.model.id.to_string(), FAST_MODEL);
             assert_eq!(current.thinking, ThinkingConfig::Effort(Effort::High));
             assert!(current.fast);
             assert_eq!(current.mode, AgentMode::Build);
@@ -1121,7 +1130,7 @@ fn tool_ctx_reads_the_admitted_model_after_the_agent_commits_a_change(
             assert_eq!(
                 saved,
                 json!({
-                    "model": current.model.spec(), "thinking": current.thinking.to_string(),
+                    "model": current.model.id.to_string(), "thinking": current.thinking.to_string(),
                     "fast": current.fast, "mode": current.mode.id().key(),
                 })
             );
@@ -1603,7 +1612,7 @@ fn delegated_tools_cannot_reach_trusted_entry_points() {
             makima.api.exec_autocmds("User", { pattern = "pr5_escape" })
             for name, mutate in pairs({
                 mode_reset = function() return makima.api.mode.reset() end,
-                session_set_default_thinking = function() return makima.session.set_default_thinking("max") end,
+                session_set_default_thinking = function() return makima.session.set_default_thinking({ thinking = "max" }) end,
             }) do
                 local changed, mutate_err = mutate()
                 assert(changed == nil and mutate_err == host_mutation_error, name .. ": " .. tostring(mutate_err))

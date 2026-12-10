@@ -15,7 +15,7 @@ use makima_agent::{AgentMode, ToolOutput};
 use makima_config::AgentConfig;
 use makima_lua::test_support::{InMemoryFs, PluginHostGuard, spawn_host_with_fs_for_tests};
 use makima_lua::{CompletionCtx, EventHandle};
-use makima_providers::Model;
+use makima_providers::{Model, ModelId};
 
 const SKILL_PLUGIN: &str = "skill";
 const SKILL_TOOL: &str = "skill";
@@ -75,7 +75,7 @@ fn boot() -> (EventHandle, PluginHostGuard) {
 }
 
 fn skill_description(registry: &ToolRegistry) -> String {
-    let model = Model::from_spec(MODEL_SPEC).expect("model spec");
+    let model = Model::from_id(ModelId::parse(MODEL_SPEC).expect("model spec"));
     let filter = ToolFilter::from_config(&AgentConfig::default(), &model, &[]);
     let ctx = DescriptionContext {
         filter: &filter,

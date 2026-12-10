@@ -16,8 +16,8 @@ use makima_agent::tools::ToolRegistry;
 use makima_domain::Timeouts;
 use makima_lua::{Bundle, PluginHost};
 use makima_providers::{
-    ContentBlock, Invocation, InvocationPurpose, Message, ModelTiers, PreparedProvider,
-    RequestDelivery, RequestOptions, Role,
+    ContentBlock, Invocation, InvocationPurpose, Message, ModelSettings, ModelTiers,
+    PreparedProvider, RequestDelivery, Role,
 };
 use serde_json::{Value, json};
 
@@ -140,7 +140,7 @@ fn provider_request(c: &mut Criterion) {
                         system,
                         &tools,
                         &events_tx,
-                        RequestOptions::default(),
+                        ModelSettings::default(),
                         None,
                         &invocation,
                         RequestDelivery::untracked(),

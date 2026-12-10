@@ -563,9 +563,13 @@ impl UserData for LuaCtx {
             let Some(agent) = this.agent() else {
                 return Ok(this.cap_err_pair("model"));
             };
-            let selection =
-                makima_providers::CompleteModelSelection::from_model(&agent.model, agent.opts);
-            Ok((Some(lua.to_value(&selection)?), None))
+            let report = makima_providers::ModelReport::Resolved(
+                makima_providers::Model::clone(&agent.model).resolve(agent.opts),
+            );
+            Ok((
+                Some(lua.to_value_with(&report, crate::provider::serialize_options())?),
+                None,
+            ))
         });
         methods.add_method("mode", |lua, this, ()| {
             try_pair!(this.validate_origin(lua));

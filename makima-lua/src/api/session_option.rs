@@ -482,6 +482,7 @@ mod tests {
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_domain::ModelId;
     use makima_domain::id::MakimaId;
     use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
     use test_case::test_case;
@@ -504,8 +505,8 @@ mod tests {
             session_id: id,
             catalog: catalog.clone(),
             definitions: builtin_option_definitions(
-                "test/model",
-                [Arc::from("test/model")],
+                &ModelId::new("test", "model"),
+                [ModelId::new("test", "model")],
                 false,
                 false,
                 false,

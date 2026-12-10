@@ -10,6 +10,7 @@ use makima_agent::prompt::{PromptId, Slot};
 use makima_agent::tools::ToolRegistry;
 use makima_lua::test_support::{InMemoryFs, spawn_host_with_fs_for_tests};
 use makima_lua::{CompletionCtx, EventHandle, ItemSpec, PluginHost};
+use makima_providers::ModelId;
 
 const SKILL_SRC: &str = include_str!("../../../plugins/skill/init.lua");
 const TASK_SRC: &str = include_str!("../../../plugins/task/init.lua");
@@ -104,7 +105,7 @@ fn ctx_models_flow_into_model_items() {
     let (_host, eh) = host_with_real_plugins();
     let c = CompletionCtx {
         mode: BUILD_MODE.into(),
-        models: vec![MODEL_SPEC.into()],
+        models: vec![ModelId::parse(MODEL_SPEC).unwrap()],
     };
     let items = eh.collect_completion_items(&c);
     let models = labels(&items, "model");

@@ -38,12 +38,15 @@ use std::sync::Arc;
 ///                            `type` of `string`, `integer`, `enum`, `file`,
 ///                            `directory`, or `model`. Enum descriptors also require a
 ///                            non-empty `choices` array of distinct strings.
-///                            A `model` value is a string: a model spec with
+///                            A `model` token is `provider/model-id` text with
 ///                            optional `key=value` options (trailing tokens on a
 ///                            variadic argument, or the brace form
-///                            `spec{key=value,...}`). The handler receives the
-///                            raw string in `opts.values`/`fargs` and parses it
-///                            itself. Trailing options complete only on a
+///                            `provider/model-id{key=value,...}`). The handler
+///                            receives each token parsed in `opts.values`: a
+///                            selection table `{provider, id, thinking, fast}`
+///                            with absent fields nil, or `{query, thinking, fast}`
+///                            when the text has no `/` and names no exact model.
+///                            `fargs` keeps the raw text. Trailing options complete only on a
 ///                            variadic model argument; the brace form completes
 ///                            in any position.
 ///                            `optional` and `variadic` are false by default.

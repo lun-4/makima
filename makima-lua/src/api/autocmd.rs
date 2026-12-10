@@ -371,7 +371,8 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 /// `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
 /// `context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
 /// a compaction) settled, not after a config change alone, and adds `settled`;
-/// `"ConfigChanged"` adds `generation`, `selection` and `mode`;
+/// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
+/// is the model as `Agent:config` reports it);
 /// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`.
 /// `"CompactionStarted"` fires when any compaction begins (manual, automatic
 /// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,

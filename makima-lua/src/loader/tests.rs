@@ -17,13 +17,14 @@ use makima_agent::test_util::MockBackend;
 use makima_agent::tools::test_support::stub_ctx_with_session;
 use makima_agent::tools::{ToolContext, ToolRegistry};
 use makima_agent::{ActorBackend, AgentMode, EffectiveAgentConfig, RunSettings, SessionMailbox};
+use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_providers::PreparedProvider;
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointRequest,
     CheckpointWriter, ClaimingWriter,
 };
-use makima_storage::session_state::StateChange;
+use makima_storage::session_state::{StateChange, StoredOptions};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::thread;
@@ -257,14 +258,17 @@ fn test_coordinator_with_checkpoint(
         session_id: id,
         catalog,
         definitions: builtin_option_definitions(
-            "test/model",
-            [Arc::from("test/model")],
+            &ModelId::new("test", "model"),
+            [ModelId::new("test", "model")],
             false,
             false,
             false,
             makima_agent::ThinkingConfig::Off,
         ),
-        persisted_options,
+        persisted_options: StoredOptions {
+            values: persisted_options,
+            pending_fast_model: None,
+        },
         model_policy: Arc::default(),
         checkpoint,
         mailbox: SessionMailbox::new(id),
@@ -2215,7 +2219,8 @@ fn prompt_first_missing_then_successful_is_recorded_and_survives_restore() {
     );
     commit(update);
     let snapshot = manager.journal().snapshot();
-    let mut stored = Session::<Message, TokenUsage, ToolOutput>::new("test/context", "/");
+    let mut stored =
+        Session::<Message, TokenUsage, ToolOutput>::new(ModelId::new("test", "context"), "/");
     snapshot.apply_to(&mut stored).unwrap();
     let restored_journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
     let restored_histories = restored_journal.checkpoint_snapshot().unwrap().histories;

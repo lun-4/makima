@@ -1,5 +1,6 @@
 -- `@model:` completion source and expander. Pairs `@model:spec` candidates
--- with the available-models list the UI passes through `ctx.models`, and
+-- with the available models (`{provider, id}` tables) the UI passes through
+-- `ctx.models`, and
 -- rewrites `@model:spec` (and the `@m:` alias) into a `<model:spec>` intent token
 -- at submit. Standalone `@model:` with no subagent has no effect: use `/model`
 -- to switch the session model.
@@ -8,7 +9,8 @@ makima.api.register_completion_source("model", {
   get_items = function(ctx)
     local models = ctx.models or {}
     local items = {}
-    for _, spec in ipairs(models) do
+    for _, model in ipairs(models) do
+      local spec = model.provider .. "/" .. model.id
       items[#items + 1] = {
         label = "model:" .. spec,
         kind = "model",

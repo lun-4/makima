@@ -18,10 +18,10 @@ use makima_domain::id::SessionRef;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, ModelTiers,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
     PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage,
-    RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RequestOptions, RetryKind,
-    StopReason, StreamResponse, TokenUsage,
+    RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind, StopReason,
+    StreamResponse, ThinkingConfig, TokenUsage,
 };
 use mlua::{
     AnyUserData, FromLua, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey,
@@ -361,13 +361,13 @@ impl ProviderBackend for LuaBackend {
             })
             .await?;
             let model = match adjusted {
-                Some(info) if info.id != model.id => {
+                Some(info) if *info.id != *model.id.id => {
                     return Err(config_error(format!(
                         "prepare returned model {:?} for {:?}",
-                        info.id, model.id
+                        info.id, model.id.id
                     )));
                 }
-                Some(info) => Model::from_info(&model.provider, &info, &tiers),
+                Some(info) => Model::from_info(&model.id.provider, &info, &tiers),
                 None => model,
             };
             Ok(PreparedProvider {
@@ -578,9 +578,10 @@ async fn instance_key_count(
     }
 }
 
+/// The model as its own provider addresses it: the provider is implied.
 #[derive(Serialize)]
 struct RequestModel {
-    id: String,
+    id: Arc<str>,
     max_output_tokens: Option<u32>,
     context_window: u32,
 }
@@ -591,8 +592,8 @@ struct StreamRequest {
     system: String,
     messages: Vec<Message>,
     tools: Value,
-    #[serde(flatten)]
-    options: RequestOptions,
+    thinking: ThinkingConfig,
+    fast: bool,
     session_id: Option<SessionRef>,
     invocation: Invocation,
 }
@@ -729,21 +730,22 @@ impl Provider for LuaProvider {
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         let request = StreamRequest {
             model: RequestModel {
-                id: model.id.clone(),
+                id: Arc::clone(&model.id.id),
                 max_output_tokens: model.max_output_tokens,
                 context_window: model.context_window,
             },
             system: system.to_owned(),
             messages: messages.to_vec(),
             tools: tools.clone(),
-            options: opts,
+            thinking: opts.thinking,
+            fast: opts.fast,
             session_id: session_id.cloned(),
             invocation: invocation.clone(),
         };

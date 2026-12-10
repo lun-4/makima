@@ -31,7 +31,7 @@ use makima_agent::{
 use makima_domain::conversation::ConversationLink;
 use makima_domain::id::MakimaId;
 use makima_providers::provider;
-use makima_providers::{Message, Model, ModelSelection, RequestOptions};
+use makima_providers::{Message, Model, ModelSelection, ModelSelectionPatch, ModelSettings};
 use makima_storage::session_state::{StoredAgentSpec, StoredForkInputs, StoredModeCeiling};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
 use serde_json::Value as JsonValue;
@@ -210,7 +210,7 @@ impl SessionParent {
 }
 
 pub(super) struct SessionOptions {
-    pub(super) selection: ModelSelection,
+    pub(super) selection: ModelSelectionPatch,
     pub(super) system: Option<String>,
     pub(super) replace_system: bool,
     /// Seed history, with dangling tool calls already closed.
@@ -290,7 +290,7 @@ impl SessionOptions {
         let inherit_provider = opts
             .get::<Option<bool>>("inherit_provider")?
             .unwrap_or(false);
-        let fast = selection.fast.unwrap_or(parent.context.opts.fast);
+        let fast = selection.settings.fast.unwrap_or(parent.context.opts.fast);
         let mcp = opts.get::<Option<bool>>("mcp")?.unwrap_or(true);
         let temporary =
             opts.get::<Option<bool>>("temporary")?.unwrap_or(false) || parent.is_temporary();
@@ -579,7 +579,7 @@ pub(super) fn add_lua_local_tools(
 pub(super) struct ChildSettings {
     pub(super) model: Model,
     pub(super) provider: Arc<dyn provider::Provider>,
-    pub(super) opts: RequestOptions,
+    pub(super) opts: ModelSettings,
     pub(super) mode: AgentMode,
 }
 
@@ -593,13 +593,13 @@ impl ChildSettings {
         let parent_thinking = parent.context.opts.thinking;
         let thinking = options
             .selection
+            .settings
             .thinking
             .map_or(parent_thinking, |t| t.clamp_to(parent_thinking));
-        let opts = RequestOptions {
+        let opts = model.clamp(ModelSettings {
             thinking,
             fast: options.fast,
-        }
-        .clamped(&model);
+        });
         let mode = parent.context.mode.clone();
         Self {
             model,
@@ -882,10 +882,10 @@ pub(super) async fn build_session(
     let prepare = lua
         .app_data_ref::<SessionProviderPreparer>()
         .map(|p| Arc::clone(&p));
-    let model_spec = options.selection.spec.as_deref().map(str::to_owned);
+    let requested = options.selection.model_id();
     let (model, provider) = try_pair!(
         build_session_provider(
-            &model_spec,
+            requested.as_ref(),
             options.inherit_provider,
             &parent.context,
             prepare
@@ -907,11 +907,7 @@ pub(super) async fn build_session(
     ));
 
     let spec = StoredAgentSpec {
-        model: ModelSelection {
-            spec: Some(child.model.spec().into()),
-            thinking: Some(child.opts.thinking),
-            fast: Some(child.opts.fast),
-        },
+        model: ModelSelection::new(child.model.id.clone(), child.opts).into(),
         system: options.system.clone().unwrap_or_default(),
         replace_system: options.replace_system,
         tools: tools
@@ -993,7 +989,7 @@ pub(super) async fn open_session(
     publication: SpawnPublication,
     seed: SessionSeed,
 ) -> Result<LuaSession, String> {
-    let model_annotation = child.model.spec();
+    let model_annotation = child.model.id.to_string();
     let model_id = child.model.id.clone();
     let audience = options.audience;
     let name = options.name.clone();
@@ -1150,11 +1146,14 @@ pub(in crate::api::agent) async fn build_fork(
         structured: None,
     };
     let options = SessionOptions {
-        selection: ModelSelection {
-            spec: Some(policy.model.spec().into()),
-            thinking: Some(policy.thinking),
-            fast: Some(policy.fast),
-        },
+        selection: ModelSelection::new(
+            policy.model.id.clone(),
+            ModelSettings {
+                thinking: policy.thinking,
+                fast: policy.fast,
+            },
+        )
+        .into(),
         system: Some(inputs.system.clone()),
         replace_system: true,
         messages: Vec::new(),
@@ -1174,7 +1173,7 @@ pub(in crate::api::agent) async fn build_fork(
     let child = ChildSettings {
         model: policy.model.clone(),
         provider: Arc::clone(&policy.provider),
-        opts: RequestOptions {
+        opts: ModelSettings {
             thinking: policy.thinking,
             fast: policy.fast,
         },

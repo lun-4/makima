@@ -51,8 +51,9 @@ use makima_config::ToolKey;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
-use makima_providers::{Model, ModelError};
-use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
+use makima_providers::{Model, ModelError, ModelId};
+use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value as LuaValue};
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use tracing::info;
 
@@ -61,6 +62,7 @@ use crate::api::tool::audiences_to_lua;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::api::util::selection::{ModelAddress, model_id_from_lua};
 use crate::orchestration::{OrchestrationServices, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
 
@@ -98,19 +100,19 @@ pub type SessionProviderPreparer =
 
 /// Resolve a child's model and provider, optionally reusing the parent's provider.
 async fn build_session_provider(
-    model_spec: &Option<String>,
+    model: Option<&ModelId>,
     inherit_provider: bool,
     agent_ctx: &AgentContext,
     prepare: Option<SessionProviderPreparer>,
 ) -> Result<(Model, Arc<dyn provider::Provider>), String> {
-    let Some(spec) = model_spec.as_deref().filter(|_| !inherit_provider) else {
+    let Some(model) = model.filter(|_| !inherit_provider) else {
         return Ok((
             Model::clone(&agent_ctx.model),
             Arc::clone(&agent_ctx.provider),
         ));
     };
     let preparer = session_model_preparer(agent_ctx, prepare);
-    let prepared = prepare_model(spec, &agent_ctx.model_policy, &preparer)
+    let prepared = prepare_model(model, &agent_ctx.model_policy, &preparer)
         .await
         .map_err(|error| error.to_string())?;
     Ok((prepared.model, prepared.provider))
@@ -122,9 +124,9 @@ fn session_model_preparer(
 ) -> ModelPreparer {
     let providers = Arc::clone(&agent_ctx.providers);
     match prepare {
-        Some(prepare) => Arc::new(move |spec| {
+        Some(prepare) => Arc::new(move |id| {
             let prepared = providers
-                .model(&spec)
+                .model(&id)
                 .map_err(unresolved_model)
                 .and_then(|model| {
                     prepare(model)
@@ -137,22 +139,20 @@ fn session_model_preparer(
     }
 }
 
-fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<&str>) -> Result<Model, String> {
-    let Some(tier_str) = tier else {
+fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Result<Model, String> {
+    let Some(requested) = tier else {
         return Ok(Model::clone(&ctx.model));
     };
-
-    let requested: ModelTier = tier_str.parse().map_err(|e: ModelError| e.to_string())?;
     let effective = requested.capped_at(ctx.model.tier);
     if effective == ctx.model.tier {
         return Ok(Model::clone(&ctx.model));
     }
-    let slug = &ctx.model.provider;
+    let slug = &ctx.model.id.provider;
     ctx.providers
-        .spec_for_tier(slug, effective)
-        .or_else(|| ctx.providers.spec_for_tier_any(effective))
-        .filter(|spec| ctx.model_policy.allows(spec))
-        .and_then(|s| ctx.providers.model(&s).ok())
+        .id_for_tier(slug, effective)
+        .or_else(|| ctx.providers.id_for_tier_any(effective))
+        .filter(|id| ctx.model_policy.allows(id))
+        .and_then(|id| ctx.providers.model(&id).ok())
         .map(Ok)
         .unwrap_or_else(|| {
             ctx.providers
@@ -161,11 +161,20 @@ fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<&str>) -> Result<Mode
         })
 }
 
-fn allowed_model(ctx: &AgentContext, spec: &str) -> Result<Model, ModelError> {
-    if !ctx.model_policy.allows(spec) {
-        return Err(ModelError::NotAllowed(spec.to_string()));
+fn allowed_model(ctx: &AgentContext, model: &ModelId) -> Result<Model, ModelError> {
+    if !ctx.model_policy.allows(model) {
+        return Err(ModelError::NotAllowed(model.clone()));
     }
-    ctx.providers.model(spec)
+    ctx.providers.model(model)
+}
+
+/// `makima.agent.resolve_model` options.
+#[derive(Deserialize, Default)]
+struct ResolveModelOptions {
+    #[serde(default)]
+    tier: Option<ModelTier>,
+    #[serde(default)]
+    model: Option<ModelAddress>,
 }
 
 fn dispatch_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx, method: &str) -> Result<&'a AgentContext, String> {
@@ -186,39 +195,36 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 /// You might want a cheaper model for simple subtasks (summaries, classification)
 /// without hard-coding a model name.
 ///
-/// The returned table has the same fields as `makima.model.info`.
+/// The returned table is the model, as `makima.model.info` describes it.
 ///
 /// @param ctx LuaCtx Agent context.
 /// @param opts table? Optional fields:
 ///   `tier` (string?) - target tier, one of `"weak"`, `"medium"`, `"strong"`.
 ///     Clamped to the parent tier so you cannot escalate.
-///   `spec` (string?) - exact model spec string, e.g. `"claude-3-5-haiku-20241022"`.
-///     Takes precedence over `tier`.
-/// @return (table?, string?) Model table on success, or `(nil, err)` on failure.
+///   `model` (table|string?) - an exact model: any table carrying `provider`
+///     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
+/// @return (table?, string?) The model on success, or `(nil, err)` on failure.
 /// @example
 /// local model, err = makima.agent.resolve_model(ctx, { tier = "weak" })
 /// if err then error(err) end
-/// print(model.spec, model.tier)
+/// print(model.provider, model.id, model.tier)
 #[lua_fn]
 async fn resolve_model(
     lua: Lua,
     ctx: mlua::UserDataRef<LuaCtx>,
-    opts: Option<Table>,
-) -> LuaResult<Pair<Table>> {
+    opts: Option<LuaValue>,
+) -> LuaResult<Pair<LuaValue>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(resolve_ctx(&lua, &ctx));
-    let tier_str = opts
-        .as_ref()
-        .and_then(|t| t.get::<Option<String>>("tier").ok().flatten());
-    let spec_str = opts
-        .as_ref()
-        .and_then(|t| t.get::<Option<String>>("spec").ok().flatten());
-
-    let model = match spec_str {
-        Some(ref spec) => try_pair!(allowed_model(agent, spec)),
-        None => try_pair!(resolve_model_from_ctx(agent, tier_str.as_deref())),
+    let opts: ResolveModelOptions = match opts {
+        Some(opts) => try_pair!(lua.from_value(opts).map_err(|error| error.to_string())),
+        None => ResolveModelOptions::default(),
     };
-    Ok((Some(crate::api::model::model_table(&lua, &model)?), None))
+    let model = match opts.model {
+        Some(model) => try_pair!(allowed_model(agent, &try_pair!(model.into_id()))),
+        None => try_pair!(resolve_model_from_ctx(agent, opts.tier)),
+    };
+    Ok((Some(crate::api::model::model_value(&lua, &model)?), None))
 }
 
 /// Build a system prompt from a built-in template. Environment variables like
@@ -293,7 +299,8 @@ async fn system_prompt(
 ///   `only` (string[]?) - include only these tool names.
 ///   `except` (string[]?) - exclude these tool names.
 ///   `workflow` (boolean?) - use workflow-mode descriptions. Default: `false`.
-///   `spec` (string?) - evaluate capability exclusions against this model spec.
+///   `model` (table|string?) - evaluate capability exclusions against this
+///     model: any table carrying `provider` and `id`, or its text.
 /// @return (table?, string?) Array of tool definition tables, or `(nil, err)` on failure.
 /// @example
 /// local defs, err = makima.agent.tools(ctx, {
@@ -315,12 +322,13 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
     let only: Option<Vec<String>> = opts.get("only")?;
     let except: Option<Vec<String>> = opts.get("except")?;
     let workflow: bool = opts.get::<Option<bool>>("workflow")?.unwrap_or(false);
-    let spec_str: Option<String> = opts.get("spec")?;
+    let model: LuaValue = opts.get("model")?;
     let mcp_enabled: bool = opts.get::<Option<bool>>("mcp")?.unwrap_or(true);
 
-    let parsed = spec_str
-        .as_deref()
-        .and_then(|spec| allowed_model(agent, spec).ok());
+    let parsed = (!model.is_nil())
+        .then(|| model_id_from_lua(&lua, model).ok())
+        .flatten()
+        .and_then(|model| allowed_model(agent, &model).ok());
     let model = parsed.as_ref().unwrap_or(&agent.model);
 
     let base = match (only, except) {

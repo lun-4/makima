@@ -1,13 +1,13 @@
 use makima_agent::{
     EffectiveAgentConfig, TurnFailureKind, TurnOrigin, TurnOutcome, TurnProvenance, TurnResult,
 };
-use makima_providers::{CompleteModelSelection, RequestOptions};
-use mlua::{Lua, Table, Value as LuaValue};
+use makima_providers::{Model, ModelReport, ModelSettings};
+use mlua::{Lua, LuaSerdeExt, Table, Value as LuaValue};
 use serde_json::{Value as JsonValue, json};
 
 use crate::api::util::convert::json_to_lua;
+use crate::provider::serialize_options;
 
-const SELECTION_NOT_TABLE: &str = "selection projection is not a table";
 const TURN_RESULT_NOT_TABLE: &str = "turn result projection is not a table";
 const CANCELLED_ERROR_KIND: &str = "cancelled";
 
@@ -18,11 +18,16 @@ fn expect_table(value: LuaValue, error: &'static str) -> mlua::Result<Table> {
     }
 }
 
-pub(super) fn selection_table(lua: &Lua, config: &EffectiveAgentConfig) -> mlua::Result<Table> {
-    expect_table(
-        json_to_lua(lua, &selection_json(config))?,
-        SELECTION_NOT_TABLE,
-    )
+/// The model a live agent runs on: its prepared model always resolves.
+pub(crate) fn model_report(config: &EffectiveAgentConfig) -> ModelReport {
+    ModelReport::Resolved(Model::clone(&config.model).resolve(ModelSettings {
+        thinking: config.thinking,
+        fast: config.fast,
+    }))
+}
+
+pub(super) fn report_value(lua: &Lua, report: &ModelReport) -> mlua::Result<LuaValue> {
+    lua.to_value_with(report, serialize_options())
 }
 
 pub(in crate::api::agent) fn result_table(lua: &Lua, result: &TurnResult) -> mlua::Result<Table> {
@@ -33,11 +38,7 @@ pub(in crate::api::agent) fn result_table(lua: &Lua, result: &TurnResult) -> mlu
 }
 
 pub(crate) fn selection_json(config: &EffectiveAgentConfig) -> JsonValue {
-    let options = RequestOptions {
-        thinking: config.thinking,
-        fast: config.fast,
-    };
-    json!(CompleteModelSelection::from_model(&config.model, options))
+    json!(model_report(config))
 }
 
 pub(crate) fn origin_json(origin: &TurnProvenance) -> JsonValue {

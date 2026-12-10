@@ -19,7 +19,7 @@ use makima_commands::{ArgumentValue, CommandInvocation};
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::checkpoint::CheckpointPublication;
-use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
+use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Value as LuaValue};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -512,6 +512,9 @@ pub(super) fn set_lua_command_options(
                     mlua::Value::String(lua.create_string(value.as_ref())?)
                 }
                 ArgumentValue::Integer(value) => mlua::Value::Integer(*value),
+                ArgumentValue::Model(query) => {
+                    lua.to_value_with(query, crate::provider::serialize_options())?
+                }
                 ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
                     mlua::Value::String(lua.create_string(value.to_string_lossy().as_ref())?)
                 }

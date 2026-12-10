@@ -20,18 +20,19 @@ use makima_agent::{
 };
 use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn};
-use makima_providers::CompleteModelSelection;
+use makima_providers::{ModelReport, ModelSelection, ModelSettings, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::defaults::DefaultsStore;
 use mlua::{
-    AnyUserData, Function, IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue,
+    AnyUserData, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, Table, UserDataRef,
+    Value as LuaValue,
 };
 
 use super::authority::{
     authorize, context_graph, destination_template, lookup, observe, retire_closed, scope,
 };
 use super::module_fns::retain_session;
-use super::projection::selection_table;
+use super::projection::{model_report, report_value};
 use super::subscriptions::{
     on_close__doc, on_close__register, on_config_change__doc, on_config_change__register,
     on_idle__doc, on_idle__register, on_turn_end__doc, on_turn_end__register, on_turn_start__doc,
@@ -221,7 +222,7 @@ fn session_coordinator(lua: &Lua, agent: &LuaAgent) -> Result<SessionCoordinator
 
 /// Read the committed configuration without reactivating a dormant agent.
 /// @param ctx LuaCtx Invocation context.
-/// @return (table?, string?) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
+/// @return (table?, string?) `{ version, model, mode, options }`. version is the committed config generation; model is the reported selection: `{provider, id, thinking, fast}` plus every `makima.model.info` field when the model resolves, and only those four when its provider is no longer loaded (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
 #[lua_fn(name = "config")]
 fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
     compaction_guard(&ctx, None)?;
@@ -242,18 +243,18 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
         );
         let config = lua.create_table()?;
         config.set("version", scope.generation)?;
-        let selection = CompleteModelSelection {
-            spec: Arc::from(stored.model.as_str()),
-            thinking: stored.thinking.map(Into::into).unwrap_or_default(),
-            fast: stored.fast,
+        let selection = ModelSelection::new(
+            stored.model.clone(),
+            ModelSettings {
+                thinking: stored.thinking.into(),
+                fast: stored.fast,
+            },
+        );
+        let report = match lua.app_data_ref::<Arc<ProviderRegistry>>() {
+            Some(providers) => providers.report(selection),
+            None => ModelReport::Unresolved(selection),
         };
-        config.set(
-            "model",
-            json_to_lua(
-                lua,
-                &serde_json::to_value(selection).map_err(mlua::Error::external)?,
-            )?,
-        )?;
+        config.set("model", report_value(lua, &report)?)?;
         config.set("mode", stored.mode.id.as_str())?;
         let options = lua.create_table()?;
         let root = try_pair!(this.manager.node(this.id)).root_id;
@@ -270,7 +271,7 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
                 }
             }
         } else {
-            for (id, value) in &session_config.options {
+            for (id, value) in &session_config.options.values {
                 if !TYPED_OPTIONS.contains(&id.as_str()) {
                     options.set(id.as_str(), value.as_str())?;
                 }
@@ -303,7 +304,7 @@ fn agent_config(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
     options.set(COMPACTION_OPTION_ID, commit.config.compaction.as_deref())?;
     let config = lua.create_table()?;
     config.set("version", commit.generation)?;
-    config.set("model", selection_table(lua, &commit.config)?)?;
+    config.set("model", report_value(lua, &model_report(&commit.config))?)?;
     config.set("mode", commit.config.mode.id().key())?;
     config.set("options", options)?;
     Ok((Some(config), None))
@@ -489,22 +490,25 @@ async fn commit_agent_patch(
     .map_err(|error| error.to_string())
 }
 
-/// List authenticated, policy-filtered model spec strings without changing focus.
+/// List the authenticated, policy-filtered models without changing focus.
 /// @param ctx LuaCtx Invocation context.
-/// @return (table?, string?) Array of available model spec strings.
+/// @return (table?, string?) Array of models, each as `makima.model.info` describes it.
 #[lua_fn(name = "available_models")]
 fn agent_available_models(
     lua: &Lua,
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
-) -> mlua::Result<Pair<Table>> {
+) -> mlua::Result<Pair<LuaValue>> {
     compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
     let service =
         try_pair!(orchestration::services(lua).ok_or("host model catalog is unavailable"));
     let target = try_pair!(this.manager.lookup(this.id));
     let models = try_pair!(service.available_models(&target));
-    Ok((Some(lua.create_sequence_from(models)?), None))
+    Ok((
+        Some(lua.to_value_with(&models, crate::provider::serialize_options())?),
+        None,
+    ))
 }
 
 /// Read a bounded committed transcript, optionally through a completed turn.
@@ -975,15 +979,15 @@ fn agent_latest_turn(
 
 /// Switch model through a reserved actor configuration operation.
 /// @param ctx LuaCtx Invocation context.
-/// @param patch string|table Spec string or partial spec/thinking/fast selection.
-/// @return (table?, string?) Complete normalized committed selection {spec, thinking, fast}, accepted as a subsequent patch subject to destination policy.
+/// @param patch table|string Partial selection `{provider?, id?, thinking?, fast?}` (provider and id together; any model or reported selection passes, its other keys ignored), or `"provider/model-id"` text.
+/// @return (table?, string?) The committed selection, reported as `Agent:config` reports `model`; it is accepted as a subsequent patch, subject to destination policy.
 #[lua_fn(name = "set_model")]
 async fn agent_set_model(
     lua: Lua,
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
     patch: LuaValue,
-) -> mlua::Result<Pair<Table>> {
+) -> mlua::Result<Pair<LuaValue>> {
     compaction_guard(&ctx, None)?;
     try_pair!(authorize(&lua, &ctx, &this));
     let selection = try_pair!(selection_from_lua(&lua, patch));
@@ -992,7 +996,7 @@ async fn agent_set_model(
     let services =
         try_pair!(orchestration::services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     try_pair!(services.validate_target(&target));
-    let saves_default = selection.thinking.is_some()
+    let saves_default = selection.settings.thinking.is_some()
         && this.manager.root_id().is_ok_and(|root| root == this.id)
         && lua.app_data_ref::<NoPreferences>().is_none();
     let reselection = saves_default
@@ -1043,7 +1047,10 @@ async fn agent_set_model(
             *sequence.lock_unpoisoned(),
         );
     }
-    Ok((Some(selection_table(&lua, &commit.config)?), None))
+    Ok((
+        Some(report_value(&lua, &model_report(&commit.config))?),
+        None,
+    ))
 }
 
 fn mode_is_restricted(context: &AgentContext) -> bool {

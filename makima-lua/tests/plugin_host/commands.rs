@@ -335,9 +335,12 @@ fn register_command_model_argument_kind() {
                 { name = "model", type = "model", variadic = true },
             },
             handler = function(opts)
-                local values = opts.values.model
-                local joined = type(values) == "table" and table.concat(values, "|") or tostring(values)
-                makima.ui.flash(table.concat(opts.fargs, ",") .. "|" .. joined)
+                local shown = {}
+                for i, value in ipairs(opts.values.model) do
+                    shown[i] = value.provider and (value.provider .. "/" .. value.id)
+                        or ("thinking=" .. tostring(value.thinking))
+                end
+                makima.ui.flash(table.concat(opts.fargs, ",") .. "|" .. table.concat(shown, "|"))
             end,
         })
         "#,

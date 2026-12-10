@@ -5,9 +5,9 @@
 use makima_agent::SessionMailbox;
 use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
-use makima_providers::parse_thinking;
+use makima_providers::{ModelSettingsPatch, ThinkingConfig};
 use makima_storage::defaults::DefaultsStore;
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
@@ -28,6 +28,7 @@ pub(crate) struct NoPreferences;
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
+const MISSING_THINKING: &str = "settings must name a thinking setting";
 
 async fn roundtrip(
     lua: Lua,
@@ -260,17 +261,17 @@ async fn set_title(
 
 /// Persists the default thinking setting for new sessions without changing
 /// any live session. Every frontend starts a blank session on it, ahead of
-/// `always_thinking`. `mode` is a thinking setting as `Agent:set_model`
-/// accepts it. It returns once the value is on disk, with the write error
+/// `always_thinking`. `settings.thinking` is a thinking setting as
+/// `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 /// when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 /// leaves the saved default alone.
 ///
-/// @param mode string The thinking setting.
-/// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
+/// @param settings table Model settings `{thinking}`; a selection or a reported model passes too.
+/// @return (table|nil, string|nil) `{thinking}` with the normalized setting, or nil and an error.
 /// @example
-/// makima.session.set_default_thinking("medium")
+/// makima.session.set_default_thinking({ thinking = "medium" })
 #[lua_fn]
-async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+async fn set_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
@@ -278,28 +279,41 @@ async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> 
     if lua.app_data_ref::<NoPreferences>().is_some() {
         return Ok(err_pair(NO_PREFERENCES_ERR));
     }
-    let thinking = try_pair!(parse_thinking(mode.trim()));
+    let thinking = try_pair!(thinking_setting(&lua, settings));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
     try_pair!(smol::unblock(move || store.save_thinking(thinking.into())).await);
-    let reply = lua.create_table()?;
-    reply.set("mode", thinking.to_string())?;
-    Ok((Some(reply), None))
+    Ok((Some(settings_value(&lua, thinking)?), None))
+}
+
+fn thinking_setting(lua: &Lua, settings: Value) -> Result<ThinkingConfig, String> {
+    lua.from_value::<ModelSettingsPatch>(settings)
+        .map_err(|error| error.to_string())?
+        .thinking
+        .ok_or_else(|| MISSING_THINKING.to_owned())
+}
+
+fn settings_value(lua: &Lua, thinking: ThinkingConfig) -> LuaResult<Value> {
+    let settings = ModelSettingsPatch {
+        thinking: Some(thinking),
+        fast: None,
+    };
+    lua.to_value_with(&settings, crate::provider::serialize_options())
 }
 
 /// Waits for the default thinking recorded so far to be written and answers
-/// whether the files hold `mode`. Setting the main agent's thinking with
+/// whether the files hold `settings.thinking`. Setting the main agent's thinking with
 /// `Agent:set_model` records it as the default; this reports that save's
 /// outcome without recording again, so it cannot overwrite a newer choice
 /// another agent or process made since. It errors when that choice replaced
-/// `mode`, or when the write failed. Print saves nothing, so there it returns an error.
+/// that setting, or when the write failed. Print saves nothing, so there it returns an error.
 ///
-/// @param mode string The thinking setting that was just applied.
-/// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
+/// @param settings table Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
+/// @return (table|nil, string|nil) `{thinking}` with the normalized setting, or nil and an error.
 /// @example
-/// local _, err = makima.session.confirm_default_thinking("medium")
+/// local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
 #[lua_fn]
-async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
@@ -307,13 +321,11 @@ async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Tabl
     if lua.app_data_ref::<NoPreferences>().is_some() {
         return Ok(err_pair(NO_PREFERENCES_ERR));
     }
-    let thinking = try_pair!(parse_thinking(mode.trim()));
+    let thinking = try_pair!(thinking_setting(&lua, settings));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
     try_pair!(smol::unblock(move || store.confirm_thinking(thinking.into())).await);
-    let reply = lua.create_table()?;
-    reply.set("mode", thinking.to_string())?;
-    Ok((Some(reply), None))
+    Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
 /// Whether this frontend saves preferences. Print does not, so a caller can
@@ -360,6 +372,7 @@ mod tests {
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_providers::parse_thinking;
     use makima_storage::StateDir;
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
     use makima_storage::defaults::SUPERSEDED;
@@ -386,8 +399,8 @@ mod tests {
             session_id: id,
             catalog: Default::default(),
             definitions: builtin_option_definitions(
-                "test/model",
-                [Arc::from("test/model")],
+                &makima_providers::ModelId::new("test", "model"),
+                [makima_providers::ModelId::new("test", "model")],
                 false,
                 false,
                 false,
@@ -412,7 +425,7 @@ mod tests {
         let lua = lua_with_session(None);
         lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
         let (reply, error): (Option<Table>, Option<String>) = smol::block_on(
-            lua.load("return session.set_default_thinking('high')")
+            lua.load("return session.set_default_thinking({ thinking = 'high' })")
                 .eval_async(),
         )
         .unwrap();
@@ -430,7 +443,7 @@ mod tests {
         lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
         let confirm = |lua: &Lua| -> Option<String> {
             let (_, error): (Option<Table>, Option<String>) = smol::block_on(
-                lua.load("return session.confirm_default_thinking('high')")
+                lua.load("return session.confirm_default_thinking({ thinking = 'high' })")
                     .eval_async(),
             )
             .unwrap();

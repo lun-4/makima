@@ -15,7 +15,8 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
+use makima_providers::ModelId;
+use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Result as LuaResult, Table, Value};
 use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
@@ -64,7 +65,7 @@ pub struct ItemSpec {
 #[derive(Debug, Clone, Default)]
 pub struct CompletionCtx {
     pub mode: String,
-    pub models: Vec<String>,
+    pub models: Vec<ModelId>,
 }
 
 pub(crate) struct Sources;
@@ -576,7 +577,7 @@ pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> 
         tracing::warn!(error = %e, "completion ctx mode failed");
         return Vec::new();
     }
-    match lua.create_sequence_from(ctx.models.iter().map(|s| s.as_str())) {
+    match lua.to_value_with(&ctx.models, crate::provider::serialize_options()) {
         Ok(models) => {
             if let Err(e) = lua_ctx.set("models", models) {
                 tracing::warn!(error = %e, "completion ctx models failed");
@@ -635,6 +636,9 @@ fn command_argument_ctx(
                 Value::String(lua.create_string(value.as_ref())?)
             }
             makima_commands::ArgumentValue::Integer(value) => Value::Integer(*value),
+            makima_commands::ArgumentValue::Model(query) => {
+                lua.to_value_with(query, crate::provider::serialize_options())?
+            }
             makima_commands::ArgumentValue::File(value)
             | makima_commands::ArgumentValue::Directory(value) => {
                 Value::String(lua.create_string(value.to_string_lossy().as_ref())?)

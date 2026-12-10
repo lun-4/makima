@@ -115,7 +115,7 @@ case("task_policy_uses_durable_ids_and_current_authority", function()
     return agent
   end
   makima.agent.resolve_model = function()
-    return { spec = "retire/model" }
+    return { provider = "retire", id = "model" }
   end
   makima.agent.system_prompt = function()
     return "retire prompt"
