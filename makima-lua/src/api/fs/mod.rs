@@ -2,13 +2,13 @@
 //!
 //! All I/O dispatches through the [`FsBackend`] trait: [`RealFs`] is the
 //! production backend (real disk, symlinks, gitignore, permissions);
-//! `InMemoryFs` (behind the `test-support` feature) is the hermetic test
+//! `InMemoryFs` (debug builds only) is the hermetic test
 //! backend, a deliberately dumb `BTreeMap` model — no symlinks, no
 //! gitignore, no permissions, and file mtime is an insertion counter.
 //! Behavior tests must not rely on real-filesystem vagaries; those belong
 //! in the real-backend suite below.
 
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 mod in_memory;
 mod real;
 
@@ -28,7 +28,7 @@ use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::validate_fs_mutation;
 
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 pub use in_memory::{InMemoryFs, InMemoryOffloadBackend};
 pub use real::RealFs;
 

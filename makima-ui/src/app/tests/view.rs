@@ -1,4 +1,5 @@
 use super::*;
+use crate::BUNDLE;
 use test_case::test_case;
 
 #[test]
@@ -136,7 +137,8 @@ fn slow_splash_renderer_does_not_block_tick_or_input() {
     const RENDER_WALL_SECS: u64 = 2;
     const MAX_TICK: Duration = Duration::from_millis(300);
 
-    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     guard
         .host()
         .load_source(
@@ -202,7 +204,8 @@ fn test_splash_survives_reset_to_empty_session() {
     // chat with a fresh splash clock and `splash_shown: false`. The reported
     // bug blanked the splash ~1s later; hold it up past the 1.6s entry fade
     // and fail the moment a frame goes missing.
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle.clone());
     warm_splash_host(&handle);
@@ -309,7 +312,8 @@ fn test_splash_off_settles_idle() {
 
 #[test]
 fn test_splash_still_repulls_once_on_version_change() {
-    let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(&["splashes_default"]);
+    let (handle, _guard) =
+        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
     let ui = UiConfig {
         splash_animation: false,

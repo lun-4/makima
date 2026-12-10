@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -123,6 +124,7 @@ fn build_stack(
 
     let command_registry = makima_commands::CommandRegistry::new();
     let mut plugin_host = PluginHost::with_command_registry(
+        BUNDLE,
         Arc::clone(ToolRegistry::global()),
         command_registry,
         !cli.no_jit,
@@ -678,9 +680,13 @@ mod tests {
         let cli = Cli::parse_from(["makima", "--no-plugins"]);
         assert!(cli.no_plugins);
 
-        let mut plugin_host =
-            PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, HostUi::Frontend)
-                .expect("live host boots under --no-plugins");
+        let mut plugin_host = PluginHost::with_jit(
+            BUNDLE,
+            Arc::new(ToolRegistry::new()),
+            true,
+            HostUi::Frontend,
+        )
+        .expect("live host boots under --no-plugins");
 
         let config = load_config(
             &plugin_host,
@@ -870,9 +876,13 @@ mod tests {
         let cli = Cli::parse_from(["makima"]);
         assert!(!cli.no_plugins);
 
-        let mut plugin_host =
-            PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, HostUi::Frontend)
-                .expect("live host boots");
+        let mut plugin_host = PluginHost::with_jit(
+            BUNDLE,
+            Arc::new(ToolRegistry::new()),
+            true,
+            HostUi::Frontend,
+        )
+        .expect("live host boots");
 
         match load_config(
             &plugin_host,

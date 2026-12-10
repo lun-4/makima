@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const QUESTION_ANSWERS: &str = r#"{"answers":[["a"],["x","y"]]}"#;
 
@@ -19,7 +20,7 @@ fn exec_tool_output(
 #[test]
 fn interpreter_on_output_streams_lines() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "interp_stream",
@@ -70,7 +71,7 @@ fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {
 #[test]
 fn interpreter_tools_fn_map_kwargs_reach_lua_tool() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = interp_tool_plugin(
         "interp_tools",
         r"r = await greet(name='bob')\nprint(r)",
@@ -84,7 +85,7 @@ fn interpreter_tools_fn_map_kwargs_reach_lua_tool() {
 #[test]
 fn interpreter_tools_nil_err_pair_fails_call() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = interp_tool_plugin(
         "interp_err",
         r"await bad()",
@@ -99,7 +100,7 @@ fn interpreter_tools_nil_err_pair_fails_call() {
 #[test]
 fn interpreter_tools_gather_resolves_parallel_batch() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = interp_tool_plugin(
         "interp_gather",
         r"import asyncio\nasync def main():\n    a, b = await asyncio.gather(t_a(), t_b())\n    print(a + '|' + b)\nawait main()",
@@ -142,7 +143,7 @@ makima.api.register_tool({
 #[test]
 fn nested_calls_run_deeper_than_the_inflight_cap() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("nested_depth_plugin", NESTED_DEPTH_PLUGIN)
         .unwrap();
 
@@ -169,7 +170,7 @@ fn nested_calls_run_deeper_than_the_inflight_cap() {
 #[test]
 fn call_tool_resolves_lua_tool_and_reports_unknown() {
     let reg = Arc::clone(ToolRegistry::global());
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("echo_plugin", ECHO_PLUGIN).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
@@ -241,7 +242,7 @@ const PROMPT_PROBE_BUDGET: Duration = Duration::from_secs(600);
 #[test]
 fn permission_prompt_pauses_lua_tool_deadline() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "prompt_probe",
@@ -343,7 +344,7 @@ fn load_img_tool(host: &PluginHost) {
 #[test]
 fn lua_tool_image_reply_maps_to_image_output() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     load_img_tool(&host);
     let out = exec_tool_output(&reg, "img_probe", serde_json::json!({})).unwrap();
     let makima_agent::ToolOutput::Image { source, text } = out else {
@@ -359,7 +360,7 @@ fn call_tool_flattens_image_output_with_not_visible_note() {
     use makima_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE;
 
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     load_img_tool(&host);
     let src = format!(
         r#"makima.api.register_tool({{
@@ -541,7 +542,7 @@ fn view_image_small_gif_passes_through_unchanged() {
 #[test]
 fn interpreter_bridge_flattens_image_with_visibility_note() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     load_img_tool(&host);
 
     let mut ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);

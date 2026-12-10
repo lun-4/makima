@@ -25,6 +25,9 @@ use std::process::ExitCode;
 use std::thread;
 
 use color_eyre::eyre::{Context, Result, eyre};
+use makima_lua::Bundle;
+
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const CONTENT_DIR: &str = "site/docs/content";
 

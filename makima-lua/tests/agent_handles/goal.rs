@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 fn goal_fixture() -> (
     PluginHost,
@@ -36,7 +37,7 @@ fn goal_fixture_with(
         include_str!("../../../plugins/goal/goal_reducer.lua"),
         include_str!("../../../plugins/goal/init.lua")
     );
-    let host = PluginHost::new(registry.clone()).unwrap();
+    let host = PluginHost::new(BUNDLE, registry.clone()).unwrap();
     host.load_source("goal", &source).unwrap();
     if compaction.is_some() {
         host.load_source(
@@ -76,12 +77,12 @@ fn open_goal_root(
     manager.enable_tool_attachments();
     manager.bind_plugin_session(sidecar.clone());
     let (requests_tx, requests) = flume::unbounded();
-    let (mut context, events, _cancel) = common::ctx_with_provider(Arc::new(ScriptedProvider {
+    let (mut context, events, _cancel) = support::ctx_with_provider(Arc::new(ScriptedProvider {
         requests: requests_tx,
     }));
     context.registry = host.registry();
     context.session_id = Some(SessionRef::from_id(sidecar.id()));
-    let config = common::effective_config(&context)
+    let config = support::effective_config(&context)
         .with_context(makima_agent::AgentContextSnapshot::new(context.cwd.clone()))
         .with_compaction(compaction.map(Into::into));
     let root = smol::block_on(manager.create_root_with_config(
@@ -91,7 +92,7 @@ fn open_goal_root(
         |_| Ok::<_, String>(Box::new(AttachmentBackend(context.clone())) as Box<dyn ActorBackend>),
     ))
     .unwrap();
-    let target = common::install_root(host, root.clone(), context);
+    let target = support::install_root(host, root.clone(), context);
     (manager, root, target, requests, events)
 }
 
@@ -112,7 +113,7 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
         let old_request = bounded_at("original announcement", requests.recv_async())
             .await
             .unwrap();
-        assert_eq!(common::tool_names(&old_request.tools), ["goal"]);
+        assert_eq!(support::tool_names(&old_request.tools), ["goal"]);
         let id = sidecar.id();
         // Skip the graceful Lua drain, as an abrupt process exit would.
         manager.retire_plugin_session();
@@ -157,12 +158,12 @@ fn goal_reopen_pauses_committed_activation_without_replaying_announcement() {
         let request = bounded_at("ordinary input after reopen", requests.recv_async())
             .await
             .unwrap();
-        assert!(common::tool_names(&request.tools).is_empty());
+        assert!(support::tool_names(&request.tools).is_empty());
         assert_eq!(
             request.messages.last().unwrap().first_text_content(),
             Some("ordinary input")
         );
-        request.reply.send(common::canned_reply("done")).unwrap();
+        request.reply.send(support::canned_reply("done")).unwrap();
         bounded_at("settle ordinary input", user.wait()).await;
         shutdown_manager(&manager).await;
     });
@@ -185,7 +186,7 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
         let request = || bounded_at("goal provider request", requests.recv_async());
         let mut current = request().await.unwrap();
         for i in 1..=10 {
-            assert_eq!(common::tool_names(&current.tools), ["goal"], "turn {i}");
+            assert_eq!(support::tool_names(&current.tools), ["goal"], "turn {i}");
             let prior = actor.latest_ticket().unwrap();
             let queued = actor
                 .submit(
@@ -198,7 +199,7 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
             if i == 1 {
                 current
                     .reply
-                    .send(common::canned_tool_use("goal", json!({"op": "status"})))
+                    .send(support::canned_tool_use("goal", json!({"op": "status"})))
                     .unwrap();
                 current = request().await.unwrap();
                 assert!(current.messages.iter().flat_map(|msg| &msg.content).any(|block| matches!(block, ContentBlock::ToolResult { content, is_error: false, .. } if content.contains("Run tests"))), "{:?}", current.messages);
@@ -206,7 +207,7 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
             if i == 10 && claim {
                 current
                     .reply
-                    .send(common::canned_tool_use(
+                    .send(support::canned_tool_use(
                         "goal",
                         json!({"op": "complete", "evidence": "Passed"}),
                     ))
@@ -214,15 +215,15 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
                 current = request().await.unwrap();
                 assert!(last_attachment_output(&current).0.contains("Provisional"));
             }
-            current.reply.send(common::canned_reply("done")).unwrap();
+            current.reply.send(support::canned_reply("done")).unwrap();
             current = request().await.unwrap();
             assert_ne!(prior.turn_id(), queued.turn_id());
         }
-        assert!(common::tool_names(&current.tools).is_empty());
+        assert!(support::tool_names(&current.tools).is_empty());
         let saved = sidecar.read("goal", "goal").unwrap().unwrap();
         assert_eq!(saved["state"], if claim { "complete" } else { "capped" });
         assert_eq!(saved["count"], 10);
-        current.reply.send(common::canned_reply("done")).unwrap();
+        current.reply.send(support::canned_reply("done")).unwrap();
         shutdown_manager(&manager).await;
     });
 }
@@ -278,19 +279,19 @@ fn goal_completion_survives_in_turn_instruct_compaction() {
         );
         let request = || bounded_at("goal provider request", requests.recv_async());
         let first = request().await.unwrap();
-        assert_eq!(common::tool_names(&first.tools), ["goal"]);
+        assert_eq!(support::tool_names(&first.tools), ["goal"]);
         let ticket = root.actor().unwrap().latest_ticket().unwrap();
         let mut claim =
-            common::canned_tool_use("goal", json!({"op": "complete", "evidence": "Passed"}));
+            support::canned_tool_use("goal", json!({"op": "complete", "evidence": "Passed"}));
         claim.usage = MEASURED_OVER_THRESHOLD;
         first.reply.send(claim).unwrap();
         let fork = request().await.unwrap();
         assert_eq!(fork.purpose, InvocationPurpose::Compaction);
-        assert_eq!(common::tool_names(&fork.tools), ["goal"]);
-        fork.reply.send(common::canned_reply(HANDOFF)).unwrap();
+        assert_eq!(support::tool_names(&fork.tools), ["goal"]);
+        fork.reply.send(support::canned_reply(HANDOFF)).unwrap();
         let next = request().await.unwrap();
         assert_eq!(texts(&next)[..2], [CHECKPOINT_QUESTION, HANDOFF]);
-        next.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        next.reply.send(support::canned_reply(FINAL_REPLY)).unwrap();
         assert!(matches!(
             bounded_at("goal turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
@@ -367,7 +368,7 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
         let ticket = root.actor().unwrap().latest_ticket().unwrap();
         first
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "goal",
                 json!({"op": "complete", "evidence": "Passed"}),
             ))
@@ -378,12 +379,12 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
         let fork = request().await.unwrap();
         assert!(fork.mentions(DURABLE_FORK_PROMPT));
         assert_eq!(fork.tools, last.tools);
-        last.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        last.reply.send(support::canned_reply(FINAL_REPLY)).unwrap();
         assert!(matches!(
             bounded_at("goal turn", ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        fork.reply.send(common::canned_reply(FINAL_REPLY)).unwrap();
+        fork.reply.send(support::canned_reply(FINAL_REPLY)).unwrap();
         assert_eq!(
             bounded_at("fork command", forked.recv_async())
                 .await
@@ -394,7 +395,7 @@ fn goal_completion_survives_a_durable_fork_advertising_the_goal() {
         assert!(report.mentions(DURABLE_FORK_REPORT));
         report
             .reply
-            .send(common::canned_reply(FINAL_REPLY))
+            .send(support::canned_reply(FINAL_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("inspect goal", command("/goal").recv_async())
@@ -444,7 +445,7 @@ fn goal_replacement_rejects_same_turn_old_request_and_unload_drains_new_claim() 
         );
         let report = |call, evidence| {
             let mut report =
-                common::canned_tool_use("goal", json!({"op": "complete", "evidence": evidence}));
+                support::canned_tool_use("goal", json!({"op": "complete", "evidence": evidence}));
             report.message.content[0] = ContentBlock::tool_use(
                 call,
                 "goal",
@@ -467,7 +468,7 @@ fn goal_replacement_rejects_same_turn_old_request_and_unload_drains_new_claim() 
             .await
             .unwrap();
         assert!(last_attachment_output(&finish).0.contains("Provisional"));
-        finish.reply.send(common::canned_reply("done")).unwrap();
+        finish.reply.send(support::canned_reply("done")).unwrap();
         assert!(matches!(
             bounded_at("settle revised goal", ticket.wait()).await,
             TurnOutcome::Completed { .. }

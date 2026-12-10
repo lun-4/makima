@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
@@ -1228,6 +1229,7 @@ fn setup_with_registry(
     registry: Arc<ToolRegistry>,
 ) -> (usize, PathBuf, flume::Receiver<RecordedRequest>, PluginHost) {
     let host = PluginHost::with_command_registry(
+        BUNDLE,
         registry,
         event_loop.ctx.command_runtime.registry.clone(),
         false,

@@ -5,7 +5,7 @@ use super::delivery::{ChildDelivery, DeliveryEvent, DeliveryStatus};
 use super::finalize::{cancelled_outcome, finalize_turn, terminalize_work};
 use super::history_edit::HistoryEditWork;
 use super::state::{ActorOperation, ActorState};
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use super::test_support::ActorCheckpoint;
 use super::tickets::TurnOrigin;
 use super::types::{ActorLifecycle, ActorStatus, TurnAdmission};
@@ -595,7 +595,7 @@ impl AgentActorHandle {
                 }));
             }
         }
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.inner.checkpoints.hit(ActorCheckpoint::AfterCloseCut);
         if let Some(edit) = edit {
             edit.fail(lifecycle_error(lifecycle));

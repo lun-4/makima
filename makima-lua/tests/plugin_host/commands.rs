@@ -1,5 +1,6 @@
 use super::*;
-use common::{ctx_with_canned_provider, effective_config, idle_root};
+use crate::support::BUNDLE;
+use crate::support::{ctx_with_canned_provider, effective_config, idle_root};
 use makima_agent::{ActorBackend, AgentLimits, AgentManagerHandle};
 use makima_lua::orchestration::{AgentOrchestration, CommandRunner, TrustedTarget};
 use makima_lua::test_support::PluginHostTestExt;
@@ -48,7 +49,7 @@ fn exec_tool_in_session(
 #[test]
 fn failed_load_leaves_no_tools_or_commands() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
 
     let src = format!(
         r#"
@@ -251,7 +252,7 @@ fn bundled_commands_project_complete_metadata() {
 #[test]
 fn register_command_happy_path() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         "cmd_plugin",
         r#"
@@ -288,7 +289,7 @@ fn register_command_happy_path() {
 
 #[test]
 fn register_command_typed_arguments_projects_schema() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "typed_commands",
         r#"
@@ -323,7 +324,7 @@ fn register_command_typed_arguments_projects_schema() {
 
 #[test]
 fn register_command_model_argument_kind() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "model_cmd",
         r#"
@@ -368,7 +369,7 @@ fn register_command_model_argument_kind() {
 
 #[test]
 fn model_kind_without_frontend_default_completes_empty() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "model_cmd",
         r#"
@@ -411,7 +412,7 @@ fn model_kind_without_frontend_default_completes_empty() {
 
 #[test]
 fn register_command_typed_arguments_registers_descriptor_completion_and_context() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "typed_completion",
         r#"
@@ -517,7 +518,7 @@ fn register_command_typed_arguments_registers_descriptor_completion_and_context(
 #[test_case::test_case("argument_completion = function() end", "set 'completion' on each typed descriptor in 'arguments'"; "argument_completion")]
 #[test_case::test_case("completions = {}", "set 'completion' on each typed descriptor in 'arguments'"; "completions")]
 fn register_command_removed_fields_include_migration_hint(field: &str, expected: &str) {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let error = host
         .load_source(
             "typed_commands",
@@ -543,7 +544,7 @@ fn register_command_removed_fields_include_migration_hint(field: &str, expected:
 #[test_case::test_case("{ name = 'value', type = 'enum', choices = { 'x', 'x' } }", "non-empty array of strings"; "duplicate_enum_choice")]
 #[test_case::test_case("{ name = 'value', type = 'string', completion = { items = {}, typo = true } }", "unknown completion field 'typo'"; "unknown_completion_field")]
 fn register_command_rejects_unknown_typed_argument_fields(descriptor: &str, expected: &str) {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let error = host
         .load_source(
             "typed_commands",
@@ -561,7 +562,7 @@ fn register_command_rejects_unknown_typed_argument_fields(descriptor: &str, expe
 
 #[test]
 fn command_completion_static_dynamic_and_lifecycle_hooks() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "completion_plugin",
         r#"
@@ -681,7 +682,7 @@ fn command_completion_static_dynamic_and_lifecycle_hooks() {
 #[test]
 fn dropping_command_completion_session_runs_lua_cancel_hook() {
     const CANCEL_FLASH: &str = "cancelled:/deploy";
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "completion_drop_plugin",
         r#"
@@ -722,7 +723,7 @@ fn dropping_command_completion_session_runs_lua_cancel_hook() {
 
 #[test]
 fn reloaded_command_does_not_receive_old_completion_cancel() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "completion_reload_plugin",
         r#"
@@ -773,7 +774,7 @@ fn reloaded_command_does_not_receive_old_completion_cancel() {
 
 #[test]
 fn command_completion_timeout_returns_empty_and_keeps_host_live() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "slow_completion",
         r#"
@@ -829,7 +830,7 @@ fn command_completion_timeout_returns_empty_and_keeps_host_live() {
 
 #[test]
 fn omitted_arguments_publish_empty_typed_schema() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "empty_arguments",
         r#"makima.api.register_command({ name = "/test", tui_only = false, handler = function() end })"#,
@@ -845,7 +846,7 @@ fn omitted_arguments_publish_empty_typed_schema() {
 #[test_case::test_case("a  b c", "a  b c|nil|nil" ; "raw_text_preserves_whitespace")]
 #[test_case::test_case("", "|nil|nil" ; "empty_args")]
 fn command_handler_receives_raw_args_without_typed_fields(args: &str, expected_flash: &str) {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -892,7 +893,7 @@ const COPY_COMMAND_PLUGIN: &str = r#"
 #[test]
 fn typed_copy_command_dispatches_through_registry_and_decodes_values() {
     let tool_registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&tool_registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&tool_registry)).unwrap();
     host.load_source("copy", COPY_COMMAND_PLUGIN).unwrap();
     let command_registry = host.command_registry();
     let target = command_registry.bind_target(
@@ -941,7 +942,7 @@ const COPY_DESTINATION_PLUGIN: &str = r#"
 #[test]
 fn copy_destination_override_provider_sees_preceding_value() {
     let tool_registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&tool_registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&tool_registry)).unwrap();
     host.load_source("copy", COPY_DESTINATION_PLUGIN).unwrap();
     let command_registry = host.command_registry();
     let target = command_registry.bind_target(
@@ -988,7 +989,7 @@ fn copy_destination_override_provider_sees_preceding_value() {
 #[test_case::test_case("/copy src/main.rs" ; "missing_destination")]
 fn invalid_typed_copy_input_does_not_execute(input: &str) {
     let tool_registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&tool_registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&tool_registry)).unwrap();
     host.load_source("copy", COPY_COMMAND_PLUGIN).unwrap();
     let command_registry = host.command_registry();
     let target = command_registry.bind_target(
@@ -1021,7 +1022,7 @@ const RUN_COMMAND_EVENT: &str = "RunCommandProbe";
 #[test_case::test_case(Ok(()), "true|nil" ; "dispatched")]
 #[test_case::test_case(Err("unknown command".into()), "nil|unknown command" ; "rejected")]
 fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_flash: &str) {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let (runs_tx, runs) = flume::unbounded();
     let manager = install_command_root(
         &host,
@@ -1059,7 +1060,7 @@ fn run_command_goes_to_the_frontend_runner(reply: Result<(), String>, expected_f
 /// without touching the UI.
 #[test]
 fn nested_run_command_strips_extra_leading_slashes() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -1108,7 +1109,7 @@ fn nested_run_command_strips_extra_leading_slashes() {
 
 #[test]
 fn nested_run_command_reports_recursion_limit() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -1144,7 +1145,7 @@ fn nested_run_command_reports_recursion_limit() {
 
 #[test]
 fn nested_run_command_rejects_unknown_command() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -1224,7 +1225,7 @@ fn nested_run_command_rejects_unknown_command() {
 )]
 fn register_command_validation_rejects(src: &str, expected_err: &str) {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let err = host
         .load_source("bad_cmd", src)
         .expect_err("expected validation error");
@@ -1235,7 +1236,7 @@ fn register_command_validation_rejects(src: &str, expected_err: &str) {
 #[test]
 fn failed_command_reregistration_preserves_previous_generation() {
     let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
     host.load_source(
         "stable_cmd",
         r#"
@@ -1277,7 +1278,7 @@ fn failed_command_reregistration_preserves_previous_generation() {
 #[test]
 fn reload_replaces_commands() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         "reload_cmd",
         r#"makima.api.register_command({ name = "/v1", tui_only = false, handler = function() end })"#,
@@ -1297,7 +1298,7 @@ fn reload_replaces_commands() {
 #[test]
 fn unload_clears_commands() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source(
         "cmd_only",
         r#"makima.api.register_command({ name = "/bye", tui_only = false, handler = function() end })"#,
@@ -1392,7 +1393,7 @@ fn host_roundtrip_bounded(
 /// with an empty, unresponsive picker.
 #[test]
 fn session_picker_requested_autocmd_does_not_wedge_host() {
-    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["sessions"]);
+    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["sessions"]);
     // Firing the event must return promptly instead of suspending the dispatch.
     let guard = host_roundtrip_bounded(guard, |host| {
         host.load_source("fire", "makima.api.exec_autocmds('SessionPickerRequested')")
@@ -1407,7 +1408,7 @@ fn session_picker_requested_autocmd_does_not_wedge_host() {
 /// picker itself; a silent no-op autocmd would never open a window.
 #[test]
 fn session_picker_requested_opens_the_picker() {
-    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["sessions"]);
+    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["sessions"]);
     let actions = guard.host().ui_action_rx();
     handle.fire_autocmd("SessionPickerRequested", json!({}));
     let picker = SessionsPicker::load(&actions);
@@ -1549,7 +1550,7 @@ impl SessionsPicker {
 #[test_case::test_case("/sessions \"\"", "esc"; "empty_query_escape")]
 #[test_case::test_case("/sessions \"\"", "ctrl+c"; "empty_query_control_c")]
 fn sessions_command_initializes_closes_and_reopens(input: &str, close_key: &str) {
-    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["sessions"]);
+    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["sessions"]);
     let actions = guard.host().ui_action_rx();
     let dispatch = dispatch_sessions_command(guard.host(), input);
     let first = SessionsPicker::load(&actions);
@@ -1566,7 +1567,7 @@ fn sessions_command_initializes_closes_and_reopens(input: &str, close_key: &str)
 
 #[test_case::test_case(PICKER_QUERY)]
 fn sessions_command_query_filters_and_escape_clears(query: &str) {
-    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["sessions"]);
+    let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["sessions"]);
     let actions = guard.host().ui_action_rx();
     let dispatch =
         dispatch_sessions_command(guard.host(), &format!("{PICKER_COMMAND} \"{query}\""));
@@ -1589,7 +1590,7 @@ fn sessions_command_query_filters_and_escape_clears(query: &str) {
 #[test_case::test_case("esc")]
 #[test_case::test_case("ctrl+c")]
 fn sessions_keybind_initializes_and_closes(close_key: &str) {
-    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(&["sessions"]);
+    let (handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["sessions"]);
     let actions = guard.host().ui_action_rx();
     let keymaps = guard.host().keymap_reader().load();
     let entry = keymaps

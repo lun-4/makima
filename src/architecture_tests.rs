@@ -76,6 +76,7 @@ const PROVIDER_PROTOCOL: (&str, &str) = (
     "plugins/providers/providers/claude_agent.lua",
     "M.PROTOCOL_VERSION = ",
 );
+const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const FORBIDDEN_ACP_COMMANDS: &[&str] = &[
     "/compact",
     "/new",
@@ -289,6 +290,44 @@ fn makima_commands_dependency_direction_is_neutral() {
             "makima-commands depends on `{dependency}`"
         );
     }
+}
+
+/// makima-lua takes the plugin bundle from the binary that boots it. A
+/// dependency on makima-plugins would recompile makima-lua, and every crate
+/// above it, on each plugin edit. Dev-dependencies only touch test builds.
+#[test]
+fn makima_lua_does_not_embed_plugins() {
+    let manifest = fs::read_to_string("makima-lua/Cargo.toml").unwrap();
+    let mut section = "";
+    let mut found = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = header;
+            if header.ends_with(&format!("dependencies.{PLUGIN_BUNDLE_CRATE}"))
+                && !header.contains("dev-dependencies")
+            {
+                found.push(line);
+            }
+            continue;
+        }
+        let in_dependencies =
+            section.ends_with("dependencies") && !section.ends_with("dev-dependencies");
+        if in_dependencies
+            && line
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim() == PLUGIN_BUNDLE_CRATE)
+        {
+            found.push(line);
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "makima-lua must not depend on {PLUGIN_BUNDLE_CRATE} outside [dev-dependencies]; \
+         pass the bundle in from the binary instead: {found:?}"
+    );
 }
 
 struct Source {

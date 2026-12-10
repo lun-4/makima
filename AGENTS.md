@@ -44,7 +44,7 @@ Dev builds skip debug info for deps and vendored C (our crates keep it); to debu
 
 ## Nix
 
-`nix develop` (dev shell; exports `OPENSSL_NO_VENDOR`, saves ~80s cold build - export it yourself outside the shell if you have libssl-dev), `nix build`, `nix fmt` (nixfmt), `nix flake check` (includes git-dep-hashes drift).
+`nix develop` (dev shell), `nix build`, `nix fmt` (nixfmt), `nix flake check` (includes git-dep-hashes drift).
 
 ## Architecture
 
@@ -57,7 +57,8 @@ Rust workspace, key crates in root dir:
 - makima-interpreter: code_execution tool implementation using pydantic/monty (a minimal python sandbox)
 - makima-storage: Persistent state across runs (e.g. sessions, auth); append-only v3 session logs retain messages, compactions, forks, and ordered state and agent revisions. Cross-process session locks (`session_lock`) guard resume and publication. Per-session offload dirs (`sessions/offload/<id>/`) hold tool output past the limits, written through `makima-agent`'s `tools::offload` store
 - makima-config: User config
-- makima-lua: Lua plugin system (API mirrored from neovim for plugin compatibility), built-in plugins in ./plugins dir. `makima.state` registers versioned agent- or session-scoped JSON slots backed by the session journal; plugin VM objects remain transient. Provider host: `makima.api.register_provider` (`api/provider.rs`), `LuaProvider` (`provider.rs`), `ctx.credentials` (`credentials.rs`), the login `ui` (`login_ui.rs`) and streaming `makima.net.send` (`api/net/send.rs`)
+- makima-lua: Lua plugin system (API mirrored from neovim for plugin compatibility); it receives the built-in plugins as a `Bundle` from the binary that constructs `PluginHost`. `makima.state` registers versioned agent- or session-scoped JSON slots backed by the session journal; plugin VM objects remain transient. Provider host: `makima.api.register_provider` (`api/provider.rs`), `LuaProvider` (`provider.rs`), `ctx.credentials` (`credentials.rs`), the login `ui` (`login_ui.rs`) and streaming `makima.net.send` (`api/net/send.rs`)
+- makima-plugins: embeds ./plugins (minus `tests/` dirs and READMEs) as `PLUGINS`. Only the binaries (`makima`, `makima-docgen`) depend on it, and other crates only as a dev-dependency, so a plugin edit recompiles just this crate and the binaries; `src/architecture_tests.rs` keeps makima-lua off it
 - makima-match: shared fuzzy matching (nucleo): `fuzzy_match`/`fuzzy_resolve` used by command-argument resolution and the `makima.match` Lua API
 - makima-acp: ACP ndjson stdio server
 - claude-agent-bridge: TypeScript bridge that serves the `claude-agent` provider through the Claude Agent SDK over a Unix socket (`just bridge-check`)
@@ -77,7 +78,7 @@ Adding a provider:
 - Send requests with `ctx.send` (the plugin's `makima.net.send`, which has no private-address guard, so never give it a URL the model chose), store secrets with `ctx.credentials`, and return `http.config_error(message)` for what only the user can fix (missing key, setting or login), so the host does not retry it.
 - The host retries an error only when it names `retry`. `init.lua` passes every provider it registers through `http.classify_stream`, which names the class from the status or the `makima.net.send` failure; a provider that knows better (a step that must not repeat) names `retry` itself.
 - Fill `docs` (`env`, `endpoint`, `notes` in Markdown): docgen renders the providers page from the registry, and a provider without `docs` is left off it. Run `just gen-docs`.
-- Write a spec in `plugins/providers/tests/<id>.lua` with `makima.test_helpers` (`t.provider_ctx` scripts responses and credentials); `makima-lua/tests/spec.rs` runs every `plugins/*/tests/*.lua`. Test what is specific to the provider, not the shared codecs again.
+- Write a spec in `plugins/providers/tests/<id>.lua` with `makima.test_helpers` (`t.provider_ctx` scripts responses and credentials); `makima-lua/tests/specs.rs` runs every `plugins/*/tests/*.lua`. Test what is specific to the provider, not the shared codecs again.
 
 ## Docs
 

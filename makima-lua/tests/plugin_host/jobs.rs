@@ -1,4 +1,5 @@
 use super::*;
+use crate::support::BUNDLE;
 
 const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 
@@ -10,7 +11,7 @@ const NIL_WITHOUT_JOBS_ERR: &str =
 #[test]
 fn handler_nil_without_jobs_is_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = r#"makima.api.register_tool({
         name = "nil_no_jobs",
         description = "returns nil without starting jobs",
@@ -26,7 +27,7 @@ fn handler_nil_without_jobs_is_error() {
 #[test]
 fn async_job_on_exit_receives_exit_code() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_exit_code",
@@ -50,7 +51,7 @@ fn async_job_on_exit_receives_exit_code() {
 #[test]
 fn jobwait_fires_callbacks_while_waiting() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_stream",
@@ -79,7 +80,7 @@ fn jobwait_fires_callbacks_while_waiting() {
 #[test]
 fn jobstart_invalid_cwd_errors_with_expanded_path() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_bad_cwd",
@@ -104,7 +105,7 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
 #[test]
 fn async_job_exits_without_finish_is_error() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_no_finish",
@@ -126,7 +127,7 @@ fn async_job_exits_without_finish_is_error() {
 #[test]
 fn async_job_callback_error_surfaces() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_cb_err",
@@ -150,7 +151,7 @@ fn async_job_callback_error_surfaces() {
 #[test]
 fn jobstop_kills_running_job() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_stop",
@@ -175,7 +176,7 @@ fn jobstop_kills_running_job() {
 #[test]
 fn plugin_owned_job_outlives_its_starting_tool() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"
 local output = "pending"
@@ -228,7 +229,7 @@ makima.api.register_tool({{
 #[cfg(unix)]
 #[test]
 fn unloading_plugin_kills_its_jobs() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("job.pid");
     let src = format!(
@@ -277,7 +278,7 @@ fn wait_for_process_group_exit(pid: Pid) {
 #[cfg(unix)]
 #[test]
 fn failed_plugin_reload_preserves_old_job_and_kills_candidate() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old.pid");
     let candidate_path = dir.path().join("candidate.pid");
@@ -321,7 +322,7 @@ fn failed_plugin_reload_preserves_old_job_and_kills_candidate() {
 #[test]
 fn successful_plugin_reload_kills_old_job_and_keeps_candidate() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old.pid");
     let candidate_path = dir.path().join("candidate.pid");
@@ -371,7 +372,7 @@ fn successful_plugin_reload_kills_old_job_and_keeps_candidate() {
 #[cfg(unix)]
 #[test]
 fn unloading_promoted_plugin_job_kills_candidate() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old.pid");
     let candidate_path = dir.path().join("candidate.pid");
@@ -405,7 +406,7 @@ fn unloading_promoted_plugin_job_kills_candidate() {
 #[test]
 fn job_callback_finishes_after_handler_returns_nil() {
     let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"makima.api.register_tool({{
             name = "job_after_return",
@@ -433,7 +434,7 @@ fn job_callback_finishes_after_handler_returns_nil() {
 /// unrelated lua-thread event.
 #[test]
 fn async_run_from_parked_command_handler_runs_promptly() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"
@@ -464,7 +465,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
 /// (the homepage `/standup` example: jobstart, then a `win:recv` loop).
 #[test]
 fn job_callbacks_fire_while_command_handler_parked() {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
     host.load_source(
         "p",
         r#"

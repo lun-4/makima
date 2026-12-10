@@ -39,13 +39,13 @@ use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::PickerCallbacks;
 use crate::api::util::setup::ConfigStore;
 use crate::api::{completion, create_makima_global};
+use crate::bundle::Bundle;
 use crate::coalesced_latest::CoalescedLatest;
 use crate::ctx::Ctx;
 use crate::error::PluginError;
 use crate::loader::GLOBAL_INIT_OWNER;
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
-use include_dir::Dir;
 use makima_agent::cancel::CancelToken;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::prompt::{PromptId, PromptSource, ResolvedSlots};
@@ -165,7 +165,7 @@ impl LuaRuntime {
         modes: Arc<makima_agent::ModeRegistry>,
         lanes: RequestLanes,
         shutdown: Arc<AtomicBool>,
-        bundled_dirs: &'static [&'static Dir<'static>],
+        bundle: Bundle,
         ui_action_tx: Option<flume::Sender<UiAction>>,
         command_registry: CommandRegistry,
         command_generations: Arc<Mutex<CommandGenerationMap>>,
@@ -217,6 +217,7 @@ impl LuaRuntime {
         lua.set_app_data(crate::api::util::command::RetiredCommandHandlerMap::new());
         lua.set_app_data(Arc::clone(&command_generations));
         lua.set_app_data(JobStore::new());
+        lua.set_app_data(bundle);
         lua.set_app_data(SpawnQueue::new());
         lua.set_app_data(DeferQueue::new());
         lua.set_app_data(crate::api::top::NotifyHandler::default());
@@ -313,7 +314,7 @@ impl LuaRuntime {
             tx,
             shutdown,
             bundled: BundledModules {
-                dirs: bundled_dirs,
+                bundle,
                 compiler,
                 bytecode: Arc::default(),
             },
@@ -633,7 +634,7 @@ impl LuaRuntime {
         env.set_safeenv(true);
         env.set("makima", makima)?;
 
-        if require_root.is_some() || !self.bundled.dirs.is_empty() {
+        if require_root.is_some() || !self.bundled.bundle.is_empty() {
             let require_fn = self.create_require_fn(&env, require_root)?;
             env.set("require", require_fn)?;
         }

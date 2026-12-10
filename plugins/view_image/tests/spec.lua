@@ -1,6 +1,6 @@
 -- Exercises the makima.image / makima.base64 primitives view_image is built
 -- from. The full tool path is covered by the view_image tests in
--- makima-lua/tests/plugin_host.rs.
+-- makima-lua/tests/plugin_host/dispatch.rs.
 
 local failures = {}
 

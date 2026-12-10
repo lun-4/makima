@@ -293,6 +293,7 @@ lua_class! {
 
 #[cfg(test)]
 mod tests {
+    use crate::bundle::BUNDLE;
     use crate::test_support::PluginHostTestExt;
     use makima_agent::SubmitWhen;
     use makima_domain::LockExt;
@@ -682,7 +683,7 @@ mod tests {
             };
             let original = create(&manager).await;
             let replacement = create(&replacement_manager).await;
-            let (handle, host) = spawn_host_for_tests(&[]);
+            let (handle, host) = spawn_host_for_tests(BUNDLE, &[]);
             handle.install_orchestration_services(Arc::new(TestServices(TrustedTarget {
                 target: original.clone(),
                 template: context.clone(),

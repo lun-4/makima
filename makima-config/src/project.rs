@@ -115,7 +115,7 @@ impl ProjectConfig {
     /// Trust without consulting the store, for tests that need a trusted config
     /// without a state directory. `project::resolve` is the only production
     /// route to a trusted config.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn for_project(root: &Path) -> Self {
         Self::discover(root).with_trust(true)
     }

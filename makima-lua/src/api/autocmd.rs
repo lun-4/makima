@@ -541,6 +541,7 @@ lua_table! {
 mod tests {
     use super::*;
     use crate::api::util::command::UiAction;
+    use crate::bundle::BUNDLE;
     use crate::orchestration::OrchestrationServices;
     use crate::test_support::{HANG_GUARD, block_on_bounded, spawn_host_for_tests};
     use makima_agent::actor::EffectiveAgentConfig;
@@ -601,7 +602,7 @@ mod tests {
                 .await
                 .unwrap();
             let old = agent.incarnation().unwrap();
-            let (events, host) = spawn_host_for_tests(&[]);
+            let (events, host) = spawn_host_for_tests(BUNDLE, &[]);
             events.install_orchestration_services(Arc::new(CallbackTarget(TrustedTarget {
                 target: agent.clone(),
                 template,

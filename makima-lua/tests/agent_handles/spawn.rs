@@ -6,7 +6,7 @@ fn orchestration_completion_awaits_host_callback_and_returns_checkpoint_error() 
     smol::block_on(async {
         let fixture = Fixture::start("pr5_completion_callback", "");
         let target = fixture.manager.root().unwrap();
-        let (template, _, _cancel) = common::ctx_with_canned_provider();
+        let (template, _, _cancel) = support::ctx_with_canned_provider();
         let services = AgentOrchestration::bind_root(
             Arc::default(),
             TrustedTarget {
@@ -75,7 +75,7 @@ fn child_checkpoint_failure_fails_the_child_result() {
             .request()
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -121,7 +121,7 @@ fn spawn_seed_messages_and_replaced_system_reach_provider() {
         assert!(request.mentions(PROMPT));
         request
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -164,7 +164,7 @@ fn temporary_child_is_hidden_charged_once_and_closed_with_its_ctx() {
                 .ok()
         });
         let child_id = child_id.expect("child id in the prompt");
-        let mut reply = common::canned_reply(FIRST_REPLY);
+        let mut reply = support::canned_reply(FIRST_REPLY);
         reply.usage = MEASURED_OVER_THRESHOLD;
         request.reply.send(reply).unwrap();
         let manager = fixture.manager.clone();
@@ -235,13 +235,13 @@ fn history_from_running_turn_ctx_is_live_and_other_ctx_is_committed() {
         let first = fixture.request().await;
         first
             .reply
-            .send(common::canned_tool_use(TOOL, json!({})))
+            .send(support::canned_tool_use(TOOL, json!({})))
             .unwrap();
         let second = fixture.request().await;
         assert!(second.mentions(PROBED));
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -289,7 +289,7 @@ fn replace_history_rejects_busy_and_empty_then_replaces_idle_with_reason() {
             .request()
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         let second = fixture.request().await;
         assert!(
@@ -303,7 +303,7 @@ fn replace_history_rejects_busy_and_empty_then_replaces_idle_with_reason() {
         )));
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -412,13 +412,13 @@ fn fork_reuses_source_request_and_dispatches_pinned_bindings() {
         assert!(fork_result.mentions(RAN));
         fork_result
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         let resumed = fixture.request().await;
         assert!(resumed.mentions(PROBED) && !resumed.mentions(makima_agent::UNAVAILABLE_RESULT));
         resumed
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         let idle_fork = fixture.request().await;
         assert_eq!(
@@ -469,7 +469,7 @@ fn fork_reuses_source_request_and_dispatches_pinned_bindings() {
         assert!(stale.mentions(&format!("{UNAVAILABLE_TOOL}: {TOOL}")));
         stale
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -549,7 +549,7 @@ fn pre_tool_hook_judges_model_and_nested_calls(
             .request()
             .await
             .reply
-            .send(common::canned_tool_use(TOOL, json!({ "nested": true })))
+            .send(support::canned_tool_use(TOOL, json!({ "nested": true })))
             .unwrap();
         if failure.is_none() {
             let answered = fixture.request().await;
@@ -559,7 +559,7 @@ fn pre_tool_hook_judges_model_and_nested_calls(
             );
             answered
                 .reply
-                .send(common::canned_reply(FIRST_REPLY))
+                .send(support::canned_reply(FIRST_REPLY))
                 .unwrap();
         }
         for _ in 0..if followups { 2 } else { 0 } {
@@ -567,7 +567,7 @@ fn pre_tool_hook_judges_model_and_nested_calls(
                 .request()
                 .await
                 .reply
-                .send(common::canned_tool_use(TOOL, json!({ "value": FREE })))
+                .send(support::canned_tool_use(TOOL, json!({ "value": FREE })))
                 .unwrap();
             let unjudged = fixture.request().await;
             assert_eq!(
@@ -576,7 +576,7 @@ fn pre_tool_hook_judges_model_and_nested_calls(
             );
             unjudged
                 .reply
-                .send(common::canned_reply(SECOND_REPLY))
+                .send(support::canned_reply(SECOND_REPLY))
                 .unwrap();
         }
         fixture.finish().await;
@@ -626,7 +626,7 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
         assert!(!path.exists());
         assert_eq!(
             committed.lock().unwrap().as_ref().unwrap().model.spec(),
-            common::default_model().spec()
+            support::default_model().spec()
         );
         release.send(()).unwrap();
         bounded_at("mode checkpoint stage", entries.recv_async())
@@ -693,16 +693,16 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
             .effective_config()
             .unwrap()
             .unwrap();
-        assert_eq!(config.model.spec(), common::default_model().spec());
+        assert_eq!(config.model.spec(), support::default_model().spec());
         assert_eq!(config.thinking, ThinkingConfig::Off);
         assert!(!config.fast);
         assert_eq!(config.mode, AgentMode::Build);
-        assert_eq!(request.model, common::default_model().spec());
+        assert_eq!(request.model, support::default_model().spec());
         assert_eq!(request.options.thinking, config.thinking);
         assert!(!request.options.fast);
         request
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -725,7 +725,7 @@ fn bundled_thinking_command_updates_only_its_target_agent() {
                 Ok(())
             );
         }
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let services = Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
                 target: target.manager.root().unwrap(),
@@ -822,7 +822,10 @@ fn subagent_spawned_from_full_mode_runs_tools_compact() {
         let first = fixture.request().await;
         first
             .reply
-            .send(common::canned_tool_use(&format!("{tool}_probe"), json!({})))
+            .send(support::canned_tool_use(
+                &format!("{tool}_probe"),
+                json!({}),
+            ))
             .unwrap();
         let second = fixture.request().await;
         let messages = serde_json::to_string(&second.messages).unwrap();
@@ -835,7 +838,7 @@ fn subagent_spawned_from_full_mode_runs_tools_compact() {
         );
         second
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -888,7 +891,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
         let parent = fixture.request().await;
         parent
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "pr5_spawn_schema_children",
                 json!({}),
             ))
@@ -905,7 +908,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
             "expected plain child request, received parent/tool retry instead; history: {plain_history}; tools: {:?}",
             plain.tools
         );
-        let plain_tools = common::tool_names(&plain.tools);
+        let plain_tools = support::tool_names(&plain.tools);
         assert!(
             !plain_tools.iter().any(|name| name == "structured_output"),
             "parent-owned reporting tool leaked into plain child; history: {plain_history}; tools: {:?}",
@@ -920,7 +923,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
         );
         plain
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 999 }),
             ))
@@ -935,13 +938,13 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
         assert!(plain_tools.iter().any(|name| name == "inherited_ordinary"));
         denied
             .reply
-            .send(common::canned_tool_use("inherited_ordinary", json!({})))
+            .send(support::canned_tool_use("inherited_ordinary", json!({})))
             .unwrap();
         let ordinary = fixture.request().await;
         assert!(ordinary.mentions("ordinary inherited handler ran"));
         ordinary
             .reply
-            .send(common::canned_reply("plain done"))
+            .send(support::canned_reply("plain done"))
             .unwrap();
         let own = fixture.request().await;
         let own_history = serde_json::to_string(&own.messages).unwrap();
@@ -951,7 +954,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
             own.tools
         );
         assert_eq!(
-            common::tool_names(&own.tools)
+            support::tool_names(&own.tools)
                 .iter()
                 .filter(|name| name.as_str() == "structured_output")
                 .count(),
@@ -960,7 +963,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
             own.tools
         );
         own.reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 7 }),
             ))
@@ -969,7 +972,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
             .request()
             .await
             .reply
-            .send(common::canned_reply("own child done"))
+            .send(support::canned_reply("own child done"))
             .unwrap();
         let parent_resume = fixture.request().await;
         assert!(
@@ -979,7 +982,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
         );
         parent_resume
             .reply
-            .send(common::canned_reply("parent without report"))
+            .send(support::canned_reply("parent without report"))
             .unwrap();
         let nudged = fixture.request().await;
         assert!(
@@ -989,7 +992,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
         );
         nudged
             .reply
-            .send(common::canned_tool_use(
+            .send(support::canned_tool_use(
                 "structured_output",
                 json!({ "answer": 42 }),
             ))
@@ -998,7 +1001,7 @@ fn inherited_tools_do_not_leak_parent_structured_output_into_children() {
             .request()
             .await
             .reply
-            .send(common::canned_reply("parent done"))
+            .send(support::canned_reply("parent done"))
             .unwrap();
         fixture.finish().await;
     });
@@ -1066,7 +1069,7 @@ fn fork_cannot_report_into_its_source_turn() {
         );
         refused
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         let resumed = fixture.request().await;
         assert!(resumed.mentions(PROBED));
@@ -1078,7 +1081,7 @@ fn fork_cannot_report_into_its_source_turn() {
             .request()
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -1097,7 +1100,7 @@ fn repeated_deferred_subtrees_close_and_release_provider_gates() {
             Ok(())
         );
         let rx = fixture.requests.clone();
-        let (template, _events, _cancel) = common::ctx_with_canned_provider();
+        let (template, _events, _cancel) = support::ctx_with_canned_provider();
         let handle = fixture._host.event_handle();
         handle.install_orchestration_services(Arc::new(RegisteredOrchestrationTargets::new(vec![
             TrustedTarget {
@@ -1151,7 +1154,7 @@ fn repeated_deferred_subtrees_close_and_release_provider_gates() {
             assert_eq!(children.len(), cycle * AGENTS_PER_CYCLE);
             parent
                 .reply
-                .send(common::canned_reply("cycle finished"))
+                .send(support::canned_reply("cycle finished"))
                 .unwrap();
             assert_eq!(command.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
             wait_for_gate_drop(&descendant, "deferred descendant provider cancellation").await;
@@ -1320,7 +1323,7 @@ fn temporary_agent_denies_a_call_that_needs_a_prompt() {
             .request()
             .await
             .reply
-            .send(common::canned_tool_use(TOOL, json!({})))
+            .send(support::canned_tool_use(TOOL, json!({})))
             .unwrap();
         let denied = fixture.request().await;
         assert!(
@@ -1330,7 +1333,7 @@ fn temporary_agent_denies_a_call_that_needs_a_prompt() {
         );
         denied
             .reply
-            .send(common::canned_reply(SECOND_REPLY))
+            .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
         fixture.finish().await;
     });
@@ -1424,7 +1427,7 @@ fn cancel_under_pcall_keeps_history_and_closes_temporaries() {
         request_with_command_diagnostics(&fixture.requests, &start, "first turn")
             .await
             .reply
-            .send(common::canned_reply(FIRST_REPLY))
+            .send(support::canned_reply(FIRST_REPLY))
             .unwrap();
         assert_eq!(
             bounded_at("start", start.recv_async()).await.unwrap(),

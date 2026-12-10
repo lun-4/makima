@@ -7,6 +7,8 @@ use makima_providers::{
     ModelInfo, ModelTier, ModelTiers, ProviderDocs, ProviderListing, ProviderRegistry,
 };
 
+use crate::BUNDLE;
+
 const FRONT_MATTER: &str = r#"+++
 title = "Providers"
 weight = 5
@@ -75,8 +77,8 @@ const AGENT_TIERS: [ModelTier; 3] = [ModelTier::Weak, ModelTier::Medium, ModelTi
 /// The registry the bundled plugins build with no user configuration,
 /// credentials or network.
 pub(crate) fn builtin_registry() -> Arc<ProviderRegistry> {
-    let host =
-        PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).expect("loading builtins");
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new()))
+        .expect("loading builtins");
     host.provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
         .expect("building provider registry")
 }

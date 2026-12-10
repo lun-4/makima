@@ -67,7 +67,7 @@ impl AgentActorHandle {
         (*self.inner.history.load_full()).clone()
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn committed_history(&self) -> std::sync::Arc<Vec<Message>> {
         std::sync::Arc::clone(&self.inner.history.load().messages)
     }
@@ -124,7 +124,7 @@ impl AgentActorHandle {
             };
             (history, through_turn, end)
         };
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(debug_assertions)]
         self.inner
             .checkpoints
             .hit(super::ActorCheckpoint::AfterTranscriptSnapshot);

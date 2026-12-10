@@ -1,5 +1,5 @@
-//! The test-only surface of the plugin host, behind the `test-support`
-//! feature: booting a disk-free host, fakes for what a host talks to, and the
+//! The test-only surface of the plugin host, compiled into debug builds
+//! only: booting a disk-free host, fakes for what a host talks to, and the
 //! worker round-trips tests synchronise on instead of sleeping.
 
 use std::collections::HashMap;
@@ -40,7 +40,7 @@ use crate::runtime::{
 };
 use crate::ui_sink::{HostUi, UiSink};
 use crate::{
-    CommandArgumentItem, EventHandle, KeymapReader, PickerEvent, PluginError, PluginHost,
+    Bundle, CommandArgumentItem, EventHandle, KeymapReader, PickerEvent, PluginError, PluginHost,
     SplashFrame,
 };
 
@@ -418,8 +418,8 @@ pub fn test_state_path(rel: &str) -> PathBuf {
 /// builtins on an in-memory FS backend with a synthetic state dir, so the
 /// whole host runs disk-free. Returns a live `EventHandle` plus a guard
 /// that keeps the host alive until it drops.
-pub fn spawn_host_for_tests(plugins: &[&str]) -> (EventHandle, PluginHostGuard) {
-    spawn_host_with_fs_for_tests(plugins, Arc::new(InMemoryFs::new()), None)
+pub fn spawn_host_for_tests(bundle: Bundle, plugins: &[&str]) -> (EventHandle, PluginHostGuard) {
+    spawn_host_with_fs_for_tests(bundle, plugins, Arc::new(InMemoryFs::new()), None)
 }
 
 /// Same as [`spawn_host_for_tests`], but on a caller-provided backend so
@@ -427,22 +427,25 @@ pub fn spawn_host_for_tests(plugins: &[&str]) -> (EventHandle, PluginHostGuard) 
 /// builtins, mirroring the real boot order where user `init.lua` runs
 /// first and its `set_slot` layers sit below the builtins'.
 pub fn spawn_host_with_fs_for_tests(
+    bundle: Bundle,
     plugins: &[&str],
     fs: Arc<InMemoryFs>,
     pre_init: Option<&str>,
 ) -> (EventHandle, PluginHostGuard) {
-    spawn_host_with_fs_and_opts_for_tests(plugins, fs, pre_init, HashMap::new())
+    spawn_host_with_fs_and_opts_for_tests(bundle, plugins, fs, pre_init, HashMap::new())
 }
 
 /// Same as [`spawn_host_with_fs_for_tests`], with per-builtin options
 /// passed through to `makima.api.register_options`.
 pub fn spawn_host_with_fs_and_opts_for_tests(
+    bundle: Bundle,
     plugins: &[&str],
     fs: Arc<InMemoryFs>,
     pre_init: Option<&str>,
     opts: HashMap<String, Map<String, Value>>,
 ) -> (EventHandle, PluginHostGuard) {
     let mut host = spawn_host(
+        bundle,
         Arc::new(ToolRegistry::new()),
         Arc::clone(&fs) as _,
         Some(PathBuf::from(TEST_STATE_DIR)),
@@ -465,12 +468,14 @@ pub fn spawn_host_with_fs_and_opts_for_tests(
 /// command registry, frontend UI, Lua child agents preparing their models
 /// through {preparer} when given.
 pub fn spawn_host(
+    bundle: Bundle,
     registry: Arc<ToolRegistry>,
     fs: Arc<dyn FsBackend>,
     state_dir: Option<PathBuf>,
     preparer: Option<SessionProviderPreparer>,
 ) -> PluginHost {
     PluginHost::spawn(
+        bundle,
         registry,
         CommandRegistry::new(),
         true,
@@ -620,7 +625,9 @@ pub trait PluginHostTestExt: Sized {
     /// The host with every boot choice open, for frontends' tests that need a
     /// shared command registry, the interpreter or a sink UI; [`spawn_host`]
     /// covers the usual case.
+    #[allow(clippy::too_many_arguments)]
     fn with_session_provider_preparer(
+        bundle: Bundle,
         registry: Arc<ToolRegistry>,
         command_registry: CommandRegistry,
         jit: bool,
@@ -659,6 +666,7 @@ pub trait PluginHostTestExt: Sized {
 
 impl PluginHostTestExt for PluginHost {
     fn with_session_provider_preparer(
+        bundle: Bundle,
         registry: Arc<ToolRegistry>,
         command_registry: CommandRegistry,
         jit: bool,
@@ -668,6 +676,7 @@ impl PluginHostTestExt for PluginHost {
         ui: HostUi,
     ) -> Result<Self, PluginError> {
         Self::spawn(
+            bundle,
             registry,
             command_registry,
             jit,

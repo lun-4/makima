@@ -1,5 +1,5 @@
 use super::manager_error::ManagerError;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
 use super::types::{CurrentManagedTurn, GraphLifecycle, PromptWaitError, TurnPermitLease};
 use super::{AgentManagerHandle, ManagerInner, NEXT_TURN_NONCE, types};
@@ -363,7 +363,7 @@ pub(super) async fn enter_managed(
     let Some(inner) = manager.upgrade() else {
         return Err(crate::TurnCancellationReason::Shutdown);
     };
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     inner.checkpoints.hit(ManagerCheckpoint::ManagedAcquire);
     let permit = cancel.race(inner.limiter.acquire_arc()).await?;
     if inner.shutdown.load(Ordering::Acquire) {

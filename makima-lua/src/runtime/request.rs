@@ -13,7 +13,7 @@ use crate::error::PluginError;
 use crate::plugin_permissions::PluginPermissions;
 use crate::provider::ProviderJob;
 use crate::splash::SplashFrame;
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 use futures::future::LocalBoxFuture;
 use makima_agent::agent::compaction::{CompactionCall, CompactionError, CompactionReplacement};
 use makima_agent::cancel::CancelToken;
@@ -28,7 +28,7 @@ use makima_domain::Timeouts;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 use mlua::Lua;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ pub(crate) struct RequestTx(pub(crate) flume::Sender<Request>);
 
 /// Runs on the Lua worker with its VM and a future that settles once every
 /// queued and running Lua task has finished; the worker waits for it.
-#[cfg(feature = "test-support")]
+#[cfg(debug_assertions)]
 pub(crate) type TestHook =
     Box<dyn for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, ()> + Send>;
 
@@ -163,7 +163,7 @@ pub(crate) enum Request {
         invocation: CommandInvocation,
         completion: flume::Sender<Result<(), String>>,
     },
-    #[cfg(feature = "test-support")]
+    #[cfg(debug_assertions)]
     Test(TestHook),
     CollectPromptSlots {
         reply: flume::Sender<ResolvedSlots>,

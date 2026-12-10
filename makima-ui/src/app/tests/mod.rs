@@ -2,6 +2,7 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
+use crate::BUNDLE;
 use crate::chat::{
     CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED, DONE_TEXT,
 };
@@ -1746,7 +1747,7 @@ fn copy_tui_fixture() -> CopyTuiFixture {
     )
     .unwrap();
 
-    let (handle, host) = makima_lua::test_support::spawn_host_for_tests(&[]);
+    let (handle, host) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &[]);
     host.host()
         .load_source("copy_fixture", COPY_TYPED_PLUGIN)
         .unwrap();

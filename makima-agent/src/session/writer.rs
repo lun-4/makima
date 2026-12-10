@@ -309,7 +309,7 @@ impl SessionWriter {
         self.enqueue(Payload::Close, None)
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn append_owned(&self, records: Vec<Record>, guard: SessionPublicationGuard) -> Receipt {
         self.enqueue(Payload::Records(records), Some(guard))
     }

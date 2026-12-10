@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use clap::Parser;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::AgentOrchestration;
@@ -830,6 +831,7 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
     let registry = Arc::clone(ToolRegistry::global());
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
+        BUNDLE,
         registry,
         CommandRegistry::new(),
         true,
@@ -1560,7 +1562,7 @@ fn protocol_reports_auth_failure_without_an_answer() {
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let mut params = reset_sdk_params(directory.path().to_path_buf());
     let model_id = &params.model.id;
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let source = format!(
         r#"
         makima.api.register_provider({{
@@ -2772,6 +2774,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let child_provider = Arc::clone(&provider);
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
+        BUNDLE,
         Arc::clone(ToolRegistry::global()),
         Default::default(),
         true,
