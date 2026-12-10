@@ -2060,28 +2060,6 @@ mod tests {
         assert!(offered.contains(&"skill:review"));
     }
 
-    #[test]
-    fn subagent_replacement_has_prefix_and_trailing_space() {
-        let item = CompletionItem {
-            label: "subagent:research".into(),
-            kind: "subagent".into(),
-            insertion: "@subagent:research ".into(),
-            description: None,
-        };
-        assert_eq!(item.replacement(), "@subagent:research ");
-    }
-
-    #[test]
-    fn model_replacement_has_prefix_and_trailing_space() {
-        let item = CompletionItem {
-            label: "model:zai/glm-5".into(),
-            kind: "model".into(),
-            insertion: "@model:zai/glm-5 ".into(),
-            description: None,
-        };
-        assert_eq!(item.replacement(), "@model:zai/glm-5 ");
-    }
-
     fn session_with_all() -> FileCompletionMenu {
         session_with_items(vec![
             item("skill:review", "skill", "@skill:review"),
@@ -2096,79 +2074,29 @@ mod tests {
         ])
     }
 
-    #[test]
-    fn subagent_prefix_filters_to_subagents() {
+    #[test_case("subagent:", &["subagent:research", "subagent:general"] ; "subagent_prefix_filters_to_subagents")]
+    #[test_case("subagent", &["subagent:research", "subagent:general"] ; "subagent_prefix_without_colon_filters_to_subagents")]
+    #[test_case("a:rese", &["subagent:research"] ; "a_short_prefix_filters_to_subagents")]
+    #[test_case("model:", &["model:zai/glm-5", "model:anthropic/claude"] ; "model_prefix_filters_to_models")]
+    #[test_case("m:claude", &["model:anthropic/claude"] ; "m_short_prefix_filters_to_models")]
+    fn ref_prefix_filters_labels(query: &str, expected: &[&str]) {
         let mut menu = session_with_all();
-        menu.sync_query("subagent:");
+        menu.sync_query(query);
         let s = menu.session.as_ref().unwrap();
         let labels: Vec<_> = s.matches.iter().map(|c| c.item.label.as_str()).collect();
-        assert_eq!(labels, vec!["subagent:research", "subagent:general"]);
-        assert!(s.matches.iter().all(|c| c.item.kind == "subagent"));
+        assert_eq!(labels, expected);
     }
 
-    #[test]
-    fn subagent_prefix_without_colon_filters_to_subagents() {
+    #[test_case("s:", &["skill", "subagent"] ; "s_short_prefix_matches_skills_and_subagents")]
+    #[test_case("", &["model", "skill", "subagent"] ; "bare_at_shows_all_ref_kinds")]
+    fn ref_query_matches_kinds(query: &str, expected: &[&str]) {
         let mut menu = session_with_all();
-        menu.sync_query("subagent");
+        menu.sync_query(query);
         let s = menu.session.as_ref().unwrap();
-        let labels: Vec<_> = s.matches.iter().map(|c| c.item.label.as_str()).collect();
-        assert_eq!(labels, vec!["subagent:research", "subagent:general"]);
-        assert!(s.matches.iter().all(|c| c.item.kind == "subagent"));
-    }
-
-    #[test]
-    fn a_short_prefix_filters_to_subagents() {
-        let mut menu = session_with_all();
-        menu.sync_query("a:rese");
-        let s = menu.session.as_ref().unwrap();
-        let labels: Vec<_> = s.matches.iter().map(|c| c.item.label.as_str()).collect();
-        assert_eq!(labels, vec!["subagent:research"]);
-    }
-
-    #[test]
-    fn model_prefix_filters_to_models() {
-        let mut menu = session_with_all();
-        menu.sync_query("model:");
-        let s = menu.session.as_ref().unwrap();
-        let labels: Vec<_> = s.matches.iter().map(|c| c.item.label.as_str()).collect();
-        assert_eq!(labels, vec!["model:zai/glm-5", "model:anthropic/claude"]);
-        assert!(s.matches.iter().all(|c| c.item.kind == "model"));
-    }
-
-    #[test]
-    fn m_short_prefix_filters_to_models() {
-        let mut menu = session_with_all();
-        menu.sync_query("m:claude");
-        let s = menu.session.as_ref().unwrap();
-        let labels: Vec<_> = s.matches.iter().map(|c| c.item.label.as_str()).collect();
-        assert_eq!(labels, vec!["model:anthropic/claude"]);
-    }
-
-    #[test]
-    fn s_short_prefix_matches_skills_and_subagents() {
-        // `s:` fuzzy-matches both `skill:` and `subagent:` labels; the unified
-        // list shows both, and the user narrows with `sk:` or `su:`.
-        let mut menu = session_with_all();
-        menu.sync_query("s:");
-        let s = menu.session.as_ref().unwrap();
-        let kinds: Vec<_> = s.matches.iter().map(|c| c.item.kind.as_str()).collect();
-        assert!(kinds.contains(&"skill"));
-        assert!(kinds.contains(&"subagent"));
-    }
-
-    #[test]
-    fn bare_at_shows_all_ref_kinds() {
-        let mut menu = session_with_all();
-        menu.sync_query("");
-        let s = menu.session.as_ref().unwrap();
-        let mut kinds = s
-            .matches
-            .iter()
-            .map(|c| c.item.kind.as_str())
-            .collect::<Vec<_>>();
+        let mut kinds: Vec<_> = s.matches.iter().map(|c| c.item.kind.as_str()).collect();
         kinds.sort();
         kinds.dedup();
-        assert_eq!(kinds, vec!["model", "skill", "subagent"]);
+        assert_eq!(kinds, expected);
     }
 
     #[test]

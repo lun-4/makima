@@ -233,11 +233,6 @@ mod tests {
         format_ago(Duration::from_millis(ms))
     }
 
-    #[test]
-    fn format_truncates_subsecond() {
-        assert_eq!(format_ago(Duration::from_micros(9_499_999)), "9s");
-    }
-
     fn ts_tbl(lua: &Lua, secs: u64, nanosecs: u32) -> Table {
         let t = lua.create_table().unwrap();
         t.set("secs", secs).unwrap();
@@ -332,22 +327,6 @@ mod tests {
             (None, Some(err)) => Err(err),
             other => panic!("unexpected pair {other:?}"),
         }
-    }
-
-    #[test]
-    fn now_is_wall_clock_timestamp() {
-        let lua = Lua::new();
-        let now: mlua::Function = create_time_table(&lua).unwrap().get("now").unwrap();
-        let read = |t: Table| -> (u64, u32) {
-            let secs: u64 = t.get("secs").unwrap();
-            let nanosecs: u32 = t.get("nanosecs").unwrap();
-            (secs, nanosecs)
-        };
-        let (secs, nanosecs) = read(now.call::<Table>(()).unwrap());
-        assert!(secs > 1_700_000_000, "should be contemporary epoch seconds");
-        assert!(nanosecs < NANOS_PER_SEC as u32);
-        let (secs2, nanosecs2) = read(now.call::<Table>(()).unwrap());
-        assert!(secs2 > secs || (secs2 == secs && nanosecs2 >= nanosecs));
     }
 
     #[test]

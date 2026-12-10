@@ -51,7 +51,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::test_support::HANG_GUARD;
+use crate::test_support::{HANG_GUARD, block_on_bounded, bounded};
 /// Never reached in a test, so only `ctx:set_deadline` narrows it.
 const PROMPT_CALL_BUDGET: Duration = Duration::from_secs(600);
 const PROMPT_PROBE: &str = r#"
@@ -802,18 +802,6 @@ fn close_rejects_new_admission_and_closes_actor() {
 }
 
 #[test]
-fn queued_only_close_does_not_relay_history() {
-    let (actor, _, sess, parent_rx) = canned_state();
-    let _ticket = admit(&actor, "queued");
-    sess.close_controlled();
-    assert!(
-        parent_rx
-            .drain()
-            .all(|e| !matches!(e.event, AgentEvent::SubagentHistory { .. }))
-    );
-}
-
-#[test]
 fn admitted_and_closed_turn_resolves_as_cancelled() {
     let (actor, _, _sess, _rx) = canned_state();
     let ticket = admit(&actor, "waiting");
@@ -853,16 +841,16 @@ fn executed_cancelled_turn_relays_history_once() {
     let (actor, state, sess, parent_rx) =
         session_with_provider(Arc::new(StartedProvider(started_tx)), None);
     let ticket = admit(&actor, "cancel me");
-    smol::block_on(started_rx.recv_async()).unwrap();
+    block_on_bounded(started_rx.recv_async()).unwrap();
     sess.close_controlled();
     assert!(matches!(
-        smol::block_on(ticket.wait()),
+        block_on_bounded(ticket.wait()),
         TurnOutcome::Cancelled {
             reason: TurnCancellationReason::Closed,
             ..
         }
     ));
-    smol::block_on(async {
+    block_on_bounded(async {
         loop {
             let envelope = parent_rx.recv_async().await.unwrap();
             if let AgentEvent::SubagentHistory { history_epoch, .. } = envelope.event {
@@ -956,14 +944,17 @@ fn normal_close_follows_completed_child_events_through_relay() {
 
         release_tx.send(()).unwrap();
         let mut forwarded = Vec::new();
-        loop {
-            let envelope = parent_rx.recv_async().await.unwrap();
-            let closed = matches!(envelope.event, AgentEvent::SubagentClosed);
-            forwarded.push(envelope);
-            if closed {
-                break;
+        bounded(async {
+            loop {
+                let envelope = parent_rx.recv_async().await.unwrap();
+                let closed = matches!(envelope.event, AgentEvent::SubagentClosed);
+                forwarded.push(envelope);
+                if closed {
+                    break;
+                }
             }
-        }
+        })
+        .await;
 
         let text = forwarded.iter().find_map(|envelope| match &envelope.event {
             AgentEvent::TextDelta { text } => Some(text.as_str()),

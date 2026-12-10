@@ -555,6 +555,10 @@ mod tests {
     // Uses the ST terminator that crossterm emits, which puts ESC bytes
     // at the start and in the middle of the payload.
     const OSC52_WITH_ST: &str = "\u{1b}]52;c;SGVsbG8=\u{1b}\\";
+    const TMUX_DCS: &str = "\u{1b}Ptmux;";
+    const SCREEN_DCS: &str = "\u{1b}P";
+    /// If any interior ESC stays undoubled, the first bare `ESC \` closes the DCS early.
+    const MULTI_ESC_PAYLOAD: &str = "\u{1b}A\u{1b}B\u{1b}C\u{1b}\\";
 
     #[test]
     fn configured_notification_method_resolves_once() {
@@ -711,8 +715,8 @@ mod tests {
 
         let tmux = window_title_sequence(TerminalMux::Tmux, TITLE);
         let screen = window_title_sequence(TerminalMux::Screen, TITLE);
-        assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), OSC2_SEQUENCE);
-        assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), OSC2_SEQUENCE);
+        assert_eq!(parse_dcs_passthrough(&tmux, TMUX_DCS), OSC2_SEQUENCE);
+        assert_eq!(parse_dcs_passthrough(&screen, SCREEN_DCS), OSC2_SEQUENCE);
     }
 
     #[test]
@@ -722,49 +726,22 @@ mod tests {
 
         let tmux = notification_sequence(ResolvedNotifier::Osc9, TerminalMux::Tmux, MESSAGE);
         let screen = notification_sequence(ResolvedNotifier::Osc9, TerminalMux::Screen, MESSAGE);
-        assert_eq!(parse_dcs_passthrough(&tmux, "\u{1b}Ptmux;"), OSC9_SEQUENCE);
-        assert_eq!(parse_dcs_passthrough(&screen, "\u{1b}P"), OSC9_SEQUENCE);
+        assert_eq!(parse_dcs_passthrough(&tmux, TMUX_DCS), OSC9_SEQUENCE);
+        assert_eq!(parse_dcs_passthrough(&screen, SCREEN_DCS), OSC9_SEQUENCE);
     }
 
-    #[test]
-    fn none_is_identity() {
-        assert_eq!(
-            TerminalMux::None.wrap_for_mux(OSC52_WITH_ST.to_string()),
-            OSC52_WITH_ST
-        );
-    }
-
-    #[test]
-    fn zellij_is_identity_because_it_intercepts_osc52() {
-        // Zellij handles OSC52 itself; DCS-wrapping would eat the sequence.
-        assert_eq!(
-            TerminalMux::Zellij.wrap_for_mux(OSC52_WITH_ST.to_string()),
-            OSC52_WITH_ST
-        );
-    }
-
-    #[test]
-    fn tmux_wrap_survives_tmux_passthrough_parser() {
-        let wrapped = TerminalMux::Tmux.wrap_for_mux(OSC52_WITH_ST.to_string());
-        assert_eq!(
-            parse_dcs_passthrough(&wrapped, "\u{1b}Ptmux;"),
-            OSC52_WITH_ST
-        );
-    }
-
-    #[test]
-    fn screen_wrap_survives_screen_passthrough_parser() {
-        let wrapped = TerminalMux::Screen.wrap_for_mux(OSC52_WITH_ST.to_string());
-        assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}P"), OSC52_WITH_ST);
-    }
-
-    // Multiple interior ESC bytes: if any gets left undoubled, the first
-    // bare `ESC \` would close the DCS early and truncate everything after.
-    #[test]
-    fn tmux_preserves_payload_with_multiple_interior_esc_bytes() {
-        let payload = "\u{1b}A\u{1b}B\u{1b}C\u{1b}\\";
-        let wrapped = TerminalMux::Tmux.wrap_for_mux(payload.to_string());
-        assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}Ptmux;"), payload);
+    #[test_case(TerminalMux::None, OSC52_WITH_ST, None ; "none_is_identity")]
+    #[test_case(TerminalMux::Zellij, OSC52_WITH_ST, None ; "zellij_is_identity_because_it_intercepts_osc52")]
+    #[test_case(TerminalMux::Tmux, OSC52_WITH_ST, Some(TMUX_DCS) ; "tmux_wrap_survives_passthrough_parser")]
+    #[test_case(TerminalMux::Screen, OSC52_WITH_ST, Some(SCREEN_DCS) ; "screen_wrap_survives_passthrough_parser")]
+    #[test_case(TerminalMux::Tmux, MULTI_ESC_PAYLOAD, Some(TMUX_DCS) ; "tmux_preserves_multiple_interior_esc_bytes")]
+    fn wrap_for_mux_round_trips(mux: TerminalMux, payload: &str, dcs_prefix: Option<&str>) {
+        let wrapped = mux.wrap_for_mux(payload.to_string());
+        let unwrapped = match dcs_prefix {
+            Some(prefix) => parse_dcs_passthrough(&wrapped, prefix),
+            None => wrapped,
+        };
+        assert_eq!(unwrapped, payload);
     }
 
     #[test_case(TerminalMux::None, true; "direct_advertised")]
@@ -790,6 +767,6 @@ mod tests {
             .write_ansi(&mut sequence)
             .expect("crossterm write_ansi");
         let wrapped = TerminalMux::Tmux.wrap_for_mux(sequence.clone());
-        assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}Ptmux;"), sequence);
+        assert_eq!(parse_dcs_passthrough(&wrapped, TMUX_DCS), sequence);
     }
 }

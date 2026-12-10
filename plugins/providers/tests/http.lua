@@ -5,55 +5,56 @@ local KEY_ENV = "TEST_API_KEY"
 local HEADER_ERROR = "provider 'test' header 'X-Gateway': environment variable 'GATEWAY' is unset or empty"
 local MISSING_KEY = "TEST_API_KEY not set and no saved credentials for 'test'; run `makima auth login test`"
 
-t.case("api_keys_env_pool_wins", function()
-  t.with_env({ [KEY_ENV] = " a , ,b " }, function()
-    local ctx = t.provider_ctx({}, { api_key = "saved" })
-    local keys, source = http.api_keys(ctx, { api_key = "configured" }, KEY_ENV)
-    t.same(keys, { "a", "b" })
-    t.eq(source, "env")
-  end)
-end)
+local API_KEYS_CASES = {
+  {
+    name = "env_pool_wins",
+    env = { [KEY_ENV] = " a , ,b " },
+    saved = "saved",
+    config = { api_key = "configured" },
+    keys = { "a", "b" },
+    source = "env",
+  },
+  {
+    name = "blank_env_falls_back_to_saved",
+    env = { [KEY_ENV] = " , " },
+    saved = "saved",
+    config = {},
+    keys = { "saved" },
+    source = "saved",
+  },
+  {
+    name = "unreadable_saved_falls_back_to_config",
+    unreadable = true,
+    config = { api_key = "configured" },
+    keys = { "configured" },
+    source = "configured",
+  },
+  { name = "config_is_one_literal_key", config = { api_key = "a,b" }, keys = { "a,b" }, source = "configured" },
+  {
+    name = "config_names_env_var",
+    env = { OTHER_KEY = "other" },
+    config = { api_key_env = "OTHER_KEY" },
+    keys = { "other" },
+    source = "env",
+  },
+  { name = "missing", config = {}, source = http.config_error(MISSING_KEY) },
+}
 
-t.case("api_keys_blank_env_falls_back_to_saved", function()
-  t.with_env({ [KEY_ENV] = " , " }, function()
-    local keys, source = http.api_keys(t.provider_ctx({}, { api_key = "saved" }), {}, KEY_ENV)
-    t.same(keys, { "saved" })
-    t.eq(source, "saved")
+for _, c in ipairs(API_KEYS_CASES) do
+  t.case("api_keys_" .. c.name, function()
+    t.with_env(c.env or {}, function()
+      local ctx = t.provider_ctx({}, c.saved and { api_key = c.saved })
+      if c.unreadable then
+        ctx.credentials.read = function()
+          return nil, "keyring locked"
+        end
+      end
+      local keys, source = http.api_keys(ctx, c.config, KEY_ENV)
+      t.same(keys, c.keys)
+      t.same(source, c.source)
+    end)
   end)
-end)
-
-t.case("api_keys_unreadable_saved_falls_back_to_config", function()
-  local ctx = t.provider_ctx({})
-  ctx.credentials.read = function()
-    return nil, "keyring locked"
-  end
-  local keys, source = http.api_keys(ctx, { api_key = "configured" }, KEY_ENV)
-  t.same(keys, { "configured" })
-  t.eq(source, "configured")
-end)
-
-t.case("api_keys_config_is_one_literal_key", function()
-  t.with_env({}, function()
-    local keys, source = http.api_keys(t.provider_ctx({}), { api_key = "a,b" }, KEY_ENV)
-    t.same(keys, { "a,b" })
-    t.eq(source, "configured")
-  end)
-end)
-
-t.case("api_keys_config_names_env_var", function()
-  t.with_env({ OTHER_KEY = "other" }, function()
-    local keys = http.api_keys(t.provider_ctx({}), { api_key_env = "OTHER_KEY" }, KEY_ENV)
-    t.same(keys, { "other" })
-  end)
-end)
-
-t.case("api_keys_missing", function()
-  t.with_env({}, function()
-    local keys, err = http.api_keys(t.provider_ctx({}), {}, KEY_ENV)
-    t.eq(keys, nil)
-    t.same(err, http.config_error(MISSING_KEY))
-  end)
-end)
+end
 
 t.case("key_pool_rotates", function()
   local pool = http.key_pool({ "a", "b" })

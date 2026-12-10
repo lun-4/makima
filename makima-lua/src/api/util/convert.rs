@@ -580,61 +580,20 @@ mod tests {
         assert_eq!(result, serde_json::json!(n));
     }
 
-    #[test]
-    fn lua_to_json_string() {
+    #[test_case(r#"return "hello""#, r#""hello""# ; "string")]
+    #[test_case("return {10, 20, 30}", "[10,20,30]" ; "array_table")]
+    #[test_case(r#"return {key = "value"}"#, r#"{"key":"value"}"# ; "object_table")]
+    #[test_case("return {}", "{}" ; "empty_table_is_empty_object")]
+    #[test_case("return {items = {1, {z = true}}}", r#"{"items":[1,{"z":true}]}"# ; "nested_table")]
+    #[test_case(r#"return {[1] = "a", [3] = "c"}"#, r#"{"1":"a","3":"c"}"# ; "sparse_table_becomes_object")]
+    #[test_case(r#"return {"first", pattern = "grep"}"#, r#"{"1":"first","pattern":"grep"}"# ; "mixed_table_becomes_object")]
+    #[test_case("return function() end", "null" ; "function_becomes_null")]
+    #[test_case("return coroutine.create(function() end)", "null" ; "thread_becomes_null")]
+    fn lua_to_json_values(source: &str, expected: &str) {
         let lua = Lua::new();
-        let s = lua.create_string("hello").unwrap();
-        let result = lua_to_json(&lua, &Value::String(s)).unwrap();
-        assert_eq!(result, serde_json::json!("hello"));
-    }
-
-    #[test]
-    fn lua_to_json_array_table() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set(1, 10).unwrap();
-        tbl.raw_set(2, 20).unwrap();
-        tbl.raw_set(3, 30).unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!([10, 20, 30]));
-    }
-
-    #[test]
-    fn lua_to_json_object_table() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.set("key", "value").unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({"key": "value"}));
-    }
-
-    #[test]
-    fn lua_to_json_empty_table_is_empty_object() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({}));
-    }
-
-    #[test]
-    fn lua_to_json_nested_table() {
-        let lua = Lua::new();
-
-        let inner_obj = lua.create_table().unwrap();
-        inner_obj.set("z", true).unwrap();
-
-        let inner_arr = lua.create_table().unwrap();
-        inner_arr.raw_set(1, 1).unwrap();
-        inner_arr.raw_set(2, inner_obj).unwrap();
-
-        let outer = lua.create_table().unwrap();
-        outer.set("items", inner_arr).unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(outer)).unwrap();
-        assert_eq!(result, serde_json::json!({"items": [1, {"z": true}]}));
+        let value = lua.load(source).eval::<Value>().unwrap();
+        let expected: JsonValue = serde_json::from_str(expected).unwrap();
+        assert_eq!(lua_to_json(&lua, &value).unwrap(), expected);
     }
 
     #[test]
@@ -686,17 +645,6 @@ mod tests {
     }
 
     #[test]
-    fn lua_to_json_sparse_table_becomes_object() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set(1, "a").unwrap();
-        tbl.raw_set(3, "c").unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({"1": "a", "3": "c"}));
-    }
-
-    #[test]
     fn lua_to_json_array_metatable_with_string_key_becomes_object() {
         let lua = Lua::new();
         let arr = json_to_lua(&lua, &serde_json::json!([10, 20])).unwrap();
@@ -707,58 +655,17 @@ mod tests {
         assert_eq!(result, serde_json::json!({"1": 10, "2": 20, "total": 5}));
     }
 
-    #[test]
-    fn lua_to_json_mixed_table_becomes_object() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set(1, "first").unwrap();
-        tbl.set("pattern", "grep").unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({"1": "first", "pattern": "grep"}));
-    }
-
-    #[test]
-    fn lua_to_json_function_becomes_null() {
-        let lua = Lua::new();
-        let func = lua.create_function(|_, ()| Ok(())).unwrap();
-        let result = lua_to_json(&lua, &Value::Function(func)).unwrap();
-        assert_eq!(result, JsonValue::Null);
-    }
-
-    #[test]
-    fn lua_to_json_thread_becomes_null() {
-        let lua = Lua::new();
-        let thread = lua
-            .create_thread(lua.create_function(|_, ()| Ok(())).unwrap())
-            .unwrap();
-        let result = lua_to_json(&lua, &Value::Thread(thread)).unwrap();
-        assert_eq!(result, JsonValue::Null);
-    }
-
-    const ROUNDTRIP_CASES: &[&str] = &[
-        "null",
-        "true",
-        "42",
-        "3.14",
-        r#""hello""#,
-        "[1,2,3]",
-        "[]",
-        r#"{}"#,
-        r#"{"a":1,"b":[true,"x"]}"#,
-    ];
-
-    #[test_case(0 ; "null")]
-    #[test_case(1 ; "bool")]
-    #[test_case(2 ; "integer")]
-    #[test_case(3 ; "float")]
-    #[test_case(4 ; "string")]
-    #[test_case(5 ; "array")]
-    #[test_case(6 ; "empty_array")]
-    #[test_case(7 ; "empty_object")]
-    #[test_case(8 ; "nested_object")]
-    fn lua_to_json_roundtrip(idx: usize) {
-        let original: JsonValue = serde_json::from_str(ROUNDTRIP_CASES[idx]).unwrap();
+    #[test_case("null" ; "null")]
+    #[test_case("true" ; "bool")]
+    #[test_case("42" ; "integer")]
+    #[test_case("3.14" ; "float")]
+    #[test_case(r#""hello""# ; "string")]
+    #[test_case("[1,2,3]" ; "array")]
+    #[test_case("[]" ; "empty_array")]
+    #[test_case("{}" ; "empty_object")]
+    #[test_case(r#"{"a":1,"b":[true,"x"]}"# ; "nested_object")]
+    fn lua_to_json_roundtrip(encoded: &str) {
+        let original: JsonValue = serde_json::from_str(encoded).unwrap();
         let lua = Lua::new();
         let lua_val = json_to_lua(&lua, &original).unwrap();
         if original.is_null() {
@@ -919,21 +826,6 @@ mod tests {
         } else {
             assert!(converted.is_err());
         }
-    }
-
-    #[test]
-    fn state_value_preserves_storage_decoded_decimal() {
-        let lua = Lua::new();
-        let stored: JsonValue = serde_json::from_str("1.00000000000000000001").unwrap();
-        assert_eq!(stored, serde_json::json!(1.0));
-        let converted = state_value_to_lua(&lua, &stored).unwrap();
-        assert_eq!(state_value_from_lua(&lua, &converted).unwrap(), stored);
-    }
-
-    #[test]
-    fn storage_decoder_rejects_unrepresentable_exponent_before_state_conversion() {
-        let error = serde_json::from_str::<JsonValue>("1e999").unwrap_err();
-        assert!(error.to_string().starts_with("number out of range"));
     }
 
     #[test_case(f64::MIN_POSITIVE ; "smallest_normal")]

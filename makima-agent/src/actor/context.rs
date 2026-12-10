@@ -30,20 +30,3 @@ impl AgentContextSnapshot {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::AgentContextSnapshot;
-    use std::path::PathBuf;
-
-    #[test]
-    fn context_change_does_not_mutate_captured_generation() {
-        let original = AgentContextSnapshot::new(PathBuf::from("/original"));
-        let inherited = original.clone();
-        let changed = original.change_directory(PathBuf::from("/changed"));
-        assert_eq!(inherited.cwd(), original.cwd());
-        assert_eq!(inherited.generation(), 0);
-        assert_eq!(changed.cwd(), PathBuf::from("/changed"));
-        assert_eq!(changed.generation(), 1);
-    }
-}

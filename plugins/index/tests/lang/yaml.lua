@@ -208,22 +208,6 @@ items: []
   })
 end)
 
-case("yaml_scalar_only_document", function()
-  local out = idx("just a scalar value\n", "yaml")
-  lacks(out, {
-    "consts:",
-    "scalar",
-  })
-end)
-
-case("yaml_comments_only", function()
-  local src = [==[
-# just a comment
-]==]
-  local out = idx(src, "yaml")
-  assert(out == "", "expected empty output for comment-only document")
-end)
-
 case("yaml_explicit_document_marker", function()
   local src = [==[
 %YAML 1.2
@@ -447,8 +431,12 @@ items: [{name: a}, {name: b},]
   })
 end)
 
-case("yaml_empty_and_comment_documents", function()
-  local src = [==[
+local DOCUMENT_CASES = {
+  { name = "scalar_only_document", src = "just a scalar value\n", lacks = { "consts:", "scalar" } },
+  { name = "comments_only", src = "# just a comment\n", empty = true },
+  {
+    name = "empty_and_comment_documents",
+    src = [==[
 ---
 # document one
 title: first
@@ -456,10 +444,22 @@ title: first
 # empty doc
 ---
 title: last
-]==]
-  local out = idx(src, "yaml")
-  has(out, {
-    "consts:",
-    "title",
-  })
-end)
+]==],
+    has = { "consts:", "title" },
+  },
+}
+
+for _, c in ipairs(DOCUMENT_CASES) do
+  case("yaml_" .. c.name, function()
+    local out = idx(c.src, "yaml")
+    if c.empty then
+      assert(out == "", "expected empty output, got: " .. out)
+    end
+    if c.has then
+      has(out, c.has)
+    end
+    if c.lacks then
+      lacks(out, c.lacks)
+    end
+  end)
+end

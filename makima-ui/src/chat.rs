@@ -4,6 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 
 use crate::app::COMPACTION_FAILED;
 use crate::components::keybindings::key;
@@ -13,6 +15,8 @@ use crate::components::{DisplayMessage, DisplayRole, RetryInfo, ToolRole, ToolSt
 use crate::markdown::truncate_output;
 
 use crate::selection::Selection;
+#[cfg(test)]
+use crate::update::LatestVersion;
 use makima_agent::session::AnswerKey;
 use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
 use makima_agent::{
@@ -397,18 +401,23 @@ impl Chat {
     }
 
     #[cfg(test)]
-    pub fn splash_pull_suppressed(&self) -> bool {
-        self.messages_panel.splash_pull_suppressed()
-    }
-
-    #[cfg(test)]
-    pub fn splash_shown_flag(&self) -> bool {
-        self.messages_panel.splash_shown_flag()
-    }
-
-    #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.messages_panel.advance_splash_past_fade();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_splash(&mut self, by: Duration) {
+        self.messages_panel.advance_splash(by);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latest_version(&mut self, latest_version: LatestVersion) {
+        self.messages_panel.set_latest_version(latest_version);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
+        self.messages_panel.await_splash_reply(timeout);
     }
 
     pub fn cadence(&self) -> Cadence {

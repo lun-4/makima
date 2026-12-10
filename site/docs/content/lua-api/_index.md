@@ -8693,7 +8693,8 @@ function M.has(s, substr, msg)
 
 -- Absolute so a caller that resolves it again (a tool's ctx:resolve_path)
 -- gets the same spelling: a rooted path without a drive is not absolute on
--- Windows and resolves against the cwd's drive.
+-- Windows and resolves against the cwd's drive. `mkdir` fails on a name that
+-- exists, so a parallel run or a leftover dir never hands out a shared one.
 function M.mktmpdir(prefix)
 function M.rmtree(dir)
 

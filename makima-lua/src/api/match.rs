@@ -302,6 +302,8 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     #[test]
     fn completion_returns_one_based_indices_and_ranking() {
         let lua = mlua::Lua::new();
@@ -474,42 +476,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn completion_non_string_args_error_names_the_arg() {
+    #[test_case("completion", r#"123, "hello""#, "match.completion: query" ; "completion_query")]
+    #[test_case("fuzzy", r#"123, "hello""#, "match.fuzzy: query" ; "fuzzy_query")]
+    #[test_case("fuzzy", r#""hello", {}"#, "match.fuzzy: text" ; "fuzzy_text")]
+    fn non_string_args_error_names_the_arg(function: &str, args: &str, expected: &str) {
         let lua = mlua::Lua::new();
         let t = super::create_match_table(&lua).unwrap();
-        let completion: mlua::Function = t.get("completion").unwrap();
-        lua.globals().set("completion", &completion).unwrap();
+        let f: mlua::Function = t.get(function).unwrap();
+        lua.globals().set("f", f).unwrap();
         let msg: String = lua
-            .load(r#"local ok, err = pcall(completion, 123, "hello") return tostring(err)"#)
+            .load(format!(
+                "local ok, err = pcall(f, {args}) assert(not ok) return tostring(err)"
+            ))
             .eval()
             .unwrap();
-        assert!(msg.contains("match.completion: query"), "{msg}");
-    }
-
-    #[test]
-    fn non_string_args_error_names_the_arg() {
-        let lua = mlua::Lua::new();
-        let t = super::create_match_table(&lua).unwrap();
-        let fuzzy: mlua::Function = t.get("fuzzy").unwrap();
-        lua.globals().set("f", &fuzzy).unwrap();
-        let msg: String = lua
-            .load(
-                r#"local ok, err = pcall(f, 123, "hello")
-            assert(not ok)
-            return tostring(err)"#,
-            )
-            .eval()
-            .unwrap();
-        assert!(msg.contains("match.fuzzy: query"), "{msg}");
-        let msg: String = lua
-            .load(
-                r#"local ok, err = pcall(f, "hello", {})
-            assert(not ok)
-            return tostring(err)"#,
-            )
-            .eval()
-            .unwrap();
-        assert!(msg.contains("match.fuzzy: text"), "{msg}");
+        assert!(msg.contains(expected), "{msg}");
     }
 }

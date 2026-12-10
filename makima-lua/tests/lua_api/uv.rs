@@ -1,37 +1,31 @@
 use crate::support::BUNDLE;
+use std::env;
 use std::sync::Arc;
 
 use makima_agent::tools::ToolRegistry;
 use makima_lua::{PluginHost, PluginPermissions};
+use test_case::test_case;
 
 fn setup() -> PluginHost {
     let reg = Arc::new(ToolRegistry::new());
     PluginHost::new(BUNDLE, reg).unwrap()
 }
 
-#[test]
-fn os_getenv_reads_existing_var() {
+#[test_case("CARGO_MANIFEST_DIR", true ; "existing_var")]
+#[test_case("MAKIMA_TEST_VAR_DOES_NOT_EXIST_12345", false ; "missing_var_is_nil")]
+fn os_getenv_reads_the_environment(name: &str, exists: bool) {
     let host = setup();
+    let value = env::var(name).ok();
+    assert_eq!(value.is_some(), exists);
+    let expected = value.map_or("nil".to_owned(), |value| format!("{value:?}"));
     host.load_source(
-        "getenv_existing",
-        r#"
-        local home = makima.uv.os_getenv("HOME")
-        assert(home ~= nil, "HOME should be set")
-        assert(type(home) == "string", "HOME should be a string")
-        "#,
-    )
-    .unwrap();
-}
-
-#[test]
-fn os_getenv_returns_nil_for_missing_var() {
-    let host = setup();
-    host.load_source(
-        "getenv_missing",
-        r#"
-        local val = makima.uv.os_getenv("MAKIMA_TEST_VAR_DOES_NOT_EXIST_12345")
-        assert(val == nil, "unset var should return nil, got: " .. tostring(val))
-        "#,
+        "getenv",
+        &format!(
+            r#"
+        local value = makima.uv.os_getenv({name:?})
+        assert(value == {expected}, "got: " .. tostring(value))
+        "#
+        ),
     )
     .unwrap();
 }

@@ -3,16 +3,18 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::thread;
 
 use flume::{Receiver, Sender};
 use makima_agent::login::{LoginOutcome, LoginRequest, auth_status, drive_login, logout};
 use makima_agent::tools::ToolRegistry;
+use makima_config::locations::PROVIDERS_FILE;
 use makima_config::providers::ProvidersConfig;
 use makima_lua::PluginHost;
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::InMemoryFs;
+use makima_lua::test_support::PluginHostTestExt;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::spawn_host;
 use makima_providers::login::{AuthState, InteractionRequest, InteractionService};
@@ -25,10 +27,8 @@ use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, save_credentials};
 use serde_json::json;
 
-use super::shared_config;
 use tempfile::TempDir;
 
-const PROVIDERS_FILE: &str = "providers.toml";
 const PLUGIN: &str = "fake_plugin";
 const PROVIDER: &str = "fake";
 const DISPLAY_NAME: &str = "Fake";
@@ -128,12 +128,8 @@ struct Fixture {
     _host: PluginHost,
     registry: Arc<ProviderRegistry>,
     storage: StateDir,
+    providers_file: PathBuf,
     _state: TempDir,
-    _serial: MutexGuard<'static, ()>,
-}
-
-fn config_dir() -> PathBuf {
-    makima_storage::paths::config_dir().unwrap()
 }
 
 impl Fixture {
@@ -146,12 +142,8 @@ impl Fixture {
     }
 
     fn with_plugin_state(plugin: &str, source: &str, state: TempDir) -> Self {
-        let serial = shared_config();
-        let providers = fs::read_to_string(state.path().join(PROVIDERS_FILE)).ok();
-        ProvidersConfig::default().save().unwrap();
-        if let Some(content) = providers {
-            fs::write(config_dir().join(PROVIDERS_FILE), content).unwrap();
-        }
+        makima_storage::paths::init_shared_for_test();
+        let providers_file = state.path().join(PROVIDERS_FILE);
         let host = spawn_host(
             BUNDLE,
             Arc::new(ToolRegistry::new()),
@@ -159,6 +151,7 @@ impl Fixture {
             Some(state.path().to_path_buf()),
             None,
         );
+        host.set_providers_file_for_test(providers_file.clone());
         host.load_source(plugin, source).unwrap();
         Self {
             registry: host
@@ -166,8 +159,8 @@ impl Fixture {
                 .unwrap(),
             _host: host,
             storage: StateDir::from_path(state.path().to_path_buf()),
+            providers_file,
             _state: state,
-            _serial: serial,
         }
     }
 
@@ -184,6 +177,7 @@ impl Fixture {
         let ui = Arc::new(ChannelInteraction { asked, answers });
         let registry = Arc::clone(&self.registry);
         let storage = self.storage.clone();
+        let providers_file = self.providers_file.clone();
         let request = LoginRequest {
             provider: Some(provider.into()),
         };
@@ -192,6 +186,7 @@ impl Fixture {
                 &registry,
                 ui,
                 &storage,
+                &providers_file,
                 &makima_domain::ModelPolicy::default(),
                 request,
             )))
@@ -200,16 +195,24 @@ impl Fixture {
     }
 
     fn states(&self) -> Vec<(String, AuthState, Option<String>)> {
-        smol::block_on(bounded(auth_status(&self.registry, &self.storage)))
-            .into_iter()
-            .map(|provider| {
-                (
-                    provider.id.to_string(),
-                    provider.status.state,
-                    provider.status.detail,
-                )
-            })
-            .collect()
+        smol::block_on(bounded(auth_status(
+            &self.registry,
+            &self.storage,
+            &self.providers_file,
+        )))
+        .into_iter()
+        .map(|provider| {
+            (
+                provider.id.to_string(),
+                provider.status.state,
+                provider.status.detail,
+            )
+        })
+        .collect()
+    }
+
+    fn saved_config(&self) -> ProvidersConfig {
+        ProvidersConfig::try_load_from(&self.providers_file).unwrap()
     }
 }
 
@@ -219,10 +222,6 @@ fn scripted(answers: &[&str]) -> (Sender<String>, Receiver<String>) {
         tx.send((*answer).to_owned()).unwrap();
     }
     (tx, rx)
-}
-
-fn saved_section_exists() -> bool {
-    ProvidersConfig::try_load().unwrap().get(PROVIDER).is_some()
 }
 
 #[test]
@@ -247,7 +246,7 @@ fn drive_login_through_lua_provider() {
         load_credentials(&fixture.storage, PROVIDER),
         Some(json!({ "api_key": KEY, "host": ANSWERED_URL }))
     );
-    let section = ProvidersConfig::try_load().unwrap();
+    let section = fixture.saved_config();
     assert_eq!(
         section.get(PROVIDER).unwrap().0["base_url"].as_str(),
         Some(ANSWERED_URL)
@@ -297,7 +296,7 @@ fn cancelled_interaction_maps_to_cancelled() {
     let (_asked, login) = fixture.start_login(SWALLOW_ALIAS, answers_rx);
 
     assert!(matches!(login.join().unwrap(), Err(AgentError::Cancelled)));
-    assert!(!saved_section_exists());
+    assert!(fixture.saved_config().get(PROVIDER).is_none());
 }
 
 #[test]
@@ -316,6 +315,7 @@ fn default_auth_status_and_logout_use_credentials_file() {
     let name = smol::block_on(bounded(logout(
         &fixture.registry,
         &fixture.storage,
+        &fixture.providers_file,
         PROVIDER,
     )));
 
@@ -335,7 +335,7 @@ fn bundled_providers_keep_auto_detect_order() {
 fn malformed_provider_section_is_skipped_without_aborting_bundled_plugin() {
     let state = TempDir::new().unwrap();
     fs::write(
-        state.path().join("providers.toml"),
+        state.path().join(PROVIDERS_FILE),
         format!(
             "[{MALFORMED_PROVIDER}]\nprotocol = \"opneai\"\n\n[{VALID_CUSTOM_PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"http://example.test/v1\"\n\n[[{VALID_CUSTOM_PROVIDER}.models]]\nid = \"model\"\n"
         ),
@@ -358,7 +358,7 @@ fn malformed_provider_section_is_skipped_without_aborting_bundled_plugin() {
 fn malformed_provider_config_remains_fatal_during_bundled_registration() {
     if std::env::var_os(PROVIDER_CONFIG_FATAL_CHILD).is_some() {
         let state = TempDir::new().unwrap();
-        fs::write(state.path().join("providers.toml"), MALFORMED_CONFIG).unwrap();
+        fs::write(state.path().join(PROVIDERS_FILE), MALFORMED_CONFIG).unwrap();
         let _fixture = Fixture::with_plugin_state(BUNDLED_PLUGIN, BUNDLED_SOURCE, state);
         panic!("malformed providers.toml did not exit");
     }
@@ -448,7 +448,7 @@ fn bundled_provider_logs_in_with_its_plan() {
         load_credentials(&fixture.storage, PLAN_PROVIDER).unwrap()["api_key"],
         BUNDLED_KEY
     );
-    let config = ProvidersConfig::try_load().unwrap();
+    let config = fixture.saved_config();
     assert_eq!(
         config.get(PLAN_PROVIDER).unwrap().0["plan"].as_str(),
         Some(PLAN)

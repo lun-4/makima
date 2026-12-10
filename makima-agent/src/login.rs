@@ -1,6 +1,7 @@
 //! The login flow every frontend drives, and auth status and logout for
 //! registered providers. Frontends only implement `InteractionService`.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -57,13 +58,14 @@ pub async fn drive_login(
     registry: &ProviderRegistry,
     ui: Arc<dyn InteractionService>,
     storage: &StateDir,
+    providers_file: &Path,
     policy: &ModelPolicy,
     request: LoginRequest,
 ) -> Result<LoginOutcome, AgentError> {
     let name = match request.provider {
         Some(name) => name,
         None => {
-            let options = provider_options(registry, storage).await;
+            let options = provider_options(registry, storage, providers_file).await;
             ui.interact(InteractionRequest::Choice {
                 prompt: PROVIDER_PROMPT.into(),
                 options,
@@ -74,7 +76,7 @@ pub async fn drive_login(
     let Some((id, entry, preset)) = registry.login_target(&name) else {
         return Err(config_error(format!("unknown provider '{name}'")));
     };
-    let current = ProvidersConfig::try_load()
+    let current = ProvidersConfig::try_load_from(providers_file)
         .map_err(config_error)?
         .get(id)
         .cloned()
@@ -111,9 +113,9 @@ pub async fn drive_login(
     let mut rollback = CredentialRollback::new(storage, id);
     let model = checked_login(entry, id, storage, method, config, ui).await?;
     if !answers.is_empty() {
-        let mut providers = ProvidersConfig::try_load().map_err(config_error)?;
+        let mut providers = ProvidersConfig::try_load_from(providers_file).map_err(config_error)?;
         providers.upsert(id.to_string(), pending);
-        providers.save()?;
+        providers.save_to(providers_file)?;
     }
     let model = match model {
         Some(model) => Some(format!("{id}/{model}")),
@@ -139,7 +141,11 @@ pub async fn drive_login(
     })
 }
 
-async fn provider_options(registry: &ProviderRegistry, storage: &StateDir) -> Vec<ChoiceOption> {
+async fn provider_options(
+    registry: &ProviderRegistry,
+    storage: &StateDir,
+    providers_file: &Path,
+) -> Vec<ChoiceOption> {
     let aliases = registry
         .entries()
         .flat_map(|(_, entry)| &entry.auth.aliases)
@@ -148,7 +154,7 @@ async fn provider_options(registry: &ProviderRegistry, storage: &StateDir) -> Ve
             label: alias.label.clone(),
             ..ChoiceOption::default()
         });
-    auth_status(registry, storage)
+    auth_status(registry, storage, providers_file)
         .await
         .into_iter()
         .map(|provider| ChoiceOption {
@@ -277,8 +283,12 @@ fn restore(storage: &StateDir, id: &str, snapshot: Option<Value>) {
 /// Every registered provider's status, in registration order with sectioned
 /// providers last. A failing check is reported as `Failed` and the listing
 /// continues.
-pub async fn auth_status(registry: &ProviderRegistry, storage: &StateDir) -> Vec<ProviderStatus> {
-    let providers = ProvidersConfig::load_or_default();
+pub async fn auth_status(
+    registry: &ProviderRegistry,
+    storage: &StateDir,
+    providers_file: &Path,
+) -> Vec<ProviderStatus> {
+    let providers = ProvidersConfig::load_or_default_from(providers_file);
     let mut statuses = join_all(registry.entries().map(|(id, entry)| {
         let section = providers.get(id).cloned().unwrap_or_default();
         async move {
@@ -312,6 +322,7 @@ pub async fn auth_status(registry: &ProviderRegistry, storage: &StateDir) -> Vec
 pub async fn logout(
     registry: &ProviderRegistry,
     storage: &StateDir,
+    providers_file: &Path,
     provider: &str,
 ) -> Result<Option<Arc<str>>, AgentError> {
     let Some((id, entry, _)) = registry.login_target(provider) else {
@@ -323,9 +334,9 @@ pub async fn logout(
             delete_credentials(storage, id).map_err(|error| config_error(error.to_string()))?;
         }
     }
-    let mut providers = ProvidersConfig::try_load().map_err(config_error)?;
+    let mut providers = ProvidersConfig::try_load_from(providers_file).map_err(config_error)?;
     if providers.remove(id) {
-        providers.save()?;
+        providers.save_to(providers_file)?;
     }
     Ok(Some(Arc::clone(&entry.display_name)))
 }
@@ -333,8 +344,10 @@ pub async fn logout(
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
 
+    use makima_config::locations::PROVIDERS_FILE;
     use makima_config::providers::ProviderDef;
     use makima_storage::model::read_model;
     use serde_json::json;
@@ -499,30 +512,21 @@ mod tests {
         }
     }
 
-    /// `providers.toml` lives in the process paths every test shares, so the
-    /// tests that read and write it cannot run beside each other.
-    fn shared_config() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
     struct Fixture {
         _dir: TempDir,
-        _serial: MutexGuard<'static, ()>,
         storage: StateDir,
+        providers_file: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Self {
-            let serial = shared_config();
             let dir = TempDir::new().unwrap();
-            makima_storage::paths::init_shared_for_test();
-            ProvidersConfig::default().save().unwrap();
             let storage = StateDir::from_path(dir.path().to_path_buf());
+            let providers_file = dir.path().join(PROVIDERS_FILE);
             Self {
                 _dir: dir,
-                _serial: serial,
                 storage,
+                providers_file,
             }
         }
 
@@ -543,6 +547,7 @@ mod tests {
                 registry,
                 ui,
                 &self.storage,
+                &self.providers_file,
                 &ModelPolicy::default(),
                 LoginRequest {
                     provider: provider.map(str::to_owned),
@@ -552,6 +557,21 @@ mod tests {
 
         fn saved_key(&self) -> Option<Value> {
             load_credentials(&self.storage, PROVIDER).map(|saved| saved["api_key"].clone())
+        }
+
+        fn save_section(&self, base_url: &str) {
+            let mut providers = ProvidersConfig::default();
+            let def =
+                ProviderDef::default().with_answers(&[(BASE_URL_KEY.into(), base_url.into())]);
+            providers.upsert(PROVIDER.into(), def);
+            providers.save_to(&self.providers_file).unwrap();
+        }
+
+        fn saved_url(&self) -> Option<String> {
+            ProvidersConfig::try_load_from(&self.providers_file)
+                .unwrap()
+                .get(PROVIDER)
+                .and_then(|def| def.0.get(BASE_URL_KEY)?.as_str().map(str::to_owned))
         }
     }
 
@@ -615,20 +635,6 @@ mod tests {
         }
     }
 
-    fn save_section(base_url: &str) {
-        let mut providers = ProvidersConfig::default();
-        let def = ProviderDef::default().with_answers(&[(BASE_URL_KEY.into(), base_url.into())]);
-        providers.upsert(PROVIDER.into(), def);
-        providers.save().unwrap();
-    }
-
-    fn saved_url() -> Option<String> {
-        ProvidersConfig::try_load()
-            .unwrap()
-            .get(PROVIDER)
-            .and_then(|def| def.0.get(BASE_URL_KEY)?.as_str().map(str::to_owned))
-    }
-
     fn logged_in(model: &str) -> LoginOutcome {
         LoginOutcome {
             provider: PROVIDER.into(),
@@ -650,7 +656,7 @@ mod tests {
 
         assert_eq!(outcome.unwrap(), logged_in(STRONG_MODEL));
         assert_eq!(ui.asked(), vec![url_prompt(DEFAULT_URL), key_prompt()]);
-        assert_eq!(saved_url().as_deref(), Some(ANSWERED_URL));
+        assert_eq!(fixture.saved_url().as_deref(), Some(ANSWERED_URL));
         assert_eq!(fixture.saved_key(), Some(json!(KEY)));
         assert_eq!(
             read_model(&fixture.storage),
@@ -661,7 +667,7 @@ mod tests {
     #[test]
     fn saved_value_is_the_default_and_method_is_chosen() {
         let fixture = Fixture::new();
-        save_section(ANSWERED_URL);
+        fixture.save_section(ANSWERED_URL);
         let backend = FakeAuthBackend {
             model: Some(CHOSEN_MODEL),
             ..FakeAuthBackend::new(&fixture.storage, Status::CredentialsFile)
@@ -680,7 +686,7 @@ mod tests {
             ui.asked(),
             vec![url_prompt(ANSWERED_URL), method_choice, key_prompt()]
         );
-        assert_eq!(saved_url().as_deref(), Some(ANSWERED_URL));
+        assert_eq!(fixture.saved_url().as_deref(), Some(ANSWERED_URL));
         assert_eq!(
             read_model(&fixture.storage),
             Some(format!("{PROVIDER}/{CHOSEN_MODEL}"))
@@ -784,7 +790,7 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(matches!(error, AgentError::Cancelled), cancelled, "{error}");
-        assert_eq!(saved_url(), None);
+        assert_eq!(fixture.saved_url(), None);
         assert_eq!(fixture.saved_key(), Some(json!(OLD_KEY)));
         assert_eq!(read_model(&fixture.storage), None);
     }
@@ -804,6 +810,7 @@ mod tests {
                 &registry,
                 ScriptedInteraction::new(&[ANSWERED_URL, KEY]),
                 &fixture.storage,
+                &fixture.providers_file,
                 &policy,
                 LoginRequest {
                     provider: Some(PROVIDER.into()),
@@ -815,7 +822,7 @@ mod tests {
             drop(login);
 
             assert_eq!(fixture.saved_key(), Some(json!(OLD_KEY)));
-            assert_eq!(saved_url(), None);
+            assert_eq!(fixture.saved_url(), None);
             assert_eq!(read_model(&fixture.storage), None);
         });
     }
@@ -832,6 +839,7 @@ mod tests {
             &registry,
             ScriptedInteraction::new(&[ANSWERED_URL, KEY]),
             &fixture.storage,
+            &fixture.providers_file,
             &policy,
             LoginRequest {
                 provider: Some(PROVIDER.into()),
@@ -864,7 +872,11 @@ mod tests {
             ModelTiers::default(),
         );
 
-        let statuses = smol::block_on(auth_status(&registry, &fixture.storage));
+        let statuses = smol::block_on(auth_status(
+            &registry,
+            &fixture.storage,
+            &fixture.providers_file,
+        ));
 
         let states: Vec<_> = statuses
             .iter()
@@ -881,18 +893,30 @@ mod tests {
     fn logout_removes_credentials_and_section() {
         let fixture = Fixture::new();
         save_credentials(&fixture.storage, PROVIDER, &json!({ "api_key": OLD_KEY })).unwrap();
-        save_section(ANSWERED_URL);
+        fixture.save_section(ANSWERED_URL);
         let registry = fixture.registry(
             FakeAuthBackend::new(&fixture.storage, Status::CredentialsFile),
             &[KEY_METHOD],
         );
 
-        let name = smol::block_on(logout(&registry, &fixture.storage, ALIAS)).unwrap();
-        let unknown = smol::block_on(logout(&registry, &fixture.storage, UNKNOWN)).unwrap();
+        let name = smol::block_on(logout(
+            &registry,
+            &fixture.storage,
+            &fixture.providers_file,
+            ALIAS,
+        ))
+        .unwrap();
+        let unknown = smol::block_on(logout(
+            &registry,
+            &fixture.storage,
+            &fixture.providers_file,
+            UNKNOWN,
+        ))
+        .unwrap();
 
         assert_eq!(name.as_deref(), Some(DISPLAY_NAME));
         assert_eq!(unknown, None);
         assert_eq!(fixture.saved_key(), None);
-        assert_eq!(saved_url(), None);
+        assert_eq!(fixture.saved_url(), None);
     }
 }

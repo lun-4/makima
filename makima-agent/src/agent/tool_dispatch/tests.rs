@@ -53,6 +53,8 @@ use makima_storage::plans::PlanSlot;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const HANG_GUARD: Duration = Duration::from_secs(30);
+/// So small that a timer armed from the paused deadline fires on its first poll.
+const SPENT_BUDGET: Duration = Duration::from_nanos(1);
 const TEST_ID: &str = "t1";
 const PROBE_WIRE: &str = "srv__probe";
 const PROBE_QUALIFIED: &str = "srv.probe";
@@ -3516,8 +3518,9 @@ fn path_aliases_share_write_lock() {
     });
 }
 
-#[test]
-fn write_lock_reusable_after_waiter_cancellation() {
+#[test_case(false ; "cancellation")]
+#[test_case(true ; "timeout")]
+fn write_lock_reusable_after_waiter_gives_up(timeout: bool) {
     smol::block_on(async {
         let base = crate::tools::test_support::stub_ctx(&AgentMode::Build);
         let registry = Arc::new(ToolRegistry::new());
@@ -3540,76 +3543,37 @@ fn write_lock_reusable_after_waiter_cancellation() {
         let (trigger_b, token_b) = CancelToken::new();
         let mut ctx_b = base.clone();
         ctx_b.cancel = token_b;
-        let b = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            ctx_b.clone(),
-            "b".into(),
-            "gated_b".into(),
-            "/same".into(),
-        ));
-        for _ in 0..10 {
-            smol::future::yield_now().await;
+        let start = Instant::now();
+        if timeout {
+            ctx_b.deadline = Deadline::at(start + SPENT_BUDGET);
+            ctx_b.deadline.pause_at(start);
         }
-        trigger_b.cancel();
-        let done_b = b.await;
-        assert!(done_b.is_error);
-        assert_eq!(done_b.output.as_text(), "cancelled");
-        assert!(!gate_b.try_entered(), "cancelled waiter must not enter");
-
-        gate_a.release();
-        let done_a = a.await;
-        gate_a.exited().await;
-        assert!(!done_a.is_error);
-
-        let c = smol::spawn(dispatch_gated(
+        let deadline_b = ctx_b.deadline.clone();
+        let mut b = Box::pin(dispatch_gated(
             Arc::clone(&registry),
-            base.clone(),
-            "c".into(),
-            "gated_c".into(),
-            "/same".into(),
-        ));
-        gate_c.entered().await;
-        gate_c.release();
-        let done_c = c.await;
-        gate_c.exited().await;
-        assert!(!done_c.is_error, "registry must be reusable after cancel");
-    });
-}
-
-#[test]
-fn write_lock_reusable_after_waiter_timeout() {
-    smol::block_on(async {
-        let base = crate::tools::test_support::stub_ctx(&AgentMode::Build);
-        let registry = Arc::new(ToolRegistry::new());
-        let gate_a = Gate::new();
-        let gate_b = Gate::new();
-        let gate_c = Gate::new();
-        register_gated(&registry, "gated_a", Arc::clone(&gate_a));
-        register_gated(&registry, "gated_b", Arc::clone(&gate_b));
-        register_gated(&registry, "gated_c", Arc::clone(&gate_c));
-
-        let a = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            base.clone(),
-            "a".into(),
-            "gated_a".into(),
-            "/same".into(),
-        ));
-        gate_a.entered().await;
-
-        let mut ctx_b = base.clone();
-        ctx_b.deadline = Deadline::after(Duration::from_millis(40));
-        let b = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            ctx_b.clone(),
+            ctx_b,
             "b".into(),
             "gated_b".into(),
             "/same".into(),
         ));
+        assert!(
+            poll_once(b.as_mut()).await.is_none(),
+            "b must queue behind a"
+        );
+        let expected = if timeout {
+            deadline_b.resume_at(Instant::now());
+            DEADLINE_EXCEEDED
+        } else {
+            trigger_b.cancel();
+            ERROR_CANCELLED
+        };
         let done_b = b.await;
         assert!(done_b.is_error);
-        assert_eq!(done_b.output.as_text(), DEADLINE_EXCEEDED);
-        assert!(!gate_b.try_entered(), "timed-out waiter must not enter");
+        assert_eq!(done_b.output.as_text(), expected);
+        assert!(
+            !gate_b.try_entered(),
+            "a waiter that gave up must not enter"
+        );
 
         gate_a.release();
         let done_a = a.await;
@@ -3627,7 +3591,10 @@ fn write_lock_reusable_after_waiter_timeout() {
         gate_c.release();
         let done_c = c.await;
         gate_c.exited().await;
-        assert!(!done_c.is_error, "registry must be reusable after timeout");
+        assert!(
+            !done_c.is_error,
+            "registry must be reusable after the waiter gave up"
+        );
     });
 }
 
@@ -3990,24 +3957,33 @@ fn one_call(id: &str) -> makima_providers::StreamResponse {
     }
 }
 
-async fn next_message(mailbox: &SessionMailbox) -> String {
-    let wait = async {
+/// Waits for `BackgroundDone`, which the dispatcher emits only after it settles
+/// the call in the mailbox. Also reports whether `ToolMoved` came first.
+async fn background_done(events: &flume::Receiver<Envelope>) -> (bool, Box<ToolDoneEvent>) {
+    let delivered = async {
+        let mut moved = false;
         loop {
-            if let Some(message) = mailbox.drain().into_iter().next() {
-                break message.user_text().unwrap_or_default().to_owned();
+            match events.recv_async().await.unwrap().event {
+                AgentEvent::ToolMoved { .. } => moved = true,
+                AgentEvent::BackgroundDone(done) => return (moved, done),
+                _ => {}
             }
-            smol::Timer::after(Duration::from_millis(10)).await;
         }
     };
-    futures_lite::future::or(wait, async {
-        smol::Timer::after(BACKGROUND_RESULT_TIMEOUT).await;
-        panic!("background result never landed");
+    futures_lite::future::or(delivered, async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("{BACKGROUND_NEVER_DONE}");
     })
     .await
 }
 
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const BACKGROUND_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
+fn only_message(mailbox: &SessionMailbox) -> String {
+    let messages = mailbox.drain();
+    assert_eq!(messages.len(), 1);
+    messages[0].user_text().unwrap_or_default().to_owned()
+}
+
+const BACKGROUND_NEVER_DONE: &str = "background result never landed";
 const SLOW_TOOL: &str = "slow";
 const SLOW_OUTPUT: &str = "slow done";
 const SLOW_ID: &str = "call_slow";
@@ -4179,20 +4155,13 @@ fn a_moved_call_returns_a_receipt_and_its_result_lands_as_a_message() {
         assert_eq!(mailbox.outstanding(), 1);
 
         release_tx.send(()).unwrap();
-        let message = next_message(&mailbox).await;
+        let (moved, done) = background_done(&events).await;
+        assert!(moved);
+        assert_eq!(done.id, SLOW_ID);
+        let output = done.output;
+        let message = only_message(&mailbox);
         assert!(message.contains(SLOW_OUTPUT), "{message}");
         assert_eq!(mailbox.outstanding(), 0);
-
-        let mut moved = false;
-        let output = loop {
-            let envelope = events.recv_async().await.unwrap();
-            match envelope.event {
-                AgentEvent::ToolMoved { id, .. } if id == SLOW_ID => moved = true,
-                AgentEvent::BackgroundDone(event) if event.id == SLOW_ID => break event.output,
-                _ => {}
-            }
-        };
-        assert!(moved);
         journal.flush().await.unwrap();
         let log = read_to_string(dir.path().join(format!("{}.jsonl", session.id))).unwrap();
         let saved: Vec<_> = log
@@ -4228,7 +4197,7 @@ fn tool_result_text(history: &History) -> String {
 fn a_call_that_moves_and_finishes_at_once_never_loses_its_result() {
     smol::block_on(async {
         let (mailbox, _coordinator) = live_background_session();
-        let (event_tx, _events) = flume::unbounded();
+        let (event_tx, events) = flume::unbounded();
         let event_tx = crate::EventSender::new(event_tx);
         let (started_tx, _started_rx) = flume::bounded(1);
         let (_release_tx, release_rx) = flume::bounded(1);
@@ -4259,7 +4228,8 @@ fn a_call_that_moves_and_finishes_at_once_never_loses_its_result() {
 
         let text = tool_result_text(&history);
         if text == BACKGROUND_RECEIPT {
-            let message = next_message(&mailbox).await;
+            background_done(&events).await;
+            let message = only_message(&mailbox);
             assert!(message.contains(SLOW_OUTPUT), "{message}");
         } else {
             assert!(text.contains(SLOW_OUTPUT), "{text}");
@@ -4271,7 +4241,6 @@ fn a_call_that_moves_and_finishes_at_once_never_loses_its_result() {
 #[test]
 fn a_moved_call_that_panics_reports_the_task_lost() {
     const PANIC_MESSAGE: &str = "tool blew up";
-    const PANIC_NOT_SETTLED: &str = "background panic was not settled";
     const LOST_RESULT: &str = "lost";
     smol::block_on(async {
         let (mailbox, _coordinator) = live_background_session();
@@ -4327,19 +4296,7 @@ fn a_moved_call_that_panics_reports_the_task_lost() {
         run.await;
         panic_tx.send(()).unwrap();
 
-        let delivered = async {
-            loop {
-                let event = events.recv_async().await.unwrap();
-                if let AgentEvent::BackgroundDone(done) = event.event {
-                    return done;
-                }
-            }
-        };
-        let done = futures_lite::future::or(delivered, async {
-            smol::Timer::after(BACKGROUND_RESULT_TIMEOUT).await;
-            panic!("{PANIC_NOT_SETTLED}");
-        })
-        .await;
+        let (_, done) = background_done(&events).await;
         assert!(done.is_error);
         assert!(done.output.as_text().contains(PANIC_MESSAGE));
         assert_eq!(mailbox.outstanding(), 0);

@@ -385,13 +385,12 @@ fn normalize_tool_name(name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
     use clap::error::ErrorKind;
     use test_case::test_case;
 
     const PROMPT: &str = "hello";
     const PROMPT_EQUALS_ARG: &str = "--prompt=hello";
-    const MODEL_HELP: &str = "Defaults to the saved, configured, or auto-detected model";
+    const SESSION_ID: &str = "abc";
 
     #[test_case("Read", "read")]
     #[test_case("Bash", "bash")]
@@ -413,99 +412,40 @@ mod tests {
         assert!(normalize_tool_name("MultiEdit").is_err());
     }
 
-    #[test]
-    fn model_help_describes_resolution_order() {
-        assert!(
-            Cli::command()
-                .render_long_help()
-                .to_string()
-                .contains(MODEL_HELP)
-        );
-    }
-
-    #[test]
-    fn no_continue_flags_parse_as_absent() {
-        let cli = Cli::parse_from(["makima"]);
-        assert_eq!(cli.continue_session, None);
-        assert!(!cli.last_session);
-    }
-
-    #[test_case(&["makima", "-c"]; "short_bare")]
-    #[test_case(&["makima", "--continue"]; "long_bare")]
-    fn bare_continue_parses_as_picker_request(args: &[&str]) {
+    #[test_case(&["makima"] => (None, false, false) ; "no_session_flags")]
+    #[test_case(&["makima", "-c"] => (Some(None), false, false) ; "short_bare_continue_opens_picker")]
+    #[test_case(&["makima", "--continue"] => (Some(None), false, false) ; "long_bare_continue_opens_picker")]
+    #[test_case(&["makima", "-c", SESSION_ID] => (Some(Some(SESSION_ID.into())), false, false) ; "short_continue_with_id")]
+    #[test_case(&["makima", "--continue", SESSION_ID] => (Some(Some(SESSION_ID.into())), false, false) ; "long_continue_with_id")]
+    #[test_case(&["makima", "-c", "--yolo"] => (Some(None), false, true) ; "bare_continue_does_not_swallow_a_following_flag")]
+    #[test_case(&["makima", "-l"] => (None, true, false) ; "short_last")]
+    #[test_case(&["makima", "--last"] => (None, true, false) ; "long_last")]
+    fn session_flags_parse(args: &[&str]) -> (Option<Option<String>>, bool, bool) {
         let cli = Cli::parse_from(args);
-        assert_eq!(cli.continue_session, Some(None));
-        assert!(!cli.last_session);
+        (cli.continue_session, cli.last_session, cli.yolo)
     }
 
-    #[test_case(&["makima", "-c", "abc"]; "short")]
-    #[test_case(&["makima", "--continue", "abc"]; "long")]
-    fn valued_continue_parses_the_id(args: &[&str]) {
+    #[test_case(&["makima", "-p", PROMPT] => (Some(PROMPT.into()), false) ; "short_prompt")]
+    #[test_case(&["makima", "--prompt", PROMPT] => (Some(PROMPT.into()), false) ; "long_prompt")]
+    #[test_case(&["makima", PROMPT_EQUALS_ARG] => (Some(PROMPT.into()), false) ; "long_equals_prompt")]
+    #[test_case(&["makima", "--print"] => (None, true) ; "print_is_long_only_flag")]
+    #[test_case(&["makima", "--print", "-p", PROMPT] => (Some(PROMPT.into()), true) ; "print_with_prompt")]
+    fn prompt_flags_parse(args: &[&str]) -> (Option<String>, bool) {
         let cli = Cli::parse_from(args);
-        assert_eq!(cli.continue_session, Some(Some("abc".into())));
-        assert!(!cli.last_session);
+        (cli.prompt, cli.print)
     }
 
-    #[test_case(&["makima", "-l"]; "short")]
-    #[test_case(&["makima", "--last"]; "long")]
-    fn last_flag_parsing(args: &[&str]) {
-        let cli = Cli::parse_from(args);
-        assert!(cli.last_session);
-        assert_eq!(cli.continue_session, None);
-    }
-
-    #[test]
-    fn bare_continue_does_not_swallow_a_following_flag() {
-        let cli = Cli::parse_from(["makima", "-c", "--yolo"]);
-        assert_eq!(cli.continue_session, Some(None));
-        assert!(cli.yolo);
-    }
-
-    #[test_case(&["makima", "--resume"]; "resume")]
-    #[test_case(&["makima", "--session"]; "session")]
-    #[test_case(&["makima", "--continue-last"]; "continue_last")]
-    #[test_case(&["makima", "-s"]; "short_s")]
-    fn legacy_resume_flags_are_rejected(args: &[&str]) {
-        assert!(
-            Cli::try_parse_from(args).is_err(),
-            "{args:?} must be rejected"
-        );
-    }
-
-    #[test_case(&["makima", "resume"]; "misremembered_subcommand")]
-    #[test_case(&["makima", "fix the bug"]; "bare_prompt")]
-    fn unknown_first_argument_is_rejected(args: &[&str]) {
-        let err = Cli::try_parse_from(args)
+    #[test_case(&["makima", "-p"] => ErrorKind::InvalidValue ; "bare_short_p_needs_a_prompt")]
+    #[test_case(&["makima", "--resume"] => ErrorKind::UnknownArgument ; "legacy_resume")]
+    #[test_case(&["makima", "--session"] => ErrorKind::UnknownArgument ; "legacy_session")]
+    #[test_case(&["makima", "--continue-last"] => ErrorKind::UnknownArgument ; "legacy_continue_last")]
+    #[test_case(&["makima", "-s"] => ErrorKind::UnknownArgument ; "legacy_short_s")]
+    #[test_case(&["makima", "resume"] => ErrorKind::InvalidSubcommand ; "misremembered_subcommand")]
+    #[test_case(&["makima", "fix the bug"] => ErrorKind::InvalidSubcommand ; "bare_prompt")]
+    fn invalid_arguments_are_rejected(args: &[&str]) -> ErrorKind {
+        Cli::try_parse_from(args)
             .err()
-            .expect("bare word must be rejected");
-        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
-    }
-
-    #[test_case(&["makima", "-p", PROMPT]; "short")]
-    #[test_case(&["makima", "--prompt", PROMPT]; "long")]
-    #[test_case(&["makima", PROMPT_EQUALS_ARG]; "long_equals")]
-    fn prompt_flag_parses(args: &[&str]) {
-        let cli = Cli::parse_from(args);
-        assert_eq!(cli.prompt.as_deref(), Some(PROMPT));
-        assert!(!cli.print);
-    }
-
-    #[test]
-    fn print_flag_is_long_only() {
-        let cli = Cli::parse_from(["makima", "--print"]);
-        assert!(cli.print);
-        assert_eq!(cli.prompt, None);
-
-        let err = Cli::try_parse_from(["makima", "-p"])
-            .err()
-            .expect("bare -p needs a prompt value");
-        assert_eq!(err.kind(), ErrorKind::InvalidValue);
-    }
-
-    #[test]
-    fn print_with_prompt_flag() {
-        let cli = Cli::parse_from(["makima", "--print", "-p", PROMPT]);
-        assert!(cli.print);
-        assert_eq!(cli.prompt.as_deref(), Some(PROMPT));
+            .unwrap_or_else(|| panic!("{args:?} must be rejected"))
+            .kind()
     }
 }

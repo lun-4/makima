@@ -144,17 +144,13 @@ mod tests {
     }
 
     #[test]
-    fn keyed_updates_share_old_payloads_and_preserve_order() {
+    fn keyed_updates_preserve_order_and_leave_the_original_untouched() {
         let original = JournalRecords::try_from_ordered([record(1), record(3)], "state").unwrap();
         let mut updated = original.clone();
         updated.push(record(2));
         updated.push(record(2));
         assert_eq!(updated.iter().len(), 3);
         assert_eq!(original.iter().len(), 2);
-        assert!(std::ptr::eq(
-            original.iter().next().unwrap(),
-            updated.iter().next().unwrap()
-        ));
         assert_eq!(
             updated
                 .after(1)

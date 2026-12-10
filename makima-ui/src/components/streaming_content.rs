@@ -65,17 +65,16 @@ impl StreamingCache {
         prefix_style: Style,
         width: u16,
         theme_gen: u64,
-    ) -> bool {
+    ) {
         let key = CacheKey::for_text(visible, width, theme_gen);
         if self.key == Some(key) {
-            return false;
+            return;
         }
         let text =
             makima_markdown::render::truncate_long_lines_at(visible, STREAMING_MAX_LINE_BYTES);
         let semantic = renderer.render(text.as_ref(), width);
         self.lines = paint_semantic(&semantic, prefix, text_style, prefix_style);
         self.key = Some(key);
-        true
     }
 }
 
@@ -223,42 +222,44 @@ mod tests {
 
     use super::*;
     use crate::markdown::text_to_lines;
-    use ratatui::style::Style;
+    use ratatui::style::{Color, Style};
     use test_case::test_case;
 
+    fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
     #[test]
-    fn tail_cache_keys_and_resets() {
+    fn render_tail_follows_style_and_resets() {
         const INSTANT: u64 = 0;
         const WIDTH: u16 = 24;
         const ROWS: usize = 2;
         const TEXT: &str = "one\ntwo\nthree\nfour\nfive";
+        const TAIL: [&str; 2] = ["four", "five"];
         let style = Style::default();
+        let red = Style::default().fg(Color::Red);
         let mut sc = StreamingContent::new("", style, style, INSTANT);
         sc.push(TEXT);
-        assert!(sc.render_tail(ROWS, WIDTH, GEN0).is_some());
-        let key = sc.tail.as_ref().unwrap().0;
-        assert!(sc.render_tail(ROWS, WIDTH, GEN0).is_some());
-        assert!(sc.tail.as_ref().unwrap().0 == key);
-        assert!(sc.render_tail(ROWS, WIDTH, GEN0 + 1).is_some());
-        assert!(sc.tail.as_ref().unwrap().0 != key);
-        sc.set_style("", Style::default().fg(ratatui::style::Color::Red), style);
-        assert!(sc.tail.is_none());
-        assert!(sc.render_tail(ROWS, WIDTH, GEN0).is_some());
+        assert_eq!(line_texts(sc.render_tail(ROWS, WIDTH, GEN0).unwrap()), TAIL);
+        sc.set_style("", red, style);
+        let restyled = sc.render_tail(ROWS, WIDTH, GEN0).unwrap();
+        assert_eq!(line_texts(restyled), TAIL);
+        assert!(
+            restyled
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg == red.fg)
+        );
         assert_eq!(sc.take_all(), TEXT);
-        assert!(sc.tail.is_none());
         sc.push("short");
         assert!(sc.render_tail(ROWS, WIDTH, GEN0).is_none());
-        assert!(sc.tail.as_ref().unwrap().1.is_none());
-        sc.clear();
-        assert!(sc.tail.is_none());
     }
 
     fn cache_lines_text(cache: &StreamingCache) -> Vec<String> {
-        cache
-            .lines
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect()
+        line_texts(&cache.lines)
     }
 
     fn full_render_lines(text: &str, prefix: &str, width: u16) -> Vec<String> {
@@ -475,74 +476,35 @@ mod tests {
     }
 
     #[test]
-    fn mutations_invalidate_cache() {
+    fn clear_and_take_all_reset_rendered_lines() {
         let style = Style::default();
-
+        let empty = full_render_lines("", "", 80);
         let mut sc = StreamingContent::new("", style, style, 4);
         sc.set_buffer("hello world");
         sc.render_lines(80, GEN0);
         sc.clear();
         assert!(sc.is_empty());
-        assert!(sc.cache.key.is_none());
-        assert!(sc.cache.lines.is_empty());
+        assert_eq!(line_texts(sc.render_lines(80, GEN0)), empty);
 
         sc.set_buffer("hello");
         sc.render_lines(80, GEN0);
-        let text = sc.take_all();
-        assert_eq!(text, "hello");
+        assert_eq!(sc.take_all(), "hello");
         assert!(sc.is_empty());
-        assert!(sc.cache.key.is_none());
-
-        let mut sc = StreamingContent::new("old> ", style, style, 4);
-        sc.set_buffer("text");
-        sc.render_lines(80, GEN0);
-        let new_style = Style::default().fg(ratatui::style::Color::Red);
-        sc.set_style("new> ", new_style, new_style);
-        assert!(sc.cache.lines.is_empty());
-    }
-
-    #[test]
-    fn cache_miss_on_first_call_returns_true() {
-        let style = Style::default();
-        let mut cache = StreamingCache::default();
-        let mut renderer = fresh_renderer();
-        let repopulated = cache.get_or_update(&mut renderer, "hello", "", style, style, 80, GEN0);
-        assert!(repopulated, "first call must repopulate (return true)");
-    }
-
-    #[test]
-    fn cache_hit_returns_false() {
-        let style = Style::default();
-        let mut cache = StreamingCache::default();
-        let mut renderer = fresh_renderer();
-        cache.get_or_update(&mut renderer, "hello", "", style, style, 80, GEN0);
-        let hit = cache.get_or_update(&mut renderer, "hello", "", style, style, 80, GEN0);
-        assert!(
-            !hit,
-            "second identical call must be a cache hit (return false)"
-        );
+        assert_eq!(line_texts(sc.render_lines(80, GEN0)), empty);
     }
 
     #[test]
     fn set_style_invalidates_visual_output() {
         let style = Style::default();
-        let red = Style::default().fg(ratatui::style::Color::Red);
+        let red = Style::default().fg(Color::Red);
 
         let mut sc = StreamingContent::new("old> ", style, style, 4);
         sc.set_buffer("hello");
-        let before: Vec<String> = sc
-            .render_lines(80, GEN0)
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
+        let before = line_texts(sc.render_lines(80, GEN0));
         assert!(before.iter().any(|l| l.contains("old> ")));
 
         sc.set_style("new> ", red, red);
-        let after: Vec<String> = sc
-            .render_lines(80, GEN0)
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
+        let after = line_texts(sc.render_lines(80, GEN0));
         assert!(after.iter().any(|l| l.contains("new> ")));
         assert!(!after.iter().any(|l| l.contains("old> ")));
     }
@@ -552,8 +514,7 @@ mod tests {
         let style = Style::default();
         let mut cache = StreamingCache::default();
         let mut renderer = fresh_renderer();
-        let repopulated = cache.get_or_update(&mut renderer, "", "", style, style, 80, GEN0);
-        assert!(repopulated);
+        cache.get_or_update(&mut renderer, "", "", style, style, 80, GEN0);
         assert!(
             !cache.lines.is_empty(),
             "empty content should still produce lines"

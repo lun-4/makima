@@ -4,6 +4,7 @@ use super::{
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateIo, GatedCall, HANG_GUARD, poll_until};
+use futures_lite::future::or;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_providers::Message;
@@ -23,8 +24,7 @@ use std::{
 use test_case::test_case;
 
 const DISK_FULL: i32 = libc::ENOSPC;
-/// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TEST_STALL_AFTER: Duration = Duration::from_millis(50);
+const NEVER_ABANDONED: &str = "initialization never gave up";
 
 fn output(id: &str) -> Record {
     Record::Out {
@@ -168,9 +168,12 @@ fn synchronous_receipt_wait_does_not_need_the_global_executor() {
         },
         0,
     );
-    let ack = smol::block_on(writer.append(vec![output("synchronous")])).unwrap();
+    const ID: &str = "synchronous";
+    let ack = smol::block_on(writer.append(vec![output(ID)])).unwrap();
     assert_eq!(ack.next_seq, 1);
-    assert!(!bytes.lock().unwrap().is_empty());
+    let record: Value = serde_json::from_slice(&bytes.lock().unwrap()).unwrap();
+    assert_eq!(record["id"], ID);
+    assert_eq!(record["seq"], 0);
     smol::block_on(writer.close()).unwrap();
 }
 
@@ -354,13 +357,20 @@ fn initialization_stops_retrying_after_max_attempts() {
             Err(io::Error::from_raw_os_error(DISK_FULL))
         });
         assert!(writer.append(vec![output("retained")]).await.is_err());
-        while !writer
-            .append(Vec::new())
-            .await
-            .unwrap_err()
-            .message
-            .contains(ABANDONED)
-        {}
+        let abandoned = async {
+            while !writer
+                .append(Vec::new())
+                .await
+                .unwrap_err()
+                .message
+                .contains(ABANDONED)
+            {}
+        };
+        or(abandoned, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_ABANDONED}");
+        })
+        .await;
         assert_eq!(attempts.load(Ordering::SeqCst), MAX_INITIALIZE_ATTEMPTS);
 
         let error = writer.append(vec![output("later")]).await.unwrap_err();
@@ -376,20 +386,13 @@ fn initialization_stops_retrying_after_max_attempts() {
 #[test]
 fn stalled_write_is_flagged_until_it_completes() {
     smol::block_on(async {
-        let (synced, _) = flume::unbounded();
+        let (entered, writing) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         let mut opened: Option<OpenedSessionIo> = Some((
-            Box::new(FakeIo {
-                bytes: Arc::new(Mutex::new(Vec::new())),
-                fail_write: false,
-                fail_sync: false,
-                partial: false,
-                synced,
-                retry_gate: Some(gate),
-            }),
+            Box::new(GateIo::new(None, GatedCall::Write, entered, gate)),
             0,
         ));
-        let writer = SessionWriter::spawn(MakimaId::generate(), TEST_STALL_AFTER, move || {
+        let writer = SessionWriter::spawn(MakimaId::generate(), Duration::ZERO, move || {
             opened
                 .take()
                 .ok_or_else(|| io::Error::other("test I/O already opened"))
@@ -397,7 +400,11 @@ fn stalled_write_is_flagged_until_it_completes() {
         let journal =
             Arc::new(SessionJournal::from_session(&StoredSession::new("test", "/test")).unwrap());
         writer.attach_journal(&journal);
+        writer.append(Vec::new()).await.unwrap();
+        assert!(journal.persistence_error().is_none());
+
         let receipt = writer.append(vec![output("stalled")]);
+        writing.recv_async().await.unwrap();
         poll_until(HANG_GUARD, || {
             journal
                 .persistence_error()

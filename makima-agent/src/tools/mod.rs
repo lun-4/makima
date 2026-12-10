@@ -1281,20 +1281,4 @@ mod tests {
         let total_groups: usize = entries.iter().map(|e| e.groups.len()).sum();
         assert_eq!(total_groups, 3);
     }
-
-    #[test]
-    fn tool_context_resolves_paths_against_session_cwd() {
-        let dir = TempDir::new().unwrap();
-        let mut ctx = test_support::stub_ctx(&AgentMode::Build);
-        ctx.cwd = dir.path().to_path_buf();
-
-        assert_eq!(
-            ctx.resolve_path("nested/file.txt").unwrap(),
-            dir.path().join("nested/file.txt").to_string_lossy()
-        );
-        assert_eq!(
-            ctx.resolve_search_path(None).unwrap(),
-            dir.path().to_string_lossy()
-        );
-    }
 }

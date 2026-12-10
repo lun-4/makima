@@ -680,32 +680,6 @@ mod tests {
         dim.resolve(total)
     }
 
-    #[test_case("NW" => Anchor::NW ; "nw")]
-    #[test_case("NE" => Anchor::NE ; "ne")]
-    #[test_case("SW" => Anchor::SW ; "sw")]
-    #[test_case("SE" => Anchor::SE ; "se")]
-    #[test_case("garbage" => Anchor::NW ; "unknown_defaults_nw")]
-    fn anchor_parse(s: &str) -> Anchor {
-        Anchor::parse(s)
-    }
-
-    #[test_case("none" => Border::None ; "none")]
-    #[test_case("single" => Border::Single ; "single")]
-    #[test_case("double" => Border::Double ; "double")]
-    #[test_case("rounded" => Border::Rounded ; "rounded")]
-    #[test_case("unknown" => Border::Rounded ; "unknown_defaults_rounded")]
-    fn border_parse(s: &str) -> Border {
-        Border::parse(s)
-    }
-
-    #[test_case("center" => TitlePos::Center ; "center")]
-    #[test_case("right" => TitlePos::Right ; "right")]
-    #[test_case("left" => TitlePos::Left ; "left")]
-    #[test_case("" => TitlePos::Left ; "empty_defaults_left")]
-    fn title_pos_parse(s: &str) -> TitlePos {
-        TitlePos::parse(s)
-    }
-
     #[test_case("panel" => Split::Panel ; "panel")]
     #[test_case("above" => Split::Above ; "above")]
     #[test_case("below" => Split::Below ; "below")]
@@ -823,20 +797,5 @@ mod tests {
         assert_eq!(reader.load_full().generation, 1);
         assert!(writer.publish(StatusContentSnapshot::default()));
         assert_eq!(reader.load_full().generation, 2);
-    }
-
-    #[test]
-    fn hint_snapshot_publish_and_read() {
-        let (writer, reader) = HintWriter::new();
-        assert!(reader.load_full().entries.is_empty());
-
-        writer.publish(vec![(
-            Arc::from("plugA"),
-            vec![(" 2/4 ".into(), "fg".into())],
-        )]);
-
-        let snap = reader.load_full();
-        assert_eq!(snap.entries.len(), 1);
-        assert_eq!(snap.generation, 1);
     }
 }

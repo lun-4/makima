@@ -9,7 +9,8 @@
 //! the prompt, wait for the subagents a command left running and the turns
 //! their results start, keep reading the answer a Lua command's turn waits
 //! on, and fold a message sent mid-turn into the running turn; a resumed SDK
-//! session comes back in the mode it was saved in.
+//! session comes back in the mode it was saved in, and one resumed with
+//! continuation opted out settles its interrupted turns once, without a request.
 //!
 //! The TUI cannot join without a pty. Its in-process tests in makima-ui check
 //! the same scenarios at the provider:
@@ -26,6 +27,7 @@
 //! temp dir, which is not how Windows finds its config.
 #![cfg(unix)]
 
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -45,8 +47,10 @@ use makima_storage::model::read_model;
 use makima_storage::plans::{
     ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot,
 };
-use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::{Prefs, Session, read_prefs};
+use makima_storage::session_state::{
+    StateChange, StoredCancellationReason, StoredStateRecord, StoredTurnOrigin, StoredTurnStatus,
+};
+use makima_storage::sessions::{HistorySnapshot, Prefs, SESSIONS_DIR, Session, read_prefs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -120,6 +124,10 @@ const HELD_PROMPT: &str = "held prompt";
 const PLAN_CONTENT: &str = "Implement the saved plan.";
 const MODIFIED_PLAN_CONTENT: &str = "Unexpected external edit.";
 const PLAN_FILE: &str = "saved-plan.md";
+const CONTINUE_ALL_AGENTS_ENV: &str = "MAKIMA_CONTINUE_ALL_AGENTS";
+const CONTINUATION_DISABLED: &str = "continuation_disabled: MAKIMA_CONTINUE_ALL_AGENTS=0";
+const CHILD_PROMPT: &str = "child prompt";
+const DRAFT: &str = "unsent draft";
 const SSE_REPLY: &str = concat!(
     "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
     "\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
@@ -1067,6 +1075,7 @@ fn resumed_tool_start_can_run_a_command(frontend: Frontend) {
         &work,
         session.id,
         Some(RESUME_OUTPUT),
+        &[],
     );
     let body = bodies.try_recv().expect(NO_REQUEST);
     let tool_result = body["messages"].as_array().unwrap().last().unwrap();
@@ -1113,7 +1122,7 @@ fn eof_preserves_held_input(frontend: Frontend) {
     }
     session.save(&storage).unwrap();
 
-    resume_until_eof(frontend, home.path(), &work, session.id, None);
+    resume_until_eof(frontend, home.path(), &work, session.id, None, &[]);
     assert!(bodies.try_recv().is_err());
     let saved = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
     let state = saved.latest_state().unwrap();
@@ -1123,18 +1132,127 @@ fn eof_preserves_held_input(frontend: Frontend) {
     assert_eq!(scope.turn_inputs.get(&turn), Some(&input));
 }
 
+/// With continuation opted out, resuming settles the interrupted root and
+/// child turns once: the root as interrupted, the child as failed, and no
+/// request reaches the provider. A second resume keeps those results and
+/// only appends to the journal.
+#[test_case(Frontend::Sdk; "sdk")]
+#[test_case(Frontend::Acp; "acp")]
+fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
+    let home = TempDir::new().unwrap();
+    let (base_url, bodies) = mock_server();
+    write_config(home.path(), &base_url, BLANK);
+    let work = home.path().canonicalize().unwrap().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let storage = StateDir::from_path(home.path().join(".local/state").join(APP_DIR));
+    let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+        &format!("{PROVIDER}/{MODEL}"),
+        &work.to_string_lossy(),
+    );
+    let root_id = AgentId::generate();
+    let child_id = AgentId::generate();
+    session.bind_root_id(root_id).unwrap();
+    let mut record = session.agents()[&root_id].clone();
+    record.id = child_id;
+    record.parent = Some(root_id);
+    record.depth = 1;
+    record.transcript_key = CHILD_PROMPT.into();
+    record.created_seq = session.next_state_seq();
+    record.updated_seq = record.created_seq;
+    session.push_agent_revision(record.created_seq, record);
+    assert!(session.adopt_subagent_history(
+        CHILD_PROMPT.into(),
+        &HistorySnapshot::new(vec![Message::user(CHILD_PROMPT.into())]),
+    ));
+    let admitted = BTreeSet::from([
+        (Some(root_id), TurnId::generate()),
+        (Some(child_id), TurnId::generate()),
+    ]);
+    for &(agent, turn) in &admitted {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent,
+            generation: 0,
+            change: StateChange::Admitted {
+                turn,
+                origin: StoredTurnOrigin::User,
+            },
+        });
+    }
+    session.meta.input_draft = Some(DRAFT.into());
+    session.save(&storage).unwrap();
+    let path = storage
+        .path()
+        .join(SESSIONS_DIR)
+        .join(format!("{}.jsonl", session.id));
+    let opt_out = [(CONTINUE_ALL_AGENTS_ENV, "0")];
+
+    let mut first: Option<(Vec<u8>, Vec<StoredStateRecord>)> = None;
+    for _ in 0..2 {
+        resume_until_eof(frontend, home.path(), &work, session.id, None, &opt_out);
+        let saved = Session::<Message, TokenUsage, ToolOutput>::load(session.id, &storage).unwrap();
+        assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
+        let settled: Vec<_> = saved
+            .state()
+            .iter()
+            .filter(|record| matches!(record.change, StateChange::Turn { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(settled.len(), admitted.len());
+        assert_eq!(
+            settled
+                .iter()
+                .map(|record| match record.change {
+                    StateChange::Turn { turn, .. } => (record.agent, turn),
+                    _ => unreachable!(),
+                })
+                .collect::<BTreeSet<_>>(),
+            admitted
+        );
+        for record in &settled {
+            let StateChange::Turn { result, .. } = &record.change else {
+                unreachable!()
+            };
+            match &result.outcome.status {
+                StoredTurnStatus::Cancelled {
+                    reason: StoredCancellationReason::Interrupted,
+                } => assert_eq!(result.outcome.agent_id, root_id),
+                StoredTurnStatus::Failed { failure } => {
+                    assert_eq!(result.outcome.agent_id, child_id);
+                    assert_eq!(failure.diagnostic, CONTINUATION_DISABLED);
+                    assert!(!failure.retryable);
+                }
+                status => panic!("unexpected recovered status {status:?}"),
+            }
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        match &first {
+            Some((first_bytes, first_settled)) => {
+                assert!(bytes.starts_with(first_bytes));
+                assert_eq!(&settled, first_settled);
+            }
+            None => first = Some((bytes, settled)),
+        }
+    }
+    assert!(bodies.try_recv().is_err());
+}
+
 fn resume_until_eof(
     frontend: Frontend,
     home: &Path,
     work: &Path,
     id: MakimaId,
     notification: Option<&str>,
+    envs: &[(&str, &str)],
 ) {
     let mut args = frontend_args(frontend);
     if matches!(frontend, Frontend::Sdk) {
         args.extend(["-c".into(), id.to_string()]);
     }
-    let mut child = spawn_makima(home, work, args);
+    let mut child = makima_command(home, work, args)
+        .envs(envs.iter().copied())
+        .spawn()
+        .unwrap();
     let stderr = child.stderr.take().unwrap();
     let notifications = json_lines(stderr);
     let output = json_lines(child.stdout.take().unwrap());
@@ -1478,7 +1596,12 @@ makima.api.register_command({{
 }
 
 fn spawn_makima(home: &Path, work: &Path, args: Vec<String>) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_makima"))
+    makima_command(home, work, args).spawn().unwrap()
+}
+
+fn makima_command(home: &Path, work: &Path, args: Vec<String>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_makima"));
+    command
         .args(args)
         .current_dir(work)
         .env_clear()
@@ -1496,9 +1619,8 @@ fn spawn_makima(home: &Path, work: &Path, args: Vec<String>) -> Child {
         .env(API_KEY_ENV, "test")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::piped());
+    command
 }
 
 /// A tool call for a request that ends on {ASK_PROMPT}, text otherwise.

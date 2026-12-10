@@ -856,42 +856,15 @@ mod tests {
         assert_eq!(form.parallel(), initial);
     }
 
-    #[test_case(key(KeyCode::Esc)              ; "esc")]
-    #[test_case(key::QUIT.to_key_event()      ; "ctrl_c")]
-    #[test_case(key::PLAN_TOGGLE.to_key_event(); "ctrl_t")]
-    fn dismiss(k: KeyEvent) {
+    #[test_case(key(KeyCode::Esc) => PlanFormAction::Hide ; "esc_hides")]
+    #[test_case(key::QUIT.to_key_event() => PlanFormAction::Hide ; "ctrl_c_hides")]
+    #[test_case(key::PLAN_TOGGLE.to_key_event() => PlanFormAction::Hide ; "ctrl_t_hides")]
+    #[test_case(key::OPEN_EDITOR.to_key_event() => PlanFormAction::OpenEditor ; "ctrl_o_opens_editor")]
+    #[test_case(key(KeyCode::Char('x')) => PlanFormAction::Consumed ; "unknown_key_consumed")]
+    #[test_case(key(KeyCode::Tab) => PlanFormAction::Passthrough ; "tab_passes_through")]
+    fn ready_form_key_action(k: KeyEvent) -> PlanFormAction {
         let mut form = PlanForm::new();
         form.on_plan_ready();
-        assert_eq!(form.handle_key(k), PlanFormAction::Hide);
-    }
-
-    #[test]
-    fn ctrl_o_opens_editor() {
-        let mut form = PlanForm::new();
-        form.on_plan_ready();
-        assert_eq!(
-            form.handle_key(key::OPEN_EDITOR.to_key_event()),
-            PlanFormAction::OpenEditor
-        );
-    }
-
-    #[test]
-    fn unknown_key_consumed() {
-        let mut form = PlanForm::new();
-        form.on_plan_ready();
-        assert_eq!(
-            form.handle_key(key(KeyCode::Char('x'))),
-            PlanFormAction::Consumed
-        );
-    }
-
-    #[test]
-    fn tab_passes_through() {
-        let mut form = PlanForm::new();
-        form.on_plan_ready();
-        assert_eq!(
-            form.handle_key(key(KeyCode::Tab)),
-            PlanFormAction::Passthrough
-        );
+        form.handle_key(k)
     }
 }

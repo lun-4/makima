@@ -781,9 +781,6 @@ mod tests {
     const CHECKPOINT_ERROR: &str = "checkpoint could not be saved";
     /// Closers registered for agents that then closed on their own.
     const PRUNED_CLOSERS: usize = 16;
-    /// How long the commit gives a concurrent cancel to land; with the gate
-    /// held it never can, so this only bounds the wait.
-    const CANCEL_PROBE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
     fn checkpoint() -> Vec<Message> {
         vec![Message::user(CHECKPOINT.into())]
@@ -1224,26 +1221,17 @@ mod tests {
             let (_, installed) =
                 ScriptedStrategy::installed(Script::Replace(checkpoint(), ContinueMessage::None));
             let (trigger, cancel) = CancelToken::new();
-            let (fired_tx, fired) = flume::bounded(1);
-            let landed_during_commit = Arc::new(AtomicBool::new(false));
-            let landed = Arc::clone(&landed_during_commit);
+            let probed = cancel.clone();
+            let gate_held_during_commit = Arc::new(AtomicBool::new(false));
+            let held = Arc::clone(&gate_held_during_commit);
             let (canceller_tx, canceller) = flume::bounded(1);
             journal
                 .checkpoints
                 .probe(JournalCheckpoint::Commit, move || {
-                    let (started_tx, started) = flume::bounded(1);
+                    held.store(probed.publication_gate_held(), Ordering::SeqCst);
                     canceller_tx
-                        .send(std::thread::spawn(move || {
-                            started_tx.send(()).unwrap();
-                            trigger.cancel();
-                            let _ = fired_tx.send(());
-                        }))
+                        .send(std::thread::spawn(move || trigger.cancel()))
                         .unwrap();
-                    started.recv().unwrap();
-                    landed.store(
-                        fired.recv_timeout(CANCEL_PROBE_WAIT).is_ok(),
-                        Ordering::SeqCst,
-                    );
                 });
             let config = AgentConfig::default();
             let report = run_compaction(
@@ -1257,7 +1245,7 @@ mod tests {
             )
             .await;
             canceller.recv().unwrap().join().unwrap();
-            assert!(!landed_during_commit.load(Ordering::SeqCst));
+            assert!(gate_held_during_commit.load(Ordering::SeqCst));
             assert!(cancel.is_cancelled());
             assert!(matches!(
                 report.outcome,

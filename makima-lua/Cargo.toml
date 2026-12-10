@@ -91,7 +91,7 @@ tree-sitter-json = { workspace = true }
 tree-sitter-make = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 base64 = { workspace = true }

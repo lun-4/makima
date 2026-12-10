@@ -137,10 +137,11 @@ case("a_save_that_landed_but_could_not_be_verified_does_not_promise_a_retry", fu
 end)
 
 case("a_child_level_is_applied_but_never_saved", function()
-  local committed, saved, _, flashed = selector(CLICK_HIGH, { child = true })
+  local committed, saved, _, flashed, _, log = selector(CLICK_HIGH, { child = true })
   eq(committed, "high")
   eq(saved, nil)
   eq(flashed, "Thinking: high")
+  eq(table.concat(log, "|"), "Thinking: high")
 end)
 
 case("a_failed_save_is_reported_not_claimed", function()
@@ -152,11 +153,6 @@ end)
 case("print_reports_only_the_applied_level", function()
   local _, saved, _, flashed, _, log = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
   eq(saved, nil)
-  eq(table.concat(log, "|"), "Thinking: high")
-end)
-
-case("a_child_never_announces_a_save", function()
-  local _, _, _, _, _, log = selector(CLICK_HIGH, { child = true })
   eq(table.concat(log, "|"), "Thinking: high")
 end)
 

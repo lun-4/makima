@@ -1452,7 +1452,7 @@ fn bundled_summary_runs_with_standard_options_and_keeps_a_truncated_reply() {
 
 const SMALL_WINDOW: u32 = 45_056;
 
-/// Over the 28,672 tokens `instruct`'s reserve leaves [`SMALL_WINDOW`] and
+/// Over the 28,672 tokens the `instruct` and `auto` reserve leaves [`SMALL_WINDOW`] and
 /// under the 36,045 the default 20% buffer leaves it.
 const SMALL_WINDOW_MEASURED: u32 = 30_000;
 
@@ -1461,9 +1461,10 @@ const SMALL_WINDOW_SPEC: &str = "pr_small/model";
 const SMALL_WINDOW_COMMAND: &str = "/pr_small_window";
 
 /// The threshold uses the reserve of the strategy the agent selected: on a
-/// small window `instruct` compacts a context the configured buffer of
-/// `summary` still lets through.
+/// small window `instruct` and `auto` compact a context the configured
+/// buffer of `summary` still lets through.
 #[test_case::test_case("instruct", true ; "instruct_reserve_compacts_earlier")]
+#[test_case::test_case("auto", true ; "auto_reserve_compacts_earlier")]
 #[test_case::test_case("summary", false ; "summary_keeps_the_configured_buffer")]
 fn small_window_threshold_follows_the_selected_strategy(strategy: &str, compacts: bool) {
     let source = format!(

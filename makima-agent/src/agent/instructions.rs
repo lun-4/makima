@@ -287,14 +287,6 @@ mod tests {
         assert!(prompt.contains("- Date: 2025-01-02"));
     }
 
-    #[test_case(&AgentMode::Build, "[BUILD]", false ; "build_label")]
-    #[test_case(&AgentMode::Plan(PathBuf::from("plan.md")), "[PLAN]", true ; "plan_label")]
-    fn mode_label_from_registry(mode: &AgentMode, label: &str, expect_prompt: bool) {
-        let def = crate::ModeRegistry::builtin().current(mode);
-        assert_eq!(def.label.as_ref(), label);
-        assert_eq!(def.system_prompt.is_some(), expect_prompt);
-    }
-
     #[test]
     fn overridden_plan_replaces_prompt_text() {
         let modes = crate::ModeRegistry::builtin();

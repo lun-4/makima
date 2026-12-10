@@ -406,11 +406,17 @@ fn shutdown_does_not_checkpoint_when_in_flight_heartbeat_times_out() {
     let outcome = settle_lock_state(runtime.session_lock.take(), Duration::ZERO);
     assert!(matches!(&outcome, LockSettlement::TimedOut));
     heartbeat_release_tx.send(()).unwrap();
-    smol::block_on(async {
-        while session_lock::open_elsewhere(&harness.ctx().sessions_dir, &id) {
-            smol::future::yield_now().await;
-        }
-    });
+    smol::block_on(futures_lite::future::race(
+        async {
+            while session_lock::open_elsewhere(&harness.ctx().sessions_dir, &id) {
+                smol::future::yield_now().await;
+            }
+        },
+        async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("the released heartbeat never dropped the session lock");
+        },
+    ));
 
     let writer = runtime.checkpoint.clone();
     let manager = runtime.handles.manager_and_root().0;

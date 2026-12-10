@@ -14,7 +14,6 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
-use makima_agent::manager::ManagerError;
 use makima_agent::session::SessionEvent;
 use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
 use makima_agent::tools::ToolRegistry;
@@ -49,9 +48,7 @@ use crate::components::keybindings::key;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::{self, Action, DisplayRole, Status};
 use crate::model_capabilities::test_support::seeded;
-use crate::plan_approval::{
-    APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, idle_error_message, read_plan,
-};
+use crate::plan_approval::{APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, read_plan};
 use makima_providers::PreparedProvider;
 
 mod options;
@@ -63,6 +60,7 @@ const HISTORY: &str = "existing planning conversation";
 const PLAN: &str = "# Implementation\n\nImplement the regression tests.\n";
 const RESPONSE: &str = "implementation finished";
 const PROVIDER_FAILURE: &str = "approval provider preparation failed";
+const GRAPH_SHUTDOWN_MSG: &str = "Implementation cannot start: agent graph is shutting down.";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const WAIT: Duration = Duration::from_secs(30);
 const CHILD_COMMAND: &str = "/approval-child";
@@ -1976,10 +1974,8 @@ fn inflight_heartbeat_does_not_abort(fresh: bool) {
         approve(event_loop, index, fresh);
         let ready = final_ready(event_loop, &requests);
         event_loop.handle_internal(ready);
-        assert!(
-            event_loop.sessions[index].app.plan_approval_pending
-                || event_loop.sessions[index].app.root_mode() == Mode::Build
-        );
+        assert!(event_loop.sessions[index].app.plan_approval_pending);
+        assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Plan);
         release.send(()).unwrap();
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
@@ -2031,12 +2027,10 @@ fn unavailable_agent_graph_is_not_reported_busy() {
         let (manager, _) = event_loop.sessions[index].handles.manager_and_root();
         shutdown_manager(&manager);
         approve(event_loop, index, false);
-        let expected = idle_error_message(ManagerError::GraphShutdown);
-        assert_ne!(expected, APPROVAL_BUSY);
         assert!(!event_loop.sessions[index].app.plan_approval_pending);
         assert_eq!(
             event_loop.sessions[index].app.status_bar.flash_text(),
-            Some(expected.as_str())
+            Some(GRAPH_SHUTDOWN_MSG)
         );
         assert!(requests.is_empty());
     });

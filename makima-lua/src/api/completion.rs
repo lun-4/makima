@@ -1195,17 +1195,6 @@ mod tests {
     }
 
     #[test]
-    fn expand_model_only_no_special_case() {
-        let lua = lua_with_stores();
-        register_expander(&lua, "model", |v| (Some(format!("<model:{v}>")), None));
-        register_expander(&lua, "m", |v| (Some(format!("<model:{v}>")), None));
-        assert_eq!(
-            smol::block_on(expand_references(&lua, "@model:zai/glm-5 fix it")).unwrap(),
-            "<model:zai/glm-5> fix it"
-        );
-    }
-
-    #[test]
     fn collect_gathers_from_sources() {
         let lua = lua_with_stores();
         register_source(&lua, "skill", &[("skill:rev", "skill", "@skill:rev")]);

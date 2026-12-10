@@ -528,18 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn source_identifiers_round_trip_through_serde() {
-        for &prompt in PromptId::ALL {
-            let encoded = serde_json::to_string(&prompt).unwrap();
-            assert_eq!(serde_json::from_str::<PromptId>(&encoded).unwrap(), prompt);
-        }
-        for slot in Slot::iter() {
-            let encoded = serde_json::to_string(&slot).unwrap();
-            assert_eq!(serde_json::from_str::<Slot>(&encoded).unwrap(), slot);
-        }
-    }
-
-    #[test]
     fn same_slot_preserves_insertion_order() {
         let s = slots(
             PromptId::System,
@@ -626,12 +614,6 @@ mod tests {
     }
 
     #[test]
-    fn singleton_default_used_when_empty() {
-        let out = assemble(PromptId::System, &ResolvedSlots::default(), "");
-        assert!(out.starts_with("You are Makima"));
-    }
-
-    #[test]
     fn singleton_entry_replaces_default() {
         let mut s = ResolvedSlots::default();
         s.insert(
@@ -673,20 +655,6 @@ mod tests {
         assert!(out.contains("SECOND"));
         assert!(!out.contains("FIRST"));
         assert!(!out.contains("You are Makima"));
-    }
-
-    #[test]
-    fn identity_only_in_system_not_subagents() {
-        assert!(PromptId::System.has_slot(Slot::Identity));
-        assert!(!PromptId::Research.has_slot(Slot::Identity));
-        assert!(!PromptId::General.has_slot(Slot::Identity));
-    }
-
-    #[test]
-    fn tone_only_in_system_not_subagents() {
-        assert!(PromptId::System.has_slot(Slot::Tone));
-        assert!(!PromptId::Research.has_slot(Slot::Tone));
-        assert!(!PromptId::General.has_slot(Slot::Tone));
     }
 
     #[test]

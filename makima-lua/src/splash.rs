@@ -244,6 +244,7 @@ pub(crate) const version__doc: FnDoc = FnDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
 
     const BAD_FG_MSG: &str = "bad splash fg color 'red'";
     const MISSING_STYLE_MSG: &str = "splash segment missing style";
@@ -260,39 +261,13 @@ mod tests {
         parse_segment(value)
     }
 
-    #[test]
-    fn parse_style_empty_table_degrades_to_host_fg() {
-        let style = style_from_lua("{}").unwrap();
+    #[test_case("{}", None, false ; "empty_table_degrades_to_host_fg")]
+    #[test_case(r##"{ fg = "#112233", bold = true }"##, Some((0x11, 0x22, 0x33)), true ; "fg_hex_and_bold")]
+    #[test_case(r##"{ fg = "#112233", bg = "#ff0000" }"##, Some((0x11, 0x22, 0x33)), false ; "ignores_bg_key")]
+    fn parse_style_cases(source: &str, fg: Option<(u8, u8, u8)>, bold: bool) {
         assert_eq!(
-            style,
-            SplashStyle::Rgba {
-                fg: None,
-                bold: false
-            }
-        );
-    }
-
-    #[test]
-    fn parse_style_fg_hex_and_bold() {
-        let style = style_from_lua("{ fg = \"#112233\", bold = true }").unwrap();
-        assert_eq!(
-            style,
-            SplashStyle::Rgba {
-                fg: Some((0x11, 0x22, 0x33)),
-                bold: true
-            }
-        );
-    }
-
-    #[test]
-    fn parse_style_ignores_bg_key() {
-        let style = style_from_lua("{ fg = \"#112233\", bg = \"#ff0000\" }").unwrap();
-        assert_eq!(
-            style,
-            SplashStyle::Rgba {
-                fg: Some((0x11, 0x22, 0x33)),
-                bold: false
-            }
+            style_from_lua(source).unwrap(),
+            SplashStyle::Rgba { fg, bold }
         );
     }
 

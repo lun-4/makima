@@ -1895,12 +1895,14 @@ mod tests {
         assert_eq!(ready_state(&picker).filtered(), &[0, 1, 2, 3, 4]);
     }
 
-    #[test]
-    fn filter_ranks_by_score_not_source_order() {
+    #[test_case(&["axxapp", "apple"], &[1, 0] ; "ranks_by_score_not_source_order")]
+    #[test_case(&["bapp", "capp", "dapp"], &[0, 1, 2] ; "ties_keep_source_order")]
+    #[test_case(&["app", "app", "bax"], &[0, 1] ; "duplicate_labels_all_kept_in_order")]
+    fn filter_order(labels: &[&str], expected: &[usize]) {
         let mut p = ListPicker::new();
-        p.open(entries(&["axxapp", "apple"]), " Test ");
+        p.open(entries(labels), " Test ");
         set_query(&mut p, "app");
-        assert_eq!(ready_state(&p).filtered(), vec![1, 0]);
+        assert_eq!(ready_state(&p).filtered(), expected);
     }
 
     #[test_case(false, &[1, 0]; "default_refresh_reranks")]
@@ -1929,22 +1931,6 @@ mod tests {
         );
         assert_eq!(ready_state(&picker).filtered(), &[1, 0, 2]);
         assert_eq!(picker.selected_item().unwrap().label, "apple");
-    }
-
-    #[test]
-    fn filter_ties_keep_source_order() {
-        let mut p = ListPicker::new();
-        p.open(entries(&["bapp", "capp", "dapp"]), " Test ");
-        set_query(&mut p, "app");
-        assert_eq!(ready_state(&p).filtered(), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn filter_duplicate_labels_all_kept_in_order() {
-        let mut p = ListPicker::new();
-        p.open(entries(&["app", "app", "bax"]), " Test ");
-        set_query(&mut p, "app");
-        assert_eq!(ready_state(&p).filtered(), vec![0, 1]);
     }
 
     #[test]

@@ -364,21 +364,26 @@ mod tests {
     #[test]
     fn set_returns_sequential_ids_and_earliest_deadline_wins() {
         let (lua, _tbl) = setup();
+        const EARLY: Duration = Duration::from_millis(500);
+        const LATE: Duration = Duration::from_secs(2);
+
+        let before = Instant::now();
         let ids: (u64, u64) = lua
-            .load(
-                r#"
-                local a = timer_tbl.set(2, function() end)
-                local b = timer_tbl.set(0.5, function() end)
-                return a, b
-                "#,
-            )
+            .load(format!(
+                "local a = timer_tbl.set({}, function() end)
+                 local b = timer_tbl.set({}, function() end)
+                 return a, b",
+                LATE.as_secs_f64(),
+                EARLY.as_secs_f64(),
+            ))
             .eval()
             .unwrap();
+        let after = Instant::now();
         assert_eq!(ids, (0, 1));
         let store = lua.app_data_ref::<TimerStore>().unwrap();
         let deadline = store.next_deadline().unwrap();
         assert!(
-            deadline <= Instant::now() + Duration::from_secs_f64(0.6),
+            (before + EARLY..=after + EARLY).contains(&deadline),
             "earliest interval wins the deadline: {deadline:?}"
         );
     }

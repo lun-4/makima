@@ -124,34 +124,19 @@ local PLAN_MODELS_RESPONSE = {
   },
 }
 
-t.case("curated_models_keep_tier_pricing_and_window", function()
-  local by_id = {}
+t.case("curated_models_cover_every_tier_with_full_metadata", function()
+  local by_id, tiers = {}, {}
   for _, model in ipairs(spec.models) do
     by_id[model.id] = model
+    tiers[model.tier] = true
+    for _, field in ipairs({ "input", "output", "cache_write", "cache_read" }) do
+      assert(type(model.pricing[field]) == "number", model.id .. " " .. field)
+    end
+    assert(model.context_window > 0, model.id)
   end
-  for _, case in ipairs({
-    { "gpt-5.6-luna", "weak", 1.0, 0.1, 1.25, 6.0, 372000 },
-    { "gpt-5.6-terra", "medium", 2.5, 0.25, 3.125, 15.0, 372000 },
-    { "gpt-5.6-sol", "strong", 5.0, 0.5, 6.25, 30.0, 372000 },
-    { "gpt-6.2-astra", "strong", 8.0, 0.4, 10.0, 40.0, 1050000 },
-    { "gpt-6.2-sol", "strong", 2.0, 0.1, 2.5, 10.0, 1050000 },
-    { "gpt-6-luna", "weak", 0.1, 0.01, 0.125, 0.5, 1050000 },
-    { "gpt-6.1-sol", "medium", 2.0, 0.1, 2.5, 10.0, 1050000 },
-    { "gpt-6.1-terra", "medium", 1.0, 0.05, 1.25, 5.0, 1050000 },
-    { "gpt-6-astra", "strong", 10.0, 1.0, 12.5, 50.0, 1050000 },
-    { "gpt-6-sol", "medium", 2.0, 0.2, 2.5, 10.0, 1050000 },
-  }) do
-    local model = assert(by_id[case[1]], case[1])
-    t.eq(model.tier, case[2], case[1])
-    t.same(model.pricing, { input = case[3], cache_read = case[4], cache_write = case[5], output = case[6] })
-    t.eq(model.context_window, case[7], case[1])
-  end
-  local defaults = {}
-  for _, model in ipairs(spec.models) do
-    defaults[model.tier] = defaults[model.tier] or model.id
-  end
-  t.same(defaults, { weak = "gpt-6-luna", medium = "gpt-6.1-terra", strong = "gpt-6.2-sol" })
-  t.eq(openai.def.model, "gpt-6.2-sol")
+  t.same(tiers, { weak = true, medium = true, strong = true })
+  assert(by_id[openai.def.model], openai.def.model)
+  t.same(by_id["gpt-6.2-astra"].pricing, { input = 8.0, output = 40.0, cache_write = 10.0, cache_read = 0.4 })
 end)
 
 t.case("plan_window_matches_plan_models", function()

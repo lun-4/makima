@@ -506,11 +506,17 @@ mod tests {
     }
 
     #[test]
-    fn is_disconnected_marks_closed() {
+    fn disconnect_reads_as_closed() {
+        let lua = mlua::Lua::new();
         let (_event_tx, cmd_rx, handle) = make_channels();
+        lua.globals().set("win", handle).unwrap();
+        assert!(lua.load("return win:is_open()").eval::<bool>().unwrap());
         drop(cmd_rx);
-        assert!(!handle.closed.get());
-        assert!(handle.cmd_tx.is_disconnected());
+        let (open, visible): (bool, bool) = lua
+            .load("return win:is_open(), win:is_visible()")
+            .eval()
+            .unwrap();
+        assert!(!open && !visible);
     }
 
     #[test]

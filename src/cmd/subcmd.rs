@@ -12,6 +12,7 @@ use makima_agent::login::{self, LoginOutcome, LoginRequest, ProviderStatus, driv
 use makima_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectConfig, TrustMode};
+use makima_config::providers;
 use makima_config::{Config, load_env_files, load_permissions};
 use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
@@ -51,7 +52,14 @@ pub fn auth_login(
         display_name,
         model,
         ..
-    } = smol::block_on(drive_login(registry, ui, storage, model_policy, request))?;
+    } = smol::block_on(drive_login(
+        registry,
+        ui,
+        storage,
+        &providers::file_path(),
+        model_policy,
+        request,
+    ))?;
     println!();
     println!("  {SAVED_MARK} Authenticated: {display_name}");
     if let Some(model) = model {
@@ -224,7 +232,12 @@ fn read_answer(input: &mut impl BufRead) -> Result<String, AgentError> {
 }
 
 pub fn auth_logout(provider: &str, storage: &StateDir, registry: &ProviderRegistry) -> Result<()> {
-    match smol::block_on(login::logout(registry, storage, provider))? {
+    match smol::block_on(login::logout(
+        registry,
+        storage,
+        &providers::file_path(),
+        provider,
+    ))? {
         Some(name) => println!("Logged out of {name}."),
         None => bail!("unknown provider '{provider}'"),
     }
@@ -234,7 +247,11 @@ pub fn auth_logout(provider: &str, storage: &StateDir, registry: &ProviderRegist
 pub fn auth_status(storage: &StateDir, registry: &ProviderRegistry) -> Result<()> {
     println!();
     let mut section = None;
-    let statuses = smol::block_on(login::auth_status(registry, storage));
+    let statuses = smol::block_on(login::auth_status(
+        registry,
+        storage,
+        &providers::file_path(),
+    ));
     for provider in statuses.iter().filter(|provider| provider.offers_models) {
         if let Some(heading) = provider.section.as_deref()
             && section != Some(heading.to_owned())
@@ -647,11 +664,15 @@ mod tests {
             .unwrap();
         save_credentials(&storage, PROVIDER, &json!({ "api_key": KEY })).unwrap();
         let status = || {
-            smol::block_on(login::auth_status(&registry, &storage))
-                .iter()
-                .map(status_line)
-                .find(|line| line.contains(DISPLAY_NAME))
-                .unwrap()
+            smol::block_on(login::auth_status(
+                &registry,
+                &storage,
+                &providers::file_path(),
+            ))
+            .iter()
+            .map(status_line)
+            .find(|line| line.contains(DISPLAY_NAME))
+            .unwrap()
         };
         assert!(status().contains(SAVED_MARK));
 

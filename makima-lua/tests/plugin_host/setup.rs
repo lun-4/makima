@@ -1,5 +1,6 @@
 use super::*;
 use crate::support::BUNDLE;
+use test_case::test_case;
 
 const SHADOWED_TOOL: &str = "skill";
 
@@ -11,77 +12,52 @@ const ALREADY_CALLED_ERR: &str = "already called";
 
 const UNKNOWN_FIELD_ERR: &str = "unknown field";
 
-#[test]
-fn setup_happy_path() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    let raw = host
-        .send_run_init_lua(
-            "makima.setup({ agent = { max_output_lines = 3000 } })".to_owned(),
-            "test_init.lua".to_owned(),
-            None,
-        )
-        .unwrap();
-    let raw = raw.expect("expected Some(RawConfig)");
-    assert_eq!(raw.agent.max_output_lines, Some(3000));
-}
-
-#[test]
-fn lua_setup_accepts_autocomplete_height() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    let raw = host
-        .send_run_init_lua(
-            format!(
-                "makima.setup({{ ui = {{ autocomplete_height = {DEFAULT_AUTOCOMPLETE_HEIGHT} }} }})"
-            ),
-            "test_init.lua".to_owned(),
-            None,
-        )
-        .unwrap()
-        .expect("expected Some(RawConfig)");
-    assert_eq!(
-        raw.ui.autocomplete_height,
-        Some(DEFAULT_AUTOCOMPLETE_HEIGHT)
-    );
-}
-
-#[test_case::test_case(
-    r#"makima.setup({ agent = { compaction_buffer = 10000 } })"#,
-    makima_config::CompactionBuffer::Tokens(10_000)
+#[test_case(
+    "makima.setup({ agent = { max_output_lines = 3000 } })",
+    |raw| raw.agent.max_output_lines == Some(3000)
+    ; "agent_max_output_lines"
+)]
+#[test_case(
+    "makima.setup({ ui = { autocomplete_height = 0.5 } })",
+    |raw| raw.ui.autocomplete_height == Some(0.5)
+    ; "ui_autocomplete_height"
+)]
+#[test_case(
+    "makima.setup({ agent = { compaction_buffer = 10000 } })",
+    |raw| raw.agent.compaction_buffer == Some(makima_config::CompactionBuffer::Tokens(10_000))
     ; "compaction_buffer_tokens"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.setup({ agent = { compaction_buffer = "15%" } })"#,
-    makima_config::CompactionBuffer::Percent(15)
+    |raw| raw.agent.compaction_buffer == Some(makima_config::CompactionBuffer::Percent(15))
     ; "compaction_buffer_percent"
 )]
-fn setup_compaction_buffer(lua_src: &str, expected: makima_config::CompactionBuffer) {
+fn setup_reads_field(lua_src: &str, holds: fn(&makima_config::RawConfig) -> bool) {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let raw = host
         .send_run_init_lua(lua_src.to_owned(), "test_init.lua".to_owned(), None)
         .unwrap()
         .expect("expected Some(RawConfig)");
-    assert_eq!(raw.agent.compaction_buffer, Some(expected));
+    assert!(holds(&raw));
 }
 
-#[test_case::test_case(
+#[test_case(
     "makima.setup({ ui = { splash_animaton = false } })",
     UNKNOWN_FIELD_ERR
     ; "unknown_field"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.setup({ agent = { max_output_lines = "not a number" } })"#,
     ""
     ; "wrong_type"
 )]
-#[test_case::test_case(
+#[test_case(
     "makima.setup({ agent = { bash_timeout_secs = 120 } })",
     UNKNOWN_FIELD_ERR
     ; "moved_plugin_option"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.setup({ provider = { allowed_models = "anthropic/*" } })"#,
     ""
     ; "model_policy_wrong_type"
@@ -263,12 +239,12 @@ fn probe_opts(reg: &ToolRegistry) -> serde_json::Value {
     serde_json::from_str(&out).unwrap()
 }
 
-#[test_case::test_case(
+#[test_case(
     serde_json::json!({}),
     serde_json::json!(120), serde_json::Value::Null
     ; "defaults_without_user_opts"
 )]
-#[test_case::test_case(
+#[test_case(
     serde_json::json!({ "timeout_secs": 30, "label": "x" }),
     serde_json::json!(30), serde_json::json!("x")
     ; "user_opts_win"
@@ -288,10 +264,10 @@ fn register_options_merges(
     assert_eq!(snap["label"], label);
 }
 
-#[test_case::test_case(serde_json::json!({ "typo": 1 }), UNKNOWN_OPTION_ERR ; "unknown_key")]
-#[test_case::test_case(serde_json::json!({ "timeout_secs": "abc" }), OPTION_TYPE_ERR ; "wrong_type")]
-#[test_case::test_case(serde_json::json!({ "timeout_secs": 12.5 }), OPTION_TYPE_ERR ; "float_for_integer")]
-#[test_case::test_case(serde_json::json!({ "timeout_secs": 1 }), OPTION_MIN_ERR ; "below_min")]
+#[test_case(serde_json::json!({ "typo": 1 }), UNKNOWN_OPTION_ERR ; "unknown_key")]
+#[test_case(serde_json::json!({ "timeout_secs": "abc" }), OPTION_TYPE_ERR ; "wrong_type")]
+#[test_case(serde_json::json!({ "timeout_secs": 12.5 }), OPTION_TYPE_ERR ; "float_for_integer")]
+#[test_case(serde_json::json!({ "timeout_secs": 1 }), OPTION_MIN_ERR ; "below_min")]
 fn register_options_rejects_bad_user_opts(opts: serde_json::Value, expected: &str) {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
@@ -301,42 +277,42 @@ fn register_options_rejects_bad_user_opts(opts: serde_json::Value, expected: &st
     assert!(err.to_string().contains(expected), "got: {err}");
 }
 
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ timeout_secs = { default = 120 } })"#,
     OPTION_DESC_ERR
     ; "missing_desc"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ bare = { desc = "no type or default" } })"#,
     OPTION_NO_TYPE_ERR
     ; "missing_type_and_default"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ timeout_secs = { default = 120, mins = 5, desc = "T." } })"#,
     OPTION_SPEC_KEY_ERR
     ; "unknown_spec_key"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ timeout_secs = { type = "string", default = 120, desc = "T." } })"#,
     OPTION_DEFAULT_TYPE_ERR
     ; "default_contradicts_type"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ timeout_secs = { default = 1, min = 5, desc = "T." } })"#,
     OPTION_DEFAULT_MIN_ERR
     ; "default_below_min"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ label = { type = "string", min = 1, desc = "L." } })"#,
     OPTION_MIN_ON_STRING_ERR
     ; "min_on_string"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"makima.api.register_options({ enabled = { default = true, desc = "E." } })"#,
     OPTION_RESERVED_ERR
     ; "reserved_enabled"
 )]
-#[test_case::test_case(
+#[test_case(
     r#"
     makima.api.register_options({ a = { default = 1, desc = "A." } })
     makima.api.register_options({ b = { default = 2, desc = "B." } })
@@ -379,12 +355,12 @@ fn builtin_opts_flow_from_setup_plugins() {
     assert!(!limit.desc.is_empty(), "declared desc surfaces");
 }
 
-#[test_case::test_case(
+#[test_case(
     serde_json::json!({}),
     &["edit", "multiedit", "edit_lines"], &["insert_lines"]
     ; "defaults_on_insert_lines_opt_in"
 )]
-#[test_case::test_case(
+#[test_case(
     serde_json::json!({ "multiedit": false, "edit_lines": false, "insert_lines": true }),
     &["edit", "insert_lines"], &["multiedit", "edit_lines"]
     ; "toggles_flip_sub_tools"
@@ -467,8 +443,8 @@ fn websearch_config(provider: &str) -> PluginsConfig {
 
 /// The backend the plugin talks to is invisible from Rust, so we read it off
 /// the one thing it leaks: the description the model gets.
-#[test_case::test_case("exa", "Exa AI" ; "default_backend")]
-#[test_case::test_case("youcom", "You.com" ; "opt_in_backend")]
+#[test_case("exa", "Exa AI" ; "default_backend")]
+#[test_case("youcom", "You.com" ; "opt_in_backend")]
 fn websearch_provider_option_selects_the_backend(provider: &str, expected: &str) {
     let (reg, _host) = builtins_host_with(&websearch_config(provider));
     let description = tool_description(&reg, &makima_config::AgentConfig::default(), "websearch");
@@ -551,9 +527,9 @@ fn disabled_plugin_opts_are_ignored_not_rejected() {
     assert!(reg.get("grep").is_some(), "enabled plugin still loads");
 }
 
-#[test_case::test_case("true", AlwaysThinking::Toggle(true) ; "bool")]
-#[test_case::test_case("8192", AlwaysThinking::Budget(8192) ; "number")]
-#[test_case::test_case("\"adaptive\"", AlwaysThinking::Mode("adaptive".into()) ; "string")]
+#[test_case("true", AlwaysThinking::Toggle(true) ; "bool")]
+#[test_case("8192", AlwaysThinking::Budget(8192) ; "number")]
+#[test_case("\"adaptive\"", AlwaysThinking::Mode("adaptive".into()) ; "string")]
 fn setup_always_thinking_variants(lua_val: &str, expected: AlwaysThinking) {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();

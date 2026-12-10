@@ -112,43 +112,23 @@ case("powershell_qualifies_only_recognized_literal_commands", function()
   eq(bh.qualify_powershell_command(qualified), qualified)
 end)
 
-case("parse_verdict_approve", function()
-  local verdict, reason, err = bh.parse_verdict('{"approved": true}')
-  eq(verdict, "approve")
-  eq(reason, nil)
-  eq(err, nil)
-end)
+local PARSE_VERDICT_CASES = {
+  { name = "approve", raw = '{"approved": true}', verdict = "approve" },
+  { name = "deny_with_reason", raw = '{"approved": false, "reason": "sus"}', verdict = "deny", reason = "sus" },
+  { name = "deny_without_reason", raw = '{"approved": false}', verdict = "deny" },
+  { name = "string_approved_is_error", raw = '{"approved": "yes"}', verdict = "error", fails = true },
+  { name = "non_json_is_error", raw = "not json", verdict = "error", fails = true },
+  { name = "missing_approved_is_error", raw = '{"reason": "x"}', verdict = "error", fails = true },
+}
 
-case("parse_verdict_deny_with_reason", function()
-  local verdict, reason, err = bh.parse_verdict('{"approved": false, "reason": "sus"}')
-  eq(verdict, "deny")
-  eq(reason, "sus")
-  eq(err, nil)
-end)
-
-case("parse_verdict_deny_without_reason", function()
-  local verdict, reason, err = bh.parse_verdict('{"approved": false}')
-  eq(verdict, "deny")
-  eq(reason, nil)
-  eq(err, nil)
-end)
-
-case("parse_verdict_string_approved_is_error", function()
-  local verdict, _, err = bh.parse_verdict('{"approved": "yes"}')
-  eq(verdict, "error")
-  assert(err ~= nil, "must carry an error")
-end)
-
-case("parse_verdict_non_json_is_error", function()
-  local verdict, _, err = bh.parse_verdict("not json")
-  eq(verdict, "error")
-  assert(err ~= nil, "must carry an error")
-end)
-
-case("parse_verdict_missing_approved_is_error", function()
-  local verdict, _, _ = bh.parse_verdict('{"reason": "x"}')
-  eq(verdict, "error")
-end)
+for _, c in ipairs(PARSE_VERDICT_CASES) do
+  case("parse_verdict_" .. c.name, function()
+    local verdict, reason, err = bh.parse_verdict(c.raw)
+    eq(verdict, c.verdict)
+    eq(reason, c.reason)
+    eq(err ~= nil, c.fails == true, "an error verdict must carry an error")
+  end)
+end
 
 case("build_classifier_message_contains_command_and_cwd", function()
   local msg = bh.build_classifier_message("echo hi", "/work/dir")
@@ -172,28 +152,6 @@ case("classify_verdict_approve_runs_spawn", function()
   eq(log.send_opts.when, "idle")
   eq(log.prompt_opts.timeout, OPT.auto_timeout_secs)
   eq(log.close_calls, 1)
-  eq(log.cancel_calls, 0)
-end)
-
-case("classify_verdict_deny", function()
-  local log = {}
-  local spawn = fake_spawn(log, { status = "completed", captured = { approved = false, reason = "nope" } })
-  local verdict, reason, err = bh.classify_verdict("rm -rf /", "/tmp", OPT, {}, spawn)
-  eq(verdict, "deny")
-  eq(reason, "nope")
-  eq(err, nil)
-  eq(log.close_calls, 1)
-  eq(log.cancel_calls, 0)
-end)
-
-case("classify_verdict_spawn_error_falls_back", function()
-  local log = {}
-  local spawn = fake_spawn(log, "error")
-  local verdict, reason, err = bh.classify_verdict("echo hi", "/tmp", OPT, {}, spawn)
-  eq(verdict, "error")
-  eq(reason, nil)
-  eq(err, SPAWN_ERROR)
-  eq(log.close_calls, 0)
   eq(log.cancel_calls, 0)
 end)
 
@@ -224,16 +182,35 @@ case("classify_verdict_prompt_error_falls_back", function()
   end
 end)
 
-case("classify_verdict_no_verdict_falls_back", function()
-  local log = {}
-  local spawn = fake_spawn(log, { status = "completed" })
-  local verdict, reason, err = bh.classify_verdict("echo hi", "/tmp", OPT, {}, spawn)
-  eq(verdict, "error")
-  eq(reason, nil)
-  eq(err, NO_VERDICT_ERROR)
-  eq(log.close_calls, 1)
-  eq(log.cancel_calls, 0)
-end)
+local CLASSIFY_OUTCOME_CASES = {
+  {
+    name = "deny",
+    result = { status = "completed", captured = { approved = false, reason = "nope" } },
+    verdict = "deny",
+    reason = "nope",
+    closes = 1,
+  },
+  { name = "spawn_error_falls_back", result = "error", verdict = "error", err = SPAWN_ERROR, closes = 0 },
+  {
+    name = "no_verdict_falls_back",
+    result = { status = "completed" },
+    verdict = "error",
+    err = NO_VERDICT_ERROR,
+    closes = 1,
+  },
+}
+
+for _, c in ipairs(CLASSIFY_OUTCOME_CASES) do
+  case("classify_verdict_" .. c.name, function()
+    local log = {}
+    local verdict, reason, err = bh.classify_verdict("echo hi", "/tmp", OPT, {}, fake_spawn(log, c.result))
+    eq(verdict, c.verdict)
+    eq(reason, c.reason)
+    eq(err, c.err)
+    eq(log.close_calls, c.closes)
+    eq(log.cancel_calls, 0)
+  end)
+end
 
 case("spawn_opts_wires_model_system_isolation_and_silence", function()
   local o = bh.spawn_opts({ auto_model = "openrouter/x" })

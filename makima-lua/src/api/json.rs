@@ -133,7 +133,8 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use mlua::Lua;
+    use mlua::{Lua, Value};
+    use test_case::test_case;
 
     fn lua_with_json() -> Lua {
         let lua = Lua::new();
@@ -142,129 +143,55 @@ mod tests {
         lua
     }
 
-    #[test]
-    fn encode_table() {
-        let lua = lua_with_json();
-        let result: String = lua
-            .load(r#"local s, err = json.encode({a = 1}); return s"#)
+    // mtime: a file mtime in seconds; the default float parser misreads it by
+    // one ulp, so a cache keyed on it would never hit.
+    #[test_case("json.encode({a = 1})", r#"{"a":1}"# ; "encode_table")]
+    #[test_case(r#"json.encode({ b = 1, a = { 2, 3.5 }, c = {}, d = json.decode("[]") })"#, r#"{"a":[2,3.5],"b":1,"c":{},"d":[]}"# ; "encode_sorts_keys_and_keeps_arrays_and_numbers")]
+    #[test_case(r#"json.decode('{"x":42}').x"#, "42" ; "decode_object")]
+    #[test_case("#json.decode('[10,20,30]')", "3" ; "decode_array")]
+    #[test_case("json.encode(json.decode('[]'))", "[]" ; "empty_array_roundtrips")]
+    #[test_case(r#"json.decode(json.encode(json.decode('{"a":null,"b":1}'))).b"#, "1" ; "null_roundtrips")]
+    #[test_case("json.decode(json.encode({ mtime = 1762000000.0246913 })).mtime == 1762000000.0246913", "true" ; "float_roundtrips_exactly")]
+    fn evaluates_to(expr: &str, expected: &str) {
+        let result: String = lua_with_json()
+            .load(format!("return tostring({expr})"))
             .eval()
             .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["a"], 1);
+        assert_eq!(result, expected);
+    }
+
+    #[test_case("json.encode(json.encode)" ; "encode_function")]
+    #[test_case(r#"json.decode("{invalid}")"# ; "decode_invalid")]
+    fn failure_returns_nil_and_message(call: &str) {
+        let (value, err): (Value, Option<String>) = lua_with_json()
+            .load(format!("return {call}"))
+            .eval()
+            .unwrap();
+        assert!(value.is_nil());
+        assert!(err.is_some());
     }
 
     #[test]
-    fn encode_sorts_keys_and_keeps_arrays_and_numbers() {
+    fn schema_validator_reports_mismatches_and_bad_schemas() {
         let lua = lua_with_json();
-        let result: String = lua
-            .load(
-                r#"return (json.encode({ b = 1, a = { 2, 3.5 }, c = {}, d = json.decode("[]") }))"#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(result, r#"{"a":[2,3.5],"b":1,"c":{},"d":[]}"#);
-    }
-
-    #[test]
-    fn decode_string() {
-        let lua = lua_with_json();
-        let result: i64 = lua
-            .load(r#"local t, err = json.decode('{"x":42}'); return t.x"#)
-            .eval()
-            .unwrap();
-        assert_eq!(result, 42);
-    }
-
-    #[test]
-    fn encode_error_returns_nil_and_message() {
-        let lua = lua_with_json();
-        let (is_nil, has_err): (bool, bool) = lua
-            .load(r#"local s, err = json.encode(json.encode); return s == nil, err ~= nil"#)
-            .eval()
-            .unwrap();
-        assert!(is_nil);
-        assert!(has_err);
-    }
-
-    #[test]
-    fn decode_error_returns_nil_and_message() {
-        let lua = lua_with_json();
-        let (is_nil, has_err): (bool, bool) = lua
-            .load(r#"local t, err = json.decode("{invalid}"); return t == nil, err ~= nil"#)
-            .eval()
-            .unwrap();
-        assert!(is_nil);
-        assert!(has_err);
-    }
-
-    #[test]
-    fn roundtrip() {
-        let lua = lua_with_json();
-        let result: String = lua
+        let (matches, mismatch_errors, bad_schema_err): (bool, usize, bool) = lua
             .load(
                 r#"
-                local t = {name = "test", count = 3}
-                local s = json.encode(t)
-                local t2 = json.decode(s)
-                return t2.name .. ":" .. tostring(t2.count)
+                local validator = json.schema_validator({
+                    type = "object",
+                    properties = { answer = { type = "string" } },
+                    required = { "answer" },
+                })
+                local bad, err = json.schema_validator({ type = 42 })
+                return validator:validate({ answer = "42" }) == nil,
+                    #validator:validate({ answer = 42 }),
+                    bad == nil and err ~= nil
                 "#,
             )
             .eval()
             .unwrap();
-        assert_eq!(result, "test:3");
-    }
-
-    // A file mtime in seconds; the default float parser misreads it by one
-    // ulp, so a cache keyed on it would never hit.
-    #[test]
-    fn float_roundtrips_exactly() {
-        let lua = lua_with_json();
-        let exact: bool = lua
-            .load(
-                r#"
-                local mtime = 1762000000.0246913
-                return json.decode(json.encode({ mtime = mtime })).mtime == mtime
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(exact);
-    }
-
-    #[test]
-    fn decode_array() {
-        let lua = lua_with_json();
-        let result: i64 = lua
-            .load(r#"local t = json.decode('[10,20,30]'); return #t"#)
-            .eval()
-            .unwrap();
-        assert_eq!(result, 3);
-    }
-
-    #[test]
-    fn encode_decode_empty_array_roundtrips() {
-        let lua = lua_with_json();
-        let result: String = lua
-            .load(r#"local s = json.encode(json.decode('[]')); return s"#)
-            .eval()
-            .unwrap();
-        assert_eq!(result, "[]");
-    }
-
-    #[test]
-    fn decode_null_roundtrips() {
-        let lua = lua_with_json();
-        let result: String = lua
-            .load(
-                r#"
-                local t = json.decode('{"a":null,"b":1}')
-                local s = json.encode(t)
-                local t2 = json.decode(s)
-                return tostring(t2.b)
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(result, "1");
+        assert!(matches);
+        assert!(mismatch_errors > 0);
+        assert!(bad_schema_err);
     }
 }

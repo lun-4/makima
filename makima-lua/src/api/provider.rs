@@ -10,6 +10,7 @@ use mlua::{DeserializeOptions, Function, Lua, LuaSerdeExt, Result as LuaResult, 
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, Visitor};
 
+use crate::api::env::host_providers_file;
 use crate::api::registry::PluginRegistry;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::ctx::{Ctx, PluginCtx};
@@ -430,7 +431,7 @@ fn register_provider(
 /// for id, section in pairs(makima.api.provider_config()) do print(id, section.protocol) end
 #[lua_fn(guard = Env)]
 fn provider_config(lua: &Lua, id: Option<String>) -> LuaResult<Value> {
-    let config = ProvidersConfig::load_or_default();
+    let config = ProvidersConfig::load_or_default_from(&host_providers_file(lua));
     match id {
         Some(id) => config.get(&id).map_or(Ok(Value::Nil), |def| {
             lua.to_value_with(def, serialize_options())
@@ -448,7 +449,8 @@ fn provider_config(lua: &Lua, id: Option<String>) -> LuaResult<Value> {
 #[lua_fn(guard = Env)]
 fn startup_provider_config(lua: &Lua, #[ctx] plugin: Arc<str>) -> LuaResult<Value> {
     require_plugin_load(lua, &plugin, "startup_provider_config")?;
-    lua.to_value_with(&ProvidersConfig::load().providers, serialize_options())
+    let config = ProvidersConfig::load_from(&host_providers_file(lua));
+    lua.to_value_with(&config.providers, serialize_options())
 }
 
 /// Save {section} as provider {id}'s `providers.toml` section, replacing
@@ -466,9 +468,10 @@ fn save_provider_config(lua: &Lua, id: String, section: Value) -> LuaResult<Pair
         return Ok((None, Some(format!("id {id:?} {BAD_ID_ERR}"))));
     }
     let def: ProviderDef = try_pair!(lua.from_value(section));
-    let mut config = try_pair!(ProvidersConfig::try_load());
+    let path = host_providers_file(lua);
+    let mut config = try_pair!(ProvidersConfig::try_load_from(&path));
     config.upsert(id, def);
-    try_pair!(config.save());
+    try_pair!(config.save_to(&path));
     Ok((Some(true), None))
 }
 

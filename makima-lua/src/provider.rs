@@ -4,6 +4,7 @@
 
 use makima_domain::LockExt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -30,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
+use crate::api::env::host_providers_file;
 use crate::api::provider::{ProviderSpec, ProviderStore};
 use crate::api::util::memory::unlimited;
 use crate::ctx::{Ctx, PluginCtx};
@@ -65,7 +67,7 @@ pub(crate) fn build_registry(
     timeouts: Timeouts,
     tiers: ModelTiers,
 ) -> ProviderRegistry {
-    let configs = Arc::new(ProviderConfigs::default());
+    let configs = Arc::new(ProviderConfigs::new(host_providers_file(lua)));
     let providers = lua
         .app_data_ref::<ProviderStore>()
         .map(|store| {
@@ -471,19 +473,28 @@ type ConfigStamp = Option<(SystemTime, u64)>;
 /// `providers.toml` as of its last change, shared by a registry's providers
 /// so a discovery round across all of them parses it once. A login or a hand
 /// edit changes the file, and the next read sees it.
-#[derive(Default)]
-pub(crate) struct ProviderConfigs(Mutex<Option<(ConfigStamp, Arc<ProvidersConfig>)>>);
+pub(crate) struct ProviderConfigs {
+    path: PathBuf,
+    cached: Mutex<Option<(ConfigStamp, Arc<ProvidersConfig>)>>,
+}
 
 impl ProviderConfigs {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cached: Mutex::default(),
+        }
+    }
+
     fn current(&self) -> Arc<ProvidersConfig> {
-        let stamp = providers::file_stamp();
-        let mut cached = self.0.lock_unpoisoned();
+        let stamp = providers::file_stamp(&self.path);
+        let mut cached = self.cached.lock_unpoisoned();
         if let Some((cached_stamp, config)) = &*cached
             && *cached_stamp == stamp
         {
             return Arc::clone(config);
         }
-        let config = Arc::new(ProvidersConfig::load_or_default());
+        let config = Arc::new(ProvidersConfig::load_or_default_from(&self.path));
         *cached = Some((stamp, Arc::clone(&config)));
         config
     }
@@ -846,20 +857,20 @@ mod tests {
 
     use super::*;
 
+    const PROVIDERS_FILE: &str = "providers.toml";
     const PROVIDER: &str = "local";
     const FIRST_URL: &str = "http://first.test";
     const EDITED_URL: &str = "http://edited.example.test";
 
     fn write_section(dir: &TempDir, base_url: &str) {
         let file = format!("[{PROVIDER}]\nbase_url = \"{base_url}\"\n");
-        fs::write(dir.path().join("providers.toml"), file).unwrap();
+        fs::write(dir.path().join(PROVIDERS_FILE), file).unwrap();
     }
 
     #[test]
     fn provider_configs_parse_again_only_when_the_file_changes() {
         let dir = TempDir::new().unwrap();
-        makima_storage::paths::init_at(dir.path().to_path_buf()).unwrap();
-        let configs = ProviderConfigs::default();
+        let configs = ProviderConfigs::new(dir.path().join(PROVIDERS_FILE));
         assert_eq!(configs.section(PROVIDER), json!({}));
 
         write_section(&dir, FIRST_URL);

@@ -4,6 +4,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(not(target_os = "linux"))]
+use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,10 +28,15 @@ use makima_providers::{
     RegisteredProvider,
 };
 use mlua::Lua;
+#[cfg(target_os = "linux")]
+use rustix::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
 use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
 use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
+use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
@@ -662,6 +670,10 @@ pub trait PluginHostTestExt: Sized {
     /// Whether any plugin timer is still scheduled once every queued and
     /// running Lua task has finished.
     fn timers_scheduled_for_test(&self) -> bool;
+
+    /// Points the host's `providers.toml` reads and writes at {path}, before
+    /// the plugins that read it load.
+    fn set_providers_file_for_test(&self, path: PathBuf);
 }
 
 impl PluginHostTestExt for PluginHost {
@@ -754,6 +766,15 @@ impl PluginHostTestExt for PluginHost {
         })
         .expect("Lua worker answered the timer probe")
     }
+
+    fn set_providers_file_for_test(&self, path: PathBuf) {
+        on_worker(&self.inner.lanes.tx, |lua, _| {
+            Box::pin(async move {
+                lua.set_app_data(ProvidersFileOverride(path));
+            })
+        })
+        .expect("Lua worker set the providers file");
+    }
 }
 
 /// Test-only constructors and probes for [`EventHandle`].
@@ -840,5 +861,34 @@ impl EventHandleTestExt for EventHandle {
                 "splash frame never matched {needle:?}"
             );
         }
+    }
+}
+
+/// A loopback address whose connects are refused for as long as it lives.
+/// Linux keeps the port with a bound socket that never listens. macOS drops
+/// connects to such a socket instead of refusing them, so elsewhere the port
+/// is released, and only an immediate reuse by the kernel could serve it.
+pub struct RefusedAddr {
+    pub addr: SocketAddr,
+    #[cfg(target_os = "linux")]
+    _socket: OwnedFd,
+}
+
+pub fn refused_addr() -> RefusedAddr {
+    let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    #[cfg(target_os = "linux")]
+    {
+        let socket = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        bind(&socket, &loopback).unwrap();
+        let addr = SocketAddr::try_from(getsockname(&socket).unwrap()).unwrap();
+        RefusedAddr {
+            addr,
+            _socket: socket,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let addr = TcpListener::bind(loopback).unwrap().local_addr().unwrap();
+        RefusedAddr { addr }
     }
 }

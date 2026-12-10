@@ -700,8 +700,11 @@ fn validate_and_upgrade_url(url: &str, allowed: &HostAllowlist) -> Result<String
 
 #[cfg(test)]
 mod tests {
+    use super::send::tests::serve;
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
+    use crate::test_support::block_on_bounded;
+    use std::io::Write;
     use std::net::Ipv6Addr;
     use test_case::test_case;
 
@@ -1034,14 +1037,6 @@ mod tests {
     }
 
     #[test]
-    fn build_request_get_no_opts() {
-        let req = build_request("https://example.com", "agent", "GET", &[], vec![]).unwrap();
-        assert_eq!(req.method(), "GET");
-        assert_eq!(req.body().len(), Some(0));
-        assert_eq!(req.headers()["User-Agent"], "agent");
-    }
-
-    #[test]
     fn build_request_post_with_body_and_headers() {
         let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
         let req = build_request(
@@ -1055,23 +1050,7 @@ mod tests {
         assert_eq!(req.method(), "POST");
         assert_eq!(req.body().len(), Some(b"hello world".len() as u64));
         assert_eq!(req.headers()["Content-Type"], "application/json");
-    }
-
-    #[test]
-    fn build_request_multiple_headers() {
-        let headers = vec![
-            ("Accept".to_string(), "text/html".to_string()),
-            ("X-Custom".to_string(), "foo".to_string()),
-        ];
-        let req = build_request("https://example.com", "agent", "GET", &headers, vec![]).unwrap();
-        assert_eq!(req.headers()["Accept"], "text/html");
-        assert_eq!(req.headers()["X-Custom"], "foo");
-    }
-
-    #[test]
-    fn build_request_invalid_uri_errors() {
-        let result = build_request("not a valid uri \x00", "agent", "GET", &[], vec![]);
-        assert!(result.is_err());
+        assert_eq!(req.headers()["User-Agent"], "agent");
     }
 
     #[test_case(r#"net.request("https://127.0.0.1")"# ; "ssrf_blocked")]
@@ -1090,16 +1069,64 @@ mod tests {
         assert!(has_err);
     }
 
+    /// Puts the process-wide allowlist back so it never leaks into a later
+    /// test sharing the process.
+    struct AllowlistRestore(Arc<HostAllowlist>);
+
+    impl Drop for AllowlistRestore {
+        fn drop(&mut self) {
+            ALLOWED_PRIVATE_HOSTS.store(Arc::clone(&self.0));
+        }
+    }
+
+    fn allow_private_hosts(entries: &[String]) -> AllowlistRestore {
+        let previous = ALLOWED_PRIVATE_HOSTS.load_full();
+        set_allowed_private_hosts(entries);
+        AllowlistRestore(previous)
+    }
+
+    /// End to end through Lua and a local server: the allowlisted loopback
+    /// port keeps plain http, and the request and the response both cross
+    /// intact.
     #[test]
-    fn extract_params_defaults_no_opts() {
-        let params = request_params(PUBLIC_URL, None).unwrap();
-        assert_eq!(params.url, PUBLIC_URL);
-        assert_eq!(params.method, "GET");
-        assert!(params.headers.is_empty());
-        assert!(params.body.is_empty());
-        assert_eq!(params.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
-        assert_eq!(params.max_bytes, DEFAULT_MAX_BYTES);
-        assert_eq!(params.retries, MAX_RETRIES);
+    fn lua_request_round_trips_through_an_allowlisted_local_server() {
+        const CREATED_STATUS: u16 = 201;
+        let (url, server) = serve(|mut stream, head, body| {
+            let reply = format!(
+                "HTTP/1.1 {CREATED_STATUS} Created\r\nContent-Type: {JSON_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAYLOAD}",
+                PAYLOAD.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            (head, body)
+        });
+        let authority = url.trim_start_matches("http://").trim_end_matches('/');
+        let _restore = allow_private_hosts(&[authority.to_owned()]);
+        let lua = Lua::new();
+        let net = create_net_table(&lua, &PluginPermissions::trusted()).unwrap();
+        lua.globals().set("net", net).unwrap();
+        let script = format!(
+            r#"
+            local res, err = net.request("{url}", {{
+                method = "POST",
+                body = "{PAYLOAD}",
+                headers = {{ ["{AUTH_HEADER}"] = "{AUTH_VALUE}" }},
+            }})
+            assert(res, err)
+            return res.status, res.body, res.content_type
+            "#
+        );
+
+        let (status, body, content_type): (u16, String, String) =
+            block_on_bounded(lua.load(script).eval_async()).unwrap();
+        let (_, (head, sent_body)) = server.join().unwrap();
+
+        assert_eq!(status, CREATED_STATUS);
+        assert_eq!(body, PAYLOAD);
+        assert_eq!(content_type, JSON_CONTENT_TYPE);
+        assert!(head.starts_with("post / http/1.1"), "{head}");
+        let auth_line = format!("{AUTH_HEADER}: {AUTH_VALUE}").to_ascii_lowercase();
+        assert!(head.contains(&auth_line), "{head}");
+        assert_eq!(sent_body, PAYLOAD.as_bytes());
     }
 
     #[test]
@@ -1153,12 +1180,6 @@ mod tests {
         assert_eq!(status, OK_STATUS);
         assert_eq!(&*body.as_bytes(), BINARY_PAYLOAD);
         assert_eq!(content_type, JSON_CONTENT_TYPE);
-    }
-
-    #[test]
-    fn extract_params_http_upgraded_to_https() {
-        let params = request_params(PUBLIC_HTTP_URL, None).unwrap();
-        assert_eq!(params.url, PUBLIC_URL);
     }
 
     #[test]

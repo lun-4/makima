@@ -6,7 +6,6 @@ use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-const MISSING_KEY: &str = "missing";
 const ORANGE_HEX: &str = "#ff8000";
 
 #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show")]
@@ -249,112 +248,75 @@ fn parse_footer_non_string_element_errors() {
     assert!(parse_footer(&tbl).is_err());
 }
 
-#[test]
-fn try_parse_dimension_numeric_is_abs() {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("width", 42u16).unwrap();
-    assert_eq!(try_parse_dimension(&tbl, "width"), Some(Dimension::Abs(42)));
+fn lua_table(lua: &Lua, source: &str) -> Table {
+    lua.load(format!("return {source}")).eval().unwrap()
 }
 
-#[test_case("0%", Dimension::Percent(0) ; "zero_percent")]
-#[test_case("50%", Dimension::Percent(50) ; "half_percent")]
-#[test_case("100%", Dimension::Percent(100) ; "full_percent")]
-#[test_case("200%", Dimension::Percent(200) ; "over_hundred_accepted")]
-fn try_parse_dimension_percent_strings(input: &str, expected: Dimension) {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("width", input).unwrap();
-    assert_eq!(try_parse_dimension(&tbl, "width"), Some(expected));
+fn field_table(lua: &Lua, key: &str, value: Option<&str>) -> Table {
+    let table = lua.create_table().unwrap();
+    table.raw_set(key, value).unwrap();
+    table
 }
 
-#[test]
-fn try_parse_dimension_missing_key_is_none() {
+#[test_case("{ width = 42 }", Some(Dimension::Abs(42)) ; "numeric_is_abs")]
+#[test_case(r#"{ width = "0%" }"#, Some(Dimension::Percent(0)) ; "zero_percent")]
+#[test_case(r#"{ width = "50%" }"#, Some(Dimension::Percent(50)) ; "half_percent")]
+#[test_case(r#"{ width = "100%" }"#, Some(Dimension::Percent(100)) ; "full_percent")]
+#[test_case(r#"{ width = "200%" }"#, Some(Dimension::Percent(200)) ; "over_hundred_accepted")]
+#[test_case("{}", None ; "missing_key")]
+#[test_case(r#"{ width = "abc" }"#, None ; "non_numeric_string")]
+#[test_case(r#"{ width = "xx%" }"#, None ; "malformed_percent")]
+fn try_parse_dimension_cases(source: &str, expected: Option<Dimension>) {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    assert!(try_parse_dimension(&tbl, MISSING_KEY).is_none());
+    assert_eq!(
+        try_parse_dimension(&lua_table(&lua, source), "width"),
+        expected
+    );
 }
 
-#[test]
-fn try_parse_dimension_non_numeric_string_is_none() {
+#[test_case("{}", Dimension::Percent(60) ; "missing_key")]
+#[test_case(r#"{ width = "garbage" }"#, Dimension::Abs(80) ; "invalid_value")]
+fn parse_dimension_falls_back_to_default(source: &str, default: Dimension) {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("width", "abc").unwrap();
-    assert!(try_parse_dimension(&tbl, "width").is_none());
+    assert_eq!(
+        parse_dimension(&lua_table(&lua, source), "width", default),
+        default
+    );
 }
 
-#[test]
-fn try_parse_dimension_malformed_percent_is_none() {
+#[test_case(Some("NW"), Anchor::NW ; "nw")]
+#[test_case(Some("NE"), Anchor::NE ; "ne")]
+#[test_case(Some("SW"), Anchor::SW ; "sw")]
+#[test_case(Some("SE"), Anchor::SE ; "se")]
+#[test_case(Some("garbage"), Anchor::NW ; "invalid_falls_back_to_default")]
+#[test_case(None, Anchor::default() ; "missing_uses_default")]
+fn parse_anchor_cases(input: Option<&str>, expected: Anchor) {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("width", "xx%").unwrap();
-    assert!(try_parse_dimension(&tbl, "width").is_none());
+    assert_eq!(parse_anchor(&field_table(&lua, "anchor", input)), expected);
 }
 
-#[test]
-fn parse_dimension_missing_key_uses_default() {
+#[test_case(Some("none"), Border::None ; "none")]
+#[test_case(Some("single"), Border::Single ; "single")]
+#[test_case(Some("double"), Border::Double ; "double")]
+#[test_case(Some("rounded"), Border::Rounded ; "rounded")]
+#[test_case(Some("garbage"), Border::Rounded ; "invalid_falls_back_to_default")]
+#[test_case(None, Border::default() ; "missing_uses_default")]
+fn parse_border_cases(input: Option<&str>, expected: Border) {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    let default = Dimension::Percent(60);
-    assert_eq!(parse_dimension(&tbl, MISSING_KEY, default), default);
+    assert_eq!(parse_border(&field_table(&lua, "border", input)), expected);
 }
 
-#[test]
-fn parse_dimension_invalid_value_uses_default() {
+#[test_case(None, TitlePos::default() ; "missing_uses_default")]
+#[test_case(Some("left"), TitlePos::Left ; "left")]
+#[test_case(Some("center"), TitlePos::Center ; "center")]
+#[test_case(Some("right"), TitlePos::Right ; "right")]
+#[test_case(Some("garbage"), TitlePos::Left ; "invalid_falls_back_to_default")]
+fn parse_title_pos_cases(input: Option<&str>, expected: TitlePos) {
     let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("width", "garbage").unwrap();
-    let default = Dimension::Abs(80);
-    assert_eq!(parse_dimension(&tbl, "width", default), default);
-}
-
-#[test_case("NW", Anchor::NW ; "nw")]
-#[test_case("NE", Anchor::NE ; "ne")]
-#[test_case("SW", Anchor::SW ; "sw")]
-#[test_case("SE", Anchor::SE ; "se")]
-#[test_case("garbage", Anchor::NW ; "invalid_falls_back_to_default")]
-fn parse_anchor_cases(input: &str, expected: Anchor) {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("anchor", input).unwrap();
-    assert_eq!(parse_anchor(&tbl), expected);
-}
-
-#[test]
-fn parse_anchor_missing_uses_default() {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    assert_eq!(parse_anchor(&tbl), Anchor::default());
-}
-
-#[test_case("none", Border::None ; "none")]
-#[test_case("single", Border::Single ; "single")]
-#[test_case("double", Border::Double ; "double")]
-#[test_case("rounded", Border::Rounded ; "rounded")]
-#[test_case("garbage", Border::Rounded ; "invalid_falls_back_to_default")]
-fn parse_border_cases(input: &str, expected: Border) {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("border", input).unwrap();
-    assert_eq!(parse_border(&tbl), expected);
-}
-
-#[test]
-fn parse_border_missing_uses_default() {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    assert_eq!(parse_border(&tbl), Border::default());
-}
-
-#[test_case("left", TitlePos::Left ; "left")]
-#[test_case("center", TitlePos::Center ; "center")]
-#[test_case("right", TitlePos::Right ; "right")]
-#[test_case("garbage", TitlePos::Left ; "invalid_falls_back_to_default")]
-fn parse_title_pos_cases(input: &str, expected: TitlePos) {
-    let lua = Lua::new();
-    let tbl = lua.create_table().unwrap();
-    tbl.raw_set("title_pos", input).unwrap();
-    assert_eq!(parse_title_pos(&tbl), expected);
+    assert_eq!(
+        parse_title_pos(&field_table(&lua, "title_pos", input)),
+        expected
+    );
 }
 
 fn seg(text: &str, bold: bool) -> StyledSegment {
@@ -444,66 +406,29 @@ fn span_text(line: &Table, idx: usize) -> String {
     span.get::<String>(1).unwrap()
 }
 
-#[test]
-fn markdown_returns_named_styles() {
+#[test_case("hello **world**", &[("hello ", STYLE_PLAIN), ("world", STYLE_BOLD)] ; "named_styles")]
+#[test_case("***x***", &[("x", STYLE_BOLD_ITALIC)] ; "bold_italic_is_not_collapsed_to_bold")]
+#[test_case("a*b", &[("a*b", STYLE_PLAIN)] ; "unknown_constructs_fall_through_as_plain")]
+#[test_case("x `y` z", &[("x ", STYLE_PLAIN), ("y", STYLE_CODE), (" z", STYLE_PLAIN)] ; "code_span")]
+#[test_case("# hello **world**", &[("hello ", STYLE_HEADING), ("world", STYLE_HEADING)] ; "heading_overrides_inline_emphasis")]
+#[test_case("- **item**", &[("• ", STYLE_LIST_MARKER), ("item", STYLE_BOLD)] ; "list_marker_styled_apart_from_content")]
+#[test_case("**`code`**", &[("code", STYLE_CODE)] ; "code_inside_bold_collapses_to_inline_code")]
+#[test_case("*italic*", &[("italic", STYLE_ITALIC)] ; "italic")]
+#[test_case("~~gone~~", &[("gone", STYLE_STRIKE)] ; "strikethrough")]
+#[test_case("1. foo", &[("1. ", STYLE_LIST_MARKER), ("foo", STYLE_PLAIN)] ; "ordered_list_marker")]
+#[test_case("1. **item**", &[("1. ", STYLE_LIST_MARKER), ("item", STYLE_BOLD)] ; "ordered_list_marker_with_bold_content")]
+fn markdown_inline_spans(input: &str, expected: &[(&str, &str)]) {
     let lua = Lua::new();
-    let result = render_markdown(&lua, "hello **world**");
+    let result = render_markdown(&lua, input);
     let line: Table = result.get(1).unwrap();
-    assert_eq!(span_text(&line, 1), "hello ");
-    assert_eq!(span_style(&line, 1), STYLE_PLAIN);
-    assert_eq!(span_text(&line, 2), "world");
-    assert_eq!(span_style(&line, 2), STYLE_BOLD);
-}
-
-#[test]
-fn markdown_bold_italic_emits_bold_italic_not_collapsed_to_bold() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "***x***");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_style(&line, 1), STYLE_BOLD_ITALIC);
-}
-
-#[test]
-fn markdown_unknown_constructs_fall_through_as_plain() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "a*b");
-    let line: Table = result.get(1).unwrap();
-    for i in 1..=line.len().unwrap() {
-        assert_eq!(span_style(&line, i as usize), STYLE_PLAIN);
-    }
-}
-
-#[test]
-fn markdown_code_span_uses_inline_code_style() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "x `y` z");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_style(&line, 2), STYLE_CODE);
-}
-
-#[test]
-fn markdown_heading_overrides_inline_emphasis_with_heading_style() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "# hello **world**");
-    let line: Table = result.get(1).unwrap();
-    for i in 1..=line.len().unwrap() {
-        assert_eq!(
-            span_style(&line, i as usize),
-            STYLE_HEADING,
-            "span {i} should be heading-styled"
-        );
-    }
-}
-
-#[test]
-fn markdown_list_marker_styled_separately_from_item_content() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "- **item**");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_style(&line, 1), STYLE_LIST_MARKER);
-    assert_eq!(span_text(&line, 1), "• ");
-    assert_eq!(span_style(&line, 2), STYLE_BOLD);
-    assert_eq!(span_text(&line, 2), "item");
+    let spans: Vec<(String, String)> = (1..=line.len().unwrap() as usize)
+        .map(|i| (span_text(&line, i), span_style(&line, i)))
+        .collect();
+    let expected: Vec<(String, String)> = expected
+        .iter()
+        .map(|&(text, style)| (text.to_owned(), style.to_owned()))
+        .collect();
+    assert_eq!(spans, expected);
 }
 
 #[test]
@@ -519,14 +444,6 @@ fn markdown_horizontal_rule_emits_hr_span_filled_to_width() {
 }
 
 #[test]
-fn markdown_code_inside_bold_collapses_to_inline_code_at_lua_boundary() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "**`code`**");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_style(&line, 1), STYLE_CODE);
-}
-
-#[test]
 fn markdown_multiline_emits_one_lua_line_per_logical_line() {
     let lua = Lua::new();
     let result = render_markdown(&lua, "line one\nline two\nline three");
@@ -537,45 +454,6 @@ fn markdown_multiline_emits_one_lua_line_per_logical_line() {
     assert_eq!(span_text(&l1, 1), "line one");
     assert_eq!(span_text(&l2, 1), "line two");
     assert_eq!(span_text(&l3, 1), "line three");
-}
-
-#[test]
-fn markdown_italic_alone_surfaces_as_italic_style() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "*italic*");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_text(&line, 1), "italic");
-    assert_eq!(span_style(&line, 1), STYLE_ITALIC);
-}
-
-#[test]
-fn markdown_strikethrough_surfaces_as_strikethrough_style() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "~~gone~~");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_text(&line, 1), "gone");
-    assert_eq!(span_style(&line, 1), STYLE_STRIKE);
-}
-
-#[test]
-fn markdown_ordered_list_marker_text_and_style() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "1. foo");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_text(&line, 1), "1. ");
-    assert_eq!(span_style(&line, 1), STYLE_LIST_MARKER);
-    assert_eq!(span_text(&line, 2), "foo");
-    assert_eq!(span_style(&line, 2), STYLE_PLAIN);
-}
-
-#[test]
-fn markdown_ordered_list_marker_keeps_list_marker_style_with_bold_content() {
-    let lua = Lua::new();
-    let result = render_markdown(&lua, "1. **item**");
-    let line: Table = result.get(1).unwrap();
-    assert_eq!(span_style(&line, 1), STYLE_LIST_MARKER);
-    assert_eq!(span_style(&line, 2), STYLE_BOLD);
-    assert_eq!(span_text(&line, 2), "item");
 }
 
 #[test]
@@ -893,30 +771,21 @@ fn status_content_api_validates_strings_and_owns_plugin_entry() {
     assert_eq!(snapshot.entries[0].0.as_ref(), "other");
 }
 
-#[test]
-fn hint_store_set_and_clear() {
+#[test_case(&[("plug", &["a"])], Some("plug"), &[] ; "clear_plugin_drops_its_hints")]
+#[test_case(&[("zzz", &["z"]), ("aaa", &["a"])], None, &["aaa", "zzz"] ; "plugins_sort_by_name")]
+#[test_case(&[("plug", &["a"]), ("plug", &[])], None, &[] ; "empty_set_clears")]
+fn hint_store_snapshot(sets: &[(&str, &[&str])], cleared: Option<&str>, expected: &[&str]) {
     let mut store = HintStore::new();
-    store.set(Arc::from("plug"), vec![("a".into(), "b".into())]);
-    assert_eq!(store.snapshot_entries().len(), 1);
-
-    store.clear_plugin("plug");
-    assert!(store.snapshot_entries().is_empty());
-}
-
-#[test]
-fn hint_store_deterministic_order() {
-    let mut store = HintStore::new();
-    store.set(Arc::from("zzz"), vec![("z".into(), "z".into())]);
-    store.set(Arc::from("aaa"), vec![("a".into(), "a".into())]);
+    for &(plugin, hints) in sets {
+        store.set(
+            Arc::from(plugin),
+            hints.iter().map(|&h| (h.into(), h.into())).collect(),
+        );
+    }
+    if let Some(plugin) = cleared {
+        store.clear_plugin(plugin);
+    }
     let entries = store.snapshot_entries();
-    assert_eq!(entries[0].0.as_ref(), "aaa");
-    assert_eq!(entries[1].0.as_ref(), "zzz");
-}
-
-#[test]
-fn hint_store_empty_clears() {
-    let mut store = HintStore::new();
-    store.set(Arc::from("plug"), vec![("a".into(), "b".into())]);
-    store.set(Arc::from("plug"), vec![]);
-    assert!(store.snapshot_entries().is_empty());
+    let plugins: Vec<&str> = entries.iter().map(|entry| entry.0.as_ref()).collect();
+    assert_eq!(plugins, expected);
 }

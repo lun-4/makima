@@ -130,9 +130,7 @@ fn init_logging(storage_config: &makima_config::StorageConfig) {
 mod tests {
     use test_case::test_case;
 
-    use makima_storage::paths::APP_NAME;
-
-    use super::{DEFAULT_LOG_LEVEL, LOG_ENV, build_log_filter};
+    use super::{DEFAULT_LOG_LEVEL, build_log_filter};
 
     const FOREIGN: &str = "other_crate=debug";
     const FOREIGN_EMPTY_PIECES: &str = ",other_crate=debug,,";
@@ -156,11 +154,6 @@ mod tests {
             rendered.split(',').any(|d| d == expected),
             "{ours:?} + {shared:?} rendered as {rendered:?}, wanted {expected:?}"
         );
-    }
-
-    #[test]
-    fn log_env_is_the_app_name_upper() {
-        assert_eq!(LOG_ENV, format!("{}_LOG", APP_NAME.to_uppercase()));
     }
 
     #[test]

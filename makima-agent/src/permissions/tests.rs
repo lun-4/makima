@@ -335,85 +335,59 @@ fn project_answer_is_written_only_in_a_trusted_folder(
     assert_eq!(matches!(check, PermissionCheck::Denied), !allowed);
 }
 
-#[test]
-fn boundary_inside_proceeds() {
-    let tmp = std::env::temp_dir();
-    let mgr = mgr_with(PermissionsConfig::default(), tmp.clone());
-    assert!(
-        mgr.boundary_block_reason(&tmp.join("some_file.txt"))
-            .is_none()
-    );
+fn inside_cwd(root: &Path) -> (PathBuf, PathBuf) {
+    (root.to_path_buf(), root.join("some_file.txt"))
 }
 
-#[test]
-fn boundary_outside_proceeds_via_prompt() {
-    let tmp = std::env::temp_dir();
-    let mgr = mgr_with(PermissionsConfig::default(), tmp);
+fn outside_cwd(root: &Path) -> (PathBuf, PathBuf) {
     #[cfg(unix)]
     let outside = Path::new("/etc/hosts");
     #[cfg(windows)]
     let outside = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
-    assert!(mgr.boundary_block_reason(outside).is_none());
+    (root.to_path_buf(), outside.to_path_buf())
 }
 
-#[test]
-fn boundary_dotdot_smuggling_proceeds_via_prompt() {
-    let tmp = TempDir::new().unwrap();
-    let sub = tmp.path().join("boundary");
-    std::fs::create_dir_all(&sub).unwrap();
+fn smuggled_by_dotdot(root: &Path) -> (PathBuf, PathBuf) {
+    let cwd = root.join("boundary");
+    std::fs::create_dir_all(&cwd).unwrap();
     #[cfg(unix)]
-    let attack = sub
-        .join("x")
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("etc")
-        .join("passwd");
+    let escape = Path::new("etc").join("passwd");
     #[cfg(windows)]
-    let attack = sub
-        .join("x")
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("Windows")
-        .join("System32");
-    let mgr = mgr_with(PermissionsConfig::default(), sub.clone());
-    assert!(
-        mgr.boundary_block_reason(&attack).is_none(),
-        "outside-cwd dotdot path should prompt, not hard-block: {}",
-        attack.display()
-    );
+    let escape = Path::new("Windows").join("System32");
+    let target = cwd.join("x").join("..").join("..").join("..").join(escape);
+    (cwd, target)
 }
 
-#[test]
+/// Lexical normalization resolves the target inside (/project/escape), but
+/// incremental canonicalization follows the symlink first, so `..` escapes.
 #[cfg(unix)]
-fn boundary_symlink_escape_proceeds_via_prompt() {
-    // Lexical normalization resolves this inside (/project/escape), but
-    // incremental canonicalization follows the symlink first, so `..`
-    // escapes outside. The permission prompt catches it, not this function.
-    let tmp = TempDir::new().unwrap();
-    let project = tmp.path().join("project");
+fn escaped_by_symlink(root: &Path) -> (PathBuf, PathBuf) {
+    let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let link = project.join("link");
-    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
-
-    let attack = link.join("..").join("escape_target");
-    let mgr = mgr_with(PermissionsConfig::default(), project.clone());
-    assert!(
-        mgr.boundary_block_reason(&attack).is_none(),
-        "outside-boundary edits are gated by the prompt, not hard-blocked: {}",
-        attack.display()
-    );
+    std::os::unix::fs::symlink(root, &link).unwrap();
+    (project, link.join("..").join("escape_target"))
 }
 
-#[test]
-fn boundary_nonexistent_cwd_proceeds_via_lexical_tail() {
+fn nonexistent_cwd(root: &Path) -> (PathBuf, PathBuf) {
+    let missing = root.join("absent");
+    (missing.clone(), missing.join("file.txt"))
+}
+
+/// Paths outside the cwd are gated by the permission prompt, never hard-blocked.
+#[test_case(inside_cwd ; "inside")]
+#[test_case(outside_cwd ; "outside")]
+#[test_case(smuggled_by_dotdot ; "dotdot_smuggling")]
+#[cfg_attr(unix, test_case(escaped_by_symlink ; "symlink_escape"))]
+#[test_case(nonexistent_cwd ; "nonexistent_cwd_uses_lexical_tail")]
+fn boundary_never_hard_blocks(layout: fn(&Path) -> (PathBuf, PathBuf)) {
     let tmp = TempDir::new().unwrap();
-    let missing = tmp.path().join("absent");
-    let mgr = mgr_with(PermissionsConfig::default(), missing.clone());
+    let (cwd, target) = layout(tmp.path());
+    let mgr = mgr_with(PermissionsConfig::default(), cwd);
     assert!(
-        mgr.boundary_block_reason(&missing.join("file.txt"))
-            .is_none()
+        mgr.boundary_block_reason(&target).is_none(),
+        "{}",
+        target.display()
     );
 }
 
@@ -584,27 +558,13 @@ fn apply_decision_multi_scope_generalizes_all() {
     ));
 }
 
-#[test]
-fn generalized_scopes_deduplicates() {
-    let scopes = vec!["cargo test".into(), "cargo build".into()];
-    let result = generalized_scopes(&ToolKey::native("bash"), &scopes);
-    assert_eq!(result, vec!["cargo *"]);
-}
-
-#[test]
-fn generalized_scopes_preserves_distinct() {
-    let scopes = vec!["cargo test".into(), "git status".into()];
-    let result = generalized_scopes(&ToolKey::native("bash"), &scopes);
-    assert_eq!(result, vec!["cargo *", "git *"]);
-}
-
-#[test_case("webfetch", "some:scope" => "some:scope" ; "unknown_tool_preserves_exact")]
-#[test_case("myserver.fetch", "{\"url\":\"https://a\"}" => "*" ; "mcp_tool_generalizes_to_wildcard")]
-fn generalize_single_scope(tool: &str, scope: &str) -> String {
-    generalized_scopes(&ToolKey::parse(tool).unwrap(), &[scope.into()])
-        .into_iter()
-        .next()
-        .unwrap()
+#[test_case("bash", &["cargo test", "cargo build"] => vec!["cargo *"] ; "deduplicates")]
+#[test_case("bash", &["cargo test", "git status"] => vec!["cargo *", "git *"] ; "preserves_distinct")]
+#[test_case("webfetch", &["some:scope"] => vec!["some:scope"] ; "unknown_tool_preserves_exact")]
+#[test_case("myserver.fetch", &["{\"url\":\"https://a\"}"] => vec!["*"] ; "mcp_tool_generalizes_to_wildcard")]
+fn generalize_scopes(tool: &str, scopes: &[&str]) -> Vec<String> {
+    let scopes: Vec<String> = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+    generalized_scopes(&ToolKey::parse(tool).unwrap(), &scopes)
 }
 
 #[test]
@@ -1333,63 +1293,25 @@ fn once_decisions_add_no_session_rules(answer: PermissionAnswer) {
     assert!(mgr.session_rules_snapshot().is_empty());
 }
 
-#[test]
-fn default_deny_blocks_unmatched() {
+#[test_case(DefaultEffect::Deny, None, "cargo test" => DENIED ; "deny_blocks_unmatched")]
+#[test_case(DefaultEffect::Deny, Some("cargo *"), "cargo test" => ALLOWED ; "deny_yields_to_allow_rule")]
+#[test_case(DefaultEffect::Deny, Some("cargo *"), "rm -rf /" => DENIED ; "deny_blocks_outside_allow_rule")]
+#[test_case(DefaultEffect::Allow, None, "cargo test" => ALLOWED ; "allow_allows_unmatched")]
+#[test_case(DefaultEffect::Prompt, None, "cargo test" => PROMPTS ; "prompt_is_the_default")]
+fn default_effect_decides_unmatched(
+    default: DefaultEffect,
+    allowed: Option<&str>,
+    command: &str,
+) -> &'static str {
     let mgr = mgr_with(
         PermissionsConfig {
-            default: DefaultEffect::Deny,
+            default,
+            rules: allowed.into_iter().map(allow_rule).collect(),
             ..Default::default()
         },
-        PathBuf::from("/tmp"),
+        PathBuf::from(TEST_CWD),
     );
-    assert!(matches!(
-        mgr.check(&ToolKey::native("bash"), "cargo test", None),
-        PermissionCheck::Denied
-    ));
-}
-
-#[test]
-fn default_deny_with_allow_rules() {
-    let mgr = mgr_with(
-        PermissionsConfig {
-            default: DefaultEffect::Deny,
-            rules: vec![allow_rule("cargo *")],
-            ..Default::default()
-        },
-        PathBuf::from("/tmp"),
-    );
-    assert!(matches!(
-        mgr.check(&ToolKey::native("bash"), "cargo test", None),
-        PermissionCheck::Allowed
-    ));
-    assert!(matches!(
-        mgr.check(&ToolKey::native("bash"), "rm -rf /", None),
-        PermissionCheck::Denied
-    ));
-}
-
-#[test]
-fn default_allow_allows_unmatched() {
-    let mgr = mgr_with(
-        PermissionsConfig {
-            default: DefaultEffect::Allow,
-            ..Default::default()
-        },
-        PathBuf::from("/tmp"),
-    );
-    assert!(matches!(
-        mgr.check(&ToolKey::native("bash"), "cargo test", None),
-        PermissionCheck::Allowed
-    ));
-}
-
-#[test]
-fn default_prompt_is_default_behavior() {
-    let mgr = mgr_with(PermissionsConfig::default(), PathBuf::from("/tmp"));
-    assert!(matches!(
-        mgr.check(&ToolKey::native("bash"), "cargo test", None),
-        PermissionCheck::NeedsPrompt { .. }
-    ));
+    outcome(mgr.check(&ToolKey::native("bash"), command, None))
 }
 
 #[test]
@@ -1519,44 +1441,26 @@ fn plan_mode_uses_normal_permission_defaults(
     ))
 }
 
-#[test]
-fn plan_mode_keeps_an_explicit_allow_rule_for_an_mcp_tool() {
-    let mgr = mgr_with(
-        make_config(vec![PermissionRule {
-            tool: ToolKey::parse(MCP_TOOL).expect("test tool key parses"),
-            scope: Some("*".into()),
-            effect: Effect::Allow,
-        }]),
-        PathBuf::from("/tmp"),
-    );
-    assert_eq!(
-        outcome(mgr.check(
-            &ToolKey::parse(MCP_TOOL).expect("test tool key parses"),
-            MCP_ARGS,
-            Some(Path::new(PLAN_FILE)),
-        )),
-        ALLOWED
-    );
-}
-
-#[test_case(ToolKey::Wildcard,  Effect::Allow, true  => ALLOWED ; "wildcard_allow_in_plan_mode")]
-#[test_case(mcp_server_key(),   Effect::Allow, true  => ALLOWED ; "server_allow_in_plan_mode")]
-#[test_case(mcp_server_key(),   Effect::Deny, true  => DENIED ; "server_deny_in_plan_mode")]
-#[test_case(mcp_tool_key(),   Effect::Deny, true  => DENIED ; "tool_deny_in_plan_mode")]
-#[test_case(mcp_tool_key(),     Effect::Allow, true  => ALLOWED ; "exact_tool_allow_decides_in_plan_mode")]
-#[test_case(ToolKey::Wildcard,  Effect::Deny,  true  => DENIED  ; "wildcard_deny_denies_in_plan_mode")]
-#[test_case(ToolKey::Wildcard,  Effect::Allow, false => ALLOWED ; "wildcard_allow_outside_plan_mode")]
-#[test_case(mcp_server_key(),   Effect::Allow, false => ALLOWED ; "server_allow_outside_plan_mode")]
-#[test_case(ToolKey::Wildcard,  Effect::Deny,  false => DENIED  ; "wildcard_deny_outside_plan_mode")]
+#[test_case(ToolKey::Wildcard, None,      Effect::Allow, true  => ALLOWED ; "wildcard_allow_in_plan_mode")]
+#[test_case(mcp_server_key(),  None,      Effect::Allow, true  => ALLOWED ; "server_allow_in_plan_mode")]
+#[test_case(mcp_server_key(),  None,      Effect::Deny,  true  => DENIED  ; "server_deny_in_plan_mode")]
+#[test_case(mcp_tool_key(),    None,      Effect::Deny,  true  => DENIED  ; "tool_deny_in_plan_mode")]
+#[test_case(mcp_tool_key(),    None,      Effect::Allow, true  => ALLOWED ; "exact_tool_allow_decides_in_plan_mode")]
+#[test_case(mcp_tool_key(),    Some("*"), Effect::Allow, true  => ALLOWED ; "scoped_tool_allow_decides_in_plan_mode")]
+#[test_case(ToolKey::Wildcard, None,      Effect::Deny,  true  => DENIED  ; "wildcard_deny_denies_in_plan_mode")]
+#[test_case(ToolKey::Wildcard, None,      Effect::Allow, false => ALLOWED ; "wildcard_allow_outside_plan_mode")]
+#[test_case(mcp_server_key(),  None,      Effect::Allow, false => ALLOWED ; "server_allow_outside_plan_mode")]
+#[test_case(ToolKey::Wildcard, None,      Effect::Deny,  false => DENIED  ; "wildcard_deny_outside_plan_mode")]
 fn plan_mode_uses_normal_mcp_permission_rules(
     rule_key: ToolKey,
+    scope: Option<&str>,
     effect: Effect,
     plan_mode: bool,
 ) -> &'static str {
     let mgr = mgr_with(
         make_config(vec![PermissionRule {
             tool: rule_key,
-            scope: None,
+            scope: scope.map(Into::into),
             effect,
         }]),
         PathBuf::from(TEST_CWD),

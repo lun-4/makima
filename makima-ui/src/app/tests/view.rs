@@ -1,6 +1,28 @@
 use super::*;
 use crate::BUNDLE;
+use crate::update::LatestVersion;
 use test_case::test_case;
+
+const SPLASH_LOGO: &str = "makima";
+const SPLASH_TIMELINE_STEP: Duration = Duration::from_millis(100);
+const SPLASH_TIMELINE_END: Duration = Duration::from_millis(2200);
+
+fn splash_text(app: &mut App) -> String {
+    app.main_chat()
+        .splash_frame()
+        .map(|frame| frame.rows.iter().map(|row| row.glyphs.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Renders and ticks once, waits for the splash pull that tick sent, then
+/// ticks again so the answer lands.
+fn next_splash_text(app: &mut App) -> String {
+    rendered(app);
+    let _ = app.tick();
+    app.main_chat().await_splash_reply(SETTLE_TIMEOUT);
+    let _ = app.tick();
+    splash_text(app)
+}
 
 #[test]
 fn top_bar_is_always_one_row() {
@@ -131,45 +153,30 @@ fn tick_error_expiry(age: Duration, expect_error: bool) {
 
 #[test]
 fn slow_splash_renderer_does_not_block_tick_or_input() {
-    // Wall-clock spin (os.time): bounded even under CPU starvation, unlike
-    // os.clock whose CPU-time wait stretches with load and hogs a core. The
-    // render is many times MAX_TICK, so a tick that waits on it trips loudly.
-    const RENDER_WALL_SECS: u64 = 2;
-    const MAX_TICK: Duration = Duration::from_millis(300);
-
-    let (handle, guard) =
-        makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
-    guard
-        .host()
-        .load_source(
-            "slow_splash",
-            &format!(
-                r##"
-makima.api.set_slot("splash.render", function(prev, w, h, t, fade)
-  local deadline = os.time() + {RENDER_WALL_SECS}
-  while os.time() < deadline do end
-  return {{ {{ {{ glyphs = string.rep("x", w), style = "#ffffff" }} }} }}
-end)
-"##
-            ),
-        )
-        .unwrap();
+    let (handle, probe) = makima_lua::test_support::probed_event_handle();
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle);
     rendered(&mut app);
 
-    let started = std::time::Instant::now();
     let _ = app.tick();
-    assert!(
-        started.elapsed() < MAX_TICK,
-        "tick waited for splash render"
-    );
-
-    let started = std::time::Instant::now();
     let _ = app.tick();
-    assert!(started.elapsed() < MAX_TICK, "pending splash blocked tick");
     app.update(Msg::Key(key(KeyCode::Char('x'))));
     assert_eq!(app.input_box.buffer.value(), "x");
+
+    let frame = makima_lua::SplashFrame {
+        width: 1,
+        height: 1,
+        rows: vec![makima_lua::SplashRow {
+            glyphs: SPLASH_LOGO.into(),
+            style: makima_lua::SplashStyle::Field,
+        }],
+    };
+    assert!(
+        probe.try_finish_splash_frame(Some(frame)).is_some(),
+        "the ticks above returned while their splash request was unanswered"
+    );
+    let _ = app.tick();
+    assert!(splash_text(&mut app).contains(SPLASH_LOGO));
 }
 
 #[test]
@@ -202,34 +209,16 @@ fn test_splash_lifecycle_events() {
 fn test_splash_survives_reset_to_empty_session() {
     // Regression: a reset (or a switch to an empty session) swaps in a fresh
     // chat with a fresh splash clock and `splash_shown: false`. The reported
-    // bug blanked the splash ~1s later; hold it up past the 1.6s entry fade
-    // and fail the moment a frame goes missing.
+    // bug blanked the splash ~1s later; walk the fresh clock past the 1.6s
+    // entry fade and fail the moment a frame goes missing.
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
     let mut app = build_app_with_handle(dir, None, handle.clone());
-    warm_splash_host(&handle);
-    rendered(&mut app); // assigns the splash area in view
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let _ = app.tick();
-        let Some(frame) = app.main_chat().splash_frame() else {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no splash frame pulled"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            continue;
-        };
-        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
-        if all.contains("makima") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "idle splash missed the logo"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    app.main_chat().advance_splash_past_fade();
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    while !next_splash_text(&mut app).contains(SPLASH_LOGO) {
+        assert!(Instant::now() < deadline, "idle splash missed the logo");
     }
 
     // The event loop fires these around a session switch; include them so the
@@ -251,33 +240,15 @@ fn test_splash_survives_reset_to_empty_session() {
         "SessionStatusChanged",
         serde_json::json!({ "session_id": app.session_projection().id, "status": "idle", "focused": true }),
     );
-    let reset_at = std::time::Instant::now();
-    let mut timeline = Vec::new();
-    loop {
-        rendered(&mut app);
-        let _ = app.tick();
-        let chat = app.main_chat();
-        let frame = chat.splash_frame();
-        let rows = frame.map(|f| f.rows.len()).unwrap_or(0);
-        timeline.push(format!(
-            "{:4.1}s rows={} suppressed={} shown={}",
-            reset_at.elapsed().as_secs_f32(),
-            rows,
-            chat.splash_pull_suppressed(),
-            chat.splash_shown_flag()
-        ));
-        let all: String = frame
-            .map(|f| f.rows.iter().map(|r| r.glyphs.as_str()).collect())
-            .unwrap_or_default();
+    let mut elapsed = Duration::ZERO;
+    while elapsed <= SPLASH_TIMELINE_END {
+        let text = next_splash_text(&mut app);
         assert!(
-            all.contains("makima"),
-            "splash vanished {}s after the reset to an empty session\n{timeline:?}",
-            reset_at.elapsed().as_secs_f32()
+            text.contains(SPLASH_LOGO),
+            "splash vanished {elapsed:?} after the reset to an empty session: {text:?}"
         );
-        if reset_at.elapsed() > std::time::Duration::from_millis(2200) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        app.main_chat().advance_splash(SPLASH_TIMELINE_STEP);
+        elapsed += SPLASH_TIMELINE_STEP;
     }
 }
 
@@ -285,8 +256,7 @@ fn test_splash_survives_reset_to_empty_session() {
 fn test_splash_off_settles_idle() {
     // A still splash only ever animates during its entry fade; after that the
     // cadence is IDLE and no frame is owed. Use a disconnected handle so this
-    // test is about the cadence/tick, not host behavior (and immune to the
-    // parallel version-change test that bumps the shared update global).
+    // test is about the cadence/tick, not host behavior.
     let (handle, _guard) = (makima_lua::EventHandle::disconnected_for_test(), ());
     let dir = StateDir::from_path(env::temp_dir());
     let ui = UiConfig {
@@ -312,6 +282,7 @@ fn test_splash_off_settles_idle() {
 
 #[test]
 fn test_splash_still_repulls_once_on_version_change() {
+    const NOTICE: &str = "run makima update to get v9.9.9";
     let (handle, _guard) =
         makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["splashes_default"]);
     let dir = StateDir::from_path(env::temp_dir());
@@ -323,59 +294,36 @@ fn test_splash_still_repulls_once_on_version_change() {
         dir,
         None,
         makima_commands::CommandRegistry::new(),
-        handle.clone(),
+        handle,
         ui,
     );
-    // Warm the Lua JIT so the still-splash pull and the forced repull below
-    // fit inside the pull timeout even under parallel test load.
-    warm_splash_host(&handle);
-    rendered(&mut app);
-    let _ = app.tick(); // consume SplashShown, pull the fading still frame
+    let latest = LatestVersion::isolated();
+    app.main_chat().set_latest_version(latest);
+    let _ = next_splash_text(&mut app); // consume SplashShown, pull the fading still frame
     app.main_chat().advance_splash_past_fade();
     let _ = app.tick(); // settle to IDLE, no further pulls
 
-    assert!(
-        crate::update::set_latest_for_test("9.9.9"),
-        "changed untouched by prior tests"
-    );
-    // A newer version forces a repull; a single pull can still come back
-    // `Unknown` under load (the force stays armed), so converge on the
-    // notice appearing rather than expecting the very first frame.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    latest.publish("9.9.9");
+    // A single pull can still come back `Unknown` under load (the force stays
+    // armed), so converge on the notice rather than expecting the first frame.
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
     loop {
-        let _ = app.tick();
-        let frame = app.main_chat().splash_frame();
-        let all: String = frame
-            .map(|f| f.rows.iter().map(|r| r.glyphs.as_str()).collect())
-            .unwrap_or_default();
-        if all.contains("run makima update to get v9.9.9") {
+        let text = next_splash_text(&mut app);
+        if text.contains(NOTICE) {
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "notice never reached the settled still splash: {all}"
+            Instant::now() < deadline,
+            "notice never reached the settled still splash: {text}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
-#[test]
-fn run_builtin_model_picker_opens_and_refreshes() {
+#[test_case(|app: &mut App| app.run_builtin(BuiltinAction::ModelPicker) ; "builtin_action")]
+#[test_case(|app: &mut App| app.update(Msg::Key(kb::MODEL_PICKER.to_key_event())) ; "keybinding")]
+fn model_picker_opens_and_refreshes(open: fn(&mut App) -> Vec<Action>) {
     let mut app = test_app();
-    let actions = app.run_builtin(BuiltinAction::ModelPicker);
+    let actions = open(&mut app);
     assert!(app.model_picker.is_open());
     assert!(matches!(&actions[..], [Action::RefreshModels]));
-}
-
-#[test]
-fn alt_m_opens_model_picker() {
-    let mut app = test_app();
-    let key = KeyEvent {
-        code: KeyCode::Char('m'),
-        modifiers: KeyModifiers::CONTROL,
-        kind: crossterm::event::KeyEventKind::Press,
-        state: crossterm::event::KeyEventState::NONE,
-    };
-    app.update(Msg::Key(key));
-    assert!(app.model_picker.is_open());
 }

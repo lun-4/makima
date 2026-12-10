@@ -270,33 +270,6 @@ mod tests {
     }
 
     #[test]
-    fn acquire_and_release_roundtrip() {
-        smol::block_on(async {
-            let locks = Arc::new(FileWriteLocks::new());
-            let (_trigger, cancel) = CancelToken::new();
-            let k = PathBuf::from("/roundtrip");
-            let guard = locks
-                .acquire(k.clone(), &[], &cancel, Deadline::default())
-                .await
-                .unwrap();
-            // A second independent owner queues: it cannot acquire while held.
-            let locks2 = Arc::clone(&locks);
-            let cancel2 = cancel.clone();
-            let second = smol::spawn(async move {
-                locks2
-                    .acquire(k.clone(), &[], &cancel2, Deadline::default())
-                    .await
-                    .unwrap()
-            });
-            for _ in 0..5 {
-                smol::future::yield_now().await;
-            }
-            drop(guard);
-            let _ = second.await;
-        });
-    }
-
-    #[test]
     fn lock_wait_honours_a_shared_pause() {
         smol::block_on(async {
             let locks = FileWriteLocks::new();

@@ -2,8 +2,7 @@ use crate::support::BUNDLE;
 use makima_lua::test_support::PluginHostTestExt;
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -23,9 +22,8 @@ use makima_providers::{
     UsageLimit, UsageWindow,
 };
 use serde_json::json;
+use tempfile::TempDir;
 use test_case::test_case;
-
-use super::shared_config;
 
 const PROVIDERS_FILE: &str = "providers.toml";
 const PROVIDER: &str = "fake";
@@ -115,18 +113,15 @@ const REFRESH_SOURCE: &str = r#"
     })
 "#;
 
-fn default_shared_config() -> MutexGuard<'static, ()> {
-    let serial = shared_config();
-    ProvidersConfig::default().save().unwrap();
-    serial
-}
-
-fn config_dir() -> PathBuf {
-    makima_storage::paths::config_dir().unwrap()
-}
-
 fn host() -> PluginHost {
     PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap()
+}
+
+/// A host whose `providers.toml` is {dir}'s.
+fn host_configured_in(dir: &TempDir) -> PluginHost {
+    let host = host();
+    host.set_providers_file_for_test(dir.path().join(PROVIDERS_FILE));
+    host
 }
 
 fn spec_source(id: &str, extra: &str, instance: &str) -> String {
@@ -708,8 +703,8 @@ fn optional_methods_dispatch_with_their_arguments() {
 
 #[test]
 fn provider_config_is_nonfatal_after_startup() {
-    let _serial = default_shared_config();
-    let host = host();
+    let dir = TempDir::new().unwrap();
+    let host = host_configured_in(&dir);
     host.load_source(
         PLUGIN,
         &spec_source(
@@ -719,7 +714,7 @@ fn provider_config_is_nonfatal_after_startup() {
         ),
     )
     .unwrap();
-    std::fs::write(config_dir().join(PROVIDERS_FILE), "[broken\n").unwrap();
+    std::fs::write(dir.path().join(PROVIDERS_FILE), "[broken\n").unwrap();
     let providers = registry(&host);
 
     let mut batches = Vec::new();
@@ -733,8 +728,8 @@ fn provider_config_is_nonfatal_after_startup() {
 
 #[test]
 fn prepare_and_discover_read_the_provider_config_at_call_time() {
-    let _serial = default_shared_config();
-    let host = host();
+    let dir = TempDir::new().unwrap();
+    let host = host_configured_in(&dir);
     host.load_source(PLUGIN, CONFIG_SOURCE).unwrap();
     let providers = registry(&host);
     let mut config = ProvidersConfig::default();
@@ -742,7 +737,7 @@ fn prepare_and_discover_read_the_provider_config_at_call_time() {
         PROVIDER.into(),
         ProviderDef::default().with_answers(&[("base_url".into(), CONFIGURED_URL.into())]),
     );
-    config.save().unwrap();
+    config.save_to(&dir.path().join(PROVIDERS_FILE)).unwrap();
 
     let mut batches = Vec::new();
     smol::block_on(bounded(providers.fetch_all(

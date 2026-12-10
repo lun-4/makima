@@ -15,7 +15,7 @@ pub mod test_util;
 pub mod tokens;
 pub(crate) mod types;
 
-pub use error::AgentError;
+pub use error::{AUTH_FAILED_MESSAGE, AgentError};
 pub use makima_domain::{Effort, ThinkingConfig};
 pub use model::{
     FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelTier,

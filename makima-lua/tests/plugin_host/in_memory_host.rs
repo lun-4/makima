@@ -14,6 +14,7 @@ use makima_agent::tools::test_support::stub_ctx;
 use makima_lua::test_support::{HANG_GUARD, PluginHostTestExt, poll_until};
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::{CommandArgumentContext, CommandArgumentItem, CommandArgumentLifecycle};
+use test_case::test_case;
 
 const NOTE_PATH: &str = "note.md";
 const NOTE_BODY: &str = "hello-makima";
@@ -287,6 +288,44 @@ fn splash_picker_renders_user_contribution() {
     assert!(
         selection_content(&guard).unwrap().contains("vortex"),
         "a valid contribution must not roll back"
+    );
+}
+
+/// A bundled splash that failed would roll back to the fallback, so its
+/// frame must differ from the one the fallback draws.
+#[test_case("aurora")]
+#[test_case("caustics")]
+#[test_case("kaleidoscope")]
+#[test_case("matrix")]
+#[test_case("metaballs")]
+#[test_case("voronoi")]
+fn bundled_splash_renders_its_own_frame(name: &str) {
+    let fallback = {
+        let (handle, _guard) = makima_lua::test_support::spawn_host_for_tests(
+            BUNDLE,
+            &["splashes", "splashes_default"],
+        );
+        frame_text(&handle.wait_for_splash_frame(None))
+    };
+    let fs = Arc::new(InMemoryFs::new());
+    fs.seed(
+        &selection_path(),
+        format!(r#"{{"name":"{name}"}}"#).into_bytes(),
+    );
+    let (handle, _guard) = makima_lua::test_support::spawn_host_with_fs_for_tests(
+        BUNDLE,
+        &["splashes", "splashes_default"],
+        fs,
+        None,
+    );
+
+    let frame = handle.wait_for_splash_frame(None);
+
+    assert!(!frame.rows.is_empty(), "{name} served no rows");
+    assert_ne!(
+        frame_text(&frame),
+        fallback,
+        "{name} fell back to the default splash"
     );
 }
 

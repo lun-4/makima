@@ -31,6 +31,14 @@ use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
 const OPTION_OWNER: &str = "option_invocation";
+const TOP_LEVEL_ONLY_ERR: &str = "may only be called at the top level during plugin load";
+const OLD_REFERENCE: &str = "@old:x";
+const CONTENT_REQUIRED_ERR: &str = "'content' is required";
+const CONTENT_EMPTY_ERR: &str = "'content' must not be empty";
+const UNKNOWN_PROMPT_ERR: &str = "unknown 'prompt'";
+const EMPTY_PROMPT_TABLE_ERR: &str = "no sequence entries";
+const AGGREGATE_SLOT_ERR: &str = "set_prompt is for singleton slots";
+const SLOT_UNAVAILABLE_ERR: &str = "is not available for prompt";
 const OPTION_CHECKPOINT_TIMEOUT: &str = "session option checkpoint did not complete";
 const OPTION_SET_SOURCE: &str = r#"
         local reference = assert(makima.agent.root(ctx))
@@ -1088,6 +1096,7 @@ fn contents(slots: &ResolvedSlots, prompt: PromptId, slot: Slot) -> Vec<&str> {
 
 #[test_case("/memory")]
 #[test_case("/goal")]
+#[test_case("/usage")]
 fn builtin_registers_command(command: &str) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
@@ -1144,24 +1153,6 @@ fn plugin_replacement_changes_tool_binding() {
         &unchanged.tool,
         &registry.get("glob").unwrap().tool
     ));
-}
-
-#[test]
-fn usage_builtin_registers_command() {
-    let reg = Arc::new(ToolRegistry::new());
-    let mut host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    host.load_builtins(&PluginsConfig {
-        enabled: true,
-        names: vec!["usage".into()],
-        opts: HashMap::new(),
-    })
-    .unwrap();
-    assert!(
-        command_snapshot(&host)
-            .commands()
-            .iter()
-            .any(|command| command.spec().name.as_ref() == "/usage")
-    );
 }
 
 #[test]
@@ -1754,7 +1745,10 @@ fn load_only_registration_apis_reject_runtime_calls(api: &str, spec: &str) {
         .recv()
         .unwrap();
     let error = result.unwrap_err();
-    assert!(error.contains("may only be called at the top level during plugin load"));
+    assert!(
+        error.contains(&format!("{api} {TOP_LEVEL_ONLY_ERR}")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1830,7 +1824,7 @@ fn complete_plugin_replacement_is_transactional() {
             handle.collect_completion_items(&CompletionCtx::default())[0].label,
             "old"
         );
-        assert_eq!(handle.expand_references("@old:x").unwrap(), "<old:x>");
+        assert_eq!(handle.expand_references(OLD_REFERENCE).unwrap(), "<old:x>");
         handle.fire_autocmd("TransactionProbe", serde_json::json!({}));
         wait_for_commands(&host, "old callbacks did not fire", |snapshot| {
             snapshot.commands().iter().any(|c| {
@@ -1891,8 +1885,10 @@ fn complete_plugin_replacement_is_transactional() {
                 .all(|i| i.label != "old")
         );
         assert_eq!(
-            host.event_handle().expand_references("@old:x").unwrap(),
-            "@old:x"
+            host.event_handle()
+                .expand_references(OLD_REFERENCE)
+                .unwrap(),
+            OLD_REFERENCE
         );
         assert!(
             !host
@@ -1931,7 +1927,7 @@ fn options_and_completion_replacement_is_transactional() {
             .iter()
             .any(|s| s.name == "old")
     );
-    assert!(host.event_handle().expand_references("@old:x").is_ok());
+    assert!(host.event_handle().expand_references(OLD_REFERENCE).is_ok());
     host.load_source(
         "transaction",
         r#"
@@ -1948,9 +1944,9 @@ fn options_and_completion_replacement_is_transactional() {
     );
     assert!(
         host.event_handle()
-            .expand_references("@old:x")
+            .expand_references(OLD_REFERENCE)
             .unwrap()
-            .contains("@old:x")
+            .contains(OLD_REFERENCE)
     );
 }
 
@@ -2293,24 +2289,6 @@ fn default_hint_skips_prompts_lacking_the_slot() {
     assert!(contents(&slots, PromptId::Research, Slot::Conventions).is_empty());
 }
 
-/// Targeting a prompt that does not have the slot quietly drops the hint.
-#[test]
-fn register_prompt_hint_rejects_incompatible_slot_prompt() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source(
-        "drop",
-        r#"
-            makima.api.register_prompt_hint({
-                slot = "after_instructions",
-                prompt = "research",
-                content = "never lands",
-            })
-            "#,
-    );
-    assert!(r.is_err());
-    assert!(r.unwrap_err().to_string().contains("not available"));
-}
-
 #[test]
 fn prompt_list_targets_each_listed_prompt() {
     const CONTENT: &str = "shared";
@@ -2505,31 +2483,6 @@ fn singleton_last_wins_across_plugins() {
 }
 
 #[test]
-fn content_required() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source("bad", r#"makima.api.set_prompt({ slot = "identity" })"#);
-    assert!(r.is_err());
-    assert!(r.unwrap_err().to_string().contains("'content' is required"));
-}
-
-#[test]
-fn set_prompt_sets_identity() {
-    let (_host, slots) = slots_from(
-        "setter",
-        r#"
-            makima.api.set_prompt({
-                slot = "identity",
-                content = "New identity",
-            })
-            "#,
-    );
-    assert_eq!(
-        contents(&slots, PromptId::System, Slot::Identity),
-        ["New identity"]
-    );
-}
-
-#[test]
 fn set_prompt_explicit_system_prompt() {
     let (_host, slots) = slots_from(
         "setter",
@@ -2567,16 +2520,6 @@ fn prompt_field_targets_specific_prompt() {
 }
 
 #[test]
-fn set_prompt_invalid_prompt_rejected() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source(
-        "bad",
-        r#"makima.api.set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#,
-    );
-    assert!(r.is_err());
-}
-
-#[test]
 fn set_prompt_and_register_prompt_hint_coexist() {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(
@@ -2597,47 +2540,17 @@ fn set_prompt_and_register_prompt_hint_coexist() {
     assert_eq!(contents(&slots, PromptId::System, Slot::Identity), ["SET"]);
 }
 
-#[test]
-fn set_prompt_rejects_aggregate_slot() {
+#[test_case(r#"makima.api.set_prompt({ slot = "identity" })"#, CONTENT_REQUIRED_ERR ; "content_required")]
+#[test_case(r#"makima.api.set_prompt({ slot = "identity", content = "" })"#, CONTENT_EMPTY_ERR ; "content_empty")]
+#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = "nope", content = "x" })"#, UNKNOWN_PROMPT_ERR ; "unknown_prompt")]
+#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = {}, content = "x" })"#, EMPTY_PROMPT_TABLE_ERR ; "empty_prompt_table")]
+#[test_case(r#"makima.api.set_prompt({ slot = "tool_usage", content = "nope" })"#, AGGREGATE_SLOT_ERR ; "aggregate_slot")]
+#[test_case(r#"makima.api.set_prompt({ slot = "identity", prompt = "research", content = "x" })"#, SLOT_UNAVAILABLE_ERR ; "set_prompt_incompatible_slot")]
+#[test_case(r#"makima.api.register_prompt_hint({ slot = "after_instructions", prompt = "research", content = "x" })"#, SLOT_UNAVAILABLE_ERR ; "register_prompt_hint_incompatible_slot")]
+fn invalid_prompt_registration_is_rejected(source: &str, expected: &str) {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source(
-        "bad",
-        r#"makima.api.set_prompt({ slot = "tool_usage", content = "nope" })"#,
-    );
-    assert!(r.is_err());
-}
-
-#[test]
-fn set_prompt_rejects_incompatible_slot_prompt() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source(
-        "bad",
-        r#"makima.api.set_prompt({ slot = "identity", prompt = "research", content = "x" })"#,
-    );
-    assert!(r.is_err());
-    assert!(r.unwrap_err().to_string().contains("not available"));
-}
-
-#[test]
-fn empty_prompt_table_is_rejected() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source(
-        "bad",
-        r#"makima.api.set_prompt({ slot = "identity", prompt = {}, content = "x" })"#,
-    );
-    assert!(r.is_err());
-    assert!(r.unwrap_err().to_string().contains("no sequence entries"));
-}
-
-#[test]
-fn content_must_not_be_empty() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let r = host.load_source(
-        "bad",
-        r#"makima.api.set_prompt({ slot = "identity", content = "" })"#,
-    );
-    assert!(r.is_err());
-    assert!(r.unwrap_err().to_string().contains("empty"));
+    let err = host.load_source("bad", source).unwrap_err().to_string();
+    assert!(err.contains(expected), "{err}");
 }
 
 #[test]

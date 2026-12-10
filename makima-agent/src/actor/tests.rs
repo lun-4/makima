@@ -756,6 +756,57 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
     });
 }
 
+#[test]
+fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(Default::default()).unwrap();
+        let agent = AgentId::generate();
+        let delivery = Arc::new(ChildDelivery {
+            label: None,
+            result: super::TurnResult {
+                outcome: TurnOutcome::completed(
+                    AgentId::generate(),
+                    TurnId::generate(),
+                    TokenUsage::default(),
+                    1,
+                    DoneReason::EndTurn,
+                ),
+                text: String::new(),
+                output: Vec::new(),
+                provenance: Default::default(),
+                duration_ms: 0,
+            },
+        });
+        let (start, ready) = flume::bounded(1);
+        let mut admission = manager.delivery_admission_for_test(agent, AgentId::generate());
+        admission.parent_delivery = None;
+        let (actor, task) = AgentActorHandle::spawn_managed_restored(
+            agent,
+            super::ActorRestoration {
+                input_held: false,
+                preambles: Vec::new(),
+                admitted: Vec::new(),
+                compacts: Vec::new(),
+                history: crate::HistorySnapshot::default(),
+                results: Vec::new(),
+                deliveries: vec![delivery],
+                delivery_seen: Vec::new(),
+                usage: TokenUsage::default(),
+                generation: 0,
+                measurement: None,
+            },
+            None,
+            Box::new(ScriptedBackend::new()),
+            admission,
+            super::EffectiveAgentConfig::new(policy(false), AgentMode::Build),
+            ready,
+        );
+        drop(start);
+        task.await;
+        assert_eq!(actor.lifecycle(), ActorLifecycle::Shutdown);
+    });
+}
+
 #[test_case::test_case(false, false; "success_while_open")]
 #[test_case::test_case(true, false; "failure_while_open")]
 #[test_case::test_case(false, true; "success_during_shutdown")]

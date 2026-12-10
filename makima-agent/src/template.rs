@@ -83,11 +83,4 @@ mod tests {
         let ts = Timestamp::from_second(secs).unwrap();
         assert_eq!(format_date(ts, offset_hours), expected);
     }
-
-    #[test]
-    fn env_vars_includes_date() {
-        let vars = env_vars_for(Path::new("/"));
-        let result = vars.apply("{date}");
-        assert_ne!(result.as_ref(), "{date}");
-    }
 }

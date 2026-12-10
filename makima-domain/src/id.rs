@@ -255,13 +255,6 @@ mod tests {
     const SAMPLE_MILLIS: u64 = 0x0196_5087_4c71;
     const V4_HEX: &str = "01965087-4c71-4f00-8000-000000000000";
 
-    #[test]
-    fn generate_is_v7() {
-        let id = MakimaId::generate();
-        let uuid = Uuid::from_bytes(id.0);
-        assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
-    }
-
     #[test_case(SAMPLE_HEX => Some(Duration::from_millis(SAMPLE_MILLIS)) ; "v7")]
     #[test_case(V4_HEX => None ; "v4")]
     fn created_at_reads_the_v7_timestamp(hex: &str) -> Option<Duration> {
@@ -276,6 +269,7 @@ mod tests {
         let s = id.to_string();
         assert!((21..=22).contains(&s.len()));
         assert_eq!(s.parse::<MakimaId>().unwrap(), id);
+        assert!(id.created_at().is_some());
     }
 
     #[test_case("00000000-0000-7000-8000-000000000000")]

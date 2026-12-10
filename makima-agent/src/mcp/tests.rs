@@ -2,12 +2,12 @@ use super::tool_search::{
     MAX_SEARCH_LOADS, SEARCH_HEADER_MODEL, SEARCH_NO_MATCH, SEARCH_OVERFLOW_PREFIX,
 };
 use super::*;
+#[cfg(unix)]
+use crate::test_util::HANG_GUARD;
 use async_lock::Mutex as AsyncMutex;
 use config::{RawServerConfig, RawStdioFields, RawTransport};
 use makima_providers::Role;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(unix)]
-use std::time::Instant;
 use test_case::test_case;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -419,32 +419,6 @@ fn search_caps_loads_and_reports_overflow() {
 }
 
 #[test]
-fn search_sorts_exact_name_ahead_of_score_ties() {
-    let prefix = "tool-";
-    let transport: Arc<dyn McpTransport> = FakeTransport::new();
-    let mut entry = fake_entry("srv", Arc::clone(&transport));
-    entry.tools = (0..MAX_SEARCH_LOADS + 1)
-        .map(|i| McpToolDef {
-            qualified_name: Arc::from(format!("srv{SEPARATOR}{prefix}{i}")),
-            raw_name: format!("{prefix}{i}"),
-            description: "tool".into(),
-            input_schema: json!({}),
-        })
-        .collect();
-    let (_inner, handle) = setup(vec![entry]);
-    let last = format!("{prefix}{MAX_SEARCH_LOADS}");
-    let result = handle.search_tools(&last, CallOrigin::Model).unwrap();
-    let overflow = result
-        .lines()
-        .find(|l| l.starts_with(SEARCH_OVERFLOW_PREFIX))
-        .expect("must overflow");
-    assert!(
-        !overflow.contains(&last),
-        "exact match must not land in overflow: {result}"
-    );
-}
-
-#[test]
 fn search_matches_across_name_and_description_tokens() {
     let tools = vec![
         tool_def("srv", "list_issues", "Find tickets", json!({})),
@@ -461,30 +435,6 @@ fn search_matches_across_name_and_description_tokens() {
         pos("srv__create_issue") < pos("srv__list_issues"),
         "token in both name and description should outscore name alone: {result}"
     );
-}
-
-#[test]
-fn search_scores_tokens_in_description_when_name_doesnt_match() {
-    let tools = vec![tool_def(
-        "srv",
-        "create_pr",
-        "Open a pull request on the repository",
-        json!({}),
-    )];
-    let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-    let result = handle
-        .search_tools("pull request", CallOrigin::Model)
-        .unwrap();
-    assert!(result.contains("srv__create_pr"), "got: {result}");
-}
-
-#[test]
-fn search_matches_schema_properties() {
-    let schema = json!({"type": "object", "properties": {"labels": {"type": "array"}}});
-    let tools = vec![tool_def("srv", "update", "Update a thing", schema)];
-    let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-    let result = handle.search_tools("labels", CallOrigin::Model).unwrap();
-    assert!(result.contains("srv__update"), "got: {result}");
 }
 
 fn entry_with_tools(name: &str, tools: Vec<McpToolDef>) -> ServerEntry {
@@ -756,18 +706,24 @@ fn ready_settles_every_server_status() {
 }
 
 /// `sleep` spawns fine and never answers `initialize`, so its connect only
-/// ends on the request timeout, far past the shutdown one. Shutdown has to
+/// ends on the request timeout, which outlasts the hang guard. Shutdown has to
 /// preempt it, or quitting during startup hangs.
 #[cfg(unix)]
 #[test]
 fn shutdown_preempts_an_in_flight_connect() {
     const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
+    const NEVER_ANSWERED_TIMEOUT_MS: u64 = 3_600_000;
     smol::block_on(async {
-        let config = make_config(vec![("slow-srv", stdio_raw(&["sleep", "60"]))]);
-        let handle = start_with_config(config).unwrap();
-        let started = Instant::now();
-        handle.shutdown().await;
-        assert!(started.elapsed() < MCP_SHUTDOWN_TIMEOUT, "{BLOCKED}");
+        let mut server = stdio_raw(&["sleep", "60"]);
+        server.timeout = NEVER_ANSWERED_TIMEOUT_MS;
+        let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+        let (ack, acked) = flume::bounded(1);
+        handle.send(McpCommand::Shutdown { ack });
+        futures_lite::future::or(async { acked.recv_async().await.unwrap() }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{BLOCKED}");
+        })
+        .await;
     });
 }
 

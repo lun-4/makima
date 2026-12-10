@@ -5,6 +5,7 @@ use crate::actor::{ActorCheckpoint, CompactionStatus};
 use crate::actor::{ActorEvent, ConfigChange, ConfigPatch};
 use crate::agent::compaction::test_support::{SCRIPTED_CHECKPOINT, Script, ScriptedStrategy};
 use crate::agent::compaction::{CompactionError, SETTLEMENT_UNSAVED_ERROR};
+use crate::agent::test_support::{Captured, MockProvider};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -34,11 +35,11 @@ use makima_storage::session_state::{
 };
 use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
 use makima_storage::test_util::test_record;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Barrier, LazyLock, Mutex};
+use std::sync::{Barrier, LazyLock};
 use std::thread;
 use test_case::test_case;
 
@@ -73,7 +74,6 @@ const TERMINAL_SETTLEMENT: &str = "graph settled after shutdown";
 const TERMINAL_HANDLE_CANCEL: &str = "headless lifetime cancelled";
 const TERMINAL_COORDINATOR_CLOSE: &str = "terminal coordinator closed";
 type Checkpoint = Arc<dyn CheckpointWriter<crate::session::coordinator::SessionCheckpoint>>;
-type RecordedRequest = (&'static str, String, String, bool, Vec<String>);
 
 #[derive(Clone, Copy)]
 enum ProviderExit {
@@ -85,6 +85,10 @@ struct GatedHeadlessProvider {
     entered: flume::Sender<()>,
     release: Receiver<()>,
     exit: ProviderExit,
+}
+
+fn oversized_response() -> StreamResponse {
+    response(&SAVED_OUTPUT.repeat(MAX_INLINE_TURN_RESULT_BYTES / SAVED_OUTPUT.len() + 1))
 }
 
 fn response(text: &str) -> StreamResponse {
@@ -132,65 +136,6 @@ impl Provider for GatedHeadlessProvider {
     }
 }
 
-struct OversizedPrintProvider;
-
-impl Provider for OversizedPrintProvider {
-    fn stream_message<'a>(
-        &'a self,
-        _: &'a Model,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a Value,
-        _: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _: &'a Invocation,
-        _: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
-        Box::pin(async {
-            Ok(response(&SAVED_OUTPUT.repeat(
-                MAX_INLINE_TURN_RESULT_BYTES / SAVED_OUTPUT.len() + 1,
-            )))
-        })
-    }
-}
-
-struct FullRequest {
-    model: String,
-    system: String,
-    tools: Value,
-    messages: Vec<Message>,
-    options: RequestOptions,
-}
-
-struct FullRecordingProvider {
-    requests: flume::Sender<FullRequest>,
-}
-
-impl Provider for FullRecordingProvider {
-    fn stream_message<'a>(
-        &'a self,
-        model: &'a Model,
-        messages: &'a [Message],
-        system: &'a str,
-        tools: &'a Value,
-        _: &'a flume::Sender<makima_providers::ProviderEvent>,
-        options: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _invocation: &'a Invocation,
-        _delivery: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
-        let _ = self.requests.send(FullRequest {
-            model: model.spec(),
-            system: system.into(),
-            tools: tools.clone(),
-            messages: messages.to_vec(),
-            options,
-        });
-        Box::pin(async { Ok(response(FIRST)) })
-    }
-}
-
 struct SideQuestionProbe(&'static str);
 
 impl crate::tools::Tool for SideQuestionProbe {
@@ -211,37 +156,6 @@ impl crate::tools::Tool for SideQuestionProbe {
         _: &Value,
     ) -> Result<Box<dyn crate::tools::ToolInvocation>, crate::tools::ParseError> {
         unreachable!("a side question never executes tools")
-    }
-}
-
-struct RecordingProvider {
-    name: &'static str,
-    requests: flume::Sender<RecordedRequest>,
-}
-
-impl Provider for RecordingProvider {
-    fn stream_message<'a>(
-        &'a self,
-        model: &'a Model,
-        _: &'a [Message],
-        system: &'a str,
-        tools: &'a Value,
-        _: &'a flume::Sender<makima_providers::ProviderEvent>,
-        options: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _invocation: &'a Invocation,
-        _delivery: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
-        Box::pin(async move {
-            let _ = self.requests.send((
-                self.name,
-                model.spec(),
-                system.into(),
-                options.fast,
-                extract_tool_names(tools),
-            ));
-            Ok(response(self.name))
-        })
     }
 }
 
@@ -317,7 +231,7 @@ fn isolated_controls_use_recorded_context_until_explicit_reload() {
             ))
             .await
             .unwrap();
-            let (_, _, system, _, _) = bounded(requests.recv_async()).await.unwrap();
+            let system = bounded(requests.recv_async()).await.unwrap().system;
             let (expected_instructions, rejected_instructions, expected_slot, rejected_slot) =
                 if reloaded {
                     (
@@ -381,7 +295,7 @@ fn isolated_control_initializes_nonpersistent_context_without_coordinator() {
         ))
         .await
         .unwrap();
-        let (_, _, system, _, _) = bounded(requests.recv_async()).await.unwrap();
+        let system = bounded(requests.recv_async()).await.unwrap().system;
         assert!(system.contains(INSTRUCTIONS));
         assert!(actor.latest_ticket().is_none());
         assert!(actor.committed_history().is_empty());
@@ -450,8 +364,9 @@ fn side_question_follows_the_agent_request(tools_changed: bool) {
     const SECOND_PROBE: &str = "side_probe_second";
     const QUESTION: &str = "side question";
     smol::block_on(async {
-        let (requests, received) = flume::unbounded();
-        let provider: Arc<dyn Provider> = Arc::new(FullRecordingProvider { requests });
+        let recorder = MockProvider::repeating(|| response(FIRST));
+        let received = recorder.requests.clone();
+        let provider: Arc<dyn Provider> = recorder;
         let registry = scripted_registry();
         let source = || crate::tools::ToolSource::Lua {
             plugin: Arc::from("side-question"),
@@ -667,15 +582,10 @@ async fn bounded_terminal<F: Future>(
     .await
 }
 
-fn recording() -> (Arc<dyn Provider>, Receiver<RecordedRequest>) {
-    let (requests, received) = flume::unbounded();
-    (
-        Arc::new(RecordingProvider {
-            name: FIRST,
-            requests,
-        }),
-        received,
-    )
+fn recording() -> (Arc<dyn Provider>, Receiver<Captured>) {
+    let provider = MockProvider::repeating(|| response(FIRST));
+    let requests = provider.requests.clone();
+    (provider, requests)
 }
 
 fn tui_backend(
@@ -685,7 +595,7 @@ fn tui_backend(
     HeadlessBackend,
     EffectiveAgentConfig,
     Receiver<Envelope>,
-    Receiver<RecordedRequest>,
+    Receiver<Captured>,
 ) {
     let cwd = PathBuf::from(ADMITTED_CWD);
     let (provider, requests) = recording();
@@ -1009,7 +919,7 @@ fn admitted_prompt_inputs_survive_cwd_change() {
             .await,
             BackendResult::EnteredRun(TurnOutcome::Completed { .. })
         ));
-        let (_, _, system, _, _) = requests.try_recv().unwrap();
+        let system = requests.try_recv().unwrap().system;
         for expected in [ADMITTED_CWD, ADMITTED_INSTRUCTIONS, ADMITTED_IDENTITY] {
             assert!(system.contains(expected));
         }
@@ -1054,7 +964,7 @@ fn session_mcp_lifecycle(shared: bool) {
             bounded(ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        let (_, _, _, _, tools) = requests.try_recv().unwrap();
+        let tools = extract_tool_names(&requests.try_recv().unwrap().tools);
         assert_eq!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), shared);
         let InteractiveHandle { input_tx, task, .. } = handle;
         drop(input_tx);
@@ -1698,8 +1608,7 @@ fn recovered_startup_preserves_identity_and_resumes_work(continue_turns: bool) {
         let result = root.turn_ticket(turn).unwrap().wait_result().await;
         if continue_turns {
             assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
-            let request = requests.try_recv().unwrap();
-            assert_eq!(request.0, FIRST);
+            requests.try_recv().unwrap();
             assert_eq!(result.text, FIRST);
             let history = handle.manager.journal().snapshot().histories[&root_id].clone();
             assert_eq!(
@@ -1738,7 +1647,7 @@ fn oversized_results_survive_headless_restart_and_wake() {
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
         let session_id = session.id;
-        let provider: Arc<dyn Provider> = Arc::new(OversizedPrintProvider);
+        let provider: Arc<dyn Provider> = MockProvider::repeating(oversized_response);
         let coordinator = coordinator(session_id, checkpoint());
         let binding = coordinator_binding(coordinator.clone(), Arc::clone(&provider));
         let journal = Arc::new(SessionJournal::default());
@@ -1911,7 +1820,7 @@ fn nonpersistent_print_preserves_oversized_result_without_durable_conversion(off
         let state = tempfile::tempdir().unwrap();
         let session_id = MakimaId::generate();
         let coordinator = coordinator(session_id, checkpoint());
-        let provider: Arc<dyn Provider> = Arc::new(OversizedPrintProvider);
+        let provider: Arc<dyn Provider> = MockProvider::repeating(oversized_response);
         let binding = coordinator_binding(coordinator.clone(), Arc::clone(&provider));
         let mut params = interactive_params(session_id, Vec::new());
         params.answers = false;
@@ -2687,12 +2596,9 @@ fn headless_queued_settings_survive_config_change() {
     const SECOND_SYSTEM: &str =
         "admitted system\n\n# Model identity\n- Model: claude-opus-4-8\n- Provider: anthropic";
     smol::block_on(async {
-        let (requests, received) = flume::unbounded();
-        let first: Arc<dyn Provider> = Arc::new(RecordingProvider {
-            name: FIRST,
-            requests: requests.clone(),
-        });
-        let (handle, coordinator) = fixture(Vec::new(), checkpoint(), first);
+        let first_provider = MockProvider::repeating(|| response(FIRST));
+        let second_provider = MockProvider::repeating(|| response(SECOND));
+        let (handle, coordinator) = fixture(Vec::new(), checkpoint(), first_provider.clone());
         let root = handle.initialized_root().await.unwrap();
         let actor = root.actor().unwrap();
         let first = handle.input_tx.admit(first_input()).await.unwrap();
@@ -2700,10 +2606,7 @@ fn headless_queued_settings_survive_config_change() {
         update
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                 model: Some(PreparedProvider {
-                    provider: Arc::new(RecordingProvider {
-                        name: SECOND,
-                        requests,
-                    }),
+                    provider: second_provider.clone(),
                     model: Model::from_spec("anthropic/claude-opus-4-8").unwrap(),
                 }),
                 fast: Some(true),
@@ -2715,22 +2618,24 @@ fn headless_queued_settings_survive_config_change() {
         let second = handle.input_tx.admit(first_input()).await.unwrap();
         bounded(first.wait()).await;
         bounded(second.wait()).await;
-        let before = bounded(received.recv_async()).await.unwrap();
-        let after = bounded(received.recv_async()).await.unwrap();
+        let before = bounded(first_provider.requests.recv_async()).await.unwrap();
+        let after = bounded(second_provider.requests.recv_async())
+            .await
+            .unwrap();
         assert_eq!(
-            (before.0, before.1, before.2, before.3),
-            (FIRST, TEST_MODEL.to_owned(), FIRST_SYSTEM.into(), false)
+            (before.model, before.system, before.options.fast),
+            (TEST_MODEL.to_owned(), FIRST_SYSTEM.into(), false)
         );
         assert_eq!(
-            (after.0, after.1, after.2, after.3),
+            (after.model, after.system, after.options.fast),
             (
-                SECOND,
                 "anthropic/claude-opus-4-8".into(),
                 SECOND_SYSTEM.into(),
                 true
             )
         );
-        assert!(received.is_empty());
+        assert!(first_provider.requests.is_empty());
+        assert!(second_provider.requests.is_empty());
         handle.task.cancel().await;
         coordinator.close().await.unwrap();
     });
@@ -3073,37 +2978,13 @@ fn manual_compaction_taken_over_by_a_turn_reports_started() {
 }
 
 /// Records the messages of each request and answers with text.
-struct MessageRecorder(flume::Sender<Vec<Message>>);
-
-impl Provider for MessageRecorder {
-    fn stream_message<'a>(
-        &'a self,
-        _: &'a Model,
-        messages: &'a [Message],
-        _: &'a str,
-        _: &'a Value,
-        _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _: &'a Invocation,
-        _: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
-        let _ = self.0.send(messages.to_vec());
-        Box::pin(async { Ok(response(SAVED_OUTPUT)) })
-    }
-}
-
 /// Opens {session} from its saved file under {storage} with {registry}
 /// and a provider that records each request.
 async fn reopen(
     storage: &StateDir,
     session: Session<Message, makima_providers::TokenUsage, ToolOutput>,
     registry: Arc<ToolRegistry>,
-) -> (
-    InteractiveHandle,
-    Arc<SessionJournal>,
-    Receiver<Vec<Message>>,
-) {
+) -> (InteractiveHandle, Arc<SessionJournal>, Receiver<Captured>) {
     let session_id = session.id;
     let root_id = session.root_agent_id().unwrap();
     let writer =
@@ -3128,8 +3009,9 @@ async fn reopen(
     params.root_id = Some(root_id);
     params.journal = Some(Arc::clone(&journal));
     params.registry = registry;
-    let (sent, requests) = flume::unbounded();
-    let provider: Arc<dyn Provider> = Arc::new(MessageRecorder(sent));
+    let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+    let requests = recorder.requests.clone();
+    let provider: Arc<dyn Provider> = recorder;
     let handle = spawn_interactive_with_binding(
         params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
@@ -3241,7 +3123,7 @@ fn cancelled_pre_turn_compaction_keeps_the_prompt(turn_scoped: bool) {
             bounded(next.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        let request = requests.try_recv().unwrap();
+        let request = requests.try_recv().unwrap().messages;
         assert_eq!(prompts(&request, PROMPT), 1);
         assert_eq!(prompts(&request, FOLLOW_UP), 1);
         assert_eq!(prompts(&request, NEXT_PROMPT), 1);
@@ -3334,27 +3216,6 @@ impl crate::tools::Tool for AttachingProbe {
     }
 }
 
-/// Answers each request with the next scripted reply, then with text.
-struct QueueProvider(Mutex<VecDeque<StreamResponse>>);
-
-impl Provider for QueueProvider {
-    fn stream_message<'a>(
-        &'a self,
-        _: &'a Model,
-        _: &'a [Message],
-        _: &'a str,
-        _: &'a Value,
-        _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
-        _: Option<&'a SessionRef>,
-        _: &'a Invocation,
-        _: RequestDelivery,
-    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
-        let next = self.0.lock().unwrap().pop_front();
-        Box::pin(async move { Ok(next.unwrap_or_else(|| response(SAVED_OUTPUT))) })
-    }
-}
-
 /// A tool the round attaches counts toward the size the post-tool check
 /// compares with the threshold, so the compaction runs before the next
 /// request instead of sending it over the threshold.
@@ -3374,10 +3235,8 @@ fn tool_attached_during_round_counts_toward_post_tool_compaction() {
             usage: TokenUsage::default(),
             stop_reason: Some(StopReason::ToolUse),
         };
-        let provider: Arc<dyn Provider> = Arc::new(QueueProvider(Mutex::new(VecDeque::from([
-            response(FIRST),
-            calling,
-        ]))));
+        let provider: Arc<dyn Provider> =
+            MockProvider::replying_then(vec![response(FIRST), calling], || response(SAVED_OUTPUT));
         let mut params = interactive_params(MakimaId::generate(), Vec::new());
         params.session_id = None;
         params.profile.tool_attachments = true;

@@ -1,5 +1,6 @@
 use std::io;
 use std::iter;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -12,6 +13,7 @@ use ratatui::widgets::Wrap;
 use smol::Task;
 
 use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
+use makima_config::providers::file_path;
 use makima_domain::ModelPolicy;
 use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
@@ -113,6 +115,7 @@ pub struct LoginPicker {
     providers: Arc<ProviderRegistry>,
     storage: StateDir,
     model_policy: Arc<ModelPolicy>,
+    providers_file: PathBuf,
     login: Option<LoginTask>,
     /// Notices from the provider's login, shown until the picker closes.
     notes: Vec<String>,
@@ -143,6 +146,7 @@ impl LoginPicker {
             providers,
             storage,
             model_policy,
+            providers_file: file_path(),
             login: None,
             notes: Vec::new(),
             browser: Box::new(open_in_browser),
@@ -157,10 +161,19 @@ impl LoginPicker {
         let providers = Arc::clone(&self.providers);
         let storage = self.storage.clone();
         let model_policy = Arc::clone(&self.model_policy);
+        let providers_file = self.providers_file.clone();
         let request = LoginRequest { provider: None };
         let task = smol::spawn(async move {
             let ui = Arc::new(TuiInteraction(events_tx.clone()));
-            let outcome = drive_login(&providers, ui, &storage, &model_policy, request).await;
+            let outcome = drive_login(
+                &providers,
+                ui,
+                &storage,
+                &providers_file,
+                &model_policy,
+                request,
+            )
+            .await;
             let _ = events_tx.send(LoginEvent::Finished(outcome));
         });
         self.login = Some(LoginTask {
@@ -481,6 +494,7 @@ mod tests {
 
     use crossterm::event::KeyModifiers;
     use makima_agent::tools::ToolRegistry;
+    use makima_config::locations::PROVIDERS_FILE;
     use makima_config::providers::ProvidersConfig;
     use makima_lua::PluginHost;
     use makima_lua::test_support::InMemoryFs;
@@ -553,6 +567,7 @@ mod tests {
         fn new() -> Self {
             let state = TempDir::new().unwrap();
             makima_storage::paths::init_shared_for_test();
+            let providers_file = state.path().join(PROVIDERS_FILE);
             let host = PluginHost::with_session_provider_preparer(
                 BUNDLE,
                 Arc::new(ToolRegistry::new()),
@@ -564,6 +579,7 @@ mod tests {
                 HostUi::Frontend,
             )
             .unwrap();
+            host.set_providers_file_for_test(providers_file.clone());
             host.load_source("fake_plugin", SOURCE).unwrap();
             let registry = host
                 .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
@@ -576,6 +592,7 @@ mod tests {
                         let _ = opened_tx.send(url.to_owned());
                         Ok(())
                     }),
+                    providers_file,
                     ..LoginPicker::new(registry, storage.clone(), Arc::new(ModelPolicy::default()))
                 },
                 _host: host,
@@ -697,7 +714,7 @@ mod tests {
             load_credentials(&fixture.storage, PROVIDER),
             Some(json!({ "api_key": KEY, "host": ANSWERED_URL }))
         );
-        let section = ProvidersConfig::try_load().unwrap();
+        let section = ProvidersConfig::try_load_from(&fixture.picker.providers_file).unwrap();
         assert_eq!(
             section.get(PROVIDER).unwrap().0["base_url"].as_str(),
             Some(ANSWERED_URL)

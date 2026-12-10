@@ -515,105 +515,49 @@ mod tests {
         lua
     }
 
-    #[test]
-    fn parse_line_plain_string() {
+    fn eval(lua: &mlua::Lua, source: &str) -> LuaValue {
+        lua.load(format!("return {source}")).eval().unwrap()
+    }
+
+    #[test_case(r#""hello world""#, vec![("hello world", SpanStyle::Default)] ; "plain_string")]
+    #[test_case(r#"{ { "fn ", "keyword" }, { "main()" } }"#, vec![("fn ", SpanStyle::Named("keyword".into())), ("main()", SpanStyle::Default)] ; "styled_spans")]
+    #[test_case("{}", vec![] ; "empty_table")]
+    fn parse_line_cases(source: &str, expected: Vec<(&str, SpanStyle)>) {
         let lua = test_lua();
-        let val = lua.create_string("hello world").unwrap();
-        let line = parse_line(&LuaValue::String(val)).unwrap();
-        assert_eq!(line.spans.len(), 1);
-        assert_eq!(line.spans[0].text, "hello world");
-        assert_eq!(line.spans[0].style, SpanStyle::Default);
+        let line = parse_line(&eval(&lua, source)).unwrap();
+        let spans: Vec<(&str, SpanStyle)> = line
+            .spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style.clone()))
+            .collect();
+        assert_eq!(spans, expected);
     }
 
-    #[test]
-    fn parse_line_rejects_non_string_non_table() {
-        assert!(parse_line(&LuaValue::Integer(42)).is_err());
-    }
-
-    #[test]
-    fn parse_line_styled_spans() {
+    #[test_case("42" ; "line_from_number")]
+    #[test_case("{ true }" ; "span_from_boolean")]
+    #[test_case("{ { 42 } }" ; "span_with_number_text")]
+    fn parse_line_rejects(source: &str) {
         let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        let span1 = lua.create_table().unwrap();
-        span1.raw_set(1, "fn ").unwrap();
-        span1.raw_set(2, "keyword").unwrap();
-        let span2 = lua.create_table().unwrap();
-        span2.raw_set(1, "main()").unwrap();
-        t.raw_set(1, span1).unwrap();
-        t.raw_set(2, span2).unwrap();
-
-        let line = parse_line(&LuaValue::Table(t)).unwrap();
-        assert_eq!(line.spans.len(), 2);
-        assert_eq!(line.spans[0].text, "fn ");
-        assert_eq!(line.spans[0].style, SpanStyle::Named("keyword".into()));
-        assert_eq!(line.spans[1].text, "main()");
-        assert_eq!(line.spans[1].style, SpanStyle::Default);
+        assert!(parse_line(&eval(&lua, source)).is_err());
     }
 
-    #[test]
-    fn parse_line_empty_table_produces_empty_spans() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        let line = parse_line(&LuaValue::Table(t)).unwrap();
-        assert!(line.spans.is_empty());
-    }
-
-    #[test]
-    fn parse_span_rejects_non_table() {
-        assert!(parse_span(&LuaValue::Boolean(true)).is_err());
-    }
-
-    #[test]
-    fn parse_span_rejects_non_string_text() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        t.raw_set(1, 42).unwrap();
-        assert!(parse_span(&LuaValue::Table(t)).is_err());
-    }
-
-    #[test]
-    fn parse_style_inline_table() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        t.raw_set("fg", "#ff8000").unwrap();
-        t.raw_set("bold", true).unwrap();
-        t.raw_set("dim", true).unwrap();
-        let style = parse_style(&LuaValue::Table(t)).unwrap();
-        match style {
-            SpanStyle::Inline(ref i) => {
-                assert_eq!(i.fg, Some((255, 128, 0)));
-                assert!(i.bold);
-                assert!(i.dim);
-                assert!(!i.italic);
-                assert!(i.bg.is_none());
-            }
-            _ => panic!("expected inline style"),
+    fn bold_dim_style(fg: Option<(u8, u8, u8)>) -> InlineStyle {
+        InlineStyle {
+            fg,
+            bold: true,
+            dim: true,
+            ..InlineStyle::default()
         }
     }
 
-    #[test]
-    fn parse_style_invalid_hex_color_treated_as_none() {
+    #[test_case(r##"{ fg = "#ff8000", bold = true, dim = true }"##, Some(bold_dim_style(Some((255, 128, 0)))) ; "inline_table")]
+    #[test_case(r#"{ fg = "not_a_color" }"#, Some(InlineStyle::default()) ; "invalid_hex_color_is_dropped")]
+    #[test_case("{}", Some(InlineStyle::default()) ; "empty_table")]
+    #[test_case("99", None ; "integer_is_rejected")]
+    fn parse_style_cases(source: &str, expected: Option<InlineStyle>) {
         let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        t.raw_set("fg", "not_a_color").unwrap();
-        let style = parse_style(&LuaValue::Table(t)).unwrap();
-        match style {
-            SpanStyle::Inline(ref i) => assert!(i.fg.is_none()),
-            _ => panic!("expected inline style"),
-        }
-    }
-
-    #[test]
-    fn parse_style_rejects_integer() {
-        assert!(parse_style(&LuaValue::Integer(99)).is_err());
-    }
-
-    #[test]
-    fn parse_style_empty_table_produces_default_inline() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        let style = parse_style(&LuaValue::Table(t)).unwrap();
-        assert_eq!(style, SpanStyle::Inline(InlineStyle::default()));
+        let style = parse_style(&eval(&lua, source)).ok();
+        assert_eq!(style, expected.map(SpanStyle::Inline));
     }
 
     #[test]

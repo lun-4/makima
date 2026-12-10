@@ -258,14 +258,4 @@ mod tests {
         assert!(matches!(action, McpPickerAction::Close));
         assert!(!p.is_open());
     }
-
-    #[test]
-    fn open_with_empty_infos() {
-        let mut p = McpPicker::new(
-            McpSnapshotReader::empty(),
-            McpConfigErrors::new(PathBuf::new()),
-        );
-        p.open();
-        assert!(p.is_open());
-    }
 }

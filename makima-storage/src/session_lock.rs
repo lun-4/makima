@@ -488,6 +488,8 @@ pub fn open_elsewhere(dir: &Path, id: &MakimaId) -> bool {
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::tempdir;
     use test_case::test_case;
 
@@ -844,6 +846,8 @@ mod tests {
         );
     }
 
+    /// The holder raises `unlocked` before it unlocks, so the waiter can only
+    /// see it raised if it waited for the unlock.
     #[test]
     fn owned_publication_waits_for_heartbeat_lock() {
         let dir = tempdir().unwrap();
@@ -853,25 +857,20 @@ mod tests {
         let guard = lease.publication_guard();
         let lock = File::options().read(true).write(true).open(&path).unwrap();
         lock.lock_exclusive().unwrap();
-        let release = std::sync::mpsc::channel();
+        let (entered_tx, entered) = mpsc::channel();
         on_checkpoint(&path, Checkpoint::PublishBeforeLock, move || {
-            release.0.send(()).unwrap();
+            entered_tx.send(()).unwrap();
             Ok(())
         });
-        let (published_tx, published_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            published_tx.send(guard.publish(|| "published")).unwrap();
-        });
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&unlocked);
+        let publisher = std::thread::spawn(move || guard.publish(|| seen.load(Ordering::SeqCst)));
 
-        release.1.recv().unwrap();
-        assert!(
-            published_rx
-                .recv_timeout(std::time::Duration::from_millis(100))
-                .is_err()
-        );
+        entered.recv().unwrap();
+        unlocked.store(true, Ordering::SeqCst);
         lock.unlock().unwrap();
 
-        assert_eq!(published_rx.recv().unwrap().unwrap(), Some("published"));
+        assert_eq!(publisher.join().unwrap().unwrap(), Some(true));
         lease.release().unwrap();
     }
 
@@ -880,18 +879,29 @@ mod tests {
         let dir = tempdir().unwrap();
         let id = MakimaId::generate();
         let path = lock_path(dir.path(), &id);
-        let lease = claim(dir.path(), &id).unwrap().unwrap();
+        let mut lease = claim(dir.path(), &id).unwrap().unwrap();
         let publication = File::options().read(true).write(true).open(&path).unwrap();
         publication.lock_exclusive().unwrap();
-        let (released_tx, released_rx) = mpsc::channel();
-        std::thread::spawn(move || released_tx.send(lease.release()).unwrap());
-        assert!(
-            released_rx
-                .recv_timeout(std::time::Duration::from_millis(100))
-                .is_err()
-        );
+        let (started_tx, started) = mpsc::channel();
+        lease.on_release(move || started_tx.send(()).unwrap());
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&unlocked);
+        let (observed_tx, observed) = mpsc::channel();
+        on_checkpoint(&path, Checkpoint::ReleaseBeforeWrite, move || {
+            observed_tx.send(seen.load(Ordering::SeqCst)).unwrap();
+            Ok(())
+        });
+        let releaser = std::thread::spawn(move || lease.release());
+
+        started.recv().unwrap();
+        unlocked.store(true, Ordering::SeqCst);
         publication.unlock().unwrap();
-        released_rx.recv().unwrap().unwrap();
+
+        releaser.join().unwrap().unwrap();
+        assert!(
+            observed.recv().unwrap(),
+            "release wrote before the publication ended"
+        );
         assert!(claim(dir.path(), &id).unwrap().is_some());
     }
 

@@ -399,20 +399,12 @@ mod tests {
         assert_eq!(lock.get(), Some(&test_paths(first)));
     }
 
-    #[test]
-    fn normalize_path_resolves_parent() {
+    #[test_case(&["a", "b", "..", "c"], &["a", "c"] ; "resolves_parent")]
+    #[test_case(&["a", ".", "b"], &["a", "b"] ; "resolves_dot")]
+    fn normalize_path_resolves_relative_components(input: &[&str], expected: &[&str]) {
         let cwd = std::env::current_dir().unwrap();
-        let input = cwd.join("a").join("b").join("..").join("c");
-        let expected = cwd.join("a").join("c");
-        assert_eq!(normalize_path(&input), expected);
-    }
-
-    #[test]
-    fn normalize_path_resolves_dot() {
-        let cwd = std::env::current_dir().unwrap();
-        let input = cwd.join("a").join(".").join("b");
-        let expected = cwd.join("a").join("b");
-        assert_eq!(normalize_path(&input), expected);
+        let join = |parts: &[&str]| parts.iter().fold(cwd.clone(), |path, part| path.join(part));
+        assert_eq!(normalize_path(&join(input)), join(expected));
     }
 
     #[test]

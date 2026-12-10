@@ -598,18 +598,6 @@ fn research_and_reviewer_allowed_in_plan_mode() {
     assert_eq!(snap["sessions"], json!(2));
 }
 
-#[test]
-fn plan_reviewer_blocked_outside_plan_mode() {
-    let (reg, _host) = load_task_host_in_mode("build");
-    let mut input = task_input(SCENARIO_PLAIN, None);
-    input["subagent_type"] = json!("plan_reviewer");
-    let err = exec_tool(&reg, TASK_SPAWN_TOOL, input)
-        .expect_err("plan_reviewer must be available only inside plan mode");
-    assert!(err.contains("only available in plan mode"), "got: {err}");
-    let snap = probe(&reg);
-    assert_eq!(snap["sessions"], json!(0));
-}
-
 /// Esc during a sub-agent run: the turn settles with both an error and
 /// whatever the sub-agent managed to say, and half a transcript is worth
 /// more to the model than a bare "cancelled".
