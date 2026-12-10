@@ -205,6 +205,7 @@ monty-types = "1"
 notify = { version = "9.0.0-rc.2", default-features = false, features = ["flume", "macos_fsevent"] }
 serde-saphyr = { version = "2", default-features = false }
 serde-value = "0.7"
+serde_path_to_error = "0.1"
 shell-words = "1"
 agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_elicitation"] }
 

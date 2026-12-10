@@ -9,8 +9,9 @@ use crossterm::event::KeyEvent;
 use mlua::{Function, Result as LuaResult, Table, Value};
 
 use crate::api::keymap::parse_event_key;
-use crate::api::time::duration_from_table;
+use crate::api::time::Timestamp;
 use crate::api::ui::parse_footer;
+use crate::api::util::lua_serde::from_lua;
 
 const ITEMS_MUST_BE_TABLE: &str = "open_list_picker: items must be a table";
 const ITEM_MUST_BE_STRING_OR_TABLE: &str = "picker items must be strings or {label, ...} tables";
@@ -168,7 +169,7 @@ fn decode_picker_item(value: &Value) -> Result<PickerItemSpec, mlua::Error> {
             };
             let age = match t.get::<Option<Value>>("age")? {
                 None => None,
-                Some(Value::Table(ts)) => Some(duration_from_table(&ts)?),
+                Some(age @ Value::Table(_)) => Some(from_lua::<Timestamp>(age)?.since_epoch()?),
                 Some(_) => return Err(mlua::Error::runtime(ITEM_AGE_MUST_BE_TIMESTAMP)),
             };
             Ok(PickerItemSpec {

@@ -1,5 +1,8 @@
 use makima_lua_macro::lua_fn;
-use mlua::{Function, Lua, Result as LuaResult, Table, Value};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, Value};
+use serde::Deserialize;
+
+use crate::api::util::lua_serde::from_lua;
 
 const OPTS_TYPE_MSG: &str = "split: opts must be a table or boolean";
 const INFINITE_LOOP_MSG: &str = "split: separator matched an empty string (infinite loop)";
@@ -20,8 +23,13 @@ const INFINITE_LOOP_MSG: &str = "split: separator matched an empty string (infin
 /// makima.split("x*y*z", "*", { plain = true }) -- { "x", "y", "z" }
 /// makima.split("\nhello\nworld\n", "\n", { trimempty = true }) -- { "hello", "world" }
 #[lua_fn]
-fn split(lua: &Lua, s: mlua::String, sep: mlua::String, opts: Option<Value>) -> LuaResult<Table> {
-    let (plain, trimempty) = parse_opts(opts)?;
+fn split(
+    lua: &Lua,
+    s: mlua::String,
+    sep: mlua::String,
+    opts: Option<SplitOpts>,
+) -> LuaResult<Vec<mlua::String>> {
+    let SplitOpts { plain, trimempty } = opts.unwrap_or_default();
     let bytes = s.as_bytes();
     let mut parts: Vec<mlua::String> = Vec::new();
 
@@ -29,7 +37,7 @@ fn split(lua: &Lua, s: mlua::String, sep: mlua::String, opts: Option<Value>) -> 
         for i in 0..bytes.len() {
             parts.push(lua.create_string(&bytes[i..=i])?);
         }
-        return lua.create_sequence_from(parts);
+        return Ok(parts);
     }
 
     let find: Function = lua.globals().get::<Table>("string")?.get("find")?;
@@ -52,18 +60,27 @@ fn split(lua: &Lua, s: mlua::String, sep: mlua::String, opts: Option<Value>) -> 
         let leading = parts.iter().take_while(|p| p.as_bytes().is_empty()).count();
         parts.drain(..leading);
     }
-    lua.create_sequence_from(parts)
+    Ok(parts)
 }
 
-fn parse_opts(opts: Option<Value>) -> LuaResult<(bool, bool)> {
-    match opts {
-        None | Some(Value::Nil) => Ok((false, false)),
-        Some(Value::Boolean(plain)) => Ok((plain, false)),
-        Some(Value::Table(t)) => Ok((
-            t.get::<bool>("plain").unwrap_or(false),
-            t.get::<bool>("trimempty").unwrap_or(false),
-        )),
-        Some(_) => Err(mlua::Error::runtime(OPTS_TYPE_MSG)),
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SplitOpts {
+    plain: bool,
+    trimempty: bool,
+}
+
+/// Neovim also takes a bare boolean as `{ plain = <boolean> }`.
+impl FromLua for SplitOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        match value {
+            Value::Boolean(plain) => Ok(Self {
+                plain,
+                trimempty: false,
+            }),
+            Value::Table(_) => from_lua(value),
+            _ => Err(mlua::Error::runtime(OPTS_TYPE_MSG)),
+        }
     }
 }
 

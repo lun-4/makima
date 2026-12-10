@@ -37,3 +37,18 @@ Two click channels share one event name and one 1-based `row` convention:
 ## Callback seams
 
 Autocmd callbacks (and the `Agent:on_*` aliases, which are autocmds filtered to one agent) each run as their own deadline-free task, so they may suspend. Agent events come from the graph (`agent_autocmd::observe`) for every agent, children included, and from frontend envelopes for tool and compaction events; their callbacks get the agent's handle in `ev.agent` and a trusted ctx pinned to it.
+
+## Structured values
+
+Every value that crosses the Lua boundary with fields (options, specs, results, callback arguments) is a serde type. Bindings name that type; they never read or build a `Table` field by field. Helpers live in `api/util/lua_serde.rs`:
+
+- `from_lua::<T>(value)` / `to_lua(lua, &value)`: the only conversions. `to_lua` uses `serialize_options()` (`serialize_none_to_null(false)`), so a `None` field is an absent key, not a null sentinel. Errors name the field path (`prompt: unknown variant ...`).
+- `from_lua_serde!(T)` / `into_lua_serde!(T)` give a data-only type `FromLua`/`IntoLua`, so it can be a `lua_fn` parameter or return value (`api/time.rs` `Timestamp`).
+- Fields: `Option<T>` for optional keys, `#[serde(default)]` for flags (`api/split.rs` `SplitOpts`). Unknown keys are ignored unless the API already rejected them (`#[serde(deny_unknown_fields)]`). Luau numbers arrive as integers when whole, so `u32` rejects `1.5` and `f64` accepts `2`.
+- `OneOrMany<T>` reads `"a"` or `{ "a", "b" }`; an empty table is an empty list.
+- `LuaJson` is a free-form JSON document (tool schema, messages, event data). Never pass a `serde_json::Value` to mlua serde: `arbitrary_precision` turns its numbers into tables. As a whole value `LuaJson` uses `json_to_lua`/`lua_to_json_strict`; as a struct field it serializes the same way, but mlua reads a table with a non-zero length as an array and drops its string keys.
+- `LuaBytes` is a string-or-buffer value.
+
+A type that carries Lua functions or userdata has one manual `FromLua` (or `IntoLua`) in the file that defines it. It reads the function fields from the table by hand and decodes the rest with `from_lua_data`, which skips functions and userdata. `api/tool/hint.rs` `PromptHintSpec` is the reference. A scalar shorthand (Neovim's `split(s, sep, true)`) is the same: match the scalar, hand the table to `from_lua` (`SplitOpts`).
+
+`src/architecture_tests.rs` `lua_structured_values_are_serde_types` enforces this. It fails on any production use of the `Table` type, `create_table*`, `create_sequence_from`, `as_table`, `raw_get`, `raw_set` or `globals` in makima-lua and makima-lua-macro, outside a `FromLua`/`IntoLua` impl for a type the same file defines, and on any `Table as` alias. Sites are keyed by file and scope: the fn, `Type::fn` in an impl, or `scope:method` for a closure registered with `add_*("method", ...)`. `TABLE_SITES` lists the places that are not structured values (module tables, JSON walkers, userdata sequences), each with a reason; never allowlist a whole `add_methods`. `TABLE_SITES_TODO` lists the sites still to convert, tagged by work package: delete an entry when you convert its scope, never add one. Listed entries that no longer match fail the test too.

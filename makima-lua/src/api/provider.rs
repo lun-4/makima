@@ -12,10 +12,10 @@ use serde::de::{Deserializer, Error, Visitor};
 
 use crate::api::env::host_providers_file;
 use crate::api::registry::PluginRegistry;
+use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::ctx::{Ctx, PluginCtx};
 use crate::plugin_permissions::PluginPermissions;
-use crate::provider::serialize_options;
 use crate::runtime::require_plugin_load;
 
 const ID_PUNCTUATION: &str = "-_.";
@@ -433,10 +433,10 @@ fn register_provider(
 fn provider_config(lua: &Lua, id: Option<String>) -> LuaResult<Value> {
     let config = ProvidersConfig::load_or_default_from(&host_providers_file(lua));
     match id {
-        Some(id) => config.get(&id).map_or(Ok(Value::Nil), |def| {
-            lua.to_value_with(def, serialize_options())
-        }),
-        None => lua.to_value_with(&config.providers, serialize_options()),
+        Some(id) => config
+            .get(&id)
+            .map_or(Ok(Value::Nil), |def| to_lua(lua, def)),
+        None => to_lua(lua, &config.providers),
     }
 }
 
@@ -450,7 +450,7 @@ fn provider_config(lua: &Lua, id: Option<String>) -> LuaResult<Value> {
 fn startup_provider_config(lua: &Lua, #[ctx] plugin: Arc<str>) -> LuaResult<Value> {
     require_plugin_load(lua, &plugin, "startup_provider_config")?;
     let config = ProvidersConfig::load_from(&host_providers_file(lua));
-    lua.to_value_with(&config.providers, serialize_options())
+    to_lua(lua, &config.providers)
 }
 
 /// Save {section} as provider {id}'s `providers.toml` section, replacing

@@ -24,8 +24,8 @@ use makima_providers::{
     StopReason, StreamResponse, TokenUsage,
 };
 use mlua::{
-    AnyUserData, FromLua, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey,
-    SerializeOptions, Table, Value as LuaValue,
+    AnyUserData, FromLua, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey, Table,
+    Value as LuaValue,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +33,7 @@ use tracing::warn;
 
 use crate::api::env::host_providers_file;
 use crate::api::provider::{ProviderSpec, ProviderStore};
+use crate::api::util::lua_serde::to_lua;
 use crate::api::util::memory::unlimited;
 use crate::ctx::{Ctx, PluginCtx};
 use crate::login_ui::LoginUi;
@@ -264,10 +265,6 @@ async fn call_with_ctx<T>(
     }
 }
 
-pub(crate) fn serialize_options() -> SerializeOptions {
-    SerializeOptions::new().serialize_none_to_null(false)
-}
-
 struct Callbacks {
     id: Arc<str>,
     configs: Arc<ProviderConfigs>,
@@ -394,10 +391,7 @@ impl ProviderBackend for LuaBackend {
             backend
                 .call_callback(
                     |callbacks| callbacks.discover.as_ref(),
-                    move |lua| {
-                        (lua.to_value_with(&config, serialize_options())?, refresh)
-                            .into_lua_multi(lua)
-                    },
+                    move |lua| (to_lua(lua, &config)?, refresh).into_lua_multi(lua),
                     |lua, models| Ok(Ok(lua.from_value(models.unwrap_or(LuaValue::Nil))?)),
                 )
                 .await
@@ -422,7 +416,7 @@ impl ProviderBackend for LuaBackend {
                 Some(login)
             },
             move |lua| {
-                let config = lua.to_value_with(&config, serialize_options())?;
+                let config = to_lua(lua, &config)?;
                 (login_ui, config).into_lua_multi(lua)
             },
             |_, result| {
@@ -507,8 +501,7 @@ impl ProviderConfigs {
 }
 
 fn config_arg(lua: &Lua, config: &Value) -> mlua::Result<MultiValue> {
-    lua.to_value_with(config, serialize_options())?
-        .into_lua_multi(lua)
+    to_lua(lua, config)?.into_lua_multi(lua)
 }
 
 async fn prepare_instance(
@@ -521,8 +514,8 @@ async fn prepare_instance(
     let values = prepare
         .call_async::<MultiValue>((
             callbacks.ctx(lua)?,
-            lua.to_value_with(info, serialize_options())?,
-            lua.to_value_with(config, serialize_options())?,
+            to_lua(lua, info)?,
+            to_lua(lua, config)?,
         ))
         .await?;
     let mut values = match returned(values) {
@@ -768,7 +761,7 @@ impl Provider for LuaProvider {
                 let emit = lua.create_function(move |lua, event: LuaValue| {
                     Ok(emitter.send(lua.from_value(event)?))
                 })?;
-                let request = unlimited(lua, || lua.to_value_with(&request, serialize_options()))?;
+                let request = unlimited(lua, || to_lua(lua, &request))?;
                 (request, emit).into_lua_multi(lua)
             },
             move |lua, result| {
