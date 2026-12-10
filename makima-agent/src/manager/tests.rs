@@ -5086,8 +5086,12 @@ fn panicking_child_factory_restores_capacity() {
 
     child.close_subtree().unwrap();
     drop(current);
-    drop(gate);
-    smol::block_on(manager.shutdown(HANG_GUARD));
+    gate.release(1);
+    assert!(
+        smol::block_on(manager.shutdown(HANG_GUARD))
+            .timed_out
+            .is_empty()
+    );
 }
 
 #[test_case(false, false; "suspend")]

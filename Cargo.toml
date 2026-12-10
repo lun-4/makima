@@ -230,9 +230,12 @@ strip = "none"
 
 # Dev rebuilds are linker bound, and debug info is most of what the linker
 # chews through. Our crates keep theirs so a debugger still works, the 600
-# dependencies do not need any.
+# dependencies do not need any. Optimizing the dependencies (C included: Luau,
+# tree-sitter) almost halves the test suite's CPU time; our crates stay at
+# opt-level 0, so incremental rebuilds cost the same.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
 # and C++ we build from source: aws-lc, curl, Luau and 30 tree-sitter

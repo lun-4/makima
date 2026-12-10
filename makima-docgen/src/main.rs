@@ -149,7 +149,7 @@ mod tests {
 
     use color_eyre::eyre::{Result, eyre};
 
-    use super::{Page, run_generation};
+    use super::{PAGES, Page, check_file, run_generation, write_file};
 
     const GENERATION_ERROR: &str = "generation failed";
 
@@ -192,6 +192,16 @@ mod tests {
                 self.writes.load(Ordering::Relaxed),
             )
         }
+    }
+
+    #[test]
+    fn committed_docs_match_sources() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let check = |path: &Path, content: &str| check_file(&workspace.join(path), content);
+        assert_eq!(
+            run_generation(true, &PAGES, check, write_file).expect("generated docs check"),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]
