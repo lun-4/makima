@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::actor::ActorError;
 use crate::cancel::CancelToken;
 use crate::prompt::ResolvedSlots;
-use crate::template::env_vars_for;
+use crate::template::{IDENTITY_NAME_VAR, env_vars_for};
 use crate::{AgentMode, AgentRef, HistorySnapshot, ManagerError, ModeDef, ModeRegistry};
 
 use super::request_inputs::RequestInputs;
@@ -68,6 +68,7 @@ impl IsolatedPrompt {
     pub(crate) fn system(
         &self,
         cwd: &Path,
+        identity_name: &str,
         mode: &AgentMode,
         definition: Option<&ModeDef>,
         instructions: &Instructions,
@@ -75,7 +76,7 @@ impl IsolatedPrompt {
     ) -> String {
         self.compose(|| {
             build_system_prompt_with_def(
-                &env_vars_for(cwd),
+                &env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name),
                 definition.unwrap_or(&self.modes.current(mode)),
                 mode,
                 &instructions.text,

@@ -442,7 +442,7 @@ fn system_prompt_uses_admitted_instructions(
         Some(expected) => {
             let vars = env_vars_for(&ctx.cwd);
             let prompt =
-                makima_agent::prompt::assemble(PromptId::General, &recorded_slots, expected);
+                makima_agent::prompt::assemble(PromptId::General, &recorded_slots, expected, &vars);
             assert_eq!(output, vars.apply(&prompt));
             assert!(!output.contains(DISK));
             assert!(!output.contains(LIVE_SLOT));

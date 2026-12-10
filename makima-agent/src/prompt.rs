@@ -5,6 +5,7 @@ use makima_providers::Model;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator};
 
+use crate::template::{IDENTITY_NAME_VAR, Vars};
 use crate::tools::EFFICIENT_TOOLS;
 
 pub trait ValidNames: IntoEnumIterator + std::fmt::Display {
@@ -21,7 +22,7 @@ pub const PLAN_PROMPT: &str = include_str!("prompts/plan.md");
 pub const RESEARCH_PROMPT: &str = include_str!("prompts/research.md");
 pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
 
-pub const DEFAULT_IDENTITY: &str = r#"You are Makima, an interactive CLI coding agent. Use the tools available to assist the user with software engineering tasks. Complete tasks successfully while minimizing token usage and tool calls to avoid context bloat.
+pub const DEFAULT_IDENTITY: &str = r#"You are {identity_name}, an interactive CLI coding agent. Use the tools available to assist the user with software engineering tasks. Complete tasks successfully while minimizing token usage and tool calls to avoid context bloat.
 
 You must NEVER generate or guess URLs unless they are for helping the user with programming."#;
 
@@ -210,7 +211,7 @@ impl PromptId {
     }
 }
 
-fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot) -> String {
+fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot, vars: &Vars) -> String {
     if slot == Slot::EfficientTools {
         return render_efficient_tools(slots, prompt);
     }
@@ -220,7 +221,7 @@ fn render_slot(slots: &ResolvedSlots, prompt: PromptId, slot: Slot) -> String {
             if let Some(last) = entries.last() {
                 last.content.clone()
             } else if let Some(default) = slot.default_content() {
-                default.to_string()
+                default.replace(IDENTITY_NAME_VAR, vars.identity_name())
             } else {
                 String::new()
             }
@@ -249,10 +250,12 @@ fn render_efficient_tools(slots: &ResolvedSlots, prompt: PromptId) -> String {
 
 /// Fill each `{{slot}}` marker in the template with its rendered content and
 /// drop the project instructions (AGENTS.md and friends) into `{{instructions}}`.
-pub fn assemble(id: PromptId, slots: &ResolvedSlots, instructions: &str) -> String {
+/// Only the built-in identity takes the configured name; a plugin's slot text
+/// stays verbatim.
+pub fn assemble(id: PromptId, slots: &ResolvedSlots, instructions: &str, vars: &Vars) -> String {
     let mut out = id.template().to_string();
     for slot in Slot::iter() {
-        out = fill_marker(&out, slot.marker(), &render_slot(slots, id, slot));
+        out = fill_marker(&out, slot.marker(), &render_slot(slots, id, slot, vars));
     }
     out.replace(INSTRUCTIONS_MARKER, instructions)
 }
@@ -284,6 +287,8 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const DEFAULT_IDENTITY_OPENING: &str = "You are makima,";
+    const CUSTOM_IDENTITY: &str = "Custom identity naming {identity_name}";
     const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, code_execution, task_spawn";
 
     fn slots(prompt: PromptId, entries: &[(Slot, &str)]) -> ResolvedSlots {
@@ -307,10 +312,11 @@ mod tests {
             .unwrap_or_else(|| panic!("missing: {needle}"))
     }
 
-    #[test]
-    fn empty_slots_emit_template_and_native_efficient_line() {
-        let out = assemble(PromptId::System, &ResolvedSlots::default(), "");
-        assert!(out.starts_with("You are Makima"));
+    #[test_case(Vars::new(), DEFAULT_IDENTITY_OPENING ; "default_name")]
+    #[test_case(Vars::new().set(IDENTITY_NAME_VAR, "Ada"), "You are Ada," ; "configured_name")]
+    fn empty_slots_emit_template_and_native_efficient_line(vars: Vars, opening: &str) {
+        let out = assemble(PromptId::System, &ResolvedSlots::default(), "", &vars);
+        assert!(out.starts_with(opening), "{out}");
         assert!(
             !out.contains("{{"),
             "unfilled marker left in output:\n{out}"
@@ -331,7 +337,7 @@ mod tests {
                 (Slot::AfterInstructions, "AFTER"),
             ],
         );
-        let out = assemble(PromptId::System, &s, "INSTR");
+        let out = assemble(PromptId::System, &s, "INSTR", &Vars::new());
         let positions = ["TOOL_USAGE", "EXTRA_TOOL", "CONVENTIONS", "INSTR", "AFTER"]
             .map(|needle| at(&out, needle));
         assert!(
@@ -346,7 +352,7 @@ mod tests {
     fn tool_usage_hint_lands_inside_tool_usage_section() {
         const HINT: &str = "- HINT_LINE";
         let s = slots(PromptId::System, &[(Slot::ToolUsage, HINT)]);
-        let out = assemble(PromptId::System, &s, "");
+        let out = assemble(PromptId::System, &s, "", &Vars::new());
         let hint = at(&out, HINT);
         assert!(
             at(&out, "# Tool usage") < hint,
@@ -367,7 +373,7 @@ mod tests {
                 (Slot::EfficientTools, "foo"),
             ],
         );
-        let out = assemble(PromptId::System, &s, "");
+        let out = assemble(PromptId::System, &s, "", &Vars::new());
         assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, index, foo.")));
     }
 
@@ -459,16 +465,16 @@ mod tests {
         }
         for &prompt in PromptId::ALL {
             assert_eq!(
-                assemble(prompt, &restored, ""),
-                assemble(prompt, &slots, "")
+                assemble(prompt, &restored, "", &Vars::new()),
+                assemble(prompt, &slots, "", &Vars::new())
             );
         }
         assert_eq!(
-            render_slot(&restored, PromptId::System, Slot::Identity),
+            render_slot(&restored, PromptId::System, Slot::Identity, &Vars::new()),
             entries[6].4
         );
         assert_eq!(
-            render_slot(&restored, PromptId::System, Slot::ToolUsage),
+            render_slot(&restored, PromptId::System, Slot::ToolUsage, &Vars::new()),
             [entries[1].4, entries[5].4, entries[7].4].join("\n")
         );
     }
@@ -511,7 +517,7 @@ mod tests {
         assert_eq!(slots.get(PromptId::System, Slot::Identity).len(), 1);
         assert!(slots.get(PromptId::General, Slot::ToolUsage).is_empty());
         assert_eq!(
-            render_slot(&slots, PromptId::System, Slot::Identity),
+            render_slot(&slots, PromptId::System, Slot::Identity, &Vars::new()),
             identity
         );
         let mut restored = ResolvedSlots::default();
@@ -521,8 +527,8 @@ mod tests {
         assert_eq!(restored.sources().len(), 4);
         for &prompt in PromptId::ALL {
             assert_eq!(
-                assemble(prompt, &restored, ""),
-                assemble(prompt, &slots, "")
+                assemble(prompt, &restored, "", &Vars::new()),
+                assemble(prompt, &slots, "", &Vars::new())
             );
         }
     }
@@ -533,7 +539,7 @@ mod tests {
             PromptId::System,
             &[(Slot::ToolUsage, "FIRST"), (Slot::ToolUsage, "SECOND")],
         );
-        let out = assemble(PromptId::System, &s, "");
+        let out = assemble(PromptId::System, &s, "", &Vars::new());
         assert!(at(&out, "FIRST") < at(&out, "SECOND"));
     }
 
@@ -553,9 +559,9 @@ mod tests {
                 },
             );
         }
-        assert!(assemble(PromptId::System, &s, "").contains("AFTER"));
-        assert!(!assemble(PromptId::Research, &s, "").contains("AFTER"));
-        assert!(!assemble(PromptId::General, &s, "").contains("AFTER"));
+        assert!(assemble(PromptId::System, &s, "", &Vars::new()).contains("AFTER"));
+        assert!(!assemble(PromptId::Research, &s, "", &Vars::new()).contains("AFTER"));
+        assert!(!assemble(PromptId::General, &s, "", &Vars::new()).contains("AFTER"));
     }
 
     #[test]
@@ -567,7 +573,7 @@ mod tests {
                 (Slot::EfficientTools, "EXTRA"),
             ],
         );
-        let out = assemble(PromptId::Research, &s, "");
+        let out = assemble(PromptId::Research, &s, "", &Vars::new());
         assert!(!out.contains("DROPPED"));
         assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, EXTRA.")));
     }
@@ -622,12 +628,17 @@ mod tests {
             SlotEntry {
                 plugin: Arc::from("user"),
                 name: "default".into(),
-                content: "Custom identity".into(),
+                content: CUSTOM_IDENTITY.into(),
             },
         );
-        let out = assemble(PromptId::System, &s, "");
-        assert!(out.contains("Custom identity"));
-        assert!(!out.contains("You are Makima"));
+        let out = assemble(
+            PromptId::System,
+            &s,
+            "",
+            &Vars::new().set(IDENTITY_NAME_VAR, "Ada"),
+        );
+        assert!(out.contains(CUSTOM_IDENTITY));
+        assert!(!out.contains("You are"));
     }
 
     #[test]
@@ -651,10 +662,10 @@ mod tests {
                 content: "SECOND".into(),
             },
         );
-        let out = assemble(PromptId::System, &s, "");
+        let out = assemble(PromptId::System, &s, "", &Vars::new());
         assert!(out.contains("SECOND"));
         assert!(!out.contains("FIRST"));
-        assert!(!out.contains("You are Makima"));
+        assert!(!out.contains(DEFAULT_IDENTITY_OPENING));
     }
 
     #[test]
@@ -669,7 +680,7 @@ mod tests {
                 content: "- Extra rule".into(),
             },
         );
-        let out = assemble(PromptId::System, &s, "");
+        let out = assemble(PromptId::System, &s, "", &Vars::new());
         assert!(out.contains("Never assume a library is available"));
         assert!(out.contains("- Extra rule"));
     }
