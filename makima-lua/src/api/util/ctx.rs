@@ -910,7 +910,7 @@ impl UserData for LuaCtx {
                 .take()
                 .ok_or_else(|| mlua::Error::runtime("ctx:finish() already called"))?;
 
-            if let Some(buf) = crate::api::ui::buf::buf_from_reply(&val) {
+            if let Some(buf) = crate::api::ui::buf::buf_from_reply(lua, &val) {
                 lock_cell(&active_task(lua)).root_buf = Some(buf);
             }
             let _ = tx.send(reply);

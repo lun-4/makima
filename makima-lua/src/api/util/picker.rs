@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -6,21 +7,20 @@ use std::sync::{
 use std::time::Duration;
 
 use crossterm::event::KeyEvent;
-use mlua::{Function, Result as LuaResult, Table, Value};
+use mlua::{FromLua, Function, IntoLua, Lua, Result as LuaResult, Value};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::api::keymap::parse_event_key;
 use crate::api::time::Timestamp;
-use crate::api::ui::parse_footer;
-use crate::api::util::lua_serde::from_lua;
+use crate::api::util::lua_serde::{from_lua, from_lua_data, table_expected, to_lua};
 
-const ITEMS_MUST_BE_TABLE: &str = "open_list_picker: items must be a table";
-const ITEM_MUST_BE_STRING_OR_TABLE: &str = "picker items must be strings or {label, ...} tables";
-const ITEM_MISSING_LABEL: &str = "picker item missing `label`";
-const ITEM_LABEL_MUST_BE_STRING: &str = "picker item `label` must be a string";
-const ITEM_FIELD_MUST_BE_STRING: &str = "picker item field must be a string or nil";
-const ITEM_AGE_MUST_BE_TIMESTAMP: &str =
-    "picker item `age` must be a timestamp from makima.time.now or makima.time.at";
-const TITLE_MUST_BE_STRING: &str = "open_list_picker: title must be a string";
+const ITEMS_TYPE: &str = "open_list_picker items";
+const OPTS_TYPE: &str = "open_list_picker options";
+const ITEM_EXPECTED: &str = "a string or a {label, ...} table";
+const ON_CHANGE_KEY: &str = "on_change";
+const ON_TIMEOUT_KEY: &str = "on_timeout";
 const CURSOR_MUST_BE_POSITIVE: &str = "open_list_picker: cursor must be >= 1";
 const TIMEOUT_MUST_BE_NON_NEGATIVE: &str = "open_list_picker: timeout_ms must be >= 0";
 
@@ -61,6 +61,26 @@ pub enum PickerResult {
     Close,
 }
 
+/// [`PickerResult`] as Lua reads it, with a 1-based `index`.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PickerAnswer {
+    Choice { index: usize },
+    Delete { index: usize },
+    Close,
+}
+
+impl IntoLua for PickerResult {
+    fn into_lua(self, lua: &Lua) -> LuaResult<Value> {
+        let answer = match self {
+            Self::Choice(index) => PickerAnswer::Choice { index: index + 1 },
+            Self::Delete(index) => PickerAnswer::Delete { index: index + 1 },
+            Self::Close => PickerAnswer::Close,
+        };
+        to_lua(lua, &answer)
+    }
+}
+
 /// Dialog events the host reports back to the Lua thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerEvent {
@@ -73,10 +93,10 @@ pub enum PickerEvent {
 }
 
 /// Original Lua item passed to `on_change`, looked up by 0-based original
-/// index into the stored items table.
+/// index into the stored items.
 #[derive(Debug)]
 pub struct PickerCallbackEntry {
-    pub items: Table,
+    pub items: Vec<Value>,
     pub on_change: Option<Function>,
     pub on_timeout: Option<Function>,
 }
@@ -109,7 +129,7 @@ impl PickerCallbacks {
     pub fn change_payload(&self, id: u64, index: usize) -> Option<(Function, Value, usize)> {
         let mut map = self.0.lock().unwrap();
         let entry = map.get_mut(&id)?;
-        let item = entry.items.get::<Value>(index + 1).ok()?;
+        let item = entry.items.get(index)?.clone();
         entry.on_change.clone().map(|func| (func, item, index + 1))
     }
 
@@ -124,122 +144,133 @@ pub fn alloc_picker_id() -> u64 {
     NEXT_PICKER_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Decodes the Lua `items` argument: a sequence of plain strings or
-/// `{label, detail?, section?, section_detail?}` tables. Returns the original
-/// table (the `on_change` callback is handed entries straight from it) plus
-/// the decoded specs the host dialog renders.
-pub(crate) fn decode_picker_items(
-    value: &Value,
-) -> Result<(Table, Vec<PickerItemSpec>), mlua::Error> {
-    let table = match value {
-        Value::Table(t) => t.clone(),
-        _ => return Err(mlua::Error::runtime(ITEMS_MUST_BE_TABLE)),
-    };
-    let len: i64 = table.len()?;
-    let mut specs = Vec::with_capacity(len.max(0) as usize);
-    for i in 1..=len {
-        specs.push(decode_picker_item(&table.get::<Value>(i)?)?);
-    }
-    Ok((table, specs))
-}
-
-/// A `nil`-or-string field; mlua `String` would coerce numbers, so the
-/// value is matched by variant.
-fn optional_string(t: &Table, field: &str) -> LuaResult<Option<String>> {
-    match t.get::<Option<Value>>(field)? {
-        None => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.to_str()?.to_owned())),
-        Some(_) => Err(mlua::Error::runtime(format!(
-            "{ITEM_FIELD_MUST_BE_STRING}: {field}"
-        ))),
+impl<'de> Deserialize<'de> for PickerItemSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(PickerItemVisitor)
     }
 }
 
-fn decode_picker_item(value: &Value) -> Result<PickerItemSpec, mlua::Error> {
-    match value {
-        Value::String(s) => Ok(PickerItemSpec {
-            label: s.to_str()?.to_owned(),
-            ..Default::default()
-        }),
-        Value::Table(t) => {
-            let label: String = match t.get::<Option<Value>>("label")? {
-                Some(Value::String(s)) => s.to_str()?.to_owned(),
-                Some(_) => return Err(mlua::Error::runtime(ITEM_LABEL_MUST_BE_STRING)),
-                None => return Err(mlua::Error::runtime(ITEM_MISSING_LABEL)),
-            };
-            let age = match t.get::<Option<Value>>("age")? {
-                None => None,
-                Some(age @ Value::Table(_)) => Some(from_lua::<Timestamp>(age)?.since_epoch()?),
-                Some(_) => return Err(mlua::Error::runtime(ITEM_AGE_MUST_BE_TIMESTAMP)),
-            };
-            Ok(PickerItemSpec {
-                label,
-                detail: optional_string(t, "detail")?,
-                section: optional_string(t, "section")?,
-                section_detail: optional_string(t, "section_detail")?,
-                age,
-            })
+struct PickerItemVisitor;
+
+impl<'de> Visitor<'de> for PickerItemVisitor {
+    type Value = PickerItemSpec;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(ITEM_EXPECTED)
+    }
+
+    fn visit_str<E>(self, label: &str) -> Result<PickerItemSpec, E> {
+        Ok(PickerItemSpec {
+            label: label.to_owned(),
+            ..PickerItemSpec::default()
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<PickerItemSpec, A::Error> {
+        let fields = PickerItemFields::deserialize(MapAccessDeserializer::new(map))?;
+        Ok(PickerItemSpec {
+            label: fields.label,
+            detail: fields.detail,
+            section: fields.section,
+            section_detail: fields.section_detail,
+            age: fields
+                .age
+                .map(|age| age.since_epoch())
+                .transpose()
+                .map_err(de::Error::custom)?,
+        })
+    }
+}
+
+/// `{label, detail?, section?, section_detail?, age?}`.
+#[derive(Deserialize)]
+struct PickerItemFields {
+    label: String,
+    detail: Option<String>,
+    section: Option<String>,
+    section_detail: Option<String>,
+    age: Option<Timestamp>,
+}
+
+/// The `items` argument: plain strings or `{label, ...}` tables. The
+/// originals are kept so `on_change` receives the caller's own item.
+pub(crate) struct PickerItems {
+    pub(crate) originals: Vec<Value>,
+    pub(crate) specs: Vec<PickerItemSpec>,
+}
+
+impl FromLua for PickerItems {
+    fn from_lua(value: Value, lua: &Lua) -> LuaResult<Self> {
+        if !value.is_table() {
+            return Err(table_expected(&value, ITEMS_TYPE));
         }
-        _ => Err(mlua::Error::runtime(ITEM_MUST_BE_STRING_OR_TABLE)),
+        Ok(Self {
+            specs: from_lua(value.clone())?,
+            originals: Vec::from_lua(value, lua)?,
+        })
     }
 }
 
-/// Decodes the Lua `opts` argument. Key names are validated up front via
-/// [`parse_event_key`] so a bad config fails the call, not the dialog.
-pub(crate) fn decode_picker_opts(opts: Option<&Table>) -> Result<PickerConfig, mlua::Error> {
-    let Some(opts) = opts else {
-        return Ok(PickerConfig::default());
-    };
-    let title = match opts.get::<Option<Value>>("title")? {
-        Some(Value::String(s)) => Some(s.to_str()?.to_owned()),
-        Some(_) => return Err(mlua::Error::runtime(TITLE_MUST_BE_STRING)),
-        None => None,
-    };
-    let footer = parse_footer(opts)?;
-    let cursor = match opts.get::<Option<i64>>("cursor").ok().flatten() {
-        Some(c) if c >= 1 => Some(c as usize - 1),
-        Some(_) => return Err(mlua::Error::runtime(CURSOR_MUST_BE_POSITIVE)),
-        None => None,
-    };
-    let mut submit_keys = Vec::new();
-    if let Some(keys) = opts.get::<Option<Table>>("submit_keys").ok().flatten() {
-        for key in keys.sequence_values::<String>() {
-            let key = key?;
-            submit_keys.push(parse_event_key(&key).map_err(mlua::Error::runtime)?);
-        }
-    }
-    let notify_initial = opts
-        .get::<Option<bool>>("notify_initial")
-        .ok()
-        .flatten()
-        .unwrap_or(false);
-    let timeout = match opts.get::<Option<i64>>("timeout_ms").ok().flatten() {
-        Some(ms) if ms > 0 => Some(Duration::from_millis(ms as u64)),
-        // Zero means no timeout: a zero-length idle window would re-fire
-        // on_timeout on every event-loop turn.
-        Some(0) => None,
-        Some(_) => return Err(mlua::Error::runtime(TIMEOUT_MUST_BE_NON_NEGATIVE)),
-        None => None,
-    };
-    Ok(PickerConfig {
-        title,
-        footer: (!footer.is_empty()).then_some(footer),
-        cursor,
-        submit_keys,
-        notify_initial,
-        timeout,
-    })
+/// The `opts` argument: [`PickerConfig`] plus the dialog callbacks. Key
+/// names are validated up front via [`parse_event_key`] so a bad config
+/// fails the call, not the dialog.
+#[derive(Default)]
+pub(crate) struct PickerOpts {
+    pub(crate) config: PickerConfig,
+    pub(crate) on_change: Option<Function>,
+    pub(crate) on_timeout: Option<Function>,
 }
 
-/// The `on_change`/`on_timeout` callbacks for a dialog.
-pub(crate) fn decode_picker_callbacks(
-    opts: Option<&Table>,
-) -> (Option<Function>, Option<Function>) {
-    let (on_change, on_timeout) = (
-        opts.and_then(|o| o.get::<Option<Function>>("on_change").ok().flatten()),
-        opts.and_then(|o| o.get::<Option<Function>>("on_timeout").ok().flatten()),
-    );
-    (on_change, on_timeout)
+#[derive(Deserialize)]
+struct PickerOptFields {
+    title: Option<String>,
+    footer: Option<Vec<(String, String)>>,
+    cursor: Option<i64>,
+    #[serde(default)]
+    submit_keys: Vec<String>,
+    #[serde(default)]
+    notify_initial: bool,
+    timeout_ms: Option<i64>,
+}
+
+impl FromLua for PickerOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(opts) = &value else {
+            return Err(table_expected(&value, OPTS_TYPE));
+        };
+        let on_change = opts.get(ON_CHANGE_KEY)?;
+        let on_timeout = opts.get(ON_TIMEOUT_KEY)?;
+        let fields: PickerOptFields = from_lua_data(value)?;
+        let cursor = match fields.cursor {
+            Some(cursor) if cursor >= 1 => Some(cursor as usize - 1),
+            Some(_) => return Err(mlua::Error::runtime(CURSOR_MUST_BE_POSITIVE)),
+            None => None,
+        };
+        let submit_keys = fields
+            .submit_keys
+            .iter()
+            .map(|key| parse_event_key(key).map_err(mlua::Error::runtime))
+            .collect::<LuaResult<_>>()?;
+        let timeout = match fields.timeout_ms {
+            Some(ms) if ms > 0 => Some(Duration::from_millis(ms as u64)),
+            // Zero means no timeout: a zero-length idle window would re-fire
+            // on_timeout on every event-loop turn.
+            Some(0) | None => None,
+            Some(_) => return Err(mlua::Error::runtime(TIMEOUT_MUST_BE_NON_NEGATIVE)),
+        };
+        Ok(Self {
+            config: PickerConfig {
+                title: fields.title,
+                footer: fields.footer.filter(|footer| !footer.is_empty()),
+                cursor,
+                submit_keys,
+                notify_initial: fields.notify_initial,
+                timeout,
+            },
+            on_change,
+            on_timeout,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -249,23 +280,24 @@ mod tests {
     use mlua::Lua;
     use test_case::test_case;
 
-    fn eval(lua: &Lua, source: &str) -> Value {
-        lua.load(source).eval().unwrap()
+    fn decode_items(source: &str) -> LuaResult<PickerItems> {
+        let lua = Lua::new();
+        PickerItems::from_lua(lua.load(source).eval().unwrap(), &lua)
     }
 
-    fn eval_table(lua: &Lua, source: &str) -> Table {
-        match eval(lua, source) {
-            Value::Table(t) => t,
-            other => panic!("expected a table, got {other:?}"),
-        }
+    fn decode_opts(source: &str) -> LuaResult<PickerOpts> {
+        let lua = Lua::new();
+        PickerOpts::from_lua(lua.load(source).eval().unwrap(), &lua)
+    }
+
+    fn decode_config(source: &str) -> LuaResult<PickerConfig> {
+        decode_opts(source).map(|opts| opts.config)
     }
 
     #[test]
     fn decode_picker_items_string_form() {
-        let lua = Lua::new();
-        let value = eval(&lua, r#"{ "alpha", "beta" }"#);
-        let (table, specs) = decode_picker_items(&value).unwrap();
-        assert_eq!(table.len().unwrap(), 2);
+        let PickerItems { originals, specs } = decode_items(r#"{ "alpha", "beta" }"#).unwrap();
+        assert_eq!(originals.len(), 2);
         assert_eq!(
             specs,
             vec![
@@ -283,12 +315,10 @@ mod tests {
 
     #[test]
     fn decode_picker_items_table_form() {
-        let lua = Lua::new();
-        let value = eval(
-            &lua,
+        let PickerItems { specs, .. } = decode_items(
             r#"{ { label = "x", detail = "d", section = "s", section_detail = "sd", age = { secs = 1700000000, nanosecs = 400000000 } }, { label = "y" } }"#,
-        );
-        let (_, specs) = decode_picker_items(&value).unwrap();
+        )
+        .unwrap();
         assert_eq!(
             specs,
             vec![
@@ -313,8 +343,7 @@ mod tests {
     #[test_case(r#"{ { label = "x", age = { secs = 1, nanosecs = 1000000000 } } }"# ; "nanosecs_out_of_range")]
     #[test_case(r#"{ { label = "x", age = { secs = 1 } } }"# ; "missing_nanosecs")]
     fn picker_rejects_malformed_age(source: &str) {
-        let lua = Lua::new();
-        assert!(decode_picker_items(&eval(&lua, source)).is_err());
+        assert!(decode_items(source).is_err());
     }
 
     #[test_case(r#"42"# ; "non_table_items")]
@@ -325,19 +354,15 @@ mod tests {
     #[test_case(r#"{ { label = "x", section = 42 } }"# ; "non_string_section")]
     #[test_case(r#"{ { label = "x", section_detail = 42 } }"# ; "non_string_section_detail")]
     fn decode_picker_items_bad_shape_errors(source: &str) {
-        let lua = Lua::new();
-        let value = eval(&lua, source);
-        assert!(decode_picker_items(&value).is_err());
+        assert!(decode_items(source).is_err());
     }
 
     #[test]
     fn decode_picker_opts_footer_key_label_pairs() {
-        let lua = Lua::new();
-        let opts = eval_table(
-            &lua,
+        let config = decode_config(
             r#"{ footer = { { "Enter", "open" }, { "Ctrl+O", "edit" }, { "Ctrl+D", "delete" } } }"#,
-        );
-        let config = decode_picker_opts(Some(&opts)).unwrap();
+        )
+        .unwrap();
         assert_eq!(
             config.footer,
             Some(vec![
@@ -347,17 +372,16 @@ mod tests {
             ])
         );
 
-        let none = eval_table(&lua, "{}");
-        assert_eq!(decode_picker_opts(Some(&none)).unwrap().footer, None);
+        assert_eq!(decode_config("{}").unwrap().footer, None);
     }
 
     #[test_case(1usize, 0usize ; "cursor_one_is_zero_based")]
     #[test_case(3usize, 2usize ; "cursor_three_is_two_based")]
     fn decode_picker_opts_cursor(cursor: usize, expected: usize) {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, &format!(r#"{{ cursor = {cursor} }}"#));
         assert_eq!(
-            decode_picker_opts(Some(&opts)).unwrap().cursor,
+            decode_config(&format!(r#"{{ cursor = {cursor} }}"#))
+                .unwrap()
+                .cursor,
             Some(expected)
         );
     }
@@ -365,16 +389,12 @@ mod tests {
     #[test_case(0i64 ; "zero_rejected")]
     #[test_case(-1i64 ; "negative_rejected")]
     fn decode_picker_opts_bad_cursor(cursor: i64) {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, &format!(r#"{{ cursor = {cursor} }}"#));
-        assert!(decode_picker_opts(Some(&opts)).is_err());
+        assert!(decode_config(&format!(r#"{{ cursor = {cursor} }}"#)).is_err());
     }
 
     #[test]
     fn decode_picker_opts_submit_keys() {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, r#"{ submit_keys = { "ctrl+o", "enter" } }"#);
-        let config = decode_picker_opts(Some(&opts)).unwrap();
+        let config = decode_config(r#"{ submit_keys = { "ctrl+o", "enter" } }"#).unwrap();
         assert_eq!(
             config.submit_keys,
             vec![
@@ -386,58 +406,49 @@ mod tests {
 
     #[test]
     fn decode_picker_opts_bad_submit_key_errors() {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, r#"{ submit_keys = { "ctrl+o", "bogus" } }"#);
-        assert!(decode_picker_opts(Some(&opts)).is_err());
+        assert!(decode_config(r#"{ submit_keys = { "ctrl+o", "bogus" } }"#).is_err());
     }
 
     #[test_case(1234i64, 1234u64 ; "timeout_set")]
     #[test_case(0i64, 0 ; "zero_timeout_disables_the_window")]
     fn decode_picker_opts_timeout(ms: i64, expected_ms: u64) {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, &format!(r#"{{ timeout_ms = {ms} }}"#));
         let expected = (expected_ms > 0).then(|| Duration::from_millis(expected_ms));
-        assert_eq!(decode_picker_opts(Some(&opts)).unwrap().timeout, expected);
+        assert_eq!(
+            decode_config(&format!(r#"{{ timeout_ms = {ms} }}"#))
+                .unwrap()
+                .timeout,
+            expected
+        );
     }
 
     #[test]
     fn decode_picker_opts_negative_timeout_errors() {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, r#"{ timeout_ms = -1 }"#);
-        assert!(decode_picker_opts(Some(&opts)).is_err());
+        assert!(decode_config(r#"{ timeout_ms = -1 }"#).is_err());
     }
 
     #[test]
     fn decode_picker_opts_notify_initial_and_title() {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, r#"{ title = "Pick", notify_initial = true }"#);
-        let config = decode_picker_opts(Some(&opts)).unwrap();
+        let config = decode_config(r#"{ title = "Pick", notify_initial = true }"#).unwrap();
         assert_eq!(config.title.as_deref(), Some("Pick"));
         assert!(config.notify_initial);
-        assert!(!decode_picker_opts(None).unwrap().notify_initial);
+        assert!(!decode_config("{}").unwrap().notify_initial);
     }
 
     #[test_case(r#"{ title = 42 }"# ; "number_title")]
     #[test_case(r#"{ title = {} }"# ; "table_title")]
     fn decode_picker_opts_bad_title_errors(source: &str) {
-        let lua = Lua::new();
-        let opts = eval_table(&lua, source);
-        assert!(
-            decode_picker_opts(Some(&opts)).is_err(),
-            "{source} must not decode"
-        );
+        assert!(decode_config(source).is_err(), "{source} must not decode");
     }
 
     #[test]
     fn decode_picker_callbacks_only_from_opts() {
-        let lua = Lua::new();
-        let opts = eval_table(
-            &lua,
+        let opts = decode_opts(
             r#"{ on_change = function(item, index) end, on_timeout = function() end }"#,
-        );
-        let (on_change, on_timeout) = decode_picker_callbacks(Some(&opts));
-        assert!(on_change.is_some());
-        assert!(on_timeout.is_some());
-        assert_eq!(decode_picker_callbacks(None), (None, None));
+        )
+        .unwrap();
+        assert!(opts.on_change.is_some());
+        assert!(opts.on_timeout.is_some());
+        let opts = decode_opts("{}").unwrap();
+        assert!(opts.on_change.is_none() && opts.on_timeout.is_none());
     }
 }

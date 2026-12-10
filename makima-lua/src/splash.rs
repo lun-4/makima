@@ -1,8 +1,13 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use mlua::{Lua, Result as LuaResult, Table, Value};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::api::util::lua_serde::{from_lua, to_lua};
 use crate::docs::FnDoc;
 
 /// Max time the UI waits for a splash frame from the host. The pull is
@@ -11,6 +16,8 @@ use crate::docs::FnDoc;
 /// immediately), so a generous value keeps a load-starved Lua host from
 /// failing a frame without slowing the common case.
 pub const SPLASH_PULL_TIMEOUT: Duration = Duration::from_millis(100);
+const FIELD_STYLE: &str = "field";
+const STYLE_EXPECTED: &str = "a splash style name, \"#rrggbb\" or a {fg, bold} table";
 
 /// Style of one splash segment. `Field` keeps the fixed `" .:+*"` LUT so the
 /// bundled starfield is one segment per background row with no per-cell hex.
@@ -24,7 +31,7 @@ pub enum SplashStyle {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SplashRow {
     pub glyphs: String,
     pub style: SplashStyle,
@@ -103,76 +110,64 @@ fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     ))
 }
 
-fn parse_style(value: Value) -> LuaResult<SplashStyle> {
-    match value {
-        Value::String(s) => {
-            let s = s.to_string_lossy();
-            if s == "field" {
-                return Ok(SplashStyle::Field);
-            }
-            parse_hex(s.as_ref())
-                .map(|(r, g, b)| SplashStyle::Hex(r, g, b))
-                .ok_or_else(|| mlua::Error::runtime(format!("unknown splash style '{s}'")))
-        }
-        Value::Table(t) => {
-            let bold: bool = t.get::<bool>("bold").unwrap_or(false);
-            // `fg` is optional: an absent foreground degrades to the host
-            // theme's foreground. A stale `bg` key is ignored (the host
-            // always paints its own background).
-            let fg =
-                match t.get::<Option<String>>("fg")? {
-                    Some(fg) => Some(parse_hex(&fg).ok_or_else(|| {
-                        mlua::Error::runtime(format!("bad splash fg color '{fg}'"))
-                    })?),
-                    None => None,
-                };
-            Ok(SplashStyle::Rgba { fg, bold })
-        }
-        _ => Err(mlua::Error::runtime(
-            "splash segment style must be a string or a {fg,bold} table",
-        )),
+impl<'de> Deserialize<'de> for SplashStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(SplashStyleVisitor)
     }
 }
 
-fn parse_segment(value: Value) -> LuaResult<SplashRow> {
-    let Value::Table(t) = value else {
-        return Err(mlua::Error::runtime(
-            "each splash row must be an array of {glyphs, style} segments",
-        ));
-    };
-    let glyphs = t
-        .get::<Option<String>>("glyphs")?
-        .ok_or_else(|| mlua::Error::runtime("splash segment missing glyphs"))?;
-    let style_value = t
-        .get::<Option<Value>>("style")?
-        .ok_or_else(|| mlua::Error::runtime("splash segment missing style"))?;
-    let style = parse_style(style_value)?;
-    Ok(SplashRow { glyphs, style })
+struct SplashStyleVisitor;
+
+impl<'de> Visitor<'de> for SplashStyleVisitor {
+    type Value = SplashStyle;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(STYLE_EXPECTED)
+    }
+
+    fn visit_str<E: de::Error>(self, name: &str) -> Result<SplashStyle, E> {
+        if name == FIELD_STYLE {
+            return Ok(SplashStyle::Field);
+        }
+        parse_hex(name)
+            .map(|(r, g, b)| SplashStyle::Hex(r, g, b))
+            .ok_or_else(|| E::custom(format!("unknown splash style '{name}'")))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SplashStyle, A::Error> {
+        let RgbaStyle { fg, bold } = RgbaStyle::deserialize(MapAccessDeserializer::new(map))?;
+        let fg = fg
+            .map(|fg| {
+                parse_hex(&fg)
+                    .ok_or_else(|| de::Error::custom(format!("bad splash fg color '{fg}'")))
+            })
+            .transpose()?;
+        Ok(SplashStyle::Rgba { fg, bold })
+    }
+}
+
+/// `{fg?, bold?}`: an absent `fg` degrades to the host theme's foreground,
+/// and a stale `bg` key is ignored since the host paints its own background.
+#[derive(Deserialize)]
+struct RgbaStyle {
+    fg: Option<String>,
+    #[serde(default)]
+    bold: bool,
 }
 
 /// Convert a `splash.render` Lua return (a table of rows) into a `SplashFrame`.
 /// Row glyph strings are truncated so each row never exceeds `width`; missing
 /// rows or short rows are left as-is (the blitter clips and skips spaces).
 pub(crate) fn frame_from_lua(value: Value, width: u16, height: u16) -> LuaResult<SplashFrame> {
-    let Value::Table(rows_table) = value else {
-        return Err(mlua::Error::runtime("splash.render must return a table"));
-    };
+    let row_segments: Vec<Option<Vec<SplashRow>>> = from_lua(value)?;
     let mut rows: Vec<SplashRow> = Vec::new();
-    for i in 1..=height {
-        let row: Option<Value> = rows_table.get(i as i64)?;
-        let Some(row) = row else { continue };
-        let Value::Table(row_table) = row else {
-            return Err(mlua::Error::runtime("each splash row must be a table"));
-        };
+    for segments in row_segments.into_iter().take(height as usize).flatten() {
         let mut row_len = 0usize;
-        for seg in row_table.sequence_values::<Value>() {
-            let mut row = parse_segment(seg?)?;
+        for mut row in segments {
             row_len += row.glyphs.chars().count();
-            if row_len > width as usize {
-                while row_len > width as usize {
-                    row.glyphs.pop();
-                    row_len -= 1;
-                }
+            while row_len > width as usize {
+                row.glyphs.pop();
+                row_len -= 1;
             }
             rows.push(row);
             if row_len >= width as usize {
@@ -187,6 +182,13 @@ pub(crate) fn frame_from_lua(value: Value, width: u16, height: u16) -> LuaResult
     })
 }
 
+#[derive(Serialize)]
+struct VersionView<'a> {
+    current: &'a str,
+    latest: Option<&'a str>,
+    update_available: bool,
+}
+
 /// Guard-free read-only `makima.version()` returning `{ current, latest,
 /// update_available }`. The host owns the update check and pushes the result
 /// via [`Request::SetVersion`]; plugins only mirror it.
@@ -197,11 +199,14 @@ pub(crate) fn register_version_api(lua: &Lua, makima: &Table) -> LuaResult<()> {
             .as_deref()
             .cloned()
             .unwrap_or_default();
-        let t = lua.create_table()?;
-        t.set("current", info.current.as_str())?;
-        t.set("latest", info.latest.as_deref())?;
-        t.set("update_available", info.latest.is_some())?;
-        Ok(t)
+        to_lua(
+            lua,
+            &VersionView {
+                current: &info.current,
+                latest: info.latest.as_deref(),
+                update_available: info.latest.is_some(),
+            },
+        )
     })?;
     makima.set("version", f)?;
     Ok(())
@@ -247,18 +252,18 @@ mod tests {
     use test_case::test_case;
 
     const BAD_FG_MSG: &str = "bad splash fg color 'red'";
-    const MISSING_STYLE_MSG: &str = "splash segment missing style";
+    const MISSING_STYLE_MSG: &str = "missing field `style`";
 
     fn style_from_lua(source: &str) -> LuaResult<SplashStyle> {
         let lua = Lua::new();
         let value: Value = lua.load(source).eval()?;
-        parse_style(value)
+        from_lua(value)
     }
 
     fn segment_from_lua(source: &str) -> LuaResult<SplashRow> {
         let lua = Lua::new();
         let value: Value = lua.load(source).eval()?;
-        parse_segment(value)
+        from_lua(value)
     }
 
     #[test_case("{}", None, false ; "empty_table_degrades_to_host_fg")]

@@ -1001,7 +1001,7 @@ fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
                 return Ok(LuaValue::Nil);
             };
             match h.buf.read().first() {
-                Some(line) => Ok(LuaValue::Table(line_to_lua(lua, line)?)),
+                Some(line) => line_to_lua(lua, line),
                 None => Ok(LuaValue::Nil),
             }
         }

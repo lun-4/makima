@@ -184,7 +184,7 @@ pub(super) async fn restore_item(
         .ok()?;
     run_inline_tasks(lua, &scope).await;
 
-    if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
+    if let Some(buf) = crate::api::ui::buf::buf_from_reply(lua, &ret) {
         lock_cell(scope.handle()).root_buf = Some(buf);
     }
 

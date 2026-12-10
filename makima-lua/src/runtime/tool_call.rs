@@ -464,7 +464,7 @@ pub(super) async fn run_tool_call(
                 {
                     return reply;
                 }
-                if let Some(buf) = crate::api::ui::buf::buf_from_reply(&val) {
+                if let Some(buf) = crate::api::ui::buf::buf_from_reply(&lua, &val) {
                     lock_cell(&handle).root_buf = Some(buf);
                 }
                 ToolCallReply::from_lua_value_with_limits(&lua, &val, output_limits)
