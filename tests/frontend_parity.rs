@@ -1164,13 +1164,17 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
         CHILD_PROMPT.into(),
         &HistorySnapshot::new(vec![Message::user(CHILD_PROMPT.into())]),
     ));
-    for agent in [root_id, child_id] {
+    let admitted = BTreeSet::from([
+        (Some(root_id), TurnId::generate()),
+        (Some(child_id), TurnId::generate()),
+    ]);
+    for &(agent, turn) in &admitted {
         session.push_state(StoredStateRecord {
             seq: session.next_state_seq(),
-            agent: Some(agent),
+            agent,
             generation: 0,
             change: StateChange::Admitted {
-                turn: TurnId::generate(),
+                turn,
                 origin: StoredTurnOrigin::User,
             },
         });
@@ -1194,12 +1198,16 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
             .filter(|record| matches!(record.change, StateChange::Turn { .. }))
             .cloned()
             .collect();
+        assert_eq!(settled.len(), admitted.len());
         assert_eq!(
             settled
                 .iter()
-                .map(|record| record.agent)
+                .map(|record| match record.change {
+                    StateChange::Turn { turn, .. } => (record.agent, turn),
+                    _ => unreachable!(),
+                })
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from([Some(root_id), Some(child_id)])
+            admitted
         );
         for record in &settled {
             let StateChange::Turn { result, .. } = &record.change else {

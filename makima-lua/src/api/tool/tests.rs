@@ -7,9 +7,10 @@ use super::*;
 use crate::api::util::command::CommandHandlerMap;
 use crate::runtime::test_util::reply_from_lua;
 use makima_agent::tools::offload::PreviewShape;
+use test_case::test_case;
 
-#[test_case::test_case(false; "request_disconnected")]
-#[test_case::test_case(true; "reply_disconnected")]
+#[test_case(false; "request_disconnected")]
+#[test_case(true; "reply_disconnected")]
 fn mutable_path_transport_failure_is_cached(reply_disconnected: bool) {
     let (tx, rx) = flume::unbounded();
     let invocation = LuaToolInvocation {
@@ -56,11 +57,11 @@ fn mutable_path_reply_timeout_is_an_error() {
     drop(rx);
 }
 
-#[test_case::test_case(None, Some(Duration::from_millis(1900)), Some(Duration::from_millis(1900)); "fractional_inherited")]
-#[test_case::test_case(Some(Duration::from_secs(1)), Some(Duration::from_millis(1900)), Some(Duration::from_secs(1)); "tool_timeout_caps_inherited")]
-#[test_case::test_case(Some(Duration::from_secs(2)), Some(Duration::from_millis(1900)), Some(Duration::from_millis(1900)); "inherited_caps_tool_timeout")]
-#[test_case::test_case(Some(Duration::from_secs(2)), None, Some(Duration::from_secs(2)); "tool_timeout_only")]
-#[test_case::test_case(None, None, None; "unbounded")]
+#[test_case(None, Some(Duration::from_millis(1900)), Some(Duration::from_millis(1900)); "fractional_inherited")]
+#[test_case(Some(Duration::from_secs(1)), Some(Duration::from_millis(1900)), Some(Duration::from_secs(1)); "tool_timeout_caps_inherited")]
+#[test_case(Some(Duration::from_secs(2)), Some(Duration::from_millis(1900)), Some(Duration::from_millis(1900)); "inherited_caps_tool_timeout")]
+#[test_case(Some(Duration::from_secs(2)), None, Some(Duration::from_secs(2)); "tool_timeout_only")]
+#[test_case(None, None, None; "unbounded")]
 fn invocation_preserves_exact_deadline(
     timeout: Option<Duration>,
     inherited: Option<Duration>,
@@ -79,10 +80,10 @@ fn collect_twice(lua: &Lua) {
     lua.gc_collect().unwrap();
 }
 
-#[test_case::test_case("on_accept = true", true; "invalid_completion_hook")]
-#[test_case::test_case(r#"policy = "replace", mode = "replace""#, true; "conflicting_mode_and_policy")]
-#[test_case::test_case(r#"policy = "invalid""#, true; "invalid_policy")]
-#[test_case::test_case("", false; "missing_handler")]
+#[test_case("on_accept = true", true; "invalid_completion_hook")]
+#[test_case(r#"policy = "replace", mode = "replace""#, true; "conflicting_mode_and_policy")]
+#[test_case(r#"policy = "invalid""#, true; "invalid_policy")]
+#[test_case("", false; "missing_handler")]
 fn rejected_command_registration_releases_completion_capture(
     completion_fields: &str,
     with_handler: bool,
@@ -142,41 +143,41 @@ fn local_callbacks_release_captured_runtime_before_thread_teardown() {
     assert!(weak.upgrade().is_none());
 }
 
-#[test_case::test_case("echo", true ; "simple_name")]
-#[test_case::test_case("tool123", true ; "trailing_digits")]
-#[test_case::test_case("_leading", true ; "leading_underscore")]
-#[test_case::test_case("_", true ; "single_underscore")]
-#[test_case::test_case("snake_case_123", true ; "snake_with_digits")]
-#[test_case::test_case(&"a".repeat(TOOL_NAME_MAX), true ; "max_length_ok")]
-#[test_case::test_case("", false ; "empty")]
-#[test_case::test_case("../../bash", false ; "path_traversal")]
-#[test_case::test_case("foo bar", false ; "space")]
-#[test_case::test_case("1foo", false ; "leading_digit")]
-#[test_case::test_case("foo-bar", false ; "hyphen")]
-#[test_case::test_case("foo.bar", false ; "dot")]
-#[test_case::test_case("foo@bar", false ; "at_sign")]
-#[test_case::test_case("café", false ; "non_ascii")]
-#[test_case::test_case(&"a".repeat(TOOL_NAME_MAX + 1), false ; "too_long")]
+#[test_case("echo", true ; "simple_name")]
+#[test_case("tool123", true ; "trailing_digits")]
+#[test_case("_leading", true ; "leading_underscore")]
+#[test_case("_", true ; "single_underscore")]
+#[test_case("snake_case_123", true ; "snake_with_digits")]
+#[test_case(&"a".repeat(TOOL_NAME_MAX), true ; "max_length_ok")]
+#[test_case("", false ; "empty")]
+#[test_case("../../bash", false ; "path_traversal")]
+#[test_case("foo bar", false ; "space")]
+#[test_case("1foo", false ; "leading_digit")]
+#[test_case("foo-bar", false ; "hyphen")]
+#[test_case("foo.bar", false ; "dot")]
+#[test_case("foo@bar", false ; "at_sign")]
+#[test_case("café", false ; "non_ascii")]
+#[test_case(&"a".repeat(TOOL_NAME_MAX + 1), false ; "too_long")]
 fn tool_name_validation(name: &str, expected: bool) {
     assert_eq!(is_valid_tool_name(name), expected);
 }
 
-#[test_case::test_case(
+#[test_case(
         r#"{ llm_output = "c", image = { data = "aGVsbG8=" } }"#,
         "missing 'media_type'" ; "missing_media_type")]
-#[test_case::test_case(
+#[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png" } }"#,
         "missing base64 'data'" ; "missing_data")]
-#[test_case::test_case(
+#[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png", data = "" } }"#,
         "'data' is empty" ; "empty_data")]
-#[test_case::test_case(
+#[test_case(
         r#"{ llm_output = "c", image = "nope" }"#,
         "must be a table" ; "image_not_a_table")]
-#[test_case::test_case(
+#[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/bmp", data = "aGVsbG8=" } }"#,
         "unsupported tool image media_type" ; "unsupported_media_type")]
-#[test_case::test_case(
+#[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png", data = "!!!not base64!!!" } }"#,
         "not valid base64" ; "data_not_base64")]
 fn malformed_image_reply_fails_the_call(src: &str, expected: &str) {
@@ -207,8 +208,8 @@ fn invocation(input: Value) -> LuaToolInvocation {
     }
 }
 
-#[test_case::test_case(serde_json::json!({"timeout": 90}), Some(timeout_annotation(90)) ; "present")]
-#[test_case::test_case(serde_json::json!({}),              None                        ; "absent")]
+#[test_case(serde_json::json!({"timeout": 90}), Some(timeout_annotation(90)) ; "present")]
+#[test_case(serde_json::json!({}),              None                        ; "absent")]
 fn start_annotation_timeout(input: Value, expected: Option<String>) {
     let inv = LuaToolInvocation {
         start_annotation: Some(StartAnnotation::Timeout(Arc::from("timeout"))),
@@ -232,9 +233,9 @@ fn describe_falls_back_to_static_description_when_runtime_unavailable() {
     assert_eq!(tool.description(&ctx), "test");
 }
 
-#[test_case::test_case(None, false; "defaults_to_not_resumable")]
-#[test_case::test_case(Some(false), false; "explicit_not_resumable")]
-#[test_case::test_case(Some(true), true; "opt_in_resumable")]
+#[test_case(None, false; "defaults_to_not_resumable")]
+#[test_case(Some(false), false; "explicit_not_resumable")]
+#[test_case(Some(true), true; "opt_in_resumable")]
 fn register_tool_parses_resumable(value: Option<bool>, expected: bool) {
     let lua = Lua::new();
     let spec: Table = lua
@@ -260,9 +261,9 @@ fn register_tool_parses_resumable(value: Option<bool>, expected: bool) {
     assert_eq!(tool.resumable(), expected);
 }
 
-#[test_case::test_case("\"true\""; "string")]
-#[test_case::test_case("1"; "number")]
-#[test_case::test_case("{}"; "table")]
+#[test_case("\"true\""; "string")]
+#[test_case("1"; "number")]
+#[test_case("{}"; "table")]
 fn register_tool_rejects_non_boolean_resumable(value: &str) {
     let lua = Lua::new();
     let spec: Table = lua
@@ -365,8 +366,8 @@ fn permission_scope_extracted_at_parse_time() {
     );
 }
 
-#[test_case::test_case("format" ; "absent_field")]
-#[test_case::test_case("count" ; "non_string_field")]
+#[test_case("format" ; "absent_field")]
+#[test_case("count" ; "non_string_field")]
 fn permission_scope_field_invalid_forces_prompt(field: &str) {
     let input = serde_json::json!({"url": "https://example.com", "count": 42});
     let inv = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from(field))))
@@ -418,9 +419,9 @@ fn coerce_error_paths() {
     assert!(coerce_tool_result(&LuaValue::Table(lua.create_table().unwrap())).is_err());
 }
 
-#[test_case::test_case(LUA_FORMAT_MARKDOWN, LuaOutputFormat::Markdown ; "markdown")]
-#[test_case::test_case(LUA_FORMAT_PLAIN,    LuaOutputFormat::Plain    ; "plain")]
-#[test_case::test_case("unknown",           LuaOutputFormat::Plain    ; "unknown_defaults_to_plain")]
+#[test_case(LUA_FORMAT_MARKDOWN, LuaOutputFormat::Markdown ; "markdown")]
+#[test_case(LUA_FORMAT_PLAIN,    LuaOutputFormat::Plain    ; "plain")]
+#[test_case("unknown",           LuaOutputFormat::Plain    ; "unknown_defaults_to_plain")]
 fn extract_format_known_values(value: &str, expected: LuaOutputFormat) {
     let lua = Lua::new();
     let t = lua.create_table().unwrap();
@@ -767,10 +768,10 @@ fn start_annotation_returns_none_for_non_array_or_missing() {
     assert_eq!(wrong_key.start_annotation(), None);
 }
 
-#[test_case::test_case("edits", serde_json::json!({"edits": [1]}),      Some("1 edit")   ; "singular")]
-#[test_case::test_case("edits", serde_json::json!({"edits": [1, 2, 3]}), Some("3 edits")  ; "plural")]
-#[test_case::test_case("item",  serde_json::json!({"item": [1, 2]}),     Some("2 items")  ; "field_without_trailing_s")]
-#[test_case::test_case("edits", serde_json::json!({"edits": []}),        Some("0 edits")  ; "empty_array")]
+#[test_case("edits", serde_json::json!({"edits": [1]}),      Some("1 edit")   ; "singular")]
+#[test_case("edits", serde_json::json!({"edits": [1, 2, 3]}), Some("3 edits")  ; "plural")]
+#[test_case("item",  serde_json::json!({"item": [1, 2]}),     Some("2 items")  ; "field_without_trailing_s")]
+#[test_case("edits", serde_json::json!({"edits": []}),        Some("0 edits")  ; "empty_array")]
 fn start_annotation_count(field: &str, input: Value, expected: Option<&str>) {
     let inv = LuaToolInvocation {
         start_annotation: Some(StartAnnotation::Count(Arc::from(field))),

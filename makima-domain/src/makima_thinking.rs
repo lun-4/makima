@@ -335,6 +335,7 @@ impl<'de> Deserialize<'de> for ThinkingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_case::test_case;
 
     #[test]
     fn thinking_config_parses_aliases_and_budgets() {
@@ -448,8 +449,8 @@ mod tests {
         );
     }
 
-    #[test_case::test_case(None => ThinkingConfig::Off ; "none_is_off")]
-    #[test_case::test_case(Some(StoredThinking::Adaptive) => ThinkingConfig::Adaptive ; "some_converts")]
+    #[test_case(None => ThinkingConfig::Off ; "none_is_off")]
+    #[test_case(Some(StoredThinking::Adaptive) => ThinkingConfig::Adaptive ; "some_converts")]
     fn optional_stored_thinking_into_config(stored: Option<StoredThinking>) -> ThinkingConfig {
         ThinkingConfig::from(stored)
     }

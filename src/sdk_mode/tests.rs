@@ -89,6 +89,7 @@ const LEGACY_PLAN_FILE: &str = "legacy-sdk-plan.md";
 const LEGACY_PLAN_CONTENT: &str = "preserved legacy SDK plan";
 const UNSUPPORTED_SUBTYPE_ERROR: &str = "unsupported: future";
 const INVALID_PERMISSION_MODE_ERROR: &str = "invalid permission mode: bogus";
+const INVALID_MODEL_ERROR: &str = "invalid model";
 
 struct TerminalSyncGate {
     file: std::fs::File,
@@ -3724,18 +3725,25 @@ fn tool_use_on_fresh_synth_has_no_spurious_stop() {
     assert!(stop_pos > start_pos);
 }
 
-#[test_case(
-    serde_json::json!({"subtype": "future"}),
-    UNSUPPORTED_SUBTYPE_ERROR ;
-    "unknown_subtype_is_answered_as_unsupported"
-)]
+#[test_case(serde_json::json!({"subtype": "initialize"}), None ; "initialize_succeeds")]
+#[test_case(serde_json::json!({"subtype": "interrupt"}), None ; "interrupt_succeeds")]
 #[test_case(
     serde_json::json!({"subtype": "set_permission_mode", "mode": "bogus"}),
-    INVALID_PERMISSION_MODE_ERROR ;
+    Some(INVALID_PERMISSION_MODE_ERROR) ;
     "unknown_permission_mode_is_rejected"
 )]
-fn rejected_control_request_is_answered_with_its_error(request: Value, expected_error: &str) {
-    const REQUEST_ID: &str = "rejected";
+#[test_case(
+    serde_json::json!({"subtype": "set_model", "model": 1}),
+    Some(INVALID_MODEL_ERROR) ;
+    "non_string_model_is_rejected"
+)]
+#[test_case(
+    serde_json::json!({"subtype": "future"}),
+    Some(UNSUPPORTED_SUBTYPE_ERROR) ;
+    "unknown_subtype_is_answered_as_unsupported"
+)]
+fn control_request_is_answered_by_its_subtype(request: Value, expected_error: Option<&str>) {
+    const REQUEST_ID: &str = "control";
     let directory = tempfile::tempdir().unwrap();
     let cwd = directory.path().to_path_buf();
     let (out_tx, out_rx) = flume::unbounded();
@@ -3759,8 +3767,13 @@ fn rejected_control_request_is_answered_with_its_error(request: Value, expected_
         .find(|record| record["type"] == "control_response")
         .expect("the control request is answered");
     assert_eq!(response["response"]["request_id"], REQUEST_ID);
-    assert_eq!(response["response"]["subtype"], "error");
-    assert_eq!(response["response"]["error"], expected_error);
+    match expected_error {
+        Some(error) => {
+            assert_eq!(response["response"]["subtype"], "error");
+            assert_eq!(response["response"]["error"], error);
+        }
+        None => assert_eq!(response["response"]["subtype"], "success"),
+    }
     smol::block_on(session.current().close()).unwrap();
 }
 

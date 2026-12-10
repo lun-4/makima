@@ -2068,8 +2068,9 @@ fn dispatch_async_replies_with_timeout_without_deadlocking() {
 
 /// Esc on an async tool whose deadline also lapsed must say "cancelled",
 /// not "timed out after 0s": the handler already returned, so there is
-/// nothing left to clean up. The grace outlasts the reply wait, so a loop
-/// that waited it out would never reply.
+/// nothing left to clean up. A loop that honored the grace would skip the
+/// kill and fall through to the finish check, which replies with the
+/// nil-without-finish error instead.
 #[test]
 fn dispatch_async_cancel_outranks_deadline_with_no_grace() {
     let cell = TaskCell::new(cancelled_token(), Some(Instant::now()), None)
