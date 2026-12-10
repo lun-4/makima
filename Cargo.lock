@@ -3043,6 +3043,8 @@ version = "0.6.0"
 dependencies = [
  "futures-lite",
  "makima-domain",
+ "serde",
+ "serde_json",
  "test-case",
  "thiserror 2.0.20",
 ]

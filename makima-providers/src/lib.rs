@@ -18,8 +18,8 @@ pub(crate) mod types;
 pub use error::{AUTH_FAILED_MESSAGE, AgentError};
 pub use makima_domain::{Effort, ThinkingConfig};
 pub use model::{
-    FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelTier,
-    ThinkingSupport, TokenUsage, format_tokens,
+    FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelReport,
+    ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
 };
 pub use model_tiers::{ModelTiers, TierOverrides};
 pub use pricing::{model_cost, settle_session};
@@ -30,9 +30,9 @@ pub use registry::{
 pub use request_delivery::{RequestDelivery, RequestDeliveryMarker, RequestDeliveryTracker};
 pub use retry::{RetryKind, RetryState};
 pub use selection::{
-    CompleteModelSelection, FAST_VALUES, MODEL_FAST_KEY, MODEL_SPEC_KEY, MODEL_THINKING_KEY,
-    ModelCapabilities, ModelOption, ModelSelection, ModelSelectionError, parse_fast,
-    parse_thinking,
+    FAST_VALUES, MODEL_FAST_KEY, MODEL_THINKING_KEY, ModelCapabilities, ModelId, ModelIdError,
+    ModelIdPatch, ModelOption, ModelSelection, ModelSelectionError, ModelSelectionPatch,
+    ModelSettings, ModelSettingsPatch, parse_fast, parse_thinking,
 };
 pub use tokens::{
     ContextGauge, estimate_message_tokens, estimate_overhead_tokens, estimate_prompt_tokens,
@@ -41,7 +41,6 @@ pub use types::{
     ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER,
     IMAGE_EVICTED_NOTE, IMAGE_OMITTED_NOTE, IMAGE_PLACEHOLDER, IMAGE_UNUSABLE_NOTE, ImageMediaType,
     ImageSource, Invocation, InvocationPurpose, Message, MessageKind, ModelUsageRow,
-    ObservationSource, ProviderEvent, ProviderUsage, RequestOptions, Role, StopReason,
-    StreamResponse, THINKING_USAGE, ThinkingConfigExt, UsageLimit, UsageWindow,
-    adapt_images_for_model,
+    ObservationSource, ProviderEvent, ProviderUsage, Role, StopReason, StreamResponse,
+    THINKING_USAGE, ThinkingConfigExt, UsageLimit, UsageWindow, adapt_images_for_model,
 };
