@@ -41,6 +41,7 @@ use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::{
     AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
 };
+use makima_domain::id::MakimaId;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
 use ratatui::text::{Line, Span};
@@ -239,6 +240,19 @@ pub enum ToolStatus {
     Error,
 }
 
+/// Where an assistant or thinking message finds the generation its label
+/// comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LabelOrigin {
+    /// Not looked at yet: a reply that streamed in takes the live generation.
+    #[default]
+    Unset,
+    /// The history message it renders.
+    Message(MakimaId),
+    /// Fixed when it streamed in; `None` keeps the default label.
+    Generation(Option<u64>),
+}
+
 #[derive(Debug, Clone)]
 pub struct DisplayMessage {
     pub role: DisplayRole,
@@ -261,6 +275,9 @@ pub struct DisplayMessage {
     pub render_header: Option<BufferSnapshot>,
     pub snapshot_theme_gen: u64,
     pub thinking_collapsed: bool,
+    pub label_origin: LabelOrigin,
+    /// The resolved label prefix; the role's default until it is resolved.
+    pub label: Option<Arc<str>>,
 }
 
 impl DisplayMessage {
@@ -286,6 +303,8 @@ impl DisplayMessage {
             render_header: None,
             snapshot_theme_gen: 0,
             thinking_collapsed: false,
+            label_origin: LabelOrigin::Unset,
+            label: None,
         }
     }
 
@@ -323,6 +342,8 @@ impl DisplayMessage {
             render_header: None,
             snapshot_theme_gen: 0,
             thinking_collapsed: false,
+            label_origin: LabelOrigin::Unset,
+            label: None,
         }
     }
 

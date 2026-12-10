@@ -62,6 +62,11 @@ impl UiSink for EventLoop<'_> {
                 }
             }
             UiAction::Flash(text) => self.notify(text),
+            UiAction::MessageLabelChanged(label) => {
+                for session in &mut self.sessions {
+                    session.app.message_labels.invalidate(label);
+                }
+            }
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
                     tracing::warn!(%error, "failed to set window title");

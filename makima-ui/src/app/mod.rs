@@ -47,6 +47,7 @@ use crate::components::lua_float::FloatManager;
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
+use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
@@ -54,6 +55,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::StatusBar;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
+use crate::components::tool_display;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -464,6 +466,7 @@ pub struct App {
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
+    pub(crate) message_labels: MessageLabels,
     pub(crate) restore_in_progress: bool,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
@@ -563,6 +566,7 @@ impl App {
         command_runtime: Arc<CommandRuntime>,
         model_capabilities: Arc<ModelCapabilityCache>,
     ) -> color_eyre::Result<PreparedApp> {
+        tool_display::init_assistant_label(&agent_config.identity_name);
         let mut state = SessionState::from_session(&session)?;
         state.adopt(&config);
         let typewriter = ui_config.typewriter_ms_per_char;
@@ -666,6 +670,7 @@ impl App {
             image_paste_rx: vec![],
             #[cfg(test)]
             fixture_journal: None,
+            message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
             shell: shell::ShellState::default(),
             ui_config,
@@ -4066,6 +4071,7 @@ impl App {
             | self.tick_file_completion()
             | self.command_palette.tick();
         dirty |= self.tick_chats();
+        dirty |= self.sync_message_labels();
         while let Some(shown) = self.chats[0].take_splash_event() {
             // The autocmd is fire-and-forget; repainting is the frame pull's
             // job (which already reports dirty), so the event itself owes none.
@@ -4083,6 +4089,23 @@ impl App {
 
     fn tick_chats(&mut self) -> Dirty {
         Dirty::any(self.chats.iter_mut().map(Chat::tick))
+    }
+
+    fn sync_message_labels(&mut self) -> Dirty {
+        let arrived = self.message_labels.poll();
+        let projection = self.journal().map_or_else(
+            || Arc::clone(&self.state.projection),
+            |journal| journal.projection(),
+        );
+        self.message_labels.observe(&projection);
+        let root = projection.root_agent_id();
+        let labels = &mut self.message_labels;
+        Dirty::from(arrived)
+            | Dirty::any(
+                self.chats
+                    .iter_mut()
+                    .map(|chat| chat.sync_labels(root, labels)),
+            )
     }
 
     fn tick_file_picker(&mut self) -> Dirty {
@@ -4122,6 +4145,7 @@ impl App {
             self.file_completion.cadence(),
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
+            Cadence::when(self.message_labels.is_pending(), Cadence::PENDING),
             // Wake precisely at the 2s idle mark to promote a queued demand.
             Cadence::when(
                 !self.input_queue.is_empty() && !self.any_input_active(),
