@@ -239,14 +239,6 @@ fn validate_state_value(value: &JsonValue) -> LuaResult<()> {
     })
 }
 
-/// mlua reads `bool` by Lua truthiness and never fails, so `get::<bool>`
-/// answers `Ok(false)` for a missing key and quietly kills whatever
-/// `unwrap_or(true)` sat behind it. `Option<bool>` keeps absent apart from
-/// an explicit `false`.
-pub(crate) fn opt_bool(tbl: &Table, key: &str) -> Option<bool> {
-    tbl.get::<Option<bool>>(key).ok().flatten()
-}
-
 pub(crate) fn bytes_arg(val: &Value, what: &str) -> LuaResult<Vec<u8>> {
     match val {
         Value::String(s) => Ok(s.as_bytes().to_vec()),
@@ -530,26 +522,12 @@ mod tests {
 
     use super::{
         INVALID_MESSAGES, json_to_lua, lua_to_json, lua_to_json_within, messages_from_lua,
-        opt_bool, state_value_from_lua, state_value_to_lua,
+        state_value_from_lua, state_value_to_lua,
     };
     use makima_providers::ContentBlock;
     use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH};
     use mlua::UserData;
     use std::ffi::c_void;
-
-    const FLAG_KEY: &str = "flag";
-
-    #[test_case(None ; "missing_key_is_none")]
-    #[test_case(Some(true) ; "explicit_true")]
-    #[test_case(Some(false) ; "explicit_false_is_not_absent")]
-    fn opt_bool_distinguishes_absent_from_false(value: Option<bool>) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        if let Some(value) = value {
-            tbl.raw_set(FLAG_KEY, value).unwrap();
-        }
-        assert_eq!(opt_bool(&tbl, FLAG_KEY), value);
-    }
 
     #[test_case(Value::Nil, JsonValue::Null ; "nil_to_null")]
     #[test_case(Value::Boolean(true), JsonValue::Bool(true) ; "bool_true")]
