@@ -41,7 +41,7 @@ use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{Effort, StoredThinking};
 use makima_lua::ui_sink::NO_UI_ERR;
-use makima_providers::{ContentBlock, Message, Role, TokenUsage};
+use makima_providers::{ContentBlock, Message, ModelId, Role, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::model::read_model;
 use makima_storage::plans::{
@@ -270,7 +270,7 @@ impl Scenario {
         };
         assert_eq!(
             read_model(state),
-            saved.map(|(model, _)| format!("{PROVIDER}/{model}"))
+            saved.map(|(model, _)| ModelId::new(PROVIDER, model))
         );
         assert_eq!(
             read_prefs(state).default_thinking,
@@ -868,7 +868,7 @@ fn sdk_resume_restores_the_saved_mode(
     let plan = state.join(PLAN_FILE);
     std::fs::write(&plan, "").unwrap();
     let mut session: Session<Message, TokenUsage, ToolOutput> =
-        Session::new(&format!("{PROVIDER}/{MODEL}"), &work.to_string_lossy());
+        Session::new(ModelId::new(PROVIDER, MODEL), &work.to_string_lossy());
     session.replace_messages(vec![Message::user(PROMPT.into())]);
     let mode = AgentMode::Plan(plan.clone());
     let definition = ModeDef::default_for(ModeId::Plan);
@@ -963,13 +963,16 @@ fn resumed_lua_snapshot_includes_saved_and_new_usage(frontend: Frontend) {
     let work = home.path().canonicalize().unwrap().join("work");
     std::fs::create_dir(&work).unwrap();
     let storage = StateDir::from_path(home.path().join(".local/state").join(APP_DIR));
-    let active_model = format!("{PROVIDER}/{MODEL}");
-    let saved_model = format!("{PROVIDER}/{OTHER_MODEL}");
-    let mut session =
-        Session::<Message, TokenUsage, ToolOutput>::new(&active_model, &work.to_string_lossy());
+    let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+        ModelId::new(PROVIDER, MODEL),
+        &work.to_string_lossy(),
+    );
     session.bind_root_id(AgentId::generate()).unwrap();
     session.token_usage.input = SAVED_INPUT;
-    session.add_model_usage(&saved_model, session.token_usage.billed(Some(SAVED_COST)));
+    session.add_model_usage(
+        &ModelId::new(PROVIDER, OTHER_MODEL),
+        session.token_usage.billed(Some(SAVED_COST)),
+    );
     session.save(&storage).unwrap();
     let mut init = OpenOptions::new()
         .append(true)
@@ -1015,7 +1018,7 @@ assert(makima.api.create_autocmd({{ "{TURN_START}", "{TURN_END}" }}, {{
     drop(stdin);
     assert!(wait_exit(child).success());
 
-    let saved = json!({"model": saved_model, "input": SAVED_INPUT, "output": 0,
+    let saved = json!({"provider": PROVIDER, "id": OTHER_MODEL, "input": SAVED_INPUT, "output": 0,
         "cache_creation": 0, "cache_read": 0, "cost": SAVED_COST});
     assert_eq!(
         before["usage"],
@@ -1026,7 +1029,7 @@ assert(makima.api.create_autocmd({{ "{TURN_START}", "{TURN_END}" }}, {{
         after["usage"],
         json!({"total": {"input": SAVED_INPUT + REPLY_INPUT, "output": REPLY_OUTPUT,
         "cache_creation": 0, "cache_read": 0, "cost": SAVED_COST}, "models": [saved,
-        {"model": MODEL, "input": REPLY_INPUT, "output": REPLY_OUTPUT,
+        {"provider": PROVIDER, "id": MODEL, "input": REPLY_INPUT, "output": REPLY_OUTPUT,
          "cache_creation": 0, "cache_read": 0}]})
     );
 }
@@ -1041,7 +1044,7 @@ fn resumed_tool_start_can_run_a_command(frontend: Frontend) {
     std::fs::create_dir(&work).unwrap();
     let storage = StateDir::from_path(home.path().join(".local/state").join(APP_DIR));
     let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
-        &format!("{PROVIDER}/{MODEL}"),
+        ModelId::new(PROVIDER, MODEL),
         &work.to_string_lossy(),
     );
     let root = AgentId::generate();
@@ -1093,7 +1096,7 @@ fn eof_preserves_held_input(frontend: Frontend) {
     std::fs::create_dir(&work).unwrap();
     let storage = StateDir::from_path(home.path().join(".local/state").join(APP_DIR));
     let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
-        &format!("{PROVIDER}/{MODEL}"),
+        ModelId::new(PROVIDER, MODEL),
         &work.to_string_lossy(),
     );
     let root = AgentId::generate();
@@ -1146,7 +1149,7 @@ fn opted_out_recovery_settles_turns_once(frontend: Frontend) {
     std::fs::create_dir(&work).unwrap();
     let storage = StateDir::from_path(home.path().join(".local/state").join(APP_DIR));
     let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
-        &format!("{PROVIDER}/{MODEL}"),
+        ModelId::new(PROVIDER, MODEL),
         &work.to_string_lossy(),
     );
     let root_id = AgentId::generate();

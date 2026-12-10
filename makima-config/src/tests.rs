@@ -1,5 +1,5 @@
 use super::*;
-use makima_domain::Effort;
+use makima_domain::{Effort, ModelId};
 use test_case::test_case;
 
 #[cfg(unix)]
@@ -218,6 +218,10 @@ fn merge_overlay_wins_field_by_field() {
     assert_eq!(base.ui.flash_duration_ms, Some(2000), "base preserved");
 }
 
+fn model(text: &str) -> ModelId {
+    ModelId::parse(text).unwrap()
+}
+
 #[test]
 fn provider_model_lists_inherit_replace_and_clear() {
     let mut global = RawConfig {
@@ -240,8 +244,8 @@ fn provider_model_lists_inherit_replace_and_clear() {
     let provider = global.into_config().unwrap().provider;
     assert!(provider.allowed_models.is_empty());
     assert_eq!(provider.excluded_models, ["*/*-preview"]);
-    assert!(provider.model_policy.allows("openai/gpt-5"));
-    assert!(!provider.model_policy.allows("openai/gpt-5-preview"));
+    assert!(provider.model_policy.allows(&model("openai/gpt-5")));
+    assert!(!provider.model_policy.allows(&model("openai/gpt-5-preview")));
 }
 
 #[test]
@@ -258,10 +262,10 @@ fn model_policy_matches_qualified_specs() {
     .unwrap();
     let policy = &config.provider.model_policy;
 
-    assert!(policy.allows("openai/gpt-5"));
-    assert!(policy.allows("opencode/nvidia/openai/gpt-oss-120b"));
-    assert!(!policy.allows("anthropic/claude-sonnet-4-6"));
-    assert!(!policy.allows("opencode/gpt-5-preview"));
+    assert!(policy.allows(&model("openai/gpt-5")));
+    assert!(policy.allows(&model("opencode/nvidia/openai/gpt-oss-120b")));
+    assert!(!policy.allows(&model("anthropic/claude-sonnet-4-6")));
+    assert!(!policy.allows(&model("opencode/gpt-5-preview")));
 
     let exclude_only = RawConfig {
         provider: ProviderFileConfig {
@@ -272,12 +276,17 @@ fn model_policy_matches_qualified_specs() {
     }
     .into_config()
     .unwrap();
-    assert!(exclude_only.provider.model_policy.allows("openai/gpt-5"));
+    assert!(
+        exclude_only
+            .provider
+            .model_policy
+            .allows(&model("openai/gpt-5"))
+    );
     assert!(
         !exclude_only
             .provider
             .model_policy
-            .allows("anthropic/claude-sonnet-4-6")
+            .allows(&model("anthropic/claude-sonnet-4-6"))
     );
 }
 

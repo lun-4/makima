@@ -30,9 +30,7 @@ use makima_agent::headless::{
 };
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::coordinator::{SessionCoordinatorHandle, SessionReadHandle};
-use makima_agent::session::options::{
-    DISABLED_VALUE, ENABLED_VALUE, MODEL_OPTION_ID, YOLO_OPTION_ID,
-};
+use makima_agent::session::options::{DISABLED_VALUE, ENABLED_VALUE, YOLO_OPTION_ID};
 #[cfg(test)]
 use makima_agent::session::recovery::{OpenModel, SessionOpening, open_session};
 use makima_agent::session::recovery::{OpenSessionError, SessionSource, seed_fork};
@@ -62,9 +60,8 @@ use makima_lua::orchestration::{
 };
 #[cfg(test)]
 use makima_lua::session_snapshot::HeadlessObserver;
-use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
-use makima_providers::{ImageSource, Message, TokenUsage};
+use makima_providers::{ImageSource, Message, ModelId, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::sessions::{SESSIONS_DIR, Session};
@@ -467,7 +464,7 @@ impl SdkRuntime {
                 cli,
                 &params.cwd.to_string_lossy(),
                 storage,
-                &params.model.spec(),
+                params.model.id.clone(),
             )?,
         };
         let yolo = cli.yolo || params.permissions_config.yolo;
@@ -578,7 +575,7 @@ impl SdkRuntime {
             .collect();
         let init = serde_json::json!({
             "cwd": committed_config.context.cwd(), "tools": tools,
-            "model": committed_config.model.id, "permissionMode": permission_mode.as_str(),
+            "model": committed_config.model.id.id, "permissionMode": permission_mode.as_str(),
             "apiKeySource": "none", "mcp_servers": [],
             "slash_commands": commands.slash_commands(), "output_style": "default",
         });
@@ -640,7 +637,7 @@ impl SdkRuntime {
         ]);
         *self.discovery.lock_unpoisoned() = Some(self.catalog.discover(
             Arc::clone(&params.model_policy),
-            params.model.provider.to_string(),
+            params.model.id.provider.to_string(),
             |_| {},
         ));
         self.handle.activate();
@@ -747,7 +744,7 @@ impl SdkSession {
             return Err(sdk_command_error(WORK_ACTIVE));
         }
         old.handle.manager.wait_settled().await;
-        let seed = ResetSeed::new(&self.params.model.spec(), &self.params.cwd);
+        let seed = ResetSeed::new(self.params.model.id.clone(), &self.params.cwd);
         let prepared = SdkRuntime::prepare(self, Some(seed))
             .await
             .map_err(sdk_command_error)?;
@@ -979,6 +976,7 @@ fn handle_sdk_message(
                     coordinator,
                     shared,
                     commands: sdk_commands,
+                    catalog: &runtime.catalog,
                     set_mode: &set_mode,
                 },
             )?;
@@ -1288,7 +1286,7 @@ fn open_sdk_session(
     storage: &StateDir,
     model: OpenModel<'_>,
 ) -> Result<SessionOpening> {
-    let source = sdk_session_source(cli, cwd, storage, &model.startup.spec())?;
+    let source = sdk_session_source(cli, cwd, storage, model.startup.id.clone())?;
     match open_session(storage, source, model, Some(cwd)) {
         Err(OpenSessionError::Exists(_)) if cli.fork_session => Err(eyre!(FORK_DESTINATION_EXISTS)),
         result => Ok(result?),
@@ -1299,7 +1297,7 @@ fn sdk_session_source(
     cli: &Cli,
     cwd: &str,
     storage: &StateDir,
-    startup_model: &str,
+    startup_model: ModelId,
 ) -> Result<SessionSource> {
     let pinned = cli
         .session_id
@@ -1377,6 +1375,7 @@ struct ControlRequestContext<'a> {
     coordinator: &'a SessionCoordinatorHandle,
     shared: &'a Mutex<Shared>,
     commands: &'a SdkCommands,
+    catalog: &'a ModelCatalog,
     set_mode: &'a ModeSetter<'a>,
 }
 
@@ -1578,6 +1577,7 @@ fn handle_control_request(
         coordinator,
         shared,
         commands,
+        catalog,
         set_mode,
     } = ctx;
     let ok = Some(Value::Object(Default::default()));
@@ -1618,18 +1618,9 @@ fn handle_control_request(
             }
         }
         InboundControlRequestType::SetModel => {
-            let read = coordinator.read();
-            let current_model = read.model().unwrap_or_default();
-            let options = read.options();
-            let known: Vec<&str> = options
-                .options
-                .iter()
-                .filter(|option| option.definition.id.as_ref() == MODEL_OPTION_ID)
-                .flat_map(|option| option.definition.values.iter())
-                .map(|value| value.value.as_ref())
-                .collect();
-            match resolve_set_model(cr.request.extra.get("model"), &current_model, &known) {
-                Some(spec) => match smol::block_on(coordinator.set_option(MODEL_OPTION_ID, spec)) {
+            let current = coordinator.read().model();
+            match resolve_set_model(cr.request.extra.get("model"), current, &catalog.snapshot()) {
+                Some(model) => match smol::block_on(coordinator.set_model(model.into())) {
                     Ok(_) => writer.emit_control_response(&cr.request_id, ok, None),
                     Err(error) => {
                         writer.emit_control_response(&cr.request_id, None, Some(error.to_string()))
@@ -1648,29 +1639,25 @@ fn handle_control_request(
     }
 }
 
-/// The spec a `set_model` request names; the coordinator validates it.
+/// The model a `set_model` request names; the coordinator validates it.
 fn resolve_set_model(
     model_val: Option<&Value>,
-    current_model: &str,
-    known: &[&str],
-) -> Option<String> {
+    current: Option<ModelId>,
+    known: &[ModelId],
+) -> Option<ModelId> {
     match model_val? {
-        Value::Null => Some(current_model.to_owned()),
-        Value::String(model_str) => Some(resolve_model_spec(model_str, known)),
+        Value::Null => current,
+        Value::String(text) => resolve_wire_model(text, known),
         _ => None,
     }
 }
 
-/// A bare model id names the first {known} spec with that id, the way SDK
-/// clients send ids without a provider.
-fn resolve_model_spec(model_id: &str, known: &[&str]) -> String {
-    if model_id.contains('/') {
-        return model_id.to_string();
-    }
-    known
-        .iter()
-        .find(|spec| spec.split_once('/').is_some_and(|(_, id)| id == model_id))
-        .map_or_else(|| model_id.to_string(), |spec| spec.to_string())
+/// SDK clients send ids without a provider: a bare id names the first
+/// {known} model with that id.
+fn resolve_wire_model(text: &str, known: &[ModelId]) -> Option<ModelId> {
+    ModelId::parse(text)
+        .ok()
+        .or_else(|| known.iter().find(|model| *model.id == *text).cloned())
 }
 
 fn decode_permission_response(data: &Value) -> PermissionAnswer {
@@ -1802,7 +1789,7 @@ impl EventPump {
     fn model_id(&self) -> String {
         self.read
             .model()
-            .and_then(|spec| Model::parse_spec(&spec).ok().map(|(_, id)| id.to_owned()))
+            .map(|model| model.id.to_string())
             .unwrap_or_default()
     }
 
@@ -1945,7 +1932,7 @@ impl EventPump {
                 self.writer.emit(WireInner::Assistant(AssistantPayload {
                     message: AssistantMessage {
                         id: wire_uuid(),
-                        model: tc.model.clone(),
+                        model: tc.model.to_string(),
                         role: "assistant",
                         content: map_tool_names_in_content(&content_value),
                         stop_reason: None,
