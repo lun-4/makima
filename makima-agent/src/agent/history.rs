@@ -394,6 +394,7 @@ impl History {
                         input: None,
                         promoted: None,
                         preambles: Vec::new(),
+                        after_message: self.snapshot.ids.last().copied(),
                     },
                 },
             });

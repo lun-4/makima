@@ -47,6 +47,10 @@ pub enum StateChange {
         promoted: Option<MakimaId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preambles: Vec<MakimaId>,
+        /// The last history message before the turn's input, so a message can
+        /// be traced back to the turn that produced it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_message: Option<MakimaId>,
     },
     JoinedInput {
         turn: TurnId,
@@ -725,6 +729,7 @@ impl SessionStateReducer {
                 input,
                 promoted,
                 preambles,
+                ..
             } => {
                 if !preambles.is_empty() {
                     Arc::make_mut(&mut scope.preambles).retain(|(id, _)| !preambles.contains(id));
@@ -1037,6 +1042,26 @@ mod tests {
         let scope = &restored.scopes[&Some(agent)];
         assert!(scope.turn_inputs.is_empty());
         assert_eq!(scope.admitted.contains_key(&turn), !terminal);
+    }
+
+    #[test_case(Some(MakimaId::generate()) ; "anchored")]
+    #[test_case(None ; "unanchored")]
+    fn turn_input_anchor_round_trips_and_stays_off_the_wire_when_absent(
+        after_message: Option<MakimaId>,
+    ) {
+        let change = StateChange::TurnInput {
+            turn: TurnId::generate(),
+            input: None,
+            promoted: None,
+            preambles: Vec::new(),
+            after_message,
+        };
+        let encoded = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            encoded.get("after_message").is_some(),
+            after_message.is_some()
+        );
+        assert_eq!(serde_json::from_value::<StateChange>(encoded).unwrap(), change);
     }
 
     #[test_case(false, Some("keep the API notes"); "pending_with_instructions")]
