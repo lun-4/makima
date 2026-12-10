@@ -1271,6 +1271,10 @@ impl AgentActorHandle {
         )
     }
 
+    /// Spawns a restored actor that waits for `start`. A gate dropped before it
+    /// fires means the activation never committed, so the actor shuts down and
+    /// keeps its restored work for the rollback instead of closing, which would
+    /// journal its restored deliveries as dropped.
     pub(crate) fn spawn_managed_restored(
         agent_id: AgentId,
         restoration: ActorRestoration,
@@ -1338,7 +1342,8 @@ impl AgentActorHandle {
             .as_ref()
             .filter(|journal| journal.is_persistent())
             .cloned();
-        history = if restoration.is_some() {
+        let restored = restoration.is_some();
+        history = if restored {
             history.with_restored_mirror(Arc::clone(&mirror))
         } else {
             history.with_mirror(Arc::clone(&mirror))
@@ -1585,7 +1590,11 @@ impl AgentActorHandle {
                     })
                     .await;
                 if !started {
-                    deferred_handle.close();
+                    if restored {
+                        deferred_handle.shutdown();
+                    } else {
+                        deferred_handle.close();
+                    }
                     return;
                 }
             }

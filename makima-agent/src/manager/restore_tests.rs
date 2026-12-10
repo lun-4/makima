@@ -40,8 +40,9 @@ use super::{
 use crate::CompactionOutcome;
 use crate::SubmitWhen;
 use crate::{
-    ActorBackend, AgentId, AgentInput, AgentMode, BackendResult, History, HistorySnapshot, ModeDef,
-    ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId, WorkKind,
+    ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, History,
+    HistorySnapshot, ModeDef, ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId,
+    WorkKind,
     actor::{
         ActiveCancel, ActorCheckpoint, ActorHistory, ChildDelivery, EffectiveAgentConfig,
         TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
@@ -950,6 +951,41 @@ fn restored_report_survives_initializer_failure_and_hydrates_once() {
         assert_eq!(actor.inner.state.lock().unwrap().deliveries.len(), 0);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         assert_eq!(manager.active_agent_count(), 0);
+    });
+}
+
+#[test]
+fn dropped_waiter_keeps_activation_committed_by_finish_with() {
+    smol::block_on(async {
+        let records = records();
+        let parent = records[0].id;
+        let journal = journal(&records);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (initialized, initializing) = flume::bounded(1);
+        let (release, wait) = flume::bounded(1);
+        let mut activation = Box::pin(manager.ensure_resident_with(parent, |_| async move {
+            let mut resident = resident();
+            resident.initialize = Some(Box::new(move |input| {
+                initialized.send(input.actor.clone()).unwrap();
+                Box::pin(input.finish_with(async move {
+                    wait.recv_async().await.unwrap();
+                    Ok(())
+                }))
+            }));
+            Ok(resident)
+        }));
+        assert!(poll_once(activation.as_mut()).await.is_none());
+        let actor = initializing.recv_async().await.unwrap();
+        release.send(()).unwrap();
+        poll_until(HANG_GUARD, || {
+            manager.cleanup_tasks_finished().then_some(())
+        })
+        .await
+        .unwrap();
+        drop(activation);
+        assert_eq!(actor.lifecycle(), ActorLifecycle::Open);
+        assert!(manager.resident_actor(parent).unwrap().same_actor(&actor));
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 

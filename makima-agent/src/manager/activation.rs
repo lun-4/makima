@@ -25,31 +25,6 @@ use std::sync::Arc;
 use std::task::Poll;
 use tracing::warn;
 
-/// Shuts an unstarted restored actor down before its last start gate drops: a
-/// dropped gate alone makes the actor close itself, and closing journals its
-/// restored deliveries as dropped while the rollback would have kept them.
-/// A gate still held elsewhere (a finishing initialization) owns the outcome.
-struct UnstartedActor {
-    actor: AgentActorHandle,
-    start: flume::Sender<()>,
-    started: bool,
-}
-
-impl UnstartedActor {
-    fn start(mut self) {
-        let _ = self.start.try_send(());
-        self.started = true;
-    }
-}
-
-impl Drop for UnstartedActor {
-    fn drop(&mut self) {
-        if !self.started && self.start.sender_count() == 1 {
-            self.actor.shutdown();
-        }
-    }
-}
-
 impl AgentManagerHandle {
     pub fn set_reactivator(&self, reactivator: Option<Arc<dyn AgentReactivator>>) {
         let previous = std::mem::replace(&mut *self.0.reactivator.lock_unpoisoned(), reactivator);
@@ -411,11 +386,6 @@ impl AgentManagerHandle {
             resident.config,
             actor_start,
         );
-        let unstarted = UnstartedActor {
-            actor: actor.clone(),
-            start,
-            started: false,
-        };
         let task = self.track_runner(
             incarnation.agent_id,
             incarnation.reservation,
@@ -459,7 +429,7 @@ impl AgentManagerHandle {
                     agent: agent.clone(),
                     actor: actor.clone(),
                     incarnation: incarnation.clone(),
-                    start: unstarted.start.clone(),
+                    start: start.clone(),
                 })
             }))
             .map_err(|_| ReactivationError::Panicked)?;
@@ -476,7 +446,7 @@ impl AgentManagerHandle {
         if let Some(attempt) = self.finish_activation(incarnation, &actor, false)? {
             attempt.wait().await?;
         }
-        unstarted.start();
+        let _ = start.try_send(());
         Ok(agent)
     }
 
