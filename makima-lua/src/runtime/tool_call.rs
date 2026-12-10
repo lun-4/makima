@@ -11,12 +11,14 @@ use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::into_lua_serde;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::offload::OutputLimits;
 use makima_agent::tools::{HeaderResult, ToolLive};
 use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_domain::id::MakimaId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
+use serde::Serialize;
 use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
@@ -29,6 +31,14 @@ const MUTABLE_PATH_UNAVAILABLE: &str = "mutable_path callback is unavailable";
 const MUTABLE_PATH_INVALID_RESULT: &str = "mutable_path callback must return a string or nil";
 const NIL_WITHOUT_FINISH_MSG: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
+
+/// The context a mutable_path callback receives.
+#[derive(Serialize)]
+struct MutablePathContext {
+    cwd: String,
+}
+
+into_lua_serde!(MutablePathContext);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compute_mutable_path(
@@ -66,8 +76,9 @@ pub(super) async fn compute_mutable_path(
     let scope = TaskScope::new(lua, cell);
     let run = async {
         let input = json_to_lua(lua, &input)?;
-        let context = lua.create_table()?;
-        context.set("cwd", cwd.to_string_lossy().as_ref())?;
+        let context = MutablePathContext {
+            cwd: cwd.to_string_lossy().into_owned(),
+        };
         func.call_async::<LuaValue>((input, context)).await
     };
     let stopped = async {

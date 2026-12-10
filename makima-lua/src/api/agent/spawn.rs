@@ -6,7 +6,7 @@ use super::{
 };
 use super::{LuaActorBackend, LuaActorState, SessionBlueprint, relay_session_events_scoped};
 use crate::agent_errors::AgentApiError;
-use crate::api::tool::parse_audience;
+use crate::api::tool::ToolAudiences;
 use crate::api::util::convert::{lua_to_json, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, try_pair};
@@ -546,8 +546,9 @@ pub(super) fn add_lua_local_tools(
             "description": description,
             "input_schema": sanitized_schema,
         }));
-        let audience =
-            parse_audience(spec.get::<Option<Table>>("audiences")?, ToolAudience::MODEL)?;
+        let audience = spec
+            .get::<Option<ToolAudiences>>("audiences")?
+            .map_or(ToolAudience::MODEL, |ToolAudiences(audience)| audience);
         let weak = lua.weak();
         let owner = crate::runtime::current_plugin(lua)
             .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin));

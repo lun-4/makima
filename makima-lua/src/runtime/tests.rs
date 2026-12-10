@@ -15,7 +15,7 @@ use super::hooks::run_pre_tool_call_hook;
 use super::modules::install_compiler;
 use super::plugins::{PluginMap, PluginOwner, ToolKeys};
 use super::request::Request;
-use super::restore::extract_restore_reply;
+use super::restore::RestoreReply;
 use super::task::{
     CommandTaskInvocation, DelegatedTool, KillReason, SPAWN_QUEUE_NOT_INIT, TaskCell, TaskHandle,
     TaskScope, active_task, active_task_id, current_managed_turn, dispatch_host_autocmd,
@@ -54,7 +54,7 @@ use makima_commands::{
 };
 use makima_config::Shell;
 use makima_domain::LockExt;
-use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -991,7 +991,7 @@ fn extract_restore_reply_userdata_returns_body_only() {
     let handle = make_buf_handle("restored line");
     let ud = lua.create_userdata(handle).unwrap();
     let val = LuaValue::UserData(ud);
-    let reply = extract_restore_reply(&val).expect("should extract from userdata");
+    let reply = RestoreReply::from_lua(val, &lua).expect("should extract from userdata");
     assert_eq!(reply.body.unwrap().first_line_text(), "restored line");
     assert!(reply.header.is_none());
 }
@@ -1005,7 +1005,7 @@ fn extract_restore_reply_table_with_body_and_header() {
     t.set("body", body).unwrap();
     t.set("header", header).unwrap();
     let val = LuaValue::Table(t);
-    let reply = extract_restore_reply(&val).unwrap();
+    let reply = RestoreReply::from_lua(val, &lua).unwrap();
     assert_eq!(reply.body.unwrap().first_line_text(), "body");
     assert_eq!(reply.header.unwrap().first_line_text(), "header");
 }

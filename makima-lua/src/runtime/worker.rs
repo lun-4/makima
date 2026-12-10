@@ -8,9 +8,9 @@ use super::plugins::LuaRuntime;
 use super::request::{Request, RequestLanes};
 use super::restore::{RestoreTracker, spawn_restore};
 use super::task::{
-    ScopedFuture, TaskCell, TaskScope, bind_plugin_owner, dispatch_host_autocmd, lock_cell,
-    resolve_root_buf, run_command_completion_scoped, run_command_scoped, run_detached, run_scoped,
-    set_lua_command_options, with_jobs,
+    CommandArgs, ScopedFuture, TaskCell, TaskScope, bind_plugin_owner, dispatch_host_autocmd,
+    lock_cell, resolve_root_buf, run_command_completion_scoped, run_command_scoped, run_detached,
+    run_scoped, with_jobs,
 };
 use super::tool_call::{
     compute_header, compute_mutable_path, run_describe, run_tool_call, run_tool_start,
@@ -552,11 +552,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let lua = rt.lua.clone();
                                 ex.spawn(async move {
-                                    let options_invocation = invocation.clone();
+                                    let opts = CommandArgs::new(&invocation);
                                     let run = async {
                                         bind_plugin_owner(&lua, plugin.clone(), owner)?;
-                                        let opts = lua.create_table()?;
-                                        set_lua_command_options(&lua, &opts, &options_invocation)?;
                                         let ctx = target
                                             .map_err(mlua::Error::runtime)?
                                             .map(|target| LuaCtx::trusted_context_with_incarnation(

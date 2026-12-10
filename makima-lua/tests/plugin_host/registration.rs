@@ -10,6 +10,14 @@ const BUNDLED_STRATEGY_PLUGIN: &str = "lib";
 
 const STRATEGY_OWNED_ERROR: &str = "already registered by plugin";
 
+const RULE_TOOL_MISSING: &str = "missing field `tool`";
+
+const RULE_SCOPE_MISSING: &str = "missing field `scope`";
+
+const RULE_EFFECT_INVALID: &str = "unknown variant `maybe`";
+
+const RULE_KEY_UNKNOWN: &str = "unknown field `bogus`";
+
 const BAD_NAME_SRC: &str = r#"name = "bad name!", description = "test""#;
 
 const EMPTY_DESC_SRC: &str = r#"name = "valid_name", description = """#;
@@ -126,11 +134,11 @@ fn permission_rule_without_capability_is_dropped() {
 #[test_case(r#"{ tool = "srv.tool", scope = "/x/**" }"#, "only native tools are allowed" ; "mcp_tool")]
 #[test_case(r#"{ tool = "mcp:srv", scope = "/x/**" }"#, "invalid tool name" ; "invalid_tool_chars")]
 #[test_case(r#"{ tool = "*", scope = "/x/**" }"#, "only native tools are allowed" ; "wildcard_tool")]
-#[test_case(r#"{ scope = "/x/**" }"#, "'tool' must be a native tool name string" ; "missing_tool")]
-#[test_case(r#"{ tool = "edit" }"#, "'scope' must be a string" ; "missing_scope")]
+#[test_case(r#"{ scope = "/x/**" }"#, RULE_TOOL_MISSING ; "missing_tool")]
+#[test_case(r#"{ tool = "edit" }"#, RULE_SCOPE_MISSING ; "missing_scope")]
 #[test_case(r#"{ tool = "edit", scope = "" }"#, "'scope' must be non-empty" ; "empty_scope")]
-#[test_case(r#"{ tool = "edit", scope = "/x/**", effect = "maybe" }"#, "invalid effect 'maybe'" ; "bad_effect")]
-#[test_case(r#"{ tool = "edit", scope = "/x/**", bogus = 1 }"#, "unknown key 'bogus'" ; "unknown_key")]
+#[test_case(r#"{ tool = "edit", scope = "/x/**", effect = "maybe" }"#, RULE_EFFECT_INVALID ; "bad_effect")]
+#[test_case(r#"{ tool = "edit", scope = "/x/**", bogus = 1 }"#, RULE_KEY_UNKNOWN ; "unknown_key")]
 fn permission_rule_validation_rejects(spec: &str, expected_err: &str) {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();

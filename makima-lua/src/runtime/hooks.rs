@@ -5,11 +5,14 @@ use super::task::{TaskCell, TaskScope, run_awaited, run_scoped};
 use super::tool_call::strip_traceback;
 use super::{HookRun, PreToolHookRun};
 use crate::api::slot::run_host_chain;
-use crate::api::util::convert::{json_to_lua, lua_to_json_strict, lua_to_json_within};
+use crate::api::util::convert::{json_to_lua, lua_to_json_within};
+use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
 use crate::plugin_permissions::PluginPermissions;
 use makima_agent::agent::compaction::{CompactionCall, CompactionError, CompactionReplacement};
 use makima_agent::tools::hook::{Authority, HOOK_FAILED_REJECTION, PreToolVerdict, Verdict};
 use mlua::{Lua, MultiValue, Value as LuaValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -17,6 +20,28 @@ const RUNTIME_ERROR_PREFIX: &str = "runtime error: ";
 const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
 /// The ctx method a cancelled compaction ctx makes raise `{ kind = "cancelled" }`.
 const CTX_AGENT_METHOD: &str = "agent";
+const HOOK_INPUT_ERR: &str = "hook answered input with a non-table value";
+
+/// What a pre-tool-call hook answers besides `nil`: exactly one of
+/// `{ reject = string }`, `{ abort = string }` or `{ input = table }`.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PreToolAnswer {
+    Reject(String),
+    Abort(String),
+    Input(LuaJson),
+}
+
+from_lua_serde!(PreToolAnswer);
+
+/// The `opts` a compaction strategy receives.
+#[derive(Serialize)]
+struct CompactionStrategyInput<'a> {
+    instructions: Option<&'a str>,
+    context_size: u32,
+    context_window: Option<u32>,
+    request_tokens: u32,
+}
 
 /// Whether a plugin may layer this host slot at all.
 ///
@@ -168,13 +193,17 @@ pub(super) async fn run_pre_tool_call_hook(
     let answer = covered(
         Some(GateGuard::new(gate)),
         until_abandoned(
-            run_scoped(lua, scope, handler.call_async::<LuaValue>(args)),
+            run_scoped(
+                lua,
+                scope,
+                handler.call_async::<Option<PreToolAnswer>>(args),
+            ),
             &handle,
         ),
     )
     .await;
     let verdict = match answer {
-        Ok(Ok(answer)) => pre_tool_verdict(lua, &answer),
+        Ok(Ok(answer)) => pre_tool_verdict(answer),
         Ok(Err(error)) => Err(strip_traceback(&error)),
         Err(reason) => Err(reason.to_owned()),
     };
@@ -207,11 +236,15 @@ pub(super) async fn run_compaction_strategy(
     let handle = Arc::clone(scope.handle());
     ctx.bind_origin(&handle);
     let args = (|| {
-        let opts = lua.create_table()?;
-        opts.set("instructions", call.instructions.as_deref())?;
-        opts.set("context_size", call.context_size)?;
-        opts.set("context_window", call.context_window)?;
-        opts.set("request_tokens", invocation.request_tokens())?;
+        let opts = to_lua(
+            lua,
+            &CompactionStrategyInput {
+                instructions: call.instructions.as_deref(),
+                context_size: call.context_size,
+                context_window: call.context_window,
+                request_tokens: invocation.request_tokens(),
+            },
+        )?;
         let agent = lua.create_userdata(agent)?;
         crate::api::compaction::raise_cancelled_as_table(lua, &agent)?;
         let ctx = lua.create_userdata(ctx)?;
@@ -252,26 +285,14 @@ fn strategy_failure(error: &mlua::Error) -> String {
         .to_owned()
 }
 
-fn pre_tool_verdict(lua: &Lua, answer: &LuaValue) -> Result<PreToolVerdict, String> {
-    let table = match answer {
-        LuaValue::Nil => return Ok(PreToolVerdict::Run),
-        LuaValue::Table(table) => table,
-        other => return Err(format!("hook returned a {}", other.type_name())),
-    };
-    let mut fields = table.pairs::<String, LuaValue>();
-    let (key, value) = match (fields.next(), fields.next()) {
-        (Some(field), None) => field.map_err(|error| error.to_string())?,
-        _ => return Err("hook answer must have exactly one field".into()),
-    };
-    match (key.as_str(), value) {
-        ("reject", LuaValue::String(text)) => Ok(PreToolVerdict::Reject(text.to_string_lossy())),
-        ("abort", LuaValue::String(reason)) => Ok(PreToolVerdict::Abort(reason.to_string_lossy())),
-        ("input", input @ LuaValue::Table(_)) => lua_to_json_strict(lua, &input)
-            .map(PreToolVerdict::Replace)
-            .map_err(|error| error.to_string()),
-        (key, value) => Err(format!(
-            "hook answered {key} = {}; expected reject, abort (strings) or input (table)",
-            value.type_name()
-        )),
+fn pre_tool_verdict(answer: Option<PreToolAnswer>) -> Result<PreToolVerdict, String> {
+    match answer {
+        None => Ok(PreToolVerdict::Run),
+        Some(PreToolAnswer::Reject(text)) => Ok(PreToolVerdict::Reject(text)),
+        Some(PreToolAnswer::Abort(reason)) => Ok(PreToolVerdict::Abort(reason)),
+        Some(PreToolAnswer::Input(LuaJson(input @ Value::Object(_)))) => {
+            Ok(PreToolVerdict::Replace(input))
+        }
+        Some(PreToolAnswer::Input(_)) => Err(HOOK_INPUT_ERR.to_owned()),
     }
 }
