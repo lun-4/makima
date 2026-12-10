@@ -98,9 +98,9 @@ verify() {
   for r in "${recipes[@]}"; do chain+="just $r && "; done
   local script
   script=$(<"$REMOTE_CI")
-  [[ $script == *"-- just ci"* ]] || die "could not patch $REMOTE_CI (no '-- just ci')"
+  [[ $script == *$'\njust ci\n'* ]] || die "could not patch $REMOTE_CI (no 'just ci' line)"
   tmp=$(mktemp) log=$(mktemp)
-  printf '%s\n' "${script/"-- just ci"/"-- sh -c '${chain}cargo build --release -p makima && \"\$CARGO_TARGET_DIR\"/release/makima --version'"}" > "$tmp"
+  printf '%s\n' "${script/$'\njust ci\n'/$'\n'"sh -c '${chain}cargo build --release -p makima && \"\$CARGO_TARGET_DIR\"/release/makima --version'"$'\n'}" > "$tmp"
   echo "release: running remote ${recipes[*]} + release build, log at $log"
   bash "$tmp" > "$log" 2>&1 || { rm -f "$tmp"; tail -30 "$log"; die "remote verify failed, full log at $log"; }
   rm -f "$tmp"

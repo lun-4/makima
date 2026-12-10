@@ -125,6 +125,7 @@ fn extract_params(schema: &Value) -> Vec<Param> {
             description,
         });
     }
+    params.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     params
 }
 
