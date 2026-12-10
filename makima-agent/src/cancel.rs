@@ -596,6 +596,8 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     const RACE_VALUE: u32 = 42;
@@ -606,8 +608,8 @@ mod tests {
         During,
     }
 
-    #[test_case::test_case(false; "cancel")]
-    #[test_case::test_case(true; "drop")]
+    #[test_case(false; "cancel")]
+    #[test_case(true; "drop")]
     fn trigger_wakes_token(drop_trigger: bool) {
         smol::block_on(async {
             let (trigger, token) = CancelToken::new();
@@ -622,9 +624,9 @@ mod tests {
         });
     }
 
-    #[test_case::test_case(CancelAt::Never, Ok(RACE_VALUE); "not_cancelled_returns_value")]
-    #[test_case::test_case(CancelAt::Before, Err(RACE_CANCELLED.to_owned()); "already_cancelled")]
-    #[test_case::test_case(CancelAt::During, Err(RACE_CANCELLED.to_owned()); "cancelled_concurrently")]
+    #[test_case(CancelAt::Never, Ok(RACE_VALUE); "not_cancelled_returns_value")]
+    #[test_case(CancelAt::Before, Err(RACE_CANCELLED.to_owned()); "already_cancelled")]
+    #[test_case(CancelAt::During, Err(RACE_CANCELLED.to_owned()); "cancelled_concurrently")]
     fn race_outcome(cancel_at: CancelAt, expected: Result<u32, String>) {
         smol::block_on(async {
             let (trigger, token) = CancelToken::new();
@@ -662,8 +664,8 @@ mod tests {
         assert!(!publication.try_publish());
     }
 
-    #[test_case::test_case(false; "cancel_before_claim")]
-    #[test_case::test_case(true; "cancel_after_claim")]
+    #[test_case(false; "cancel_before_claim")]
+    #[test_case(true; "cancel_after_claim")]
     fn publication_registration_orders_cancellation(claim_first: bool) {
         let (trigger, token) = CancelToken::new();
         let publication = CheckpointPublication::default();
@@ -834,8 +836,8 @@ mod tests {
         );
     }
 
-    #[test_case::test_case(TurnCancellationReason::Closed, TurnCancellationReason::User; "closed_then_user")]
-    #[test_case::test_case(TurnCancellationReason::User, TurnCancellationReason::Closed; "user_then_closed")]
+    #[test_case(TurnCancellationReason::Closed, TurnCancellationReason::User; "closed_then_user")]
+    #[test_case(TurnCancellationReason::User, TurnCancellationReason::Closed; "user_then_closed")]
     fn reasoned_token_first_reason_wins(
         first: TurnCancellationReason,
         second: TurnCancellationReason,

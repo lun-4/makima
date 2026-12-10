@@ -8,7 +8,8 @@ use makima_lua::test_support::HANG_GUARD;
 use makima_lua::{EventHandle, PluginHost, UiAction};
 use test_case::test_case;
 
-const NEW_GENERATION_FLASH: &str = "new-generation";
+const STALE_GENERATION_ARG: &str = "stale-generation";
+const CURRENT_GENERATION_ARG: &str = "current-generation";
 const COMMAND_PLUGIN: &str = r#"
     makima.api.register_command({
         name = "/typed",
@@ -219,8 +220,8 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
     let context = makima_lua::CommandArgumentContext {
         command: Arc::from("/deploy"),
         plugin: Arc::from("lifecycle_generation"),
-        args: String::new(),
-        arg: String::new(),
+        args: STALE_GENERATION_ARG.into(),
+        arg: STALE_GENERATION_ARG.into(),
         index: 0,
         mode: "build".into(),
         session: 1,
@@ -234,19 +235,17 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
     };
     host.load_source(
         "lifecycle_generation",
-        &format!(
-            r#"
-        makima.api.register_command({{
+        r#"
+        makima.api.register_command({
             name = "/deploy",
             tui_only = false,
-            arguments = {{ {{ name = "value", type = "string", completion = {{
-                items = {{}},
-                on_cancel = function() makima.ui.flash("{NEW_GENERATION_FLASH}") end,
-            }} }} }},
+            arguments = { { name = "value", type = "string", completion = {
+                items = {},
+                on_cancel = function(ctx) makima.ui.flash(ctx.arg) end,
+            } } },
             handler = function() end,
-        }})
-        "#
-        ),
+        })
+        "#,
     )
     .unwrap();
     host.wait_for_worker_barrier_for_test();
@@ -257,6 +256,8 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
     let flashes = host.ui_action_rx();
     while flashes.try_recv().is_ok() {}
     let current = makima_lua::CommandArgumentContext {
+        args: CURRENT_GENERATION_ARG.into(),
+        arg: CURRENT_GENERATION_ARG.into(),
         command_generation: new_generation,
         ..context.clone()
     };
@@ -266,7 +267,7 @@ fn callbacks_none_lifecycle_rejects_retired_generation() {
         panic!("current generation lifecycle never flashed");
     };
     assert_eq!(
-        message, NEW_GENERATION_FLASH,
+        message, CURRENT_GENERATION_ARG,
         "retired generation ran its hook"
     );
 }

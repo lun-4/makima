@@ -1068,6 +1068,22 @@ mod tests {
         assert!(has_err);
     }
 
+    /// Puts the process-wide allowlist back so it never leaks into a later
+    /// test sharing the process.
+    struct AllowlistRestore(Arc<HostAllowlist>);
+
+    impl Drop for AllowlistRestore {
+        fn drop(&mut self) {
+            ALLOWED_PRIVATE_HOSTS.store(Arc::clone(&self.0));
+        }
+    }
+
+    fn allow_private_hosts(entries: &[String]) -> AllowlistRestore {
+        let previous = ALLOWED_PRIVATE_HOSTS.load_full();
+        set_allowed_private_hosts(entries);
+        AllowlistRestore(previous)
+    }
+
     /// End to end through Lua and a local server: the allowlisted loopback
     /// port keeps plain http, and the request and the response both cross
     /// intact.
@@ -1083,7 +1099,7 @@ mod tests {
             (head, body)
         });
         let authority = url.trim_start_matches("http://").trim_end_matches('/');
-        set_allowed_private_hosts(&[authority.to_owned()]);
+        let _restore = allow_private_hosts(&[authority.to_owned()]);
         let lua = Lua::new();
         let net = create_net_table(&lua, &PluginPermissions::trusted()).unwrap();
         lua.globals().set("net", net).unwrap();

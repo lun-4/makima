@@ -2068,10 +2068,12 @@ fn dispatch_async_replies_with_timeout_without_deadlocking() {
 
 /// Esc on an async tool whose deadline also lapsed must say "cancelled",
 /// not "timed out after 0s": the handler already returned, so there is
-/// nothing left to clean up.
+/// nothing left to clean up. The grace outlasts the reply wait, so a loop
+/// that waited it out would never reply.
 #[test]
 fn dispatch_async_cancel_outranks_deadline_with_no_grace() {
-    let cell = TaskCell::new(cancelled_token(), Some(Instant::now()), None);
+    let cell = TaskCell::new(cancelled_token(), Some(Instant::now()), None)
+        .with_kill_grace(WATCHDOG_TEST_TIMEOUT * 2);
 
     let result = drive_dispatch(cell);
 

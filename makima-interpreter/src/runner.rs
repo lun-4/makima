@@ -622,8 +622,8 @@ await main()
 
     #[test]
     fn resolver_wait_does_not_count_against_timeout() {
-        const TIMEOUT: Duration = Duration::from_millis(250);
-        const WAIT: Duration = Duration::from_millis(300);
+        const TIMEOUT: Duration = Duration::from_millis(500);
+        const WAIT: Duration = Duration::from_millis(600);
         // Monty's tracker must stop the clock while we sit in the resolver.
         // Its clock is real time, so only a real wait past the budget proves it.
         // Two awaits so a clock paused only for the first wait still fails.

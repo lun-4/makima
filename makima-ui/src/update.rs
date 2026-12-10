@@ -53,8 +53,12 @@ async fn check(latest: LatestVersion, url: &str) {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    #[cfg(unix)]
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::thread;
 
+    #[cfg(unix)]
+    use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
     use test_case::test_case;
 
     use super::*;
@@ -93,20 +97,27 @@ mod tests {
         url
     }
 
-    fn unreachable() -> String {
-        let listener = TcpListener::bind(LOOPBACK).unwrap();
-        format!("http://{}/", listener.local_addr().unwrap())
-    }
-
     #[test_case(serve(OK, &release(NEWER_TAG)), Some(NEWER) ; "newer_release_is_published")]
     #[test_case(serve(OK, &release(CURRENT)), None ; "same_version_is_not_an_update")]
     #[test_case(serve(OK, MALFORMED), None ; "malformed_payload")]
     #[test_case(serve(OK, MISSING_TAG), None ; "missing_tag_name")]
     #[test_case(serve(SERVER_ERROR, &release(NEWER_TAG)), None ; "server_error")]
-    #[test_case(unreachable(), None ; "server_unreachable")]
     fn check_publishes_only_newer_releases(url: String, expected: Option<&str>) {
         let latest = LatestVersion::isolated();
         smol::block_on(check(latest, &url));
         assert_eq!(latest.get(), expected);
+    }
+
+    /// Bound but never listening: the port stays ours for the whole test and
+    /// the kernel refuses every connect to it.
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_server_publishes_nothing() {
+        let bound = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+        bind(&bound, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = SocketAddr::try_from(getsockname(&bound).unwrap()).unwrap();
+        let latest = LatestVersion::isolated();
+        smol::block_on(check(latest, &format!("http://{addr}/")));
+        assert_eq!(latest.get(), None);
     }
 }

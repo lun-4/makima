@@ -142,6 +142,20 @@ fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
     }
 }
 
+#[test_case("default", PermissionMode::Default ; "default")]
+#[test_case("acceptEdits", PermissionMode::AcceptEdits ; "accept_edits")]
+#[test_case("plan", PermissionMode::Plan ; "plan")]
+#[test_case("bypassPermissions", PermissionMode::BypassPermissions ; "bypass_permissions")]
+fn permission_mode_wire_string_round_trips(wire: &str, mode: PermissionMode) {
+    assert_eq!(PermissionMode::parse(wire), Some(mode));
+    assert_eq!(mode.as_str(), wire);
+}
+
+#[test]
+fn unknown_permission_mode_wire_string_is_rejected() {
+    assert_eq!(PermissionMode::parse("bogus"), None);
+}
+
 #[test]
 fn sdk_responses_and_cancels_route_to_distinct_asks() {
     const ROOT_REQUEST: &str = "root_request";

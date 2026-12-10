@@ -714,7 +714,7 @@ fn shutdown_preempts_an_in_flight_connect() {
     const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
     const NEVER_ANSWERED_TIMEOUT_MS: u64 = 3_600_000;
     smol::block_on(async {
-        let mut server = stdio_raw(&["sleep", "3600"]);
+        let mut server = stdio_raw(&["sleep", "60"]);
         server.timeout = NEVER_ANSWERED_TIMEOUT_MS;
         let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
         let (ack, acked) = flume::bounded(1);
