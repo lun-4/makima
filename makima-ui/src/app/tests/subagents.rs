@@ -223,7 +223,11 @@ fn turn_complete_tracks_cost_and_context_per_chat() {
         output: 50,
         ..Default::default()
     };
-    app.update(agent_msg(turn_complete(main_usage, "test", MAIN_COST)));
+    app.update(agent_msg(turn_complete(
+        main_usage,
+        ModelId::new(TEST_MODEL_PROVIDER, "test"),
+        MAIN_COST,
+    )));
 
     let sub_usage = TokenUsage {
         input: 200,
@@ -231,7 +235,11 @@ fn turn_complete_tracks_cost_and_context_per_chat() {
         ..Default::default()
     };
     app.update(subagent_msg(
-        turn_complete(sub_usage, "test", SUB_COST),
+        turn_complete(
+            sub_usage,
+            ModelId::new(TEST_MODEL_PROVIDER, "test"),
+            SUB_COST,
+        ),
         TASK_ID,
         None,
     ));
@@ -255,7 +263,11 @@ fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
         ..SUB_TOKENS
     };
     app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
+        turn_complete(
+            last,
+            ModelId::new(TEST_MODEL_PROVIDER, "child-model"),
+            SUB_COST,
+        ),
         TASK_ID,
         Some(SUBAGENT_NAME),
     ));
@@ -274,7 +286,7 @@ fn parent_turn_flush_stamps_the_last_unstamped_tool(subagent_ran: bool) {
     let mut app = streaming_app();
     app.update(agent_msg(turn_complete(
         MAIN_TOKENS,
-        "main-model",
+        ModelId::new(TEST_MODEL_PROVIDER, "main-model"),
         MAIN_COST,
     )));
     app.update(agent_msg(tool_start(TASK_ID, TASK_SPAWN_TOOL_NAME)));
@@ -870,14 +882,14 @@ fn parent_error_preserves_running_and_completed_children() {
         AgentEvent::TextDelta { text: "one".into() },
         "task1",
         "first",
-        "model-a",
+        ModelId::new(TEST_MODEL_PROVIDER, "model-a"),
     ));
     finish_subagent(&mut app, "task1", false);
     app.update(subagent_msg_with_model(
         AgentEvent::TextDelta { text: "two".into() },
         "task2",
         "second",
-        "model-b",
+        ModelId::new(TEST_MODEL_PROVIDER, "model-b"),
     ));
     app.update(subagent_msg_with_model(
         AgentEvent::TextDelta {
@@ -885,7 +897,7 @@ fn parent_error_preserves_running_and_completed_children() {
         },
         "task3",
         "third",
-        "model-c",
+        ModelId::new(TEST_MODEL_PROVIDER, "model-c"),
     ));
     finish_subagent(&mut app, "task3", false);
     open_tasks_picker(&mut app);
@@ -913,7 +925,10 @@ fn parent_error_preserves_running_and_completed_children() {
     {
         let chat_index = index + 1;
         assert_eq!(app.chat_index.get(id), Some(&chat_index));
-        assert_eq!(app.chats[chat_index].model_id.as_deref(), Some(model));
+        assert_eq!(
+            app.chats[chat_index].model_id,
+            Some(ModelId::new(TEST_MODEL_PROVIDER, model))
+        );
         assert_eq!(app.chats[chat_index].is_finished(), finished);
     }
 }
@@ -1342,7 +1357,7 @@ fn turn_complete_after_subagent_closed_only_updates_chat_cost() {
         identity: Some(work_identity(1)),
     })));
     app.update(Msg::Agent(Box::new(Envelope {
-        event: turn_complete(usage, MODEL, Some(COST)),
+        event: turn_complete(usage, ModelId::new(TEST_MODEL_PROVIDER, MODEL), Some(COST)),
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
@@ -1375,7 +1390,7 @@ fn turn_complete_after_root_cancel_preserves_child() {
     app.handle_cancel();
     assert!(app.agent_chat_index.contains_key(&agent_id));
     app.update(Msg::Agent(Box::new(Envelope {
-        event: turn_complete(usage, MODEL, Some(COST)),
+        event: turn_complete(usage, ModelId::new(TEST_MODEL_PROVIDER, MODEL), Some(COST)),
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));

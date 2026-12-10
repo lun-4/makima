@@ -11,7 +11,7 @@ use makima_domain::ModelPolicy;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{Discovery, ModelCatalog};
 use makima_providers::provider::Provider;
-use makima_providers::{Model, ModelTier};
+use makima_providers::{Model, ModelId, ModelTier};
 
 use crate::agent::pending::PendingProvider;
 use crate::command_runtime::CLOSED_TARGET_ERR;
@@ -29,7 +29,7 @@ const STARTUP_FALLBACK_NOT_ADOPTED: &str =
 /// its prepare. `targets` are the runtimes seeded on it, with the model and
 /// provider each started on, so a model switched since is left alone.
 pub(super) struct StartupPrepare {
-    pub(super) spec: Arc<str>,
+    pub(super) model: ModelId,
     pub(super) pending: Arc<PendingProvider>,
     pub(super) root: bool,
     pub(super) targets: Vec<(MakimaId, PreparedProvider)>,
@@ -42,7 +42,7 @@ impl StartupPrepare {
         internal_tx: flume::Sender<InternalEvent>,
     ) -> smol::Task<()> {
         smol::spawn(async move {
-            let result = prepare(Arc::clone(&self.spec))
+            let result = prepare(self.model.clone())
                 .await
                 .map_err(|error| error.to_string());
             let fallback_waiter = match &result {
@@ -57,7 +57,7 @@ impl StartupPrepare {
                 Err(_) => Some(self.pending),
             };
             let _ = internal_tx.send(InternalEvent::StartupPrepared {
-                spec: self.spec,
+                model: self.model,
                 root: self.root,
                 targets: self.targets,
                 result,
@@ -67,10 +67,10 @@ impl StartupPrepare {
     }
 }
 
-pub(super) fn restore_warning(spec: &str, error: &str, fallback: &Model) -> String {
+pub(super) fn restore_warning(model: &ModelId, error: &str, fallback: &Model) -> String {
     format!(
-        "failed to restore model {spec}: {error}; using {}",
-        fallback.spec()
+        "failed to restore model {model}: {error}; using {}",
+        fallback.id
     )
 }
 
@@ -93,13 +93,13 @@ pub(super) fn discover_models(
 
 impl EventLoop<'_> {
     /// Re-prepares the root's current model, for instance after logging in to its provider.
-    pub(super) fn reprepare_root_model(&self, idx: usize, spec: String) {
+    pub(super) fn reprepare_root_model(&self, idx: usize, model: ModelId) {
         let policy = Arc::clone(&self.ctx.model_policy);
         let prepare = self.sessions[idx]
             .model_slot
             .track_preparation(Arc::clone(&self.ctx.prepare_provider));
         self.refresh_root_model(idx, None, None, async move {
-            prepare_model(&spec, &policy, &prepare).await
+            prepare_model(&model, &policy, &prepare).await
         });
     }
 
@@ -107,7 +107,7 @@ impl EventLoop<'_> {
     /// back to the startup model, as a failed resolution does.
     pub(super) fn complete_startup_prepare(
         &mut self,
-        spec: Arc<str>,
+        model: ModelId,
         root: bool,
         targets: Vec<(MakimaId, PreparedProvider)>,
         result: Result<PreparedProvider, String>,
@@ -125,7 +125,7 @@ impl EventLoop<'_> {
             Err(error) if root => {
                 return self
                     .focused_app()
-                    .flash(format!("failed to prepare model {spec}: {error}"));
+                    .flash(format!("failed to prepare model {model}: {error}"));
             }
             Err(error) => {
                 let startup = self.ctx.model_slot.load();
@@ -134,14 +134,14 @@ impl EventLoop<'_> {
                     provider: Arc::clone(&startup.provider) as Arc<dyn Provider>,
                 };
                 drop(startup);
-                let warning = restore_warning(&spec, &error, &fallback.model);
+                let warning = restore_warning(&model, &error, &fallback.model);
                 self.focused_app().flash(warning);
                 fallback
             }
         };
         let mut fallback_waiter = fallback_waiter;
         for (session, expected) in targets {
-            if expected.model.spec() != spec.as_ref() {
+            if expected.model.id != model {
                 continue;
             }
             if let Some(idx) = self.position(session) {
@@ -260,7 +260,12 @@ impl EventLoop<'_> {
         self.model_discovery = discover_models(
             &self.ctx.catalog,
             Arc::clone(&self.ctx.model_policy),
-            self.focused_model_slot().load().model.provider.to_string(),
+            self.focused_model_slot()
+                .load()
+                .model
+                .id
+                .provider
+                .to_string(),
             self.warn_tx.clone(),
             self.internal_tx.clone(),
         );
@@ -281,7 +286,7 @@ impl EventLoop<'_> {
                 return;
             };
             let _ = internal_tx.send(InternalEvent::ModelRediscovered {
-                spec: model.spec(),
+                id: model.id,
                 provider,
                 model: refined,
             });
@@ -293,12 +298,12 @@ impl EventLoop<'_> {
 
     pub(super) fn apply_rediscovered_model(
         &mut self,
-        spec: &str,
+        id: &ModelId,
         provider: ProviderIdentity,
         model: Model,
     ) {
         let current = self.ctx.model_slot.load();
-        if current.model.spec() != spec || current.provider.identity() != provider {
+        if current.model.id != *id || current.provider.identity() != provider {
             return;
         }
         let tracked = Arc::clone(&current.provider) as Arc<dyn Provider>;
@@ -308,11 +313,11 @@ impl EventLoop<'_> {
 
     pub(super) fn refresh_provider(&mut self, idx: usize, slug: String) {
         let model = self.sessions[idx].model_slot.load().model.clone();
-        if model.provider.to_string() == slug {
-            self.reprepare_root_model(idx, model.spec());
+        if *model.id.provider == *slug {
+            self.reprepare_root_model(idx, model.id);
             return;
         }
-        let Some(spec) = [ModelTier::Strong, ModelTier::Medium, ModelTier::Weak]
+        let Some(model) = [ModelTier::Strong, ModelTier::Medium, ModelTier::Weak]
             .into_iter()
             .find_map(|tier| {
                 self.ctx
@@ -320,18 +325,10 @@ impl EventLoop<'_> {
                     .model_for_tier(&slug, tier, &self.ctx.model_policy)
                     .ok()
             })
-            .map(|model| model.spec())
+            .map(|model| model.id)
         else {
             return;
         };
-        self.dispatch_model_selection(
-            idx,
-            self.selected_pinned_target(idx),
-            makima_commands::ModelSelection {
-                spec: Some(Arc::from(spec)),
-                ..Default::default()
-            },
-            None,
-        );
+        self.dispatch_model_selection(idx, self.selected_pinned_target(idx), model.into(), None);
     }
 }

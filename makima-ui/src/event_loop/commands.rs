@@ -12,6 +12,7 @@ use makima_domain::id::{MakimaId, MakimaIdParseError};
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
 use makima_lua::{SessionRequest, UiReply};
+use makima_providers::ModelSelectionPatch;
 use makima_storage::StateDir;
 use serde_json::json;
 
@@ -178,15 +179,9 @@ impl EventLoop<'_> {
             HostRequest::Builtin(BuiltinOperation::SelectModel(selection)) => {
                 self.select_model(index, admission, selection, reply)
             }
-            HostRequest::Builtin(BuiltinOperation::SetModel { spec }) => self.select_model(
-                index,
-                admission,
-                makima_commands::ModelSelection {
-                    spec: Some(spec),
-                    ..Default::default()
-                },
-                reply,
-            ),
+            HostRequest::Builtin(BuiltinOperation::SetModel { model }) => {
+                self.select_model(index, admission, model.into(), reply)
+            }
             HostRequest::Builtin(BuiltinOperation::ChangeDirectory { path }) => Some(
                 pinned
                     .and_then(|pinned| {
@@ -209,8 +204,8 @@ impl EventLoop<'_> {
                     ))
                 }))
             }
-            HostRequest::Context(HostContextRequest::ModelSpecs) => {
-                Some(pinned.and_then(|pinned| self.target_model_specs(pinned)))
+            HostRequest::Context(HostContextRequest::Models) => {
+                Some(pinned.and_then(|pinned| self.target_models(pinned)))
             }
             HostRequest::Builtin(BuiltinOperation::OpenModelPicker) => {
                 let result = admission
@@ -239,7 +234,7 @@ impl EventLoop<'_> {
         &mut self,
         index: usize,
         admission: Option<Box<PinnedCommandTarget>>,
-        selection: makima_commands::ModelSelection,
+        selection: ModelSelectionPatch,
         reply: &CommandReply,
     ) -> Option<Result<HostResponse, CommandError>> {
         let Some(pinned) = admission else {
@@ -388,23 +383,23 @@ impl EventLoop<'_> {
 
     /// The model catalog filtered by {target}'s model policy, so `/model`
     /// fragments resolve only to models the pinned agent may use.
-    pub(super) fn target_model_specs(
+    pub(super) fn target_models(
         &self,
         target: &PinnedCommandTarget,
     ) -> Result<HostResponse, CommandError> {
         target.validate().map_err(|_| CommandError::StaleTarget)?;
-        let specs = self
+        let models = self
             .ctx
             .catalog
-            .specs()
+            .models()
             .load_full()
             .ok_or(CommandError::StaleTarget)?;
         Ok(HostResponse::Context(
-            makima_commands::HostContextResponse::Values(
-                specs
+            makima_commands::HostContextResponse::Models(
+                models
                     .iter()
-                    .filter(|spec| target.template.model_policy.allows(spec))
-                    .map(|spec| Arc::from(spec.as_str()))
+                    .filter(|model| target.template.model_policy.allows(model))
+                    .cloned()
                     .collect(),
             ),
         ))

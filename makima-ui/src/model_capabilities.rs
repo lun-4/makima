@@ -2,13 +2,13 @@ use makima_domain::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use makima_providers::{ModelCapabilities, ProviderRegistry};
+use makima_providers::{ModelCapabilities, ModelId, ProviderRegistry};
 use tracing::debug;
 
-type Resolve = Box<dyn Fn(&str) -> ModelCapabilities + Send + Sync>;
+type Resolve = Box<dyn Fn(&ModelId) -> ModelCapabilities + Send + Sync>;
 type Notify = Box<dyn Fn() + Send + Sync>;
 
-/// Capabilities of models other than an agent's current one, keyed by spec.
+/// Capabilities of models other than an agent's current one, keyed by model.
 ///
 /// Building a provider to adjust a model can read auth files, run an auth
 /// script or fetch a catalog, so misses resolve on a blocking thread and
@@ -22,13 +22,13 @@ pub(crate) struct ModelCapabilityCache {
 #[derive(Default)]
 struct CacheState {
     epoch: u64,
-    resolved: HashMap<Arc<str>, ModelCapabilities>,
-    pending: HashSet<Arc<str>>,
+    resolved: HashMap<ModelId, ModelCapabilities>,
+    pending: HashSet<ModelId>,
 }
 
 impl ModelCapabilityCache {
     pub(crate) fn new(
-        resolve: impl Fn(&str) -> ModelCapabilities + Send + Sync + 'static,
+        resolve: impl Fn(&ModelId) -> ModelCapabilities + Send + Sync + 'static,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -42,49 +42,49 @@ impl ModelCapabilityCache {
         providers: Arc<ProviderRegistry>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Self::new(move |spec| provider_adjusted(spec, &providers), notify)
+        Self::new(move |model| provider_adjusted(model, &providers), notify)
     }
 
-    /// Returns the cached capabilities of `spec`, or starts resolving them.
-    pub(crate) fn get(self: &Arc<Self>, spec: &str) -> Option<ModelCapabilities> {
+    /// Returns the cached capabilities of `model`, or starts resolving them.
+    pub(crate) fn get(self: &Arc<Self>, model: &ModelId) -> Option<ModelCapabilities> {
         let mut state = self.state.lock_unpoisoned();
-        if let Some(capabilities) = state.resolved.get(spec) {
+        if let Some(capabilities) = state.resolved.get(model) {
             return Some(*capabilities);
         }
-        let spec: Arc<str> = Arc::from(spec);
-        if state.pending.insert(Arc::clone(&spec)) {
+        if state.pending.insert(model.clone()) {
             let epoch = state.epoch;
             let cache = Arc::clone(self);
+            let model = model.clone();
             smol::unblock(move || {
-                let capabilities = (cache.resolve)(&spec);
-                cache.store(spec, epoch, capabilities);
+                let capabilities = (cache.resolve)(&model);
+                cache.store(model, epoch, capabilities);
             })
             .detach();
         }
         None
     }
 
-    /// Returns the capabilities of `spec`, waiting for them if needed.
-    pub(crate) async fn resolve(self: &Arc<Self>, spec: &str) -> ModelCapabilities {
+    /// Returns the capabilities of `model`, waiting for them if needed.
+    pub(crate) async fn resolve(self: &Arc<Self>, model: &ModelId) -> ModelCapabilities {
         let epoch = {
             let state = self.state.lock_unpoisoned();
-            if let Some(capabilities) = state.resolved.get(spec) {
+            if let Some(capabilities) = state.resolved.get(model) {
                 return *capabilities;
             }
             state.epoch
         };
         let cache = Arc::clone(self);
-        let spec: Arc<str> = Arc::from(spec);
+        let model = model.clone();
         smol::unblock(move || {
-            let capabilities = (cache.resolve)(&spec);
-            cache.store(spec, epoch, capabilities);
+            let capabilities = (cache.resolve)(&model);
+            cache.store(model, epoch, capabilities);
             capabilities
         })
         .await
     }
 
     /// Forgets everything, for when discovery or provider auth changes what
-    /// a spec resolves to. Resolutions already running are discarded.
+    /// a model resolves to. Resolutions already running are discarded.
     pub(crate) fn clear(&self) {
         let mut state = self.state.lock_unpoisoned();
         state.epoch = state.epoch.wrapping_add(1);
@@ -92,14 +92,14 @@ impl ModelCapabilityCache {
         state.pending.clear();
     }
 
-    fn store(&self, spec: Arc<str>, epoch: u64, capabilities: ModelCapabilities) {
+    fn store(&self, model: ModelId, epoch: u64, capabilities: ModelCapabilities) {
         {
             let mut state = self.state.lock_unpoisoned();
             if state.epoch != epoch {
                 return;
             }
-            state.pending.remove(&spec);
-            state.resolved.insert(spec, capabilities);
+            state.pending.remove(&model);
+            state.resolved.insert(model, capabilities);
         }
         (self.notify)();
     }
@@ -108,14 +108,14 @@ impl ModelCapabilityCache {
 /// Falls back to the static capabilities when the provider cannot be built,
 /// so a broken provider shows what the model table knows instead of loading
 /// forever. Applying the selection still validates against the real provider.
-fn provider_adjusted(spec: &str, providers: &ProviderRegistry) -> ModelCapabilities {
-    let Ok(model) = providers.model(spec) else {
+fn provider_adjusted(id: &ModelId, providers: &ProviderRegistry) -> ModelCapabilities {
+    let Ok(model) = providers.model(id) else {
         return ModelCapabilities::NONE;
     };
     match smol::block_on(providers.prepare(model.clone())) {
         Ok(prepared) => ModelCapabilities::from(&prepared.model),
         Err(error) => {
-            debug!(spec, %error, "model capabilities fall back to static metadata");
+            debug!(model = %id, %error, "model capabilities fall back to static metadata");
             ModelCapabilities::from(&model)
         }
     }
@@ -129,6 +129,7 @@ pub(crate) mod test_support {
     use makima_providers::{ModelCapabilities, ThinkingSupport};
 
     use super::ModelCapabilityCache;
+    use crate::model_id;
 
     pub(crate) const THINKING_ONLY: ModelCapabilities = ModelCapabilities {
         thinking: ThinkingSupport::Yes,
@@ -148,11 +149,11 @@ pub(crate) mod test_support {
         let cache = ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {});
         let mut state = cache.state.lock_unpoisoned();
         for (spec, capabilities) in resolved {
-            state.resolved.insert(Arc::from(*spec), *capabilities);
+            state.resolved.insert(model_id(spec), *capabilities);
         }
         state
             .pending
-            .extend(pending.iter().map(|spec| Arc::from(*spec)));
+            .extend(pending.iter().map(|spec| model_id(spec)));
         drop(state);
         cache
     }
@@ -163,12 +164,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use makima_providers::{ModelCapabilities, ThinkingSupport};
+    use makima_providers::{ModelCapabilities, ModelId, ThinkingSupport};
 
     use super::ModelCapabilityCache;
     use super::test_support::THINKING_ONLY;
 
-    const SPEC: &str = "test/model";
+    const PROVIDER: &str = "test";
+    const MODEL: &str = "model";
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -209,28 +211,30 @@ mod tests {
     #[test]
     fn miss_resolves_once_then_hits() {
         let gate = gate();
-        assert_eq!(gate.cache.get(SPEC), None);
-        assert_eq!(gate.cache.get(SPEC), None);
+        let model = ModelId::new(PROVIDER, MODEL);
+        assert_eq!(gate.cache.get(&model), None);
+        assert_eq!(gate.cache.get(&model), None);
         gate.next_resolution().send(THINKING_ONLY).unwrap();
         gate.notified.recv_timeout(RESOLVE_TIMEOUT).unwrap();
-        assert_eq!(gate.cache.get(SPEC), Some(THINKING_ONLY));
+        assert_eq!(gate.cache.get(&model), Some(THINKING_ONLY));
         assert!(gate.started.try_recv().is_err());
     }
 
     #[test]
     fn clear_discards_resolution_in_flight() {
         let gate = gate();
-        assert_eq!(gate.cache.get(SPEC), None);
+        let model = ModelId::new(PROVIDER, MODEL);
+        assert_eq!(gate.cache.get(&model), None);
         let stale = gate.next_resolution();
         gate.cache.clear();
         stale.send(ModelCapabilities::NONE).unwrap();
-        assert_eq!(gate.cache.get(SPEC), None);
+        assert_eq!(gate.cache.get(&model), None);
         let fresh = ModelCapabilities {
             thinking: ThinkingSupport::Required,
             fast: true,
         };
         gate.next_resolution().send(fresh).unwrap();
         gate.notified.recv_timeout(RESOLVE_TIMEOUT).unwrap();
-        assert_eq!(gate.cache.get(SPEC), Some(fresh));
+        assert_eq!(gate.cache.get(&model), Some(fresh));
     }
 }

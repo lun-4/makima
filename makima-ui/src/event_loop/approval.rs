@@ -7,12 +7,12 @@ use makima_agent::actor::{
 };
 use makima_agent::config_change::prepare_selection;
 use makima_agent::session::checkpoint::stored_agent_config;
-use makima_agent::session::options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
+use makima_agent::session::options::SessionOptionError;
 use makima_agent::{
     AgentId, AgentInput, AgentMode, AgentRef, CancelToken, EffectiveAgentConfig, EventSender,
 };
 use makima_domain::id::MakimaId;
-use makima_providers::{Message, ModelSelection, PreparedProvider};
+use makima_providers::{Message, ModelSelectionPatch, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::ParentLink;
 use makima_storage::sessions::{HistorySnapshot, StoredRule};
@@ -117,7 +117,7 @@ impl Drop for ApprovalPresentation {
 
 struct PlanApprovalRequest {
     path: PathBuf,
-    selection: ModelSelection,
+    selection: ModelSelectionPatch,
     parallel: bool,
     clear_context: bool,
     linked: bool,
@@ -370,7 +370,7 @@ impl EventLoop<'_> {
             runtime.app.clear_plan_approval_pending(target.id());
             runtime.pending_approval.take();
             let mut session = AppSession::new(
-                &config.model.spec(),
+                config.model.id.clone(),
                 &config.context.cwd().to_string_lossy(),
             );
             session.set_parent(Some(ParentLink {
@@ -379,13 +379,11 @@ impl EventLoop<'_> {
             }));
             session.meta.yolo = request.yolo;
             session.meta.session_rules = request.rules;
-            session.meta.session_options = runtime.coordinator.read().options().config_values();
-            if request.selection.spec.is_some() || request.selection.fast.is_some() {
-                session
-                    .meta
-                    .session_options
-                    .remove(FAST_PENDING_MODEL_OPTION_ID);
+            let mut options = runtime.coordinator.read().options().config_values();
+            if request.selection.model_id().is_some() || request.selection.settings.fast.is_some() {
+                options.pending_fast_model = None;
             }
+            session.meta.session_options = options.values.clone();
             session.meta.input_draft = Some(plan.message.clone());
             let root = AgentId::generate();
             let prepared = (|| -> Result<_, String> {
@@ -394,8 +392,7 @@ impl EventLoop<'_> {
                     .map_err(|error| error.to_string())?;
                 session
                     .resolve_legacy_config(
-                        stored_agent_config(&config, session.meta.session_options.clone())
-                            .map_err(|error| error.to_string())?,
+                        stored_agent_config(&config, options).map_err(|error| error.to_string())?,
                     )
                     .map_err(|error| error.to_string())?;
                 Ok(session)
@@ -433,7 +430,7 @@ impl EventLoop<'_> {
                 plan.path.display().to_string(),
                 plan.message,
             );
-            runtime.app.record_recent_model(&config.config.model.spec());
+            runtime.app.record_recent_model(&config.config.model.id);
         } else if let Some(chat) = runtime
             .app
             .chats
@@ -497,7 +494,7 @@ impl EventLoop<'_> {
         &mut self,
         idx: usize,
         clear_context: bool,
-        selection: ModelSelection,
+        selection: ModelSelectionPatch,
         parallel: bool,
         path: PathBuf,
     ) {
@@ -606,7 +603,7 @@ impl EventLoop<'_> {
                 {
                     return Err(SessionOptionError::ThinkingUnsupported.to_string());
                 }
-                stored.model = prepared.model.spec();
+                stored.model = prepared.model.id.clone();
                 if let Some(thinking) = patch.thinking {
                     stored.thinking = Some(thinking.into());
                 }

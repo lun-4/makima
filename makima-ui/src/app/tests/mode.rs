@@ -1,6 +1,9 @@
 use super::*;
 use test_case::test_case;
 
+const MALFORMED_MODEL: &str = "anthropic/";
+const SUBAGENT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+
 #[test]
 fn shift_tab_toggles_mode_without_mutating_state() {
     let mut app = test_app();
@@ -178,8 +181,8 @@ fn menu_mode_row_emits_change_mode() {
 fn model_footer_enter_does_not_answer_active_permission_confirmation() {
     let (mut app, models) = app_with_model_slot();
     models.store(Some(Arc::new(vec![
-        MODEL_SPEC_GLM4.into(),
-        MODEL_SPEC_GPT9.into(),
+        model_id(MODEL_SPEC_GLM4),
+        model_id(MODEL_SPEC_GPT9),
     ])));
     app.run_builtin(BuiltinAction::ModelPicker);
     let answer = register_root_answer(&mut app);
@@ -231,14 +234,14 @@ fn model_list_arriving_in_the_background_owes_a_frame() {
     assert!(app.model_picker.is_open());
 
     assert_owes_one_frame(&mut app, || {
-        models.store(Some(Arc::new(vec![LATE_MODEL_SPEC.into()])));
+        models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
     });
 }
 
 #[test]
 fn model_arg_spec_emits_change_model() {
     let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(vec![LATE_MODEL_SPEC.into()])));
+    models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
 
     let actions = app.execute_command(
         ParsedCommand {
@@ -247,7 +250,9 @@ fn model_arg_spec_emits_change_model() {
         },
         0,
     );
-    assert!(matches!(&actions[..], [Action::ChangeModel(spec)] if spec == LATE_MODEL_SPEC));
+    assert!(
+        matches!(&actions[..], [Action::ChangeModel(model)] if *model == model_id(LATE_MODEL_SPEC))
+    );
     assert!(!app.model_picker.is_open());
 
     // A spec not in the discovered list still emits ChangeModel.
@@ -258,29 +263,31 @@ fn model_arg_spec_emits_change_model() {
         },
         0,
     );
-    assert!(matches!(&actions[..], [Action::ChangeModel(spec)] if spec == MODEL_SPEC_GPT9));
+    assert!(
+        matches!(&actions[..], [Action::ChangeModel(model)] if *model == model_id(MODEL_SPEC_GPT9))
+    );
     assert!(!app.model_picker.is_open());
 }
 
 #[test]
 fn malformed_model_arg_flashes_invalid_model() {
     let (mut app, _models) = app_with_model_slot();
-    let before = app.root_config().model.spec();
+    let before = app.root_config().model.id.clone();
 
     let actions = app.execute_command(
         ParsedCommand {
             name: "/model".into(),
-            args: "anthropic/".into(),
+            args: MALFORMED_MODEL.into(),
         },
         0,
     );
     assert!(actions.is_empty());
-    assert_eq!(app.root_config().model.spec(), before);
+    assert_eq!(app.root_config().model.id, before);
     assert_eq!(
         app.status_bar.flash_text().unwrap(),
         format!(
             "command failed: {}",
-            makima_providers::ModelError::InvalidFormat
+            ModelId::parse(MALFORMED_MODEL).unwrap_err()
         )
     );
 }
@@ -312,14 +319,11 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         AgentEvent::TextDelta { text: "hi".into() },
         TASK_ID,
         "research",
-        "anthropic/claude-sonnet-4-20250514",
+        model_id(SUBAGENT_MODEL),
     ));
 
     assert_eq!(app.chats.len(), 2);
-    assert_eq!(
-        app.chats[1].model_id.as_deref(),
-        Some("anthropic/claude-sonnet-4-20250514")
-    );
+    assert_eq!(app.chats[1].model_id, Some(model_id(SUBAGENT_MODEL)));
 }
 
 #[test]
@@ -353,7 +357,7 @@ fn draft_and_committed_mode_count_as_content() {
 fn loaded_session_restores_yolo() {
     let mut app = test_app();
     app.permissions.set_yolo(false);
-    let mut session = AppSession::new("test-model", "/tmp/test");
+    let mut session = AppSession::new(test_model().id, "/tmp/test");
     session.meta.yolo = Some(true);
 
     let model = app.root_config().model.clone();
@@ -435,8 +439,5 @@ fn focused_plan_state_is_isolated() {
     app.sync_focused_queue();
     assert!(app.plan_approval_pending);
     assert_eq!(app.focused_mode(), Mode::Plan);
-    assert_eq!(
-        app.focused_model_spec(),
-        app.focused_config().unwrap().model.spec()
-    );
+    assert_eq!(app.focused_model(), app.focused_config().unwrap().model.id);
 }

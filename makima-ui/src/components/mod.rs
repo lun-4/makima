@@ -42,7 +42,7 @@ use makima_agent::{
     AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
 };
 use makima_lua::orchestration::PinnedCommandTarget;
-use makima_providers::{ImageSource, ModelTier};
+use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
 use ratatui::text::{Line, Span};
 
 use self::input::Submission;
@@ -138,16 +138,16 @@ pub enum Action {
     BeginRewind,
     CommitRewind(usize),
     ReplaceSession(Box<SessionReplacementRequest>),
-    ChangeModel(String),
+    ChangeModel(ModelId),
     SelectPinnedModel {
         target: Box<PinnedCommandTarget>,
-        selection: makima_commands::ModelSelection,
+        selection: ModelSelectionPatch,
     },
-    SelectModel(makima_commands::ModelSelection),
+    SelectModel(ModelSelectionPatch),
     ChangeMode(String),
     ApprovePlan {
         clear_context: bool,
-        selection: makima_commands::ModelSelection,
+        selection: ModelSelectionPatch,
         parallel: bool,
         path: PathBuf,
     },
@@ -164,8 +164,8 @@ pub enum Action {
     RefreshProvider {
         slug: String,
     },
-    AssignTier(String, ModelTier),
-    UnassignTier(String, ModelTier),
+    AssignTier(ModelId, ModelTier),
+    UnassignTier(ModelId, ModelTier),
     RefreshModels,
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
@@ -383,8 +383,7 @@ pub(crate) fn test_pricing() -> ModelPricing {
 #[cfg(test)]
 pub(crate) fn test_model() -> makima_providers::Model {
     makima_providers::Model {
-        id: "test-model".into(),
-        provider: std::sync::Arc::<str>::from(TEST_MODEL_PROVIDER),
+        id: makima_providers::ModelId::new(TEST_MODEL_PROVIDER, "test-model"),
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),

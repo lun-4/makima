@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use crate::model_id;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
@@ -360,7 +361,7 @@ fn same_id_replacement_serializes_in_flight_offload_put() {
         .unwrap();
     let mut runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
     runtime.activate_deferred();
-    session.model = runtime.app.root_config().model.spec();
+    session.model = runtime.app.root_config().model.id.clone();
     let outgoing = std::thread::spawn({
         let store = Arc::clone(runtime.handles.offload.as_ref().unwrap());
         move || store.put(OUTGOING)
@@ -846,7 +847,7 @@ fn owned_existing_runtime_keeps_only_a_provider_matching_the_startup_checkpoint(
         model: if matching {
             harness.ctx().model_slot.load().model.clone()
         } else {
-            Model::from_spec(STALE_SPEC).unwrap()
+            Model::from_id(model_id(STALE_SPEC))
         },
         provider: Arc::new(FocusedProvider),
     };
@@ -881,11 +882,11 @@ fn owned_existing_runtime_discards_provider_prepared_from_stale_checkpoint(expli
     let mut current = prepared.prepared.stored().unwrap().clone();
     let stale = AppSession::load(current.id, &harness.ctx().storage).unwrap();
     let root = current.root_agent_id().unwrap();
-    let latest_model = Model::from_spec("openai/authoritative-checkpoint").unwrap();
-    let startup = harness.ctx().model_slot.load().model.spec();
+    let latest_model = Model::from_id(ModelId::new("openai", "authoritative-checkpoint"));
+    let startup = harness.ctx().model_slot.load().model.id.clone();
     harness.ctx.as_mut().unwrap().initial_model_override = explicit;
-    let stale_model = Model::from_spec("openai/stale-preparation").unwrap();
-    let expected = latest_model.spec();
+    let stale_model = Model::from_id(ModelId::new("openai", "stale-preparation"));
+    let expected = latest_model.id.clone();
     let mut config = current.latest_state().unwrap().scopes[&Some(root)]
         .config
         .clone()
@@ -907,7 +908,7 @@ fn owned_existing_runtime_discards_provider_prepared_from_stale_checkpoint(expli
     let id = current.id;
     harness.ctx.as_mut().unwrap().prepare_provider = sync_preparer(move |model| {
         assert!(session_lock::claim(&sessions, &id).unwrap().is_none());
-        requested.send(model.spec()).unwrap();
+        requested.send(model.id.clone()).unwrap();
         Ok(PreparedProvider {
             model,
             provider: Arc::new(StubProvider),
@@ -925,16 +926,16 @@ fn owned_existing_runtime_discards_provider_prepared_from_stale_checkpoint(expli
         .unwrap();
     if explicit {
         assert!(requests.is_empty());
-        assert_eq!(prepared.app.app.root_config().model.spec(), startup);
+        assert_eq!(prepared.app.app.root_config().model.id, startup);
     } else {
         assert_eq!(requests.try_recv().unwrap(), expected);
         assert!(requests.is_empty());
-        assert_eq!(prepared.app.app.root_config().model.spec(), expected);
-        assert_eq!(prepared.provider.as_ref().unwrap().model.spec(), expected);
+        assert_eq!(prepared.app.app.root_config().model.id, expected);
+        assert_eq!(prepared.provider.as_ref().unwrap().model.id, expected);
     }
     let selected = if explicit { startup } else { expected };
     let runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
-    assert_eq!(runtime.config().unwrap().model.spec(), selected);
+    assert_eq!(runtime.config().unwrap().model.id, selected);
     let saved = AppSession::load(current.id, &harness.ctx().storage).unwrap();
     assert_eq!(
         saved.latest_state().unwrap().scopes[&Some(root)]
@@ -1470,7 +1471,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-            _opts: makima_providers::RequestOptions,
+            _opts: makima_providers::ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -1492,7 +1493,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(typed: bool) {
     let providers = Arc::new(makima_providers::test_util::offline_registry(vec![(
         crate::components::TEST_MODEL_PROVIDER,
         vec![makima_providers::ModelInfo::id_only(
-            crate::components::test_model().id,
+            crate::components::test_model().id.id.to_string(),
         )],
     )]));
     with_event_loop_runtime_providers(
