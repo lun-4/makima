@@ -1167,12 +1167,12 @@ fn v3_models_load_structured_and_migrate_before_append() {
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let root = AgentId::generate();
     let child = AgentId::generate();
-    let agent = |agent: AgentId, parent: Option<AgentId>, spec: Value| {
-        serde_json::json!({"t":"agent", "seq":1, "d":{
+    let agent = |seq: u64, agent: AgentId, parent: Option<AgentId>, spec: Value| {
+        serde_json::json!({"t":"agent", "seq":seq, "d":{
             "id":agent, "parent":parent, "depth":u32::from(parent.is_some()),
             "transcript_key":agent.to_string(), "lifecycle":"open", "ancestry_unknown":false,
             "label":null, "spawned_by_tool_use_id":null, "spec":spec, "restorable":{"Ok":null},
-            "usage":{}, "created_seq":1, "updated_seq":1, "legacy":false}})
+            "usage":{}, "created_seq":seq, "updated_seq":seq, "legacy":false}})
     };
     let child_spec = serde_json::json!({"model":{"spec":CHILD_SPEC, "thinking":"high"},
         "system":"", "tools":[], "audience":"general", "mcp":false, "output_schema":null,
@@ -1180,9 +1180,9 @@ fn v3_models_load_structured_and_migrate_before_append() {
         "mode_ceiling":{"restrict_write_to":null, "tools":null}, "plugin":null});
     let records = [
         serde_json::json!({"t":"header", "v":3, "id":id, "model":V3_SPEC, "cwd":"/tmp", "created_at":1}),
-        agent(root, None, Value::Null),
-        agent(child, Some(root), child_spec),
-        serde_json::json!({"t":"state", "d":{"seq":2, "agent":root, "generation":0, "change":{
+        agent(1, root, None, Value::Null),
+        agent(2, child, Some(root), child_spec),
+        serde_json::json!({"t":"state", "d":{"seq":3, "agent":root, "generation":0, "change":{
             "kind":"config", "cwd":"/tmp", "model":V3_SPEC, "thinking":null, "fast":false,
             "workflow":false, "mode":serde_json::to_value(resolved_mode()).unwrap(),
             "options":{"fast_pending_model":V3_SPEC, "kept":"yes"}}}}),
@@ -1560,14 +1560,21 @@ fn usage(input: u32, cost: Option<f64>) -> StoredTokenUsage {
     }
 }
 
-fn saved_usage_by_model(dir: &Path, id: MakimaId) -> Value {
+/// The usage entry the last saved meta record holds for {model}.
+fn saved_usage(dir: &Path, id: MakimaId, model: &ModelId) -> Value {
     let text = fs::read_to_string(jsonl_path(dir, id)).unwrap();
     let meta = text
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .rfind(|record| record["t"] == "meta")
         .expect("saved session has a meta record");
-    meta["usage_by_model"].clone()
+    meta["usage_by_model"]
+        .as_array()
+        .expect("usage is a list of entries")
+        .iter()
+        .find(|entry| entry["provider"] == *model.provider && entry["id"] == *model.id)
+        .expect("saved usage has an entry for the model")
+        .clone()
 }
 
 /// An entry without `cost` loads unpriced with its counters intact, and
@@ -1595,7 +1602,7 @@ fn unpriced_usage_entry_stays_unpriced_on_disk() {
     fs::create_dir(&dir).unwrap();
     loaded.save_to(&dir).unwrap();
     assert!(
-        saved_usage_by_model(&dir, id)["m"].get("cost").is_none(),
+        saved_usage(&dir, id, &model_id("m")).get("cost").is_none(),
         "an unpriced entry writes no cost key"
     );
 }
@@ -1613,8 +1620,8 @@ fn recorded_costs_survive_a_reload_and_keep_adding_up() {
     session.add_model_usage(&model_id("claude-haiku-4"), usage(30, None));
     session.save_to(dir).unwrap();
 
-    let on_disk = saved_usage_by_model(dir, session.id);
-    assert_eq!(on_disk["claude-sonnet-4"]["cost"], Value::from(SONNET_COST));
+    let on_disk = saved_usage(dir, session.id, &model_id("claude-sonnet-4"));
+    assert_eq!(on_disk["cost"], Value::from(SONNET_COST));
 
     let mut loaded = TestSession::load_from(session.id, dir).unwrap();
     loaded.add_model_usage(&model_id("claude-sonnet-4"), usage(50, None));

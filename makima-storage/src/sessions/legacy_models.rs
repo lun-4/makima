@@ -4,6 +4,7 @@
 
 use crate::plans::PLAN_STATE_KEY;
 use makima_domain::ModelId;
+use serde::Deserialize;
 use serde::de::Error as _;
 use serde_json::{Map, Value};
 
@@ -17,6 +18,9 @@ const USAGE_BY_MODEL_KEY: &str = "usage_by_model";
 const CONFIG_KIND: &str = "config";
 const PLUGIN_KIND: &str = "plugin";
 const STAGED_MODEL_KEY: &str = "staged_model";
+const PLUGIN_VALUE_KEY: &str = "value";
+const STATE_CHANGE_POINTER: &str = "/d/change";
+const SPAWN_SELECTION_POINTER: &str = "/d/spec/model";
 
 pub(super) fn parse(text: &str) -> Result<ModelId, serde_json::Error> {
     ModelId::parse(text)
@@ -35,12 +39,12 @@ fn id_value(model: &ModelId) -> Value {
 }
 
 /// Rewrites the header's model in place and returns it, for the records
-/// that follow.
+/// that follow. A header already holding the structured form keeps it.
 pub(super) fn upgrade_header(header: &mut Value) -> Result<ModelId, serde_json::Error> {
-    let text = header[MODEL_KEY]
-        .as_str()
-        .ok_or_else(|| serde_json::Error::custom("legacy header has no model text"))?;
-    let model = parse(text)?;
+    let model = match &header[MODEL_KEY] {
+        Value::String(text) => parse(text)?,
+        structured => ModelId::deserialize(structured)?,
+    };
     header[MODEL_KEY] = id_value(&model);
     Ok(model)
 }
@@ -52,8 +56,12 @@ pub(super) fn upgrade_record(
     header: &ModelId,
 ) -> Result<(), serde_json::Error> {
     match record["t"].as_str() {
-        Some("state" | "input") => upgrade_state(&mut record["d"]),
-        Some("agent") => upgrade_selection(&mut record["d"][SPEC_KEY][MODEL_KEY]),
+        Some("state" | "input") => record
+            .pointer_mut(STATE_CHANGE_POINTER)
+            .map_or(Ok(()), upgrade_change),
+        Some("agent") => record
+            .pointer_mut(SPAWN_SELECTION_POINTER)
+            .map_or(Ok(()), upgrade_selection),
         Some("usage" | "meta") => {
             upgrade_usage(record, header);
             Ok(())
@@ -62,10 +70,11 @@ pub(super) fn upgrade_record(
     }
 }
 
-fn upgrade_state(state: &mut Value) -> Result<(), serde_json::Error> {
-    let change = &mut state["change"];
+fn upgrade_change(change: &mut Value) -> Result<(), serde_json::Error> {
     if change["kind"] == PLUGIN_KIND && change["key"] == PLAN_STATE_KEY {
-        return upgrade_plans(&mut change["value"]);
+        return change
+            .get_mut(PLUGIN_VALUE_KEY)
+            .map_or(Ok(()), upgrade_plans);
     }
     if change["kind"] != CONFIG_KIND {
         return Ok(());
@@ -96,7 +105,8 @@ fn upgrade_plans(plans: &mut Value) -> Result<(), serde_json::Error> {
     };
     plans
         .values_mut()
-        .try_for_each(|plan| upgrade_selection(&mut plan[STAGED_MODEL_KEY]))
+        .filter_map(|plan| plan.get_mut(STAGED_MODEL_KEY))
+        .try_for_each(upgrade_selection)
 }
 
 fn upgrade_selection(selection: &mut Value) -> Result<(), serde_json::Error> {
@@ -110,7 +120,11 @@ fn upgrade_selection(selection: &mut Value) -> Result<(), serde_json::Error> {
 }
 
 fn upgrade_usage(record: &mut Value, header: &ModelId) {
-    let Some(Value::Object(by_model)) = record.get_mut(USAGE_BY_MODEL_KEY).map(Value::take) else {
+    let Some(Value::Object(by_model)) = record
+        .get_mut(USAGE_BY_MODEL_KEY)
+        .filter(|by_model| by_model.is_object())
+        .map(Value::take)
+    else {
         return;
     };
     let entries = by_model
@@ -196,6 +210,24 @@ mod tests {
             record["usage_by_model"],
             json!([{"provider": PROVIDER, "id": MODEL, "input": 3}])
         );
+    }
+
+    #[test]
+    fn records_without_model_fields_stay_untouched() {
+        let mut agent = json!({"t": "agent", "d": {"spec": null}});
+        let mut tombstone =
+            json!({"t": "state", "d": {"change": {"kind": "plugin", "key": PLAN_STATE_KEY}}});
+        let expected = (agent.clone(), tombstone.clone());
+        upgrade_record(&mut agent, &header_model()).unwrap();
+        upgrade_record(&mut tombstone, &header_model()).unwrap();
+        assert_eq!((agent, tombstone), expected);
+    }
+
+    #[test]
+    fn structured_header_is_kept() {
+        let mut header =
+            json!({"t": "header", "v": 2, "model": {"provider": PROVIDER, "id": MODEL}});
+        assert_eq!(upgrade_header(&mut header).unwrap(), header_model());
     }
 
     #[test]
