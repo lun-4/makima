@@ -4,7 +4,8 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use event_listener::{Event, EventListener};
-use makima_providers::ThinkingConfig;
+use makima_providers::{ModelId, ThinkingConfig};
+use makima_storage::session_state::StoredOptions;
 use thiserror::Error;
 
 #[cfg(test)]
@@ -80,17 +81,20 @@ pub struct SessionOptionState {
 pub struct SessionOptionsSnapshot {
     pub version: u64,
     pub options: Arc<[SessionOptionState]>,
-    pending_fast_model: Option<Arc<str>>,
+    pending_fast_model: Option<ModelId>,
 }
 
 impl SessionOptionsSnapshot {
-    pub(crate) fn set_pending_fast_model(&mut self, model: Option<&str>) {
-        self.pending_fast_model = model.map(Arc::from);
+    pub(crate) fn set_pending_fast_model(&mut self, model: Option<&ModelId>) {
+        self.pending_fast_model = model.cloned();
+    }
+
+    pub fn pending_fast_model(&self) -> Option<&ModelId> {
+        self.pending_fast_model.as_ref()
     }
 
     pub fn values(&self) -> BTreeMap<String, String> {
-        let mut values: BTreeMap<_, _> = self
-            .options
+        self.options
             .iter()
             .map(|option| {
                 (
@@ -98,17 +102,16 @@ impl SessionOptionsSnapshot {
                     option.current_value.to_string(),
                 )
             })
-            .collect();
-        if let Some(model) = &self.pending_fast_model {
-            values.insert(FAST_PENDING_MODEL_OPTION_ID.into(), model.to_string());
-        }
-        values
+            .collect()
     }
 
-    pub fn config_values(&self) -> BTreeMap<String, String> {
+    pub fn config_values(&self) -> StoredOptions {
         let mut values = self.values();
         values.remove(YOLO_OPTION_ID);
-        values
+        StoredOptions {
+            values,
+            pending_fast_model: self.pending_fast_model.clone(),
+        }
     }
 
     pub(crate) fn set_yolo(&mut self, enabled: bool) {
@@ -165,7 +168,7 @@ struct State {
     version: u64,
     definitions: Vec<SessionOptionDefinition>,
     values: HashMap<Arc<str>, Arc<str>>,
-    pending_fast_model: Option<Arc<str>>,
+    pending_fast_model: Option<ModelId>,
 }
 
 #[derive(Clone)]
@@ -175,8 +178,8 @@ pub(crate) struct SessionOptionsCandidate {
 }
 
 impl SessionOptionsCandidate {
-    pub(crate) fn set_pending_fast(&mut self, model: Option<&str>) {
-        let model = model.map(Arc::from);
+    pub(crate) fn set_pending_fast(&mut self, model: Option<&ModelId>) {
+        let model = model.cloned();
         if self.state.pending_fast_model != model {
             self.state.pending_fast_model = model;
             if self.state.version == self.base_version {
@@ -299,7 +302,7 @@ impl SessionOptions {
 
     pub fn new(
         definitions: Vec<SessionOptionDefinition>,
-        persisted: &BTreeMap<String, String>,
+        persisted: &StoredOptions,
     ) -> Result<Arc<Self>, SessionOptionError> {
         let mut values = HashMap::with_capacity(definitions.len());
         let mut ids = BTreeMap::new();
@@ -316,6 +319,7 @@ impl SessionOptions {
                 )));
             }
             let value = persisted
+                .values
                 .get(definition.id.as_ref())
                 .filter(|value| definition.persistent && definition.accepts(value))
                 .map(|value| Arc::from(value.as_str()))
@@ -328,10 +332,7 @@ impl SessionOptions {
                     version: 1,
                     definitions,
                     values,
-                    pending_fast_model: persisted
-                        .get(FAST_PENDING_MODEL_OPTION_ID)
-                        .filter(|model| !model.is_empty())
-                        .map(|model| Arc::from(model.as_str())),
+                    pending_fast_model: persisted.pending_fast_model.clone(),
                 },
                 reserved: false,
             }),
@@ -391,7 +392,7 @@ impl SessionOptions {
 
     pub(crate) fn prepare_actor_config(
         &self,
-        model: &str,
+        model: &ModelId,
         fast: &str,
         thinking: &str,
         workflow: &str,
@@ -400,11 +401,13 @@ impl SessionOptions {
         let mut candidate = state.clone();
         if candidate
             .pending_fast_model
-            .as_deref()
+            .as_ref()
             .is_some_and(|pending| pending != model || fast == ENABLED_VALUE)
         {
             candidate.pending_fast_model = None;
         }
+        let model = model.to_string();
+        let model = model.as_str();
         let definition = candidate
             .definitions
             .iter_mut()

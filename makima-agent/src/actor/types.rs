@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use makima_providers::{CompleteModelSelection, TokenUsage};
+use makima_providers::{ModelSelection, ModelSettings, TokenUsage};
 use makima_storage::session_state::ContextMeasurement;
 use std::sync::Arc;
 
@@ -76,12 +76,14 @@ impl EffectiveAgentConfig {
         self
     }
 
-    pub fn model_selection(&self) -> CompleteModelSelection {
-        CompleteModelSelection {
-            spec: self.model.spec().into(),
-            thinking: self.thinking,
-            fast: self.fast,
-        }
+    pub fn model_selection(&self) -> ModelSelection {
+        ModelSelection::new(
+            self.model.id.clone(),
+            ModelSettings {
+                thinking: self.thinking,
+                fast: self.fast,
+            },
+        )
     }
 
     /// Sets creation authority independently of the initial runtime mode.

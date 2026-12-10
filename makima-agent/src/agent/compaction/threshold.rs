@@ -62,6 +62,7 @@ pub(crate) fn exceeds_threshold(
 #[cfg(test)]
 mod tests {
     use makima_config::CompactionBuffer;
+    use makima_domain::ModelId;
     use test_case::test_case;
 
     use super::super::{CompactionCall, CompactionError, CompactionReplacement};
@@ -86,7 +87,7 @@ mod tests {
     }
 
     fn small_context_model(context_window: u32) -> Model {
-        let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        let mut model = Model::from_id(ModelId::new("anthropic", "claude-sonnet-4-20250514"));
         model.context_window = context_window;
         model
     }

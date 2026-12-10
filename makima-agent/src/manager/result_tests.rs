@@ -13,6 +13,7 @@ use crate::{
     tools::offload::OffloadStore,
 };
 use futures_lite::future::or;
+use makima_domain::ModelId;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::{Message, Model, provider::unconfigured};
 use makima_storage::{
@@ -159,7 +160,7 @@ impl Fixture {
                     config: EffectiveAgentConfig::new(
                         RunSettings {
                             provider: unconfigured(),
-                            model: Model::from_spec(MODEL).unwrap(),
+                            model: Model::from_id(ModelId::parse(MODEL).unwrap()),
                             fast: true,
                             workflow: false,
                             thinking: Default::default(),

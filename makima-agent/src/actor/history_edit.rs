@@ -48,7 +48,7 @@ impl HistoryEditCompletion {
 }
 
 enum HistoryEditAction {
-    Prepared(PreparedEdit),
+    Prepared(Box<PreparedEdit>),
     Replace(HistoryReplacement),
 }
 
@@ -95,12 +95,12 @@ impl ActorIdleGuard {
             state.owned_idle(&self.owner).unwrap().committing = true;
             state.owned_idle(&self.owner).unwrap().edit = Some(HistoryEditWork {
                 owner: Arc::clone(&self.owner),
-                action: HistoryEditAction::Prepared(PreparedEdit {
+                action: HistoryEditAction::Prepared(Box::new(PreparedEdit {
                     operation: Box::new(pending),
                     replacement,
                     transaction,
                     completion,
-                }),
+                })),
             });
             self.release = false;
             actor.inner.queue.notify();
@@ -188,11 +188,12 @@ impl HistoryEditWork {
 
     pub(super) fn fail(self, error: ActorError) {
         match self.action {
-            HistoryEditAction::Prepared(PreparedEdit {
-                operation,
-                completion,
-                ..
-            }) => {
+            HistoryEditAction::Prepared(edit) => {
+                let PreparedEdit {
+                    operation,
+                    completion,
+                    ..
+                } = *edit;
                 (*operation).fail(error.clone());
                 let _ = completion.send(Err(error));
             }
@@ -219,7 +220,7 @@ impl HistoryEditWork {
             transaction,
             completion,
         } = match self.action {
-            HistoryEditAction::Prepared(edit) => edit,
+            HistoryEditAction::Prepared(edit) => *edit,
             HistoryEditAction::Replace(replacement) => {
                 let result =
                     replace(actor, history, replacement.messages, replacement.reason).await;

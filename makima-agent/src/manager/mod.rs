@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use async_lock::{RwLock, Semaphore};
 use event_listener::Event;
-use makima_providers::{Message, TokenUsage, provider::BoxFuture};
+use makima_providers::{Message, ModelId, TokenUsage, provider::BoxFuture};
 use tracing::warn;
 
 use crate::actor::delivery::{ChildDelivery, DeliveryRejection, admit_delivery_bound};
@@ -341,7 +341,7 @@ impl TemporaryUsage {
 
     pub(crate) fn charge(
         &self,
-        model: &str,
+        model: &ModelId,
         usage: TokenUsage,
         cost: Option<f64>,
         list_cost: Option<f64>,

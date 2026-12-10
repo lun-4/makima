@@ -1,3 +1,4 @@
+use makima_domain::ModelId;
 use std::future::Future;
 
 use flume::Receiver;
@@ -1243,8 +1244,10 @@ fn interrupted_permission_prompt_discards_once_and_session_answers(interruption:
 #[test_case(Some(true); "explicit_on")]
 fn permission_rules_restart_from_disk_without_duplicate_records(yolo: Option<bool>) {
     let directory = tempfile::tempdir().unwrap();
-    let mut session =
-        Session::<Message, TokenUsage, crate::ToolOutput>::new("test/model", TEST_CWD);
+    let mut session = Session::<Message, TokenUsage, crate::ToolOutput>::new(
+        ModelId::new("test", "model"),
+        TEST_CWD,
+    );
     let manager = seeded_mgr(true);
     let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
     manager.restore(PermissionSnapshot {

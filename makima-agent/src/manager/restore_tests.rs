@@ -1,9 +1,10 @@
-#[cfg(unix)]
 use crate::{
     ActorError, AgentConfig, CancelToken,
     actor::{AgentContextSnapshot, MAX_PENDING_INSTRUCTION_BYTES},
     session::writer::SessionWriter,
 };
+#[cfg(unix)]
+use makima_domain::ModelId;
 
 #[cfg(unix)]
 use std::fs::write;
@@ -277,7 +278,7 @@ fn detach_after_publication_waits_for_install_and_runtime_finalization() {
         let old = manager.incarnation(id).unwrap();
         let binding = journal.incarnation(id);
         let directory = tempfile::tempdir().unwrap();
-        let mut session = StoredSession::new(MODEL, ".");
+        let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
         session.bind_root_id(id).unwrap();
         let mut token = journal.prepare(publication_commit(&binding)).await.unwrap();
         token.snapshot().apply_to(&mut session).unwrap();
@@ -733,7 +734,7 @@ fn config() -> EffectiveAgentConfig {
     EffectiveAgentConfig::new(
         RunSettings {
             provider: unconfigured(),
-            model: Model::from_spec(MODEL).unwrap(),
+            model: Model::from_id(ModelId::parse(MODEL).unwrap()),
             fast: true,
             workflow: false,
             thinking: Default::default(),
@@ -790,13 +791,13 @@ fn journal(records: &[StoredAgentRecord]) -> Arc<SessionJournal> {
     let journal = Arc::new(SessionJournal::default());
     let saved_config = StoredAgentConfig {
         cwd: ".".into(),
-        model: MODEL.into(),
+        model: ModelId::parse(MODEL).unwrap(),
         thinking: None,
         fast: true,
         workflow: false,
         compaction: None,
         mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
-        options: BTreeMap::new(),
+        options: Default::default(),
     };
     let mut history = History::new(vec![Message::user(HISTORY_TEXT.into())]);
     history.mark_sent();
@@ -882,7 +883,7 @@ fn queued_child_report(records: &[StoredAgentRecord]) -> (Arc<SessionJournal>, A
 }
 
 fn rebuild_journal(journal: Arc<SessionJournal>, root: AgentId) -> Arc<SessionJournal> {
-    let mut session = StoredSession::new(MODEL, ".");
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
     session.bind_root_id(root).unwrap();
     journal
         .checkpoint_snapshot()
@@ -1458,7 +1459,7 @@ fn gated_singleflight_preserves_identity_and_hides_uninitialized_actor(root: boo
             calls += 1;
             assert_eq!(input.record, saved_record);
             assert_history(&input.history, &saved_history);
-            assert_eq!(input.config.as_ref().unwrap().model, MODEL);
+            assert_eq!(input.config.as_ref().unwrap().model, ModelId::parse(MODEL).unwrap());
             assert!(input.config.as_ref().unwrap().fast);
             async move {
                 factory_wait.recv_async().await.unwrap();
@@ -2587,7 +2588,7 @@ fn shell_preamble_survives_reopen_and_is_consumed_once(child: bool, when: Submit
         let target = records[usize::from(child)].id;
         let other = records[usize::from(!child)].id;
         let fixture = journal(&records);
-        let mut stored = StoredSession::new(MODEL, ".");
+        let mut stored = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
         stored.bind_root_id(records[0].id).unwrap();
         fixture
             .checkpoint_snapshot()

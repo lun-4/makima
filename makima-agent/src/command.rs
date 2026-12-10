@@ -11,13 +11,14 @@ use makima_commands::{
     CommandAttachment, CommandBehavior, CommandCompletion, CommandContent, CommandError,
     CommandFuture, CommandHost, CommandInvocation, CommandOutcome, CommandRegistry,
     CompletionContext, CompletionError, CompletionItem, FrontendFeedback, HostContextRequest,
-    HostContextResponse, HostRequest, HostResponse, Producer, ProducerPrecedence, Registration,
-    RegistrationError, TargetCapabilities, TargetCapability, resolve_path,
+    HostContextResponse, HostRequest, HostResponse, ModelName, ModelSelectionPatch, Producer,
+    ProducerPrecedence, Registration, RegistrationError, TargetCapabilities, TargetCapability,
+    resolve_path,
 };
 use makima_config::ProjectConfig;
 use makima_config::locations::{CLAUDE_COMMANDS_DIR, COMMANDS_DIR, PROJECT_DIR};
 use makima_match::{MatchCandidate, Resolution, fuzzy_resolve, fuzzy_resolve_candidates};
-use makima_providers::{ImageMediaType, ImageSource, Model, ProviderRegistry};
+use makima_providers::{ImageMediaType, ImageSource, ModelId, ProviderRegistry};
 
 use crate::config_change::ConfigChangeError;
 use crate::headless::InteractiveControlSender;
@@ -214,7 +215,7 @@ impl makima_commands::CommandHost for SessionCommandHost {
         let operation = match request {
             HostRequest::Context(context) => {
                 let response = match context {
-                    HostContextRequest::ModelSpecs => HostContextResponse::Values(
+                    HostContextRequest::Models => HostContextResponse::Models(
                         read.options()
                             .options
                             .iter()
@@ -224,7 +225,7 @@ impl makima_commands::CommandHost for SessionCommandHost {
                                     .definition
                                     .values
                                     .iter()
-                                    .map(|value| Arc::clone(&value.value))
+                                    .filter_map(|value| ModelId::parse(&value.value).ok())
                                     .collect()
                             })
                             .unwrap_or_default(),
@@ -236,9 +237,9 @@ impl makima_commands::CommandHost for SessionCommandHost {
                         })
                     }
                     HostContextRequest::FastModeSupported => {
-                        HostContextResponse::FastModeSupported(read.model().is_some_and(|spec| {
+                        HostContextResponse::FastModeSupported(read.model().is_some_and(|model| {
                             self.providers
-                                .model(&spec)
+                                .model(&model)
                                 .is_ok_and(|model| model.supports_fast() || model.fast_pending())
                         }))
                     }
@@ -282,9 +283,9 @@ impl makima_commands::CommandHost for SessionCommandHost {
                     .map_err(producer_error)?;
                 Ok(HostResponse::Completed)
             }),
-            BuiltinOperation::SetModel { spec } => Box::pin(async move {
+            BuiltinOperation::SetModel { model } => Box::pin(async move {
                 coordinator
-                    .set_option(MODEL_OPTION_ID, spec)
+                    .set_model(ModelSelectionPatch::from(model))
                     .await
                     .map_err(producer_error)?;
                 Ok(HostResponse::Completed)
@@ -448,26 +449,20 @@ fn parsed_directory_argument(
         .transpose()
 }
 
-/// Resolves a `/model` argument: an exact `provider/model`, or a fuzzy match
-/// against `specs`.
-pub fn resolve_model(argument: &str, specs: &[Arc<str>]) -> Result<Arc<str>, CommandError> {
-    if argument.contains('/') {
-        Model::parse_spec(argument)
-            .map_err(|error| CommandError::Producer(Arc::from(error.to_string())))?;
-        return Ok(Arc::from(argument));
-    }
-    let candidates = specs
+/// Resolves the text a `/model` argument names by fuzzy matching it against
+/// `models`, as the user reads them.
+pub fn resolve_model(argument: &str, models: &[ModelId]) -> Result<ModelId, CommandError> {
+    let labels: Vec<String> = models.iter().map(ToString::to_string).collect();
+    let candidates = models
         .iter()
-        .map(|spec| {
-            let (provider, model_id) = spec.split_once('/').unwrap_or(("", spec));
-            MatchCandidate {
-                value: spec,
-                fields: vec![spec, provider, model_id],
-            }
+        .zip(&labels)
+        .map(|(model, label)| MatchCandidate {
+            value: label,
+            fields: vec![label, &model.provider, &model.id],
         })
         .collect::<Vec<_>>();
     match fuzzy_resolve_candidates(argument, &candidates) {
-        Resolution::Unique(index) => Ok(Arc::clone(&specs[index])),
+        Resolution::Unique(index) => Ok(models[index].clone()),
         Resolution::NoMatch => Err(CommandError::Producer(Arc::from(format!(
             "no model matches: {argument}"
         )))),
@@ -511,30 +506,29 @@ impl CommandBehavior for BuiltinBehavior {
                     BuiltinOperation::OpenModelPicker
                 }
                 makima_commands::BuiltinId::Model => {
-                    let mut selection = makima_commands::parse_model_selection(&arguments)?;
-                    let model = selection.spec.as_deref().unwrap_or("");
-                    let specs = if model.is_empty() || model.contains('/') {
-                        Arc::from([])
-                    } else {
-                        let HostContextResponse::Values(specs) =
-                            host_context(&invocation, HostContextRequest::ModelSpecs).await?
-                        else {
-                            return Err(CommandError::Producer(Arc::from(
-                                "model resolution is unavailable",
-                            )));
-                        };
-                        specs
+                    let query = makima_commands::parse_model_selection(&arguments)?;
+                    let model = match query.model {
+                        Some(ModelName::Id(model)) => Some(model),
+                        Some(ModelName::Query { query }) => {
+                            let HostContextResponse::Models(models) =
+                                host_context(&invocation, HostContextRequest::Models).await?
+                            else {
+                                return Err(CommandError::Producer(Arc::from(
+                                    "model resolution is unavailable",
+                                )));
+                            };
+                            Some(resolve_model(&query, &models)?)
+                        }
+                        None => None,
                     };
-                    if !model.is_empty() {
-                        selection.spec = Some(resolve_model(model, &specs)?);
-                    }
-                    match selection {
-                        makima_commands::ModelSelection {
-                            spec: Some(spec),
-                            thinking: None,
-                            fast: None,
-                        } => BuiltinOperation::SetModel { spec },
-                        selection => BuiltinOperation::SelectModel(selection),
+                    match model {
+                        Some(model) if query.settings.is_empty() => {
+                            BuiltinOperation::SetModel { model }
+                        }
+                        model => BuiltinOperation::SelectModel(ModelSelectionPatch {
+                            model: model.map(Into::into).unwrap_or_default(),
+                            settings: query.settings,
+                        }),
                     }
                 }
                 makima_commands::BuiltinId::Theme if theme.as_ref().is_ok_and(Option::is_none) => {

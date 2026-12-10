@@ -1,4 +1,5 @@
 use crate::SubmitWhen;
+use makima_domain::ModelId;
 use std::fs::read_to_string;
 use std::future::ready;
 use std::io::{self, Write};
@@ -3897,8 +3898,8 @@ fn live_background_session() -> (SessionMailbox, SessionCoordinatorHandle) {
         session_id: id,
         catalog: Default::default(),
         definitions: builtin_option_definitions(
-            "test/model",
-            [Arc::from("test/model")],
+            &ModelId::new("test", "model"),
+            [ModelId::new("test", "model")],
             false,
             false,
             false,
@@ -4111,7 +4112,7 @@ fn a_moved_call_returns_a_receipt_and_its_result_lands_as_a_message() {
         let (release_tx, release_rx) = flume::bounded(1);
         let ctx = slow_tool_ctx(&event_tx, mailbox.session_id(), started_tx, release_rx);
         let dir = tempfile::tempdir().unwrap();
-        let mut session = StoredSession::new("test", "/test");
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
         let root = AgentId::generate();
         session.bind_root_id(root).unwrap();
         let writer = SessionWriter::open_session(dir.path(), &session).unwrap();

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
+use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ProviderRegistry};
@@ -14,6 +15,7 @@ use makima_storage::checkpoint::{
 };
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
+use makima_storage::session_state::StoredOptions;
 use makima_storage::sessions::SESSIONS_DIR;
 use smol::Task;
 use tracing::warn;
@@ -114,7 +116,7 @@ pub struct OpenRequest<'a> {
     pub params: InteractiveParams,
     pub durability: Durability<'a>,
     pub options: SessionOptionCatalog,
-    pub model_options: Vec<Arc<str>>,
+    pub model_options: Vec<ModelId>,
     pub prepare: ProviderPreparation,
     pub services: &'a mut (dyn FrontendServices + Send),
 }
@@ -597,12 +599,15 @@ pub async fn prepare(
                 &params.model,
             )
         };
-        persisted_options = config
-            .map(|config| &config.options)
-            .unwrap_or(&stored.meta.session_options)
-            .clone();
+        persisted_options = config.map_or_else(
+            || StoredOptions {
+                values: stored.meta.session_options.clone(),
+                pending_fast_model: None,
+            },
+            |config| config.options.clone(),
+        );
         if !require_matching_cwd && permission_base.is_none() {
-            persisted_options.remove(MODEL_OPTION_ID);
+            persisted_options.values.remove(MODEL_OPTION_ID);
         }
         if let Some(base) = permission_base {
             let mut snapshot = if let Some((config, rules)) = reset_config {
@@ -699,8 +704,7 @@ pub async fn prepare(
                 };
                 warnings.push(format!(
                     "failed to restore model {}: {error}; using {}",
-                    model.spec(),
-                    startup.model.spec()
+                    model.id, startup.model.id
                 ));
                 startup
             }
@@ -727,7 +731,7 @@ pub async fn prepare(
     } else {
         None
     };
-    let spec = params.model.spec();
+    let current_model = params.model.id.clone();
     let binding = services.root_binding();
     let interactive = headless::spawn_session_runner(
         params,
@@ -780,7 +784,7 @@ pub async fn prepare(
         session_id: session_id.id(),
         catalog: options,
         definitions: builtin_option_definitions(
-            spec,
+            &current_model,
             model_options,
             if checkpoint.is_some() {
                 permissions.is_yolo()

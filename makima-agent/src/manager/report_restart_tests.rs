@@ -18,6 +18,7 @@ use crate::{
     test_util::MockBackend,
 };
 use futures_lite::future::or;
+use makima_domain::ModelId;
 use makima_providers::{Message, Model, ObservationSource, TokenUsage, provider::unconfigured};
 use makima_storage::{
     checkpoint::CheckpointPublication,
@@ -29,7 +30,6 @@ use makima_storage::{
     test_util::test_record,
 };
 use std::{
-    collections::BTreeMap,
     future::Future,
     path::Path,
     pin::Pin,
@@ -147,7 +147,7 @@ impl ActorBackend for ReportBackend {
 fn seed() -> (StoredSession, Arc<SessionJournal>, Arc<ChildDelivery>) {
     let root = AgentId::generate();
     let child = AgentId::generate();
-    let mut session = StoredSession::new(MODEL, ".");
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
     session.bind_root_id(root).unwrap();
     let journal = Arc::new(SessionJournal::default());
     let records: Vec<_> = [(root, None), (child, Some(root))]
@@ -164,13 +164,13 @@ fn seed() -> (StoredSession, Arc<SessionJournal>, Arc<ChildDelivery>) {
         .collect();
     let config = StoredAgentConfig {
         cwd: ".".into(),
-        model: MODEL.into(),
+        model: ModelId::parse(MODEL).unwrap(),
         thinking: None,
         fast: true,
         workflow: false,
         compaction: None,
         mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
-        options: BTreeMap::new(),
+        options: Default::default(),
     };
     let history = History::new(vec![Message::user(INITIAL.into())]);
     let delivery = Arc::new(ChildDelivery {
@@ -264,7 +264,7 @@ fn resident_agent(
         config: EffectiveAgentConfig::new(
             RunSettings {
                 provider: unconfigured(),
-                model: Model::from_spec(MODEL).unwrap(),
+                model: Model::from_id(ModelId::parse(MODEL).unwrap()),
                 fast: true,
                 workflow: false,
                 thinking: Default::default(),
@@ -782,7 +782,7 @@ async fn restored_child_failure_scenario(resident: bool) {
     let error = manager
         .ensure_resident_with(child, |_| async {
             Err(ReactivationError::ModelUnavailable {
-                model: MODEL.into(),
+                model: ModelId::parse(MODEL).unwrap(),
                 reason: REACTIVATION_FAILURE.into(),
             })
         })

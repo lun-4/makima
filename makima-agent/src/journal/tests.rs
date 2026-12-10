@@ -8,11 +8,12 @@ use crate::actor::{
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::tools::offload::OffloadStore;
 use crate::{HistorySnapshot, Post, ToolOutput, TurnCancellationReason, TurnOutcome};
+use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
-    StoredDeliveryOp, StoredModeSnapshot, StoredPayload, StoredTurnOrigin,
+    StoredDeliveryOp, StoredModeSnapshot, StoredOptions, StoredPayload, StoredTurnOrigin,
 };
 use makima_storage::sessions::{DEFAULT_TITLE, Session, context_entries};
 use makima_storage::test_util::test_record;
@@ -25,7 +26,6 @@ use futures_lite::future::poll_once;
 use test_case::test_case;
 
 use async_lock::RwLockReadGuardArc;
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -41,7 +41,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let root = AgentId::generate();
-        let mut stored = StoredSession::new("test/seed", "/seed");
+        let mut stored = StoredSession::new(ModelId::new("test", "seed"), "/seed");
         stored.bind_root_id(root).unwrap();
         stored.set_parent(Some(ParentLink {
             session: MakimaId::generate(),
@@ -66,7 +66,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
                 changes: [
                     StateChange::Config(StoredAgentConfig {
                         cwd: CWD.into(),
-                        model: MODEL.into(),
+                        model: ModelId::parse(MODEL).unwrap(),
                         thinking: None,
                         fast: false,
                         workflow: false,
@@ -78,7 +78,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
                             restrict_write_to: None,
                             tools: None,
                         },
-                        options: BTreeMap::new(),
+                        options: StoredOptions::default(),
                     }),
                     StateChange::InputHold { held: true },
                     StateChange::Preamble {
@@ -98,7 +98,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             .unwrap();
         journal.set_title(SECOND.into());
         journal.record_usage(
-            MODEL,
+            &ModelId::parse(MODEL).unwrap(),
             TokenUsage {
                 input: 2,
                 ..Default::default()
@@ -128,7 +128,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         assert_eq!(live.title(), replayed.title());
         assert_eq!(live.cwd(), CWD);
         assert_eq!(live.cwd(), replayed.cwd());
-        assert_eq!(live.model(), MODEL);
+        assert_eq!(live.model(), Some(&ModelId::parse(MODEL).unwrap()));
         assert_eq!(live.model(), replayed.model());
         let view = live.fold().unwrap();
         assert!(view.scopes[&Some(root)].input_held);
@@ -163,7 +163,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
 fn child_post_uses_its_last_committed_message() {
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = StoredSession::new("test", "/test");
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
         let root = AgentId::generate();
         let child = AgentId::generate();
         session.bind_root_id(root).unwrap();
@@ -205,7 +205,7 @@ fn title_is_written_once(explicit: Option<&str>) {
     const LATER_TEXT: &str = "later root request";
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = StoredSession::new("test", "/test");
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
         let root = AgentId::generate();
         let child = AgentId::generate();
         session.bind_root_id(root).unwrap();
@@ -310,7 +310,7 @@ impl SessionJournal {
         agent: AgentId,
         generation: u64,
         config: StoredAgentConfig,
-        options: Option<BTreeMap<String, String>>,
+        options: Option<StoredOptions>,
     ) -> Result<u64, JournalError> {
         self.record_config_bound(None, agent, generation, config, options, Vec::new())
     }
@@ -376,7 +376,7 @@ fn terminal_guard_drop_unblocks_preparation(unwind: bool) {
 fn writer_binding_flushes_backlog_once_and_waits_for_pending_conversion() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = Session::new(FIRST, "/");
+        let session = Session::new(ModelId::new(FIRST, FIRST), "/");
         let journal = SessionJournal::from_session(&session).unwrap();
         let agent = AgentId::generate();
         journal
@@ -524,7 +524,7 @@ fn restored_baseline_emits_only_new_records() {
             ..Default::default()
         })
         .unwrap();
-    let mut session = Session::new(FIRST, "/");
+    let mut session = Session::new(ModelId::new(FIRST, FIRST), "/");
     source.snapshot().apply_to(&mut session).unwrap();
     let restored = SessionJournal::from_session(&session).unwrap();
     assert!(restored.lock().unwritten.is_empty());
@@ -553,7 +553,7 @@ fn assert_reducer_matches_fold(snapshot: &super::SessionJournalSnapshot) {
 #[test_case(vec![2, 1]; "unordered_durable_target")]
 fn nonauthoritative_publication_rejects_invalid_raw_stream_without_mutation(sequences: Vec<u64>) {
     let snapshot = super::SessionJournalSnapshot::empty();
-    let mut session = super::StoredSession::new(FIRST, "/");
+    let mut session = super::StoredSession::new(ModelId::new(FIRST, FIRST), "/");
     let records: Vec<_> = sequences
         .into_iter()
         .map(|seq| makima_storage::session_state::StoredStateRecord {
@@ -967,7 +967,7 @@ const OFFLOAD_FAULT: &str = "injected result offload failure";
 fn offload_failure_retries_then_releases_ordered_prefix(permanent: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let mut session = Session::new(FIRST, "/");
+        let mut session = Session::new(ModelId::new(FIRST, FIRST), "/");
         let agent = AgentId::generate();
         session.bind_root_id(agent).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
@@ -1282,7 +1282,7 @@ fn config_options_preserve_logical_values_and_deduplicate_full_config() {
     let agent = AgentId::generate();
     let config = StoredAgentConfig {
         cwd: ".".into(),
-        model: MODEL.into(),
+        model: ModelId::parse(MODEL).unwrap(),
         thinking: None,
         fast: false,
         workflow: false,
@@ -1294,7 +1294,10 @@ fn config_options_preserve_logical_values_and_deduplicate_full_config() {
             restrict_write_to: None,
             tools: None,
         },
-        options: [(OPTION.into(), FIRST.into())].into(),
+        options: StoredOptions {
+            values: [(OPTION.into(), FIRST.into())].into(),
+            pending_fast_model: None,
+        },
     };
     journal
         .record_config(agent, 1, config.clone(), None)
@@ -1302,7 +1305,7 @@ fn config_options_preserve_logical_values_and_deduplicate_full_config() {
     let pending = journal.stage(JournalCommit::default(), 1).unwrap();
     let mut changed = config.clone();
     changed.fast = true;
-    changed.options.clear();
+    changed.options.values.clear();
     let revision = journal
         .record_config(agent, 2, changed.clone(), None)
         .unwrap();
@@ -1312,7 +1315,10 @@ fn config_options_preserve_logical_values_and_deduplicate_full_config() {
             .unwrap(),
         revision
     );
-    let options = [(OPTION.into(), SECOND.into())].into();
+    let options = StoredOptions {
+        values: [(OPTION.into(), SECOND.into())].into(),
+        pending_fast_model: None,
+    };
     journal
         .record_config(agent, 4, changed, Some(options))
         .unwrap();
@@ -1327,8 +1333,8 @@ fn config_options_preserve_logical_values_and_deduplicate_full_config() {
         })
         .collect();
     assert_eq!(configs.len(), 3);
-    assert_eq!(configs[1].options[OPTION], FIRST);
-    assert_eq!(configs[2].options[OPTION], SECOND);
+    assert_eq!(configs[1].options.values[OPTION], FIRST);
+    assert_eq!(configs[2].options.values[OPTION], SECOND);
 }
 
 #[test_case(false; "abort_preserves_sibling")]
@@ -1416,7 +1422,8 @@ fn restored_offloaded_deliveries_keep_exact_preview_capacity(offload_text: bool)
     const MODEL: &str = "test/model";
     const CWD: &str = ".";
     const RELOADED_COUNT: usize = 17;
-    let mut session = Session::<Message, TokenUsage, ToolOutput>::new(MODEL, CWD);
+    let mut session =
+        Session::<Message, TokenUsage, ToolOutput>::new(ModelId::parse(MODEL).unwrap(), CWD);
     let parent = AgentId::generate();
     session.bind_root_id(parent).unwrap();
     let directory = tempfile::tempdir().unwrap();

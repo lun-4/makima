@@ -14,7 +14,7 @@ use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::model::Model;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, estimate_message_tokens};
-use makima_providers::{ProviderRegistry, RequestOptions};
+use makima_providers::{ModelSettings, ProviderRegistry};
 use makima_storage::session_state::StateChange;
 use serde_json::Value;
 use tracing::warn;
@@ -570,10 +570,10 @@ pub fn default_preparation(providers: Arc<ProviderRegistry>) -> ProviderPreparat
 
 /// Resolves and prepares the model a session coordinator commits.
 pub fn default_model_preparer(providers: Arc<ProviderRegistry>) -> ModelPreparer {
-    Arc::new(move |spec| {
+    Arc::new(move |id| {
         let providers = Arc::clone(&providers);
         Box::pin(async move {
-            let model = providers.model(&spec).map_err(unresolved_model)?;
+            let model = providers.model(&id).map_err(unresolved_model)?;
             providers
                 .prepare(model)
                 .await
@@ -764,7 +764,7 @@ impl HeadlessBackend {
             prompt_slots: Arc::clone(&self.params.prompt_slots),
             root_context: self.params.root_context.clone(),
             modes: Arc::clone(&self.params.modes),
-            opts: RequestOptions {
+            opts: ModelSettings {
                 thinking: config.thinking,
                 fast: config.fast,
             },
@@ -1030,7 +1030,7 @@ impl ActorBackend for HeadlessBackend {
             let event_tx = self.event_sender(&context);
             if let Some(config) = &context.policy {
                 event_tx.try_send(AgentEvent::ModelSwitched {
-                    spec: config.model.spec(),
+                    model: config.model.id.clone(),
                     context_window: config.model.context_window,
                 });
             }
@@ -1110,7 +1110,7 @@ impl ActorBackend for HeadlessBackend {
             let event_tx = self.event_sender(&context);
             if let Some(config) = &context.policy {
                 event_tx.try_send(AgentEvent::ModelSwitched {
-                    spec: config.model.spec(),
+                    model: config.model.id.clone(),
                     context_window: config.model.context_window,
                 });
             }
@@ -1324,11 +1324,11 @@ pub(crate) fn spawn_session_runner(
                 }
                 if let Some(stored) = &mut restored_config {
                     if checkpoint.is_some() {
-                        stored.model = params.model.spec();
+                        stored.model = params.model.id.clone();
                     } else {
                         if !params.model_policy.allows(&stored.model) {
                             return Err(SessionOptionError::PolicyRejected(
-                                stored.model.clone().into(),
+                                stored.model.to_string().into(),
                             )
                             .to_string());
                         }

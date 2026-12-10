@@ -318,6 +318,7 @@ fn prompt_message(message: PromptMessage) -> Message {
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -374,7 +375,7 @@ mod tests {
         EffectiveAgentConfig::new(
             RunSettings {
                 provider: Arc::new(NullProvider),
-                model: Model::from_spec(MODEL).unwrap(),
+                model: Model::from_id(ModelId::parse(MODEL).unwrap()),
                 fast: false,
                 workflow: false,
                 thinking: Default::default(),
