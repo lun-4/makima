@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use crate::api::agent::SessionProviderPreparer;
 use crate::api::completion::{CompletionCtx, ItemSpec, parse_at_tokens};
+use crate::api::env::ProvidersFileOverride;
 use crate::api::keymap::{KeymapEntry, KeymapWriter};
 use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
@@ -655,6 +656,10 @@ pub trait PluginHostTestExt: Sized {
     /// Whether any plugin timer is still scheduled once every queued and
     /// running Lua task has finished.
     fn timers_scheduled_for_test(&self) -> bool;
+
+    /// Points the host's `providers.toml` reads and writes at {path}, before
+    /// the plugins that read it load.
+    fn set_providers_file_for_test(&self, path: PathBuf);
 }
 
 impl PluginHostTestExt for PluginHost {
@@ -744,6 +749,15 @@ impl PluginHostTestExt for PluginHost {
             })
         })
         .expect("Lua worker answered the timer probe")
+    }
+
+    fn set_providers_file_for_test(&self, path: PathBuf) {
+        on_worker(&self.inner.lanes.tx, |lua, _| {
+            Box::pin(async move {
+                lua.set_app_data(ProvidersFileOverride(path));
+            })
+        })
+        .expect("Lua worker set the providers file");
     }
 }
 
