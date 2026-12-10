@@ -233,7 +233,7 @@ const TASK_SEND_TOOL: &str = "task_send";
 const TASK_SEND_LINE_PREFIX: &str = "Instruction line";
 const TASK_SEND_QUOTE_BAR: &str = "│ ";
 const TASK_ID: &str = "task-0123456789abcdef";
-const TASK_SHORT_ID: &str = "89abcdef";
+const TASK_UNNAMED_LABEL: &str = "subagent";
 const TASK_TURN_ID: &str = "turn-restored-result";
 const TASK_INPUT_TURN_ID: &str = "turn-requested";
 const TASK_DESCRIPTION: &str = "Review restored task reports";
@@ -950,7 +950,7 @@ fn glob_view_honors_the_grep_output_limit() {
 }
 
 #[test_case::test_case(Some(TASK_DESCRIPTION); "persisted_description")]
-#[test_case::test_case(None; "short_id_fallback")]
+#[test_case::test_case(None; "unnamed_fallback")]
 fn task_wait_restore_running_is_historical(description: Option<&str>) {
     let host = load_host();
     let restored = restore(
@@ -962,11 +962,11 @@ fn task_wait_restore_running_is_historical(description: Option<&str>) {
         Vec::new(),
     );
 
-    assert_eq!(restored.header.trim(), description.unwrap_or(TASK_SHORT_ID));
     assert_eq!(
-        restored.body.lines().collect::<Vec<_>>(),
-        [TASK_RUNNING, TASK_DETAILS_HINT]
+        restored.header.trim(),
+        description.unwrap_or(TASK_UNNAMED_LABEL)
     );
+    assert_eq!(restored.body.lines().collect::<Vec<_>>(), [TASK_RUNNING]);
 }
 
 #[test_case::test_case(false; "without_duration")]
@@ -1066,10 +1066,7 @@ fn task_wait_restore_wait_errors_are_not_child_failures(output: &str, status: &s
         Vec::new(),
     );
 
-    assert_eq!(
-        restored.body.lines().collect::<Vec<_>>(),
-        [status, TASK_DETAILS_HINT]
-    );
+    assert_eq!(restored.body.lines().collect::<Vec<_>>(), [status]);
     assert!(matches!(
         &restored.spans[0].spans[0].style,
         SpanStyle::Named(style) if style == "error"
@@ -1092,7 +1089,7 @@ fn task_wait_restore_legacy_output_uses_text_fallback(output: &str) {
     assert_eq!(restored.body.lines().next(), Some(TASK_LEGACY_STATUS));
     assert!(restored.body.contains(output), "{}", restored.body);
     assert!(
-        restored.body.contains(TASK_DETAILS_HINT),
+        !restored.body.contains(TASK_DETAILS_HINT),
         "{}",
         restored.body
     );
@@ -1134,11 +1131,7 @@ fn task_wait_restore_empty_report_and_expanded_details(captured: bool, message: 
 
     let expanded = restore(&host, TASK_WAIT_TOOL, input.clone(), &output, None, vec![0]);
     assert!(expanded.body.contains(message), "{}", expanded.body);
-    assert!(
-        expanded.body.contains(&format!("Task: {TASK_ID}")),
-        "{}",
-        expanded.body
-    );
+    assert!(!expanded.body.contains(TASK_ID), "{}", expanded.body);
     let turn_id = if captured {
         TASK_TURN_ID
     } else {
@@ -1310,11 +1303,7 @@ fn task_wait_restore_report_truncation_click_roundtrip(in_batch: bool) {
         vec![notice_row],
     );
     assert!(expanded.body.contains(&tail), "{}", expanded.body);
-    assert!(
-        expanded.body.contains(&format!("Task: {TASK_ID}")),
-        "{}",
-        expanded.body
-    );
+    assert!(!expanded.body.contains(TASK_ID), "{}", expanded.body);
     assert!(
         expanded.body.contains(&format!("Turn: {TASK_TURN_ID}")),
         "{}",

@@ -247,11 +247,11 @@ fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
         app.reset_ui_chrome();
         app.restore_display();
         render_app(&mut app, 100, 40);
-        assert_eq!(app.chats[0].message_at(0).unwrap().post_agent, target);
+        assert_eq!(app.chats[0].message_at(0).unwrap().agent_link, target);
         if let Some(target) = target {
             let area = app.msg_area();
             let row = (area.y..area.bottom())
-                .find(|&row| app.chats[0].post_agent_at(row, area) == Some(target))
+                .find(|&row| app.chats[0].agent_link_at(row, area) == Some(target))
                 .unwrap();
             for kind in [
                 MouseEventKind::Down(MouseButton::Left),
@@ -334,7 +334,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
         .collect();
     assert_eq!(before.len(), 2);
     assert_eq!(before[0].result_agent, Some(target));
-    assert_eq!(before[1].post_agent, Some(target));
+    assert_eq!(before[1].agent_link, Some(target));
     let tmp = TempDir::new().unwrap();
     for restored in [false, true] {
         if restored {
@@ -349,7 +349,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
             let message = app.chats[0].message_at(index).unwrap();
             assert_eq!(message.text, original.text);
             assert_eq!(message.result_agent, original.result_agent);
-            assert_eq!(message.post_agent, original.post_agent);
+            assert_eq!(message.agent_link, original.agent_link);
         }
         for post in [true, false] {
             app.active_chat = 0;
@@ -358,7 +358,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
             let row = (area.y..area.bottom())
                 .find(|&row| {
                     if post {
-                        app.chats[0].post_agent_at(row, area) == Some(target)
+                        app.chats[0].agent_link_at(row, area) == Some(target)
                     } else {
                         app.chats[0].result_navigation_at(row, area) == Some(target)
                     }
@@ -602,6 +602,7 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
             id: SUB_TOOL_ID.into(),
             snapshot: header.clone(),
             theme_gen: Some(THEME_GEN),
+            agent: None,
         },
     ] {
         app.update(agent_msg_with_run_id(event, RESTORE_PRESENTATION));

@@ -955,6 +955,9 @@ pub enum AgentEvent {
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
+        /// Durable id of the agent the header links to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     LiveToolBuf {
         id: String,

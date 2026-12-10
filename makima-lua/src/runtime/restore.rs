@@ -49,6 +49,7 @@ pub(crate) struct ClickFallback {
 pub(crate) struct RestoreReply {
     pub body: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
+    pub agent: Option<String>,
 }
 
 /// The UI restores tool bodies from these events; a send can only fail when
@@ -92,6 +93,7 @@ impl RestoreReply {
                     id: tool_use_id.to_owned(),
                     snapshot,
                     theme_gen,
+                    agent: self.agent,
                 },
             );
         }
@@ -299,10 +301,10 @@ pub(super) fn spawn_restore(
 }
 
 pub(super) fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
-    let (body, header) = match ret {
+    let (body, header, agent) = match ret {
         LuaValue::UserData(ud) => {
             let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
+            (Some(h.buf.take()), None, None)
         }
         LuaValue::Table(t) => {
             let body = t.get::<LuaValue>("body").ok().and_then(|v| {
@@ -315,9 +317,13 @@ pub(super) fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
                 let h = ud.borrow::<BufHandle>().ok()?;
                 Some(h.buf.take())
             });
-            (body, header)
+            (body, header, t.get::<String>("agent").ok())
         }
         _ => return None,
     };
-    Some(RestoreReply { body, header })
+    Some(RestoreReply {
+        body,
+        header,
+        agent,
+    })
 }

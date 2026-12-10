@@ -9,6 +9,7 @@ local GENERAL_SEND_IN_PLAN_ERR =
 local GENERAL_BLOCKED_IN_PLAN_ERR =
   "general subagents are blocked in plan mode; use research or plan_reviewer (read-only)"
 local UNKNOWN_TASK_ERR = "unknown task_id"
+local UNNAMED_TASK_LABEL = "subagent"
 local LEGACY_TASK_ACCESS_ERR = "task is owned by another agent branch"
 local RETIRE_CONTEXT_ERR = "task-retire requires an agent context"
 local TURN_WAIT_TIMEOUT = "agent turn wait timed out"
@@ -16,6 +17,7 @@ local QUOTE_BAR = "│ "
 local SEND_FAILED_PREFIX = "Send failed: "
 local SPAWN_FAILED_PREFIX = "Spawn failed: "
 local DESPAWN_FAILED_PREFIX = "Despawn failed: "
+local STOP_FAILED_PREFIX = "Stop failed: "
 local RETENTION_LIMIT_ERR = "retention_limit:"
 local RETENTION_LIMIT_HINT =
   ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents."
@@ -114,6 +116,10 @@ if opts.allow_model then
 end
 
 local policy = makima.state.register("policy", { scope = "session", version = 1 })
+
+-- Header fns get no ctx, so they name a task from the spawns and lookups this
+-- VM has seen.
+local descriptions = {}
 
 local function task_policy(ctx)
   local value, revision = policy:get(ctx)
@@ -315,6 +321,7 @@ local function resolve_task(task_id, ctx)
   if not task then
     return nil, UNKNOWN_TASK_ERR
   end
+  descriptions[task_id] = task.description
   local agent, err = makima.agent.get(ctx, task_id)
   if not agent then
     return nil, err
@@ -393,11 +400,17 @@ local wait_schema = {
   },
 }
 
+local function task_title(task_id, state)
+  return state and state.description or descriptions[task_id]
+end
+
 local function wait_label(input, state)
-  if state and state.description then
-    return state.description
-  end
-  return input.task_id:sub(-8)
+  return task_title(input.task_id, state) or UNNAMED_TASK_LABEL
+end
+
+-- Only a task the caller could resolve carries state, so only it links to a chat.
+local function task_link(input, state)
+  return state and input.task_id or nil
 end
 
 -- Shows {text} as plain lines at once and swaps in its Markdown rendering
@@ -456,7 +469,7 @@ local function details_view(status, style, preview, view, details)
       for _, detail in ipairs(details) do
         buf:line({ { detail, "dim" } })
       end
-    elseif view.skipped < 2 then
+    elseif #details > 0 and view.skipped < 2 then
       buf:line({ { DETAILS_HINT, "dim" } })
     end
   end
@@ -506,7 +519,7 @@ local function wait_view(input, output, is_error, ctx, state)
   end
   view:finish()
 
-  local details = { "Task: " .. input.task_id }
+  local details = {}
   local turn_id = result.turn_id or input.turn_id
   if turn_id then
     details[#details + 1] = "Turn: " .. turn_id
@@ -524,14 +537,12 @@ local function wait_view(input, output, is_error, ctx, state)
   end
   local body
   body, redraw = details_view(status, style, preview, view, details)
-  return { body = body, header = label_buf(wait_label(input, state)) }
+  return { body = body, header = label_buf(wait_label(input, state)), agent = task_link(input, state) }
 end
 
 local function send_label(input, state)
-  if state and state.description then
-    return 'To "' .. state.description .. '"'
-  end
-  return "To " .. input.task_id:sub(-8)
+  local title = task_title(input.task_id, state)
+  return title and ('To "' .. title .. '"') or ("To " .. UNNAMED_TASK_LABEL)
 end
 
 -- Builds the quoted message before the handler admits any work and returns a
@@ -564,11 +575,26 @@ local function quote_view(text, ctx, failed_prefix, header_text)
 end
 
 local function send_view(input, ctx, state)
-  return quote_view(input.message, ctx, SEND_FAILED_PREFIX, send_label(input, state))
+  local finish = quote_view(input.message, ctx, SEND_FAILED_PREFIX, send_label(input, state))
+  return function(output, is_error)
+    local view = finish(output, is_error)
+    view.agent = task_link(input, state)
+    return view
+  end
 end
 
 local function spawn_view(input, ctx)
-  return quote_view(input.prompt, ctx, SPAWN_FAILED_PREFIX, input.description)
+  local finish = quote_view(input.prompt, ctx, SPAWN_FAILED_PREFIX, input.description)
+  return function(output, is_error)
+    local view = finish(output, is_error)
+    local decoded = not is_error and makima.json.decode(output) or nil
+    local task_id = type(decoded) == "table" and decoded.task_id or nil
+    if task_id then
+      descriptions[task_id] = input.description
+    end
+    view.agent = task_id
+    return view
+  end
 end
 
 local function despawn_view(input, output, is_error, state)
@@ -576,7 +602,24 @@ local function despawn_view(input, output, is_error, state)
   if is_error then
     body:line({ { DESPAWN_FAILED_PREFIX .. output, "error" } })
   end
-  return { body = body, header = label_buf(wait_label(input, state)) }
+  return { body = body, header = label_buf(wait_label(input, state)), agent = task_link(input, state) }
+end
+
+-- task_stop also takes a background tool call id, which has no chat: only a
+-- resolved task carries state and so a link.
+local function stop_view(input, output, is_error, state)
+  local body = makima.ui.buf()
+  if is_error then
+    local prefixed = output:sub(1, #STOP_FAILED_PREFIX) == STOP_FAILED_PREFIX
+    body:line({ { prefixed and output or STOP_FAILED_PREFIX .. output, "error" } })
+  else
+    body:line({ { state and "Stopped" or ("Stopped " .. input.task_id), "dim" } })
+  end
+  return {
+    body = body,
+    header = label_buf(task_title(input.task_id, state) or input.task_id),
+    agent = task_link(input, state),
+  }
 end
 
 -- task_send ------------------------------------------------------------------
@@ -655,31 +698,30 @@ end
 
 local function stop_handler(input, ctx)
   local task, access_err, agent = resolve_task(input.task_id, ctx)
+  local state = task and { description = task.description } or nil
+  local function reply(output, is_error)
+    return rendered_reply(stop_view(input, output, is_error, state), output, is_error, state)
+  end
+  local stopped = makima.json.encode({ ok = true, task_id = input.task_id })
   if task then
     local closed, err = agent:close(ctx)
     if not closed then
-      return { llm_output = err, is_error = true }
+      return reply(err, true)
     end
-    return makima.json.encode({ ok = true, task_id = input.task_id })
+    return reply(stopped)
   end
   if access_err ~= UNKNOWN_TASK_ERR then
-    return { llm_output = access_err, is_error = true }
+    return reply(access_err, true)
   end
   local ok, err = ctx:stop_background(input.task_id)
   if not ok then
-    return { llm_output = "Stop failed: " .. tostring(err), is_error = true }
+    return reply(STOP_FAILED_PREFIX .. tostring(err), true)
   end
-  return makima.json.encode({ ok = true, task_id = input.task_id })
+  return reply(stopped)
 end
 
 local function restore_stop(input, output, is_error, ctx)
-  local body = makima.ui.buf()
-  if is_error then
-    body:line({ { "Stop failed: " .. output, "error" } })
-  else
-    body:line({ { "Stopped " .. input.task_id, "dim" } })
-  end
-  return { body = body, header = label_buf(input.task_id) }
+  return stop_view(input, output, is_error, ctx:state())
 end
 
 local function wait_handler(input, ctx)
@@ -692,7 +734,6 @@ local function wait_handler(input, ctx)
     return reply(access_err, true)
   end
   local waiting = makima.ui.buf()
-  waiting:line({ { wait_label(input, state), "dim" } })
   waiting:line({ { "Waiting for the subagent…", "dim" } })
   ctx:live_buf(waiting)
   makima.async.on_cancel(function(reason)
@@ -859,7 +900,7 @@ makima.api.register_tool({
   schema = stop_schema,
   handler = stop_handler,
   header = function(input)
-    return input.task_id
+    return task_title(input.task_id) or input.task_id
   end,
   restore = restore_stop,
 })

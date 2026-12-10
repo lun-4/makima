@@ -697,6 +697,7 @@ impl ToolInvocation for LuaToolInvocation {
                         crate::runtime::RestoreReply {
                             body: reply.snapshot,
                             header: reply.header,
+                            agent: reply.agent,
                         }
                         .emit(id, None, &ctx.event_tx);
                     }
@@ -765,6 +766,7 @@ fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Ins
 ///                                output_limits (table) Bounds raw plain-text `llm_output` after the handler or `ctx:finish` returns.
 ///                                body        (BufHandle) Rich rendered body shown in the UI.
 ///                                header      (BufHandle) One-line header shown before the body.
+///                                agent       (string)  Durable agent id (`agent:id()`, not a handle). The header row becomes a link that opens that agent's chat. Sent with `header`, so return one too.
 ///                                format      (string)  "plain" (default) or "markdown".
 ///                                annotation  (string)  Short label shown next to the tool call.
 ///                                written_path (string) Path of a file written by the tool.
@@ -781,7 +783,7 @@ fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Ins
 ///   resumable       (boolean)  Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
-///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
+///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
 ///   start           (function) Optional. Called when the tool call starts, before the handler runs.
 ///   describe        (function) Optional. Returns a custom description string for the current context.
 ///   examples        (table)    Optional. Array of example input objects for documentation.

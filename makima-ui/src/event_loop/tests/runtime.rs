@@ -1325,6 +1325,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
                     id: TOOL_ID.into(),
                     snapshot: header.clone(),
                     theme_gen: None,
+                    agent: None,
                 })
                 .unwrap();
             runtime.activate_deferred();

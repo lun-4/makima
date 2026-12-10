@@ -43,6 +43,7 @@ use makima_agent::{
 };
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_providers::{ImageSource, ModelTier};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use self::input::Submission;
@@ -51,6 +52,8 @@ pub(crate) use list_view::{ModalScroll, apply_scroll_delta};
 pub(crate) use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(crate) const CHEVRON: &str = "❯ ";
+/// Marks a row that opens an agent's chat: any row of a post, a tool's header.
+pub(crate) const AGENT_LINK: Modifier = Modifier::UNDERLINED;
 
 pub(crate) fn chevron_span() -> Span<'static> {
     Span::styled(CHEVRON, crate::theme::current().tool_dim)
@@ -253,7 +256,7 @@ pub struct DisplayMessage {
     pub result_agent: Option<AgentId>,
     pub result_preview: Option<String>,
     pub result_expanded: bool,
-    pub post_agent: Option<AgentId>,
+    pub agent_link: Option<AgentId>,
     pub timestamp: Option<String>,
     pub turn_usage: Option<String>,
     pub truncated_lines: usize,
@@ -278,7 +281,7 @@ impl DisplayMessage {
             result_agent: None,
             result_preview: None,
             result_expanded: false,
-            post_agent: None,
+            agent_link: None,
             timestamp: None,
             turn_usage: None,
             truncated_lines: 0,
@@ -315,7 +318,7 @@ impl DisplayMessage {
             result_agent: None,
             result_preview: None,
             result_expanded: false,
-            post_agent: None,
+            agent_link: None,
             timestamp: None,
             turn_usage: None,
             truncated_lines: 0,

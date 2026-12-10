@@ -2879,24 +2879,27 @@ impl App {
         // Re-bake replies belong to no run and arrive on the restore channel,
         // so they skip the staleness filter outright.
         if envelope.presentation() == Some(RESTORE_PRESENTATION) {
-            let (id, snapshot, theme_gen, is_header) = match envelope.event {
+            let (id, snapshot, theme_gen, header_agent) = match envelope.event {
                 AgentEvent::ToolSnapshot {
                     id,
                     snapshot,
                     theme_gen,
-                } => (id, snapshot, theme_gen, false),
+                } => (id, snapshot, theme_gen, None),
                 AgentEvent::ToolHeaderSnapshot {
                     id,
                     snapshot,
                     theme_gen,
-                } => (id, snapshot, theme_gen, true),
+                    agent,
+                } => (id, snapshot, theme_gen, Some(agent)),
                 _ => return vec![],
             };
+            let is_header = header_agent.is_some();
             if let Some(chat) = self.chats.iter_mut().find(|chat| chat.has_tool(&id)) {
-                if is_header {
-                    chat.tool_header_snapshot(&id, snapshot, theme_gen);
-                } else {
-                    chat.tool_snapshot(&id, snapshot, theme_gen);
+                match header_agent {
+                    Some(agent) => {
+                        chat.tool_header_snapshot(&id, snapshot, theme_gen, agent.as_deref())
+                    }
+                    None => chat.tool_snapshot(&id, snapshot, theme_gen),
                 }
             } else {
                 tracing::warn!(

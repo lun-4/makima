@@ -36,6 +36,7 @@ pub(crate) struct ToolCallReply {
     pub result: ToolCallResult,
     pub snapshot: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
+    pub agent: Option<String>,
     pub live_buf: Option<Arc<SharedBuf>>,
     pub format: LuaOutputFormat,
     pub annotation: Option<String>,
@@ -74,6 +75,7 @@ impl ToolCallReply {
             .get::<LuaValue>("header")
             .ok()
             .and_then(|v| Self::extract_snapshot(&v));
+        let agent = t.get::<String>("agent").ok();
         let format = extract_format(t);
         let annotation = t.get::<String>("annotation").ok();
         let instructions = extract_instructions(t);
@@ -109,6 +111,7 @@ impl ToolCallReply {
             result,
             snapshot,
             header,
+            agent,
             live_buf,
             format,
             annotation,
@@ -191,6 +194,7 @@ impl ToolCallReply {
             result,
             snapshot: None,
             header: None,
+            agent: None,
             live_buf: None,
             format: LuaOutputFormat::default(),
             annotation: None,
