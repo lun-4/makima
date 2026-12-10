@@ -226,12 +226,11 @@ fn prepare_plan_file(path: &Path) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let mut options = OpenOptions::new();
-    options.write(true);
     #[cfg(unix)]
     options.custom_flags(O_NONBLOCK);
-    let file = match options.clone().create_new(true).open(path) {
+    let file = match options.clone().write(true).create_new(true).open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => options.open(path)?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => options.read(true).open(path)?,
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {
@@ -600,14 +599,18 @@ mod tests {
         assert!(!path.exists());
     }
 
-    #[test_case(false; "missing_plan")]
-    #[test_case(true; "existing_plan")]
-    fn prepare_restore_keeps_saved_plan_and_preserves_contents(existing: bool) {
+    #[test_case(false, false; "missing_plan")]
+    #[test_case(true, false; "existing_plan")]
+    #[test_case(true, true; "readonly_plan")]
+    fn prepare_restore_keeps_saved_plan_and_preserves_contents(existing: bool, readonly: bool) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested").join("plan.md");
         if existing {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, SNAPSHOT_PROMPT).unwrap();
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(readonly);
+            fs::set_permissions(&path, permissions).unwrap();
         }
         let mode = AgentMode::Plan(path.clone());
         let definition = ModeDef::default_for(ModeId::Plan);
