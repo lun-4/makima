@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use makima_agent::actor::{ActorError, ActorLifecycle, ActorStatus, ConfigChange, ConfigPatch};
@@ -26,6 +27,8 @@ use makima_storage::defaults::DefaultsStore;
 use mlua::{
     AnyUserData, Function, IntoLuaMulti, Lua, MultiValue, Table, UserDataRef, Value as LuaValue,
 };
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 
 use super::authority::{
     authorize, context_graph, destination_template, lookup, observe, retire_closed, scope,
@@ -56,6 +59,7 @@ use crate::api::session::NoPreferences;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
 use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
 use crate::hook::{AgentHookEntry, AgentHooks};
@@ -72,9 +76,89 @@ const EXISTING_ONLY_NEEDS_JOIN: &str = "send: existing_only needs when = \"join\
 const AFTER_TURN_NEEDS_IDLE: &str = "send: after_turn needs when = \"idle\"";
 const NO_SESSION_OPTIONS: &str = "agent belongs to no session with options";
 const TYPED_OPTIONS: [&str; 3] = [MODEL_OPTION_ID, THINKING_OPTION_ID, FAST_OPTION_ID];
-const CONTINUE_OPTION_TYPE: &str = "replace_history: opts.continue must be a boolean or a string";
-const OPTS_TYPE: &str = "replace_history: opts must be a table";
-const FORK_OPTIONS: [&str; 1] = ["temporary"];
+
+/// `Agent:status` fields.
+#[derive(Serialize)]
+struct AgentStatus {
+    id: String,
+    live: bool,
+    status: &'static str,
+    queued: usize,
+    active_turn: Option<String>,
+    input_tokens: u32,
+    output_tokens: u32,
+}
+
+#[derive(Deserialize)]
+struct TranscriptOpts {
+    through_turn: Option<String>,
+    last_messages: usize,
+    max_bytes: usize,
+}
+
+/// `Agent:transcript`'s bounded committed history.
+#[derive(Serialize)]
+struct Transcript {
+    agent_id: String,
+    messages: LuaJson,
+    through_turn: Option<String>,
+    epoch: u64,
+    total_messages: usize,
+    omitted_messages: usize,
+    omitted_tool_groups: usize,
+    compacted: bool,
+    bytes: usize,
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct ReplaceHistoryOpts {
+    reason: Option<String>,
+    #[serde(rename = "continue")]
+    continuation: Option<Continuation>,
+}
+
+/// `continue = true | false | "text"`.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "replace_history: opts.continue must be a boolean or a string"
+)]
+enum Continuation {
+    Send(bool),
+    Custom(String),
+}
+
+#[derive(Deserialize)]
+struct ForkOpts {
+    #[serde(default)]
+    temporary: bool,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SendWhen {
+    Idle,
+    Join,
+    Queue,
+}
+
+#[derive(Deserialize)]
+struct SendOptions {
+    when: Option<SendWhen>,
+    existing_only: Option<bool>,
+    after_turn: Option<TurnId>,
+}
+
+#[derive(Deserialize)]
+struct CompactOpts {
+    instructions: Option<String>,
+}
+
+from_lua_serde!(ForkOpts, SendOptions);
+into_lua_serde!(AgentStatus, Transcript);
 
 /// Read the durable agent ID, retained across session restart.
 /// @return (string?, string?) Agent ID, distinct from the session ID and turn IDs.
@@ -159,18 +243,20 @@ fn agent_is_live(_lua: &Lua, this: &LuaAgent) -> mlua::Result<Pair<bool>> {
 /// @param ctx LuaCtx Invocation context.
 /// @return (table?, string?) Fields: id (string), live (boolean, whether an open resident actor exists), status ("idle", "working", or "closed", the vocabulary `makima.session` uses, which adds "needs_input"), queued (integer), active_turn (string or nil), input_tokens and output_tokens (cumulative integers). Dormant agents report live=false without reactivation. Authorized held managed handles retain a closed snapshot after graph removal.
 #[lua_fn(name = "status")]
-fn agent_status(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
+fn agent_status(
+    lua: &Lua,
+    this: &LuaAgent,
+    ctx: UserDataRef<LuaCtx>,
+) -> mlua::Result<Pair<AgentStatus>> {
     compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
-    let table = lua.create_table()?;
-    table.set("id", this.identity())?;
     let node = try_pair!(
         this.manager
             .reference(this.id)
             .snapshot()
             .or_else(|error| { this.held.as_ref().map_or(Err(error), AgentRef::snapshot) })
     );
-    table.set("live", this.manager.is_live(this.id))?;
+    let live = this.manager.is_live(this.id);
     let Some(snapshot) = node.actor else {
         let record = try_pair!(
             this.manager
@@ -184,11 +270,18 @@ fn agent_status(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
             }
             _ => STATUS_IDLE,
         };
-        table.set("status", status)?;
-        table.set("queued", 0)?;
-        table.set("input_tokens", record.usage.total_input())?;
-        table.set("output_tokens", record.usage.output)?;
-        return Ok((Some(table), None));
+        return Ok((
+            Some(AgentStatus {
+                id: this.identity(),
+                live,
+                status,
+                queued: 0,
+                active_turn: None,
+                input_tokens: record.usage.total_input(),
+                output_tokens: record.usage.output,
+            }),
+            None,
+        ));
     };
     let status = match snapshot.lifecycle {
         ActorLifecycle::Closed | ActorLifecycle::Shutdown => STATUS_CLOSED,
@@ -197,12 +290,18 @@ fn agent_status(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::R
             _ => STATUS_WORKING,
         },
     };
-    table.set("status", status)?;
-    table.set("queued", snapshot.queued)?;
-    table.set("active_turn", snapshot.active_turn.map(|id| id.to_string()))?;
-    table.set("input_tokens", snapshot.cumulative_usage.total_input())?;
-    table.set("output_tokens", snapshot.cumulative_usage.output)?;
-    Ok((Some(table), None))
+    Ok((
+        Some(AgentStatus {
+            id: this.identity(),
+            live,
+            status,
+            queued: snapshot.queued,
+            active_turn: snapshot.active_turn.map(|id| id.to_string()),
+            input_tokens: snapshot.cumulative_usage.total_input(),
+            output_tokens: snapshot.cumulative_usage.output,
+        }),
+        None,
+    ))
 }
 
 /// The coordinator of the session {agent} works in; a child shares its
@@ -520,35 +619,35 @@ fn agent_transcript(
     lua: &Lua,
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
-    opts: Table,
-) -> mlua::Result<Pair<Table>> {
+    opts: LuaValue,
+) -> mlua::Result<Pair<Transcript>> {
     compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, this));
-    let through_turn = opts.get::<Option<String>>("through_turn")?;
-    let through_turn = try_pair!(through_turn.map(|id| id.parse::<TurnId>()).transpose());
+    let opts: TranscriptOpts = from_lua(opts)?;
+    let through_turn = try_pair!(opts.through_turn.map(|id| id.parse::<TurnId>()).transpose());
     let snapshot = try_pair!(this.manager.transcript(
         this.id,
         TranscriptRequest {
             through_turn,
-            last_messages: opts.get::<usize>("last_messages")?,
-            max_bytes: opts.get::<usize>("max_bytes")?,
+            last_messages: opts.last_messages,
+            max_bytes: opts.max_bytes,
         }
     ));
-    let table = lua.create_table()?;
-    table.set("agent_id", this.identity())?;
-    table.set("messages", json_to_lua(lua, &snapshot.messages)?)?;
-    table.set(
-        "through_turn",
-        snapshot.through_turn.map(|id| id.to_string()),
-    )?;
-    table.set("epoch", snapshot.epoch)?;
-    table.set("total_messages", snapshot.total_messages)?;
-    table.set("omitted_messages", snapshot.omitted_messages)?;
-    table.set("omitted_tool_groups", snapshot.omitted_tool_groups)?;
-    table.set("compacted", snapshot.compacted)?;
-    table.set("bytes", snapshot.bytes)?;
-    table.set("truncated", snapshot.truncated)?;
-    Ok((Some(table), None))
+    Ok((
+        Some(Transcript {
+            agent_id: this.identity(),
+            messages: LuaJson(snapshot.messages),
+            through_turn: snapshot.through_turn.map(|id| id.to_string()),
+            epoch: snapshot.epoch,
+            total_messages: snapshot.total_messages,
+            omitted_messages: snapshot.omitted_messages,
+            omitted_tool_groups: snapshot.omitted_tool_groups,
+            compacted: snapshot.compacted,
+            bytes: snapshot.bytes,
+            truncated: snapshot.truncated,
+        }),
+        None,
+    ))
 }
 
 /// Read the whole history as provider messages, uncapped. A ctx of this
@@ -583,25 +682,19 @@ fn agent_history(
 fn replacement(
     lua: &Lua,
     messages: &LuaValue,
-    opts: Option<&Table>,
+    opts: Option<ReplaceHistoryOpts>,
 ) -> mlua::Result<Result<CompactionReplacement, String>> {
-    let (reason, continuation) = match opts {
-        Some(opts) => (
-            opts.get::<Option<String>>("reason")?,
-            opts.get::<LuaValue>("continue")?,
-        ),
-        None => (None, LuaValue::Nil),
-    };
+    let ReplaceHistoryOpts {
+        reason,
+        continuation,
+    } = opts.unwrap_or(ReplaceHistoryOpts {
+        reason: None,
+        continuation: None,
+    });
     let continue_message = match continuation {
-        LuaValue::Nil | LuaValue::Boolean(true) => ContinueMessage::Default,
-        LuaValue::Boolean(false) => ContinueMessage::None,
-        LuaValue::String(text) => ContinueMessage::Custom(text.to_str()?.to_owned()),
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "{CONTINUE_OPTION_TYPE}, got {}",
-                other.type_name()
-            )));
-        }
+        None | Some(Continuation::Send(true)) => ContinueMessage::Default,
+        Some(Continuation::Send(false)) => ContinueMessage::None,
+        Some(Continuation::Custom(text)) => ContinueMessage::Custom(text),
     };
     let mut messages = match messages_from_lua(lua, messages)? {
         Ok(messages) => messages,
@@ -645,17 +738,8 @@ async fn agent_replace_history(
     if let Some(invocation) = compaction {
         invocation.admit_replacement().map_err(raise)?;
     }
-    let opts = match opts {
-        None | Some(LuaValue::Nil) => None,
-        Some(LuaValue::Table(opts)) => Some(opts),
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "{OPTS_TYPE}, got {}",
-                other.type_name()
-            )));
-        }
-    };
-    let replacement = try_pair!(replacement(&lua, &messages, opts.as_ref())?);
+    let opts = opts.map(from_lua::<ReplaceHistoryOpts>).transpose()?;
+    let replacement = try_pair!(replacement(&lua, &messages, opts)?);
     if let Some(invocation) = compaction {
         invocation.record(replacement).map_err(raise)?;
         return Ok((Some(true), None));
@@ -702,21 +786,20 @@ async fn agent_fork(
     lua: Lua,
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
-    opts: Option<Table>,
+    opts: Option<ForkOpts>,
 ) -> mlua::Result<Pair<LuaAgent>> {
-    let mut temporary = false;
-    if let Some(opts) = &opts {
-        for pair in opts.pairs::<String, LuaValue>() {
-            let (key, _) = pair?;
-            if !FORK_OPTIONS.contains(&key.as_str()) {
+    let temporary = match opts {
+        Some(opts) => {
+            if let Some(key) = opts.unknown.keys().next() {
                 return Err(mlua::Error::runtime(format!(
                     "{}: {key}",
                     AgentApiError::UnknownForkOption
                 )));
             }
+            opts.temporary
         }
-        temporary = opts.get::<Option<bool>>("temporary")?.unwrap_or(false);
-    }
+        None => false,
+    };
     compaction_guard(&ctx, None)?;
     let active = try_pair!(authorize(&lua, &ctx, &this));
     try_pair!(validate_plugin_effect(&lua));
@@ -823,34 +906,31 @@ fn admit(
     Ok(LuaAgentTurn::new(agent, RetainedTurn::Ticket(ticket)))
 }
 
-/// Reads `send`'s options; a malformed table is a programmer error.
-fn send_options(opts: &Table) -> mlua::Result<TurnAdmissionOptions> {
-    let when = match opts.get::<Option<String>>("when")?.as_deref() {
-        Some("idle") => SubmitWhen::Idle,
-        Some("join") => SubmitWhen::Join,
-        Some("queue") => SubmitWhen::Queue,
-        _ => return Err(mlua::Error::runtime(SEND_WHEN_REQUIRED)),
-    };
-    let existing_only = opts.get::<Option<bool>>("existing_only")?;
-    let after_turn = opts
-        .get::<Option<String>>("after_turn")?
-        .map(|id| id.parse::<TurnId>().map_err(mlua::Error::runtime))
-        .transpose()?;
-    if existing_only.is_some() && !matches!(when, SubmitWhen::Join) {
-        return Err(mlua::Error::runtime(EXISTING_ONLY_NEEDS_JOIN));
+impl SendOptions {
+    /// A malformed combination is a programmer error.
+    fn admission(self) -> mlua::Result<TurnAdmissionOptions> {
+        let when = match self.when {
+            Some(SendWhen::Idle) => SubmitWhen::Idle,
+            Some(SendWhen::Join) => SubmitWhen::Join,
+            Some(SendWhen::Queue) => SubmitWhen::Queue,
+            None => return Err(mlua::Error::runtime(SEND_WHEN_REQUIRED)),
+        };
+        if self.existing_only.is_some() && !matches!(when, SubmitWhen::Join) {
+            return Err(mlua::Error::runtime(EXISTING_ONLY_NEEDS_JOIN));
+        }
+        if self.after_turn.is_some() && !matches!(when, SubmitWhen::Idle) {
+            return Err(mlua::Error::runtime(AFTER_TURN_NEEDS_IDLE));
+        }
+        let when = match (when, self.existing_only, self.after_turn) {
+            (SubmitWhen::Join, Some(true), _) => SubmitWhen::Existing,
+            (SubmitWhen::Idle, _, Some(turn)) => SubmitWhen::After {
+                turn,
+                tool_fence: None,
+            },
+            (when, _, _) => when,
+        };
+        Ok(when.into())
     }
-    if after_turn.is_some() && !matches!(when, SubmitWhen::Idle) {
-        return Err(mlua::Error::runtime(AFTER_TURN_NEEDS_IDLE));
-    }
-    let when = match (when, existing_only, after_turn) {
-        (SubmitWhen::Join, Some(true), _) => SubmitWhen::Existing,
-        (SubmitWhen::Idle, _, Some(turn)) => SubmitWhen::After {
-            turn,
-            tool_fence: None,
-        },
-        (when, _, _) => when,
-    };
-    Ok(when.into())
 }
 
 /// Send a user message and get the ticket of the turn that carries it.
@@ -875,9 +955,9 @@ async fn agent_send(
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
     message: String,
-    opts: Table,
+    opts: SendOptions,
 ) -> mlua::Result<Pair<AnyUserData>> {
-    let options = send_options(&opts)?;
+    let options = opts.admission()?;
     compaction_guard(&ctx, Some(this.id))?;
     try_pair!(authorize(&lua, &ctx, &this));
     let agent = (*this).clone();
@@ -903,13 +983,13 @@ async fn agent_compact(
     lua: Lua,
     this: UserDataRef<LuaAgent>,
     ctx: UserDataRef<LuaCtx>,
-    opts: Option<Table>,
+    opts: Option<LuaValue>,
 ) -> mlua::Result<Pair<AnyUserData>> {
     compaction_guard(&ctx, Some(this.id))?;
-    let instructions = match &opts {
-        Some(opts) => opts.get::<Option<String>>("instructions")?,
-        None => None,
-    };
+    let instructions = opts
+        .map(from_lua::<CompactOpts>)
+        .transpose()?
+        .and_then(|opts| opts.instructions);
     try_pair!(authorize(&lua, &ctx, &this));
     try_pair!(validate_plugin_effect(&lua));
     let agent = (*this).clone();

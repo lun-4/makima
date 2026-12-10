@@ -84,7 +84,7 @@ fn set_deadline_is_paused_by_permission_prompt() {
     ctx.bind_origin(scope.handle());
     lua.globals().set("ctx", ctx).unwrap();
     let prompt = lua
-        .create_async_function(|lua, (ctx, opts): (UserDataRef<LuaCtx>, Table)| {
+        .create_async_function(|lua, (ctx, opts): (UserDataRef<LuaCtx>, LuaValue)| {
             permission_prompt(lua, ctx, opts)
         })
         .unwrap();
@@ -120,7 +120,8 @@ fn set_deadline_is_paused_by_permission_prompt() {
 fn request_tools_normalizes_only_sequence_tables(source: &str, expected: Option<Value>) {
     let lua = Lua::new();
     let value: LuaValue = lua.load(format!("return {source}")).eval().unwrap();
-    let result = request_tools_json(&lua, &value);
+    let result =
+        crate::api::util::lua_serde::from_lua::<LuaJson>(value).and_then(request_tools_json);
     match expected {
         Some(expected) => assert_eq!(result.unwrap(), expected),
         None => assert!(result.is_err()),
@@ -1296,28 +1297,27 @@ fn prompt_result_preserves_partial_text_and_captured_output_with_error() {
     const FAILURE: &str = "provider failed";
     const PARTIAL: &str = "partial output";
     let lua = Lua::new();
-    let result = handles::projection::result_table(
-        &lua,
-        &TurnResult {
-            outcome: TurnOutcome::failed(
-                AgentId::generate(),
-                TurnId::generate(),
-                TokenUsage::default(),
-                1,
-                makima_agent::TurnFailure {
-                    kind: makima_agent::TurnFailureKind::Provider,
-                    diagnostic: FAILURE.into(),
-                    user_message: FAILURE.into(),
-                    retryable: false,
-                },
-            ),
-            text: PARTIAL.into(),
-            output: vec![json!({ "answer": 42 })],
-            provenance: Default::default(),
-            duration_ms: 0,
-        },
-    )
-    .unwrap();
+    let view = handles::projection::TurnResultView::from(&TurnResult {
+        outcome: TurnOutcome::failed(
+            AgentId::generate(),
+            TurnId::generate(),
+            TokenUsage::default(),
+            1,
+            makima_agent::TurnFailure {
+                kind: makima_agent::TurnFailureKind::Provider,
+                diagnostic: FAILURE.into(),
+                user_message: FAILURE.into(),
+                retryable: false,
+            },
+        ),
+        text: PARTIAL.into(),
+        output: vec![json!({ "answer": 42 })],
+        provenance: Default::default(),
+        duration_ms: 0,
+    });
+    let LuaValue::Table(result) = crate::api::util::lua_serde::to_lua(&lua, &view).unwrap() else {
+        panic!("turn result is not a table");
+    };
     assert_eq!(result.get::<String>("text").unwrap(), PARTIAL);
     assert_eq!(
         result

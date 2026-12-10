@@ -41,7 +41,7 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::template::env_vars_for;
 use makima_agent::tools::interpreter_bridge;
-use makima_agent::tools::registry::ToolRegistry;
+use makima_agent::tools::registry::{AUDIENCE_NAMES, ToolRegistry};
 use makima_agent::tools::{
     Deadline, DescriptionContext, PermissionScopes, ToolAudience, ToolContext, ToolFilter,
     ToolLive, ToolOutputMode,
@@ -52,14 +52,17 @@ use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
 use makima_providers::{Model, ModelError};
-use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, Value as LuaValue};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tracing::info;
 
 use crate::agent_errors::AgentApiError;
-use crate::api::tool::audiences_to_lua;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::lua_serde::{
+    LuaJson, from_lua, from_lua_data, into_lua_serde, table_expected,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{OrchestrationServices, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
@@ -70,28 +73,99 @@ const MANAGED_POLICY_MISSING_ERR: &str = "managed agent turn is missing its admi
 const COMPACT_PARAMS_MISSING_ERR: &str = "compaction requires initialized agent parameters";
 const COMPACT_CONFIG_MISSING_ERR: &str =
     "compaction was admitted without an effective agent configuration";
-const INVALID_SHOW_OPTION: &str = "show must be a boolean or string";
 const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
 const UNNAMED_AGENT_LABEL: &str = "agent";
 const LOCAL_TOOLS_NOT_RESTORABLE: &str = "agent uses plugin-local tools";
-const SYSTEM_OPTION_SHAPE: &str = "system must be a string or { replace = string }";
-const SPAWN_OPTIONS: &[&str] = &[
-    "audience",
-    "auto_deliver",
-    "compaction",
-    "inherit_provider",
-    "local_tools",
-    "mcp",
-    "messages",
-    "model",
-    "name",
-    "output_schema",
-    "show",
-    "silent",
-    "system",
-    "temporary",
-    "tools",
-];
+const TOOLS_NOT_ARRAY: &str = "tools must be an array";
+const CALL_TOOL_OPTS_TYPE: &str = "call_tool options";
+const ON_LIVE_BUF_KEY: &str = "on_live_buf";
+const ON_ANNOTATION_KEY: &str = "on_annotation";
+const ON_USAGE_KEY: &str = "on_usage";
+
+#[derive(Deserialize)]
+struct SystemPromptOpts {
+    prompt_id: String,
+    instructions: Option<Instructions>,
+}
+
+/// `true` takes the invoking turn's recorded instructions, `false` omits them.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "instructions must be bool or string")]
+enum Instructions {
+    Recorded(bool),
+    Text(String),
+}
+
+#[derive(Deserialize)]
+struct ToolsOpts {
+    audience: String,
+    only: Option<Vec<String>>,
+    except: Option<Vec<String>>,
+    #[serde(default)]
+    workflow: bool,
+    spec: Option<String>,
+    mcp: Option<bool>,
+}
+
+/// One entry of `makima.agent.callable_tools`.
+#[derive(Serialize)]
+struct CallableTool {
+    name: String,
+    alias: Option<String>,
+    source: &'static str,
+    audiences: Vec<&'static str>,
+    schema: Option<LuaJson>,
+}
+
+#[derive(Deserialize)]
+struct CallToolFields {
+    timeout: Option<u64>,
+    output_mode: Option<String>,
+}
+
+/// `makima.agent.call_tool` options; the live callbacks are read by hand.
+#[derive(Default)]
+struct CallToolOpts {
+    timeout: Option<u64>,
+    output_mode: Option<String>,
+    on_live_buf: Option<Function>,
+    on_annotation: Option<Function>,
+    on_usage: Option<Function>,
+}
+
+impl FromLua for CallToolOpts {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(opts) = &value else {
+            return Err(table_expected(&value, CALL_TOOL_OPTS_TYPE));
+        };
+        let on_live_buf = opts.get(ON_LIVE_BUF_KEY)?;
+        let on_annotation = opts.get(ON_ANNOTATION_KEY)?;
+        let on_usage = opts.get(ON_USAGE_KEY)?;
+        let CallToolFields {
+            timeout,
+            output_mode,
+        } = from_lua_data(value)?;
+        Ok(Self {
+            timeout,
+            output_mode,
+            on_live_buf,
+            on_annotation,
+            on_usage,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct PermissionPromptOpts {
+    tool: String,
+    scopes: Vec<String>,
+    #[serde(default)]
+    deny_scopes: Vec<String>,
+    #[serde(default)]
+    force_prompt: bool,
+}
+
+into_lua_serde!(CallableTool);
 
 pub type SessionProviderPreparer =
     Arc<dyn Fn(Model) -> Result<(Model, Arc<dyn provider::Provider>), String> + Send + Sync>;
@@ -243,7 +317,7 @@ async fn resolve_model(
 async fn system_prompt(
     lua: Lua,
     ctx: mlua::UserDataRef<LuaCtx>,
-    opts: Table,
+    opts: LuaValue,
 ) -> LuaResult<Pair<String>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "system_prompt"));
@@ -255,25 +329,23 @@ async fn system_prompt(
     let vars = env_vars_for(&agent.cwd);
     let invocation = try_pair!(InvocationGuard::capture(&lua));
     drop(ctx);
-    let prompt_id_str: String = opts.get("prompt_id")?;
-    let prompt_id = match prompt_id_str.as_str() {
+    let opts: SystemPromptOpts = from_lua(opts)?;
+    let prompt_id = match opts.prompt_id.as_str() {
         "research" => makima_agent::prompt::PromptId::Research,
         "general" => makima_agent::prompt::PromptId::General,
         "system" => makima_agent::prompt::PromptId::System,
         other => return Ok(err_pair(format!("unknown prompt_id: {other}"))),
     };
 
-    let instructions_val: LuaValue = opts.get("instructions")?;
-    let instructions = match instructions_val {
-        LuaValue::Boolean(true) => try_pair!(
+    let instructions = match opts.instructions {
+        Some(Instructions::Recorded(true)) => try_pair!(
             root_context
                 .as_ref()
                 .map(|context| context.instructions.text.clone())
                 .ok_or(RECORDED_INSTRUCTIONS_UNAVAILABLE)
         ),
-        LuaValue::Boolean(false) | LuaValue::Nil => String::new(),
-        LuaValue::String(s) => s.to_str()?.to_owned(),
-        _ => return Err(mlua::Error::runtime("instructions must be bool or string")),
+        Some(Instructions::Recorded(false)) | None => String::new(),
+        Some(Instructions::Text(text)) => text,
     };
 
     try_pair!(invocation.validate(&lua));
@@ -303,22 +375,27 @@ async fn system_prompt(
 /// if err then error(err) end
 /// print(#defs .. " tools available")
 #[lua_fn]
-async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<LuaValue>> {
+async fn tools(
+    lua: Lua,
+    ctx: mlua::UserDataRef<LuaCtx>,
+    opts: LuaValue,
+) -> LuaResult<Pair<LuaJson>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "tools"));
-    let audience_str: String = opts.get("audience")?;
+    let ToolsOpts {
+        audience,
+        only,
+        except,
+        workflow,
+        spec,
+        mcp,
+    } = from_lua(opts)?;
     let audience = try_pair!(
-        ToolAudience::parse_name(&audience_str)
-            .ok_or_else(|| format!("unknown audience: {audience_str}"))
+        ToolAudience::parse_name(&audience).ok_or_else(|| format!("unknown audience: {audience}"))
     );
+    let mcp_enabled = mcp.unwrap_or(true);
 
-    let only: Option<Vec<String>> = opts.get("only")?;
-    let except: Option<Vec<String>> = opts.get("except")?;
-    let workflow: bool = opts.get::<Option<bool>>("workflow")?.unwrap_or(false);
-    let spec_str: Option<String> = opts.get("spec")?;
-    let mcp_enabled: bool = opts.get::<Option<bool>>("mcp")?.unwrap_or(true);
-
-    let parsed = spec_str
+    let parsed = spec
         .as_deref()
         .and_then(|spec| allowed_model(agent, spec).ok());
     let model = parsed.as_ref().unwrap_or(&agent.model);
@@ -349,7 +426,7 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
     // request, so baking them into a tools array would freeze the catalog.
     let defs = ToolRegistry::global().definitions(&vars, &ctx_desc, model.supports_tool_examples());
 
-    Ok((Some(json_to_lua(&lua, &defs)?), None))
+    Ok((Some(LuaJson(defs)), None))
 }
 
 /// Every tool name this context can dispatch: registry tools, MCP tools
@@ -379,27 +456,27 @@ async fn tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>, opts: Table) -> LuaResu
 ///   print(t.source, t.alias or t.name)
 /// end
 #[lua_fn]
-async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<Pair<Table>> {
+async fn callable_tools(
+    lua: Lua,
+    ctx: mlua::UserDataRef<LuaCtx>,
+) -> LuaResult<Pair<Vec<CallableTool>>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "callable_tools"));
-    let out = lua.create_table()?;
-    for (i, tool) in tool_dispatch::callable(&agent.to_tool_context())
+    let tools = tool_dispatch::callable(&agent.to_tool_context())
         .into_iter()
-        .enumerate()
-    {
-        let t = lua.create_table()?;
-        t.set("name", tool.name)?;
-        if let Some(alias) = tool.alias {
-            t.set("alias", alias)?;
-        }
-        t.set("source", tool.source)?;
-        t.set("audiences", audiences_to_lua(&lua, tool.audience)?)?;
-        if let Some(schema) = tool.schema {
-            t.set("schema", json_to_lua(&lua, &schema)?)?;
-        }
-        out.set(i + 1, t)?;
-    }
-    Ok((Some(out), None))
+        .map(|tool| CallableTool {
+            name: tool.name,
+            alias: tool.alias,
+            source: tool.source,
+            audiences: AUDIENCE_NAMES
+                .iter()
+                .filter(|(flag, _)| tool.audience.contains(*flag))
+                .map(|(_, name)| *name)
+                .collect(),
+            schema: tool.schema.map(LuaJson),
+        })
+        .collect();
+    Ok((Some(tools), None))
 }
 
 /// Run a tool by name and wait for the result. This is how you call built-in
@@ -439,7 +516,7 @@ async fn call_tool(
     ctx: mlua::UserDataRef<LuaCtx>,
     name: String,
     input: LuaValue,
-    opts: Option<Table>,
+    opts: Option<LuaValue>,
 ) -> LuaResult<(Option<String>, Option<String>, LuaValue)> {
     compaction_guard(&ctx, None)?;
     if let Err(error) = ctx.validate_origin(&lua) {
@@ -456,27 +533,32 @@ async fn call_tool(
     };
     let mut tctx = agent.to_tool_context();
     tctx.output_mode = ToolOutputMode::Full;
-    let (mut on_buf, mut on_ann, mut on_usage, mut rx) = (None, None, None, None);
-    if let Some(o) = opts {
-        if let Some(mode) = o.get::<Option<String>>("output_mode")? {
-            let Some(mode) = ToolOutputMode::parse(&mode) else {
-                return Ok((None, Some(OUTPUT_MODE_ERR.to_owned()), LuaValue::Nil));
-            };
-            tctx.output_mode = mode;
-        }
-        if let Some(secs) = o.get::<Option<u64>>("timeout")? {
-            tctx.deadline = tctx
-                .deadline
-                .min(&Deadline::after(Duration::from_secs(secs)));
-        }
-        on_buf = o.get::<Option<Function>>("on_live_buf")?;
-        on_ann = o.get::<Option<Function>>("on_annotation")?;
-        on_usage = o.get::<Option<Function>>("on_usage")?;
-        if on_buf.is_some() || on_ann.is_some() || on_usage.is_some() {
-            let (tx, r) = flume::unbounded();
-            tctx.live_sink = Some(tx);
-            rx = Some(r);
-        }
+    let CallToolOpts {
+        timeout,
+        output_mode,
+        on_live_buf: on_buf,
+        on_annotation: on_ann,
+        on_usage,
+    } = opts
+        .map(|opts| CallToolOpts::from_lua(opts, &lua))
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(mode) = output_mode {
+        let Some(mode) = ToolOutputMode::parse(&mode) else {
+            return Ok((None, Some(OUTPUT_MODE_ERR.to_owned()), LuaValue::Nil));
+        };
+        tctx.output_mode = mode;
+    }
+    if let Some(secs) = timeout {
+        tctx.deadline = tctx
+            .deadline
+            .min(&Deadline::after(Duration::from_secs(secs)));
+    }
+    let mut rx = None;
+    if on_buf.is_some() || on_ann.is_some() || on_usage.is_some() {
+        let (tx, r) = flume::unbounded();
+        tctx.live_sink = Some(tx);
+        rx = Some(r);
     }
     drop(ctx);
     if let Err(e) = tctx.deadline.check() {
@@ -537,20 +619,22 @@ async fn call_tool(
 async fn permission_prompt(
     lua: Lua,
     ctx: mlua::UserDataRef<LuaCtx>,
-    opts: Table,
+    opts: LuaValue,
 ) -> LuaResult<Pair<bool>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "permission_prompt"));
     let invocation = try_pair!(InvocationGuard::capture(&lua));
-    let tool: String = opts.get("tool")?;
+    let PermissionPromptOpts {
+        tool,
+        scopes,
+        deny_scopes,
+        force_prompt,
+    } = from_lua(opts)?;
     if tool.is_empty() || tool.contains('.') {
         return Err(mlua::Error::runtime(format!(
             "permission_prompt: tool must be a native tool name, got {tool:?}"
         )));
     }
-    let scopes: Vec<String> = opts.get("scopes")?;
-    let deny_scopes: Vec<String> = opts.get::<Option<_>>("deny_scopes")?.unwrap_or_default();
-    let force_prompt: bool = opts.get::<Option<bool>>("force_prompt")?.unwrap_or(false);
     // Clone the ToolContext and drop the ctx borrow before awaiting: the
     // prompt wait must not hold the LuaCtx userdata's shared lock, or a
     // cancel hook firing meanwhile would deadlock on `ctx:finish`. A plain
@@ -590,17 +674,13 @@ async fn permission_prompt(
     }
 }
 
-fn request_tools_json(lua: &Lua, value: &LuaValue) -> LuaResult<JsonValue> {
-    if let LuaValue::Table(table) = value
-        && table.is_empty()
-    {
-        return Ok(JsonValue::Array(Vec::new()));
+/// A spawn's `tools`: an array of request definitions, where `{}` is empty.
+fn request_tools_json(LuaJson(tools): LuaJson) -> LuaResult<JsonValue> {
+    match tools {
+        JsonValue::Object(map) if map.is_empty() => Ok(JsonValue::Array(Vec::new())),
+        JsonValue::Array(_) => Ok(tools),
+        _ => Err(mlua::Error::runtime(TOOLS_NOT_ARRAY)),
     }
-    let definitions = lua_to_json(lua, value)?;
-    if !definitions.is_array() {
-        return Err(mlua::Error::runtime("tools must be an array"));
-    }
-    Ok(definitions)
 }
 
 /// Puts {post} in the chat of {target}. A Lua child shares its parent's event
