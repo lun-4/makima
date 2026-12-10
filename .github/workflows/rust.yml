@@ -177,5 +177,13 @@ jobs:
     needs: [fmt, fmt-lua, lint, test, machete, windows, macos]
     runs-on: ubuntu-latest
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      # A cancelled macOS job means GitHub found no runner, not that a test failed.
+      - if: >-
+          contains(needs.*.result, 'failure') ||
+          needs.fmt.result == 'cancelled' ||
+          needs.fmt-lua.result == 'cancelled' ||
+          needs.lint.result == 'cancelled' ||
+          needs.test.result == 'cancelled' ||
+          needs.machete.result == 'cancelled' ||
+          needs.windows.result == 'cancelled'
         run: exit 1
