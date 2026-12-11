@@ -268,6 +268,7 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
             purpose: InvocationPurpose::Isolated,
             agent_id: None,
             previous,
+            cwd: None,
         };
         let delivery = RequestDeliveryTracker::new();
         let result = future::race(

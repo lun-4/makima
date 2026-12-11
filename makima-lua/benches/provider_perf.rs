@@ -119,6 +119,7 @@ fn invocation() -> Invocation {
         purpose: InvocationPurpose::Agent,
         agent_id: None,
         previous: None,
+        cwd: None,
     }
 }
 

@@ -235,7 +235,8 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 /// `tools`, `thinking`, `fast`, `session_id` and `invocation`
 /// (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-/// `previous`). `purpose` is `compaction` for the requests of the temporary
+/// `previous`, `cwd`). `cwd` is the agent's working directory, absent for an
+/// isolated turn. `purpose` is `compaction` for the requests of the temporary
 /// agents a compaction strategy runs, `isolated` for an isolated turn and
 /// `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 /// a conversation started from another: `relation` is `continues` (after a
