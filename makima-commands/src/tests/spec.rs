@@ -188,16 +188,26 @@ fn review_arguments() -> CommandArguments {
     ]))
 }
 
-#[test_case("", Some("<source> [model] [thinking=value] [fast=true|false] [notes]") ; "nothing_typed")]
-#[test_case("src", Some("[model] [thinking=value] [fast=true|false] [notes]") ; "first_in_progress")]
-#[test_case("src ", Some("[model] [thinking=value] [fast=true|false] [notes]") ; "first_done")]
-#[test_case("src a/x ", Some("[thinking=value] [fast=true|false] [notes]") ; "model_lacks_options")]
-#[test_case("src a/x thinking=high ", Some("[fast=true|false] [notes]") ; "model_has_thinking")]
-#[test_case("src a/x{fast=true} ", Some("[thinking=value] [notes]") ; "brace_option")]
+#[test_case("", Some("<source> [model] [notes]") ; "nothing_typed")]
+#[test_case("src", Some("[model] [notes]") ; "first_in_progress")]
+#[test_case("src ", Some("[model] [notes]") ; "first_done")]
+#[test_case("src a/x ", Some("[notes]") ; "inner_model_hides_options")]
 #[test_case("src a/x done", None ; "all_begun")]
 #[test_case("src a/x done extra", None ; "past_the_schema")]
 fn pending_hint_covers_what_is_left(input: &str, expected: Option<&str>) {
     assert_eq!(review_arguments().pending_hint(input).as_deref(), expected);
+}
+
+#[test_case("", Some("<source> [model] [thinking=value] [fast=true|false]") ; "nothing_typed")]
+#[test_case("src a/x ", Some("[thinking=value] [fast=true|false]") ; "model_lacks_options")]
+#[test_case("src a/x thinking=high ", Some("[fast=true|false]") ; "model_has_thinking")]
+#[test_case("src a/x{fast=true} ", Some("[thinking=value]") ; "brace_option")]
+fn last_model_pending_hint_lists_missing_options(input: &str, expected: Option<&str>) {
+    let arguments = CommandArguments::Positional(Arc::from([
+        PositionalArgument::required("source", ArgumentKind::File),
+        PositionalArgument::optional("model", ArgumentKind::Model),
+    ]));
+    assert_eq!(arguments.pending_hint(input).as_deref(), expected);
 }
 
 #[test_case("", Some("[objective]") ; "empty")]

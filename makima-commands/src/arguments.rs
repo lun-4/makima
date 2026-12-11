@@ -253,7 +253,7 @@ impl CommandArguments {
         let mut hint = String::new();
         match self {
             Self::Raw { required, name } => push_usage(&mut hint, name.as_deref()?, !required),
-            Self::Positional(arguments) => push_arguments(&mut hint, arguments),
+            Self::Positional(arguments) => push_arguments(&mut hint, arguments, 0),
         }
         (!hint.is_empty()).then(|| Arc::from(hint))
     }
@@ -275,8 +275,7 @@ impl CommandArguments {
         };
         let mut hint = String::new();
         if let Some((index, tokens)) = last
-            && schema[index].kind == ArgumentKind::Model
-            && !schema[index].variadic
+            && lists_model_options(schema, index)
         {
             for option in ModelOption::ALL {
                 let assignment = format!("{}=", option.key());
@@ -290,7 +289,7 @@ impl CommandArguments {
         }
         let next = last.map_or(0, |(index, _)| index + 1);
         if last.is_none_or(|(index, _)| !schema[index].variadic) {
-            push_arguments(&mut hint, &schema[next..]);
+            push_arguments(&mut hint, schema, next);
         }
         (!hint.is_empty()).then(|| Arc::from(hint))
     }
@@ -303,13 +302,20 @@ fn push_usage(hint: &mut String, name: &str, optional: bool) {
     hint.push(close);
 }
 
-fn push_arguments(hint: &mut String, arguments: &[PositionalArgument]) {
-    for argument in arguments {
+/// Trailing options read as positional slots unless nothing follows them, so
+/// only a single model argument in last place lists its options.
+fn lists_model_options(schema: &[PositionalArgument], index: usize) -> bool {
+    let argument = &schema[index];
+    argument.kind == ArgumentKind::Model && !argument.variadic && index + 1 == schema.len()
+}
+
+fn push_arguments(hint: &mut String, schema: &[PositionalArgument], from: usize) {
+    for (index, argument) in schema.iter().enumerate().skip(from) {
         push_separator(hint);
         push_usage(hint, &argument.name, argument.optional);
         if argument.variadic {
             hint.push_str("...");
-        } else if argument.kind == ArgumentKind::Model {
+        } else if lists_model_options(schema, index) {
             ModelOption::ALL
                 .into_iter()
                 .for_each(|option| push_model_option(hint, option));
