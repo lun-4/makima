@@ -20,10 +20,6 @@ local MANUAL_DELIVERY = CONTRACT.delivery.manual
 M.ID = "claude-agent"
 M.STATE_DIR = "claude-agent"
 M.CACHE_FILE = "claude-agent-models.json"
--- Claude Code keeps a session's transcript per working directory, so every
--- process runs in this one under the state directory, which lets a session
--- resume wherever Makima runs. Claude has no tools that touch it.
-M.WORKDIR = "workdir"
 M.RECORDS_DIR = "conversations"
 M.PROBE_TTL_SECS = 60
 M.USAGE_TTL_SECS = 40
@@ -137,20 +133,10 @@ local function state_path(...)
   return dir and makima.fs.joinpath(dir, M.STATE_DIR, ...)
 end
 
--- The directory every Claude Code process runs in, created on first use, or
--- nil to run in Makima's own where the host has no state directory.
-local function workdir()
-  local dir = state_path(M.WORKDIR)
-  if dir then
-    makima.fs.mkdir(dir, { parents = true })
-  end
-  return dir
-end
-
 -- Starts Claude Code without a prompt, makes no model call, and runs {use}
 -- on its session and `initialize` answer.
 local function probe(command, use)
-  local session, err = claude_code.start({ command = command, persist = false }, workdir(), makima.uv.os_environ())
+  local session, err = claude_code.start({ command = command, persist = false }, makima.uv.os_environ())
   if not session then
     return nil, err
   end
@@ -217,7 +203,6 @@ function M.provider(cache)
         records = records_dir and conversations.file_records(records_dir) or conversations.memory_records(),
         command = command(config),
         environ = makima.uv.os_environ,
-        cwd = workdir,
         now = function()
           return makima.time.now().secs
         end,

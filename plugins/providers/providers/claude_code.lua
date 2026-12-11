@@ -218,11 +218,12 @@ end
 local Session = {}
 Session.__index = Session
 
--- Starts Claude Code for {launch} (see `M.args`) in {cwd} with {environ}.
+-- Starts Claude Code for {launch} (see `M.args`) in Makima's working
+-- directory, so the environment Claude Code reports matches the system
+-- prompt's, with {environ}.
 -- The process belongs to the plugin, so it outlives the call that started it.
-function M.start(launch, cwd, environ)
+function M.start(launch, environ)
   local process, err = M.spawn(M.args(launch), {
-    cwd = cwd,
     env = M.env(environ),
     clear_env = true,
     owner = "plugin",

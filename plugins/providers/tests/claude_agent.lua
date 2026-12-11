@@ -349,9 +349,6 @@ local function new_conversations(records, clock)
     environ = function()
       return { PATH = "/bin" }
     end,
-    cwd = function()
-      return "/tmp"
-    end,
     now = function()
       return clock and clock.now or 0
     end,

@@ -208,15 +208,13 @@ local Conversations = {}
 Conversations.__index = Conversations
 
 -- {opts}: `records` (a store from `file_records` or `memory_records`),
--- `environ` and `cwd` (functions giving the process environment and working
--- directory), `now` (seconds), and optional `command` (the `claude`
--- executable) and `limits`.
+-- `environ` (a function giving the process environment), `now` (seconds),
+-- and optional `command` (the `claude` executable) and `limits`.
 function M.new(opts)
   return setmetatable({
     records = opts.records,
     command = opts.command,
     environ = opts.environ,
-    cwd = opts.cwd,
     now = opts.now,
     limits = opts.limits or M.LIMITS,
     active = {},
@@ -448,7 +446,7 @@ function Conversations:open(conversation, request, key)
       persist = conversation.persist,
       tools = request.tools,
       session = session_for(conversation.record),
-    }, self.cwd(), self.environ())
+    }, self.environ())
     if not session then
       return nil, config_error(err)
     end
