@@ -1,9 +1,9 @@
+#[cfg(unix)]
 use crate::{
     ActorError, AgentConfig, CancelToken,
     actor::{AgentContextSnapshot, MAX_PENDING_INSTRUCTION_BYTES},
     session::writer::SessionWriter,
 };
-#[cfg(unix)]
 use makima_domain::ModelId;
 
 #[cfg(unix)]

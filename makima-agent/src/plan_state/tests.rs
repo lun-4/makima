@@ -25,6 +25,9 @@ use std::path::Path;
 use std::{collections::BTreeMap, fs, sync::Arc};
 use test_case::test_case;
 
+#[cfg(windows)]
+const WINDOWS_TEST_MODEL: &str = "test/model";
+
 const APPROVED_CONTENT: &str = "# Approved\nPreserve these exact bytes.\n";
 const MUTATED_CONTENT: &str = "disk changed after approval";
 
@@ -35,7 +38,7 @@ fn approved_plan_snapshot(path: &Path) -> (SessionJournalSnapshot, AgentId) {
     let mode = crate::AgentMode::Plan(path.to_path_buf());
     let config = StoredAgentConfig {
         cwd: path.parent().unwrap().display().to_string(),
-        model: "test-model".into(),
+        model: ModelId::parse(WINDOWS_TEST_MODEL).unwrap(),
         thinking: None,
         fast: false,
         workflow: false,
@@ -52,7 +55,8 @@ fn approved_plan_snapshot(path: &Path) -> (SessionJournalSnapshot, AgentId) {
         }),
         staged_model: None,
     };
-    let mut session = Session::<Message, TokenUsage, ToolOutput>::new("test-model", &config.cwd);
+    let mut session =
+        Session::<Message, TokenUsage, ToolOutput>::new(config.model.clone(), &config.cwd);
     session.bind_root_id(agent).unwrap();
     session.push_state(makima_storage::session_state::StoredStateRecord {
         seq: 1,
