@@ -4915,6 +4915,60 @@ local info = assert(makima.model.info({ provider = "anthropic", id = "claude-son
 
 ---
 
+### `makima.model.format()` {#makima-model-format}
+
+```lua
+makima.model.format({model})
+```
+
+Formats a model as its canonical `"provider/model-id"` text, the form used
+for display and config. Inverse of `makima.model.parse`.
+
+**Parameters:**
+
+- `{model}` (`table|string`) The model's `{provider, id}`, or any table that
+
+  carries them (a model, a selection or a report; other keys are ignored);
+
+
+  or its `"provider/model-id"` text.
+
+
+**Returns:** (`string|nil`, `string|nil`) The text, or nil and an error when the
+  model is malformed.
+
+**Example:**
+
+```lua
+local text = assert(makima.model.format({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+```
+
+---
+
+### `makima.model.parse()` {#makima-model-parse}
+
+```lua
+makima.model.parse({text})
+```
+
+Reads the canonical `"provider/model-id"` text, splitting on the first
+`/` so the id may contain more. Inverse of `makima.model.format`.
+
+**Parameters:**
+
+- `{text}` (`string`) The model text.
+
+**Returns:** (`table|nil`, `string|nil`) `{provider, id}`, or nil and an error when
+  the text has no `/` or an empty half.
+
+**Example:**
+
+```lua
+local model = assert(makima.model.parse("synthetic/hf:zai-org/GLM-4.7-Flash"))
+```
+
+---
+
 ### `makima.model.thinking_levels()` {#makima-model-thinking_levels}
 
 ```lua

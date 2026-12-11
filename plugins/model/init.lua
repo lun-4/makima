@@ -10,7 +10,7 @@ makima.api.register_completion_source("model", {
     local models = ctx.models or {}
     local items = {}
     for _, model in ipairs(models) do
-      local spec = model.provider .. "/" .. model.id
+      local spec = makima.model.format(model)
       items[#items + 1] = {
         label = "model:" .. spec,
         kind = "model",
