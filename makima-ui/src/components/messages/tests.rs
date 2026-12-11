@@ -297,7 +297,7 @@ fn rebuild(panel: &mut MessagesPanel) {
 
 #[test_case(false ; "plain_post")]
 #[test_case(true ; "linked_post")]
-fn post_agent_target_follows_wrapping_and_scroll(linked: bool) {
+fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     let agent_id = AgentId::generate();
     const POST_TEXT: &str = "reviewer started checking the pending changes";
     const WIDTH: u16 = 16;
@@ -308,7 +308,7 @@ fn post_agent_target_follows_wrapping_and_scroll(linked: bool) {
         DisplayRole::Post(makima_agent::PostLevel::Info),
         POST_TEXT.into(),
     );
-    post.post_agent = linked.then_some(agent_id);
+    post.agent_link = linked.then_some(agent_id);
     panel.push(post);
     render(&mut panel, WIDTH, HEIGHT);
     panel.set_scroll_top(SCROLL_ROW);
@@ -317,14 +317,53 @@ fn post_agent_target_follows_wrapping_and_scroll(linked: bool) {
     let area = Rect::new(0, 0, WIDTH, HEIGHT);
     let expected = linked.then_some(agent_id);
     for row in 0..HEIGHT {
-        assert_eq!(panel.post_agent_at(row, area), expected);
+        assert_eq!(panel.agent_link_at(row, area), expected);
         let cell = &terminal.backend().buffer()[(0, row)];
-        assert_eq!(
-            cell.modifier.contains(ratatui::style::Modifier::UNDERLINED),
-            linked
-        );
+        assert_eq!(cell.modifier.contains(AGENT_LINK), linked);
     }
-    assert_eq!(panel.post_agent_at(HEIGHT, area), None);
+    assert_eq!(panel.agent_link_at(HEIGHT, area), None);
+}
+
+#[test_case(false ; "plain_tool")]
+#[test_case(true ; "linked_tool")]
+fn tool_agent_link_only_on_header_row(linked: bool) {
+    const TOOL_ID: &str = "t1";
+    const WIDTH: u16 = 40;
+    const HEIGHT: u16 = 6;
+    const BODY_ONE: &str = "body one";
+    const BODY_TWO: &str = "body two";
+    let agent_id = AgentId::generate();
+    let link = linked.then_some(agent_id);
+    let mut panel = panel_with_tools(&[(TOOL_ID, TASK_SPAWN_TOOL_NAME)]);
+    panel.tool_snapshot(
+        TOOL_ID,
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line(BODY_ONE), snap_line(BODY_TWO)])),
+        None,
+    );
+    panel.tool_header_snapshot(TOOL_ID, rendered_snapshot(), None, link);
+    let terminal = render(&mut panel, WIDTH, HEIGHT);
+    let area = Rect::new(0, 0, WIDTH, HEIGHT);
+    let buffer = terminal.backend().buffer();
+    let row_of = |text: &str| {
+        (0..HEIGHT)
+            .find(|&row| {
+                (0..WIDTH)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+                    .contains(text)
+            })
+            .expect("row is visible")
+    };
+    let underlined =
+        |row: u16| (0..WIDTH).any(|col| buffer[(col, row)].modifier.contains(AGENT_LINK));
+    let header_row = row_of("rendered");
+    assert_eq!(panel.agent_link_at(header_row, area), link);
+    assert_eq!(underlined(header_row), linked);
+    for body in [BODY_ONE, BODY_TWO] {
+        let body_row = row_of(body);
+        assert_eq!(panel.agent_link_at(body_row, area), None);
+        assert!(!underlined(body_row));
+    }
 }
 
 #[test]
@@ -2218,7 +2257,7 @@ fn header_snapshot_stamps_gen_on_top_level() {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5));
+    panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5), None);
 
     assert_eq!(panel.snapshot_gen_of("t1"), Some(5), "{HEADER_GEN_MSG}");
     let msg = panel.find_tool_msg_mut("t1").unwrap();

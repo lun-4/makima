@@ -1,5 +1,5 @@
 use super::keybindings::key;
-use super::{DisplayMessage, ToolStatus};
+use super::{AGENT_LINK, DisplayMessage, ToolStatus};
 
 use super::code_view;
 use crate::animation::{spinner_frame, spinner_str};
@@ -391,11 +391,13 @@ impl ToolLineBuilder {
         header: &str,
         annotation: Option<&str>,
         render_header: Option<&BufferSnapshot>,
+        linked: bool,
     ) {
         let mut spans = vec![Span::styled(
             format!("{tool_name}> "),
             theme::current().tool_prefix,
         )];
+        let header_start = spans.len();
         if let Some(snapshot) = render_header {
             if let Some(first_line) = snapshot.lines.first() {
                 let line_idx = self.lines.len();
@@ -412,6 +414,11 @@ impl ToolLineBuilder {
             }
         } else {
             spans.push(Span::styled(header.to_owned(), theme::current().tool));
+        }
+        if linked {
+            for span in &mut spans[header_start..] {
+                span.style = span.style.add_modifier(AGENT_LINK);
+            }
         }
         if let Some(ann) = annotation {
             spans.push(Span::styled(
@@ -669,6 +676,7 @@ pub fn build_tool_lines(
         header,
         msg.annotation.as_deref(),
         msg.render_header.as_ref(),
+        msg.agent_link.is_some(),
     );
     b.prepend_indicator(rctx.started_at);
     let has_snapshot = msg.render_snapshot.is_some();
@@ -822,7 +830,13 @@ pub fn build_instructions_lines(
         code_view::instruction_limit(expanded),
         Indicator::Success,
     );
-    b.push_header(INSTRUCTIONS_TOOL, header, annotation.as_deref(), None);
+    b.push_header(
+        INSTRUCTIONS_TOOL,
+        header,
+        annotation.as_deref(),
+        None,
+        false,
+    );
     b.prepend_indicator(Instant::now());
 
     let start = b.lines.len();
