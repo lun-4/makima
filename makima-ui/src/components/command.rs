@@ -969,12 +969,15 @@ impl CommandPalette {
             .flatten();
         self.reset_argument_state();
         if tab {
+            let in_braces = input[..range.0].trim_end().ends_with(['{', ',']);
+            let (text, cursor) = if in_braces {
+                (text, edit.cursor)
+            } else {
+                self.space_for_next_argument(text, edit.cursor)
+            };
             self.accepted_argument_input = Some((text.clone(), range.0));
             self.accepted_argument_command = typed_command;
-            return CommandAction::Complete {
-                text,
-                cursor: edit.cursor,
-            };
+            return CommandAction::Complete { text, cursor };
         }
         let exact = input.get(range.0..range.1) == Some(edit.text.as_ref());
         if exact && let Some(command) = typed_command {
@@ -991,6 +994,16 @@ impl CommandPalette {
                 cursor: edit.cursor,
             }
         }
+    }
+
+    /// Follows an argument accepted at the end of the input with a space when
+    /// the command expects more, so the next argument completes straight away.
+    fn space_for_next_argument(&self, mut text: String, cursor: usize) -> (String, usize) {
+        if cursor == text.len() && self.argument_ghost(&text).is_some() {
+            text.push(' ');
+            return (text, cursor + 1);
+        }
+        (text, cursor)
     }
 
     fn advance_argument(
@@ -2047,6 +2060,32 @@ mod tests {
             behavior: Arc::new(Noop),
             argument_completions: Vec::new(),
         }
+    }
+
+    #[test_case("/ship pro", "/ship prod " ; "followed_by_region")]
+    #[test_case("/ship prod e", "/ship prod eu" ; "last_argument")]
+    fn tab_completion_spaces_to_the_next_argument(input: &str, expected: &str) {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        let choices =
+            |values: &[&str]| ArgumentKind::Enum(values.iter().copied().map(Arc::from).collect());
+        let mut ship = registration("/ship", "Ship");
+        ship.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("env", choices(&["prod", "staging"])),
+            PositionalArgument::required("region", choices(&["eu", "us"])),
+        ]));
+        ship.argument_completions = vec![None, None];
+        producer.replace(vec![ship]).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let mut palette = CommandPalette::new(registry, target);
+        palette.sync_arguments(input, input.len(), "insert");
+        settle_arguments(&mut palette);
+        let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
+        let CommandAction::Complete { text, cursor } = action else {
+            panic!("expected argument completion");
+        };
+        assert_eq!(text, expected);
+        assert_eq!(cursor, expected.len());
     }
 
     #[test_case("/deploy", Some(" <target> [model] [thinking=value] [fast=true|false]") ; "name_only")]
@@ -3116,7 +3155,7 @@ mod tests {
 
     #[test_case("/pickmodel openai/gpt-5{thi", "/pickmodel openai/gpt-5{thinking=high"; "variadic_first")]
     #[test_case("/picktyped a b openai/gpt-5{thi", "/picktyped a b openai/gpt-5{thinking=high"; "index2")]
-    #[test_case("/picktyped x hello{world openai/gpt", "/picktyped x hello{world openai/gpt-5"; "earlier_brace_ignored")]
+    #[test_case("/picktyped x hello{world openai/gpt", "/picktyped x hello{world openai/gpt-5 "; "earlier_brace_ignored")]
     fn model_kind_brace_completion_inserts_option_only(input: &str, expected: &str) {
         use crate::components::arg_completion::ModelArgSource;
         use arc_swap::ArcSwapOption;
@@ -3157,7 +3196,11 @@ mod tests {
         palette.sync_arguments(input, input.len(), "insert");
         settle_arguments(&mut palette);
         let items = palette.argument_match_items();
-        let wanted = expected.rsplit([' ', '{']).next().unwrap_or(expected);
+        let wanted = expected
+            .trim_end()
+            .rsplit([' ', '{'])
+            .next()
+            .unwrap_or(expected);
         let item = items
             .iter()
             .find(|item| {
@@ -3178,12 +3221,7 @@ mod tests {
             panic!("expected argument completion");
         };
         assert_eq!(text, expected);
-        let inserted = if expected.contains("thinking=high") {
-            "thinking=high"
-        } else {
-            expected.rsplit(' ').next().unwrap()
-        };
-        assert_eq!(cursor, expected.rfind(inserted).unwrap() + inserted.len());
+        assert_eq!(cursor, expected.len());
     }
 
     #[test_case("/model openai/gpt-5{thi", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "open_brace")]
