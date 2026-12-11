@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::env::host_providers_file;
 use crate::api::registry::PluginRegistry;
-use crate::api::util::lua_serde::{error_text, from_lua, from_lua_data, table_expected, to_lua};
+use crate::api::util::lua_serde::{
+    error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::ctx::{Ctx, PluginCtx};
 use crate::plugin_permissions::PluginPermissions;
@@ -31,6 +33,7 @@ const AUTH_KEY: &str = "auth";
 const LOGIN_KEY: &str = "login";
 const AUTH_STATUS_KEY: &str = "auth_status";
 const LOGOUT_KEY: &str = "logout";
+const CALLBACK_KEYS: [&str; 4] = [PREPARE_KEY, DISCOVER_KEY, AUTH_STATUS_KEY, LOGOUT_KEY];
 
 pub(crate) struct ProviderSpec {
     pub(crate) plugin: Arc<str>,
@@ -167,6 +170,8 @@ impl FromLua for ProviderSpecArg {
         let Value::Table(spec) = &value else {
             return Err(table_expected(&value, SPEC_TYPE));
         };
+        reject_unknown_callbacks(spec.pairs(), &CALLBACK_KEYS)
+            .map_err(|error| spec_error(error_text(&error)))?;
         let fields: SpecFields =
             from_lua_data(value.clone()).map_err(|error| spec_error(error_text(&error)))?;
         if !valid_id(&fields.id) {
@@ -589,4 +594,40 @@ lua_table! {
         save_provider_config(perms),
         provider_contract,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::{FromLua, Lua, Value};
+
+    use super::ProviderSpecArg;
+
+    const MISSPELLED_CALLBACK_ERR: &str =
+        "unknown field `discovr`, callbacks are `prepare`, `discover`, `auth_status`, `logout`";
+
+    fn decode(lua: &Lua, extra: &str) -> mlua::Result<ProviderSpecArg> {
+        let spec: Value = lua
+            .load(format!(
+                "return {{ id = 'acme', display_name = 'Acme', prepare = function() end, {extra} }}"
+            ))
+            .eval()
+            .unwrap();
+        ProviderSpecArg::from_lua(spec, lua)
+    }
+
+    #[test]
+    fn declared_callbacks_are_accepted() {
+        let lua = Lua::new();
+        assert!(decode(&lua, "discover = function() end").is_ok());
+    }
+
+    #[test]
+    fn misspelled_callback_is_rejected() {
+        let lua = Lua::new();
+        let error = decode(&lua, "discovr = function() end").err().unwrap();
+        assert!(
+            error.to_string().contains(MISSPELLED_CALLBACK_ERR),
+            "{error}"
+        );
+    }
 }

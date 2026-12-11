@@ -26,6 +26,8 @@ const JSON_KEY_EXPECTED: &str = "a string, number or boolean key";
 const NON_FINITE_ERR: &str = "JSON value cannot hold a non-finite number";
 const NON_UTF8_ERR: &str = "JSON value cannot hold non-UTF-8 bytes";
 const ONE_OR_MANY_EXPECTED: &str = "a value or a list of values";
+const NO_CALLBACKS_NOTE: &str = "this spec takes no callbacks";
+const CALLBACKS_NOTE: &str = "callbacks are";
 
 /// Absent `Option` fields become `nil` (no key) rather than mlua's null sentinel.
 pub(crate) fn serialize_options() -> SerializeOptions {
@@ -49,6 +51,52 @@ pub(crate) fn from_lua_data<T: DeserializeOwned>(value: Value) -> LuaResult<T> {
         value,
         DeserializeOptions::new().deny_unsupported_types(false),
     )
+}
+
+/// The first key holding a function or userdata that the spec does not declare
+/// as a callback. [`from_lua_data`] drops such values before serde sees them,
+/// so `deny_unknown_fields` cannot catch a misspelled callback key.
+pub(crate) fn unknown_callback_key(
+    entries: impl Iterator<Item = LuaResult<(Value, Value)>>,
+    declared: &[&str],
+) -> LuaResult<Option<String>> {
+    for entry in entries {
+        let (key, value) = entry?;
+        let is_callback = matches!(
+            value,
+            Value::Function(_) | Value::UserData(_) | Value::LightUserData(_) | Value::Thread(_)
+        );
+        if !is_callback {
+            continue;
+        }
+        let name = key.to_string()?;
+        if !declared.contains(&name.as_str()) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// Errors like serde's `deny_unknown_fields` for a function or userdata key
+/// that the spec does not declare in `declared`.
+pub(crate) fn reject_unknown_callbacks(
+    entries: impl Iterator<Item = LuaResult<(Value, Value)>>,
+    declared: &[&str],
+) -> LuaResult<()> {
+    match unknown_callback_key(entries, declared)? {
+        None => Ok(()),
+        Some(key) => {
+            let note = if declared.is_empty() {
+                NO_CALLBACKS_NOTE.to_owned()
+            } else {
+                let names: Vec<_> = declared.iter().map(|name| format!("`{name}`")).collect();
+                format!("{CALLBACKS_NOTE} {}", names.join(", "))
+            };
+            Err(mlua::Error::runtime(format!(
+                "unknown field `{key}`, {note}"
+            )))
+        }
+    }
 }
 
 fn decode<T: DeserializeOwned>(value: Value, options: DeserializeOptions) -> LuaResult<T> {
@@ -416,6 +464,7 @@ mod tests {
 
     const UNKNOWN_FIELD: &str = "unknown field `colour`";
     const FUNCTION_REJECTED: &str = "unsupported value type `function`";
+    const MISSPELLED_CALLBACK: &str = "unknown field `validator`, callbacks are `validate`";
     const COUNT_PATH: &str = "inner.count";
     const FLOAT_FOR_INTEGER: &str = "invalid type: floating point `1.5`, expected u32";
 
@@ -502,6 +551,31 @@ mod tests {
         let value = eval(&lua, "{ name = 'x', on_done = function() end }");
         let decoded: Outer = from_lua_data(value).unwrap();
         assert_eq!(decoded.name.as_deref(), Some("x"));
+    }
+
+    #[test_case("{ validate = function() end }", None ; "declared_callback")]
+    #[test_case("{ name = 'x', limit = 3 }", None ; "data_only")]
+    #[test_case("{ validate = function() end, validator = function() end }", Some("validator") ; "misspelled_function")]
+    #[test_case("{ handle = io }", None ; "table_value")]
+    fn unknown_callback_keys_are_found(chunk: &str, expected: Option<&str>) {
+        let lua = Lua::new();
+        let Value::Table(table) = eval(&lua, chunk) else {
+            panic!("expected a table");
+        };
+        let found = unknown_callback_key(table.pairs(), &["validate"]).unwrap();
+        assert_eq!(found.as_deref(), expected);
+    }
+
+    #[test]
+    fn rejection_names_the_key_and_the_declared_callbacks() {
+        let lua = Lua::new();
+        let Value::Table(table) = eval(&lua, "{ validator = function() end }") else {
+            panic!("expected a table");
+        };
+        let err = reject_unknown_callbacks(table.pairs(), &["validate"]).unwrap_err();
+        assert!(err.to_string().contains(MISSPELLED_CALLBACK), "{err}");
+        let err = reject_unknown_callbacks(table.pairs(), &[]).unwrap_err();
+        assert!(err.to_string().contains(NO_CALLBACKS_NOTE), "{err}");
     }
 
     #[test]

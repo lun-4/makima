@@ -14,10 +14,13 @@ use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{FromLua, Function, Lua, MultiValue, Result as LuaResult, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::api::util::lua_serde::{error_text, from_lua_data, table_expected, to_lua};
+use crate::api::util::lua_serde::{
+    error_text, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+};
 
 const SPEC_TYPE: &str = "session option spec";
 const VALIDATE_KEY: &str = "validate";
+const CALLBACK_KEYS: [&str; 1] = [VALIDATE_KEY];
 const UNKNOWN_ID: &str = "<unknown>";
 const BUILTIN_OWNER: &str = "builtin";
 const VALIDATION_REENTRANT_ERR: &str = "session option validation is already in progress";
@@ -126,6 +129,8 @@ impl FromLua for SessionOptionDef {
             return Err(table_expected(&value, SPEC_TYPE));
         };
         let validate = spec.get(VALIDATE_KEY)?;
+        reject_unknown_callbacks(spec.pairs(), &CALLBACK_KEYS)
+            .map_err(|error| spec_error(UNKNOWN_ID, error_text(&error)))?;
         let fields =
             from_lua_data(value).map_err(|error| spec_error(UNKNOWN_ID, error_text(&error)))?;
         Ok(Self { fields, validate })
@@ -795,6 +800,23 @@ mod tests {
             .eval::<Function>()
             .unwrap();
         assert!(validate_function(&lua, valid, "a").is_ok());
+    }
+
+    const MISSPELLED_CALLBACK_ERR: &str = "unknown field `validator`, callbacks are `validate`";
+
+    #[test]
+    fn misspelled_validate_callback_is_rejected() {
+        let lua = Lua::new();
+        let spec = option_spec(&lua);
+        spec.set("validator", lua.create_function(|_, ()| Ok(true)).unwrap())
+            .unwrap();
+        let error = SessionOptionDef::from_lua(Value::Table(spec), &lua)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains(MISSPELLED_CALLBACK_ERR),
+            "{error}"
+        );
     }
 
     const MISSING_CATEGORY_ERR: &str =
