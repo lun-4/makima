@@ -1,7 +1,8 @@
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{AnyUserData, Lua, Result as LuaResult, UserData, UserDataMethods, Value};
 
-use super::util::convert::{json_to_lua, lua_to_json};
+use super::util::convert::lua_to_json;
+use super::util::lua_serde::LuaJson;
 use super::util::pair::{Pair, pair, try_pair};
 
 pub(crate) const VALIDATOR_DOCS: crate::docs::ModuleDoc = crate::docs::ModuleDoc {
@@ -51,14 +52,7 @@ impl UserData for LuaSchemaValidator {
                     }
                 })
                 .collect();
-            if errors.is_empty() {
-                return Ok(Value::Nil);
-            }
-            let tbl = lua.create_table()?;
-            for (i, err) in errors.into_iter().enumerate() {
-                tbl.set(i + 1, err)?;
-            }
-            Ok(Value::Table(tbl))
+            Ok((!errors.is_empty()).then_some(errors))
         });
     }
 }
@@ -88,9 +82,9 @@ fn encode(_lua: &Lua, value: Value) -> LuaResult<Pair<String>> {
 /// local t, err = makima.json.decode('{"x": 42}')
 /// print(t.x) -- 42
 #[lua_fn]
-fn decode(lua: &Lua, str: String) -> LuaResult<Pair<Value>> {
+fn decode(_lua: &Lua, str: String) -> LuaResult<Pair<LuaJson>> {
     let value = try_pair!(serde_json::from_str::<serde_json::Value>(&str));
-    Ok((Some(json_to_lua(lua, &value)?), None))
+    Ok((Some(LuaJson(value)), None))
 }
 
 /// Compile a JSON Schema into a reusable validator object. Supports

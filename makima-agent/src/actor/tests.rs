@@ -8,6 +8,7 @@ mod config_tests;
 use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
 use makima_domain::LockExt;
+use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,8 @@ use std::time::Instant;
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    ContentBlock, ImageMediaType, ImageSource, Invocation, Message, Model, ProviderEvent,
-    RequestDelivery, RequestOptions, Role, StreamResponse, TokenUsage,
+    ContentBlock, ImageMediaType, ImageSource, Invocation, Message, Model, ModelSettings,
+    ProviderEvent, RequestDelivery, Role, StreamResponse, TokenUsage,
 };
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
@@ -78,7 +79,7 @@ impl Provider for PolicyTestProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -95,7 +96,7 @@ fn fast_change(fast: bool) -> super::ConfigChange {
 }
 
 pub(super) fn policy(fast: bool) -> crate::RunSettings {
-    let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+    let mut model = Model::from_id(ModelId::new("anthropic", "claude-sonnet-4-20250514"));
     model.fast_support = Some(makima_providers::model::FastSupport::Supported);
     crate::RunSettings {
         provider: Arc::new(PolicyTestProvider),
@@ -1842,7 +1843,7 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
                             assert!(Instant::now() < deadline, "{CONDITION_TIMEOUT}");
                             std::thread::yield_now();
                         }
-                        assert_eq!(config.model.spec(), MODEL);
+                        assert_eq!(config.model.id.to_string(), MODEL);
                         assert_eq!(config.mode.id().key(), MODE);
                         assert!(config.fast && config.workflow);
                         if preparation_panic {
@@ -1856,7 +1857,7 @@ fn failed_admission_delivers_fifo_predecessor_before_backend(preparation_panic: 
             )
             .unwrap();
         assert!(ticket.peek().is_none());
-        let mut model = Model::from_spec(MODEL).unwrap();
+        let mut model = Model::from_id(ModelId::parse(MODEL).unwrap());
         model.fast_support = Some(makima_providers::model::FastSupport::Supported);
         barrier
             .commit_when_ready(Some(super::ConfigChange::PatchAndMode {

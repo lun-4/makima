@@ -9,9 +9,12 @@ use std::time::Duration;
 
 use crate::app::COMPACTION_FAILED;
 use crate::components::keybindings::key;
+use crate::components::messages::labels::MessageLabels;
 use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
 use crate::components::tool_display::append_annotation;
-use crate::components::{DisplayMessage, DisplayRole, RetryInfo, ToolRole, ToolStatus};
+use crate::components::{
+    DisplayMessage, DisplayRole, LabelOrigin, RetryInfo, ToolRole, ToolStatus,
+};
 use crate::markdown::truncate_output;
 
 use crate::selection::Selection;
@@ -27,7 +30,7 @@ use makima_config::{ToolKey, ToolOutputLines, UiConfig};
 use makima_domain::id::MakimaId;
 use makima_lua::WinView;
 use makima_providers::{
-    ContentBlock, ImageSource, Message, ObservationSource, Role, format_tokens,
+    ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
@@ -104,14 +107,14 @@ pub struct Chat {
     pub cost: Option<f64>,
     pub context_size: u32,
     pub(crate) retry_info: Option<RetryInfo>,
-    pub model_id: Option<String>,
+    pub model_id: Option<ModelId>,
     /// Compatibility identity retained for display and persistence.
     pub subagent_id: Option<String>,
     pub agent_id: Option<AgentId>,
     pub(crate) parent_agent_id: Option<AgentId>,
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
-    pub opts: Option<makima_providers::RequestOptions>,
+    pub opts: Option<makima_providers::ModelSettings>,
     pending_turn_usage: Option<String>,
     messages_panel: MessagesPanel,
     finished: bool,
@@ -384,6 +387,19 @@ impl Chat {
 
     pub fn tick(&mut self) -> Dirty {
         self.messages_panel.tick()
+    }
+
+    /// Labels this chat's messages as its agent, or as {root} for a main
+    /// chat that has not learned its agent yet.
+    pub(crate) fn sync_labels(
+        &mut self,
+        root: Option<AgentId>,
+        labels: &mut MessageLabels,
+    ) -> Dirty {
+        match self.agent_id.or(root) {
+            Some(agent) => self.messages_panel.sync_labels(agent, labels),
+            None => Dirty::NO,
+        }
     }
 
     pub fn take_splash_event(&mut self) -> Option<bool> {
@@ -825,10 +841,16 @@ pub(crate) fn history_to_display_with_notes(
                 }
             }
             Role::Assistant => {
+                let labelled = |role, text: &String| DisplayMessage {
+                    label_origin: message_ids
+                        .get(boundary)
+                        .map_or(LabelOrigin::Unset, |id| LabelOrigin::Message(*id)),
+                    ..DisplayMessage::new(role, text.clone())
+                };
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            display.push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
+                            display.push(labelled(DisplayRole::Assistant, text));
                         }
                         ContentBlock::Image { source } => {
                             display.push(DisplayMessage::with_images(
@@ -838,8 +860,7 @@ pub(crate) fn history_to_display_with_notes(
                             ));
                         }
                         ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                            display
-                                .push(DisplayMessage::new(DisplayRole::Thinking, thinking.clone()));
+                            display.push(labelled(DisplayRole::Thinking, thinking));
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -924,6 +945,8 @@ pub(crate) fn history_to_display_with_notes(
                                 render_header: None,
                                 snapshot_theme_gen: 0,
                                 thinking_collapsed: false,
+                                label_origin: Default::default(),
+                                label: None,
                             });
                         }
                         _ => {}
@@ -1298,7 +1321,7 @@ mod tests {
                     ..Default::default()
                 },
                 usage: Default::default(),
-                model: String::new(),
+                model: crate::components::test_model().id,
                 cost: None,
                 context_size: None,
                 context_window: 0,

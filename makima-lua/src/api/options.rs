@@ -4,11 +4,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use makima_lua_macro::lua_fn;
-use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{Lua, Result as LuaResult, Value as LuaValue};
+use serde::Deserialize;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::api::registry::PluginRegistry;
-use crate::api::util::convert::json_to_lua;
+use crate::api::util::lua_serde::{LuaJson, error_text, from_lua};
 
 /// The user's `plugins.<name>` table from `makima.setup`, passed through opaquely.
 pub(crate) type PluginOpts = Arc<JsonMap<String, JsonValue>>;
@@ -27,12 +28,13 @@ impl PluginRegistry for PluginOptionSpecs {
     }
 }
 
-const SPEC_KEYS: &[&str] = &["default", "type", "min", "desc"];
 /// `plugins.<name>.enabled` is consumed by the config layer and never reaches
 /// the plugin, so declaring it would be dead.
 const RESERVED_NAMES: &[&str] = &["enabled"];
+const INVALID_SPEC_PREFIX: &str = "register_options: invalid spec: ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OptionType {
     Boolean,
     Integer,
@@ -41,8 +43,6 @@ pub enum OptionType {
 }
 
 impl OptionType {
-    const ALL: &[Self] = &[Self::Boolean, Self::Integer, Self::Number, Self::String];
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Boolean => "boolean",
@@ -50,18 +50,6 @@ impl OptionType {
             Self::Number => "number",
             Self::String => "string",
         }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|t| t.as_str() == s)
-    }
-
-    fn valid_list() -> String {
-        Self::ALL
-            .iter()
-            .map(|t| t.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     fn of_json(value: &JsonValue) -> Option<Self> {
@@ -112,64 +100,40 @@ fn spec_error(name: &str, msg: &str) -> mlua::Error {
     mlua::Error::runtime(format!("register_options: option \"{name}\": {msg}"))
 }
 
-fn default_to_json(name: &str, value: LuaValue) -> LuaResult<Option<JsonValue>> {
-    Ok(Some(match value {
-        LuaValue::Nil => return Ok(None),
-        LuaValue::Boolean(b) => JsonValue::Bool(b),
-        LuaValue::Integer(i) => JsonValue::from(i),
-        LuaValue::Number(n) => serde_json::Number::from_f64(n)
-            .map(JsonValue::Number)
-            .ok_or_else(|| spec_error(name, "default must be a finite number"))?,
-        LuaValue::String(s) => JsonValue::String(s.to_str()?.to_owned()),
-        _ => {
-            return Err(spec_error(
-                name,
-                "default must be a boolean, number, or string",
-            ));
-        }
-    }))
+/// One entry of the `register_options` spec, as the plugin wrote it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionSpecFields {
+    default: Option<LuaJson>,
+    #[serde(rename = "type")]
+    ty: Option<OptionType>,
+    min: Option<f64>,
+    desc: Option<String>,
 }
 
-fn parse_spec(name: &str, spec: &Table) -> LuaResult<OptionSpec> {
+fn parse_spec(name: &str, spec: OptionSpecFields) -> LuaResult<OptionSpec> {
     if RESERVED_NAMES.contains(&name) {
         return Err(spec_error(
             name,
             "reserved name (`enabled` is handled by the config layer)",
         ));
     }
-    for pair in spec.pairs::<String, LuaValue>() {
-        let (key, _) = pair.map_err(|_| spec_error(name, "spec keys must be strings"))?;
-        if !SPEC_KEYS.contains(&key.as_str()) {
+    let default = spec.default.map(|LuaJson(default)| default);
+    let default_type = default.as_ref().map(OptionType::of_json);
+    if default_type == Some(None) {
+        return Err(spec_error(
+            name,
+            "default must be a boolean, number, or string",
+        ));
+    }
+    let ty = match spec.ty.or(default_type.flatten()) {
+        Some(ty) => ty,
+        None => {
             return Err(spec_error(
                 name,
-                &format!(
-                    "unknown spec key \"{key}\" (expected one of: {})",
-                    SPEC_KEYS.join(", ")
-                ),
+                "type is required when there is no default",
             ));
         }
-    }
-
-    let default = default_to_json(name, spec.get("default")?)?;
-    let ty = match spec.get::<Option<String>>("type")? {
-        Some(s) => OptionType::parse(&s).ok_or_else(|| {
-            spec_error(
-                name,
-                &format!(
-                    "invalid type \"{s}\" (expected one of: {})",
-                    OptionType::valid_list()
-                ),
-            )
-        })?,
-        None => match &default {
-            Some(d) => OptionType::of_json(d).expect("default_to_json only keeps scalar types"),
-            None => {
-                return Err(spec_error(
-                    name,
-                    "type is required when there is no default",
-                ));
-            }
-        },
     };
     if let Some(d) = &default
         && !ty.matches(d)
@@ -180,7 +144,7 @@ fn parse_spec(name: &str, spec: &Table) -> LuaResult<OptionSpec> {
         ));
     }
 
-    let min: Option<f64> = spec.get("min")?;
+    let min = spec.min;
     if let Some(min) = min {
         if !ty.is_numeric() {
             return Err(spec_error(
@@ -198,8 +162,8 @@ fn parse_spec(name: &str, spec: &Table) -> LuaResult<OptionSpec> {
         }
     }
 
-    let desc: String = spec
-        .get::<Option<String>>("desc")?
+    let desc = spec
+        .desc
         .filter(|d| !d.is_empty())
         .ok_or_else(|| spec_error(name, "desc is required"))?;
 
@@ -267,28 +231,26 @@ fn register_options(
     #[ctx] pending: PendingPluginOptionSpecs,
     #[ctx] plugin: Arc<str>,
     #[ctx] opts: PluginOpts,
-    spec: Table,
-) -> LuaResult<Table> {
+    spec: LuaValue,
+) -> LuaResult<LuaJson> {
     crate::runtime::require_plugin_load(lua, &plugin, "register_options")?;
-    let mut entries: Vec<(String, Table)> = spec
-        .pairs::<String, Table>()
-        .collect::<LuaResult<_>>()
-        .map_err(|e| mlua::Error::runtime(format!("register_options: invalid spec: {e}")))?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries: BTreeMap<String, OptionSpecFields> = from_lua(spec)
+        .map_err(|e| mlua::Error::runtime(format!("{INVALID_SPEC_PREFIX}{}", error_text(&e))))?;
 
     let specs: Vec<OptionSpec> = entries
-        .iter()
-        .map(|(name, s)| parse_spec(name, s))
+        .into_iter()
+        .map(|(name, spec)| parse_spec(&name, spec))
         .collect::<LuaResult<_>>()?;
 
     validate_user_opts(&plugin, &opts, &specs)?;
 
-    let merged = lua.create_table()?;
-    for spec in &specs {
-        if let Some(v) = opts.get(&spec.name).or(spec.default.as_ref()) {
-            merged.set(spec.name.as_str(), json_to_lua(lua, v)?)?;
-        }
-    }
+    let merged: JsonMap<String, JsonValue> = specs
+        .iter()
+        .filter_map(|spec| {
+            let value = opts.get(&spec.name).or(spec.default.as_ref())?;
+            Some((spec.name.clone(), value.clone()))
+        })
+        .collect();
 
     let mut pending = pending.lock_unpoisoned();
     if pending.is_some() {
@@ -298,5 +260,5 @@ fn register_options(
     }
     *pending = Some(specs);
     drop(pending);
-    Ok(merged)
+    Ok(LuaJson(JsonValue::Object(merged)))
 }

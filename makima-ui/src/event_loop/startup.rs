@@ -95,12 +95,11 @@ pub(super) fn open_runtimes(
                     provider: Arc::clone(&config.provider),
                 },
             );
-            let spec = config.model.spec();
-            if spec == model.spec() {
+            if config.model.id == model.id {
                 on_startup_provider.push(seeded);
             } else {
                 prepares.push(StartupPrepare {
-                    spec: Arc::from(spec),
+                    model: config.model.id.clone(),
                     pending,
                     root: false,
                     targets: vec![seeded],
@@ -111,7 +110,7 @@ pub(super) fn open_runtimes(
     }
     if let Some(pending) = startup_pending {
         prepares.push(StartupPrepare {
-            spec: Arc::from(model.spec()),
+            model: model.id.clone(),
             pending,
             root: true,
             targets: on_startup_provider,

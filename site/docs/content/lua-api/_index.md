@@ -167,7 +167,7 @@ LuaCtx:model()
 
 Read the executing turn's admitted selection. This can differ from Agent:config(ctx).model, which reads committed configuration. Trusted command/event contexts without an executing turn return an unsupported-capability error.
 
-**Returns:** (`table?`, `string?`) Complete normalized selection {spec, thinking, fast}; thinking is a setting string or budget integer. Disabled values are off and false.
+**Returns:** (`table?`, `string?`) The reported selection: the model as makima.model.info describes it plus thinking and fast; thinking is a setting string or budget integer. Disabled values are off and false.
 
 ---
 
@@ -549,12 +549,15 @@ browsing memory files or toggling settings.
     `type` of `string`, `integer`, `enum`, `file`,
     `directory`, or `model`. Enum descriptors also require a
     non-empty `choices` array of distinct strings.
-    A `model` value is a string: a model spec with
+    A `model` token is `provider/model-id` text with
     optional `key=value` options (trailing tokens on a
     variadic argument, or the brace form
-    `spec{key=value,...}`). The handler receives the
-    raw string in `opts.values`/`fargs` and parses it
-    itself. Trailing options complete only on a
+    `provider/model-id{key=value,...}`). The handler
+    receives each token parsed in `opts.values`: a
+    selection table `{provider, id, thinking, fast}`
+    with absent fields nil, or `{query, thinking, fast}`
+    when the text has no `/` and names no exact model.
+    `fargs` keeps the raw text. Trailing options complete only on a
     variadic model argument; the brace form completes
     in any position.
     `optional` and `variadic` are false by default.
@@ -970,7 +973,8 @@ return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
 `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
 `context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
-`"ConfigChanged"` adds `generation`, `selection` and `mode`;
+`"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
+is the model as `Agent:config` reports it);
 `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`.
 `"CompactionStarted"` fires when any compaction begins (manual, automatic
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
@@ -1631,7 +1635,7 @@ Look up the model that the current agent is using, or pick a cheaper one.
 You might want a cheaper model for simple subtasks (summaries, classification)
 without hard-coding a model name.
 
-The returned table has the same fields as `makima.model.info`.
+The returned table is the model, as `makima.model.info` describes it.
 
 **Parameters:**
 
@@ -1639,17 +1643,17 @@ The returned table has the same fields as `makima.model.info`.
 - `{opts?}` (`table?`) Optional fields:
   - `tier` (`string?`) target tier, one of `"weak"`, `"medium"`, `"strong"`.
     Clamped to the parent tier so you cannot escalate.
-  - `spec` (`string?`) exact model spec string, e.g. `"claude-3-5-haiku-20241022"`.
-    Takes precedence over `tier`.
+  - `model` (`table|string?`) an exact model: any table carrying `provider`
+    and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 
-**Returns:** (`table?`, `string?`) Model table on success, or `(nil, err)` on failure.
+**Returns:** (`table?`, `string?`) The model on success, or `(nil, err)` on failure.
 
 **Example:**
 
 ```lua
 local model, err = makima.agent.resolve_model(ctx, { tier = "weak" })
 if err then error(err) end
-print(model.spec, model.tier)
+print(model.provider, model.id, model.tier)
 ```
 
 ---
@@ -1712,7 +1716,8 @@ available.
   - `only` (`string[]?`) include only these tool names.
   - `except` (`string[]?`) exclude these tool names.
   - `workflow` (`boolean?`) use workflow-mode descriptions. Default: `false`.
-  - `spec` (`string?`) evaluate capability exclusions against this model spec.
+  - `model` (`table|string?`) evaluate capability exclusions against this
+    model: any table carrying `provider` and `id`, or its text.
 
 **Returns:** (`table?`, `string?`) Array of tool definition tables, or `(nil, err)` on failure.
 
@@ -1925,7 +1930,8 @@ Requires an active managed turn or a trusted manager-backed parent.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Active agent context or trusted pinned parent.
 - `{opts}` (`table`) Optional creation fields:
-  - `model` (`string|table`) a spec or `{spec, thinking, fast}` selection, validated
+  - `model` (`table|string`) a `{provider, id, thinking, fast}` selection (any model or
+    reported selection passes, its other keys ignored) or `"provider/model-id"` text, validated
     like `Agent:set_model`; omitted fields inherit, thinking is capped at the
     parent's level, and `Agent:config(ctx).model` results can be passed as is.
   - `system` (`string|table`) custom text appended after the admitted mode's prompt contribution; defaults to empty and does not inherit the parent's full system prompt.
@@ -1951,7 +1957,7 @@ Requires an active managed turn or a trusted manager-backed parent.
     parent once per settled turn. A wait in the parent's own turn returns
     the result directly and withdraws the queued notification.
   - `inherit_provider` (`boolean`) defaults to false; reuse the caller's provider
-    and model, ignoring model.spec, when true.
+    and model, ignoring model.provider and model.id, when true.
   - `compaction` (`string`) `makima.compaction` strategy name; must be registered.
     Defaults to the parent's choice (admitted for a turn ctx, committed otherwise).
   - `temporary` (`boolean`) defaults to false; forced on for children of a temporary agent.
@@ -2061,7 +2067,7 @@ Read the committed configuration without reactivating a dormant agent.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
+**Returns:** (`table?`, `string?`) `{ version, model, mode, options }`. version is the committed config generation; model is the reported selection: `{provider, id, thinking, fast}` plus every `makima.model.info` field when the model resolves, and only those four when its provider is no longer loaded (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
 
 ---
 
@@ -2071,13 +2077,13 @@ Read the committed configuration without reactivating a dormant agent.
 Agent:available_models({ctx})
 ```
 
-List authenticated, policy-filtered model spec strings without changing focus.
+List the authenticated, policy-filtered models without changing focus.
 
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) Array of available model spec strings.
+**Returns:** (`table?`, `string?`) Array of models, each as `makima.model.info` describes it.
 
 ---
 
@@ -2308,9 +2314,9 @@ Switch model through a reserved actor configuration operation.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
-- `{patch}` (`string|table`) Spec string or partial spec/thinking/fast selection.
+- `{patch}` (`table|string`) Partial selection `{provider?, id?, thinking?, fast?}` (provider and id together; any model or reported selection passes, its other keys ignored), or `"provider/model-id"` text.
 
-**Returns:** (`table?`, `string?`) Complete normalized committed selection {spec, thinking, fast}, accepted as a subsequent patch subject to destination policy.
+**Returns:** (`table?`, `string?`) The committed selection, reported as `Agent:config` reports `model`; it is accepted as a subsequent patch, subject to destination policy.
 
 ---
 
@@ -4885,25 +4891,85 @@ Model catalog reads that address no agent. `Agent:config`,
 ### `makima.model.info()` {#makima-model-info}
 
 ```lua
-makima.model.info({spec})
+makima.model.info({model})
 ```
 
-Describes a model by spec without addressing any agent. Unknown specs
-return an error.
+Describes a model without addressing any agent. Unknown providers return
+an error.
 
 **Parameters:**
 
-- `{spec}` (`string`) Model spec, e.g. `"anthropic/claude-sonnet-4-20250514"`.
+- `{model}` (`table|string`) The model's `{provider, id}`, or any table that
 
-**Returns:** (`table|nil`, `string|nil`) `{spec, provider, id, tier, supports_thinking,
-  supports_fast, context_window, max_output_tokens, pricing}`, or nil and an
-  error. `max_output_tokens` is nil when unknown. `pricing` is
-  `{input, output, cache_write, cache_read}` in USD per million tokens.
+  carries them (a model or a selection); or its `"provider/model-id"` text.
+
+
+**Returns:** (`table|nil`, `string|nil`) The model: `{provider, id, tier,
+  thinking_support, vision, fast_support, tool_examples, pricing,
+  pricing_schedule, context_window, max_output_tokens, free}`, or nil and
+  an error. `thinking_support` is `"no"`, `"yes"` or `"required"`;
+  `fast_support` is a boolean or `"pending"`. Fields the provider leaves
+  unknown are nil. `pricing` is `{input, output, cache_write, cache_read,
+  fast}` in USD per million tokens.
 
 **Example:**
 
 ```lua
-local info = assert(makima.model.info("anthropic/claude-sonnet-4-20250514"))
+local info = assert(makima.model.info({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+```
+
+---
+
+### `makima.model.format()` {#makima-model-format}
+
+```lua
+makima.model.format({model})
+```
+
+Formats a model as its canonical `"provider/model-id"` text, the form used
+for display and config. Inverse of `makima.model.parse`.
+
+**Parameters:**
+
+- `{model}` (`table|string`) The model's `{provider, id}`, or any table that
+
+  carries them (a model, a selection or a report; other keys are ignored);
+
+
+  or its `"provider/model-id"` text.
+
+
+**Returns:** (`string|nil`, `string|nil`) The text, or nil and an error when the
+  model is malformed.
+
+**Example:**
+
+```lua
+local text = assert(makima.model.format({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+```
+
+---
+
+### `makima.model.parse()` {#makima-model-parse}
+
+```lua
+makima.model.parse({text})
+```
+
+Reads the canonical `"provider/model-id"` text, splitting on the first
+`/` so the id may contain more. Inverse of `makima.model.format`.
+
+**Parameters:**
+
+- `{text}` (`string`) The model text.
+
+**Returns:** (`table|nil`, `string|nil`) `{provider, id}`, or nil and an error when
+  the text has no `/` or an empty half.
+
+**Example:**
+
+```lua
+local model = assert(makima.model.parse("synthetic/hf:zai-org/GLM-4.7-Flash"))
 ```
 
 ---
@@ -5205,7 +5271,7 @@ The returned table:
 
 `usage` includes subagent spend. Costs are the values recorded when each
 turn was billed and stay nil when unpriced. `models` is sorted by total
-tokens, descending, then spec. Model, mode and options are on the agent:
+tokens, descending, then provider and id. Model, mode and options are on the agent:
 `Agent:config(ctx)`; per-turn context size and list price are on the
 `TurnEnd` autocmd.
 
@@ -5347,26 +5413,26 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 ### `makima.session.set_default_thinking()` {#makima-session-set_default_thinking}
 
 ```lua
-makima.session.set_default_thinking({mode})
+makima.session.set_default_thinking({settings})
 ```
 
 Persists the default thinking setting for new sessions without changing
 any live session. Every frontend starts a blank session on it, ahead of
-`always_thinking`. `mode` is a thinking setting as `Agent:set_model`
-accepts it. It returns once the value is on disk, with the write error
+`always_thinking`. `settings.thinking` is a thinking setting as
+`Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 leaves the saved default alone.
 
 **Parameters:**
 
-- `{mode}` (`string`) The thinking setting.
+- `{settings}` (`table`) Model settings `{thinking}`; a selection or a reported model passes too.
 
-**Returns:** (`table|nil`, `string|nil`) `{mode}` with the normalized setting, or nil and an error.
+**Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
 
 **Example:**
 
 ```lua
-makima.session.set_default_thinking("medium")
+makima.session.set_default_thinking({ thinking = "medium" })
 ```
 
 ---
@@ -5374,26 +5440,26 @@ makima.session.set_default_thinking("medium")
 ### `makima.session.confirm_default_thinking()` {#makima-session-confirm_default_thinking}
 
 ```lua
-makima.session.confirm_default_thinking({mode})
+makima.session.confirm_default_thinking({settings})
 ```
 
 Waits for the default thinking recorded so far to be written and answers
-whether the files hold `mode`. Setting the main agent's thinking with
+whether the files hold `settings.thinking`. Setting the main agent's thinking with
 `Agent:set_model` records it as the default; this reports that save's
 outcome without recording again, so it cannot overwrite a newer choice
 another agent or process made since. It errors when that choice replaced
-`mode`, or when the write failed. Print saves nothing, so there it returns an error.
+that setting, or when the write failed. Print saves nothing, so there it returns an error.
 
 **Parameters:**
 
-- `{mode}` (`string`) The thinking setting that was just applied.
+- `{settings}` (`table`) Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
 
-**Returns:** (`table|nil`, `string|nil`) `{mode}` with the normalized setting, or nil and an error.
+**Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
 
 **Example:**
 
 ```lua
-local _, err = makima.session.confirm_default_thinking("medium")
+local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
 ```
 
 ---
@@ -7885,6 +7951,50 @@ shell, on terminals that support the title stack.
 makima.ui.set_window_title("makima: " .. session_name)
 -- Give the title back to the shell:
 makima.ui.set_window_title("")
+```
+
+---
+
+### `makima.ui.set_assistant_label()` {#makima-ui-set_assistant_label}
+
+```lua
+makima.ui.set_assistant_label({fn})
+```
+
+Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages.
+
+**Parameters:**
+
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+
+**Example:**
+
+```lua
+makima.ui.set_assistant_label(function(_, m)
+  return m.model.id
+end)
+```
+
+---
+
+### `makima.ui.set_thinking_label()` {#makima-ui-set_thinking_label}
+
+```lua
+makima.ui.set_thinking_label({fn})
+```
+
+Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins.
+
+**Parameters:**
+
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+
+**Example:**
+
+```lua
+makima.ui.set_thinking_label(function(_, m)
+  return m.model.id .. "[thinking]"
+end)
 ```
 
 

@@ -13,6 +13,7 @@ use ratatui::backend::TestBackend;
 use std::collections::HashSet;
 use std::time::Duration;
 use test_case::test_case;
+use unicode_width::UnicodeWidthStr;
 
 fn snap_line(text: &str) -> SnapshotLine {
     SnapshotLine {
@@ -1001,7 +1002,11 @@ fn stream_reset_clears_streaming_and_fails_tools() {
 }
 
 fn assistant_prefix_len() -> u16 {
-    assistant_style().prefix.len() as u16
+    assistant_style().prefix.width() as u16
+}
+
+fn collapsed_thinking_hint() -> String {
+    format!("{}...", thinking_style().prefix)
 }
 
 fn make_sel(area: Rect, anchor: (u32, u16), cursor: (u32, u16)) -> Selection {
@@ -2264,7 +2269,7 @@ fn hide_collapses_streaming_thinking() {
     let terminal = render(&mut panel, 80, 10);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "collapsed view should show hint; got: {text}"
     );
     assert!(
@@ -2330,7 +2335,7 @@ fn hide_keeps_cached_thinking_as_indicator() {
     let terminal = render(&mut panel, 80, 10);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "cached thinking should persist as an indicator, not hide; got: {text}"
     );
     assert!(
@@ -2386,7 +2391,7 @@ fn hide_cached_thinking_persists_as_indicator() {
     let terminal = render(&mut panel, 80, 12);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "cached thinking should persist as an indicator, not hide; got: {text}"
     );
     assert!(text.contains("(7 lines)"), "footer line count; got: {text}");
@@ -2461,7 +2466,7 @@ fn stream_reset_clears_thinking_expand_state() {
     let terminal = render(&mut panel, 80, 10);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "new stream after reset should collapse again; got: {text}"
     );
     assert!(
@@ -2548,7 +2553,7 @@ fn collapsed_tail_shows_last_rows_live_and_settled() {
         .streaming_thinking
         .set_buffer("first\n\nsecond\n\nthird\n\nfourth\n\nfifth");
     let live = buffer_text(&render(&mut panel, 80, 12));
-    assert!(live.contains("thinking> ..."), "{live}");
+    assert!(live.contains(&collapsed_thinking_hint()), "{live}");
     assert!(live.contains("fifth"), "{live}");
     assert!(!live.contains("first"), "{live}");
     panel.end_thinking_block();
@@ -3005,5 +3010,119 @@ fn theme_switch_repaints_highlighted_code() {
         dracula,
         code_span_styles(&panel, "t1"),
         "a theme switch must re-highlight, not splice old-palette lines back"
+    );
+}
+
+const WIDE_ASSISTANT_LABEL: &str = "モデル";
+const RELABELLED: &str = "next";
+const LABELLED_MODEL: &str = "m-ü";
+const LABELLED_TEXT: &str = "Hello world";
+const UNLABELLED_TEXT: &str = "summary";
+const LONG_THINKING: &str = "one\ntwo\nthree\nfour\nfive";
+
+fn labelled(role: DisplayRole, text: &str, generation: Option<u64>) -> DisplayMessage {
+    DisplayMessage {
+        label_origin: LabelOrigin::Generation(generation),
+        ..DisplayMessage::new(role, text.into())
+    }
+}
+
+fn line_text(panel: &MessagesPanel, row: u32) -> String {
+    let area = Rect::new(0, 0, 80, 24);
+    panel.extract_selection_text(&make_sel(area, (row, 0), (row, 79)), area)
+}
+
+/// Labels a policy returns replace the defaults once the host replies, a
+/// message of no turn keeps the default, and selection columns follow the
+/// label's display width. A new registration drops the cached answer.
+#[test]
+fn plugin_labels_render_and_select_by_display_width() {
+    use makima_agent::journal::{JournalChange, JournalCommit, SessionJournal};
+    use makima_agent::tools::ToolRegistry;
+    use makima_agent::{AgentMode, ModeDef, ModeId};
+    use makima_domain::ModelId;
+    use makima_lua::test_support::HANG_GUARD;
+    use makima_storage::session_state::{StateChange, StoredAgentConfig};
+
+    let host = makima_lua::PluginHost::new(crate::BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(
+        "labels",
+        &format!(
+            r#"makima.ui.set_assistant_label(function() return "{WIDE_ASSISTANT_LABEL}" end)
+            makima.ui.set_thinking_label(function(_, m) return m.model.id .. "[thinking]" end)"#
+        ),
+    )
+    .unwrap();
+    let agent = AgentId::generate();
+    let journal = SessionJournal::default();
+    journal
+        .commit(JournalCommit {
+            changes: vec![JournalChange {
+                agent: Some(agent),
+                generation: 1,
+                change: StateChange::Config(StoredAgentConfig {
+                    cwd: String::new(),
+                    model: ModelId::new("p", LABELLED_MODEL),
+                    thinking: None,
+                    fast: false,
+                    workflow: false,
+                    compaction: None,
+                    mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
+                    options: Default::default(),
+                }),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut labels = MessageLabels::new(host.event_handle());
+    labels.observe(&Arc::new(journal.snapshot()));
+    let mut panel = MessagesPanel::new(
+        UiConfig::default(),
+        host.event_handle(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, Some(1)));
+    panel.push(labelled(DisplayRole::Thinking, LONG_THINKING, Some(1)));
+    panel.push(labelled(DisplayRole::Assistant, UNLABELLED_TEXT, None));
+    let settle = |panel: &mut MessagesPanel, labels: &mut MessageLabels| {
+        let _ = panel.sync_labels(agent, labels);
+        labels.await_replies(HANG_GUARD);
+        assert!(labels.poll());
+        assert_eq!(panel.sync_labels(agent, labels), Dirty::YES);
+        render(panel, 80, 24);
+    };
+    render(&mut panel, 80, 24);
+    settle(&mut panel, &mut labels);
+
+    let heights = panel.segment_heights().to_vec();
+    let thinking_row = heights[0] + heights[1];
+    let summary_row = thinking_row + heights[2] + heights[3];
+    assert_eq!(
+        line_text(&panel, 0),
+        format!("{WIDE_ASSISTANT_LABEL}> {LABELLED_TEXT}")
+    );
+    assert!(
+        line_text(&panel, u32::from(thinking_row))
+            .starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
+    );
+    assert_eq!(
+        line_text(&panel, u32::from(summary_row)),
+        format!("{}{UNLABELLED_TEXT}", assistant_style().prefix)
+    );
+    let area = Rect::new(0, 0, 80, 24);
+    let world = (format!("{WIDE_ASSISTANT_LABEL}> ").width() + "Hello ".len()) as u16;
+    let sel = make_sel(area, (0, world), (0, world + 4));
+    assert_eq!(panel.extract_selection_text(&sel, area), "world");
+
+    host.load_source(
+        "relabel",
+        &format!(r#"makima.ui.set_assistant_label(function() return "{RELABELLED}" end)"#),
+    )
+    .unwrap();
+    labels.invalidate(MessageLabel::Assistant);
+    settle(&mut panel, &mut labels);
+    assert_eq!(
+        line_text(&panel, 0),
+        format!("{RELABELLED}> {LABELLED_TEXT}")
     );
 }

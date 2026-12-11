@@ -131,17 +131,17 @@ impl EventLoop<'_> {
 
     pub(super) fn sync_model_discovery(&mut self) {
         for runtime in &mut self.sessions {
-            let specs = if runtime.app.model_picker.is_open()
+            let models = if runtime.app.model_picker.is_open()
                 && let Some(target) = &runtime.app.model_picker_target
             {
                 target
                     .validate()
                     .ok()
-                    .and_then(|()| self.ctx.catalog.specs().load_full())
-                    .map(|specs| {
-                        specs
+                    .and_then(|()| self.ctx.catalog.models().load_full())
+                    .map(|models| {
+                        models
                             .iter()
-                            .filter(|spec| target.template.model_policy.allows(spec))
+                            .filter(|model| target.template.model_policy.allows(model))
                             .cloned()
                             .collect()
                     })
@@ -150,11 +150,13 @@ impl EventLoop<'_> {
                 runtime
                     .selected_live_agent()
                     .and_then(|target| {
-                        OrchestrationServices::available_models(&*self.orchestration, &target).ok()
+                        OrchestrationServices::available_models(&*self.orchestration, &target)
+                            .ok()
+                            .map(|models| models.into_iter().map(|model| model.id).collect())
                     })
                     .unwrap_or_default()
             };
-            runtime.app.project_model_discovery(specs);
+            runtime.app.project_model_discovery(models);
         }
     }
 

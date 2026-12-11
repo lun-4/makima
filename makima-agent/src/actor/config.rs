@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use makima_domain::ModelSelection;
+use makima_domain::ModelSelectionPatch;
 use makima_providers::{
-    Model, PreparedProvider, ProviderRegistry, RequestOptions, ThinkingConfig, ThinkingConfigExt,
+    Model, ModelSettings, PreparedProvider, ProviderRegistry, ThinkingConfig, ThinkingConfigExt,
 };
 
 use makima_storage::session_state::{StoredAgentConfig, StoredModeCeiling};
@@ -18,7 +18,7 @@ impl EffectiveAgentConfig {
         prepared: PreparedProvider,
         (mode, definition): (AgentMode, ModeDef),
     ) -> Result<Self, ActorError> {
-        if prepared.model.spec() != stored.model {
+        if prepared.model.id != stored.model {
             return Err(ActorError::InvalidConfig(
                 "prepared model does not match stored configuration".into(),
             ));
@@ -34,11 +34,10 @@ impl EffectiveAgentConfig {
                 "resolved mode definition does not match restored mode".into(),
             ));
         }
-        let options = RequestOptions {
+        let options = prepared.model.clamp(ModelSettings {
             thinking: stored.thinking.into(),
             fast: stored.fast,
-        }
-        .clamped(&prepared.model);
+        });
         Ok(Self::new(
             RunSettings {
                 provider: prepared.provider,
@@ -130,10 +129,10 @@ pub struct ConfigPatch {
 }
 
 impl ConfigPatch {
-    pub fn from_model_selection(selection: &ModelSelection) -> Self {
+    pub fn from_model_selection(selection: &ModelSelectionPatch) -> Self {
         Self {
-            thinking: selection.thinking,
-            fast: selection.fast,
+            thinking: selection.settings.thinking,
+            fast: selection.settings.fast,
             ..Default::default()
         }
     }
@@ -171,7 +170,7 @@ pub struct ConfigCommit {
 /// Re-prepares `model` against what discovery knows now. `None` when that
 /// changes nothing or fails, so an already-correct agent is left alone.
 pub async fn rediscovered_model(providers: &ProviderRegistry, model: &Model) -> Option<Model> {
-    let resolved = providers.model(&model.spec()).ok()?;
+    let resolved = providers.model(&model.id).ok()?;
     let refined = providers.prepare(resolved).await.ok()?.model;
     (!same_model(&refined, model)).then_some(refined)
 }
@@ -180,7 +179,7 @@ impl ConfigChange {
     pub(super) fn restores_pending_fast(&self, current: &EffectiveAgentConfig) -> bool {
         matches!(self, Self::Refresh { expected, replacement }
             if Arc::ptr_eq(&expected.provider, &current.provider)
-                && expected.model.spec() == current.model.spec()
+                && expected.model.id == current.model.id
                 && replacement.model.supports_fast())
     }
 
@@ -195,7 +194,7 @@ impl ConfigChange {
                 replacement,
             } => {
                 Arc::ptr_eq(&expected.provider, &current.provider)
-                    && expected.model.spec() == current.model.spec()
+                    && expected.model.id == current.model.id
                     && !replacement.model.fast_pending()
             }
             _ => false,
@@ -276,7 +275,7 @@ impl ConfigChange {
                 replacement,
             } => {
                 if !Arc::ptr_eq(&expected.provider, &current.provider)
-                    || expected.model.spec() != current.model.spec()
+                    || expected.model.id != current.model.id
                 {
                     return Ok(config);
                 }
@@ -309,11 +308,10 @@ impl ConfigChange {
         {
             return Err(crate::session::options::SessionOptionError::ThinkingUnsupported.into());
         }
-        let options = RequestOptions {
+        let options = config.model.clamp(ModelSettings {
             thinking: patch.thinking.unwrap_or(config.thinking),
             fast: patch.fast.unwrap_or(config.fast),
-        }
-        .clamped(&config.model);
+        });
         config.settings.thinking = options.thinking;
         config.settings.fast = options.fast;
         if let Some(workflow) = patch.workflow {
@@ -328,7 +326,6 @@ impl ConfigChange {
 
 fn same_model(left: &Model, right: &Model) -> bool {
     left.id == right.id
-        && left.provider == right.provider
         && left.tier == right.tier
         && left.tool_examples == right.tool_examples
         && left.thinking_support == right.thinking_support

@@ -159,7 +159,8 @@ fn list(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
 ///
 /// @param ctx LuaCtx Active agent context or trusted pinned parent.
 /// @param opts table Optional creation fields:
-///   model (string|table): a spec or `{spec, thinking, fast}` selection, validated
+///   model (table|string): a `{provider, id, thinking, fast}` selection (any model or
+///     reported selection passes, its other keys ignored) or `"provider/model-id"` text, validated
 ///     like `Agent:set_model`; omitted fields inherit, thinking is capped at the
 ///     parent's level, and `Agent:config(ctx).model` results can be passed as is.
 ///   system (string|table): custom text appended after the admitted mode's prompt contribution; defaults to empty and does not inherit the parent's full system prompt.
@@ -185,7 +186,7 @@ fn list(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
 ///     parent once per settled turn. A wait in the parent's own turn returns
 ///     the result directly and withdraws the queued notification.
 ///   inherit_provider (boolean): defaults to false; reuse the caller's provider
-///     and model, ignoring model.spec, when true.
+///     and model, ignoring model.provider and model.id, when true.
 ///   compaction (string): `makima.compaction` strategy name; must be registered.
 ///     Defaults to the parent's choice (admitted for a turn ctx, committed otherwise).
 ///   temporary (boolean): defaults to false; forced on for children of a temporary agent.
@@ -197,7 +198,7 @@ fn list(lua: &Lua, ctx: UserDataRef<LuaCtx>) -> mlua::Result<Pair<Table>> {
 ///   Any other option key is an error.
 /// @return (Agent?, string?) Nonowning child handle. Garbage collection does not close it.
 #[lua_fn]
-async fn spawn(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> mlua::Result<Pair<LuaAgent>> {
+async fn spawn(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: LuaValue) -> mlua::Result<Pair<LuaAgent>> {
     compaction_guard(&ctx, None)?;
     let (_, parent) = try_pair!(context_graph(&lua, &ctx));
     try_pair!(scope(&lua, &ctx, parent));

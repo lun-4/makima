@@ -23,7 +23,7 @@ use makima_domain::Timeouts;
 use makima_lua::orchestration::ModelCatalog;
 use makima_lua::{EventHandle, HintReader, KeymapReader, StatusContentReader};
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Model, PreparedProvider, ProviderRegistry};
+use makima_providers::{Model, ModelId, PreparedProvider, ProviderRegistry};
 use makima_storage::StateDir;
 
 use crate::AppSession;
@@ -121,7 +121,7 @@ impl SpawnCtx {
     pub(super) fn on_saved_defaults(
         &self,
         seed: ResetSeed,
-        spec: &str,
+        current: &ModelId,
         provider: Option<&PreparedProvider>,
     ) -> ResetSeed {
         let startup = self.model_slot.load();
@@ -135,7 +135,7 @@ impl SpawnCtx {
         let prepared = candidates
             .into_iter()
             .flatten()
-            .find(|(model, _)| model.spec() == spec)
+            .find(|(model, _)| model.id == *current)
             .map(|(model, provider)| PreparedProvider { model, provider });
         let thinking = session_defaults::saved_prefs(&self.storage)
             .default_thinking
@@ -194,15 +194,14 @@ impl SpawnCtx {
         let track_slot = Arc::clone(&model_slot);
         let prepare = Box::new(move |model: Model| -> BoxFuture<'static, _> {
             Box::pin(async move {
-                let spec = model.spec();
-                let prepared = if let Some(prepared) = supplied.filter(|p| p.model.spec() == spec) {
+                let prepared = if let Some(prepared) = supplied.filter(|p| p.model.id == model.id) {
                     prepared
-                } else if fallback.model.spec() == spec {
+                } else if fallback.model.id == model.id {
                     fallback
                 } else if let Some(provider) = pending {
                     PreparedProvider { model, provider }
                 } else {
-                    prepare_provider(Arc::from(spec)).await.map_err(|error| {
+                    prepare_provider(model.id).await.map_err(|error| {
                         makima_providers::AgentError::Config {
                             message: error.to_string(),
                         }
@@ -234,7 +233,7 @@ impl SpawnCtx {
         options.reopened = self.opened_sessions.contains(session_id);
         // A new tab can be seeded from its focused tab rather than the startup model.
         let model = if !session.checkpoint_required() {
-            supplied_model.inspect(|model| session.model = model.spec())
+            supplied_model.inspect(|model| session.model = model.id.clone())
         } else {
             None
         }
@@ -311,7 +310,7 @@ impl SpawnCtx {
             &self.config,
             prepared.stored().expect("persistent session seed").clone(),
             self.storage.clone(),
-            self.catalog.specs(),
+            self.catalog.models(),
             self.mcp_handle
                 .as_ref()
                 .map(McpHandle::reader)

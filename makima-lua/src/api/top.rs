@@ -4,18 +4,21 @@
 //! `makima.set_notify_handler`).
 
 use makima_domain::LockExt;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
-use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::timer::require_trusted_authority;
 use crate::api::util::command::{UiAction, ui_send};
+use crate::api::util::lua_serde::{LuaJson, from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{DeferQueue, DeferredCallback};
 
@@ -29,6 +32,18 @@ const WARN_LEVEL: &str = "warn";
 /// unloaded, instead of leaving everyone calling into a dead env.
 #[derive(Default)]
 pub(crate) struct NotifyHandler(pub(crate) Mutex<Option<(Arc<str>, RegistryKey)>>);
+
+/// `makima.notify` options: `title` labels the notice, the rest reaches the
+/// handler untouched.
+#[derive(Serialize, Deserialize)]
+struct NotifyOpts {
+    title: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, LuaJson>,
+}
+
+from_lua_serde!(NotifyOpts);
+into_lua_serde!(NotifyOpts);
 
 /// Run {callback} after {ms} milliseconds, on the Lua thread and outside
 /// any task scope. The timer does not hang off the caller's cancel token
@@ -139,14 +154,10 @@ fn notify(
     #[ctx] plugin: Arc<str>,
     msg: String,
     level: Option<String>,
-    opts: Option<Table>,
+    opts: Option<NotifyOpts>,
 ) -> LuaResult<()> {
     crate::runtime::validate_plugin_effect(lua).map_err(mlua::Error::runtime)?;
-    let title = match &opts {
-        Some(t) => t.get::<Option<String>>("title")?,
-        None => None,
-    };
-    deliver_notice(lua, tx.as_ref(), &plugin, msg, level, title, opts)
+    deliver_notice(lua, tx.as_ref(), &plugin, msg, level, opts)
 }
 
 /// A host notice, delivered like `makima.notify` from the host itself.
@@ -162,7 +173,6 @@ pub(crate) fn warn_host(lua: &Lua, msg: String) {
         msg,
         Some(WARN_LEVEL.into()),
         None,
-        None,
     ) {
         tracing::warn!(%error, "host notice failed");
     }
@@ -174,9 +184,9 @@ fn deliver_notice(
     plugin: &str,
     msg: String,
     level: Option<String>,
-    title: Option<String>,
-    opts: Option<Table>,
+    opts: Option<NotifyOpts>,
 ) -> LuaResult<()> {
+    let title = opts.as_ref().and_then(|opts| opts.title.clone());
     let handler_fn = lua.app_data_ref::<NotifyHandler>().and_then(|slot| {
         let guard = locked(&slot);
         let (plugin, key) = guard.as_ref()?;
@@ -289,6 +299,8 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+
+    use mlua::Table;
 
     use super::*;
 

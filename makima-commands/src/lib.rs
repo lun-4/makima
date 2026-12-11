@@ -36,8 +36,8 @@ pub use spec::{
     BUILTIN_COMMANDS, BuiltinDefinition, BuiltinId, BuiltinOperation, COMPACT_COMMAND_NAME,
     CommandDocs, CommandFuture, CommandId, CommandSpec, CompletionKey, CompletionSessionId,
     HostContextRequest, HostContextResponse, InvocationTargetId, MAX_COMMAND_DEPTH,
-    MODEL_COMMAND_NAME, ModelSelection, ProducerId, Registration, StaticArgumentCompletion,
-    TargetCapabilities, TargetCapability, parse_model_selection,
+    MODEL_COMMAND_NAME, ModelName, ModelQuery, ModelSelectionPatch, ProducerId, Registration,
+    StaticArgumentCompletion, TargetCapabilities, TargetCapability, parse_model_selection,
 };
 
 #[cfg(test)]

@@ -22,8 +22,8 @@ use makima_agent::{
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, ProviderUsage,
-    RequestDelivery, RequestOptions, StreamResponse,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    ProviderUsage, RequestDelivery, StreamResponse,
 };
 use tracing::{info, warn};
 
@@ -91,7 +91,7 @@ impl Provider for TrackedProvider {
         system: &'a str,
         tools: &'a serde_json::Value,
         event_tx: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -200,10 +200,10 @@ impl ProviderSlot {
 
     pub(crate) fn track_preparation(self: &Arc<Self>, prepare: ModelPreparer) -> ModelPreparer {
         let slot = Arc::clone(self);
-        Arc::new(move |spec| {
+        Arc::new(move |model| {
             let prepare = Arc::clone(&prepare);
             let slot = Arc::clone(&slot);
-            Box::pin(async move { Ok(slot.track_model(prepare(spec).await?)) })
+            Box::pin(async move { Ok(slot.track_model(prepare(model).await?)) })
         })
     }
 
@@ -397,7 +397,7 @@ mod tests {
 
     use makima_providers::provider::BoxFuture;
     use makima_providers::{
-        AgentError, Invocation, ProviderEvent, RequestDelivery, RequestOptions, StreamResponse,
+        AgentError, Invocation, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
     };
 
     use super::{
@@ -422,7 +422,7 @@ mod tests {
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<ProviderEvent>,
-            _opts: RequestOptions,
+            _opts: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,

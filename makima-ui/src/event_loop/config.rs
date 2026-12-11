@@ -22,6 +22,7 @@ use makima_lua::orchestration::{
     AgentOrchestration, ConfigMutationReserver, DURABLE_CONFIG_UNAVAILABLE, OrchestrationServices,
     PinnedCommandTarget,
 };
+use makima_providers::{ModelId, ModelSelectionPatch};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 
@@ -81,9 +82,9 @@ pub(super) fn dispatch_mode_commit(
 pub(super) enum SessionOpKind {
     /// `/model` from a keybinding or command: apply the adopted model.
     ModelChanged {
-        spec: String,
+        model: ModelId,
     },
-    /// OAuth refresh rebuilt the focused model's provider without changing its spec.
+    /// OAuth refresh rebuilt the focused model's provider without changing its model.
     ProviderRefreshed,
     /// `/yolo`, `/fast`, `/workflow`: apply the toggle the coordinator took.
     OptionToggled {
@@ -225,7 +226,7 @@ pub(super) fn reserve_config_change(
 
 pub(super) async fn commit_model_selection(
     ticket: ConfigChangeTicket<'_>,
-    selection: &makima_commands::ModelSelection,
+    selection: &ModelSelectionPatch,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
 ) -> Result<ConfigCommit, ConfigChangeError> {
@@ -318,8 +319,8 @@ impl EventLoop<'_> {
             return;
         };
         match kind {
-            SessionOpKind::ModelChanged { spec } => match result {
-                Ok(()) => self.sessions[idx].app.record_recent_model(&spec),
+            SessionOpKind::ModelChanged { model } => match result {
+                Ok(()) => self.sessions[idx].app.record_recent_model(&model),
                 Err(error) => self.sessions[idx].app.flash(error),
             },
             SessionOpKind::ProviderRefreshed => {
@@ -553,14 +554,14 @@ impl EventLoop<'_> {
         &mut self,
         idx: usize,
         target: Option<PinnedCommandTarget>,
-        selection: makima_commands::ModelSelection,
+        selection: ModelSelectionPatch,
         reply: Option<CommandReply>,
     ) {
         let (_, root) = self.sessions[idx].handles.manager_and_root();
-        let root_spec = target
+        let root_model = target
             .as_ref()
             .filter(|target| target.target.id() == root)
-            .and_then(|_| selection.spec.clone());
+            .and_then(|_| selection.model_id());
         let target_policy = target
             .as_ref()
             .map(|target| Arc::clone(&target.template.model_policy));
@@ -591,14 +592,12 @@ impl EventLoop<'_> {
             }
             .map_err(|error| error.to_string());
             if result.is_ok()
-                && let Some(spec) = root_spec
+                && let Some(model) = root_model
             {
                 let _ = internal_tx.send(InternalEvent::SessionOp {
                     session,
                     runtime: runtime.clone(),
-                    kind: SessionOpKind::ModelChanged {
-                        spec: spec.to_string(),
-                    },
+                    kind: SessionOpKind::ModelChanged { model },
                     result: Ok(()),
                 });
             }

@@ -1,4 +1,6 @@
-pub use makima_domain::ModelSelection;
+pub use makima_domain::ModelSelectionPatch;
+use makima_domain::{ModelId, ModelIdError, ModelSelectionError, ModelSettingsPatch};
+use serde::Serialize;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -120,9 +122,9 @@ pub enum BuiltinOperation {
     FocusQueue,
     OpenModelPicker,
     SetModel {
-        spec: Arc<str>,
+        model: ModelId,
     },
-    SelectModel(ModelSelection),
+    SelectModel(ModelSelectionPatch),
     OpenThemePicker,
     SetTheme {
         name: Arc<str>,
@@ -145,9 +147,53 @@ pub enum BuiltinOperation {
     Trust,
 }
 
-pub fn parse_model_selection(arguments: &str) -> Result<ModelSelection, crate::CommandError> {
+/// The model `/model` text names: an exact model, or text to match against
+/// the models the host knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ModelName {
+    Id(ModelId),
+    Query { query: Arc<str> },
+}
+
+impl ModelName {
+    /// Text with a `/` names an exact model; anything else is a query.
+    pub fn parse(text: &str) -> Result<Self, ModelIdError> {
+        if text.contains('/') {
+            ModelId::parse(text).map(Self::Id)
+        } else if text.is_empty() {
+            Err(ModelIdError::InvalidFormat)
+        } else {
+            Ok(Self::Query {
+                query: Arc::from(text),
+            })
+        }
+    }
+}
+
+/// A parsed `/model` argument: the model it names, if any, and the settings
+/// it overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ModelQuery {
+    #[serde(flatten)]
+    pub model: Option<ModelName>,
+    #[serde(flatten)]
+    pub settings: ModelSettingsPatch,
+}
+
+impl ModelQuery {
+    fn set_model(&mut self, text: &str) -> Result<(), ModelSelectionError> {
+        if self.model.is_some() {
+            return Err(ModelSelectionError::MultipleModels);
+        }
+        self.model = Some(ModelName::parse(text)?);
+        Ok(())
+    }
+}
+
+pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::CommandError> {
     let invalid = |message: String| crate::CommandError::Producer(Arc::from(message));
-    let mut selection = ModelSelection::default();
+    let mut selection = ModelQuery::default();
     // Quotes and escapes make a token literal; option values may still be quoted.
     let tokens = crate::lex_strict(arguments).map_err(|error| invalid(error.to_string()))?;
     let mut tokens = tokens.into_iter();
@@ -187,7 +233,7 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelSelection, crate::C
         let raw = &arguments[token.range.start..end];
         if raw.starts_with(['\'', '"', '\\']) {
             selection
-                .set_spec(token.value)
+                .set_model(&token.value)
                 .map_err(|error| invalid(error.to_string()))?;
         } else if let Some(open) = raw.find('{') {
             if !raw.ends_with('}') || raw[..open].contains('}') {
@@ -202,7 +248,7 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelSelection, crate::C
                 return Err(invalid(MALFORMED_MODEL_OPTIONS.into()));
             }
             selection
-                .set_spec(spec)
+                .set_model(spec)
                 .map_err(|error| invalid(error.to_string()))?;
             for option in options.split(',') {
                 let tokens =
@@ -214,6 +260,7 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelSelection, crate::C
                     return Err(invalid(MODEL_OPTION_KEY_VALUE.into()));
                 };
                 selection
+                    .settings
                     .set_option(key, value)
                     .map_err(|error| invalid(error.to_string()))?;
             }
@@ -221,11 +268,12 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelSelection, crate::C
             return Err(invalid(MALFORMED_MODEL_OPTIONS.into()));
         } else if let Some((key, value)) = token.value.split_once('=') {
             selection
+                .settings
                 .set_option(key, value)
                 .map_err(|error| invalid(error.to_string()))?;
         } else {
             selection
-                .set_spec(token.value)
+                .set_model(&token.value)
                 .map_err(|error| invalid(error.to_string()))?;
         }
     }
@@ -234,7 +282,7 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelSelection, crate::C
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostContextRequest {
-    ModelSpecs,
+    Models,
     ThemeNames,
     WorkingDirectory,
     FastModeSupported,
@@ -244,6 +292,7 @@ pub enum HostContextRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostContextResponse {
     Values(Arc<[Arc<str>]>),
+    Models(Arc<[ModelId]>),
     WorkingDirectory(PathBuf),
     FastModeSupported(bool),
     SessionId(Arc<str>),

@@ -159,7 +159,7 @@ fn build_stack(
         .provider_registry(Timeouts::from(&config.provider), tiers.clone())
         .context("build provider registry")?;
     let model_result =
-        setup::resolve_model(&providers, cli.model.as_deref(), &config.provider, storage);
+        setup::resolve_model(&providers, cli.model.as_ref(), &config.provider, storage);
     let (model, needs_login) = match (model_result, fallback_model) {
         (Ok(m), _) => (m, false),
         (Err(e), Some(last_model)) => {
@@ -171,15 +171,15 @@ fn build_stack(
                 .into_iter()
                 .find_map(|tier| {
                     providers
-                        .spec_for_tier_any(tier)
-                        .filter(|spec| config.provider.model_policy.allows(spec))
-                        .and_then(|spec| providers.model(&spec).ok())
+                        .id_for_tier_any(tier)
+                        .filter(|model| config.provider.model_policy.allows(model))
+                        .and_then(|model| providers.model(&model).ok())
                 })
                 .or_else(|| {
                     providers
-                        .offline_specs(&config.provider.model_policy)
+                        .offline_ids(&config.provider.model_policy)
                         .into_iter()
-                        .find_map(|spec| providers.model(&spec).ok())
+                        .find_map(|model| providers.model(&model).ok())
                 })
                 .ok_or(e)?;
             (placeholder, true)
@@ -388,7 +388,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);
     let mut sessions = StartupSessions::Open(Box::new(
-        resumed.unwrap_or_else(|| AppSession::new(&stack.model.spec(), &cwd_str)),
+        resumed.unwrap_or_else(|| AppSession::new(stack.model.id.clone(), &cwd_str)),
     ));
     let mut focused = 0;
     let mut warnings = startup_warnings;
@@ -510,6 +510,7 @@ mod tests {
     use color_eyre::eyre::eyre;
     use makima_config::RawConfig;
     use makima_config::locations::PROJECT_DIR;
+    use makima_providers::ModelId;
     use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -596,7 +597,7 @@ mod tests {
     fn stored_config(model: &str, cwd: &str) -> StoredAgentConfig {
         StoredAgentConfig {
             cwd: cwd.into(),
-            model: model.into(),
+            model: ModelId::parse(model).unwrap(),
             thinking: None,
             fast: false,
             workflow: false,
@@ -786,7 +787,10 @@ mod tests {
         if let Some(answer) = answer {
             decide(&saved, answer);
         }
-        let mut session = AppSession::new(HEADER_MODEL, &launch.to_string_lossy());
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &launch.to_string_lossy(),
+        );
         session
             .resolve_legacy_config(stored_config(FOLDED_MODEL, &saved.to_string_lossy()))
             .unwrap();

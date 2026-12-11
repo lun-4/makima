@@ -24,7 +24,7 @@ use makima_agent::{
     SubagentCancel, SubagentInfo, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
     TurnOutcome,
 };
-use makima_providers::{RequestOptions, TokenUsage, estimate_message_tokens};
+use makima_providers::{ModelSettings, TokenUsage, estimate_message_tokens};
 use mlua::Lua;
 use serde_json::Value as JsonValue;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +49,7 @@ pub(super) struct LuaActorState {
     /// `custom_system` is the whole system prompt, sent verbatim.
     pub(super) replace_system: bool,
     pub(super) tools: RequestTools,
-    pub(super) opts: RequestOptions,
+    pub(super) opts: ModelSettings,
     pub(super) mcp: Option<McpSession>,
     pub(super) chip_event_tx: EventSender,
     pub(super) ui_id: String,
@@ -78,7 +78,7 @@ pub(super) struct LuaActorState {
 pub(super) struct SessionBlueprint {
     pub(super) options: SessionOptions,
     pub(super) tools: SessionTools,
-    pub(super) opts: RequestOptions,
+    pub(super) opts: ModelSettings,
     pub(super) mcp: Option<McpSession>,
     pub(super) commit: Arc<Mutex<Option<JsonValue>>>,
     pub(super) frozen: Option<Arc<RequestInputs>>,
@@ -295,7 +295,8 @@ impl LuaActorState {
                         .get()
                         .expect("session parameters must be initialized before admission")
                         .model
-                        .spec(),
+                        .id
+                        .clone(),
                 ),
                 opts: Some(self.opts),
                 cancel: Some(self.cancel.clone()),

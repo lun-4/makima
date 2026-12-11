@@ -30,8 +30,8 @@ use makima_lua::{
     test_support::run_command,
 };
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, Role, StreamResponse, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    RequestDelivery, Role, StreamResponse, TokenUsage,
     provider::{BoxFuture, Provider},
 };
 use makima_storage::paths::canonicalize_clean;
@@ -161,7 +161,7 @@ makima.agent.spawn = function(ctx, opts)
     return real_spawn(ctx, opts)
 end
 makima.agent.resolve_model = function()
-    return { spec = "anthropic/claude-sonnet-4-20250514" }
+    return { provider = "anthropic", id = "claude-sonnet-4-20250514" }
 end
 makima.agent.system_prompt = function() return "alignment system" end
 makima.agent.tools = function()
@@ -228,7 +228,7 @@ impl Provider for GatedProvider {
         system: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -238,7 +238,7 @@ impl Provider for GatedProvider {
             self.requests
                 .send(Request {
                     system: system.into(),
-                    model: model.spec(),
+                    model: model.id.to_string(),
                     messages: messages.to_vec(),
                     reply,
                 })
@@ -738,7 +738,7 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                     model: Some(PreparedProvider {
                         provider: Arc::clone(&fixture.context.provider),
-                        model: Model::from_spec(UPDATED_MODEL).unwrap(),
+                        model: Model::from_id(support::model_id(UPDATED_MODEL)),
                     }),
                     ..Default::default()
                 }))),
@@ -783,12 +783,12 @@ fn lua_local_cancel_releases_task_wait_and_preserves_child_config_and_input() {
             cancelled.outcome
         );
         assert_eq!(
-            actor.effective_config().unwrap().model.spec(),
+            actor.effective_config().unwrap().model.id.to_string(),
             UPDATED_MODEL
         );
         assert_eq!(
-            child_actor.effective_config().unwrap().model.spec(),
-            support::default_model().spec()
+            child_actor.effective_config().unwrap().model.id.to_string(),
+            support::default_model().id.to_string()
         );
         let drained = bounded(graph_quiescence_barrier(&[child_actor, actor]))
             .await
@@ -836,7 +836,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                     model: Some(PreparedProvider {
                         provider: Arc::clone(&fixture.context.provider),
-                        model: Model::from_spec(UPDATED_MODEL).unwrap(),
+                        model: Model::from_id(support::model_id(UPDATED_MODEL)),
                     }),
                     ..Default::default()
                 }))),
@@ -850,7 +850,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
             )
             .unwrap();
         assert_ne!(after.turn_id(), before.turn_id());
-        assert_eq!(first_request.model, support::default_model().spec());
+        assert_eq!(first_request.model, support::default_model().id.to_string());
         assert!(!first_request.contains(EXACT));
         assert!(!first_request.contains(BEFORE_CHANGE));
         assert!(!first_request.contains(AFTER_CHANGE));
@@ -866,7 +866,7 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
                 if prompt == AFTER_CHANGE {
                     UPDATED_MODEL.to_owned()
                 } else {
-                    support::default_model().spec()
+                    support::default_model().id.to_string()
                 }
             );
             if prompt != AFTER_CHANGE {
@@ -885,17 +885,12 @@ fn lua_submission_preserves_exact_and_configuration_boundaries() {
             ));
         }
         assert_eq!(
-            actor.effective_config().unwrap().model.spec(),
+            actor.effective_config().unwrap().model.id.to_string(),
             UPDATED_MODEL
         );
         assert_eq!(
-            root.actor()
-                .unwrap()
-                .effective_config()
-                .unwrap()
-                .model
-                .spec(),
-            support::default_model().spec()
+            root.actor().unwrap().effective_config().unwrap().model.id,
+            support::default_model().id
         );
         let drained = bounded(graph_quiescence_barrier(&[actor])).await.unwrap();
         assert!(drained.iter().all(|probe| probe.is_quiescent()));

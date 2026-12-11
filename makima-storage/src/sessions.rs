@@ -27,36 +27,42 @@ use crate::offload_cleanup::Root;
 use crate::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use crate::session_state::{
     ParentLink, SessionStateView, StateChange, StateFoldError, StoredAgentConfig,
-    StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredModeSnapshot,
+    StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredModeSnapshot, StoredOptions,
     StoredStateRecord, StoredTurnResult,
 };
-use makima_domain::StoredTokenUsage;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use makima_domain::{Post, StoredThinking};
+use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 
 use crate::{
     StateDir, StorageError, atomic_destination, atomic_write, now_epoch, session_lock,
     sync_directory,
 };
 
-const LOG_FORMAT_VERSION: u32 = 3;
+const LOG_FORMAT_VERSION: u32 = 4;
 const LEGACY_LOG_FORMAT_VERSION: u32 = 2;
+/// Names models by `provider/model-id` text; see [`legacy_models`].
+const SPEC_LOG_FORMAT_VERSION: u32 = 3;
+const READABLE_LOG_FORMAT_VERSIONS: [u32; 3] = [
+    LEGACY_LOG_FORMAT_VERSION,
+    SPEC_LOG_FORMAT_VERSION,
+    LOG_FORMAT_VERSION,
+];
 const LEGACY_CHILD_UNRESTORABLE: &str = "legacy child has no stored spawn specification";
 const LEGACY_PLAN_SLOT: &str = "makima.plan";
 pub const SESSIONS_DIR: &str = "sessions";
 const CWD_INDEX_FILE: &str = "cwd_latest.json";
 const SCAN_CACHE_FILE: &str = "scan_cache.json";
-const SCAN_CACHE_VERSION: u32 = 4;
+const SCAN_CACHE_VERSION: u32 = 5;
 #[cfg(test)]
 const TAIL_BUF: u64 = 4096;
 pub const DEFAULT_TITLE: &str = "New session";
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
-/// Original v2 logs retained during one-time migration.
+/// Original v2 and v3 logs retained during one-time migration.
 const ARCHIVE_DIR: &str = "archive";
 /// Full tool output saved instead of being cut, as `offload/<id>/`. It goes
 /// with the session, so references to it in the history stay valid.
@@ -236,7 +242,7 @@ pub struct Session<M, U, T> {
     pub title: String,
     title_set: bool,
     pub cwd: String,
-    pub model: String,
+    pub model: ModelId,
     messages: Arc<Vec<M>>,
     message_ids: Vec<MakimaId>,
     context_events: Vec<serde_json::Value>,
@@ -254,7 +260,7 @@ pub struct Session<M, U, T> {
     legacy_config: Option<LegacyConfig>,
     parent: Option<ParentLink>,
     features: BTreeSet<String>,
-    usage_by_model: HashMap<String, StoredTokenUsage>,
+    usage_by_model: HashMap<ModelId, StoredTokenUsage>,
     pub meta: SessionMeta,
     pub created_at: u64,
     pub updated_at: u64,
@@ -347,7 +353,7 @@ pub enum SessionRecord<M, U, T> {
     Header {
         v: u32,
         id: MakimaId,
-        model: String,
+        model: ModelId,
         cwd: String,
         created_at: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,7 +418,8 @@ pub enum SessionRecord<M, U, T> {
     #[serde(rename = "usage")]
     Usage {
         token_usage: U,
-        usage_by_model: HashMap<String, StoredTokenUsage>,
+        #[serde(with = "usage_entries")]
+        usage_by_model: HashMap<ModelId, StoredTokenUsage>,
     },
     #[serde(rename = "meta")]
     Meta {
@@ -429,8 +436,12 @@ pub enum SessionRecord<M, U, T> {
         sequence_high_water: Option<u64>,
         #[serde(default, skip_serializing)]
         history_epochs: BTreeMap<AgentId, u64>,
-        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-        usage_by_model: HashMap<String, StoredTokenUsage>,
+        #[serde(
+            default,
+            skip_serializing_if = "HashMap::is_empty",
+            with = "usage_entries"
+        )]
+        usage_by_model: HashMap<ModelId, StoredTokenUsage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         legacy_config: Option<LegacyConfig>,
         #[serde(flatten)]
@@ -457,14 +468,15 @@ fn sync_dir_and_ancestors(path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Initializes a new log or migrates v2. Existing v3 logs are never changed here.
+/// Initializes a new log or migrates an older one. Current logs are never
+/// changed here.
 pub fn initialize_session_log<M: Serialize, U: Serialize, T: Serialize>(
     directory: &Path,
     session: &Session<M, U, T>,
 ) -> Result<(), SessionError> {
     let path = jsonl_path(directory, session.id);
     match fs::metadata(&path) {
-        Ok(metadata) if metadata.len() > 0 => migrate_v2_before_append(directory, session),
+        Ok(metadata) if metadata.len() > 0 => migrate_before_append(directory, session),
         Ok(_) => initialize_empty_log(directory, session),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             initialize_empty_log(directory, session)
@@ -486,8 +498,9 @@ fn initialize_empty_log<M: Serialize, U: Serialize, T: Serialize>(
     Ok(())
 }
 
-/// Performs the only supported full rewrite, archiving an existing v2 log first.
-pub fn migrate_v2_before_append<M: Serialize, U: Serialize, T: Serialize>(
+/// Performs the only supported full rewrite, archiving an existing v2 or v3
+/// log first.
+pub fn migrate_before_append<M: Serialize, U: Serialize, T: Serialize>(
     directory: &Path,
     session: &Session<M, U, T>,
 ) -> Result<(), SessionError> {
@@ -501,13 +514,18 @@ pub fn migrate_v2_before_append<M: Serialize, U: Serialize, T: Serialize>(
         .split(|byte| *byte == b'\n')
         .next()
         .and_then(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .is_some_and(|header| header["v"] == LEGACY_LOG_FORMAT_VERSION);
-    if !legacy {
+        .and_then(|header| header["v"].as_u64())
+        .filter(|version| {
+            [LEGACY_LOG_FORMAT_VERSION, SPEC_LOG_FORMAT_VERSION]
+                .map(u64::from)
+                .contains(version)
+        });
+    let Some(legacy) = legacy else {
         return Ok(());
-    }
+    };
     let archive = directory.join(ARCHIVE_DIR).join(session.id.to_string());
     fs::create_dir_all(&archive).map_err(StorageError::from)?;
-    let archive_path = archive.join("v2.jsonl");
+    let archive_path = archive.join(format!("v{legacy}.jsonl"));
     match fs::read(&archive_path) {
         Ok(archived) if archived == existing => {}
         Ok(_) => {
@@ -1010,7 +1028,8 @@ where
     let mut line_count = 0usize;
 
     let mut id: Option<MakimaId> = None;
-    let mut model = String::new();
+    let mut model = None;
+    let mut legacy_resolver = None;
     let mut cwd = String::new();
     let mut created_at = 0u64;
     let mut messages: Vec<M> = Vec::new();
@@ -1050,7 +1069,7 @@ where
             && let Ok(header) = serde_json::from_slice::<HeaderCompatibility>(line)
             && header.t == "header"
         {
-            if !matches!(header.v, LEGACY_LOG_FORMAT_VERSION | LOG_FORMAT_VERSION) {
+            if !READABLE_LOG_FORMAT_VERSIONS.contains(&header.v) {
                 return Err(SessionError::VersionMismatch {
                     found: header.v,
                     expected: LOG_FORMAT_VERSION,
@@ -1100,6 +1119,13 @@ where
                 }
                 let unified = value.get("agent").is_some();
                 let mut value = decode_log_record(value);
+                if value["t"] == "header" {
+                    if value["v"].as_u64() < Some(LOG_FORMAT_VERSION.into()) {
+                        legacy_resolver = Some(legacy_models::upgrade_header(&mut value)?);
+                    }
+                } else if let Some(models) = &mut legacy_resolver {
+                    models.upgrade_record(&mut value)?;
+                }
                 if version == LEGACY_LOG_FORMAT_VERSION {
                     match value["t"].as_str() {
                         Some("sub_msg") => {
@@ -1164,7 +1190,7 @@ where
                     parent: h_parent,
                     features: h_features,
                 } => {
-                    if !matches!(v, LEGACY_LOG_FORMAT_VERSION | LOG_FORMAT_VERSION) {
+                    if !READABLE_LOG_FORMAT_VERSIONS.contains(&v) {
                         return Err(SessionError::VersionMismatch {
                             found: v,
                             expected: LOG_FORMAT_VERSION,
@@ -1179,7 +1205,7 @@ where
                     parent = h_parent;
                     features = h_features;
                     id = Some(h_id);
-                    model = h_model;
+                    model = Some(h_model);
                     cwd = h_cwd;
                     created_at = h_created;
                 }
@@ -1194,7 +1220,7 @@ where
                         agent_messages.entry(agent).or_default().push(d);
                         agent_message_ids.entry(agent).or_default().push(message_id);
                     } else {
-                        if version == LOG_FORMAT_VERSION {
+                        if version != LEGACY_LOG_FORMAT_VERSION {
                             let root = latest_agents(&agent_revisions)
                                 .values()
                                 .find(|agent| agent.parent.is_none())
@@ -1296,9 +1322,11 @@ where
         }
     }
 
-    let id = id.ok_or_else(|| SessionError::MissingHeader {
-        path: display_path.to_string(),
-    })?;
+    let (Some(id), Some(model)) = (id, model) else {
+        return Err(SessionError::MissingHeader {
+            path: display_path.to_string(),
+        });
+    };
 
     if version == LEGACY_LOG_FORMAT_VERSION {
         for queued in legacy_queue {
@@ -1744,9 +1772,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
         return None;
     }
     let header: JsonlHeader = serde_json::from_slice(line.trim_ascii_end()).ok()?;
-    if !matches!(header.v, LEGACY_LOG_FORMAT_VERSION | LOG_FORMAT_VERSION)
-        || !header.features.is_empty()
-    {
+    if !READABLE_LOG_FORMAT_VERSIONS.contains(&header.v) || !header.features.is_empty() {
         return None;
     }
 
@@ -1926,7 +1952,7 @@ impl<M, U, T> Session<M, U, T> {
         }))
     }
 
-    fn header_cache(&self) -> Result<(String, String), SessionError> {
+    fn header_cache(&self) -> Result<(ModelId, String), SessionError> {
         Ok(self.root_config()?.map_or_else(
             || (self.model.clone(), self.cwd.clone()),
             |config| (config.model, config.cwd),
@@ -2012,7 +2038,10 @@ impl<M, U, T> Session<M, U, T> {
             ));
             seq += 1;
             if let Some(child) = child
-                && let Some(model) = &child.model
+                && let Some(model) = child
+                    .model
+                    .as_deref()
+                    .and_then(|text| legacy_models::parse(text).ok())
             {
                 self.state.push(StoredStateRecord {
                     seq,
@@ -2020,12 +2049,12 @@ impl<M, U, T> Session<M, U, T> {
                     generation: 0,
                     change: StateChange::Config(StoredAgentConfig {
                         cwd: self.cwd.clone(),
-                        model: model.clone(),
+                        model,
                         thinking: child.thinking,
                         fast: child.fast,
                         workflow: false,
                         compaction: None,
-                        options: BTreeMap::new(),
+                        options: StoredOptions::default(),
                         mode: StoredModeSnapshot {
                             id: "build".into(),
                             label: "Build".into(),
@@ -2198,14 +2227,14 @@ where
     U: Serialize + DeserializeOwned + Default,
     T: Serialize + DeserializeOwned,
 {
-    pub fn new(model: &str, cwd: &str) -> Self {
+    pub fn new(model: ModelId, cwd: &str) -> Self {
         let now = now_epoch();
         Self {
             id: MakimaId::generate(),
             title: DEFAULT_TITLE.into(),
             title_set: false,
             cwd: cwd.into(),
-            model: model.into(),
+            model,
             messages: Arc::default(),
             message_ids: Vec::new(),
             context_events: Vec::new(),
@@ -2335,6 +2364,7 @@ where
             .legacy_config
             .clone()
             .unwrap_or_else(|| LegacyConfig::from_meta(&self.meta));
+        let mut values = legacy.session_options;
         self.resolve_legacy_config(StoredAgentConfig {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
@@ -2343,7 +2373,12 @@ where
             workflow: legacy.workflow,
             compaction: None,
             mode: snapshot,
-            options: legacy.session_options,
+            options: StoredOptions {
+                pending_fast_model: values
+                    .remove(legacy_models::PENDING_FAST_MODEL_OPTION)
+                    .and_then(|text| legacy_models::parse(&text).ok()),
+                values,
+            },
         })
     }
 
@@ -2817,13 +2852,13 @@ where
         self.posts = posts;
     }
 
-    pub fn usage_by_model(&self) -> &HashMap<String, StoredTokenUsage> {
+    pub fn usage_by_model(&self) -> &HashMap<ModelId, StoredTokenUsage> {
         &self.usage_by_model
     }
 
     /// For settling costs on load; every other write goes through
     /// [`Self::add_model_usage`].
-    pub fn usage_by_model_mut(&mut self) -> &mut HashMap<String, StoredTokenUsage> {
+    pub fn usage_by_model_mut(&mut self) -> &mut HashMap<ModelId, StoredTokenUsage> {
         self.touch();
         &mut self.usage_by_model
     }
@@ -2849,7 +2884,7 @@ where
         self.rewrite();
     }
 
-    pub fn set_model(&mut self, model: String) {
+    pub fn set_model(&mut self, model: ModelId) {
         if self.model == model {
             return;
         }
@@ -2857,8 +2892,8 @@ where
         self.rewrite();
     }
 
-    pub fn add_model_usage(&mut self, model: &str, usage: StoredTokenUsage) {
-        *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
+    pub fn add_model_usage(&mut self, model: &ModelId, usage: StoredTokenUsage) {
+        *self.usage_by_model.entry(model.clone()).or_default() += usage;
         self.touch();
     }
 
@@ -3098,5 +3133,49 @@ where
     }
 }
 
+/// Usage per model, written as a list because a [`ModelId`] is no map key.
+mod usage_entries {
+    use super::{HashMap, ModelId, StoredTokenUsage};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct EntryRef<'a> {
+        #[serde(flatten)]
+        model: &'a ModelId,
+        #[serde(flatten)]
+        usage: &'a StoredTokenUsage,
+    }
+
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(flatten)]
+        model: ModelId,
+        #[serde(flatten)]
+        usage: StoredTokenUsage,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        by_model: &HashMap<ModelId, StoredTokenUsage>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut entries: Vec<_> = by_model
+            .iter()
+            .map(|(model, usage)| EntryRef { model, usage })
+            .collect();
+        entries.sort_by(|left, right| left.model.cmp(right.model));
+        entries.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HashMap<ModelId, StoredTokenUsage>, D::Error> {
+        Ok(Vec::<Entry>::deserialize(deserializer)?
+            .into_iter()
+            .map(|entry| (entry.model, entry.usage))
+            .collect())
+    }
+}
+
+mod legacy_models;
 #[cfg(test)]
 mod tests;

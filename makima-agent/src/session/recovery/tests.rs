@@ -3,6 +3,7 @@ use crate::{
     AgentLimits, AgentManagerHandle,
     journal::{JournalChange, JournalCommit},
 };
+use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
 use makima_storage::{
     StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
@@ -31,7 +32,7 @@ fn stored_config(model: &str) -> StoredAgentConfig {
         &crate::EffectiveAgentConfig::new(
             crate::RunSettings {
                 provider: makima_providers::provider::unconfigured(),
-                model: Model::from_spec(model).unwrap(),
+                model: Model::from_id(ModelId::parse(model).unwrap()),
                 thinking: Default::default(),
                 fast: false,
                 workflow: false,
@@ -74,7 +75,7 @@ fn open_session_selects_authoritative_model(
 ) {
     let tmp = TempDir::new().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let startup = Model::from_spec(STARTUP_MODEL).unwrap();
+    let startup = Model::from_id(ModelId::parse(STARTUP_MODEL).unwrap());
     let providers = makima_providers::test_util::offline_ids(&["test", "startup"]);
     let excluded = if excluded {
         vec![recorded.to_owned()]
@@ -82,7 +83,7 @@ fn open_session_selects_authoritative_model(
         Vec::new()
     };
     let policy = ModelPolicy::new(&[], &excluded).unwrap();
-    let mut session = StoredSession::new(STARTUP_MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(STARTUP_MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session
@@ -104,7 +105,7 @@ fn open_session_selects_authoritative_model(
         )
     };
     let opening = open().unwrap();
-    assert_eq!(opening.model.spec(), expected);
+    assert_eq!(opening.model.id.to_string(), expected);
     assert_eq!(opening.warning.is_some(), warning.is_some());
     if let Some(warning) = warning {
         assert!(opening.warning.as_deref().unwrap().contains(warning));
@@ -121,7 +122,7 @@ fn open_session_selects_authoritative_model(
 #[test_case(false; "exact_candidate_preserves_history_coordinates")]
 #[test_case(true; "mismatched_candidate_is_rejected")]
 fn exact_candidate_does_not_sanitize_or_remint(mismatch: bool) {
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session.push_message(Message::user(DRAFT.into()));
@@ -157,7 +158,7 @@ fn exact_candidate_does_not_sanitize_or_remint(mismatch: bool) {
 
 #[test]
 fn sanitization_repairs_missing_results_once() {
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session.push_message(Message {
@@ -227,7 +228,7 @@ fn disabled_continuation_preserves_split_results(partial: bool) {
     const SECOND_CALL: &str = "second";
     const MISSING_CALL: &str = "missing";
 
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     session.bind_root_id(AgentId::generate()).unwrap();
     let mut calls = vec![FIRST_CALL, SECOND_CALL];
     if partial {
@@ -269,7 +270,7 @@ fn disabled_continuation_preserves_split_results(partial: bool) {
 #[test]
 fn interrupted_admission_keeps_policy_generation_after_history_sanitization() {
     const GENERATION: u64 = 37;
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     let turn = TurnId::generate();
     session.bind_root_id(root).unwrap();
@@ -315,7 +316,7 @@ fn legacy_plan_config_uses_the_migrated_slot_path() {
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let path = directory.path().join(CHILD_KEY);
     std::fs::write(&path, DRAFT).unwrap();
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session.meta.mode = Some(makima_storage::sessions::StoredMode::Plan);
@@ -367,7 +368,7 @@ fn legacy_mode_resolution_is_once_and_preserves_existing_config(removed: bool) {
     let directory = TempDir::new().unwrap();
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let registry = ModeRegistry::builtin();
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     session.meta.fast = true;
     session.meta.workflow = true;
     session.meta.thinking = Some(makima_domain::StoredThinking::Off);
@@ -388,10 +389,10 @@ fn legacy_mode_resolution_is_once_and_preserves_existing_config(removed: bool) {
         .config
         .as_ref()
         .unwrap();
-    assert_eq!(config.model, MODEL);
+    assert_eq!(config.model, ModelId::parse(MODEL).unwrap());
     assert_eq!(config.cwd, CWD);
     assert!(config.fast && config.workflow);
-    assert_eq!(config.options[LEGACY_OPTION], DRAFT);
+    assert_eq!(config.options.values[LEGACY_OPTION], DRAFT);
     if removed {
         assert!(config.mode.tools.as_ref().unwrap().is_empty());
         assert!(modes::is_read_only_fallback(
@@ -416,7 +417,7 @@ fn legacy_mode_resolution_is_once_and_preserves_existing_config(removed: bool) {
 }
 
 fn fixture() -> (StoredSession, AgentId, AgentId, TurnId, TurnId) {
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     let child = AgentId::generate();
     session.bind_root_id(root).unwrap();
@@ -726,7 +727,7 @@ fn disabled_continuation_durably_discards_queued_compacts(continue_turns: bool) 
 fn recovery_rejects_a_writer_for_another_session() {
     smol::block_on(async {
         let directory = TempDir::new().unwrap();
-        let writer_session = StoredSession::new(MODEL, CWD);
+        let writer_session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let writer = SessionWriter::open_session(directory.path(), &writer_session).unwrap();
         let (session, _, _, _, _) = fixture();
         let result = writer
@@ -748,7 +749,7 @@ fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
     smol::block_on(async {
         const KEY: &str = "staged-recovery-test";
         let directory = TempDir::new().unwrap();
-        let session = StoredSession::new(MODEL, CWD);
+        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let previous = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.attach_journal(&previous);

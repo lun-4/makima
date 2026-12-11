@@ -1,5 +1,6 @@
 pub(crate) mod send;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
@@ -12,18 +13,21 @@ use isahc::net::dns::ResolveMap;
 use isahc::{AsyncBody, HttpClient, Request, Response};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::APP_NAME;
-use mlua::{FromLua, Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 use smol::{Timer, unblock};
 use url::Url;
 
 use crate::api::net::send::{send__doc, send__register};
-use crate::api::util::convert::bytes_arg;
+use crate::api::util::lua_serde::{LuaBytes, from_lua, into_lua_serde, stringish_map};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
+const DEFAULT_METHOD: &str = "GET";
+const OPTIONS_ERR_PREFIX: &str = "net.request options";
 const MAX_RETRIES: u32 = 3;
 const MAX_REDIRECTS: u32 = 10;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -204,21 +208,35 @@ struct RequestParams {
     pin: Option<DnsPin>,
 }
 
-struct ResponseData {
-    body: Vec<u8>,
+/// `net.request` options.
+#[derive(Default, Deserialize)]
+struct HttpRequest {
+    method: Option<String>,
+    #[serde(default, deserialize_with = "stringish_map")]
+    headers: HashMap<String, String>,
+    body: Option<LuaBytes>,
+    timeout: Option<u64>,
+    max_bytes: Option<usize>,
+    retry: Option<u32>,
+}
+
+impl HttpRequest {
+    /// A wrongly typed option is an error, not the default, and it comes back
+    /// as the error half of the pair rather than thrown.
+    fn parse(opts: Option<Value>) -> Result<Self, String> {
+        opts.map_or_else(|| Ok(Self::default()), from_lua)
+            .map_err(|e| format!("{OPTIONS_ERR_PREFIX}: {e}"))
+    }
+}
+
+#[derive(Serialize)]
+struct HttpResponse {
+    body: LuaBytes,
     status: u16,
     content_type: String,
 }
 
-impl ResponseData {
-    fn into_table(self, lua: &Lua) -> LuaResult<Table> {
-        let tbl = lua.create_table()?;
-        tbl.set("body", lua.create_string(self.body)?)?;
-        tbl.set("status", self.status)?;
-        tbl.set("content_type", self.content_type)?;
-        Ok(tbl)
-    }
-}
+into_lua_serde!(HttpResponse);
 
 /// Make an HTTP request and return the response body. Plain `http://`
 /// URLs are automatically upgraded to `https://`. Requests to private
@@ -248,10 +266,11 @@ impl ResponseData {
 ///   print(res.status, res.body)
 /// end
 #[lua_fn(guard = Net)]
-async fn request(lua: Lua, url: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let params = try_pair!(extract_request_params(&url, opts.as_ref()).await);
+async fn request(_lua: Lua, url: String, opts: Option<Value>) -> LuaResult<Pair<HttpResponse>> {
+    let opts = try_pair!(HttpRequest::parse(opts));
+    let params = try_pair!(extract_request_params(&url, opts).await);
     let resp = try_pair!(do_request(params).await);
-    Ok((Some(resp.into_table(&lua)?), None))
+    Ok((Some(resp), None))
 }
 
 lua_table! {
@@ -282,48 +301,23 @@ pub(crate) fn parse_http_url(url: &str) -> Result<Url, String> {
     }
 }
 
-/// A wrongly typed option is an error, not the default.
-fn option<T: FromLua>(opts: Option<&Table>, key: &str) -> Result<Option<T>, String> {
-    opts.map_or(Ok(None), |opts| opts.get::<Option<T>>(key))
-        .map_err(|e| format!("net.request option `{key}`: {e}"))
-}
-
-async fn extract_request_params(url: &str, opts: Option<&Table>) -> Result<RequestParams, String> {
+async fn extract_request_params(url: &str, opts: HttpRequest) -> Result<RequestParams, String> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
     let url = validate_and_upgrade_url(url, &allowed)?;
     let pin = check_ssrf(&url, &allowed).await?;
-
-    let method = option::<String>(opts, "method")?.unwrap_or_else(|| "GET".to_string());
-
-    let headers = match option::<Table>(opts, "headers")? {
-        Some(tbl) => tbl
-            .pairs::<String, String>()
-            .collect::<LuaResult<Vec<_>>>()
-            .map_err(|e| format!("invalid header: {e}"))?,
-        None => Vec::new(),
-    };
-
-    let body = match option::<Value>(opts, "body")? {
-        Some(value) => bytes_arg(&value, "net.request body").map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-
     let timeout = Duration::from_secs(
-        option::<u64>(opts, "timeout")?
+        opts.timeout
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .min(MAX_TIMEOUT_SECS),
     );
-    let max_bytes = option::<usize>(opts, "max_bytes")?.unwrap_or(DEFAULT_MAX_BYTES);
-    let retries = option::<u32>(opts, "retry")?.unwrap_or(MAX_RETRIES);
-
     Ok(RequestParams {
         url,
-        method,
-        headers,
-        body,
+        method: opts.method.unwrap_or_else(|| DEFAULT_METHOD.to_owned()),
+        headers: opts.headers.into_iter().collect(),
+        body: opts.body.unwrap_or_default().0,
         timeout,
-        max_bytes,
-        retries,
+        max_bytes: opts.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+        retries: opts.retry.unwrap_or(MAX_RETRIES),
         pin,
     })
 }
@@ -357,7 +351,7 @@ async fn send_with_retries(
     client: &HttpClient,
     params: &RequestParams,
 ) -> Result<Response<AsyncBody>, String> {
-    let is_get = params.method.eq_ignore_ascii_case("GET");
+    let is_get = params.method.eq_ignore_ascii_case(DEFAULT_METHOD);
     let mut last_err = String::new();
 
     'retry: {
@@ -450,7 +444,7 @@ fn build_client(params: &RequestParams) -> Result<HttpClient, String> {
     builder.build().map_err(|e| format!("client error: {e}"))
 }
 
-async fn do_request(mut params: RequestParams) -> Result<ResponseData, String> {
+async fn do_request(mut params: RequestParams) -> Result<HttpResponse, String> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
     let mut response = send_with_retries(&build_client(&params)?, &params).await?;
 
@@ -498,8 +492,8 @@ async fn do_request(mut params: RequestParams) -> Result<ResponseData, String> {
         return Err(format!("response too large: {} bytes", bytes.len()));
     }
 
-    Ok(ResponseData {
-        body: bytes,
+    Ok(HttpResponse {
+        body: LuaBytes(bytes),
         status,
         content_type,
     })
@@ -536,7 +530,7 @@ impl RequestParams {
         let is_read =
             self.method.eq_ignore_ascii_case("GET") || self.method.eq_ignore_ascii_case("HEAD");
         if matches!(status, 301..=303) && !is_read {
-            self.method = "GET".to_string();
+            self.method = DEFAULT_METHOD.to_owned();
             self.body.clear();
         }
         self.url = target;
@@ -704,6 +698,7 @@ mod tests {
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
     use crate::test_support::block_on_bounded;
+    use mlua::{IntoLua, Table};
     use std::io::Write;
     use std::net::Ipv6Addr;
     use test_case::test_case;
@@ -779,6 +774,7 @@ mod tests {
     }
 
     fn request_params(url: &str, opts: Option<&Table>) -> Result<RequestParams, String> {
+        let opts = HttpRequest::parse(opts.cloned().map(Value::Table))?;
         smol::block_on(extract_request_params(url, opts))
     }
 
@@ -1166,12 +1162,14 @@ mod tests {
     #[test]
     fn response_table_preserves_binary_body() {
         let lua = Lua::new();
-        let response = ResponseData {
-            body: BINARY_PAYLOAD.to_vec(),
+        let response = HttpResponse {
+            body: LuaBytes(BINARY_PAYLOAD.to_vec()),
             status: OK_STATUS,
             content_type: JSON_CONTENT_TYPE.to_owned(),
         };
-        let table = response.into_table(&lua).unwrap();
+        let Value::Table(table) = response.into_lua(&lua).unwrap() else {
+            panic!("expected a table");
+        };
         let (status, body, content_type): (u16, mlua::String, String) = (
             table.get("status").unwrap(),
             table.get("body").unwrap(),
@@ -1180,6 +1178,20 @@ mod tests {
         assert_eq!(status, OK_STATUS);
         assert_eq!(&*body.as_bytes(), BINARY_PAYLOAD);
         assert_eq!(content_type, JSON_CONTENT_TYPE);
+    }
+
+    #[test]
+    fn numeric_header_values_become_text() {
+        let lua = Lua::new();
+        let opts: Value = lua
+            .load("return { headers = { ['content-length'] = 10, ['x-ratio'] = 0.5 } }")
+            .eval()
+            .unwrap();
+        let request: HttpRequest = from_lua(opts).unwrap();
+        let expected: HashMap<String, String> = [("content-length", "10"), ("x-ratio", "0.5")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into();
+        assert_eq!(request.headers, expected);
     }
 
     #[test]

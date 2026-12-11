@@ -10,9 +10,9 @@ use makima_lua::{PluginHost, PluginOptionSpecs};
 
 use crate::BUNDLE;
 use crate::gen_folder_trust::POLICY_EXAMPLE;
-use crate::gen_providers::{builtin_registry, example_specs};
+use crate::gen_providers::{builtin_registry, example_models};
 
-const EXAMPLE_SPECS: usize = 2;
+const EXAMPLE_MODELS: usize = 2;
 
 fn write_table_with_min(out: &mut String, fields: &[ConfigField]) {
     doc_line!(out, "| Field | Type | Default | Min | Description |");
@@ -267,7 +267,7 @@ fn write_trust_section(out: &mut String) {
 
 pub fn generate() -> String {
     let mut out = String::with_capacity(4096);
-    let examples = example_specs(&builtin_registry(), EXAMPLE_SPECS);
+    let examples = example_models(&builtin_registry(), EXAMPLE_MODELS);
 
     doc_line!(
         out,
@@ -338,7 +338,7 @@ All fields are optional. Typos in field names cause an error right away.
         max_output_lines = DEFAULT_MAX_OUTPUT_LINES + 1000,
         max_log_files = DEFAULT_MAX_LOG_FILES / 2,
         default_model = examples[0],
-        allowed_provider = examples[0].split_once('/').expect("a provider/model spec").0,
+        allowed_provider = examples[0].provider,
         allowed_model = examples[1],
     );
 

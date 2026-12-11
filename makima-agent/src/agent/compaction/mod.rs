@@ -748,6 +748,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use test_case::test_case;
 
     use super::test_support::{Script, ScriptedStrategy, call};
@@ -1005,7 +1006,8 @@ mod tests {
             let before = history.snapshot().clone();
             let provider = MockProvider::new(Vec::new());
             let (strategy, installed) = ScriptedStrategy::installed(Script::Skip);
-            let mut model = makima_providers::Model::from_spec(OVERHEAD_MODEL).unwrap();
+            let mut model =
+                makima_providers::Model::from_id(ModelId::parse(OVERHEAD_MODEL).unwrap());
             model.context_window = if system_chars == 0 {
                 UNANSWERED_OVERFLOWS
             } else {
@@ -1019,7 +1021,7 @@ mod tests {
                 None,
                 dyn_provider(&provider),
                 Arc::new(model),
-                makima_providers::RequestOptions::default(),
+                makima_providers::ModelSettings::default(),
             );
             let call = CompactionCall {
                 context_window: Some(configured_window),

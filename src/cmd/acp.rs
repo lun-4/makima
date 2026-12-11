@@ -10,6 +10,7 @@ use makima_config::load_env_files;
 use makima_config::project::{self, TrustMode};
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
+use makima_providers::ModelId;
 use makima_storage::StateDir;
 
 use crate::cli::Cli;
@@ -18,7 +19,7 @@ use crate::{logging, setup};
 pub fn run(
     cli: &Cli,
     cwd: PathBuf,
-    model_arg: Option<String>,
+    model_arg: Option<ModelId>,
     trust_mode: TrustMode,
 ) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
@@ -57,7 +58,7 @@ pub fn run(
         .provider_registry(timeouts, model_tiers::load(&storage))
         .context("build provider registry")?;
 
-    let model_arg = model_arg.as_deref().or(cli.model.as_deref());
+    let model_arg = model_arg.as_ref().or(cli.model.as_ref());
     let model = setup::resolve_model(&providers, model_arg, &config.provider, &storage)?;
 
     logging::init(&config.storage);

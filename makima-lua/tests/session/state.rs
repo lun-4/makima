@@ -738,7 +738,7 @@ fn retained_reads_after_restart_leave_child_dormant() {
     let directory = tempfile::tempdir().unwrap();
     let storage = StateDir::from_path(directory.path().into());
     let mut session = support::TestSession::new(
-        &support::default_model().spec(),
+        support::default_model().id,
         directory.path().to_str().unwrap(),
     );
     session.save(&storage).unwrap();

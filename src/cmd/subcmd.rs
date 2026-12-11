@@ -478,7 +478,6 @@ pub fn prompt(
     let trust = project::resolve_noninteractive(cwd, trust_mode);
     load_env_files(&trust.project_config);
 
-    let vars = template::env_vars_for(cwd);
     let reg = ToolRegistry::global();
     let mut host = PluginHost::with_jit(BUNDLE, Arc::clone(reg), !no_jit, headless())
         .context("initialize lua plugin host")?;
@@ -492,6 +491,10 @@ pub fn prompt(
         .context("invalid config")?;
     makima_lua::set_allowed_private_hosts(&config.net.allowed_private_hosts);
     config.validate()?;
+    let vars = template::env_vars_for(cwd).with_custom(
+        template::IDENTITY_NAME_VAR,
+        config.agent.identity_name.clone(),
+    );
     host.load_configured_builtins(&config)
         .context("load builtin plugins")?;
 
@@ -532,8 +535,8 @@ pub fn prompt(
             let modes = host.event_handle().mode_registry();
             build_system_prompt(&vars, &modes, &mode, &instructions, &slots)
         }
-        PromptVariant::Research => assemble(PromptId::Research, &slots, &instructions),
-        PromptVariant::General => assemble(PromptId::General, &slots, &instructions),
+        PromptVariant::Research => assemble(PromptId::Research, &slots, &instructions, &vars),
+        PromptVariant::General => assemble(PromptId::General, &slots, &instructions, &vars),
     };
 
     print!("{output}");

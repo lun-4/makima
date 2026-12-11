@@ -15,7 +15,7 @@ use makima_agent::session::SessionEvent;
 use makima_domain::id::MakimaId;
 use makima_lua::UiAction;
 use makima_providers::provider::BoxFuture;
-use makima_providers::{Model, PreparedProvider};
+use makima_providers::{Model, ModelId, PreparedProvider};
 
 use crate::AppSession;
 use crate::agent::ProviderChanged;
@@ -41,7 +41,7 @@ pub(super) enum InternalEvent {
     ModelsDiscovered,
     /// The UI slot's model prepared differently once discovery landed.
     ModelRediscovered {
-        spec: String,
+        id: ModelId,
         provider: ProviderIdentity,
         model: Model,
     },
@@ -67,7 +67,7 @@ pub(super) enum InternalEvent {
     },
     /// A startup prepare finished; see [`StartupPrepare`](super::models::StartupPrepare).
     StartupPrepared {
-        spec: Arc<str>,
+        model: ModelId,
         root: bool,
         targets: Vec<(MakimaId, PreparedProvider)>,
         result: Result<PreparedProvider, String>,
@@ -78,7 +78,7 @@ pub(super) enum InternalEvent {
     RuntimePrepared {
         target: RuntimeTarget,
         session: Box<AppSession>,
-        result: Result<PreparedProvider, (Arc<str>, ConfigChangeError)>,
+        result: Result<PreparedProvider, (ModelId, ConfigChangeError)>,
     },
     /// A blank tab's provider finished preparing off the loop; see
     /// [`EventLoop::prepare_new_tab`].

@@ -2,7 +2,6 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
-use crate::BUNDLE;
 use crate::chat::{
     CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED, DONE_TEXT,
 };
@@ -16,6 +15,7 @@ use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, k
 use crate::model_capabilities::test_support::seeded;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
+use crate::{BUNDLE, model_id};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use makima_agent::CompactionOutcome;
@@ -42,7 +42,6 @@ use makima_agent::{
     ModeRegistry, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
 };
-use makima_commands::ModelSelection;
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
@@ -53,9 +52,9 @@ use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, Message, ModelCapabilities, ProviderEvent,
-    RequestDelivery, RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig,
-    ThinkingSupport, TokenUsage,
+    AgentError, ContentBlock, Effort, Invocation, Message, ModelCapabilities, ModelId,
+    ModelIdPatch, ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ProviderEvent,
+    RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
@@ -408,7 +407,7 @@ fn build_app_in(
     ));
     App::new(
         &model,
-        AppSession::new("test-model", &cwd.to_string_lossy()),
+        AppSession::new(model.id.clone(), &cwd.to_string_lossy()),
         dir,
         Arc::new(ArcSwapOption::empty()),
         McpSnapshotReader::empty(),
@@ -452,7 +451,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
     ));
     let mut app = App::new(
         &model,
-        AppSession::new("test-model", "/tmp/test"),
+        AppSession::new(model.id.clone(), "/tmp/test"),
         dir,
         Arc::new(ArcSwapOption::empty()),
         McpSnapshotReader::empty(),
@@ -704,13 +703,13 @@ fn app_without_splash() -> App {
 
 /// Hands back the slot providers publish their model lists into, since the app
 /// keeps no handle to it once the picker owns it.
-fn app_with_model_slot() -> (App, Arc<ArcSwapOption<Vec<String>>>) {
+fn app_with_model_slot() -> (App, Arc<ArcSwapOption<Vec<ModelId>>>) {
     let mut app = test_app();
     let models = install_model_slot(&mut app);
     (app, models)
 }
 
-fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<String>>> {
+fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
     let models = Arc::new(ArcSwapOption::empty());
     let options = ModelCapabilities {
         thinking: ThinkingSupport::Yes,
@@ -903,9 +902,9 @@ fn subagent_msg_with_prompt(
     }))
 }
 
-fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model: &str) -> Msg {
+fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model: ModelId) -> Msg {
     let mut info = subagent_info(parent_id, name);
-    info.model = Some(model.into());
+    info.model = Some(model);
     Msg::Agent(Box::new(Envelope {
         event,
         subagent: Some(info),
@@ -926,11 +925,11 @@ fn tool_start(id: &str, tool: &str) -> AgentEvent {
     }))
 }
 
-fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEvent {
+fn turn_complete(usage: TokenUsage, model: ModelId, cost: Option<f64>) -> AgentEvent {
     AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
         message: Default::default(),
         usage,
-        model: model.into(),
+        model,
         cost,
         context_size: None,
         context_window: 0,
@@ -1214,7 +1213,11 @@ const MAIN_COST: Option<f64> = Some(0.002);
 
 fn sub_turn_complete() -> Msg {
     subagent_msg(
-        turn_complete(SUB_TOKENS, "child-model", SUB_COST),
+        turn_complete(
+            SUB_TOKENS,
+            ModelId::new(TEST_MODEL_PROVIDER, "child-model"),
+            SUB_COST,
+        ),
         TASK_ID,
         Some(SUBAGENT_NAME),
     )
@@ -1559,12 +1562,8 @@ fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
 }
 
-fn late_model_selection(thinking: ThinkingConfig, fast: bool) -> ModelSelection {
-    ModelSelection {
-        spec: Some(Arc::from(LATE_MODEL_SPEC)),
-        thinking: Some(thinking),
-        fast: Some(fast),
-    }
+fn late_model_selection(thinking: ThinkingConfig, fast: bool) -> ModelSelectionPatch {
+    model_selection(Some(LATE_MODEL_SPEC), Some(thinking), Some(fast))
 }
 
 const MIDDLE_ORIGIN: u16 = 10;
@@ -1910,11 +1909,10 @@ fn model_selection(
     spec: Option<&str>,
     thinking: Option<ThinkingConfig>,
     fast: Option<bool>,
-) -> ModelSelection {
-    ModelSelection {
-        spec: spec.map(Arc::from),
-        thinking,
-        fast,
+) -> ModelSelectionPatch {
+    ModelSelectionPatch {
+        model: spec.map_or_else(ModelIdPatch::default, |spec| model_id(spec).into()),
+        settings: ModelSettingsPatch { thinking, fast },
     }
 }
 
@@ -1925,7 +1923,7 @@ fn configure_model_options(
     fast: bool,
     supported: bool,
 ) {
-    let mut model = Model::from_spec(spec).unwrap();
+    let mut model = Model::from_id(model_id(spec));
     model.thinking_support = Some(if supported {
         ThinkingSupport::Yes
     } else {
@@ -2022,8 +2020,8 @@ fn sync_child_plan(app: &mut App, child: &AgentRef) {
 struct StagedForms {
     child: AgentRef,
     _child_input: flume::Receiver<AgentInput>,
-    root_stage: ModelSelection,
-    child_stage: ModelSelection,
+    root_stage: ModelSelectionPatch,
+    child_stage: ModelSelectionPatch,
 }
 
 /// Stages different selections, each with parallel on, on the root's plan
@@ -2110,8 +2108,8 @@ fn model_options_app(child: bool, plan: bool) -> (TempDir, App, AgentRef) {
     };
     let models = install_model_slot(&mut app);
     models.store(Some(Arc::new(vec![
-        PLAN_OPTIONS_MODEL.into(),
-        PLAN_OPTIONS_OTHER.into(),
+        model_id(PLAN_OPTIONS_MODEL),
+        model_id(PLAN_OPTIONS_OTHER),
     ])));
     (tmp, app, target)
 }
@@ -2682,7 +2680,9 @@ fn app_with_tall_model_picker() -> App {
         Arc::new(offline_ids(&[TEST_MODEL_PROVIDER])),
         seeded(&resolved, &[]),
     );
-    models.store(Some(Arc::new(names)));
+    models.store(Some(Arc::new(
+        names.iter().map(|name| model_id(name)).collect(),
+    )));
     app.run_builtin(BuiltinAction::ModelPicker);
     assert!(app.model_picker.is_open());
     assert!(app.model_picker.select(0));

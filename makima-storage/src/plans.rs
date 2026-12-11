@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::LazyLock};
 
 use crate::{StateDir, StorageError};
-use makima_domain::ModelSelection;
+use makima_domain::ModelSelectionPatch;
 use makima_domain::id::AgentId;
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +18,7 @@ pub struct PlanEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<ApprovedPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staged_model: Option<ModelSelection>,
+    pub staged_model: Option<ModelSelectionPatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

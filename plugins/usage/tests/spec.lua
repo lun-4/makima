@@ -151,8 +151,16 @@ case("modal_lines_include_quota_session_and_recorded_costs", function()
       cost = 1.23456,
     },
     models = {
-      { model = "provider/model", input = 10, output = 20, cache_read = 30, cache_creation = 40, cost = 0.25 },
-      { model = "provider/unpriced", input = 1, output = 2, cache_read = 3, cache_creation = 4 },
+      {
+        provider = "provider",
+        id = "model",
+        input = 10,
+        output = 20,
+        cache_read = 30,
+        cache_creation = 40,
+        cost = 0.25,
+      },
+      { provider = "provider", id = "unpriced", input = 1, output = 2, cache_read = 3, cache_creation = 4 },
     },
   }, 1000)
   local all = {}

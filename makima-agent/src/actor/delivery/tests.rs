@@ -1,4 +1,5 @@
 use crate::SubmitWhen;
+use makima_domain::ModelId;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -429,7 +430,7 @@ fn consumed_delivery_and_observation_share_journal_commit() {
             makima_providers::Message,
             TokenUsage,
             crate::ToolOutput,
-        >::new("test/model", ".");
+        >::new(ModelId::new("test", "model"), ".");
         snapshot.apply_to(&mut session).unwrap();
         let directory = tempfile::tempdir().unwrap();
         session.save_to(directory.path()).unwrap();

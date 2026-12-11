@@ -4,7 +4,7 @@ use makima_agent::tools::ToolRegistry;
 use makima_lua::PluginHost;
 use makima_providers::login::AuthSpec;
 use makima_providers::{
-    ModelInfo, ModelTier, ModelTiers, ProviderDocs, ProviderListing, ProviderRegistry,
+    ModelId, ModelInfo, ModelTier, ModelTiers, ProviderDocs, ProviderListing, ProviderRegistry,
 };
 
 use crate::BUNDLE;
@@ -85,11 +85,11 @@ pub(crate) fn builtin_registry() -> Arc<ProviderRegistry> {
 
 /// The medium-tier default of the first {count} documented providers that
 /// have one.
-pub(crate) fn example_specs(registry: &ProviderRegistry, count: usize) -> Vec<String> {
+pub(crate) fn example_models(registry: &ProviderRegistry, count: usize) -> Vec<ModelId> {
     registry
         .listings()
         .filter(|listing| listing.docs.is_some())
-        .filter_map(|listing| registry.spec_for_tier(listing.id, ModelTier::Medium))
+        .filter_map(|listing| registry.id_for_tier(listing.id, ModelTier::Medium))
         .take(count)
         .collect()
 }
@@ -132,9 +132,9 @@ fn write_model_table(
     id: &str,
     models: &[ModelInfo],
 ) {
-    let defaults: Vec<String> = AGENT_TIERS
+    let defaults: Vec<ModelId> = AGENT_TIERS
         .iter()
-        .filter_map(|tier| registry.spec_for_tier(id, *tier))
+        .filter_map(|tier| registry.id_for_tier(id, *tier))
         .collect();
     doc_line!(
         out,
@@ -147,7 +147,7 @@ fn write_model_table(
     // A row per model: prices and limits differ inside a tier.
     for tier in AGENT_TIERS {
         for model in models.iter().filter(|model| model.tier == Some(tier)) {
-            let name = if defaults.contains(&format!("{id}/{}", model.id)) {
+            let name = if defaults.iter().any(|default| *default.id == *model.id) {
                 format!("**{}** (default)", model.id)
             } else {
                 model.id.clone()
@@ -257,8 +257,8 @@ pub fn generate() -> String {
     }
     doc_line!(out, "{MODEL_IDENTIFIERS}\n");
     doc_line!(out, "```");
-    for spec in example_specs(&registry, EXAMPLE_COUNT) {
-        doc_line!(out, "{spec}");
+    for model in example_models(&registry, EXAMPLE_COUNT) {
+        doc_line!(out, "{model}");
     }
     doc_line!(out, "```\n");
     doc_line!(out, "{NEWER_MODELS}");

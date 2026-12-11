@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bitflags::bitflags;
 use makima_config::Permission;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use makima_domain::id::SessionRef;
@@ -177,11 +178,15 @@ impl Future for HeaderFuture {
     }
 }
 
-#[derive(Clone)]
+/// What a tool's `permission_scopes` callback returns. The host decides
+/// `ignore_command_head_case` itself.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct PermissionScopes {
     pub scopes: Vec<String>,
     pub deny_scopes: Vec<String>,
     pub force_prompt: bool,
+    #[serde(skip)]
     pub ignore_command_head_case: bool,
 }
 

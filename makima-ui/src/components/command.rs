@@ -3107,9 +3107,9 @@ mod tests {
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
         let source = Arc::new(ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                "openai/gpt-5".into(),
-            ])))),
+            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
+                "openai/gpt-5",
+            )])))),
             crate::model_capabilities::test_support::seeded(
                 &[(
                     "openai/gpt-5",
@@ -3194,9 +3194,9 @@ mod tests {
         argument.variadic = true;
         registration.spec.arguments = CommandArguments::Positional(Arc::from([argument]));
         registration.argument_completions = vec![Some(Arc::new(ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                "openai/gpt-5".into(),
-            ])))),
+            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
+                "openai/gpt-5",
+            )])))),
             crate::model_capabilities::test_support::seeded(
                 &[(
                     "openai/gpt-5",

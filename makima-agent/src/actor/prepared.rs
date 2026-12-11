@@ -8,9 +8,8 @@ use crate::manager::WorkReservation;
 use futures_lite::FutureExt;
 use makima_providers::Message;
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::session_state::StateChange;
+use makima_storage::session_state::{StateChange, StoredOptions};
 use makima_storage::sessions::HistorySnapshot;
-use std::collections::BTreeMap;
 
 use crate::agent::{TurnAdmissionSnapshot, resolve_prompt_inputs};
 use crate::cancel::{PublicationGuard, PublicationRegistration};
@@ -19,7 +18,7 @@ use crate::journal::{
     JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
 };
 use crate::session::checkpoint::stored_agent_config;
-use crate::session::options::{FAST_PENDING_MODEL_OPTION_ID, YOLO_OPTION_ID};
+use crate::session::options::YOLO_OPTION_ID;
 use crate::state::StateEdit;
 use crate::types::{ActorWorkIdentity, ActorWorkKind};
 use crate::{AgentInput, CancelToken, CancelTrigger, EventSender, TurnId};
@@ -78,7 +77,7 @@ pub(super) type PreparedPublicationFinalization = Box<dyn FnOnce(&ConfigCommit) 
 
 pub struct PreparedTransaction {
     pub publication: CheckpointPublication,
-    pub options: Option<BTreeMap<String, String>>,
+    pub options: Option<StoredOptions>,
     pub state_edits: Vec<StateEdit>,
     pub history_changed: bool,
     pub publish: PreparedPublication,
@@ -133,7 +132,7 @@ impl PreparedTransaction {
 
         let prepared =
             if let Some((journal, incarnation)) = snapshot.journal_context.take() {
-                let mut config = stored_agent_config(&snapshot.config, BTreeMap::new())
+                let mut config = stored_agent_config(&snapshot.config, StoredOptions::default())
                     .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
                 let options = self.options;
                 let clear_pending_fast = snapshot.clear_pending_fast;
@@ -162,9 +161,9 @@ impl PreparedTransaction {
                                     .map(|config| config.options.clone())
                                     .unwrap_or_default()
                             });
-                            config.options.remove(YOLO_OPTION_ID);
+                            config.options.values.remove(YOLO_OPTION_ID);
                             if clear_pending_fast {
-                                config.options.remove(FAST_PENDING_MODEL_OPTION_ID);
+                                config.options.pending_fast_model = None;
                             }
                             let changes = (persistent && latest != Some(&config))
                                 .then_some(JournalChange {
@@ -832,7 +831,7 @@ impl PreparedOperation {
         }
         let commit = self.config_commit(inner, state);
         if let Some(journal) = &inner.journal {
-            let config = stored_agent_config(&commit.config, BTreeMap::new())
+            let config = stored_agent_config(&commit.config, StoredOptions::default())
                 .map_err(|error| ActorError::InvalidConfig(error.to_string()))?;
             let options = self.clear_pending_fast.then(|| {
                 let mut options = journal
@@ -847,7 +846,7 @@ impl PreparedOperation {
                         _ => None,
                     })
                     .unwrap_or_default();
-                options.remove(FAST_PENDING_MODEL_OPTION_ID);
+                options.pending_fast_model = None;
                 options
             });
             journal
@@ -1070,10 +1069,8 @@ pub(super) fn drive(inner: &Arc<ActorInner>, state: &mut ActorState) {
                     .find_map(|record| match &record.change {
                         StateChange::Config(config) if record.agent == Some(inner.agent_id) => {
                             Some(
-                                config
-                                    .options
-                                    .get(FAST_PENDING_MODEL_OPTION_ID)
-                                    .is_some_and(|model| model == &current.model.spec()),
+                                config.options.pending_fast_model.as_ref()
+                                    == Some(&current.model.id),
                             )
                         }
                         _ => None,

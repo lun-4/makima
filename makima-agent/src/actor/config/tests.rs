@@ -50,7 +50,7 @@ fn post_spawn_policy_commit_records_once_before_observation(child: bool) {
     use crate::actor::tests::{ScriptedBackend, policy};
     use crate::manager::AgentManagerHandle;
     use crate::session::checkpoint::stored_agent_config;
-    use makima_storage::session_state::StateChange;
+    use makima_storage::session_state::{StateChange, StoredOptions};
     use std::collections::BTreeMap;
 
     smol::block_on(async {
@@ -85,7 +85,10 @@ fn post_spawn_policy_commit_records_once_before_observation(child: bool) {
         };
         let actor = target.actor().unwrap();
         let journal = manager.journal();
-        let options = BTreeMap::from([("plugin.transient".into(), "selected".into())]);
+        let options = StoredOptions {
+            values: BTreeMap::from([("plugin.transient".into(), "selected".into())]),
+            pending_fast_model: None,
+        };
         let original =
             stored_agent_config(&actor.effective_config().unwrap(), options.clone()).unwrap();
         journal
@@ -137,10 +140,8 @@ fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
     use crate::actor::tests::{ScriptedBackend, policy};
     use crate::manager::AgentManagerHandle;
     use crate::session::checkpoint::stored_agent_config;
-    use crate::session::options::FAST_PENDING_MODEL_OPTION_ID;
     use makima_providers::model::FastSupport;
-    use makima_storage::session_state::StateChange;
-    use std::collections::BTreeMap;
+    use makima_storage::session_state::{StateChange, StoredOptions};
     use std::sync::Arc;
 
     smol::block_on(async {
@@ -157,7 +158,10 @@ fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
             .unwrap();
         let actor = root.actor().unwrap();
         let before = actor.effective_config().unwrap();
-        let options = BTreeMap::from([(FAST_PENDING_MODEL_OPTION_ID.into(), before.model.spec())]);
+        let options = StoredOptions {
+            pending_fast_model: Some(before.model.id.clone()),
+            ..Default::default()
+        };
         manager
             .journal()
             .record_config(
@@ -194,7 +198,7 @@ fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
             panic!("expected configuration record")
         };
         assert_eq!(stored.fast, supported);
-        assert!(!stored.options.contains_key(FAST_PENDING_MODEL_OPTION_ID));
+        assert!(stored.options.pending_fast_model.is_none());
         root.close_subtree().unwrap();
     });
 }
@@ -206,7 +210,6 @@ fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
     use crate::session::checkpoint::stored_agent_config;
     use makima_providers::model::FastSupport;
     use makima_providers::{Effort, ThinkingConfig, ThinkingSupport};
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     let mut definition = ModeDef::default_for(ModeId::parse("saved_custom"));
@@ -218,7 +221,7 @@ fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
         .with_context(AgentContextSnapshot::new(cwd.clone()))
         .with_mode_def(Some(definition.clone()))
         .with_compaction(Some(SAVED_STRATEGY.into()));
-    let mut stored = stored_agent_config(&original, BTreeMap::new()).unwrap();
+    let mut stored = stored_agent_config(&original, Default::default()).unwrap();
     let mut legacy = serde_json::to_value(&stored).unwrap();
     assert_eq!(legacy["compaction"], SAVED_STRATEGY);
     legacy.as_object_mut().unwrap().remove("compaction");
@@ -254,7 +257,7 @@ fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
     )
     .unwrap();
     assert_eq!(restored.context.cwd(), cwd.as_path());
-    assert_eq!(restored.model.spec(), stored.model);
+    assert_eq!(restored.model.id, stored.model);
     assert_eq!(restored.fast, supported);
     assert_eq!(
         restored.thinking,

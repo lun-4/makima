@@ -20,6 +20,7 @@ use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
@@ -884,6 +885,25 @@ impl EventHandle {
     /// Fires the lifecycle autocmds of every agent in {manager}'s graph.
     pub fn observe_agents(&self, manager: &AgentManagerHandle) {
         self.post(Request::ObserveAgents(manager.clone()));
+    }
+
+    /// Asks {label}'s policy for the label of {ctx} without waiting for the
+    /// Lua host. The reply is `None` when the default label applies.
+    pub fn request_message_label(
+        &self,
+        label: MessageLabel,
+        ctx: MessageLabelContext,
+    ) -> Option<flume::Receiver<Option<String>>> {
+        let (reply, receiver) = flume::bounded(1);
+        self.lanes
+            .tx
+            .send(Request::MessageLabel {
+                label,
+                ctx: Box::new(ctx),
+                reply,
+            })
+            .ok()
+            .map(|()| receiver)
     }
 
     /// Queues one `splash.render` frame without waiting for the Lua host.

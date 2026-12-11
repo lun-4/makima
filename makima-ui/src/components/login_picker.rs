@@ -17,7 +17,7 @@ use makima_config::providers::file_path;
 use makima_domain::ModelPolicy;
 use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
-use makima_providers::{AgentError, ProviderRegistry};
+use makima_providers::{AgentError, ModelId, ProviderRegistry};
 use makima_storage::StateDir;
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
@@ -249,7 +249,7 @@ impl LoginPicker {
                     message: format!("Authenticated: {display_name}"),
                 };
                 Some(match model {
-                    Some(model_spec) => LoginPickerAction::Authenticated { model_spec },
+                    Some(model) => LoginPickerAction::Authenticated { model },
                     None => LoginPickerAction::Configured {
                         slug: provider.to_string(),
                     },
@@ -482,7 +482,7 @@ fn input_line_with_cursor(input: &TextBuffer, secret: bool) -> Line<'static> {
 pub enum LoginPickerAction {
     Consumed,
     Close,
-    Authenticated { model_spec: String },
+    Authenticated { model: ModelId },
     Configured { slug: String },
 }
 
@@ -516,7 +516,7 @@ mod tests {
     const URL_PROMPT: &str = "Host URL";
     const KEY_PROMPT: &str = "API key";
     const KEY: &str = "sk-from-tui";
-    const MODEL_SPEC: &str = "deepseek/fake-2";
+    const MODEL: &str = "fake-2";
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const BOUND: Duration = Duration::from_secs(30);
     const BROWSER_PROVIDER: &str = "browser-login";
@@ -705,7 +705,7 @@ mod tests {
         let action = fixture.next_event();
         assert!(matches!(
             action,
-            Some(LoginPickerAction::Authenticated { model_spec }) if model_spec == MODEL_SPEC
+            Some(LoginPickerAction::Authenticated { model }) if model == ModelId::new(PROVIDER, MODEL)
         ));
         assert!(
             matches!(&fixture.picker.step, Step::Done { message } if message.contains(DISPLAY_NAME))
@@ -719,7 +719,10 @@ mod tests {
             section.get(PROVIDER).unwrap().0["base_url"].as_str(),
             Some(ANSWERED_URL)
         );
-        assert_eq!(read_model(&fixture.storage).as_deref(), Some(MODEL_SPEC));
+        assert_eq!(
+            read_model(&fixture.storage),
+            Some(ModelId::new(PROVIDER, MODEL))
+        );
     }
 
     #[test]

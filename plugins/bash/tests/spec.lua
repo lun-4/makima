@@ -214,7 +214,7 @@ end
 
 case("spawn_opts_wires_model_system_isolation_and_silence", function()
   local o = bh.spawn_opts({ auto_model = "openrouter/x" })
-  eq(o.model.spec, "openrouter/x")
+  eq(o.model, "openrouter/x")
   eq(o.system, CLASSIFIER_SYSTEM)
   eq(type(o.tools), "table")
   eq(next(o.tools), nil, "classifier must not inherit request tools")

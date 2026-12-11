@@ -3,8 +3,29 @@ use std::sync::{Arc, Mutex};
 
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Table, Value as LuaValue};
+use serde::{Deserialize, Serialize};
 
+use crate::api::util::lua_serde::{OneOrMany, from_lua, from_lua_serde, into_lua_serde};
 use crate::language::Language;
+
+const CUSTOM_PATH_UNSUPPORTED: &str = "custom grammar paths not supported yet";
+const REGISTER_FILETYPE_ERR: &str = "register: expected string or table";
+
+#[derive(Deserialize)]
+struct AddOpts {
+    path: Option<String>,
+}
+
+/// What `inspect` reports about a grammar.
+#[derive(Serialize)]
+struct LanguageInfo {
+    abi_version: usize,
+    node_types: Vec<&'static str>,
+    fields: Vec<&'static str>,
+}
+
+from_lua_serde!(AddOpts);
+into_lua_serde!(LanguageInfo);
 
 struct LangRegistry {
     lang_to_filetypes: HashMap<String, Vec<String>>,
@@ -20,13 +41,9 @@ struct LangRegistry {
 /// @example
 /// makima.treesitter.language.add("lua")
 #[lua_fn]
-fn add(_lua: &Lua, lang: String, opts: Option<Table>) -> mlua::Result<()> {
-    if let Some(ref opts) = opts
-        && opts.contains_key("path")?
-    {
-        return Err(mlua::Error::runtime(
-            "custom grammar paths not supported yet",
-        ));
+fn add(_lua: &Lua, lang: String, opts: Option<AddOpts>) -> mlua::Result<()> {
+    if opts.is_some_and(|opts| opts.path.is_some()) {
+        return Err(mlua::Error::runtime(CUSTOM_PATH_UNSUPPORTED));
     }
     if Language::from_name(&lang).is_none() {
         return Err(mlua::Error::runtime(format!("language not found: {lang}")));
@@ -48,22 +65,8 @@ fn register(
     lang: String,
     filetype: LuaValue,
 ) -> mlua::Result<()> {
-    let filetypes: Vec<String> = match filetype {
-        LuaValue::String(s) => vec![s.to_str()?.to_owned()],
-        LuaValue::Table(tbl) => {
-            let mut v = Vec::new();
-            for pair in tbl.sequence_values::<String>() {
-                v.push(pair?);
-            }
-            v
-        }
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "register: expected string or table, got {}",
-                other.type_name()
-            )));
-        }
-    };
+    let OneOrMany(filetypes) = from_lua::<OneOrMany<String>>(filetype)
+        .map_err(|e| mlua::Error::runtime(format!("{REGISTER_FILETYPE_ERR}: {e}")))?;
     let mut reg = reg
         .lock()
         .map_err(|_| mlua::Error::runtime("language registry lock poisoned"))?;
@@ -142,37 +145,19 @@ fn get_filetypes(
 /// print("ABI: " .. info.abi_version)
 /// for _, nt in ipairs(info.node_types) do print(nt) end
 #[lua_fn]
-fn inspect(lua: &Lua, lang: String) -> mlua::Result<Table> {
+fn inspect(_lua: &Lua, lang: String) -> mlua::Result<LanguageInfo> {
     let language = Language::from_name(&lang)
         .ok_or_else(|| mlua::Error::runtime(format!("language not found: {lang}")))?
         .ts_language();
-
-    let tbl = lua.create_table()?;
-    tbl.raw_set("abi_version", language.abi_version())?;
-
-    let node_types = lua.create_table()?;
-    let count = language.node_kind_count();
-    let mut idx = 1usize;
-    for id in 0..count as u16 {
-        if let Some(name) = language.node_kind_for_id(id) {
-            node_types.raw_set(idx, name)?;
-            idx += 1;
-        }
-    }
-    tbl.raw_set("node_types", node_types)?;
-
-    let fields = lua.create_table()?;
-    let field_count = language.field_count();
-    let mut fidx = 1usize;
-    for id in 1..=field_count as u16 {
-        if let Some(name) = language.field_name_for_id(id) {
-            fields.raw_set(fidx, name)?;
-            fidx += 1;
-        }
-    }
-    tbl.raw_set("fields", fields)?;
-
-    Ok(tbl)
+    Ok(LanguageInfo {
+        abi_version: language.abi_version(),
+        node_types: (0..language.node_kind_count() as u16)
+            .filter_map(|id| language.node_kind_for_id(id))
+            .collect(),
+        fields: (1..=language.field_count() as u16)
+            .filter_map(|id| language.field_name_for_id(id))
+            .collect(),
+    })
 }
 
 lua_table! {

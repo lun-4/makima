@@ -1,6 +1,6 @@
 use super::{
     ARCHIVE_DIR, CWD_INDEX_FILE, DEFAULT_TITLE, SESSIONS_DIR, TAIL_BUF, jsonl_path, load_cwd_index,
-    migrate_v2_before_append, offload_dir, root_record, update_cwd_index, write_full_session,
+    migrate_before_append, offload_dir, root_record, update_cwd_index, write_full_session,
 };
 use super::{
     HistorySnapshot, SCAN_CACHE_FILE, Session, SessionError, SessionMeta, SessionRecord,
@@ -13,11 +13,14 @@ use crate::StateDir;
 use crate::plans::{PLAN_STATE_KEY, PlanSlot};
 use crate::session_lock;
 use crate::session_state::{
-    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredStateRecord,
+    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
+    StoredStateRecord,
 };
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
-use makima_domain::{Effort, PostLevel, StoredThinking, StoredTokenUsage, ThinkingParseError};
+use makima_domain::{
+    Effort, ModelId, PostLevel, StoredThinking, StoredTokenUsage, ThinkingParseError,
+};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
@@ -50,6 +53,7 @@ const SONNET_COST: f64 = 0.42;
 const HAIKU_COST: f64 = 0.08;
 const TAMPERED_TITLE: &str = "tampered cached title";
 const PENDING_DRAFT: &str = "half typed thought";
+const TEST_PROVIDER: &str = "p";
 const POST_TEXT: &str = "reviewer has findings";
 const POST_AGENT: &str = "session-reviewer";
 const POST_APPEND_COUNT: usize = 64;
@@ -60,13 +64,17 @@ const ORPHAN_CHILD: &str = "orphan-child";
 /// A pid no live process on this machine has.
 const FAKE_LOCK_PID: u32 = u32::MAX - 1;
 
+fn model_id(id: &str) -> ModelId {
+    ModelId::new(TEST_PROVIDER, id)
+}
+
 #[test_case(false; "ordinary_branch")]
 #[test_case(true; "precompaction_branch")]
 fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
     const NOTE: &str = "rewound; files may differ";
     const REDO_NOTE: &str = "redo selected branch";
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let first = user_message("first");
     let second = user_message("second");
     session.push_message(first.clone());
@@ -131,7 +139,7 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
 fn replay_fork_metadata_and_note_id(later_history: bool) {
     const NOTE: &str = "rewound to session start";
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session.meta.compacted = true;
@@ -197,7 +205,7 @@ fn fork_retains_prior_notes_and_does_not_rewind_children() {
     const FIRST_NOTE: &str = "first rewind";
     const SECOND_NOTE: &str = "second rewind";
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("first"));
     let first_id = session.last_message_id().unwrap();
     register_child(&mut session, "child");
@@ -239,7 +247,7 @@ fn replay_child_fork(target_root: bool) {
     const NOTE: &str = "child rewound";
     const CHILD_DRAFT: &str = "discarded";
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("root prompt"));
     session.meta.input_draft = Some(PENDING_DRAFT.into());
     let first = user_message("first child prompt");
@@ -299,7 +307,7 @@ fn replay_child_fork(target_root: bool) {
 fn fork_before_first_message_preserves_redo_after_reload() {
     const NOTE: &str = "rewound to session start";
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let first = user_message("first");
     session.push_message(first.clone());
     let first_id = session.last_message_id().unwrap();
@@ -319,7 +327,7 @@ fn fork_before_first_message_preserves_redo_after_reload() {
 
 #[test]
 fn invalid_fork_target_leaves_context_and_log_unchanged() {
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("first"));
     let messages = session.messages().to_vec();
     let events = session.context_events().to_vec();
@@ -333,7 +341,7 @@ fn invalid_fork_target_leaves_context_and_log_unchanged() {
 #[test]
 fn state_compaction_epoch_survives_repeated_load_and_save() {
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     session.push_state(StoredStateRecord {
@@ -366,7 +374,7 @@ fn state_compaction_epoch_survives_repeated_load_and_save() {
 #[test]
 fn parent_link_changes_are_latest_values_without_replacing_the_header() {
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.save_to(directory.path()).unwrap();
     let path = jsonl_path(directory.path(), session.id);
     let parent = crate::session_state::ParentLink {
@@ -395,7 +403,7 @@ fn parent_link_changes_are_latest_values_without_replacing_the_header() {
 #[test]
 fn v2_header_with_unified_messages_restores_the_root_context() {
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.bind_root_id(AgentId::generate()).unwrap();
     session.push_message(user_message(PENDING_DRAFT));
     session.save_to(directory.path()).unwrap();
@@ -432,7 +440,7 @@ impl serde::Serialize for UnserializableMessage {
 fn failed_history_serialization_refuses_publication(replace: bool) {
     let directory = TempDir::new().unwrap();
     let mut session: Session<UnserializableMessage, Value, Value> =
-        Session::new("model", "/project");
+        Session::new(ModelId::new("p", "model"), "/project");
     session.save_to(directory.path()).unwrap();
     let path = jsonl_path(directory.path(), session.id);
     let before = fs::read(&path).unwrap();
@@ -449,7 +457,7 @@ fn failed_history_serialization_refuses_publication(replace: bool) {
 #[test]
 fn agent_record_populates_an_empty_child_transcript() {
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let child = register_child(&mut session, POST_AGENT);
     session.save_to(directory.path()).unwrap();
     let loaded = TestSession::load_from(session.id, directory.path()).unwrap();
@@ -504,7 +512,7 @@ fn register_child(session: &mut TestSession, key: &str) -> AgentId {
 
 fn saved_fixture() -> (TempDir, TestSession) {
     let dir = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     session.push_message(user_message(POST_TEXT));
     session.save_to(dir.path()).unwrap();
@@ -533,7 +541,7 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
     assert!(current.posts().is_empty());
     assert_eq!(current.sequence_high_water(), high_water);
     let revision = current.revision();
-    let different = TestSession::new("other", "/other");
+    let different = TestSession::new(ModelId::new("p", "other"), "/other");
     assert!(matches!(
         current.replace_authoritative(different),
         Err(SessionError::IdMismatch { .. })
@@ -688,7 +696,7 @@ fn assert_retired_meta_absent(records: &[Value]) {
 fn unresolved_v2_config_survives_save_and_resolution() {
     let tmp = TempDir::new().unwrap();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"legacy-model", "cwd":"/legacy", "created_at":1});
+    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/legacy-model", "cwd":"/legacy", "created_at":1});
     let meta = serde_json::json!({
         "t":"meta", "title":"legacy", "token_usage":null, "updated_at":2,
         "mode":{"custom":"removed-mode"}, "thinking":{"kind":"off"},
@@ -742,7 +750,7 @@ fn unresolved_v2_config_survives_save_and_resolution() {
         .as_ref()
         .unwrap();
     assert_eq!(config.thinking, legacy.thinking);
-    assert_eq!(config.options, legacy.session_options);
+    assert_eq!(config.options.values, legacy.session_options);
     assert!(config.fast && config.workflow);
     assert_eq!(config.mode, resolved_mode());
     assert_eq!(view.scopes[&None].rules, legacy.session_rules);
@@ -767,7 +775,7 @@ fn unresolved_v2_config_survives_save_and_resolution() {
 #[test]
 fn config_and_rules_append_ignore_stale_legacy_payload_and_seed_only_once() {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     let root = session.root_agent_id().unwrap();
     session.save_to(tmp.path()).unwrap();
@@ -775,6 +783,7 @@ fn config_and_rules_append_ignore_stale_legacy_payload_and_seed_only_once() {
     config.fast = true;
     config
         .options
+        .values
         .insert("persistent".into(), "committed".into());
     session.push_state(StoredStateRecord {
         seq: session.next_state_seq(),
@@ -824,7 +833,7 @@ fn config_and_rules_append_ignore_stale_legacy_payload_and_seed_only_once() {
 #[test]
 fn fresh_root_binding_is_idempotent_and_not_legacy() {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     let revision = session.revision();
@@ -846,7 +855,7 @@ fn fresh_root_binding_is_idempotent_and_not_legacy() {
 #[test_case(true; "published_root")]
 fn established_root_rebind_refuses_without_mutation_or_disk_changes(reload: bool) {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let original = AgentId::generate();
     session.bind_root_id(original).unwrap();
     session.resolve_legacy_mode(resolved_mode()).unwrap();
@@ -868,23 +877,26 @@ fn established_root_rebind_refuses_without_mutation_or_disk_changes(reload: bool
 #[test]
 fn legacy_config_resolution_seeds_host_config_once_and_preserves_metadata() {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("legacy-model", "/legacy");
+    let mut session = TestSession::new(ModelId::new("p", "legacy-model"), "/legacy");
     let legacy_meta = session.meta.clone();
     let config = StoredAgentConfig {
         cwd: "/restored".into(),
-        model: "discovered-model".into(),
+        model: model_id("discovered-model"),
         thinking: Some(StoredThinking::Adaptive),
         fast: true,
         workflow: true,
         compaction: None,
         mode: resolved_mode(),
-        options: [("host.option".to_owned(), "restored".to_owned())].into(),
+        options: StoredOptions {
+            values: [("host.option".to_owned(), "restored".to_owned())].into(),
+            pending_fast_model: None,
+        },
     };
     session.resolve_legacy_config(config.clone()).unwrap();
     let root = session.root_agent_id().unwrap();
     let revision = session.revision();
     let mut different = config.clone();
-    different.model = "must-not-overwrite".into();
+    different.model = model_id("must-not-overwrite");
     session.resolve_legacy_config(different).unwrap();
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     assert_eq!(session.revision(), revision);
@@ -905,7 +917,7 @@ fn legacy_config_resolution_seeds_host_config_once_and_preserves_metadata() {
 #[test_case(true, true; "canonical_tombstone_wins")]
 fn legacy_plan_migration_respects_canonical_presence(canonical: bool, tombstone: bool) {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/tmp");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/tmp");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     let mut record = plugin_record(
@@ -949,7 +961,7 @@ fn legacy_plan_migration_respects_canonical_presence(canonical: bool, tombstone:
 fn plan_metadata_is_load_only_and_root_rekey_preserves_plan_map(version: u32) {
     let tmp = TempDir::new().unwrap();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let header = serde_json::json!({"t":"header", "v":version, "id":id, "model":"model", "cwd":"/tmp", "created_at":1});
+    let header = serde_json::json!({"t":"header", "v":version, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1});
     let meta = serde_json::json!({"t":"meta", "title":"plan", "token_usage":null, "updated_at":2, "plan_path":"legacy.md", "plan_written":true});
     fs::write(jsonl_path(tmp.path(), id), format!("{header}\n{meta}\n")).unwrap();
     let mut session = TestSession::load_from(id, tmp.path()).unwrap();
@@ -992,7 +1004,7 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
     let dir = tmp.path();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let mut legacy = vec![
-        serde_json::json!({"t":"header", "v":2, "id":id, "model":"model", "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/model", "cwd":"/tmp", "created_at":1}),
         serde_json::json!({"t":"meta", "title":"legacy", "token_usage":null, "updated_at":2, "input_draft":PENDING_DRAFT, "queued_messages":[QUEUED]}),
     ];
     if let Some(messages) = queued_record {
@@ -1039,7 +1051,7 @@ fn v2_queue_folds_into_draft_on_load_and_migration(
     assert_eq!(session.messages().len(), usize::from(root_fork));
     assert_eq!(fs::read(&path).unwrap(), legacy);
 
-    migrate_v2_before_append(dir, &session).unwrap();
+    migrate_before_append(dir, &session).unwrap();
     let archive = archive_dir_for(dir, id).join("v2.jsonl");
     assert_eq!(fs::read(archive).unwrap(), legacy);
     assert!(
@@ -1065,7 +1077,7 @@ fn v2_post_links_migrate_to_durable_ids_and_survive_rewrite(case: &str, availabl
     const KEY: &str = "legacy-post-child";
     let tmp = TempDir::new().unwrap();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"m", "cwd":"/tmp", "created_at":1});
+    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/m", "cwd":"/tmp", "created_at":1});
     let child = serde_json::json!({
         "tool_use_id":KEY, "name":KEY, "ambiguous":case == "ambiguous", "agent_id":"old-id",
     });
@@ -1121,7 +1133,7 @@ fn v2_post_links_migrate_to_durable_ids_and_survive_rewrite(case: &str, availabl
         assert!(child.after_message.is_some());
         assert_eq!(child.post.agent, target);
     }
-    migrate_v2_before_append(tmp.path(), &loaded).unwrap();
+    migrate_before_append(tmp.path(), &loaded).unwrap();
     let rewritten = TestSession::load_from(id, tmp.path()).unwrap();
     assert_eq!(rewritten.posts(), loaded.posts());
 }
@@ -1131,7 +1143,7 @@ fn v2_post_links_migrate_to_durable_ids_and_survive_rewrite(case: &str, availabl
 fn v3_rejects_legacy_post_shapes(post: Value) {
     let tmp = TempDir::new().unwrap();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let header = serde_json::json!({"t":"header", "v":3, "id":id, "model":"m", "cwd":"/tmp", "created_at":1});
+    let header = serde_json::json!({"t":"header", "v":3, "id":id, "model":"p/m", "cwd":"/tmp", "created_at":1});
     let post = serde_json::json!({"t":"post", "d":post});
     fs::write(jsonl_path(tmp.path(), id), format!("{header}\n{post}\n")).unwrap();
     assert!(matches!(
@@ -1140,14 +1152,134 @@ fn v3_rejects_legacy_post_shapes(post: Value) {
     ));
 }
 
+/// A v3 log names every model by `provider/model-id` text: the header, the
+/// root config and its pending fast option, a child's spawn selection, and the
+/// usage keyed by bare id. It loads structured, and the first append archives
+/// it and rewrites it as the current version.
+#[test]
+fn v3_models_load_structured_and_migrate_before_append() {
+    const V3_PROVIDER: &str = "openrouter";
+    const V3_MODEL: &str = "openai/gpt-oss-120b";
+    const V3_SPEC: &str = "openrouter/openai/gpt-oss-120b";
+    const CHILD_SPEC: &str = "anthropic/claude-haiku-4";
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let root = AgentId::generate();
+    let child = AgentId::generate();
+    let agent = |seq: u64, agent: AgentId, parent: Option<AgentId>, spec: Value| {
+        serde_json::json!({"t":"agent", "seq":seq, "d":{
+            "id":agent, "parent":parent, "depth":u32::from(parent.is_some()),
+            "transcript_key":agent.to_string(), "lifecycle":"open", "ancestry_unknown":false,
+            "label":null, "spawned_by_tool_use_id":null, "spec":spec, "restorable":{"Ok":null},
+            "usage":{}, "created_seq":seq, "updated_seq":seq, "legacy":false}})
+    };
+    let child_spec = serde_json::json!({"model":{"spec":CHILD_SPEC, "thinking":"high"},
+        "system":"", "tools":[], "audience":"general", "mcp":false, "output_schema":null,
+        "name":null, "silent":false, "auto_deliver":true, "inherit_provider":false,
+        "mode_ceiling":{"restrict_write_to":null, "tools":null}, "plugin":null});
+    let records = [
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":V3_SPEC, "cwd":"/tmp", "created_at":1}),
+        agent(1, root, None, Value::Null),
+        agent(2, child, Some(root), child_spec),
+        serde_json::json!({"t":"state", "d":{"seq":3, "agent":root, "generation":0, "change":{
+            "kind":"config", "cwd":"/tmp", "model":V3_SPEC, "thinking":null, "fast":false,
+            "workflow":false, "mode":serde_json::to_value(resolved_mode()).unwrap(),
+            "options":{"fast_pending_model":V3_SPEC, "kept":"yes"}}}}),
+        serde_json::json!({"t":"usage", "token_usage":null, "usage_by_model":{V3_MODEL:{"input":7}}}),
+    ];
+    let legacy = encode_records(&records).unwrap();
+    let path = jsonl_path(dir, id);
+    fs::write(&path, &legacy).unwrap();
+
+    let model = ModelId::new(V3_PROVIDER, V3_MODEL);
+    let loaded = TestSession::load_from(id, dir).unwrap();
+    assert_eq!(loaded.model, model);
+    let state = loaded.latest_state().unwrap();
+    let config = state.scopes[&Some(root)].config.as_ref().unwrap();
+    assert_eq!(config.model, model);
+    assert_eq!(config.options.pending_fast_model.as_ref(), Some(&model));
+    assert_eq!(
+        config.options.values,
+        [("kept".to_owned(), "yes".to_owned())].into()
+    );
+    let spawned = loaded.agents()[&child].spec.as_ref().unwrap();
+    assert_eq!(
+        spawned.model.model_id(),
+        Some(ModelId::new("anthropic", "claude-haiku-4"))
+    );
+    assert!(spawned.model.settings.thinking.is_some());
+    assert_eq!(loaded.usage_by_model()[&model].input, 7);
+
+    migrate_before_append(dir, &loaded).unwrap();
+    assert_eq!(
+        fs::read(archive_dir_for(dir, id).join("v3.jsonl")).unwrap(),
+        legacy
+    );
+    let rewritten = fs::read_to_string(&path).unwrap();
+    assert!(!rewritten.contains(V3_SPEC));
+    let header: Value = serde_json::from_str(rewritten.lines().next().unwrap()).unwrap();
+    assert_eq!(header["v"], super::LOG_FORMAT_VERSION);
+    let reloaded = TestSession::load_from(id, dir).unwrap();
+    assert_same_session(&reloaded, &loaded);
+    assert_eq!(reloaded.usage_by_model(), loaded.usage_by_model());
+}
+
+/// Usage was keyed by bare id; a session that moved between providers must
+/// give each id the provider whose config the log recorded for it.
+#[test]
+fn v3_usage_follows_the_provider_each_model_was_configured_under() {
+    const FIRST: &str = "anthropic/claude-haiku-4";
+    const SECOND: &str = "openrouter/openai/gpt-oss-120b";
+    let tmp = TempDir::new().unwrap();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let root = AgentId::generate();
+    let config = |seq: u64, model: &str| {
+        serde_json::json!({"t":"state", "d":{"seq":seq, "agent":root, "generation":0, "change":{
+            "kind":"config", "cwd":"/tmp", "model":model, "thinking":null, "fast":false,
+            "workflow":false, "mode":serde_json::to_value(resolved_mode()).unwrap(),
+            "options":{}}}})
+    };
+    let records = [
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":SECOND, "cwd":"/tmp", "created_at":1}),
+        config(1, FIRST),
+        config(2, SECOND),
+        serde_json::json!({"t":"usage", "token_usage":null, "usage_by_model":{
+            "claude-haiku-4":{"input":3}, "openai/gpt-oss-120b":{"input":5}}}),
+    ];
+    fs::write(
+        jsonl_path(tmp.path(), id),
+        encode_records(&records).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    let usage = loaded.usage_by_model();
+    assert_eq!(usage.len(), 2);
+    assert_eq!(usage[&ModelId::new("anthropic", "claude-haiku-4")].input, 3);
+    assert_eq!(
+        usage[&ModelId::new("openrouter", "openai/gpt-oss-120b")].input,
+        5
+    );
+}
+
+#[test]
+fn v3_unparseable_model_text_is_unreadable() {
+    let tmp = TempDir::new().unwrap();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let header = serde_json::json!({"t":"header", "v":3, "id":id, "model":"no-provider", "cwd":"/tmp", "created_at":1});
+    fs::write(jsonl_path(tmp.path(), id), format!("{header}\n")).unwrap();
+    assert!(TestSession::load_from(id, tmp.path()).is_err());
+}
+
 #[test]
 fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
     let tmp = TempDir::new().unwrap();
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
-    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"legacy-model", "cwd":"/legacy", "created_at":1});
+    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"p/legacy-model", "cwd":"/legacy", "created_at":1});
     let child = serde_json::json!({
         "tool_use_id":"duplicate", "agent_id":"old-id", "name":"legacy",
-        "model":"legacy-child-model", "thinking":{"kind":"off"}, "fast":true,
+        "model":"p/legacy-child-model", "thinking":{"kind":"off"}, "fast":true,
     });
     let meta = serde_json::json!({
         "t":"meta", "title":"legacy", "token_usage":null, "updated_at":2,
@@ -1207,7 +1339,7 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
         assert!(agent.spec.is_none());
         if agent.transcript_key == "duplicate" {
             let config = view.scopes[&Some(agent.id)].config.as_ref().unwrap();
-            assert_eq!(config.model, "legacy-child-model");
+            assert_eq!(config.model, ModelId::new("p", "legacy-child-model"));
             assert_eq!(config.thinking, Some(StoredThinking::Off));
             assert!(config.fast);
         }
@@ -1252,11 +1384,11 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
         .clone()
         .unwrap();
     assert_eq!(config.mode, resolved_mode());
-    assert_eq!(config.model, "legacy-model");
+    assert_eq!(config.model, ModelId::new("p", "legacy-model"));
     assert_eq!(config.cwd, "/legacy");
     assert_eq!(config.thinking, Some(StoredThinking::Off));
     assert!(config.fast && config.workflow);
-    assert_eq!(config.options, legacy_meta.session_options);
+    assert_eq!(config.options.values, legacy_meta.session_options);
     assert_eq!(
         reloaded.subagent_messages()["orphan"][0],
         user_message("orphan history")
@@ -1267,7 +1399,7 @@ fn v2_migration_preserves_legacy_metadata_and_resolves_mode_only_on_request() {
 #[test_case(b"{\"t\":\"agent\",\"seq\":1,\"d\":{}}\n"; "malformed_agent")]
 fn malformed_v3_records_refuse_load_without_modifying_disk(record: &[u8]) {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.save_to(tmp.path()).unwrap();
     let path = jsonl_path(tmp.path(), session.id);
     OpenOptions::new()
@@ -1318,7 +1450,7 @@ fn prune_orphans_drops_unreachable_tool_state() {
     fn ids(m: &Value) -> Vec<String> {
         vec![m.as_str().unwrap().to_owned()]
     }
-    let mut session: TestSession = Session::new("model", "/p");
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message("task-live".into());
     let live = register_child(&mut session, "task-live");
     let stale = register_child(&mut session, "task-stale");
@@ -1345,7 +1477,10 @@ fn prune_orphans_drops_unreachable_tool_state() {
 fn roundtrip_save_load() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/home/test/project");
+    let mut session: TestSession = Session::new(
+        ModelId::new("anthropic", "claude-sonnet-4"),
+        "/home/test/project",
+    );
     session.push_message(user_message("hello"));
     register_child(&mut session, "tool-1");
     session.set_subagent_messages(
@@ -1356,7 +1491,7 @@ fn roundtrip_save_load() {
 
     let loaded = TestSession::load_from(session.id, dir).unwrap();
     assert_eq!(loaded.id, session.id);
-    assert_eq!(loaded.model, "anthropic/claude-sonnet-4");
+    assert_eq!(loaded.model, ModelId::new("anthropic", "claude-sonnet-4"));
     assert_eq!(loaded.cwd, "/home/test/project");
     assert_eq!(loaded.messages().len(), 1);
     assert_eq!(loaded.subagent_messages["tool-1"].len(), 2);
@@ -1368,7 +1503,7 @@ fn roundtrip_save_load() {
 fn v2_migration_publishes_durable_files(blocked: bool) {
     let dir = TempDir::new().unwrap();
     let dir = dir.path();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.save_to(dir).unwrap();
     let path = jsonl_path(dir, session.id);
     let original = fs::read(&path).unwrap();
@@ -1415,9 +1550,10 @@ fn v2_migration_publishes_durable_files(blocked: bool) {
 fn roundtrip_usage_by_model() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+    let mut session: TestSession =
+        Session::new(ModelId::new("anthropic", "claude-sonnet-4"), "/project");
     session.add_model_usage(
-        "claude-sonnet-4",
+        &model_id("claude-sonnet-4"),
         StoredTokenUsage {
             input: 100,
             output: 20,
@@ -1427,7 +1563,7 @@ fn roundtrip_usage_by_model() {
         },
     );
     session.add_model_usage(
-        "claude-haiku-4",
+        &model_id("claude-haiku-4"),
         StoredTokenUsage {
             input: 30,
             output: 10,
@@ -1438,15 +1574,18 @@ fn roundtrip_usage_by_model() {
     session.save_to(dir).unwrap();
 
     let loaded = TestSession::load_from(session.id, dir).unwrap();
-    let sonnet = &loaded.usage_by_model()["claude-sonnet-4"];
+    let sonnet = &loaded.usage_by_model()[&model_id("claude-sonnet-4")];
     assert_eq!(sonnet.input, 100);
     assert_eq!(sonnet.output, 20);
     assert_eq!(sonnet.cache_read, 40);
     assert_eq!(sonnet.total_input(), 145);
     assert_eq!(sonnet.cost, Some(SONNET_COST));
-    assert_eq!(loaded.usage_by_model()["claude-haiku-4"].total(), 40);
     assert_eq!(
-        loaded.usage_by_model()["claude-haiku-4"].cost,
+        loaded.usage_by_model()[&model_id("claude-haiku-4")].total(),
+        40
+    );
+    assert_eq!(
+        loaded.usage_by_model()[&model_id("claude-haiku-4")].cost,
         Some(HAIKU_COST)
     );
 }
@@ -1459,14 +1598,21 @@ fn usage(input: u32, cost: Option<f64>) -> StoredTokenUsage {
     }
 }
 
-fn saved_usage_by_model(dir: &Path, id: MakimaId) -> Value {
+/// The usage entry the last saved meta record holds for {model}.
+fn saved_usage(dir: &Path, id: MakimaId, model: &ModelId) -> Value {
     let text = fs::read_to_string(jsonl_path(dir, id)).unwrap();
     let meta = text
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .rfind(|record| record["t"] == "meta")
         .expect("saved session has a meta record");
-    meta["usage_by_model"].clone()
+    meta["usage_by_model"]
+        .as_array()
+        .expect("usage is a list of entries")
+        .iter()
+        .find(|entry| entry["provider"] == *model.provider && entry["id"] == *model.id)
+        .expect("saved usage has an entry for the model")
+        .clone()
 }
 
 /// An entry without `cost` loads unpriced with its counters intact, and
@@ -1475,7 +1621,7 @@ fn saved_usage_by_model(dir: &Path, id: MakimaId) -> Value {
 fn unpriced_usage_entry_stays_unpriced_on_disk() {
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let json = format!(
-        r#"{{"t":"header","v":2,"id":"{FIXTURE_ID}","model":"m","cwd":"/","created_at":0}}
+        r#"{{"t":"header","v":2,"id":"{FIXTURE_ID}","model":"p/m","cwd":"/","created_at":0}}
 {{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"m":{{"input":7,"output":3}}}}}}"#
     );
     let tmp = TempDir::new().unwrap();
@@ -1486,7 +1632,7 @@ fn unpriced_usage_entry_stays_unpriced_on_disk() {
     .unwrap();
 
     let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
-    let entry = loaded.usage_by_model()["m"];
+    let entry = loaded.usage_by_model()[&model_id("m")];
     assert_eq!(entry.cost, None, "no key means unpriced, not free");
     assert_eq!((entry.input, entry.output), (7, 3));
 
@@ -1494,7 +1640,7 @@ fn unpriced_usage_entry_stays_unpriced_on_disk() {
     fs::create_dir(&dir).unwrap();
     loaded.save_to(&dir).unwrap();
     assert!(
-        saved_usage_by_model(&dir, id)["m"].get("cost").is_none(),
+        saved_usage(&dir, id, &model_id("m")).get("cost").is_none(),
         "an unpriced entry writes no cost key"
     );
 }
@@ -1506,21 +1652,22 @@ fn unpriced_usage_entry_stays_unpriced_on_disk() {
 fn recorded_costs_survive_a_reload_and_keep_adding_up() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
-    session.add_model_usage("claude-sonnet-4", usage(100, Some(SONNET_COST)));
-    session.add_model_usage("claude-haiku-4", usage(30, None));
+    let mut session: TestSession =
+        Session::new(ModelId::new("anthropic", "claude-sonnet-4"), "/project");
+    session.add_model_usage(&model_id("claude-sonnet-4"), usage(100, Some(SONNET_COST)));
+    session.add_model_usage(&model_id("claude-haiku-4"), usage(30, None));
     session.save_to(dir).unwrap();
 
-    let on_disk = saved_usage_by_model(dir, session.id);
-    assert_eq!(on_disk["claude-sonnet-4"]["cost"], Value::from(SONNET_COST));
+    let on_disk = saved_usage(dir, session.id, &model_id("claude-sonnet-4"));
+    assert_eq!(on_disk["cost"], Value::from(SONNET_COST));
 
     let mut loaded = TestSession::load_from(session.id, dir).unwrap();
-    loaded.add_model_usage("claude-sonnet-4", usage(50, None));
-    loaded.add_model_usage("claude-haiku-4", usage(10, Some(HAIKU_COST)));
+    loaded.add_model_usage(&model_id("claude-sonnet-4"), usage(50, None));
+    loaded.add_model_usage(&model_id("claude-haiku-4"), usage(10, Some(HAIKU_COST)));
 
-    let sonnet = loaded.usage_by_model()["claude-sonnet-4"];
+    let sonnet = loaded.usage_by_model()[&model_id("claude-sonnet-4")];
     assert_eq!((sonnet.input, sonnet.cost), (150, Some(SONNET_COST)));
-    let haiku = loaded.usage_by_model()["claude-haiku-4"];
+    let haiku = loaded.usage_by_model()[&model_id("claude-haiku-4")];
     assert_eq!((haiku.input, haiku.cost), (40, Some(HAIKU_COST)));
 }
 
@@ -1528,7 +1675,7 @@ fn recorded_costs_survive_a_reload_and_keep_adding_up() {
 fn usage_by_model_absent_when_meta_omits_it() {
     let id: MakimaId = FIXTURE_ID.parse().unwrap();
     let json = format!(
-        r#"{{"t":"header","v":2,"id":"{FIXTURE_ID}","model":"m","cwd":"/","created_at":0}}
+        r#"{{"t":"header","v":2,"id":"{FIXTURE_ID}","model":"p/m","cwd":"/","created_at":0}}
 {{"t":"meta","title":"t","token_usage":null,"updated_at":0}}"#
     );
     let tmp = TempDir::new().unwrap();
@@ -1542,7 +1689,7 @@ fn usage_by_model_absent_when_meta_omits_it() {
 fn roundtrip_jsonl_incremental() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("first"));
 
     session.save_to(dir).unwrap();
@@ -1591,7 +1738,7 @@ fn durable_post_references_retain_transcript_keys(reload: bool) {
     const CHILD_KEY: &str = "post-child-transcript";
     const DESCENDANT_KEY: &str = "post-descendant-transcript";
     const ORPHAN_KEY: &str = "post-orphan-transcript";
-    let mut session = TestSession::new("m", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     let mut ids = Vec::new();
@@ -1639,7 +1786,7 @@ fn prune_orphans_retains_live_children_and_recursive_message_and_post_references
             .map(|id| vec![id.to_owned()])
             .unwrap_or_default()
     }
-    let mut session = TestSession::new("m", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
     session.push_message(Value::String(POST_AGENT.into()));
     for (id, references) in [
         (POST_AGENT, vec![Value::String(MESSAGE_DESCENDANT.into())]),
@@ -1675,7 +1822,7 @@ fn prune_orphans_retains_live_children_and_recursive_message_and_post_references
 #[test]
 fn bootstrap_history_uses_current_root_metadata_over_retained_events() {
     let directory = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     let mut snapshot = HistorySnapshot::new(vec![user_message(PENDING_DRAFT)]);
     snapshot.conversation = Some(super::ConversationState::new("old-conversation".into()));
     session.adopt_history(&snapshot);
@@ -1691,7 +1838,7 @@ fn bootstrap_history_uses_current_root_metadata_over_retained_events() {
 #[test]
 fn compacted_history_metadata_round_trips_and_survives_draft_update() {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("m", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
     let mut snapshot = HistorySnapshot::new(vec![user_message("summary")]);
     snapshot.compacted = true;
     session.adopt_history(&snapshot);
@@ -1717,7 +1864,7 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
 fn crash_recovery_truncated_line() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("survives"));
     session.save_to(dir).unwrap();
 
@@ -1733,7 +1880,7 @@ fn crash_recovery_truncated_line() {
 fn rewind_compact() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     for i in 0..10 {
         session.push_message(user_message(&format!("msg-{i}")));
     }
@@ -1767,7 +1914,7 @@ fn archive_dir_for(dir: &Path, id: MakimaId) -> PathBuf {
 fn rewrite_without_shrink_does_not_archive() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("model", "/p");
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
     session.save_to(dir).unwrap();
 
@@ -1781,7 +1928,7 @@ fn rewrite_without_shrink_does_not_archive() {
 fn delete_removes_offload_dir() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("model", "/p");
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
     session.save_to(dir).unwrap();
     let offload = offload_dir(dir, session.id);
@@ -1794,7 +1941,7 @@ fn delete_removes_offload_dir() {
 
 #[cfg(any(unix, windows))]
 fn prepare_delete_targets(dir: &Path) -> (TestSession, PathBuf, PathBuf) {
-    let mut session: TestSession = Session::new("model", "/p");
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
     session.push_message(user_message("two"));
     session.save_to(dir).unwrap();
@@ -1836,7 +1983,7 @@ fn delete_does_not_follow_replaced_sessions_directory() {
     fs::create_dir_all(&state_root).unwrap();
     let external_sessions = external.path().join(SESSIONS_DIR);
     fs::create_dir_all(&external_sessions).unwrap();
-    let mut session: TestSession = Session::new("model", "/p");
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
     session.save_to(&external_sessions).unwrap();
     let external_jsonl = jsonl_path(&external_sessions, session.id);
@@ -1857,7 +2004,7 @@ fn delete_removes_nested_offload_links_without_following_them() {
     let tmp = TempDir::new().unwrap();
     let external = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("model", "/p");
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
     session.push_message(user_message("one"));
     session.save_to(dir).unwrap();
     let offload = offload_dir(dir, session.id);
@@ -1888,9 +2035,9 @@ fn load_nonexistent_returns_not_found() {
 fn list_filters_by_cwd() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s1: TestSession = Session::new("m", "/project-a");
-    let mut s2: TestSession = Session::new("m", "/project-b");
-    let mut s3: TestSession = Session::new("m", "/project-a");
+    let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project-a");
+    let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/project-b");
+    let mut s3: TestSession = Session::new(ModelId::new("p", "m"), "/project-a");
     s1.save_to(dir).unwrap();
     s2.save_to(dir).unwrap();
     s3.save_to(dir).unwrap();
@@ -1906,10 +2053,10 @@ fn list_filters_by_cwd() {
 fn list_all_in_returns_every_cwd_with_directory() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s1: TestSession = Session::new("m", "/a");
+    let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/a");
     s1.updated_at = 100;
     s1.save_to(dir).unwrap();
-    let mut s2: TestSession = Session::new("m", "/b");
+    let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/b");
     s2.updated_at = 200;
     s2.save_to(dir).unwrap();
 
@@ -1925,7 +2072,7 @@ fn list_all_in_returns_every_cwd_with_directory() {
 fn list_in_flags_open_elsewhere() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.save_to(dir).unwrap();
 
     let list = TestSession::list_in("/project", dir).unwrap();
@@ -1947,7 +2094,7 @@ fn list_in_flags_open_elsewhere() {
 fn delete_from_is_not_blocked_by_own_session_lock() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.save_to(dir).unwrap();
     let lease = session_lock::claim(dir, &s.id).unwrap().unwrap();
 
@@ -1977,9 +2124,9 @@ fn tamper_cached_title(dir: &Path, id: MakimaId) {
 fn list_serves_all_cwds_from_cache_after_one_scan() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut a: TestSession = Session::new("m", "/project-a");
+    let mut a: TestSession = Session::new(ModelId::new("p", "m"), "/project-a");
     a.save_to(dir).unwrap();
-    let mut b: TestSession = Session::new("m", "/project-b");
+    let mut b: TestSession = Session::new(ModelId::new("p", "m"), "/project-b");
     b.save_to(dir).unwrap();
     TestSession::list_in("/project-a", dir).unwrap();
 
@@ -1995,10 +2142,10 @@ fn list_serves_all_cwds_from_cache_after_one_scan() {
 fn list_rescans_changed_file_and_prunes_deleted() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s1: TestSession = Session::new("m", "/project");
+    let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s1.push_message(user_message("hi"));
     s1.save_to(dir).unwrap();
-    let mut s2: TestSession = Session::new("m", "/project");
+    let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s2.save_to(dir).unwrap();
     TestSession::list_in("/project", dir).unwrap();
 
@@ -2024,7 +2171,7 @@ fn dirty_persisted_title_normalized_on_list_and_load() {
     const NORMALIZED: &str = "line one line two";
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("hi"));
     s.save_to(dir).unwrap();
     s.title = "line one\n\n\tline two".into();
@@ -2041,7 +2188,7 @@ fn dirty_persisted_title_normalized_on_list_and_load() {
 fn list_survives_bad_scan_cache(content: Option<&[u8]>) {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.save_to(dir).unwrap();
     if let Some(content) = content {
         fs::write(dir.join(SCAN_CACHE_FILE), content).unwrap();
@@ -2062,14 +2209,14 @@ fn save_with_time(session: &mut TestSession, dir: &Path, time: u64) {
 fn latest_returns_most_recent_for_cwd() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s1: TestSession = Session::new("m", "/project");
+    let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s1.title = "first".into();
     save_with_time(&mut s1, dir, 1000);
 
-    let mut s2: TestSession = Session::new("m", "/other");
+    let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/other");
     save_with_time(&mut s2, dir, 2000);
 
-    let mut s3: TestSession = Session::new("m", "/project");
+    let mut s3: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s3.title = "latest".into();
     save_with_time(&mut s3, dir, 3000);
 
@@ -2081,7 +2228,7 @@ fn latest_returns_most_recent_for_cwd() {
 fn latest_falls_back_when_index_stale() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.save_to(dir).unwrap();
 
     let index_path = dir.join(CWD_INDEX_FILE);
@@ -2096,9 +2243,9 @@ fn latest_falls_back_when_index_stale() {
 fn delete_removes_file_and_cwd_index() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s1: TestSession = Session::new("m", "/project");
+    let mut s1: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s1.save_to(dir).unwrap();
-    let mut s2: TestSession = Session::new("m", "/other");
+    let mut s2: TestSession = Session::new(ModelId::new("p", "m"), "/other");
     s2.save_to(dir).unwrap();
 
     TestSession::delete_from(s1.id, dir).unwrap();
@@ -2142,7 +2289,7 @@ fn load_with_corrupt_header_id_reports_missing_header() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     let id = MakimaId::generate();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.id = id;
 
     let path = jsonl_path(dir, id);
@@ -2162,7 +2309,7 @@ fn load_with_corrupt_header_id_reports_missing_header() {
 fn scan_counts_msg_records_and_ignores_other_tags() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
     s.push_message(user_message("two"));
     register_child(&mut s, "sub");
@@ -2179,7 +2326,7 @@ fn scan_counts_msg_records_and_ignores_other_tags() {
 fn scan_counts_appended_messages_after_cache_invalidation() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
     let path = jsonl_path(dir, s.id);
     write_jsonl(&path, &s);
@@ -2197,7 +2344,7 @@ fn scan_counts_appended_messages_after_cache_invalidation() {
 fn scan_ignores_msg_shaped_lines_that_are_not_msg_records() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
     let path = jsonl_path(dir, s.id);
     write_jsonl(&path, &s);
@@ -2221,7 +2368,7 @@ fn scan_ignores_msg_shaped_lines_that_are_not_msg_records() {
 fn scan_ignores_torn_msg_tail_like_the_loader() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut s: TestSession = Session::new("m", "/project");
+    let mut s: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     s.push_message(user_message("one"));
     let path = jsonl_path(dir, s.id);
     write_jsonl(&path, &s);
@@ -2247,7 +2394,7 @@ fn session_meta_default_yolo_is_none() {
 fn legacy_yolo_seeds_rules_without_metadata_authoring() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("test/model", "/tmp");
+    let mut session: TestSession = Session::new(ModelId::new("test", "model"), "/tmp");
     session.meta.yolo = Some(true);
     session.resolve_legacy_mode(resolved_mode()).unwrap();
     session.save_to(dir).unwrap();
@@ -2268,7 +2415,7 @@ fn load_wrong_version_jsonl_returns_error() {
         "t": "header",
         "v": 999,
         "id": FIXTURE_ID,
-        "model": "m",
+        "model": "p/m",
         "cwd": "/tmp",
         "created_at": 0
     });
@@ -2374,7 +2521,7 @@ fn session_meta_defaults_absent_fields() {
 fn legacy_config_seeds_state_without_metadata_authoring() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.meta.thinking = Some(StoredThinking::Budget { tokens: 8192 });
     session.meta.fast = true;
     session.meta.workflow = true;
@@ -2412,7 +2559,7 @@ fn corrupt_header_line_only_reports_missing_header() {
 fn empty_lines_in_jsonl_are_skipped() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("msg"));
     session.save_to(dir).unwrap();
 
@@ -2429,7 +2576,7 @@ fn empty_lines_in_jsonl_are_skipped() {
 #[test]
 fn replay_and_scan_expand_group_in_order() {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("m", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
     session.save_to(tmp.path()).unwrap();
     let agent = session.message_agent();
     let first = MakimaId::generate();
@@ -2477,7 +2624,7 @@ fn replay_and_scan_expand_group_in_order() {
 fn record_another_version_wrote_refuses_the_load_and_stays_on_disk(record: &[u8]) {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("first"));
     session.save_to(dir).unwrap();
 
@@ -2506,7 +2653,7 @@ fn record_another_version_wrote_refuses_the_load_and_stays_on_disk(record: &[u8]
 #[test_case(false; "unsupported_version")]
 fn incompatible_header_refuses_load_and_scan_without_touching_session(feature: bool) {
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new("model", "/project");
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("preserved"));
     session.save_to(tmp.path()).unwrap();
     let path = jsonl_path(tmp.path(), session.id);
@@ -2548,7 +2695,7 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     const TITLE: &str = "renamed session";
     const CONTEXT_SIZE: u32 = 42;
     let tmp = TempDir::new().unwrap();
-    let mut session: TestSession = Session::new("model", CWD);
+    let mut session: TestSession = Session::new(ModelId::new("p", "model"), CWD);
     session.push_message(user_message(PROMPT));
     session.meta.context_size = CONTEXT_SIZE;
     session.save_to(tmp.path()).unwrap();
@@ -2599,7 +2746,7 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
 fn usage_records_restore_latest_aggregate_totals() {
     const MODEL: &str = "usage-model";
     let tmp = TempDir::new().unwrap();
-    let mut session = TestSession::new(MODEL, "/project");
+    let mut session = TestSession::new(model_id(MODEL), "/project");
     session.save_to(tmp.path()).unwrap();
     let path = jsonl_path(tmp.path(), session.id);
     let mut file = OpenOptions::new().append(true).open(&path).unwrap();
@@ -2612,7 +2759,7 @@ fn usage_records_restore_latest_aggregate_totals() {
         let usage = serde_json::json!({"input": input});
         let record = SessionRecord::<Value, Value, Value>::Usage {
             token_usage: usage.clone(),
-            usage_by_model: HashMap::from([(MODEL.to_owned(), totals)]),
+            usage_by_model: HashMap::from([(model_id(MODEL), totals)]),
         };
         file.write_all(&encode_records(&[record]).unwrap()).unwrap();
         file.sync_all().unwrap();
@@ -2620,7 +2767,7 @@ fn usage_records_restore_latest_aggregate_totals() {
         assert_eq!(loaded.token_usage, usage);
         assert_eq!(
             loaded.usage_by_model(),
-            &HashMap::from([(MODEL.to_owned(), totals)])
+            &HashMap::from([(model_id(MODEL), totals)])
         );
     }
 }
@@ -2629,7 +2776,7 @@ fn usage_records_restore_latest_aggregate_totals() {
 fn scan_returns_latest_title_after_multiple_appends() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("first"));
     session.save_to(dir).unwrap();
 
@@ -2650,9 +2797,9 @@ fn scan_returns_latest_title_after_multiple_appends() {
 fn scan_returns_default_title_for_header_only_file() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let session: TestSession = Session::new("m", "/project");
+    let session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     let path = jsonl_path(dir, session.id);
-    let header = serde_json::json!({"t":"header","v":2,"id":session.id,"model":"m","cwd":"/project","created_at":0});
+    let header = serde_json::json!({"t":"header","v":2,"id":session.id,"model":"p/m","cwd":"/project","created_at":0});
     fs::write(&path, format!("{}\n", header)).unwrap();
 
     let list = TestSession::list_in("/project", dir).unwrap();
@@ -2664,7 +2811,7 @@ fn scan_returns_default_title_for_header_only_file() {
 fn scan_handles_large_meta_record() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let mut session: TestSession = Session::new("m", "/project");
+    let mut session: TestSession = Session::new(ModelId::new("p", "m"), "/project");
     session.push_message(user_message("msg"));
     session.save_to(dir).unwrap();
 

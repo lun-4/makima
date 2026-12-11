@@ -476,6 +476,7 @@ impl ActorInner {
                         input: Some(input),
                         promoted: None,
                         preambles: Vec::new(),
+                        after_message: None,
                     },
                 }))
                 .chain(release_input.then_some(JournalChange {
@@ -522,6 +523,7 @@ impl ActorInner {
                     ),
                     promoted: None,
                     preambles: state.preambles.iter().map(|(id, _)| *id).collect(),
+                    after_message: None,
                 },
             )?;
             state.preambles.clear();
@@ -1932,6 +1934,7 @@ impl AgentActorHandle {
                         input: Some(serde_json::to_value(&entry.input).ok()?),
                         promoted: Some(id),
                         preambles: Vec::new(),
+                        after_message: None,
                     },
                 )
                 .inspect_err(|error| {

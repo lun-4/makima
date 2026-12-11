@@ -4,7 +4,7 @@ use crate::modes::{self, ModeError, ModeId, RestoredMode};
 use crate::state::{
     StateAccess, StateEdit, StateError, StateRevision, StateScope, StateSlot, StateSlotSpec,
 };
-use makima_domain::ModelSelection;
+use makima_domain::ModelSelectionPatch;
 use makima_domain::id::AgentId;
 use makima_storage::session_state::StoredModeSnapshot;
 use makima_storage::{
@@ -88,7 +88,7 @@ pub fn approval_edit(
     target: &AgentRef,
     path: &Path,
     content: String,
-    selection: ModelSelection,
+    selection: ModelSelectionPatch,
 ) -> Result<StateEdit, StateError> {
     let access = target.state_access();
     let slot = slot(&access)?;
@@ -135,7 +135,7 @@ pub(crate) fn set_written_with_access(
 pub fn set_staged_model(
     target: &AgentRef,
     path: &Path,
-    selection: ModelSelection,
+    selection: ModelSelectionPatch,
 ) -> Result<StateRevision, StateError> {
     update_entry(&target.state_access(), path, |entry| {
         entry.staged_model = (!selection.is_empty()).then_some(selection)

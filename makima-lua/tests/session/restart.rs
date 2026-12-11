@@ -24,9 +24,9 @@ use makima_lua::{
     test_support::{InMemoryFs, run_command},
 };
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelTiers,
-    PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, RegisteredProvider,
-    RequestDelivery, RequestOptions, StreamResponse, ThinkingConfig,
+    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelSettings,
+    ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
+    RegisteredProvider, RequestDelivery, StreamResponse, ThinkingConfig,
     login::{AuthSpec, AuthStatus, InteractionService},
     provider::{BoxFuture, Provider},
 };
@@ -127,7 +127,7 @@ makima.api.register_tool({
     schema = { type = "object", properties = {} },
     handler = function(_, ctx)
         local selection = ctx:model()
-        return makima.json.encode({ model = selection.spec, thinking = selection.thinking, fast = selection.fast,
+        return makima.json.encode({ model = selection.provider .. "/" .. selection.id, thinking = selection.thinking, fast = selection.fast,
             workflow = ctx:workflow(), mode = ctx:mode(), cwd = assert(ctx:resolve_path(".")) })
     end,
 })
@@ -252,7 +252,7 @@ makima.api.register_command({
             assert(root:set_option(ctx, "restart_probe.transient", "saved"))
         elseif input.action == "configure_authority" then
             local root = assert(makima.agent.get(ctx, assert(makima.agent.root(ctx))))
-            assert(root:set_model(ctx, { spec = input.model, thinking = "high", fast = true }))
+            assert(root:set_model(ctx, { provider = input.model:match("^([^/]+)/"), id = input.model:match("^[^/]+/(.+)$"), thinking = "high", fast = true }))
             assert(root:set_mode(ctx, "plan") == "plan")
             assert(root:set_option(ctx, "workflow", "enabled"))
             assert(root:set_option(ctx, "yolo", input.yolo and "enabled" or "disabled"))
@@ -263,7 +263,7 @@ makima.api.register_command({
             local root = assert(makima.agent.get(ctx, assert(makima.agent.root(ctx))))
             for _, agent in ipairs({ root, assert(makima.agent.get(ctx, saved(input.path).agent_id)) }) do
                 local config = assert(agent:config(ctx))
-                assert(config.model.spec == input.model and config.model.thinking == "high" and config.model.fast)
+                assert(config.model.provider .. "/" .. config.model.id == input.model and config.model.thinking == "high" and config.model.fast)
                 assert(config.mode == "plan" and config.options.workflow == "enabled")
                 assert(config.options.yolo == (input.yolo and "enabled" or "disabled"))
                 assert(config.options["restart_probe.choice"] == "saved")
@@ -304,8 +304,9 @@ makima.api.register_command({
             local agent = assert(makima.agent.get(ctx, saved(input.path).agent_id))
             local selection, err = agent:set_model(ctx, input.model)
             assert(selection, err)
-            assert(selection.spec == input.model)
-            assert(assert(agent:config(ctx)).model.spec == input.model)
+            assert(selection.provider .. "/" .. selection.id == input.model)
+            local configured = assert(agent:config(ctx)).model
+            assert(configured.provider .. "/" .. configured.id == input.model)
         elseif input.action == "read" then
             inspect(ctx, input, input.closed)
         elseif input.action == "resume" then
@@ -316,7 +317,7 @@ makima.api.register_command({
             assert(result.status == "completed", result.error)
             assert(agent:is_live() and assert(agent:status(ctx)).live)
             local config = assert(agent:config(ctx))
-            assert(config.model.spec == input.model and config.mode == (input.mode or "plan"))
+            assert(config.model.provider .. "/" .. config.model.id == input.model and config.mode == (input.mode or "plan"))
             if input.kind == "structured" then
                 assert(#result.output == 1 and result.output[1].answer == 42 and result.captured.answer == 42)
                 local previous = assert(assert(agent:turn(ctx, ids.turn_id)):result(ctx))
@@ -360,10 +361,7 @@ makima.api.register_command({
 fn restart_host_reloads_plugins_and_session() {
     let dir = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(dir.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        dir.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, dir.path().to_str().unwrap());
     session.push_message(makima_providers::Message::user(SAVED_MESSAGE.into()));
     session.save(&state).unwrap();
     let session_id = session.id;
@@ -443,7 +441,7 @@ struct Request {
     system: String,
     messages: Vec<Message>,
     tools: Value,
-    opts: RequestOptions,
+    opts: ModelSettings,
 }
 
 struct RestartProvider {
@@ -474,7 +472,7 @@ impl Provider for RestartProvider {
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -493,7 +491,7 @@ impl Provider for RestartProvider {
             );
         }
         self.requests.lock().unwrap().push(Request {
-            model: model.spec(),
+            model: model.id.to_string(),
             system: system.into(),
             messages: messages.into(),
             tools: tools.clone(),
@@ -515,10 +513,7 @@ fn agent_host_with_mcp(
     mcp: Option<McpSession>,
 ) -> RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        state_dir.to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, state_dir.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(
@@ -676,7 +671,8 @@ fn restart_reactivation_refreshes_catalog_miss_and_retries_without_admission(
         &host,
         json!({ "action": "create", "model": model_spec, "path": path }),
     );
-    let (provider_id, model_id) = Model::parse_spec(model_spec).unwrap();
+    let parsed = support::model_id(model_spec);
+    let (provider_id, model_id) = (parsed.provider.as_ref(), parsed.id.as_ref());
     let models = Arc::new(Mutex::new(if failure == "discovery_failure" {
         Err(DISCOVERY_ERROR.to_owned())
     } else {
@@ -752,7 +748,8 @@ fn restart_reactivation_uses_cached_model_without_discovery(discovery_fails: boo
         &host,
         json!({ "action": "create", "model": CHILD_MODEL, "path": path }),
     );
-    let (provider_id, model_id) = Model::parse_spec(CHILD_MODEL).unwrap();
+    let parsed = support::model_id(CHILD_MODEL);
+    let (provider_id, model_id) = (parsed.provider.as_ref(), parsed.id.as_ref());
     let calls = Arc::new(Mutex::new(0));
     let registry = Arc::new(ProviderRegistry::new(
         vec![RegisteredProvider {
@@ -970,7 +967,7 @@ fn durable_child_model_change_publishes_prepared_journal_without_reacquiring_it(
     let state = stored.latest_state().unwrap();
     assert_eq!(
         state.scopes[&Some(child_id)].config.as_ref().unwrap().model,
-        UPDATED_CHILD_MODEL
+        support::model_id(UPDATED_CHILD_MODEL)
     );
     let host = host.restart_host(dir.path());
     command(
@@ -1019,8 +1016,8 @@ fn restart_missing_tool_leaves_child_unchanged_then_reactivation_uses_current_ha
             "replacement echo definition",
         )
         .replace(
-            "model = selection.spec",
-            &format!("handler = {REPLACEMENT_HANDLER:?}, model = selection.spec"),
+            "model = selection.provider",
+            &format!("handler = {REPLACEMENT_HANDLER:?}, model = selection.provider"),
         );
     host.host
         .load_source("restart_echo_replacement", &replacement)
@@ -1203,8 +1200,8 @@ fn post_spawn_options_and_root_cwd_survive_restart_without_retargeting_child() {
         .as_ref()
         .unwrap();
     assert_eq!(root.cwd, resolved_cwd.to_str().unwrap());
-    assert_eq!(root.options[OPTION], SAVED_OPTION_VALUE);
-    assert_eq!(root.options[TRANSIENT_OPTION], SAVED_OPTION_VALUE);
+    assert_eq!(root.options.values[OPTION], SAVED_OPTION_VALUE);
+    assert_eq!(root.options.values[TRANSIENT_OPTION], SAVED_OPTION_VALUE);
     assert_eq!(provider.request_count(), 2);
     drop(coordinator);
     let host = host.restart_host(dir.path());
@@ -1305,7 +1302,7 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
     .unwrap();
     for id in [root_id, child_id] {
         let config = folded.scopes[&Some(id)].config.as_ref().unwrap();
-        assert_eq!(config.model, CHILD_MODEL);
+        assert_eq!(config.model, support::model_id(CHILD_MODEL));
         assert!(config.fast && config.workflow);
         assert_eq!(config.mode.id, "plan");
         assert_eq!(
@@ -1318,8 +1315,8 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
         .as_ref()
         .unwrap()
         .options;
-    assert_eq!(options[OPTION], SAVED_OPTION_VALUE);
-    assert_eq!(options[TRANSIENT_OPTION], SAVED_OPTION_VALUE);
+    assert_eq!(options.values[OPTION], SAVED_OPTION_VALUE);
+    assert_eq!(options.values[TRANSIENT_OPTION], SAVED_OPTION_VALUE);
     assert_eq!(folded.scopes[&None].rules, rules);
     assert_eq!(folded.scopes[&None].yolo, Some(yolo));
     let files = host.fs.files();
@@ -1350,9 +1347,9 @@ fn restart_folded_config_and_shared_rules_override_legacy_metadata(yolo: bool) {
         .collect();
     let mut child = stored.agents()[&child_id].clone();
     let spawn_model = &mut child.spec.as_mut().unwrap().model;
-    spawn_model.spec = Some(UPDATED_CHILD_MODEL.into());
-    spawn_model.thinking = Some(ThinkingConfig::Effort(Effort::Low));
-    spawn_model.fast = Some(false);
+    spawn_model.model = support::model_id(UPDATED_CHILD_MODEL).into();
+    spawn_model.settings.thinking = Some(ThinkingConfig::Effort(Effort::Low));
+    spawn_model.settings.fast = Some(false);
     child.updated_seq = stored.next_state_seq();
     stored.push_agent_revision(child.updated_seq, child.clone());
     stored.save(&state_dir).unwrap();
@@ -1675,7 +1672,8 @@ fn concurrent_public_lua_sends_reactivate_one_resident_and_keep_both_turns() {
     let (entered, discovery) = flume::bounded(1);
     let (release, released) = flume::bounded(1);
     let calls = Arc::new(Mutex::new(0));
-    let (provider_id, model_id) = Model::parse_spec(CHILD_MODEL).unwrap();
+    let parsed = support::model_id(CHILD_MODEL);
+    let (provider_id, model_id) = (parsed.provider.as_ref(), parsed.id.as_ref());
     let registry = Arc::new(ProviderRegistry::new(
         vec![RegisteredProvider {
             id: provider_id.into(),

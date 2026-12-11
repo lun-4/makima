@@ -24,7 +24,7 @@ use makima_agent::{AgentId, AgentMode, DoneReason, EventSender, ModeId, ToolOutp
 use makima_agent::{TurnCancellationReason, TurnOutcome};
 use makima_commands::TargetCapabilities;
 use makima_config::ToolKey;
-use makima_domain::{Effort, StoredThinking};
+use makima_domain::{Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, StoredThinking};
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Bundle, PluginHost};
@@ -36,7 +36,7 @@ use makima_providers::{
 };
 use makima_providers::{
     ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
-    ModelSelection, RequestDelivery, Role, ThinkingConfig,
+    RequestDelivery, Role, ThinkingConfig,
 };
 use makima_storage::checkpoint::{ClaimingWriter, accept_all};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
@@ -88,7 +88,7 @@ const CANCELLED: &str = "cancelled";
 const END_TURN: &str = "end_turn";
 const ANSWERED_ID: i64 = 1001;
 const UNKNOWN_ID: i64 = 1002;
-const DISCOVERED_SPEC: &str = "openrouter/discovered-model";
+const DISCOVERED_SPEC: &str = "acp-test/discovered-model";
 const FAST_SPEC: &str = "anthropic/claude-opus-4-8";
 const OFFLINE_SPEC: &str = "openai/gpt-5";
 const SAVED_PLAN_FILE: &str = "saved-plan.md";
@@ -107,21 +107,24 @@ static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
 
 /// The providers of the specs above: only [`FAST_SPEC`] supports fast mode.
 fn spec_providers() -> Arc<ProviderRegistry> {
-    let model = |spec: &'static str, fast| {
-        let (provider, id) = Model::parse_spec(spec).unwrap();
-        let info = ModelInfo {
-            supports_thinking: Some(true),
-            supports_vision: Some(true),
-            supports_fast: Some(FastSupport::from(fast)),
-            ..ModelInfo::id_only(id.into())
-        };
-        (provider, vec![info])
-    };
-    Arc::new(makima_providers::test_util::offline_registry(vec![
-        model(FAST_SPEC, true),
-        model(OFFLINE_SPEC, false),
-        model(SPAWN_TEST_SPEC, false),
-    ]))
+    let models = [
+        (model_id(FAST_SPEC), true),
+        (model_id(OFFLINE_SPEC), false),
+        (model_id(SPAWN_TEST_SPEC), false),
+    ];
+    let providers = models
+        .iter()
+        .map(|(model, fast)| {
+            let info = ModelInfo {
+                supports_thinking: Some(true),
+                supports_vision: Some(true),
+                supports_fast: Some(FastSupport::from(*fast)),
+                ..ModelInfo::id_only(model.id.to_string())
+            };
+            (&*model.provider, vec![info])
+        })
+        .collect();
+    Arc::new(makima_providers::test_util::offline_registry(providers))
 }
 const ACP_TURN_END: &str = "turn end ";
 const PARKED_THOUGHT: &str = "parked thought";
@@ -148,7 +151,7 @@ fn test_event_source(raw: Receiver<Envelope>) -> Arc<SessionEventPump> {
 
 struct RecordingAcpProvider {
     name: &'static str,
-    requests: Sender<(&'static str, String, bool)>,
+    requests: Sender<(&'static str, ModelId, bool)>,
     nested: bool,
     permission: bool,
 }
@@ -161,7 +164,7 @@ impl makima_providers::provider::Provider for RecordingAcpProvider {
         system: &'a str,
         tools: &'a Value,
         events: &'a Sender<makima_providers::ProviderEvent>,
-        options: makima_providers::RequestOptions,
+        options: makima_providers::ModelSettings,
         session: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -170,7 +173,7 @@ impl makima_providers::provider::Provider for RecordingAcpProvider {
         Result<makima_providers::StreamResponse, makima_agent::AgentError>,
     > {
         self.requests
-            .send((self.name, model.spec(), options.fast))
+            .send((self.name, model.id.clone(), options.fast))
             .unwrap();
         if self.nested {
             let prompt = messages
@@ -357,7 +360,7 @@ async fn managed_test_session(
     >,
 ) -> (
     makima_lua::PluginHost,
-    Receiver<(&'static str, String, bool)>,
+    Receiver<(&'static str, ModelId, bool)>,
     TempDir,
     Receiver<String>,
 ) {
@@ -398,7 +401,7 @@ async fn managed_test_session(
                 assert(assert(root:set_model(ctx, {{ fast = true }})).fast)
                 assert(assert(root:config(ctx)).model.fast)
                 local config = assert(root:config(ctx))
-                assert(config.model.fast and config.model.spec == "{FAST_SPEC}", makima.json.encode(config))
+                assert(config.model.fast and config.model.provider .. "/" .. config.model.id == "{FAST_SPEC}", makima.json.encode(config))
                 local view, view_err = makima.fn.winsaveview()
                 assert(view == nil and view_err == "{no_ui}", view_err)
             end,
@@ -456,7 +459,7 @@ async fn managed_test_session(
             system_prompt_override: Some(String::new()),
             answers: true,
             ..InteractiveParams::new(
-                spec_providers().model(FAST_SPEC).unwrap(),
+                spec_providers().model(&model_id(FAST_SPEC)).unwrap(),
                 spec_providers(),
                 Arc::default(),
                 Arc::new(makima_agent::ModeRegistry::builtin()),
@@ -489,7 +492,7 @@ async fn managed_test_session(
     .await
     .unwrap();
     let state = TempDir::new().unwrap();
-    let mut child_seed = StoredSession::new(FAST_SPEC, "/tmp");
+    let mut child_seed = StoredSession::new(model_id(FAST_SPEC), "/tmp");
     child_seed.id = id.id();
     let child_checkpoint = Arc::new(match sync_gate {
         Some(gate) => SessionWriter::with_io(
@@ -611,7 +614,7 @@ impl makima_providers::provider::Provider for EndTurnProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a Sender<makima_providers::ProviderEvent>,
-        _: makima_providers::RequestOptions,
+        _: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -651,7 +654,7 @@ impl makima_providers::provider::Provider for ParkedProvider {
         _: &'a str,
         _: &'a Value,
         events: &'a Sender<makima_providers::ProviderEvent>,
-        _: makima_providers::RequestOptions,
+        _: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -946,20 +949,17 @@ fn test_coordinator_with(
             >,
     >,
 ) -> makima_agent::session::coordinator::SessionCoordinatorHandle {
-    let mut model_specs = vec![
-        Arc::from(model),
-        Arc::from(FAST_SPEC),
-        Arc::from(OFFLINE_SPEC),
-    ];
-    model_specs.sort();
-    model_specs.dedup();
+    let model = model_id(model);
+    let mut model_ids = vec![model.clone(), model_id(FAST_SPEC), model_id(OFFLINE_SPEC)];
+    model_ids.sort();
+    model_ids.dedup();
     makima_agent::session::coordinator::SessionCoordinatorHandle::register(
         makima_agent::session::coordinator::SessionCoordinatorParams {
             session_id,
             catalog,
             definitions: makima_agent::session::coordinator::builtin_option_definitions(
-                model,
-                model_specs,
+                &model,
+                model_ids,
                 false,
                 false,
                 false,
@@ -975,12 +975,12 @@ fn test_coordinator_with(
 }
 
 fn spawn_test_providers(provider: Arc<dyn Provider>) -> Arc<ProviderRegistry> {
-    let (provider_id, model_id) = Model::parse_spec(SPAWN_TEST_SPEC).unwrap();
+    let model = model_id(SPAWN_TEST_SPEC);
     Arc::new(ProviderRegistry::new(
         vec![RegisteredProvider {
-            id: provider_id.into(),
-            display_name: provider_id.into(),
-            models: vec![ModelInfo::id_only(model_id.into())],
+            id: model.provider.clone(),
+            display_name: model.provider,
+            models: vec![ModelInfo::id_only(model.id.to_string())],
             backend: Arc::new(FixedProviderBackend(provider)),
             auth: AuthSpec::default(),
             docs: None,
@@ -1039,7 +1039,7 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
             isolated_release: None,
         }));
         let mut params = test_params(
-            providers.model(SPAWN_TEST_SPEC).unwrap(),
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
             directory.path().to_path_buf(),
         );
         params.providers = providers;
@@ -1054,8 +1054,10 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
             dispatch: None,
         };
         let raw = if resumed {
-            let mut session =
-                StoredSession::new(SPAWN_TEST_SPEC, &directory.path().to_string_lossy());
+            let mut session = StoredSession::new(
+                model_id(SPAWN_TEST_SPEC),
+                &directory.path().to_string_lossy(),
+            );
             session.bind_root_id(AgentId::generate()).unwrap();
             session.save(&storage).unwrap();
             serde_json::json!({ "params": { "sessionId": session.id.to_string(), "cwd": directory.path(), "mcpServers": [] } })
@@ -1137,7 +1139,10 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
             release: permits,
             isolated_release: None,
         }));
-        let mut params = test_params(providers.model(SPAWN_TEST_SPEC).unwrap(), cwd.into());
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
         params.providers = providers;
         let (slot_requests, slot_replies) = flume::unbounded();
         if scenario == RestoredRootScenario::CancelWhileQueued {
@@ -1147,7 +1152,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                 slots
             });
         }
-        let mut seed = StoredSession::new(SPAWN_TEST_SPEC, &cwd.to_string_lossy());
+        let mut seed = StoredSession::new(model_id(SPAWN_TEST_SPEC), &cwd.to_string_lossy());
         seed.bind_root_id(AgentId::generate()).unwrap();
         seed.push_message(Message::user(OLD_PROMPT.into()));
         seed.push_message(Message {
@@ -1433,11 +1438,14 @@ fn acp_reload_active_session_keeps_state_published_during_shutdown() {
         let directory = TempDir::new().unwrap();
         let providers = spec_providers();
         let mut params = test_params(
-            providers.model(SPAWN_TEST_SPEC).unwrap(),
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
             directory.path().to_path_buf(),
         );
         params.providers = providers;
-        let mut seed = StoredSession::new(SPAWN_TEST_SPEC, &directory.path().to_string_lossy());
+        let mut seed = StoredSession::new(
+            model_id(SPAWN_TEST_SPEC),
+            &directory.path().to_string_lossy(),
+        );
         let root_id = AgentId::generate();
         seed.bind_root_id(root_id).unwrap();
         seed.save(&params.storage).unwrap();
@@ -1467,7 +1475,7 @@ fn acp_reload_active_session_keeps_state_published_during_shutdown() {
             .clone()
             .unwrap();
         config.workflow = !config.workflow;
-        config.options.insert(
+        config.options.values.insert(
             makima_agent::session::options::WORKFLOW_OPTION_ID.into(),
             if config.workflow {
                 makima_agent::session::options::ENABLED_VALUE
@@ -1663,7 +1671,7 @@ fn server_with_parked_provider(
     let events = makima_lua::EventHandle::disconnected_for_test();
     let mut services = HeadlessServices::new("ACP", &catalog, events.clone());
     let params = test_params(
-        spec_providers().model(OFFLINE_SPEC).unwrap(),
+        spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
         PathBuf::from("/project"),
     );
     let mut interactive = interactive_params(&params, params.initial_wd.clone(), false);
@@ -1680,7 +1688,7 @@ fn server_with_parked_provider(
     interactive.registry = registry;
     let directory = TempDir::new().unwrap();
     let storage = StateDir::from_path(directory.path().to_path_buf());
-    let mut seed = StoredSession::new(OFFLINE_SPEC, "/project");
+    let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), "/project");
     seed.replace_messages(history);
     let handle = smol::block_on(open(OpenRequest {
         params: interactive,
@@ -1692,7 +1700,7 @@ fn server_with_parked_provider(
             skip_startup_if_children_continue: true,
         },
         options: Default::default(),
-        model_options: vec![Arc::from(FAST_SPEC), Arc::from(OFFLINE_SPEC)],
+        model_options: vec![model_id(FAST_SPEC), model_id(OFFLINE_SPEC)],
         prepare: Box::new(move |model| {
             Box::pin(async move {
                 Ok(PreparedProvider {
@@ -1812,7 +1820,10 @@ fn sessions_directory_failure_leaves_no_active_session() {
         let cwd = TempDir::new().unwrap();
         let state_path = cwd.path().join("not-a-directory");
         std::fs::write(&state_path, "file").unwrap();
-        let params = test_params(spec_providers().model(OFFLINE_SPEC).unwrap(), state_path);
+        let params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            state_path,
+        );
         let (mut srv, _, _, turns) = server_awaiting_answer();
         let request = serde_json::json!({
             "params": { "cwd": cwd.path(), "mcpServers": [] }
@@ -1886,7 +1897,7 @@ fn switching_back_to_session_preserves_intervening_append() {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let mut params = test_params(
-            spec_providers().model(OFFLINE_SPEC).unwrap(),
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
             cwd.path().to_path_buf(),
         );
         params.providers = spec_providers();
@@ -1948,13 +1959,13 @@ fn busy_session_load_keeps_active_session_and_same_id_can_retry() {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let mut params = test_params(
-            spec_providers().model(OFFLINE_SPEC).unwrap(),
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
             cwd.path().to_path_buf(),
         );
         params.providers = spec_providers();
         let (mut srv, _, _, turns) = server_awaiting_answer();
         let active = srv.session.as_ref().unwrap().handle.session_id.id();
-        let mut seed = StoredSession::new(OFFLINE_SPEC, &cwd.path().to_string_lossy());
+        let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), &cwd.path().to_string_lossy());
         seed.save(&params.storage).unwrap();
         let dir = params.storage.ensure_subdir(SESSIONS_DIR).unwrap();
         let lock = session_lock::claim(&dir, &seed.id).unwrap().unwrap();
@@ -2412,7 +2423,13 @@ fn test_providers(models: Arc<Mutex<Vec<ModelInfo>>>) -> Arc<ProviderRegistry> {
 }
 
 fn test_model(spec: &str) -> Model {
-    test_providers(Arc::default()).model(spec).unwrap()
+    test_providers(Arc::default())
+        .model(&model_id(spec))
+        .unwrap()
+}
+
+fn model_id(text: &str) -> ModelId {
+    ModelId::parse(text).unwrap()
 }
 
 #[test]
@@ -2892,7 +2909,7 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
         let (mut srv, _, out_rx, turns) = server_awaiting_answer();
         let old_session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
         let params = test_params(
-            spec_providers().model(OFFLINE_SPEC).unwrap(),
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
             PathBuf::from("/project"),
         );
         handle_prompt(
@@ -2943,7 +2960,7 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
 
         let cwd = TempDir::new().unwrap();
         let params = test_params(
-            spec_providers().model(OFFLINE_SPEC).unwrap(),
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
             cwd.path().to_owned(),
         );
         handle_line(
@@ -2981,7 +2998,7 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
 #[test]
 fn child_authentication_failure_does_not_fail_parent_prompt() {
     use makima_lua::ui_sink::{HeadlessUi, HostUi};
-    use makima_providers::{ProviderEvent, RequestOptions, StopReason, StreamResponse};
+    use makima_providers::{ModelSettings, ProviderEvent, StopReason, StreamResponse};
 
     const CHILD_PROMPT: &str = "Check child authentication";
     const SPAWN_ID: &str = "spawn-auth-child";
@@ -2999,7 +3016,7 @@ fn child_authentication_failure_does_not_fail_parent_prompt() {
             _: &'a str,
             _: &'a Value,
             _: &'a Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             _: RequestDelivery,
@@ -3092,7 +3109,10 @@ fn child_authentication_failure_does_not_fail_parent_prompt() {
         )
         .unwrap();
         let providers = spawn_test_providers(Arc::new(ChildAuthProvider));
-        let mut params = test_params(providers.model(SPAWN_TEST_SPEC).unwrap(), cwd.path().into());
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.path().into(),
+        );
         params.providers = providers;
         params.lua_event_handle = host.event_handle();
         params.command_registry = host.command_registry();
@@ -4291,7 +4311,7 @@ fn event_pump_reports_standalone_compaction_usage(
             event: AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
                 message: Message::default(),
                 usage: TokenUsage::default(),
-                model: OFFLINE_SPEC.to_owned(),
+                model: model_id(OFFLINE_SPEC),
                 cost: Some(ROOT_COST),
                 context_size: Some(LAST_USED),
                 context_window: WINDOW,
@@ -4359,7 +4379,7 @@ fn standalone_compaction_usage_uses_the_current_model_window() {
             event: AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
                 message: Message::default(),
                 usage: TokenUsage::default(),
-                model: OFFLINE_SPEC.to_owned(),
+                model: model_id(OFFLINE_SPEC),
                 cost: None,
                 context_size: Some(COMPACTED),
                 context_window: window * 2,
@@ -4418,7 +4438,7 @@ fn event_pump_includes_subagent_cost_in_next_root_usage_update() {
         AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
             message: Message::default(),
             usage: TokenUsage::default(),
-            model: OFFLINE_SPEC.to_owned(),
+            model: model_id(OFFLINE_SPEC),
             cost: Some(cost),
             context_size: Some(0),
             context_window: 1,
@@ -4694,7 +4714,7 @@ fn subagent_activity(event: AgentEvent) -> Envelope {
             parent_tool_use_id: "task-reusable".to_owned(),
             name: "task".to_owned(),
             prompt: Some("reuse actor".to_owned()),
-            model: Some(OFFLINE_SPEC.to_owned()),
+            model: Some(model_id(OFFLINE_SPEC)),
             opts: None,
             cancel: None,
         }),
@@ -5211,7 +5231,7 @@ fn spawned_primary_turn_end_turn_releases_pending_operation() {
         let storage = TempDir::new().unwrap();
         let (mut srv, _, out_rx, _) = server_awaiting_answer();
         let providers = spawn_test_providers(Arc::new(EndTurnProvider));
-        let model = providers.model(SPAWN_TEST_SPEC).unwrap();
+        let model = providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap();
         let mut params = test_params(model, storage.path().to_path_buf());
         params.providers = providers;
         let request = serde_json::json!({
@@ -5419,7 +5439,7 @@ fn acp_immediate_prompt_and_option_change(lua_root_option: bool, nested: bool) {
         assert!(
             recorded
                 .iter()
-                .all(|(_, spec, fast)| spec == FAST_SPEC && !fast)
+                .all(|(_, model, fast)| *model == model_id(FAST_SPEC) && !fast)
         );
         let option_version = srv
             .session
@@ -5474,7 +5494,7 @@ fn acp_immediate_prompt_and_option_change(lua_root_option: bool, nested: bool) {
         assert!(
             received
                 .try_iter()
-                .all(|(_, spec, fast)| spec == FAST_SPEC && fast)
+                .all(|(_, model, fast)| model == model_id(FAST_SPEC) && fast)
         );
         assert!(
             out_rx
@@ -5517,7 +5537,10 @@ fn prompt_immediately_after_new_session_is_queued() {
             release,
             isolated_release: None,
         }));
-        let mut params = test_params(providers.model(SPAWN_TEST_SPEC).unwrap(), cwd.clone());
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.clone(),
+        );
         params.providers = providers;
         let request = serde_json::json!({
             "params": { "cwd": cwd, "mcpServers": [] }
@@ -5604,7 +5627,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         let models = Arc::default();
         let providers = test_providers(Arc::clone(&models));
         let model = providers
-            .model(&format!("{DISCOVERY_PROVIDER}/{DISCOVERY_MODEL_ID}"))
+            .model(&ModelId::new(DISCOVERY_PROVIDER, DISCOVERY_MODEL_ID))
             .unwrap();
         assert_ne!(model.context_window, DISCOVERED_WINDOW);
         let mut params = test_params(model, cwd.clone());
@@ -5641,7 +5664,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
 
         srv.catalog
             .apply(
-                vec![DISCOVERED_SPEC.to_owned()],
+                vec![model_id(DISCOVERED_SPEC)],
                 Some(DISCOVERY_PROVIDER.into()),
             )
             .await;
@@ -5656,7 +5679,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
             OrchestrationServices::available_models(&*orchestration, &root)
                 .unwrap()
                 .iter()
-                .any(|spec| spec == DISCOVERED_SPEC)
+                .any(|model| model.id == model_id(DISCOVERED_SPEC))
         );
         let options = loop {
             let update = out_rx.recv_async().await.unwrap();
@@ -5674,7 +5697,7 @@ fn discovery_reaches_the_root_its_catalog_and_the_client() {
         let version = read.options().version;
         srv.catalog
             .apply(
-                vec![DISCOVERED_SPEC.to_owned()],
+                vec![model_id(DISCOVERED_SPEC)],
                 Some(DISCOVERY_PROVIDER.into()),
             )
             .await;
@@ -5741,7 +5764,10 @@ fn completed_then_cancelled_session_can_be_replaced_and_prompted() {
         );
 
         let providers = spawn_test_providers(Arc::new(EndTurnProvider));
-        let mut params = test_params(providers.model(SPAWN_TEST_SPEC).unwrap(), cwd.clone());
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.clone(),
+        );
         params.providers = providers;
         new_session(
             &mut srv,
@@ -6263,9 +6289,9 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
             supports_thinking: Some(true),
             ..ModelInfo::id_only(THINKING_MODEL_ID.into())
         }])));
-        let spec = format!("{DISCOVERY_PROVIDER}/{THINKING_MODEL_ID}");
+        let thinking_model = ModelId::new(DISCOVERY_PROVIDER, THINKING_MODEL_ID);
         let mut session: Session<Message, TokenUsage, makima_agent::ToolOutput> =
-            Session::new(&spec, &tmp.path().to_string_lossy());
+            Session::new(thinking_model.clone(), &tmp.path().to_string_lossy());
         let original_root = AgentId::generate();
         session.bind_root_id(original_root).unwrap();
         session.replace_messages(vec![Message::user("planned".into())]);
@@ -6336,7 +6362,7 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
             )
             .unwrap();
         }
-        let model = providers.model(&spec).unwrap();
+        let model = providers.model(&thinking_model).unwrap();
         assert_eq!(model.supports_thinking(), Some(true));
         let mut params = test_params(model, tmp.path().to_path_buf());
         params.providers = providers;
@@ -6424,11 +6450,12 @@ fn failed_load_keeps_active_session_without_replaying_transcript() {
         let tmp = TempDir::new().unwrap();
         let providers = spec_providers();
         let mut params = test_params(
-            providers.model(OFFLINE_SPEC).unwrap(),
+            providers.model(&model_id(OFFLINE_SPEC)).unwrap(),
             tmp.path().to_path_buf(),
         );
         params.providers = providers;
-        let mut candidate = StoredSession::new(OFFLINE_SPEC, &tmp.path().to_string_lossy());
+        let mut candidate =
+            StoredSession::new(model_id(OFFLINE_SPEC), &tmp.path().to_string_lossy());
         candidate.replace_messages(vec![Message::user(PARKED_THOUGHT.into())]);
         candidate.save(&params.storage).unwrap();
         let conflicting_coordinator = test_coordinator(candidate.id, OFFLINE_SPEC);
@@ -6494,12 +6521,12 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let tmp = TempDir::new().unwrap();
         let providers = spec_providers();
         let mut params = test_params(
-            providers.model(OFFLINE_SPEC).unwrap(),
+            providers.model(&model_id(OFFLINE_SPEC)).unwrap(),
             tmp.path().to_path_buf(),
         );
         params.providers = providers;
         params.model_explicit = true;
-        let mut seed = StoredSession::new(FAST_SPEC, &tmp.path().to_string_lossy());
+        let mut seed = StoredSession::new(model_id(FAST_SPEC), &tmp.path().to_string_lossy());
         let root_id = AgentId::generate();
         seed.bind_root_id(root_id).unwrap();
         seed.meta
@@ -6530,14 +6557,14 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let active = srv.session.as_ref().unwrap();
         let root = active.handle.root().clone();
         assert_eq!(
-            root.effective_config().unwrap().unwrap().model.spec(),
-            OFFLINE_SPEC
+            root.effective_config().unwrap().unwrap().model.id,
+            model_id(OFFLINE_SPEC)
         );
         let saved = StoredSession::load(seed.id, &params.storage).unwrap();
         let view = saved.latest_state().unwrap();
         let config = view.scopes[&Some(root_id)].config.as_ref().unwrap();
-        assert_eq!(config.model, OFFLINE_SPEC);
-        assert_eq!(config.options[MODEL_OPTION_ID], OFFLINE_SPEC);
+        assert_eq!(config.model, model_id(OFFLINE_SPEC));
+        assert_eq!(config.options.values[MODEL_OPTION_ID], OFFLINE_SPEC);
         close_session(&mut srv).await;
     });
 }
@@ -6550,7 +6577,7 @@ fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str)
         let tmp = TempDir::new().unwrap();
         let providers = spec_providers();
         let mut params = test_params(
-            providers.model(OFFLINE_SPEC).unwrap(),
+            providers.model(&model_id(OFFLINE_SPEC)).unwrap(),
             tmp.path().to_path_buf(),
         );
         params.providers = providers;
@@ -6574,10 +6601,12 @@ fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str)
             .as_ref()
             .unwrap()
             .coordinator()
-            .set_model(ModelSelection {
-                spec: Some(Arc::from(FAST_SPEC)),
-                thinking: Some(high),
-                ..Default::default()
+            .set_model(ModelSelectionPatch {
+                model: model_id(FAST_SPEC).into(),
+                settings: ModelSettingsPatch {
+                    thinking: Some(high),
+                    ..Default::default()
+                },
             })
             .await
             .unwrap();
@@ -6591,7 +6620,7 @@ fn next_new_session_starts_on_the_saved_defaults(explicit: bool, expected: &str)
             .effective_config()
             .unwrap()
             .unwrap();
-        assert_eq!(config.model.spec(), expected);
+        assert_eq!(config.model.id, model_id(expected));
         assert_eq!(config.thinking, high);
         close_session(&mut srv).await;
     });
@@ -6602,7 +6631,7 @@ fn open_stored_session_for_test(
     id: MakimaId,
 ) -> Result<StoredSession, AcpError> {
     let providers = spec_providers();
-    let model = providers.model(OFFLINE_SPEC).unwrap();
+    let model = providers.model(&model_id(OFFLINE_SPEC)).unwrap();
     open_session(
         storage,
         SessionSource::Existing(id),
@@ -6634,7 +6663,7 @@ fn load_history_round_trips_stored_messages() {
         },
     ];
     let mut session: Session<Message, TokenUsage, makima_agent::ToolOutput> =
-        Session::new(OFFLINE_SPEC, "/project");
+        Session::new(model_id(OFFLINE_SPEC), "/project");
     session.replace_messages(messages.clone());
     session.save(&dir).unwrap();
 
@@ -6651,7 +6680,7 @@ fn load_history_restores_folded_config_and_rules() {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let mut session: Session<Message, TokenUsage, makima_agent::ToolOutput> =
-        Session::new(OFFLINE_SPEC, "/project");
+        Session::new(model_id(OFFLINE_SPEC), "/project");
     session.meta.yolo = Some(true);
     session.meta.fast = true;
     session.meta.workflow = true;
@@ -6693,7 +6722,11 @@ fn load_history_restores_folded_config_and_rules() {
     assert!(config.fast);
     assert!(config.workflow);
     assert_eq!(
-        config.options.get("bash.auto_mode").map(String::as_str),
+        config
+            .options
+            .values
+            .get("bash.auto_mode")
+            .map(String::as_str),
         Some("enabled")
     );
     assert!(restored.meta.yolo.is_none());
@@ -6716,7 +6749,7 @@ fn load_rejects_session_open_elsewhere() {
     let tmp = TempDir::new().unwrap();
     let dir = StateDir::from_path(tmp.path().to_path_buf());
     let mut session: Session<Message, TokenUsage, makima_agent::ToolOutput> =
-        Session::new(OFFLINE_SPEC, "/project");
+        Session::new(model_id(OFFLINE_SPEC), "/project");
     session.replace_messages(vec![Message::user("hi".into())]);
     session.save(&dir).unwrap();
     let id = session.id;
@@ -6805,7 +6838,10 @@ fn provider_auth_failure_returns_auth_required_for_its_prompt() {
             release: permits,
             isolated_release: None,
         }));
-        let mut params = test_params(providers.model(SPAWN_TEST_SPEC).unwrap(), cwd.into());
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
         params.providers = providers;
         let (out_tx, out_rx) = flume::unbounded();
         let mut server = Server {

@@ -1,3 +1,4 @@
+use makima_domain::ModelId;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,7 +7,7 @@ use arc_swap::ArcSwap;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, Invocation, Message, Model,
-    PreparedProvider, ProviderEvent, RequestDelivery, RequestOptions, RetryKind, Role, StopReason,
+    ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind, Role, StopReason,
     StreamResponse, TokenUsage,
 };
 use makima_storage::test_util::test_record;
@@ -75,7 +76,7 @@ impl Provider for MutatingModeProvider {
         _: &'a str,
         tools: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -117,7 +118,7 @@ impl Provider for StubStreamProvider {
         _: &'a str,
         _: &'a Value,
         ptx: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -167,7 +168,7 @@ impl Provider for ConversationProbe {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -219,7 +220,7 @@ impl Provider for DeliveringProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         delivery: RequestDelivery,
@@ -246,7 +247,7 @@ fn sent_messages(requests: &flume::Receiver<Captured>) -> Vec<Vec<Message>> {
 }
 
 fn default_model() -> Model {
-    Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
+    Model::from_id(ModelId::new("anthropic", "claude-sonnet-4-20250514"))
 }
 
 fn empty_response() -> StreamResponse {
@@ -1175,7 +1176,7 @@ fn actor_turn_runs_under_committed_policy(system: &str) {
     let policy = EffectiveAgentConfig::new(
         RunSettings {
             provider: Arc::clone(&params.provider),
-            model: Model::from_spec(MODEL_SPEC).unwrap(),
+            model: Model::from_id(ModelId::parse(MODEL_SPEC).unwrap()),
             fast: true,
             workflow: true,
             thinking: ThinkingConfig::Budget(TEST_THINKING_BUDGET),
@@ -1698,7 +1699,7 @@ fn root_and_child_completions_write_cumulative_usage_once() {
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let model = default_model();
-        let mut session = StoredSession::new(&model.spec(), TEST_CWD);
+        let mut session = StoredSession::new(model.id.clone(), TEST_CWD);
         let root = AgentId::generate();
         let child = AgentId::generate();
         session.bind_root_id(root).unwrap();
@@ -2462,7 +2463,7 @@ impl Provider for FlakyPreparation {
         system: &'a str,
         tools: &'a Value,
         events: &'a flume::Sender<ProviderEvent>,
-        options: RequestOptions,
+        options: ModelSettings,
         session: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -2689,7 +2690,7 @@ impl Provider for JoiningProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _: RequestDelivery,
@@ -2927,7 +2928,7 @@ impl Provider for PreparingProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _: RequestDelivery,

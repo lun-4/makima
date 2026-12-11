@@ -373,7 +373,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     let _discovery = server.catalog.discover(
         Arc::clone(&params.model_policy),
-        params.model.provider.to_string(),
+        params.model.id.provider.to_string(),
         |_| {},
     );
     let (in_tx, in_rx) = flume::unbounded::<String>();
@@ -564,7 +564,7 @@ async fn new_session(
         session_defaults::saved_model(&params.storage, &params.providers, &params.model_policy)
     };
     let model = model.as_ref().unwrap_or(&params.model);
-    let seed = StoredSession::new(&model.spec(), &req.cwd.to_string_lossy());
+    let seed = StoredSession::new(model.id.clone(), &req.cwd.to_string_lossy());
     let id = seed.id;
     let (snapshot, mode) = open_acp_session(
         srv,

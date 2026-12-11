@@ -262,7 +262,7 @@ impl<'t> EventLoop<'t> {
             }
         });
         let model_completion = Arc::new(ModelArgSource::new(
-            catalog.specs(),
+            catalog.models(),
             Arc::clone(&model_capabilities),
         ));
         let theme_completion = Arc::new(ThemeArgSource::new(
@@ -329,14 +329,14 @@ impl<'t> EventLoop<'t> {
             startup_warnings,
         );
 
-        let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.specs()));
+        let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
         ctx.catalog.attach(&orchestration);
         ctx.lua_event_handle
             .install_orchestration_services(orchestration.clone());
         let model_discovery = discover_models(
             &ctx.catalog,
             Arc::clone(&ctx.model_policy),
-            model.provider.to_string(),
+            model.id.provider.to_string(),
             warn_tx.clone(),
             internal_tx.clone(),
         );
@@ -531,17 +531,17 @@ impl<'t> EventLoop<'t> {
                 }
             }
             InternalEvent::ModelRediscovered {
-                spec,
+                id,
                 provider,
                 model,
-            } => self.apply_rediscovered_model(&spec, provider, model),
+            } => self.apply_rediscovered_model(&id, provider, model),
             InternalEvent::StartupPrepared {
-                spec,
+                model,
                 root,
                 targets,
                 result,
                 fallback_waiter,
-            } => self.complete_startup_prepare(spec, root, targets, result, fallback_waiter),
+            } => self.complete_startup_prepare(model, root, targets, result, fallback_waiter),
             InternalEvent::RuntimePrepared {
                 target,
                 session,

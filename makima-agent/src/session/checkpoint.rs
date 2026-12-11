@@ -8,11 +8,16 @@ use crate::{
 };
 use makima_domain::id::MakimaId;
 use makima_storage::{
-    checkpoint::CheckpointAck, checkpoint::CheckpointClaim, checkpoint::CheckpointError,
-    checkpoint::CheckpointFuture, checkpoint::CheckpointPublication, checkpoint::CheckpointRequest,
-    checkpoint::CheckpointWriter, session_state::StoredAgentConfig,
+    checkpoint::CheckpointAck,
+    checkpoint::CheckpointClaim,
+    checkpoint::CheckpointError,
+    checkpoint::CheckpointFuture,
+    checkpoint::CheckpointPublication,
+    checkpoint::CheckpointRequest,
+    checkpoint::CheckpointWriter,
+    session_state::{StoredAgentConfig, StoredOptions},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 const CONFIG_MODE_UNRESOLVED: &str = "agent mode definition is not resolved";
 
@@ -163,7 +168,7 @@ fn validate_session(
 
 pub fn stored_agent_config(
     config: &EffectiveAgentConfig,
-    options: BTreeMap<String, String>,
+    options: StoredOptions,
 ) -> Result<StoredAgentConfig, ConfigChangeError> {
     let definition = config
         .mode_def
@@ -171,7 +176,7 @@ pub fn stored_agent_config(
         .ok_or_else(|| ConfigChangeError::Rejected(Arc::from(CONFIG_MODE_UNRESOLVED)))?;
     Ok(StoredAgentConfig {
         cwd: config.context.cwd().to_string_lossy().into_owned(),
-        model: config.model.spec(),
+        model: config.model.id.clone(),
         thinking: Some(config.thinking.into()),
         fast: config.fast,
         workflow: config.workflow,

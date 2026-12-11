@@ -8,9 +8,9 @@ use super::plugins::LuaRuntime;
 use super::request::{Request, RequestLanes};
 use super::restore::{RestoreTracker, spawn_restore};
 use super::task::{
-    ScopedFuture, TaskCell, TaskScope, bind_plugin_owner, dispatch_host_autocmd, lock_cell,
-    resolve_root_buf, run_command_completion_scoped, run_command_scoped, run_detached, run_scoped,
-    set_lua_command_options, with_jobs,
+    CommandArgs, ScopedFuture, TaskCell, TaskScope, bind_plugin_owner, dispatch_host_autocmd,
+    lock_cell, resolve_root_buf, run_command_completion_scoped, run_command_scoped, run_detached,
+    run_scoped, with_jobs,
 };
 use super::tool_call::{
     compute_header, compute_mutable_path, run_describe, run_tool_call, run_tool_start,
@@ -25,11 +25,13 @@ use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
+use crate::api::ui::label::{LabelPolicies, run_policy};
 use crate::api::ui::{ClickRegions, StatusContentStore};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, HintWriter, StatusContentWriter, UiAction,
 };
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::into_lua_serde;
 use crate::api::util::picker::{PickerCallbacks, PickerEvent};
 use crate::api::{completion, timer};
 use crate::bundle::Bundle;
@@ -43,6 +45,7 @@ use makima_agent::{AgentReactivator, WakeError};
 use makima_commands::CommandRegistry;
 use makima_domain::LockExt;
 use mlua::{Function, Lua, Value as LuaValue};
+use serde::Serialize;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +58,14 @@ use std::time::{Duration, Instant};
 /// Lua dispatcher for more than a couple of frame intervals.
 const SPLASH_RENDER_DEADLINE: Duration = Duration::from_millis(100);
 const SPLASH_RENDER_KILL_GRACE: Duration = Duration::from_millis(100);
+
+/// The argument a tool buffer's click handler receives.
+#[derive(Serialize)]
+struct ClickPayload {
+    row: usize,
+}
+
+into_lua_serde!(ClickPayload);
 
 pub(crate) struct LuaThread {
     pub lanes: RequestLanes,
@@ -552,11 +563,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let lua = rt.lua.clone();
                                 ex.spawn(async move {
-                                    let options_invocation = invocation.clone();
+                                    let opts = CommandArgs::new(&invocation);
                                     let run = async {
                                         bind_plugin_owner(&lua, plugin.clone(), owner)?;
-                                        let opts = lua.create_table()?;
-                                        set_lua_command_options(&lua, &opts, &options_invocation)?;
                                         let ctx = target
                                             .map_err(mlua::Error::runtime)?
                                             .map(|target| LuaCtx::trusted_context_with_incarnation(
@@ -757,13 +766,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             };
                             let lua = rt.lua.clone();
                             let g = Rc::clone(&gate);
-                            let arg = match rt.lua.create_table() {
-                                Ok(t) => {
-                                    let _ = t.set("row", row);
-                                    LuaValue::Table(t)
-                                }
-                                Err(_) => LuaValue::Nil,
-                            };
+                            let arg = ClickPayload { row };
                             ex.spawn(async move {
                                 let slot = Some(g.acquire().await);
                                 let call = covered(
@@ -885,6 +888,32 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                     ));
                                 }
                             }
+                        }
+                        Request::MessageLabel { label, ctx, reply } => {
+                            let func = rt
+                                .lua
+                                .app_data_ref::<LabelPolicies>()
+                                .and_then(|policies| policies.function(&rt.lua, label));
+                            let Some(func) = func else {
+                                let _ = reply.send(None);
+                                continue;
+                            };
+                            let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
+                            let lua = rt.lua.clone();
+                            let g = Rc::clone(&gate);
+                            ex.spawn(async move {
+                                let slot = Some(g.acquire().await);
+                                let call = covered(
+                                    slot,
+                                    ScopedFuture::new(
+                                        lua.clone(),
+                                        handle,
+                                        run_policy(&lua, func, label, *ctx),
+                                    ),
+                                );
+                                let _ = reply.send(call.await);
+                            })
+                            .detach();
                         }
                         Request::Describe {
                             plugin,
