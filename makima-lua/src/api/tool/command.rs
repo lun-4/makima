@@ -630,7 +630,7 @@ fn register_arguments(
     let descriptors = match arguments {
         None => Vec::new(),
         Some(ArgumentsSpec::Raw { required }) => {
-            return Ok((CommandArguments::Raw { required }, Vec::new()));
+            return Ok((CommandArguments::raw(required), Vec::new()));
         }
         Some(ArgumentsSpec::Positional(descriptors)) => descriptors,
     };

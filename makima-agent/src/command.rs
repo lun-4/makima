@@ -715,7 +715,7 @@ pub fn register_commands(
                     name: Arc::from(command.display_name()),
                     aliases: Arc::from([]),
                     arguments: if command.has_args() {
-                        makima_commands::CommandArguments::Raw { required: false }
+                        makima_commands::CommandArguments::raw(false)
                     } else {
                         makima_commands::CommandArguments::Positional(Arc::from([]))
                     },

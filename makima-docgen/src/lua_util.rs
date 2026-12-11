@@ -308,7 +308,7 @@ fn parse_arguments(node: Node<'_>, source: &str) -> Result<CommandArguments> {
                 }
             }
         }
-        return Ok(CommandArguments::Raw { required });
+        return Ok(CommandArguments::raw(required));
     }
     let mut arguments = Vec::new();
     for field in fields {
@@ -852,7 +852,7 @@ mod tests {
         assert!(commands[1].tui_only);
         assert!(matches!(
             &commands[1].arguments,
-            CommandArguments::Raw { required: false }
+            CommandArguments::Raw { required: false, .. }
         ));
     }
 
@@ -898,7 +898,7 @@ mod tests {
         ));
         assert!(matches!(
             &commands[1].arguments,
-            CommandArguments::Raw { required: false }
+            CommandArguments::Raw { required: false, .. }
         ));
     }
 

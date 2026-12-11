@@ -343,7 +343,6 @@ pub struct BuiltinDefinition {
     pub description: &'static str,
     pub arguments: StaticCommandArguments,
     pub argument_completions: &'static [Option<StaticArgumentCompletion>],
-    pub argument_hint: Option<&'static str>,
     pub required_capabilities: TargetCapabilities,
 }
 
@@ -369,7 +368,7 @@ const RELOAD_CONTEXT: TargetCapabilities =
     TargetCapabilities::from_capability(TargetCapability::ReloadContext);
 
 macro_rules! builtin {
-    ($id:ident, $name:expr, $aliases:expr, $description:expr, typed $arguments:expr, $completions:expr, $hint:expr, $caps:expr $(,)?) => {
+    ($id:ident, $name:expr, $aliases:expr, $description:expr, typed $arguments:expr, $completions:expr, $caps:expr $(,)?) => {
         BuiltinDefinition {
             id: BuiltinId::$id,
             name: $name,
@@ -377,11 +376,10 @@ macro_rules! builtin {
             description: $description,
             arguments: StaticCommandArguments::Positional($arguments),
             argument_completions: $completions,
-            argument_hint: $hint,
             required_capabilities: $caps,
         }
     };
-    ($id:ident, $name:expr, $aliases:expr, $description:expr, raw $required:expr, $hint:expr, $caps:expr $(,)?) => {
+    ($id:ident, $name:expr, $aliases:expr, $description:expr, raw $required:expr, $raw_name:expr, $caps:expr $(,)?) => {
         BuiltinDefinition {
             id: BuiltinId::$id,
             name: $name,
@@ -389,9 +387,9 @@ macro_rules! builtin {
             description: $description,
             arguments: StaticCommandArguments::Raw {
                 required: $required,
+                name: Some($raw_name),
             },
             argument_completions: &[],
-            argument_hint: $hint,
             required_capabilities: $caps,
         }
     };
@@ -432,7 +430,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Browse and search tasks",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -441,7 +438,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         &[],
         "Summarize and compact conversation history",
         raw false,
-        Some("<instructions>"),
+        "instructions",
         COMPACTION,
     ),
     builtin!(
@@ -451,7 +448,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Start a new session",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         SESSION_REPLACEMENT,
     ),
     builtin!(
@@ -461,7 +457,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Show keybindings",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -471,7 +466,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Remove items from queue",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -481,7 +475,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Switch model",
         typed MODEL_ARGUMENTS,
         MODEL_COMPLETIONS,
-        Some("[spec] [thinking=value] [fast=true|false]"),
         MODEL,
     ),
     builtin!(
@@ -491,7 +484,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Switch color theme",
         typed THEME_ARGUMENTS,
         THEME_COMPLETIONS,
-        Some("<theme>"),
         INTERACTIVE,
     ),
     builtin!(
@@ -501,7 +493,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Configure MCP servers",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -511,7 +502,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Authenticate with an LLM provider",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -521,7 +511,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Change working directory. Quote paths containing spaces.",
         typed CD_ARGUMENTS,
         CD_COMPLETIONS,
-        None,
         CWD,
     ),
     builtin!(
@@ -530,7 +519,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         &[],
         "Ask a quick question (tools are never run, no history pollution)",
         raw true,
-        Some("<question>"),
+        "question",
         AGENT,
     ),
     builtin!(
@@ -540,7 +529,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Toggle YOLO mode (skip all permission prompts)",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         PERMISSIONS,
     ),
     builtin!(
@@ -550,7 +538,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Toggle fast mode on models that offer it",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         CONFIG,
     ),
     builtin!(
@@ -560,7 +547,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Toggle workflow mode (task tools callable inside code_execution)",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         CONFIG,
     ),
     builtin!(
@@ -570,7 +556,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Exit the application",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         LIFECYCLE,
     ),
     builtin!(
@@ -580,7 +565,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Reload plugins and config",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         RELOAD,
     ),
     builtin!(
@@ -590,7 +574,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Reload the session's recorded context from any agent",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         RELOAD_CONTEXT,
     ),
     builtin!(
@@ -600,7 +583,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Trust this folder and load its shared project config",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         RELOAD,
     ),
 ];
@@ -626,7 +608,10 @@ impl CommandSpec {
 impl BuiltinDefinition {
     pub fn spec(&self) -> CommandSpec {
         let arguments = match self.arguments {
-            StaticCommandArguments::Raw { required } => CommandArguments::Raw { required },
+            StaticCommandArguments::Raw { required, name } => CommandArguments::Raw {
+                required,
+                name: name.map(Arc::from),
+            },
             StaticCommandArguments::Positional(arguments) => {
                 let mut arguments: Vec<crate::arguments::PositionalArgument> =
                     arguments.iter().copied().map(Into::into).collect();
@@ -644,7 +629,7 @@ impl BuiltinDefinition {
             arguments,
             docs: CommandDocs {
                 summary: Arc::from(self.description),
-                argument_hint: self.argument_hint.map(Arc::from),
+                argument_hint: None,
             },
             required_capabilities: self.required_capabilities,
         }

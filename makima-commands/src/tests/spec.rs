@@ -117,7 +117,30 @@ fn builtin_argument_descriptors_carry_completion_metadata() {
         .find(|command| command.id == BuiltinId::Btw)
         .unwrap()
         .spec();
-    assert_eq!(btw.arguments, CommandArguments::Raw { required: true });
+    assert_eq!(btw.arguments, CommandArguments::named_raw(true, "question"));
+}
+
+fn variadic(mut argument: PositionalArgument) -> PositionalArgument {
+    argument.variadic = true;
+    argument
+}
+
+#[test_case(CommandArguments::Positional(Arc::from([])), None ; "no_arguments")]
+#[test_case(CommandArguments::raw(true), None ; "unnamed_raw")]
+#[test_case(CommandArguments::named_raw(true, "question"), Some("<question>") ; "required_raw")]
+#[test_case(CommandArguments::named_raw(false, "notes"), Some("[notes]") ; "optional_raw")]
+#[test_case(
+    CommandArguments::Positional(Arc::from([PositionalArgument::optional("model", ArgumentKind::Model)])),
+    Some("[model] [thinking=value] [fast=true|false]") ;
+    "model_lists_options"
+)]
+#[test_case(
+    CommandArguments::Positional(Arc::from([variadic(PositionalArgument::required("models", ArgumentKind::Model))])),
+    Some("<models>...") ;
+    "variadic_model"
+)]
+fn usage_hint_is_derived_from_arguments(arguments: CommandArguments, expected: Option<&str>) {
+    assert_eq!(arguments.usage_hint().as_deref(), expected);
 }
 
 #[test]

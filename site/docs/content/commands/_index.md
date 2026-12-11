@@ -16,13 +16,13 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | Command | Description | Mode | Arguments | Frontends |
 |---------|-------------|------|-----------|-----------|
 | `/tasks` | Browse and search tasks | none |  | TUI only |
-| `/compact` | Summarize and compact conversation history | raw (optional) | <instructions> | all |
+| `/compact` | Summarize and compact conversation history | raw (optional) | [instructions] | all |
 | `/new` | Start a new session | none |  | all |
 | `/clear` | Alias for `/new` | none |  | all |
 | `/help` | Show keybindings | none |  | TUI only |
 | `/queue` | Remove items from queue | none |  | TUI only |
-| `/model` | Switch model | typed | [spec] [thinking=value] [fast=true\|false] | all |
-| `/theme` | Switch color theme | typed | <theme> | TUI only |
+| `/model` | Switch model | typed | [model] [thinking=value] [fast=true\|false] | all |
+| `/theme` | Switch color theme | typed | [theme] | TUI only |
 | `/mcp` | Configure MCP servers | none |  | TUI only |
 | `/login` | Authenticate with an LLM provider | none |  | TUI only |
 | `/cd` | Change working directory. Quote paths containing spaces. | typed | [path] | all |

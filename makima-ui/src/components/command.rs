@@ -2021,7 +2021,7 @@ mod tests {
             spec: CommandSpec {
                 name: Arc::from(name),
                 aliases: Arc::from([]),
-                arguments: CommandArguments::Raw { required: false },
+                arguments: CommandArguments::raw(false),
                 docs: CommandDocs {
                     summary: Arc::from(summary),
                     argument_hint: None,

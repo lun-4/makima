@@ -40,8 +40,8 @@ fn argument_mode(arguments: &CommandArguments) -> &'static str {
     match arguments {
         CommandArguments::Positional(arguments) if arguments.is_empty() => "none",
         CommandArguments::Positional(_) => "typed",
-        CommandArguments::Raw { required: true } => "raw (required)",
-        CommandArguments::Raw { required: false } => "raw (optional)",
+        CommandArguments::Raw { required: true, .. } => "raw (required)",
+        CommandArguments::Raw { required: false, .. } => "raw (optional)",
     }
 }
 
@@ -385,7 +385,7 @@ mod tests {
             name: "/custom".into(),
             description: "Custom".into(),
             argument_hint: Some("<title>".into()),
-            arguments: CommandArguments::Raw { required: false },
+            arguments: CommandArguments::raw(false),
             tui_only: false,
         };
         let mut generated = String::new();
@@ -403,7 +403,7 @@ mod tests {
             &mut generated,
             "name|value",
             "line 1\nline 2",
-            &CommandArguments::Raw { required: true },
+            &CommandArguments::raw(true),
             None,
             TargetCapabilities::NONE,
         );

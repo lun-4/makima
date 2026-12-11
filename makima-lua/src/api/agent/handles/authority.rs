@@ -305,7 +305,7 @@ mod tests {
                     spec: CommandSpec {
                         name: Arc::from(QUEUED_COMPACT_COMMAND),
                         aliases: Arc::from([]),
-                        arguments: CommandArguments::Raw { required: false },
+                        arguments: CommandArguments::raw(false),
                         docs: CommandDocs {
                             summary: Arc::from(COMPACT_INSTRUCTIONS),
                             argument_hint: None,

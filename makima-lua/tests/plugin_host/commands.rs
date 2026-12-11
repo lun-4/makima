@@ -111,7 +111,7 @@ fn goal_bundled_command_metadata_and_disable(enabled: bool) {
     if let Some(goal) = goal {
         assert_eq!(
             goal.spec().arguments,
-            makima_commands::CommandArguments::Raw { required: false }
+            makima_commands::CommandArguments::raw(false)
         );
         assert!(
             goal.spec()

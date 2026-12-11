@@ -11,6 +11,8 @@ use makima_domain::{ModelOption, ModelSelectionError};
 use crate::dispatch::CommandError;
 use crate::spec::{ModelQuery, parse_model_selection, parse_model_selections};
 
+const MODEL_OPTION_FREE_VALUE: &str = "value";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticArgumentKind {
     String,
@@ -32,7 +34,10 @@ pub struct StaticPositionalArgument {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticCommandArguments {
     Positional(&'static [StaticPositionalArgument]),
-    Raw { required: bool },
+    Raw {
+        required: bool,
+        name: Option<&'static str>,
+    },
 }
 
 impl StaticPositionalArgument {
@@ -200,10 +205,28 @@ impl PositionalArgument {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandArguments {
     Positional(Arc<[PositionalArgument]>),
-    Raw { required: bool },
+    /// Unparsed text; `name` describes it in usage hints.
+    Raw {
+        required: bool,
+        name: Option<Arc<str>>,
+    },
 }
 
 impl CommandArguments {
+    pub fn raw(required: bool) -> Self {
+        Self::Raw {
+            required,
+            name: None,
+        }
+    }
+
+    pub fn named_raw(required: bool, name: impl Into<Arc<str>>) -> Self {
+        Self::Raw {
+            required,
+            name: Some(name.into()),
+        }
+    }
+
     pub fn positional(&self) -> Option<&[PositionalArgument]> {
         match self {
             Self::Positional(arguments) => Some(arguments),
@@ -217,7 +240,7 @@ impl CommandArguments {
     ) -> Result<Option<ParsedArguments>, ArgumentParseError> {
         match self {
             Self::Positional(schema) => parse_positional(input, Arc::clone(schema)).map(Some),
-            Self::Raw { required } => {
+            Self::Raw { required, .. } => {
                 if *required && input.trim().is_empty() {
                     return Err(ArgumentParseError::MissingRaw);
                 }
@@ -227,33 +250,43 @@ impl CommandArguments {
     }
 
     pub fn usage_hint(&self) -> Option<Arc<str>> {
-        let Self::Positional(arguments) = self else {
-            return None;
-        };
-        if arguments.is_empty() {
-            return None;
-        }
         let mut hint = String::new();
-        for (index, argument) in arguments.iter().enumerate() {
-            if index != 0 {
-                hint.push(' ');
-            }
-            if argument.optional {
-                hint.push('[');
-            } else {
-                hint.push('<');
-            }
-            hint.push_str(&argument.name);
-            if argument.optional {
-                hint.push(']');
-            } else {
-                hint.push('>');
-            }
-            if argument.variadic {
-                hint.push_str("...");
+        match self {
+            Self::Raw { required, name } => push_usage(&mut hint, name.as_deref()?, !required),
+            Self::Positional(arguments) => {
+                for argument in arguments.iter() {
+                    if !hint.is_empty() {
+                        hint.push(' ');
+                    }
+                    push_usage(&mut hint, &argument.name, argument.optional);
+                    if argument.variadic {
+                        hint.push_str("...");
+                    } else if argument.kind == ArgumentKind::Model {
+                        push_model_options(&mut hint);
+                    }
+                }
             }
         }
-        Some(Arc::from(hint))
+        (!hint.is_empty()).then(|| Arc::from(hint))
+    }
+}
+
+fn push_usage(hint: &mut String, name: &str, optional: bool) {
+    let (open, close) = if optional { ('[', ']') } else { ('<', '>') };
+    hint.push(open);
+    hint.push_str(name);
+    hint.push(close);
+}
+
+fn push_model_options(hint: &mut String) {
+    for option in ModelOption::ALL {
+        let value = if option.accepts_free_input() {
+            MODEL_OPTION_FREE_VALUE.to_owned()
+        } else {
+            option.presets().join("|")
+        };
+        hint.push(' ');
+        push_usage(hint, &format!("{}={value}", option.key()), true);
     }
 }
 
@@ -887,14 +920,14 @@ mod tests {
 
     #[test]
     fn raw_invocation_checks_trimmed_presence() {
-        let required = CommandArguments::Raw { required: true };
+        let required = CommandArguments::raw(true);
         assert!(matches!(
             required.parse_invocation(" \t\n"),
             Err(ArgumentParseError::MissingRaw)
         ));
         assert_eq!(required.parse_invocation("  hello  ").unwrap(), None);
 
-        let optional = CommandArguments::Raw { required: false };
+        let optional = CommandArguments::raw(false);
         assert_eq!(optional.parse_invocation(" \t\n").unwrap(), None);
     }
 

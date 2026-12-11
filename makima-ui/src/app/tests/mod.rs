@@ -282,7 +282,7 @@ fn test_command_arguments(
                 makima_commands::ArgumentKind::String,
             ),
         ])),
-        (None, false) => makima_commands::CommandArguments::Raw { required: false },
+        (None, false) => makima_commands::CommandArguments::raw(false),
         (Some(_), false) => makima_commands::CommandArguments::Positional(Arc::from([])),
     }
 }

@@ -1207,7 +1207,7 @@ fn lua_command_handler_generation_rejects_stale_requests() {
             handler: new,
             description: Arc::from("new"),
             argument_hint: None,
-            arguments: CommandArguments::Raw { required: false },
+            arguments: CommandArguments::raw(false),
             tui_only: false,
             argument_completions: Vec::new(),
         },
@@ -1227,7 +1227,7 @@ fn lua_command_rejects_attachments_before_handler_dispatch() {
             spec: CommandSpec {
                 name: Arc::from("/lua-command"),
                 aliases: Arc::from([]),
-                arguments: CommandArguments::Raw { required: false },
+                arguments: CommandArguments::raw(false),
                 docs: CommandDocs {
                     summary: Arc::from("Lua command"),
                     argument_hint: None,
@@ -1287,7 +1287,7 @@ fn enqueue_async_task_inherits_command_invocation() {
             spec: CommandSpec {
                 name: Arc::from("/capture"),
                 aliases: Arc::from([]),
-                arguments: CommandArguments::Raw { required: false },
+                arguments: CommandArguments::raw(false),
                 docs: CommandDocs {
                     summary: Arc::from("capture"),
                     argument_hint: None,
