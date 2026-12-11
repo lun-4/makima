@@ -4,11 +4,11 @@
 use makima_lua_macro::{lua_fn, lua_table};
 use std::sync::Arc;
 
-use makima_providers::{ProviderRegistry, ThinkingConfig};
+use makima_providers::{ModelId, ProviderRegistry, ThinkingConfig};
 use mlua::{Lua, Result as LuaResult, Value};
 
 use crate::api::util::lua_serde::to_lua;
-use crate::api::util::pair::{Pair, err_pair};
+use crate::api::util::pair::{Pair, err_pair, pair};
 use crate::api::util::selection::model_id_from_lua;
 
 const REGISTRY_UNAVAILABLE: &str = "provider registry unavailable";
@@ -42,6 +42,39 @@ fn info(lua: &Lua, model: Value) -> LuaResult<Pair<Value>> {
     }
 }
 
+/// Formats a model as its canonical `"provider/model-id"` text, the form used
+/// for display and config. Inverse of `makima.model.parse`.
+///
+/// @param model table|string The model's `{provider, id}`, or any table that
+///   carries them (a model, a selection or a report; other keys are ignored);
+///   or its `"provider/model-id"` text.
+/// @return (string|nil, string|nil) The text, or nil and an error when the
+///   model is malformed.
+/// @example
+/// local text = assert(makima.model.format({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+#[lua_fn]
+fn format(_lua: &Lua, model: Value) -> LuaResult<Pair<String>> {
+    Ok(pair(
+        model_id_from_lua(model).map(|model| model.to_string()),
+    ))
+}
+
+/// Reads the canonical `"provider/model-id"` text, splitting on the first
+/// `/` so the id may contain more. Inverse of `makima.model.format`.
+///
+/// @param text string The model text.
+/// @return (table|nil, string|nil) `{provider, id}`, or nil and an error when
+///   the text has no `/` or an empty half.
+/// @example
+/// local model = assert(makima.model.parse("synthetic/hf:zai-org/GLM-4.7-Flash"))
+#[lua_fn]
+fn parse(lua: &Lua, text: String) -> LuaResult<Pair<Value>> {
+    match ModelId::parse(&text) {
+        Ok(model) => Ok((Some(to_lua(lua, &model)?), None)),
+        Err(error) => Ok(err_pair(error)),
+    }
+}
+
 /// Lists the thinking levels a selection accepts, from `off` to `max`. A
 /// token budget is also accepted.
 ///
@@ -57,21 +90,37 @@ lua_table! {
     /// Model catalog reads that address no agent. `Agent:config`,
     /// `Agent:set_model` and `Agent:available_models` act on an agent.
     "makima.model" => pub(crate) fn create_model_table(),
-    DOCS [info, thinking_levels]
+    DOCS [info, format, parse, thinking_levels]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::util::convert::lua_to_json;
+    use crate::api::util::selection::MODEL_ARG_ERR;
     use makima_providers::test_util::offline_registry;
-    use makima_providers::{FastSupport, ModelId, ModelInfo, ModelPricing};
+    use makima_providers::{FastSupport, ModelId, ModelIdError, ModelInfo, ModelPricing};
+    use mlua::Table;
+    use test_case::test_case;
 
     const PROVIDER: &str = "priced";
     const MODEL: &str = "model";
     const CONTEXT_WINDOW: u32 = 42_000;
     const INPUT_RATE: f64 = 5.0;
     const CACHE_READ_RATE: f64 = 0.5;
+    const NESTED_ID: &str = "hf:zai-org/GLM-4.7-Flash";
+    const NESTED_PROVIDER: &str = "synthetic";
+
+    fn model_table(lua: &Lua) -> Table {
+        let model = create_model_table(lua).unwrap();
+        lua.globals().set("model", &model).unwrap();
+        model
+    }
+
+    fn eval_pair(lua: &Lua, chunk: &str) -> (Value, Option<String>) {
+        model_table(lua);
+        smol::block_on(lua.load(chunk).eval_async()).unwrap()
+    }
 
     #[test]
     fn info_without_registry_reports_it_unavailable() {
@@ -128,5 +177,56 @@ mod tests {
         assert_eq!(info["id"], MODEL);
         assert_eq!(info["fast_support"], true);
         assert!(info.get("max_output_tokens").is_none());
+    }
+
+    #[test_case("{ provider = \"priced\", id = \"model\" }", "priced/model"; "plain_table")]
+    #[test_case("{ provider = \"priced\", id = \"model\", tier = \"strong\", vision = true }", "priced/model"; "model_shaped")]
+    #[test_case("{ provider = \"priced\", id = \"model\", thinking = \"high\", fast = true }", "priced/model"; "selection_with_extras")]
+    #[test_case("{ provider = \"synthetic\", id = \"hf:zai-org/GLM-4.7-Flash\" }", "synthetic/hf:zai-org/GLM-4.7-Flash"; "multi_slash_id")]
+    fn format_writes_provider_slash_id(table: &str, expected: &str) {
+        let lua = Lua::new();
+        let (text, err) = eval_pair(&lua, &format!("return model.format({table})"));
+        assert_eq!(err, None);
+        assert_eq!(text.to_string().unwrap(), expected);
+    }
+
+    #[test_case("{ provider = \"priced\" }"; "missing_id")]
+    #[test_case("{ id = \"model\" }"; "missing_provider")]
+    #[test_case("{ provider = 1, id = \"model\" }"; "wrong_type")]
+    #[test_case("{ provider = \"\", id = \"model\" }"; "empty_provider")]
+    #[test_case("42"; "number")]
+    fn format_rejects_malformed_models(input: &str) {
+        let lua = Lua::new();
+        let (text, err) = eval_pair(&lua, &format!("return model.format({input})"));
+        assert!(text.is_nil());
+        assert_eq!(err.as_deref(), Some(MODEL_ARG_ERR));
+    }
+
+    #[test_case(PROVIDER, MODEL; "simple")]
+    #[test_case(NESTED_PROVIDER, NESTED_ID; "multi_slash_id")]
+    fn parse_inverts_format(provider: &str, id: &str) {
+        let lua = Lua::new();
+        let (parsed, err) = eval_pair(
+            &lua,
+            &format!(
+                "local text = model.format({{ provider = {provider:?}, id = {id:?} }})\n\
+                 return model.parse(text)"
+            ),
+        );
+        let parsed = lua_to_json(&lua, &parsed).unwrap();
+        assert_eq!(err, None);
+        assert_eq!(parsed["provider"], provider);
+        assert_eq!(parsed["id"], id);
+    }
+
+    #[test_case("noslash"; "no_slash")]
+    #[test_case("/model"; "empty_provider")]
+    #[test_case("provider/"; "empty_id")]
+    #[test_case(""; "empty_text")]
+    fn parse_rejects_malformed_text(text: &str) {
+        let lua = Lua::new();
+        let (parsed, err) = eval_pair(&lua, &format!("return model.parse({text:?})"));
+        assert!(parsed.is_nil());
+        assert_eq!(err, Some(ModelIdError::InvalidFormat.to_string()));
     }
 }
