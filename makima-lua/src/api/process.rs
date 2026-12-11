@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ChildStdin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -44,6 +45,7 @@ pub(crate) struct LuaProcess {
     events: CheckedOutReceiver,
     stderr: Mutex<VecDeque<String>>,
     exit_code: Mutex<Option<i32>>,
+    reaped: Arc<AtomicBool>,
 }
 
 /// Writes run on their own thread so a child that is slow to read never
@@ -72,6 +74,14 @@ impl LuaProcess {
         self.exit_code.lock_unpoisoned().is_some()
     }
 
+    /// Kills the process group, unless the process was already reaped and its
+    /// pid may have been reused.
+    fn kill_group(&self) {
+        if !self.reaped.load(Ordering::Acquire) {
+            kill_process_group(self.pid);
+        }
+    }
+
     fn note_stderr(&self, line: String) {
         let mut tail = self.stderr.lock_unpoisoned();
         if tail.len() == STDERR_TAIL_LINES {
@@ -90,9 +100,7 @@ impl LuaProcess {
 /// touches no Lua state, which keeps this safe inside a GC sweep.
 impl Drop for LuaProcess {
     fn drop(&mut self) {
-        if !self.exited() {
-            kill_process_group(self.pid);
-        }
+        self.kill_group();
     }
 }
 
@@ -165,6 +173,7 @@ fn spawn(
         events,
         stderr: Mutex::default(),
         exit_code: Mutex::default(),
+        reaped: started.reaped,
     };
     // From here on, dropping `process` kills the child.
     *process.stdin.lock_unpoisoned() = Some(try_pair!(spawn_writer(stdin, write_error)));
@@ -278,9 +287,7 @@ fn stderr(_lua: &Lua, this: &LuaProcess) -> LuaResult<String> {
 /// proc:kill()
 #[lua_fn]
 fn kill(_lua: &Lua, this: &LuaProcess) -> LuaResult<()> {
-    if !this.exited() {
-        kill_process_group(this.pid);
-    }
+    this.kill_group();
     Ok(())
 }
 
@@ -424,6 +431,21 @@ mod tests {
         );
         assert!(ok);
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn a_reaped_process_is_never_signalled() {
+        let lua = lua();
+        let handle: mlua::AnyUserData = run(
+            &lua,
+            r#"
+            local proc = assert(process.spawn({ "true" }, { owner = "plugin" }))
+            assert(proc:read_line() == nil)
+            return proc
+            "#,
+        );
+        let process = handle.borrow::<LuaProcess>().unwrap();
+        assert!(process.reaped.load(Ordering::Acquire));
     }
 
     #[cfg(unix)]

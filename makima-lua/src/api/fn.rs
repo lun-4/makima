@@ -3,6 +3,7 @@ use std::env;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -68,6 +69,9 @@ pub(crate) struct StartedJob {
     pub pid: u32,
     /// Present only when the job was spawned with `pipe_stdin`.
     pub stdin: Option<ChildStdin>,
+    /// Set once the process has been reaped, after which its pid may name
+    /// another process and must not be signalled.
+    pub reaped: Arc<AtomicBool>,
 }
 
 pub(crate) struct JobStore {
@@ -223,11 +227,14 @@ impl JobStore {
         }
         let stdout_handle = spawn_reader!(stdout, "job-stdout", Stdout);
         let stderr_handle = spawn_reader!(stderr, "job-stderr", Stderr);
+        let reaped = Arc::new(AtomicBool::new(false));
+        let reaped_by_waiter = Arc::clone(&reaped);
 
         thread::Builder::new()
             .name("job-wait".into())
             .spawn(move || {
                 let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                reaped_by_waiter.store(true, Ordering::Release);
                 for reader in [stdout_handle, stderr_handle].into_iter().flatten() {
                     if reader.join().is_err() {
                         tracing::warn!("plugin job output reader panicked");
@@ -247,7 +254,12 @@ impl JobStore {
             },
         );
 
-        Ok(StartedJob { id, pid, stdin })
+        Ok(StartedJob {
+            id,
+            pid,
+            stdin,
+            reaped,
+        })
     }
 
     pub fn is_empty(&self, owner: &JobOwner) -> bool {
