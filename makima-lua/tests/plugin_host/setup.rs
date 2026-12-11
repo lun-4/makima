@@ -567,3 +567,90 @@ fn setup_no_tool_registration_in_init_env() {
         "expected Lua error, got: {err}"
     );
 }
+
+const PLUGINS_LOADED_EVENT: &str = "PluginsLoaded";
+
+const BUILTIN_KEY: &str = "<C-p>";
+
+const BUILTIN_KEY_OWNER: &str = "sessions";
+
+const BUILTIN_COMMAND_PROBE: &str = "makima.api.get_tool('bash') ~= nil";
+
+const OVERRIDE_FLASH: &str = "overridden";
+
+const UNLOADED_FLASH: &str = "false";
+
+const LOADED_FLASH: &str = "true";
+
+fn plugins_loaded_init(callback_body: &str) -> String {
+    format!(
+        r#"makima.api.create_autocmd("{PLUGINS_LOADED_EVENT}", {{ callback = function(ev)
+            {callback_body}
+        end }})
+        makima.ui.flash(tostring({BUILTIN_COMMAND_PROBE}))"#
+    )
+}
+
+fn host_after_init(init: &str) -> (PluginHost, flume::Receiver<UiAction>) {
+    let mut host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
+    let rx = host.ui_action_rx();
+    let config = host
+        .send_run_init_lua(init.to_owned(), "test_init.lua".to_owned(), None)
+        .unwrap()
+        .expect("setup returns a config or nothing")
+        .into_config()
+        .unwrap();
+    host.load_builtins(&config.plugins).unwrap();
+    (host, rx)
+}
+
+/// Bundled plugins send other UI actions while they load (label policies, for
+/// one), so only flashes count.
+fn next_flash(rx: &flume::Receiver<UiAction>) -> String {
+    loop {
+        if let UiAction::Flash(message) = rx.recv_timeout(HANG_GUARD).expect("no flash arrived") {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn plugins_loaded_fires_once_after_builtins_and_not_before() {
+    let init = plugins_loaded_init(&format!(
+        "makima.ui.flash(tostring({BUILTIN_COMMAND_PROBE}) .. '|' .. #ev.data.plugins)"
+    ));
+    let (_host, rx) = host_after_init(&format!("makima.setup({{}})\n{init}"));
+
+    assert_eq!(next_flash(&rx), UNLOADED_FLASH);
+    let (observed, plugin_count) = next_flash(&rx)
+        .split_once('|')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    assert_eq!(observed, LOADED_FLASH);
+    assert!(plugin_count.parse::<usize>().unwrap() > 0);
+    assert!(
+        !rx.try_iter()
+            .any(|action| matches!(action, UiAction::Flash(_))),
+        "the event fires exactly once"
+    );
+}
+
+#[test]
+fn plugins_loaded_registration_overrides_the_builtin() {
+    let init = plugins_loaded_init(&format!(
+        r#"makima.keymap.set("n", "{BUILTIN_KEY}", function() end)
+        makima.ui.flash("{OVERRIDE_FLASH}")"#
+    ));
+    let (host, rx) = host_after_init(&format!("makima.setup({{}})\n{init}"));
+    assert_eq!(next_flash(&rx), UNLOADED_FLASH);
+    assert_eq!(next_flash(&rx), OVERRIDE_FLASH);
+
+    let keymaps = host.keymap_reader().load();
+    let owner = keymaps
+        .entries
+        .iter()
+        .find(|entry| entry.key == KeyCode::Char('p') && entry.modifiers == KeyModifiers::CONTROL)
+        .map(|entry| entry.plugin.to_string())
+        .expect("Ctrl+P stays mapped");
+    assert_ne!(owner, BUILTIN_KEY_OWNER);
+}

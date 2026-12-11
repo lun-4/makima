@@ -168,7 +168,7 @@ pub(crate) async fn run_policy(
 pub(crate) const set_assistant_label__doc: FnDoc = FnDoc {
     name: "set_assistant_label",
     args: "{fn}",
-    desc: "Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages.",
+    desc: "Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages. The bundled `model_labels` plugin loads after `init.lua` and sets both labels, so to override it from `init.lua` either register inside a `PluginsLoaded` autocmd or turn the plugin off with `plugins.model_labels.enabled = false`.",
     params: LABEL_PARAMS,
     returns: "",
     guard: None,
@@ -179,7 +179,7 @@ pub(crate) const set_assistant_label__doc: FnDoc = FnDoc {
 pub(crate) const set_thinking_label__doc: FnDoc = FnDoc {
     name: "set_thinking_label",
     args: "{fn}",
-    desc: "Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins.",
+    desc: "Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins. The bundled `model_labels` plugin loads after `init.lua` and sets both labels, so to override it from `init.lua` either register inside a `PluginsLoaded` autocmd or turn the plugin off with `plugins.model_labels.enabled = false`.",
     params: LABEL_PARAMS,
     returns: "",
     guard: None,

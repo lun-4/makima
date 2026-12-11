@@ -14,6 +14,7 @@ use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_domain::Timeouts;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
+use serde_json::json;
 
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
@@ -42,6 +43,7 @@ use std::sync::Mutex;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const PLUGIN_INIT: &str = "init.lua";
+const PLUGINS_LOADED_EVENT: &str = "PluginsLoaded";
 pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
 const PROJECT_INIT_OWNER: &str = "makima_init.project";
 const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
@@ -328,6 +330,10 @@ impl PluginHost {
 
     pub fn load_builtins(&mut self, config: &PluginsConfig) -> Result<(), PluginError> {
         let result = self.send_builtin_loads(config);
+        if result.is_ok() {
+            self.event_handle()
+                .fire_autocmd(PLUGINS_LOADED_EVENT, json!({ "plugins": config.names }));
+        }
         // Armed even when a load failed, so a caller that only warns about the
         // error is not left interpreting for the rest of the session.
         let _ = self.inner.lanes.tx.send(Request::WarmJit);

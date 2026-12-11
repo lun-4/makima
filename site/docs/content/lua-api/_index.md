@@ -988,13 +988,19 @@ failed `"TurnEnd"`.
 
 Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
-`"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"` and
-`"StoreChanged"`. `"SessionReset"` and `"SessionFocusChanged"` carry
+`"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
+`"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 `data.session_id`: the session left behind, and the one now focused, which
 also has `data.previous_session_id` except on initial startup.
 `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
-and, for registrations, `data.key`. Plugins can fire their own events with
+and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
+every `init.lua` and bundled plugin has loaded (again after each config
+reload, which loads them again) and carries `data.plugins`, the names of
+the bundled plugins loaded. Init files run before bundled plugins, so a
+registration where the last one wins is overridden by the bundled plugin
+unless it is made in a `"PluginsLoaded"` callback, as with the bundled
+`model_labels` plugin's `makima.ui.set_assistant_label` policy. Plugins can fire their own events with
 `exec_autocmds`.
 
 **Parameters:**
@@ -7957,7 +7963,7 @@ makima.ui.set_window_title("")
 makima.ui.set_assistant_label({fn})
 ```
 
-Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages.
+Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages. The bundled `model_labels` plugin loads after `init.lua` and sets both labels, so to override it from `init.lua` either register inside a `PluginsLoaded` autocmd or turn the plugin off with `plugins.model_labels.enabled = false`.
 
 **Parameters:**
 
@@ -7979,7 +7985,7 @@ end)
 makima.ui.set_thinking_label({fn})
 ```
 
-Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins.
+Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins. The bundled `model_labels` plugin loads after `init.lua` and sets both labels, so to override it from `init.lua` either register inside a `PluginsLoaded` autocmd or turn the plugin off with `plugins.model_labels.enabled = false`.
 
 **Parameters:**
 
