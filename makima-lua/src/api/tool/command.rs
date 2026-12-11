@@ -71,6 +71,8 @@ const DIRECTORY_NAVIGATION: &str = "directory";
 const COMPLETION_MIGRATION: &str = "set 'completion' on each typed descriptor in 'arguments'";
 const RAW_COMPLETION_NAME_ERR: &str =
     "register_command: raw argument 'completion' requires a non-empty 'name'";
+const RAW_COMPLETION_MODE_ERR: &str =
+    "register_command: raw argument completion has no defaults, so its mode must be \"replace\"";
 const REMOVED_FIELDS: &[(&str, &str)] = &[
     ("nargs", "use typed descriptors in 'arguments'"),
     (
@@ -165,6 +167,12 @@ impl FromLua for ArgumentsSpec {
             let name = raw.name.filter(|name| !name.is_empty()).map(Arc::from);
             if completion.is_some() && name.is_none() {
                 return Err(mlua::Error::runtime(RAW_COMPLETION_NAME_ERR));
+            }
+            if completion
+                .as_ref()
+                .is_some_and(|completion| completion.policy != CompletionPolicy::Replace)
+            {
+                return Err(mlua::Error::runtime(RAW_COMPLETION_MODE_ERR));
             }
             return Ok(Self::Raw {
                 required: raw.required,
@@ -469,7 +477,11 @@ impl CompletionSpec {
 ///                          input. Raw handlers receive `opts.args` only.
 ///                          A `name` describes the text in the usage hint,
 ///                          and a named raw argument may take a `completion`
-///                          table, as a typed descriptor does.
+///                          provider table, as a typed descriptor does. It has
+///                          no defaults beneath it, so its `mode` can only be
+///                          `"replace"`. Its callback receives the remainder
+///                          as `args`, the word at the cursor as `arg`, and
+///                          that word's position as `index`.
 ///   handler     (function) Required. Called as `handler(opts, ctx)` after the
 ///                          command arguments pass validation. `ctx` is a trusted
 ///                          invocation-scoped LuaCtx, or nil if the host has no
@@ -484,7 +496,7 @@ impl CompletionSpec {
 ///                          keeps inner whitespace and source quotes. For typed
 ///                          commands, `opts.fargs` is the decoded token array
 ///                          and `opts.values` is a name-keyed table. String,
-///                          enum, file, directory, and model values are strings.
+///                          enum, file, and directory values are strings.
 ///                          Integer values are Lua integers. A missing optional
 ///                          scalar is `nil`. A missing optional variadic is an
 ///                          empty array. A variadic value is always an array.
@@ -507,8 +519,7 @@ impl CompletionSpec {
 ///                            Frontends that supply no model default (headless,
 ///                            ACP) offer no model completions. Provider callbacks receive the
 ///                            typed argument name, type, parsed preceding values,
-///                            and the command completion context. Raw commands do
-///                            not have argument completion providers.
+///                            and the command completion context.
 /// @return
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 /// @example

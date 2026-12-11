@@ -588,7 +588,11 @@ browsing memory files or toggling settings.
     input. Raw handlers receive `opts.args` only.
     A `name` describes the text in the usage hint,
     and a named raw argument may take a `completion`
-    table, as a typed descriptor does.
+    provider table, as a typed descriptor does. It has
+    no defaults beneath it, so its `mode` can only be
+    `"replace"`. Its callback receives the remainder
+    as `args`, the word at the cursor as `arg`, and
+    that word's position as `index`.
   - `handler` (`function`) Required. Called as `handler(opts, ctx)` after the
     command arguments pass validation. `ctx` is a trusted
     invocation-scoped LuaCtx, or nil if the host has no
@@ -603,7 +607,7 @@ browsing memory files or toggling settings.
     keeps inner whitespace and source quotes. For typed
     commands, `opts.fargs` is the decoded token array
     and `opts.values` is a name-keyed table. String,
-    enum, file, directory, and model values are strings.
+    enum, file, and directory values are strings.
     Integer values are Lua integers. A missing optional
     scalar is `nil`. A missing optional variadic is an
     empty array. A variadic value is always an array.
@@ -626,8 +630,7 @@ browsing memory files or toggling settings.
     Frontends that supply no model default (headless,
     ACP) offer no model completions. Provider callbacks receive the
     typed argument name, type, parsed preceding values,
-    and the command completion context. Raw commands do
-    not have argument completion providers.
+    and the command completion context.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 

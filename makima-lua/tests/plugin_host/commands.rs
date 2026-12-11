@@ -1193,6 +1193,14 @@ fn nested_run_command_rejects_unknown_command() {
     "requires a non-empty 'name'" ; "unnamed_raw_completion"
 )]
 #[test_case::test_case(
+    r#"makima.api.register_command({ name = "/test", tui_only = false, arguments = { raw = true, name = "text", completion = { mode = "disabled", items = {} } }, handler = function() end })"#,
+    "mode must be \"replace\"" ; "disabled_raw_completion"
+)]
+#[test_case::test_case(
+    r#"makima.api.register_command({ name = "/test", tui_only = false, arguments = { raw = true, name = "text", completion = { mode = "extend", items = {} } }, handler = function() end })"#,
+    "mode must be \"replace\"" ; "extended_raw_completion"
+)]
+#[test_case::test_case(
     r#"makima.api.register_command({ name = "/test", tui_only = false, arguments = { [2] = { name = "value", type = "string" } }, handler = function() end })"#,
     "array of argument tables" ; "sparse_arguments"
 )]
