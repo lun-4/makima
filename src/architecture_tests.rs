@@ -79,7 +79,8 @@ const PROVIDER_PROTOCOL: (&str, &str) = (
 );
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const TABLE_SCAN_ROOTS: &[&str] = &["makima-lua/src", "makima-lua-macro/src"];
-const TABLE_TYPE: &str = "Table";
+const TABLE_TYPES: &[&str] = &["Table", "LuaTable"];
+const MLUA_CRATE: &str = "mlua";
 const TABLE_CALLS: &[&str] = &[
     "create_table",
     "create_table_with_capacity",
@@ -754,6 +755,9 @@ fn lua_structured_values_are_serde_types() {
                     .iter()
                     .map(|alias| format!("{path}: `{alias}` renames a Table around this scan")),
             );
+            found.extend(scan.globs.iter().map(|glob| {
+                format!("{path}: `{glob}` imports mlua names by glob, hiding Table from this scan")
+            }));
             let whole_file = listed_site(&path, WHOLE_FILE);
             for hit in scan.hits {
                 match whole_file.or_else(|| listed_site(&path, &hit.scope)) {
@@ -802,6 +806,7 @@ struct TableHit {
 struct TableScan {
     hits: Vec<TableHit>,
     aliases: Vec<String>,
+    globs: Vec<String>,
 }
 
 /// Every production place in one file that names an mlua `Table` or builds
@@ -857,6 +862,7 @@ fn collect_table_hits(
     match node.kind() {
         "use_declaration" => {
             collect_table_aliases(node, text, scan);
+            collect_mlua_globs(node, text, scan);
             return;
         }
         "impl_item" => {
@@ -895,7 +901,7 @@ fn collect_table_hits(
         }
         "identifier" | "type_identifier" => {
             if let Ok(name) = node.utf8_text(text)
-                && (name == TABLE_TYPE
+                && (TABLE_TYPES.contains(&name)
                     || (node.kind() == "identifier" && TABLE_CALLS.contains(&name)))
             {
                 push_table_hit(node, scope, name.to_owned(), scan);
@@ -923,7 +929,11 @@ fn collect_table_aliases(node: Node<'_>, text: &[u8], scan: &mut TableScan) {
         && node
             .child_by_field_name("path")
             .and_then(|path| path.utf8_text(text).ok())
-            .is_some_and(|path| path.rsplit("::").next() == Some(TABLE_TYPE))
+            .is_some_and(|path| {
+                path.rsplit("::")
+                    .next()
+                    .is_some_and(|name| TABLE_TYPES.contains(&name))
+            })
         && let Ok(clause) = node.utf8_text(text)
     {
         scan.aliases.push(clause.to_owned());
@@ -932,6 +942,22 @@ fn collect_table_aliases(node: Node<'_>, text: &[u8], scan: &mut TableScan) {
     for child in node.children(&mut cursor) {
         collect_table_aliases(child, text, scan);
     }
+}
+
+fn collect_mlua_globs(declaration: Node<'_>, text: &[u8], scan: &mut TableScan) {
+    let from_mlua = declaration
+        .child_by_field_name("argument")
+        .and_then(|tree| tree.utf8_text(text).ok())
+        .is_some_and(|tree| tree.trim_start_matches("::").split("::").next() == Some(MLUA_CRATE));
+    if from_mlua && contains_wildcard(declaration) {
+        scan.globs
+            .extend(declaration.utf8_text(text).ok().map(str::to_owned));
+    }
+}
+
+fn contains_wildcard(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "use_wildcard" || node.children(&mut cursor).any(contains_wildcard)
 }
 
 /// The method a UserData `add_*("name", closure)` call registers: its literal
@@ -1046,4 +1072,29 @@ fn table_scan_scopes(source: &str, expected: &[&str]) {
 fn table_scan_rejects_aliases(source: &str) {
     let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
     assert_eq!(scan.aliases.len(), 1);
+}
+
+#[test_case::test_case("use mlua::prelude::LuaTable as Alias;" ; "prelude_alias")]
+#[test_case::test_case("use mlua::{Lua, prelude::LuaTable as Alias};" ; "prelude_alias_in_list")]
+fn table_scan_rejects_prelude_aliases(source: &str) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    assert_eq!(scan.aliases.len(), 1);
+}
+
+#[test_case::test_case("fn read(t: LuaTable) {}", &["read"] ; "lua_table_param")]
+#[test_case::test_case("use mlua::prelude::LuaTable;\nfn read(t: LuaTable) {}", &["read"] ; "prelude_import_used")]
+fn table_scan_flags_the_prelude_table_name(source: &str, expected: &[&str]) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    let scopes: BTreeSet<&str> = scan.hits.iter().map(|hit| hit.scope.as_str()).collect();
+    assert_eq!(scopes, expected.iter().copied().collect());
+}
+
+#[test_case::test_case("use mlua::prelude::*;", 1 ; "prelude_glob")]
+#[test_case::test_case("use mlua::*;", 1 ; "crate_glob")]
+#[test_case::test_case("use mlua::{Lua, prelude::*};", 1 ; "glob_in_list")]
+#[test_case::test_case("use mlua::{Lua, Value};", 0 ; "named_imports")]
+#[test_case::test_case("use serde::de::*;", 0 ; "other_crate_glob")]
+fn table_scan_rejects_mlua_globs(source: &str, expected: usize) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    assert_eq!(scan.globs.len(), expected);
 }

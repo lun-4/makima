@@ -25,7 +25,9 @@ use crate::{
     api::util::{
         convert::{state_value_from_lua, state_value_to_lua},
         ctx::LuaCtx,
-        lua_serde::{error_text, from_lua, from_lua_data, table_expected, to_lua},
+        lua_serde::{
+            error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+        },
         pair::{Pair, err_pair, pair},
     },
     runtime::{deny_delegated_registration, require_plugin_load},
@@ -36,6 +38,7 @@ const CALLBACK_WRAPPER: &str =
     "local callback, event = ...; return function(ctx) return callback(ctx, event) end";
 const SPEC_TYPE: &str = "state slot spec";
 const MIGRATE_KEY: &str = "migrate";
+const CALLBACK_KEYS: [&str; 1] = [MIGRATE_KEY];
 const AGENT_KEY: &str = "agent";
 
 #[derive(Deserialize)]
@@ -58,6 +61,7 @@ impl FromLua for StateSlotOpts {
             return Err(table_expected(&value, SPEC_TYPE));
         };
         let migrate = spec.get(MIGRATE_KEY)?;
+        reject_unknown_callbacks(spec.pairs(), &CALLBACK_KEYS)?;
         let fields: StateSlotFields = from_lua_data(value)?;
         if fields.version == 0 {
             return Err(mlua::Error::runtime("state slot version must be positive"));
@@ -553,8 +557,26 @@ mod tests {
     use super::observe;
     use crate::runtime::RequestTx;
     use makima_agent::{AgentId, AgentLimits, AgentManagerHandle};
-    use mlua::Lua;
+    use mlua::{FromLua, Lua, Value};
     use std::sync::Arc;
+
+    use super::StateSlotOpts;
+
+    const MISSPELLED_CALLBACK_ERR: &str = "unknown field `migrat`, callbacks are `migrate`";
+
+    #[test]
+    fn misspelled_migrate_callback_is_rejected() {
+        let lua = Lua::new();
+        let spec: Value = lua
+            .load("return { scope = 'agent', version = 1, migrat = function() end }")
+            .eval()
+            .unwrap();
+        let error = StateSlotOpts::from_lua(spec, &lua).err().unwrap();
+        assert!(
+            error.to_string().contains(MISSPELLED_CALLBACK_ERR),
+            "{error}"
+        );
+    }
 
     #[test]
     fn state_observer_does_not_keep_manager_or_journal_alive() {

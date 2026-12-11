@@ -2,6 +2,7 @@
 //! with [`from_lua`] (or [`from_lua_data`] next to callbacks) and written with
 //! [`to_lua`]. See "Structured values" in `api/AGENTS.md`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -26,6 +27,11 @@ const JSON_KEY_EXPECTED: &str = "a string, number or boolean key";
 const NON_FINITE_ERR: &str = "JSON value cannot hold a non-finite number";
 const NON_UTF8_ERR: &str = "JSON value cannot hold non-UTF-8 bytes";
 const ONE_OR_MANY_EXPECTED: &str = "a value or a list of values";
+const NO_CALLBACKS_NOTE: &str = "this spec takes no callbacks";
+const CALLBACKS_NOTE: &str = "callbacks are";
+const STRINGISH_EXPECTED: &str = "a string or a number";
+const LUA_FIXED_POINT_MIN: i32 = -5;
+const LUA_FIXED_POINT_MAX: i32 = 21;
 
 /// Absent `Option` fields become `nil` (no key) rather than mlua's null sentinel.
 pub(crate) fn serialize_options() -> SerializeOptions {
@@ -49,6 +55,52 @@ pub(crate) fn from_lua_data<T: DeserializeOwned>(value: Value) -> LuaResult<T> {
         value,
         DeserializeOptions::new().deny_unsupported_types(false),
     )
+}
+
+/// The first key holding a function or userdata that the spec does not declare
+/// as a callback. [`from_lua_data`] drops such values before serde sees them,
+/// so `deny_unknown_fields` cannot catch a misspelled callback key.
+pub(crate) fn unknown_callback_key(
+    entries: impl Iterator<Item = LuaResult<(Value, Value)>>,
+    declared: &[&str],
+) -> LuaResult<Option<String>> {
+    for entry in entries {
+        let (key, value) = entry?;
+        let is_callback = matches!(
+            value,
+            Value::Function(_) | Value::UserData(_) | Value::LightUserData(_) | Value::Thread(_)
+        );
+        if !is_callback {
+            continue;
+        }
+        let name = key.to_string()?;
+        if !declared.contains(&name.as_str()) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// Errors like serde's `deny_unknown_fields` for a function or userdata key
+/// that the spec does not declare in `declared`.
+pub(crate) fn reject_unknown_callbacks(
+    entries: impl Iterator<Item = LuaResult<(Value, Value)>>,
+    declared: &[&str],
+) -> LuaResult<()> {
+    match unknown_callback_key(entries, declared)? {
+        None => Ok(()),
+        Some(key) => {
+            let note = if declared.is_empty() {
+                NO_CALLBACKS_NOTE.to_owned()
+            } else {
+                let names: Vec<_> = declared.iter().map(|name| format!("`{name}`")).collect();
+                format!("{CALLBACKS_NOTE} {}", names.join(", "))
+            };
+            Err(mlua::Error::runtime(format!(
+                "unknown field `{key}`, {note}"
+            )))
+        }
+    }
 }
 
 fn decode<T: DeserializeOwned>(value: Value, options: DeserializeOptions) -> LuaResult<T> {
@@ -298,6 +350,120 @@ impl Visitor<'_> for JsonKeyVisitor {
     }
 }
 
+/// A string, or a number written as Lua's `tostring` would (integers without
+/// `.0`), as Neovim accepts for argv entries, environment values and headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LuaStringish(pub(crate) String);
+
+impl From<LuaStringish> for String {
+    fn from(value: LuaStringish) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for LuaStringish {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StringishVisitor)
+    }
+}
+
+struct StringishVisitor;
+
+impl Visitor<'_> for StringishVisitor {
+    type Value = LuaStringish;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(STRINGISH_EXPECTED)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(value.to_owned()))
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<LuaStringish, E> {
+        std::str::from_utf8(value)
+            .map(|text| LuaStringish(text.to_owned()))
+            .map_err(|_| de::Error::invalid_value(de::Unexpected::Bytes(value), &self))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(value.to_string()))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(value.to_string()))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(lua_number_text(value)))
+    }
+}
+
+/// Luau's `tostring` for a float: the shortest digits that round-trip, in fixed
+/// point while the decimal point sits within 5 places before and 21 after the
+/// digits, else scientific with a signed exponent of at least two digits.
+fn lua_number_text(number: f64) -> String {
+    if number.is_nan() {
+        return "nan".to_owned();
+    }
+    let sign = if number.is_sign_negative() { "-" } else { "" };
+    if number.is_infinite() {
+        return format!("{sign}inf");
+    }
+    if number == 0.0 {
+        return format!("{sign}0");
+    }
+    let scientific = format!("{:e}", number.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits = mantissa.replace('.', "");
+    let exponent: i32 = exponent.parse().unwrap_or_default();
+    let point = exponent + 1;
+    let body = if (LUA_FIXED_POINT_MIN..=LUA_FIXED_POINT_MAX).contains(&point) {
+        let leading = usize::try_from(point).unwrap_or_default();
+        if point <= 0 {
+            format!("0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+        } else if leading >= digits.len() {
+            format!("{digits}{}", "0".repeat(leading - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..leading], &digits[leading..])
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let fraction = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        format!(
+            "{first}{fraction}e{exponent_sign}{:02}",
+            exponent.unsigned_abs()
+        )
+    };
+    format!("{sign}{body}")
+}
+
+fn plain_strings(entries: HashMap<String, LuaStringish>) -> HashMap<String, String> {
+    entries
+        .into_iter()
+        .map(|(key, value)| (key, value.0))
+        .collect()
+}
+
+/// `deserialize_with` for `HashMap<String, String>` fields that accept number values.
+pub(crate) fn stringish_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error> {
+    HashMap::deserialize(deserializer).map(plain_strings)
+}
+
+/// `deserialize_with` for `Option<HashMap<String, String>>` fields that accept number values.
+pub(crate) fn optional_stringish_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, String>>, D::Error> {
+    Option::deserialize(deserializer).map(|entries| entries.map(plain_strings))
+}
+
 /// A list a plugin may also write as its single element: `"a"` or `{ "a", "b" }`.
 /// An empty table reads as an empty list.
 #[derive(Debug, Clone, PartialEq)]
@@ -416,6 +582,7 @@ mod tests {
 
     const UNKNOWN_FIELD: &str = "unknown field `colour`";
     const FUNCTION_REJECTED: &str = "unsupported value type `function`";
+    const MISSPELLED_CALLBACK: &str = "unknown field `validator`, callbacks are `validate`";
     const COUNT_PATH: &str = "inner.count";
     const FLOAT_FOR_INTEGER: &str = "invalid type: floating point `1.5`, expected u32";
 
@@ -502,6 +669,52 @@ mod tests {
         let value = eval(&lua, "{ name = 'x', on_done = function() end }");
         let decoded: Outer = from_lua_data(value).unwrap();
         assert_eq!(decoded.name.as_deref(), Some("x"));
+    }
+
+    #[test_case("{ validate = function() end }", None ; "declared_callback")]
+    #[test_case("{ name = 'x', limit = 3 }", None ; "data_only")]
+    #[test_case("{ validate = function() end, validator = function() end }", Some("validator") ; "misspelled_function")]
+    #[test_case("{ handle = io }", None ; "table_value")]
+    fn unknown_callback_keys_are_found(chunk: &str, expected: Option<&str>) {
+        let lua = Lua::new();
+        let Value::Table(table) = eval(&lua, chunk) else {
+            panic!("expected a table");
+        };
+        let found = unknown_callback_key(table.pairs(), &["validate"]).unwrap();
+        assert_eq!(found.as_deref(), expected);
+    }
+
+    #[test]
+    fn rejection_names_the_key_and_the_declared_callbacks() {
+        let lua = Lua::new();
+        let Value::Table(table) = eval(&lua, "{ validator = function() end }") else {
+            panic!("expected a table");
+        };
+        let err = reject_unknown_callbacks(table.pairs(), &["validate"]).unwrap_err();
+        assert!(err.to_string().contains(MISSPELLED_CALLBACK), "{err}");
+        let err = reject_unknown_callbacks(table.pairs(), &[]).unwrap_err();
+        assert!(err.to_string().contains(NO_CALLBACKS_NOTE), "{err}");
+    }
+
+    #[test]
+    fn stringish_numbers_read_as_lua_tostring_writes_them() {
+        let lua = Lua::new();
+        let chunk = "{ 1, -7, 1.5, 1/3, 100/3, 2^53, 1e20, 1e21, 1e15, 1.5e-7, 1e-5, 1e-6, 0.0001, 12345678901234.5, 123456.789e10, 'text' }";
+        let value = eval(&lua, chunk);
+        let expected: Vec<String> = lua
+            .load(format!("local out = {{}} for i, v in ipairs({chunk}) do out[i] = tostring(v) end return out"))
+            .eval()
+            .unwrap();
+        let decoded: Vec<LuaStringish> = from_lua(value).unwrap();
+        let decoded: Vec<String> = decoded.into_iter().map(String::from).collect();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test_case("{ true }" ; "boolean")]
+    #[test_case("{ { 1 } }" ; "table")]
+    fn stringish_rejects_other_types(chunk: &str) {
+        let err = decode_err::<Vec<LuaStringish>>(chunk);
+        assert!(err.contains(STRINGISH_EXPECTED), "{err}");
     }
 
     #[test]

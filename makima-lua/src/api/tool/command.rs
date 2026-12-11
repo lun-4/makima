@@ -5,7 +5,9 @@ use crate::api::util::command::{
     PendingCommandMap,
 };
 use crate::api::util::ctx::LuaCtx;
-use crate::api::util::lua_serde::{from_lua, from_lua_data, table_expected};
+use crate::api::util::lua_serde::{
+    from_lua, from_lua_data, reject_unknown_callbacks, table_expected,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{PinnedCommandTarget, TrustedTarget, detached_outcome, services};
 use crate::runtime::{command_depth, command_invocation};
@@ -58,6 +60,12 @@ const GET_ITEMS_KEY: &str = "get_items";
 const ON_HIGHLIGHT_KEY: &str = "on_highlight";
 const ON_ACCEPT_KEY: &str = "on_accept";
 const ON_CANCEL_KEY: &str = "on_cancel";
+const COMPLETION_CALLBACK_KEYS: [&str; 4] = [
+    GET_ITEMS_KEY,
+    ON_HIGHLIGHT_KEY,
+    ON_ACCEPT_KEY,
+    ON_CANCEL_KEY,
+];
 const ENUM_TYPE: &str = "enum";
 const DIRECTORY_NAVIGATION: &str = "directory";
 const COMPLETION_MIGRATION: &str = "set 'completion' on each typed descriptor in 'arguments'";
@@ -202,6 +210,7 @@ impl FromLua for ArgumentSpec {
             }
             _ => return Err(mlua::Error::runtime(ARGUMENT_COMPLETION_ERR)),
         };
+        reject_unknown_callbacks(descriptor.pairs(), &[])?;
         let fields: ArgumentFields = from_lua_data(value)?;
         if fields.name.is_empty() {
             return Err(mlua::Error::runtime(ARGUMENT_NAME_ERR));
@@ -330,6 +339,7 @@ impl FromLua for CompletionSpec {
         let on_highlight = spec.get(ON_HIGHLIGHT_KEY)?;
         let on_accept = spec.get(ON_ACCEPT_KEY)?;
         let on_cancel = spec.get(ON_CANCEL_KEY)?;
+        reject_unknown_callbacks(spec.pairs(), &COMPLETION_CALLBACK_KEYS)?;
         let fields: CompletionFields = from_lua_data(value)?;
         let policy = match (fields.mode, fields.policy) {
             (Some(_), Some(_)) => return Err(mlua::Error::runtime(COMPLETION_MODE_CONFLICT_ERR)),

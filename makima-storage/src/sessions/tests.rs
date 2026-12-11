@@ -1225,6 +1225,44 @@ fn v3_models_load_structured_and_migrate_before_append() {
     assert_eq!(reloaded.usage_by_model(), loaded.usage_by_model());
 }
 
+/// Usage was keyed by bare id; a session that moved between providers must
+/// give each id the provider whose config the log recorded for it.
+#[test]
+fn v3_usage_follows_the_provider_each_model_was_configured_under() {
+    const FIRST: &str = "anthropic/claude-haiku-4";
+    const SECOND: &str = "openrouter/openai/gpt-oss-120b";
+    let tmp = TempDir::new().unwrap();
+    let id: MakimaId = FIXTURE_ID.parse().unwrap();
+    let root = AgentId::generate();
+    let config = |seq: u64, model: &str| {
+        serde_json::json!({"t":"state", "d":{"seq":seq, "agent":root, "generation":0, "change":{
+            "kind":"config", "cwd":"/tmp", "model":model, "thinking":null, "fast":false,
+            "workflow":false, "mode":serde_json::to_value(resolved_mode()).unwrap(),
+            "options":{}}}})
+    };
+    let records = [
+        serde_json::json!({"t":"header", "v":3, "id":id, "model":SECOND, "cwd":"/tmp", "created_at":1}),
+        config(1, FIRST),
+        config(2, SECOND),
+        serde_json::json!({"t":"usage", "token_usage":null, "usage_by_model":{
+            "claude-haiku-4":{"input":3}, "openai/gpt-oss-120b":{"input":5}}}),
+    ];
+    fs::write(
+        jsonl_path(tmp.path(), id),
+        encode_records(&records).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+    let usage = loaded.usage_by_model();
+    assert_eq!(usage.len(), 2);
+    assert_eq!(usage[&ModelId::new("anthropic", "claude-haiku-4")].input, 3);
+    assert_eq!(
+        usage[&ModelId::new("openrouter", "openai/gpt-oss-120b")].input,
+        5
+    );
+}
+
 #[test]
 fn v3_unparseable_model_text_is_unreadable() {
     let tmp = TempDir::new().unwrap();

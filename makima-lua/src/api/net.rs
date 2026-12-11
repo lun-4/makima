@@ -19,7 +19,7 @@ use smol::{Timer, unblock};
 use url::Url;
 
 use crate::api::net::send::{send__doc, send__register};
-use crate::api::util::lua_serde::{LuaBytes, from_lua, into_lua_serde};
+use crate::api::util::lua_serde::{LuaBytes, from_lua, into_lua_serde, stringish_map};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
@@ -212,7 +212,7 @@ struct RequestParams {
 #[derive(Default, Deserialize)]
 struct HttpRequest {
     method: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "stringish_map")]
     headers: HashMap<String, String>,
     body: Option<LuaBytes>,
     timeout: Option<u64>,
@@ -1178,6 +1178,20 @@ mod tests {
         assert_eq!(status, OK_STATUS);
         assert_eq!(&*body.as_bytes(), BINARY_PAYLOAD);
         assert_eq!(content_type, JSON_CONTENT_TYPE);
+    }
+
+    #[test]
+    fn numeric_header_values_become_text() {
+        let lua = Lua::new();
+        let opts: Value = lua
+            .load("return { headers = { ['content-length'] = 10, ['x-ratio'] = 0.5 } }")
+            .eval()
+            .unwrap();
+        let request: HttpRequest = from_lua(opts).unwrap();
+        let expected: HashMap<String, String> = [("content-length", "10"), ("x-ratio", "0.5")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into();
+        assert_eq!(request.headers, expected);
     }
 
     #[test]

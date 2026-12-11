@@ -22,7 +22,7 @@ use serde::Deserialize;
 use smol::Timer;
 
 use crate::api::net::parse_http_url;
-use crate::api::util::lua_serde::{LuaBytes, from_lua_serde, to_lua};
+use crate::api::util::lua_serde::{LuaBytes, from_lua_serde, stringish_map, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::register_defer_close;
 
@@ -76,7 +76,7 @@ struct SendParams {
 struct SendRequest {
     url: String,
     method: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "stringish_map")]
     headers: HashMap<String, String>,
     body: Option<LuaBytes>,
     connect_timeout: Option<f64>,
@@ -451,6 +451,17 @@ pub(super) mod tests {
 
     fn steps() -> (Sender<()>, Receiver<()>) {
         flume::bounded(1)
+    }
+
+    #[test]
+    fn numeric_header_values_become_text() {
+        let lua = mlua::Lua::new();
+        let request: LuaValue = lua
+            .load("return { url = 'http://127.0.0.1/', headers = { ['content-length'] = 10 } }")
+            .eval()
+            .unwrap();
+        let request: SendRequest = crate::api::util::lua_serde::from_lua(request).unwrap();
+        assert_eq!(request.headers["content-length"], "10");
     }
 
     #[test]

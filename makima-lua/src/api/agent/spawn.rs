@@ -8,7 +8,7 @@ use crate::agent_errors::AgentApiError;
 use crate::api::tool::ToolAudiences;
 use crate::api::util::convert::messages_from_lua;
 use crate::api::util::ctx::{AgentContext, LuaCtx};
-use crate::api::util::lua_serde::{LuaJson, from_lua_data, table_expected};
+use crate::api::util::lua_serde::{LuaJson, from_lua_data, table_expected, unknown_callback_key};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
 use crate::orchestration::TrustedContext;
@@ -112,8 +112,13 @@ impl FromLua for SpawnOptions {
             .map(selection_from_lua);
         let messages = opts.get(MESSAGES_KEY)?;
         let local_tools = opts.get(LOCAL_TOOLS_KEY)?;
+        let unknown_callback = unknown_callback_key(opts.pairs(), &[])?;
+        let mut fields: SpawnFields = from_lua_data(value)?;
+        fields
+            .unknown
+            .extend(unknown_callback.map(|key| (key, IgnoredAny)));
         Ok(Self {
-            fields: from_lua_data(value)?,
+            fields,
             model,
             messages,
             local_tools,
