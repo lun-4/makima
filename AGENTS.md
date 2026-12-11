@@ -1,4 +1,4 @@
-Makima is an AI coding agent (like Claude Code and opencode), that is built bottom up to optimize costs and number of tokens used, while not sacrificing performance too much.
+makima is an extensible AI coding agent harness built on a tight, durable Rust core and a programmable Luau guest layer. See [VISION.md](./VISION.md) for the architectural north star and design principles.
 
 ## Code guidelines
 

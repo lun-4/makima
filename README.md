@@ -1,6 +1,6 @@
 <img src="./banner.png">
 
-makima is a harness for AI/LLM coding agents targeting stability and extensibility with a Rust core and Luau plugins.
+makima is a harness for AI/LLM coding agents targeting stability and extensibility with a Rust core and Luau plugins. see [VISION.md](./VISION.md) for our architectural goals and design philosophy.
 
 primary features include but are not limited to:
 - async and nested subagents
