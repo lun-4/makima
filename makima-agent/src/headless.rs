@@ -895,6 +895,7 @@ impl HeadlessRequestSource {
             .unwrap_or(slots);
         let system = self.prompt.system(
             config.context.cwd(),
+            &self.params.config.identity_name,
             &config.mode,
             config.mode_def.as_ref(),
             &instructions,

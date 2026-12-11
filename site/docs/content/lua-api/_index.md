@@ -7949,6 +7949,50 @@ makima.ui.set_window_title("makima: " .. session_name)
 makima.ui.set_window_title("")
 ```
 
+---
+
+### `makima.ui.set_assistant_label()` {#makima-ui-set_assistant_label}
+
+```lua
+makima.ui.set_assistant_label({fn})
+```
+
+Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages.
+
+**Parameters:**
+
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+
+**Example:**
+
+```lua
+makima.ui.set_assistant_label(function(_, m)
+  return m.model.id
+end)
+```
+
+---
+
+### `makima.ui.set_thinking_label()` {#makima-ui-set_thinking_label}
+
+```lua
+makima.ui.set_thinking_label({fn})
+```
+
+Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins.
+
+**Parameters:**
+
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+
+**Example:**
+
+```lua
+makima.ui.set_thinking_label(function(_, m)
+  return m.model.id .. "[thinking]"
+end)
+```
+
 
 ## makima.ui.Win {#makima-ui-Win}
 

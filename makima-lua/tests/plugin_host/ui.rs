@@ -373,3 +373,101 @@ makima.api.register_tool({{
         "dim without theme colors must be identity, got {out}"
     );
 }
+
+/// Each label has its own policy and the last registration wins; every change
+/// tells the UI to drop that label's cache, and a policy that errors or
+/// returns nil leaves the default (`None`).
+#[test]
+fn label_policies_reply_per_label_and_announce_each_change() {
+    use makima_domain::{ModelId, ModelSelection, ModelSettings};
+    use makima_lua::{MessageLabel, MessageLabelAgent, MessageLabelContext, UiAction};
+    use makima_providers::ModelReport;
+
+    const NON_ASCII_LABEL: &str = "gpt-ü[thinking]";
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
+    let actions = host.ui_action_rx();
+    let handle = host.event_handle();
+    let ask = |label| {
+        let ctx = MessageLabelContext {
+            agent: MessageLabelAgent {
+                id: AgentId::generate(),
+                name: Some("worker".into()),
+                parent: None,
+            },
+            model: ModelReport::Unresolved(ModelSelection {
+                model: ModelId::new("p", "m-1"),
+                settings: ModelSettings::default(),
+            }),
+            mode: "build".into(),
+            generation: 3,
+        };
+        handle
+            .request_message_label(label, ctx)
+            .unwrap()
+            .recv_timeout(HANG_GUARD)
+            .unwrap()
+    };
+    assert_eq!(ask(MessageLabel::Assistant), None);
+
+    host.load_source(
+        "describes",
+        r#"makima.ui.set_assistant_label(function(ctx, m)
+            assert(ctx == nil)
+            return table.concat({ m.model.provider, m.model.id, m.agent.name, m.mode, m.generation }, ":")
+        end)"#,
+    )
+    .unwrap();
+    host.load_source(
+        "fails",
+        r#"makima.ui.set_thinking_label(function() error("boom") end)"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ask(MessageLabel::Assistant).as_deref(),
+        Some("p:m-1:worker:build:3")
+    );
+    assert_eq!(ask(MessageLabel::Thinking), None);
+
+    host.load_source("nil", "makima.ui.set_thinking_label(function() end)")
+        .unwrap();
+    assert_eq!(ask(MessageLabel::Thinking), None);
+    host.load_source(
+        "wins",
+        &format!(r#"makima.ui.set_thinking_label(function() return "{NON_ASCII_LABEL}" end)"#),
+    )
+    .unwrap();
+    assert_eq!(
+        ask(MessageLabel::Thinking).as_deref(),
+        Some(NON_ASCII_LABEL)
+    );
+    assert_eq!(
+        ask(MessageLabel::Assistant).as_deref(),
+        Some("p:m-1:worker:build:3")
+    );
+
+    host.unload("fails").unwrap();
+    assert_eq!(
+        ask(MessageLabel::Thinking).as_deref(),
+        Some(NON_ASCII_LABEL)
+    );
+    host.unload("wins").unwrap();
+    assert_eq!(ask(MessageLabel::Thinking), None);
+
+    let changes: Vec<_> = actions
+        .try_iter()
+        .filter_map(|action| match action {
+            UiAction::MessageLabelChanged(label) => Some(label),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            MessageLabel::Assistant,
+            MessageLabel::Thinking,
+            MessageLabel::Thinking,
+            MessageLabel::Thinking,
+            MessageLabel::Thinking,
+        ]
+    );
+}

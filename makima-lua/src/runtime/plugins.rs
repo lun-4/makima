@@ -265,6 +265,7 @@ impl LuaRuntime {
         lua.set_app_data(hint_writer);
         lua.set_app_data(StatusContentStore::new());
         lua.set_app_data(ClickRegions::default());
+        lua.set_app_data(crate::api::ui::label::LabelPolicies::default());
         lua.set_app_data(status_content_writer);
         lua.set_app_data(Arc::clone(&registry));
         lua.set_app_data(Arc::clone(&modes));

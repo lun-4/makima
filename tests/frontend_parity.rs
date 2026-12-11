@@ -1113,6 +1113,7 @@ fn eof_preserves_held_input(frontend: Frontend) {
             input: Some(input.clone()),
             promoted: None,
             preambles: Vec::new(),
+            after_message: None,
         },
         StateChange::InputHold { held: true },
     ] {

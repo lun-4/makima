@@ -25,6 +25,7 @@ use crate::api::options::collect_plugin_options;
 use crate::api::registry::release_keys;
 use crate::api::session_option::validate_option_value;
 use crate::api::tool::ToolCallReply;
+use crate::api::ui::label::{LabelPolicies, run_policy};
 use crate::api::ui::{ClickRegions, StatusContentStore};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, HintWriter, StatusContentWriter, UiAction,
@@ -887,6 +888,32 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                     ));
                                 }
                             }
+                        }
+                        Request::MessageLabel { label, ctx, reply } => {
+                            let func = rt
+                                .lua
+                                .app_data_ref::<LabelPolicies>()
+                                .and_then(|policies| policies.function(&rt.lua, label));
+                            let Some(func) = func else {
+                                let _ = reply.send(None);
+                                continue;
+                            };
+                            let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
+                            let lua = rt.lua.clone();
+                            let g = Rc::clone(&gate);
+                            ex.spawn(async move {
+                                let slot = Some(g.acquire().await);
+                                let call = covered(
+                                    slot,
+                                    ScopedFuture::new(
+                                        lua.clone(),
+                                        handle,
+                                        run_policy(&lua, func, label, *ctx),
+                                    ),
+                                );
+                                let _ = reply.send(call.await);
+                            })
+                            .detach();
                         }
                         Request::Describe {
                             plugin,

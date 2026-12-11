@@ -39,7 +39,7 @@ use makima_agent::config_change::{ConfigChangeError, prepare_model, unresolved_m
 use makima_agent::headless::default_model_preparer;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::template::env_vars_for;
+use makima_agent::template::{IDENTITY_NAME_VAR, env_vars_for};
 use makima_agent::tools::interpreter_bridge;
 use makima_agent::tools::registry::ToolRegistry;
 use makima_agent::tools::{
@@ -332,7 +332,8 @@ async fn system_prompt(
         || Arc::clone(&agent.prompt_slots),
         |context| Arc::clone(&context.slots),
     );
-    let vars = env_vars_for(&agent.cwd);
+    let vars =
+        env_vars_for(&agent.cwd).with_custom(IDENTITY_NAME_VAR, agent.config.identity_name.clone());
     let invocation = try_pair!(InvocationGuard::capture(&lua));
     drop(ctx);
     let opts: SystemPromptOpts = from_lua(opts)?;
@@ -355,7 +356,7 @@ async fn system_prompt(
     };
 
     try_pair!(invocation.validate(&lua));
-    let assembled = makima_agent::prompt::assemble(prompt_id, &slots, &instructions);
+    let assembled = makima_agent::prompt::assemble(prompt_id, &slots, &instructions, &vars);
     Ok((Some(vars.apply(&assembled).into_owned()), None))
 }
 

@@ -6,12 +6,12 @@ use crate::animation::{spinner_frame, spinner_str};
 use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
+use makima_config::DEFAULT_IDENTITY_NAME;
 use makima_config::{ClockFormat, ToolOutputLines};
-use makima_storage::paths::APP_NAME;
 
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use unicode_width::UnicodeWidthStr;
@@ -46,9 +46,30 @@ const INSTRUCTIONS_TOOL: &str = "load";
 const UNNAMED_TOOL: &str = "?";
 const THINKING_EXPAND_HINT: &str = " (click to expand)";
 
-static ASSISTANT_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(format!("{APP_NAME}> ")));
+const THINKING_LABEL: &str = "thinking";
+const LABEL_SEPARATOR: &str = "> ";
+
+static ASSISTANT_PREFIX: OnceLock<Arc<str>> = OnceLock::new();
 static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("you> "));
-static THINKING_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("thinking> "));
+static THINKING_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| label_prefix(THINKING_LABEL));
+
+pub fn label_prefix(label: &str) -> Arc<str> {
+    Arc::from(format!("{label}{LABEL_SEPARATOR}"))
+}
+
+/// The assistant label when no plugin policy answers: the configured
+/// `identity_name`, lowercased. Static per process, so the first call wins.
+pub fn init_assistant_label(identity_name: &str) {
+    let _ = ASSISTANT_PREFIX.set(label_prefix(&identity_name.to_lowercase()));
+}
+
+pub fn assistant_prefix() -> Arc<str> {
+    Arc::clone(ASSISTANT_PREFIX.get_or_init(|| label_prefix(DEFAULT_IDENTITY_NAME)))
+}
+
+pub fn thinking_prefix() -> Arc<str> {
+    Arc::clone(&THINKING_PREFIX)
+}
 
 pub struct RoleStyle {
     pub prefix: Arc<str>,
@@ -60,7 +81,7 @@ pub struct RoleStyle {
 
 pub fn assistant_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&ASSISTANT_PREFIX),
+        prefix: assistant_prefix(),
         text_style: theme::current().assistant,
         prefix_style: theme::current().assistant_prefix,
         use_markdown: true,
@@ -80,7 +101,7 @@ pub fn user_style() -> RoleStyle {
 
 pub fn thinking_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&THINKING_PREFIX),
+        prefix: thinking_prefix(),
         text_style: theme::current().thinking,
         prefix_style: theme::current().thinking,
         use_markdown: true,
@@ -88,10 +109,10 @@ pub fn thinking_style() -> RoleStyle {
     }
 }
 
-pub fn thinking_indicator(line_count: usize) -> Vec<Line<'static>> {
+pub fn thinking_indicator(prefix: &str, line_count: usize) -> Vec<Line<'static>> {
     let theme = theme::current();
     vec![Line::from(vec![
-        Span::styled(format!("{}... ", *THINKING_PREFIX), theme.thinking),
+        Span::styled(format!("{prefix}... "), theme.thinking),
         Span::styled(format!("({line_count} lines) "), theme.tool_dim),
         Span::styled(THINKING_EXPAND_HINT, theme.thinking),
     ])]
