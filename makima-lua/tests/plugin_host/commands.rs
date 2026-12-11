@@ -339,8 +339,7 @@ fn register_command_model_argument_kind() {
             handler = function(opts)
                 local shown = {}
                 for i, value in ipairs(opts.values.model) do
-                    shown[i] = value.provider and (value.provider .. "/" .. value.id)
-                        or ("thinking=" .. tostring(value.thinking))
+                    shown[i] = value.provider .. "/" .. value.id .. ":" .. tostring(value.thinking)
                 end
                 makima.ui.flash(table.concat(opts.fargs, ",") .. "|" .. table.concat(shown, "|"))
             end,
@@ -359,7 +358,7 @@ fn register_command_model_argument_kind() {
     let rx = host.ui_action_rx();
     let echoed = run_command(
         &host.command_registry(),
-        "/usemodel openai/gpt-5 thinking=high",
+        "/usemodel openai/gpt-5 thinking=high zai/glm-5",
         0,
         None,
     );
@@ -367,7 +366,7 @@ fn register_command_model_argument_kind() {
         .recv_timeout(HANG_GUARD)
         .expect("model command handler did not run");
     assert!(
-        matches!(action, makima_lua::UiAction::Flash(msg) if msg == "openai/gpt-5,thinking=high|openai/gpt-5|thinking=high")
+        matches!(action, makima_lua::UiAction::Flash(msg) if msg == "openai/gpt-5,thinking=high,zai/glm-5|openai/gpt-5:high|zai/glm-5:nil")
     );
     assert_eq!(echoed.recv_timeout(HANG_GUARD).unwrap(), Ok(()));
 }

@@ -6,9 +6,9 @@ use makima_commands::{
     ArgumentKind, CommandArguments, CommandId, CommandRegistry, CompletionCandidate,
     CompletionInput, CompletionItem, CompletionItemNavigation, CompletionPolicy,
     CompletionProviders, CompletionResult, CompletionSession, CompletionSnapshot,
-    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, PositionalArgument,
-    QuoteStyle, RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, classify_input,
-    encode_completion_value, lex_strict, lex_tolerant,
+    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, PositionalArgument, QuoteStyle,
+    RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, argument_for_token,
+    classify_input, encode_completion_value, lex_strict, lex_tolerant,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
 use nucleo::pattern::{CaseMatching, Normalization};
@@ -445,11 +445,7 @@ impl CommandPalette {
         }
         let schema = command.spec().arguments.positional()?;
         let (start, end, _, index) = typed_argument_at_cursor(input, cursor, schema)?;
-        let kind = schema
-            .get(index)
-            .or_else(|| schema.last().filter(|argument| argument.variadic))?
-            .kind
-            .clone();
+        let kind = schema[index].kind.clone();
         if !matches!(kind, ArgumentKind::File | ArgumentKind::Directory) {
             return None;
         }
@@ -683,18 +679,13 @@ impl CommandPalette {
         };
         let arguments = command_args(input);
         let arguments_start = input.len() - arguments.len();
-        let is_model = command.spec().name.as_ref() == MODEL_COMMAND_NAME
-            || (typed
-                && command
-                    .spec()
-                    .arguments
-                    .positional()
-                    .and_then(|schema| {
-                        schema
-                            .get(index)
-                            .or_else(|| schema.last().filter(|argument| argument.variadic))
-                    })
-                    .is_some_and(|argument| argument.kind == ArgumentKind::Model));
+        let is_model = typed
+            && command
+                .spec()
+                .arguments
+                .positional()
+                .and_then(|schema| schema.get(index))
+                .is_some_and(|argument| argument.kind == ArgumentKind::Model);
         let completion_input = CompletionInput {
             arguments: Arc::from(arguments),
             argument: Arc::from(argument.as_str()),
@@ -715,11 +706,7 @@ impl CommandPalette {
         let descriptor = typed
             .then(|| command.spec().arguments.positional())
             .flatten()
-            .and_then(|schema| {
-                schema
-                    .get(index)
-                    .or_else(|| schema.last().filter(|argument| argument.variadic))
-            });
+            .and_then(|schema| schema.get(index));
         self.argument_kind = descriptor.map(|argument| argument.kind.clone());
         if descriptor.is_some_and(|argument| argument.completion == CompletionPolicy::Disabled) {
             self.notify_lifecycle(PaletteLifecycle::Cancel);
@@ -1854,13 +1841,7 @@ fn typed_argument_at_cursor(
             || input[args_start + start..args_start + prefix_end].to_owned(),
             |token| token.value.to_string(),
         );
-    let index = if index < schema.len() {
-        index
-    } else if schema.last().is_some_and(|argument| argument.variadic) {
-        schema.len() - 1
-    } else {
-        return None;
-    };
+    let (index, _) = argument_for_token(schema, &args[..line_end], index)?;
     Some((
         args_start + start,
         args_start + end,
@@ -3189,9 +3170,8 @@ mod tests {
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
         let mut registration = registration("/model", "Select model");
-        let mut argument = PositionalArgument::optional("model", ArgumentKind::String)
+        let argument = PositionalArgument::optional("model", ArgumentKind::Model)
             .with_completion(CompletionPolicy::Replace);
-        argument.variadic = true;
         registration.spec.arguments = CommandArguments::Positional(Arc::from([argument]));
         registration.argument_completions = vec![Some(Arc::new(ModelArgSource::new(
             Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(

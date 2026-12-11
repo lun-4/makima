@@ -13,10 +13,7 @@ use crate::arguments::{
 use crate::completion_providers::CompletionProviders;
 use crate::dispatch::ResolvedCommand;
 use crate::registry::{RegistryInner, normalize};
-use crate::spec::{
-    CommandFuture, CommandId, CompletionSessionId, InvocationTargetId, MODEL_COMMAND_NAME,
-    ProducerId,
-};
+use crate::spec::{CommandFuture, CommandId, CompletionSessionId, InvocationTargetId, ProducerId};
 
 pub const MAX_COMPLETION_CANDIDATES: usize = 640;
 
@@ -733,18 +730,17 @@ impl CompletionSession {
         input: CompletionInput,
         sink: Option<CompletionSnapshotSink>,
     ) -> CommandFuture<CompletionResult> {
-        let is_model = self.command.spec().name.as_ref() == MODEL_COMMAND_NAME
-            || self
-                .command
-                .spec()
-                .arguments
-                .positional()
-                .and_then(|schema| {
-                    schema
-                        .get(input.argument_index)
-                        .or_else(|| schema.last().filter(|argument| argument.variadic))
-                })
-                .is_some_and(|argument| argument.kind == ArgumentKind::Model);
+        let is_model = self
+            .command
+            .spec()
+            .arguments
+            .positional()
+            .and_then(|schema| {
+                schema
+                    .get(input.argument_index)
+                    .or_else(|| schema.last().filter(|argument| argument.variadic))
+            })
+            .is_some_and(|argument| argument.kind == ArgumentKind::Model);
         let cursor = input.argument_range.as_ref().map(|range| {
             if is_model || input.argument_index == 1 {
                 range.start + input.argument.len()

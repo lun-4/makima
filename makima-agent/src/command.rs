@@ -401,36 +401,21 @@ async fn host_context(
     }
 }
 
-fn parsed_string_argument(
+fn parsed_argument<T>(
     invocation: &CommandInvocation,
     name: &str,
-) -> Result<Option<Arc<str>>, CommandError> {
+    extract: impl FnOnce(&ArgumentValue) -> Option<T>,
+) -> Result<Option<T>, CommandError> {
     invocation
         .parsed_arguments
         .as_ref()
         .and_then(|arguments| arguments.get(name))
-        .map(|value| match value {
-            ArgumentValue::String(value) => Ok(Arc::clone(value)),
-            _ => Err(CommandError::Producer(Arc::from(format!(
-                "invalid builtin argument type for {name}"
-            )))),
-        })
-        .transpose()
-}
-
-fn parsed_directory_argument(
-    invocation: &CommandInvocation,
-    name: &str,
-) -> Result<Option<PathBuf>, CommandError> {
-    invocation
-        .parsed_arguments
-        .as_ref()
-        .and_then(|arguments| arguments.get(name))
-        .map(|value| match value {
-            ArgumentValue::Directory(path) => Ok(path.clone()),
-            _ => Err(CommandError::Producer(Arc::from(format!(
-                "invalid builtin argument type for {name}"
-            )))),
+        .map(|value| {
+            extract(value).ok_or_else(|| {
+                CommandError::Producer(Arc::from(format!(
+                    "invalid builtin argument type for {name}"
+                )))
+            })
         })
         .transpose()
 }
@@ -470,8 +455,18 @@ impl CommandBehavior for BuiltinBehavior {
             });
         }
         let arguments = invocation.arguments.trim().to_owned();
-        let theme = parsed_string_argument(&invocation, "theme");
-        let directory = parsed_directory_argument(&invocation, "path");
+        let theme = parsed_argument(&invocation, "theme", |value| match value {
+            ArgumentValue::String(value) => Some(Arc::clone(value)),
+            _ => None,
+        });
+        let directory = parsed_argument(&invocation, "path", |value| match value {
+            ArgumentValue::Directory(path) => Some(path.clone()),
+            _ => None,
+        });
+        let model = parsed_argument(&invocation, "model", |value| match value {
+            ArgumentValue::Model(query) => Some(query.clone()),
+            _ => None,
+        });
         let id = self.id;
         Box::pin(async move {
             let operation = match id {
@@ -492,7 +487,7 @@ impl CommandBehavior for BuiltinBehavior {
                     BuiltinOperation::OpenModelPicker
                 }
                 makima_commands::BuiltinId::Model => {
-                    let query = makima_commands::parse_model_selection(&arguments)?;
+                    let query = model?.unwrap_or_default();
                     let model = match query.model {
                         Some(ModelName::Id(model)) => Some(model),
                         Some(ModelName::Query { query }) => {

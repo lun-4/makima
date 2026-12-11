@@ -181,19 +181,51 @@ pub struct ModelQuery {
     pub settings: ModelSettingsPatch,
 }
 
-impl ModelQuery {
+/// Selections in the order they were written. A model starts a new selection
+/// unless the current one has none yet; options attach to the current one.
+#[derive(Default)]
+struct ModelSelections(Vec<ModelQuery>);
+
+impl ModelSelections {
     fn set_model(&mut self, text: &str) -> Result<(), ModelSelectionError> {
-        if self.model.is_some() {
-            return Err(ModelSelectionError::MultipleModels);
+        let model = ModelName::parse(text)?;
+        match self.0.last_mut() {
+            Some(current) if current.model.is_none() => current.model = Some(model),
+            _ => self.0.push(ModelQuery {
+                model: Some(model),
+                settings: ModelSettingsPatch::default(),
+            }),
         }
-        self.model = Some(ModelName::parse(text)?);
         Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<(), ModelSelectionError> {
+        if self.0.is_empty() {
+            self.0.push(ModelQuery::default());
+        }
+        self.0
+            .last_mut()
+            .expect("pushed above")
+            .settings
+            .set_option(key, value)
     }
 }
 
+/// Parses text naming at most one model and its settings.
 pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::CommandError> {
+    let mut selections = parse_model_selections(arguments)?;
+    if selections.len() > 1 {
+        return Err(crate::CommandError::Producer(Arc::from(
+            ModelSelectionError::MultipleModels.to_string(),
+        )));
+    }
+    Ok(selections.pop().unwrap_or_default())
+}
+
+/// Parses text naming any number of models, each followed by its settings.
+pub fn parse_model_selections(arguments: &str) -> Result<Vec<ModelQuery>, crate::CommandError> {
     let invalid = |message: String| crate::CommandError::Producer(Arc::from(message));
-    let mut selection = ModelQuery::default();
+    let mut selection = ModelSelections::default();
     // Quotes and escapes make a token literal; option values may still be quoted.
     let tokens = crate::lex_strict(arguments).map_err(|error| invalid(error.to_string()))?;
     let mut tokens = tokens.into_iter();
@@ -260,7 +292,6 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::Comma
                     return Err(invalid(MODEL_OPTION_KEY_VALUE.into()));
                 };
                 selection
-                    .settings
                     .set_option(key, value)
                     .map_err(|error| invalid(error.to_string()))?;
             }
@@ -268,7 +299,6 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::Comma
             return Err(invalid(MALFORMED_MODEL_OPTIONS.into()));
         } else if let Some((key, value)) = token.value.split_once('=') {
             selection
-                .settings
                 .set_option(key, value)
                 .map_err(|error| invalid(error.to_string()))?;
         } else {
@@ -277,7 +307,7 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::Comma
                 .map_err(|error| invalid(error.to_string()))?;
         }
     }
-    Ok(selection)
+    Ok(selection.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,12 +403,10 @@ const CD_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument {
     optional: true,
     variadic: false,
 }];
-const MODEL_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument {
-    name: "model",
-    kind: StaticArgumentKind::String,
-    optional: true,
-    variadic: true,
-}];
+const MODEL_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument::optional(
+    "model",
+    StaticArgumentKind::Model,
+)];
 const THEME_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument {
     name: "theme",
     kind: StaticArgumentKind::String,

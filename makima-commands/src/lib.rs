@@ -11,8 +11,9 @@ pub use arguments::{
     ArgumentKind, ArgumentParseError, ArgumentValue, CommandArguments, CompletionEdit,
     CompletionPolicy, CountExpectation, LexError, MAX_EXACT_INTEGER, ParsedArgument,
     ParsedArguments, ParsedToken, PathResolutionError, PositionalArgument, QuoteStyle,
-    StaticArgumentKind, StaticCommandArguments, StaticPositionalArgument, encode_completion_value,
-    lex_strict, lex_tolerant, parse_completion_prefix_arguments, parse_positional, resolve_path,
+    StaticArgumentKind, StaticCommandArguments, StaticPositionalArgument, argument_for_token,
+    encode_completion_value, lex_strict, lex_tolerant, parse_completion_prefix_arguments,
+    parse_positional, resolve_path,
 };
 
 pub use completion::{
@@ -38,6 +39,7 @@ pub use spec::{
     HostContextRequest, HostContextResponse, InvocationTargetId, MAX_COMMAND_DEPTH,
     MODEL_COMMAND_NAME, ModelName, ModelQuery, ModelSelectionPatch, ProducerId, Registration,
     StaticArgumentCompletion, TargetCapabilities, TargetCapability, parse_model_selection,
+    parse_model_selections,
 };
 
 #[cfg(test)]

@@ -407,17 +407,19 @@ impl CompletionSpec {
 ///                            `type` of `string`, `integer`, `enum`, `file`,
 ///                            `directory`, or `model`. Enum descriptors also require a
 ///                            non-empty `choices` array of distinct strings.
-///                            A `model` token is `provider/model-id` text with
-///                            optional `key=value` options (trailing tokens on a
-///                            variadic argument, or the brace form
-///                            `provider/model-id{key=value,...}`). The handler
-///                            receives each token parsed in `opts.values`: a
-///                            selection table `{provider, id, thinking, fast}`
-///                            with absent fields nil, or `{query, thinking, fast}`
-///                            when the text has no `/` and names no exact model.
-///                            `fargs` keeps the raw text. Trailing options complete only on a
-///                            variadic model argument; the brace form completes
-///                            in any position.
+///                            A `model` value is a selection:
+///                            `provider/model-id` text (or a fuzzy query with no
+///                            `/`), then its `key=value` options, either as the
+///                            following tokens or in the brace form
+///                            `provider/model-id{key=value,...}`. A model argument
+///                            takes the option tokens after its model; as the last
+///                            argument it takes every token left. A variadic model
+///                            argument holds one selection per model, so
+///                            `a/x b/y thinking=high` is two selections. The handler
+///                            receives each selection in `opts.values`: a table
+///                            `{provider, id, thinking, fast}` with absent fields
+///                            nil, or `{query, thinking, fast}` when the text names
+///                            no exact model. `fargs` keeps the raw tokens.
 ///                            `optional` and `variadic` are false by default.
 ///                            A required scalar consumes exactly one value. An
 ///                            optional scalar consumes zero or one value. A

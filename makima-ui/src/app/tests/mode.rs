@@ -286,7 +286,8 @@ fn malformed_model_arg_flashes_invalid_model() {
     assert_eq!(
         app.status_bar.flash_text().unwrap(),
         format!(
-            "command failed: {}",
+            "invalid typed arguments for /model: argument 0 (model) expected model at bytes 0..{}: {}",
+            MALFORMED_MODEL.len(),
             ModelId::parse(MALFORMED_MODEL).unwrap_err()
         )
     );
