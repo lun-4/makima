@@ -158,7 +158,7 @@ case("task_policy_uses_durable_ids_and_current_authority", function()
     eq(retired, 2)
     eq(stored[agent_id], nil)
     eq(pcall(command.handler, { values = { task_or_agent_id = agent_id } }, nil), false)
-    eq(tools.task_wait.header({ task_id = agent_id }), agent_id:sub(-8))
+    eq(tools.task_wait.header({ task_id = agent_id }), "retirement")
   end)
   makima.api.register_command = originals.command
   makima.api.register_tool = originals.tool

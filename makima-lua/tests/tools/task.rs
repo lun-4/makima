@@ -110,6 +110,8 @@ const LIFECYCLE_TOOL_USE_ID: &str = "task_lifecycle_presentation";
 const SPAWN_QUOTED_PROMPT: &str = "│ do the thing";
 const SPAWN_FAILED_UNKNOWN_TYPE: &str = "Spawn failed: unknown subagent type: bogus";
 const DESPAWN_UNKNOWN: &str = "Despawn failed: unknown task_id";
+const UNNAMED_TASK_LABEL: &str = "subagent";
+const SEND_UNNAMED_LABEL: &str = "To subagent";
 
 const NESTED_CHILD_PROMPT: &str = "child prompt";
 const NESTED_CHILD_REPLY: &str = "child finished";
@@ -677,13 +679,15 @@ fn managed_general_child_can_access_all_nested_lifecycle_tools() {
     }
 }
 
-fn tool_snapshots(
-    rx: &flume::Receiver<Envelope>,
-    tool_use_id: &str,
-) -> (BufferSnapshot, Option<BufferSnapshot>) {
+/// What one task tool call showed: its body, header, and the agent the
+/// header links to.
+type ToolView = (BufferSnapshot, Option<BufferSnapshot>, Option<String>);
+
+fn tool_snapshots(rx: &flume::Receiver<Envelope>, tool_use_id: &str) -> ToolView {
     let mut body = None;
     let mut live_body = None;
     let mut header = None;
+    let mut link = None;
     for env in rx.drain() {
         match env.event {
             AgentEvent::ToolSnapshot { id, snapshot, .. } => {
@@ -694,9 +698,15 @@ fn tool_snapshots(
                 assert_eq!(id, tool_use_id);
                 live_body = Some(body);
             }
-            AgentEvent::ToolHeaderSnapshot { id, snapshot, .. } => {
+            AgentEvent::ToolHeaderSnapshot {
+                id,
+                snapshot,
+                agent,
+                ..
+            } => {
                 assert_eq!(id, tool_use_id);
                 header = Some(snapshot);
+                link = agent;
             }
             _ => {}
         }
@@ -704,7 +714,7 @@ fn tool_snapshots(
     // The UI keeps reading the returned body after the call, so a live run's
     // final view is that buf, including Markdown rendered in the background.
     let body = live_body.map(|live| live.take()).or(body);
-    (body.expect("tool body"), header)
+    (body.expect("tool body"), header, link)
 }
 
 #[test_case::test_case(SCENARIO_PLAIN, None, WAIT_COMPLETED, Some(PLAIN_TEXT) ; "plain")]
@@ -777,9 +787,11 @@ fn task_wait_presentation_matches_standalone_restore(
             output.text
         }
     };
+    let known = scenario != UNKNOWN_TASK_ID;
     let expected_body = match report {
         Some(report) => format!("{status}\n\n{report}\n{WAIT_DETAILS}"),
-        None => format!("{status}\n{WAIT_DETAILS}"),
+        None if known => format!("{status}\n{WAIT_DETAILS}"),
+        None => status.to_owned(),
     };
     assert_eq!(live.0.text(), expected_body);
     assert_eq!(
@@ -790,15 +802,11 @@ fn task_wait_presentation_matches_standalone_restore(
             "dim".to_owned()
         })
     );
-    let expected_header = if scenario == UNKNOWN_TASK_ID {
-        &UNKNOWN_TASK_ID[UNKNOWN_TASK_ID.len() - 8..]
-    } else {
-        scenario
-    };
-    let id = input["task_id"].as_str().unwrap();
-    let short_id = &id[id.len().saturating_sub(8)..];
-    assert_eq!(start_header, short_id);
+    let expected_header = if known { scenario } else { UNNAMED_TASK_LABEL };
+    assert_eq!(start_header, expected_header);
     assert_eq!(live.1.as_ref().unwrap().text(), expected_header);
+    let task_id = input["task_id"].as_str().unwrap();
+    assert_eq!(live.2.as_deref(), known.then_some(task_id));
 
     let (_restore_reg, restore_host) = load_task_host();
     let handle = restore_host.event_handle();
@@ -870,14 +878,12 @@ fn task_send_presentation_shows_message_and_matches_restore(scenario: &str, fail
     let expected_header = if known {
         format!("To \"{scenario}\"")
     } else {
-        format!("To {}", &UNKNOWN_TASK_ID[UNKNOWN_TASK_ID.len() - 8..])
+        SEND_UNNAMED_LABEL.to_owned()
     };
-    let id = input["task_id"].as_str().unwrap();
-    assert_eq!(
-        start_header,
-        format!("To {}", &id[id.len().saturating_sub(8)..])
-    );
+    assert_eq!(start_header, expected_header);
     assert_eq!(live.1.as_ref().unwrap().text(), expected_header);
+    let task_id = input["task_id"].as_str().unwrap();
+    assert_eq!(live.2.as_deref(), known.then_some(task_id));
 
     let (_restore_reg, restore_host) = load_task_host();
     let handle = restore_host.event_handle();
@@ -921,7 +927,7 @@ enum LifecycleCase {
 #[test_case::test_case(
     LifecycleCase::DespawnUnknown,
     DESPAWN_UNKNOWN.to_owned(),
-    Some(UNKNOWN_TASK_ID[UNKNOWN_TASK_ID.len() - 8..].to_owned()) ;
+    Some(UNNAMED_TASK_LABEL.to_owned()) ;
     "despawn_failure_line"
 )]
 fn task_lifecycle_presentation_matches_restore(
@@ -969,6 +975,14 @@ fn task_lifecycle_presentation_matches_restore(
 
     assert_eq!(live.0.text(), expected_body);
     assert_eq!(live.1.as_ref().map(BufferSnapshot::text), expected_header);
+    let expected_link = match case {
+        LifecycleCase::Spawn => serde_json::from_str::<Value>(&output).unwrap()["task_id"]
+            .as_str()
+            .map(str::to_owned),
+        LifecycleCase::Despawn => input["task_id"].as_str().map(str::to_owned),
+        LifecycleCase::SpawnRejected | LifecycleCase::DespawnUnknown => None,
+    };
+    assert_eq!(live.2, expected_link);
 
     let (_restore_reg, restore_host) = load_task_host();
     let handle = restore_host.event_handle();
@@ -981,6 +995,67 @@ fn task_lifecycle_presentation_matches_restore(
             input,
             output,
             is_error: failed,
+            tool_output_lines: ctx.tool_output_lines,
+            theme_gen: None,
+            clicks: Vec::new(),
+            state,
+        },
+        EventSender::new(tx),
+    );
+    handle.wait_restore_complete_for_test();
+    restore_host.load_source("barrier", "").unwrap();
+    assert_eq!(tool_snapshots(&rx, LIFECYCLE_TOOL_USE_ID), live);
+}
+
+#[test_case::test_case(true ; "task_links")]
+#[test_case::test_case(false ; "background_call_does_not_link")]
+fn task_stop_links_only_a_resolved_task(known: bool) {
+    let (reg, host) = load_task_host();
+    let task_id = if known {
+        exec_tool_json(&reg, TASK_SPAWN_TOOL, task_input(SCENARIO_PLAIN, None))["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    } else {
+        UNKNOWN_TASK_ID.to_owned()
+    };
+    let input = json!({ "task_id": task_id });
+    let (tx, rx) = flume::unbounded();
+    let event_tx = EventSender::new(tx);
+    let ctx = stub_ctx_with(
+        &AgentMode::Build,
+        Some(&event_tx),
+        Some(LIFECYCLE_TOOL_USE_ID),
+    );
+    let invocation = reg.get(TASK_STOP_TOOL).unwrap().tool.parse(&input).unwrap();
+    let result = smol::block_on(invocation.execute(&ctx));
+    host.load_source("barrier", "").unwrap();
+    let live = tool_snapshots(&rx, LIFECYCLE_TOOL_USE_ID);
+    let (output, is_error, state) = match result.output {
+        Ok(ToolOutput::Plain(output)) => (output.text, false, output.state),
+        Ok(other) => panic!("unexpected task_stop output: {other:?}"),
+        Err(error) => (error, true, None),
+    };
+    assert_eq!(state.is_some(), known);
+    assert_eq!(live.2.as_deref(), known.then_some(task_id.as_str()));
+    let expected_header = if known {
+        SCENARIO_PLAIN
+    } else {
+        UNKNOWN_TASK_ID
+    };
+    assert_eq!(live.1.as_ref().unwrap().text(), expected_header);
+
+    let (_restore_reg, restore_host) = load_task_host();
+    let handle = restore_host.event_handle();
+    let (tx, rx) = flume::unbounded();
+    handle.request_restore(
+        RestoreItem {
+            state_target: None,
+            tool: Arc::from(TASK_STOP_TOOL),
+            tool_use_id: LIFECYCLE_TOOL_USE_ID.to_owned(),
+            input,
+            output,
+            is_error,
             tool_output_lines: ctx.tool_output_lines,
             theme_gen: None,
             clicks: Vec::new(),
@@ -2113,10 +2188,7 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
             .tool
             .parse(&wait_input)
             .unwrap();
-        assert_eq!(
-            invocation.start_header().await.text(),
-            &task_id[task_id.len() - 8..]
-        );
+        assert_eq!(invocation.start_header().await.text(), "first");
         let mut wait_ctx = support::with_request_tools(&reg, &ctx);
         let (wait_trigger, wait_cancel) = CancelToken::new();
         wait_ctx.cancel = wait_cancel;
@@ -2144,8 +2216,8 @@ fn task_wait_same_turn_includes_later_send(explicit_turn: bool, cancel_wait: boo
         })
         .await;
         let snapshot = pending.take();
-        assert_eq!(snapshot.text(), format!("first\n{WAIT_PENDING}"));
-        assert_eq!(snapshot.lines.len(), 2);
+        assert_eq!(snapshot.text(), WAIT_PENDING);
+        assert_eq!(snapshot.lines.len(), 1);
         for line in snapshot.lines.iter() {
             assert_eq!(line.spans.len(), 1);
             assert_eq!(line.spans[0].style, SpanStyle::Named("dim".to_owned()));

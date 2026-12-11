@@ -291,9 +291,14 @@ impl Chat {
                 id,
                 snapshot,
                 theme_gen,
+                agent,
             } => {
-                self.messages_panel
-                    .tool_header_snapshot(&id, snapshot, theme_gen);
+                self.messages_panel.tool_header_snapshot(
+                    &id,
+                    snapshot,
+                    theme_gen,
+                    parse_agent_link(agent.as_deref()),
+                );
             }
             AgentEvent::Nudge => {
                 self.messages_panel.flush();
@@ -467,8 +472,8 @@ impl Chat {
         self.messages_panel.result_navigation_at(row, area)
     }
 
-    pub fn post_agent_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        self.messages_panel.post_agent_at(row, area)
+    pub fn agent_link_at(&self, row: u16, area: Rect) -> Option<AgentId> {
+        self.messages_panel.agent_link_at(row, area)
     }
 
     pub fn handle_click(&mut self, row: u16, area: Rect) {
@@ -494,9 +499,14 @@ impl Chat {
         tool_id: &str,
         snapshot: BufferSnapshot,
         theme_gen: Option<u64>,
+        agent: Option<&str>,
     ) {
-        self.messages_panel
-            .tool_header_snapshot(tool_id, snapshot, theme_gen);
+        self.messages_panel.tool_header_snapshot(
+            tool_id,
+            snapshot,
+            theme_gen,
+            parse_agent_link(agent),
+        );
     }
 
     pub fn stream_reset(&mut self) {
@@ -916,7 +926,7 @@ pub(crate) fn history_to_display_with_notes(
                                 result_agent: None,
                                 result_expanded: false,
                                 result_preview: None,
-                                post_agent: None,
+                                agent_link: None,
                                 timestamp: None,
                                 turn_usage: None,
                                 truncated_lines,
@@ -1028,9 +1038,13 @@ fn push_posts_at(
     );
 }
 
+fn parse_agent_link(id: Option<&str>) -> Option<AgentId> {
+    id.and_then(|id| id.parse().ok())
+}
+
 fn post_message(post: &Post) -> DisplayMessage {
     DisplayMessage {
-        post_agent: post.agent.as_deref().and_then(|id| id.parse().ok()),
+        agent_link: parse_agent_link(post.agent.as_deref()),
         ..DisplayMessage::new(DisplayRole::Post(post.level), post.text.clone())
     }
 }
@@ -1522,7 +1536,7 @@ mod tests {
             DisplayRole::Post(PostLevel::Warn)
         );
         assert_eq!(display[expected_index].text, POST_TEXT);
-        assert_eq!(display[expected_index].post_agent, Some(agent_id));
+        assert_eq!(display[expected_index].agent_link, Some(agent_id));
     }
 
     #[test]

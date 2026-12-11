@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 use test_case::test_case;
 
 static EMPTY_BUNDLE: Dir<'static> = Dir::new("", &[]);
+const LINKED_AGENT: &str = "agent-linked";
 
 /// A call the bridge sent because the agent had a hook is rejected, and
 /// its tool never runs, when the hook was cleared before the runtime
@@ -791,8 +792,9 @@ fn lifecycle_events_from_distinct_providers_do_not_coalesce(
     assert!(!lifecycle_superseded(&this, &pending));
 }
 
-#[test]
-fn from_lua_value_table_with_body_and_header() {
+#[test_case(Some(LINKED_AGENT) ; "linked")]
+#[test_case(None ; "unlinked")]
+fn from_lua_value_table_with_body_and_header(agent: Option<&str>) {
     let lua = test_lua();
     let body_handle = lua.create_userdata(make_buf_handle("body line")).unwrap();
     let hdr_handle = lua.create_userdata(make_buf_handle("hdr line")).unwrap();
@@ -800,10 +802,12 @@ fn from_lua_value_table_with_body_and_header() {
     t.set("llm_output", "text").unwrap();
     t.set("body", body_handle).unwrap();
     t.set("header", hdr_handle).unwrap();
+    t.set("agent", agent).unwrap();
     let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert_eq!(reply.result, Ok("text".to_string()));
     assert_eq!(reply.snapshot.unwrap().first_line_text(), "body line");
     assert_eq!(reply.header.unwrap().first_line_text(), "hdr line");
+    assert_eq!(reply.agent.as_deref(), agent);
 }
 
 #[test]
@@ -996,18 +1000,21 @@ fn extract_restore_reply_userdata_returns_body_only() {
     assert!(reply.header.is_none());
 }
 
-#[test]
-fn extract_restore_reply_table_with_body_and_header() {
+#[test_case(Some(LINKED_AGENT) ; "linked")]
+#[test_case(None ; "unlinked")]
+fn extract_restore_reply_table_with_body_and_header(agent: Option<&str>) {
     let lua = test_lua();
     let body = lua.create_userdata(make_buf_handle("body")).unwrap();
     let header = lua.create_userdata(make_buf_handle("header")).unwrap();
     let t = lua.create_table().unwrap();
     t.set("body", body).unwrap();
     t.set("header", header).unwrap();
+    t.set("agent", agent).unwrap();
     let val = LuaValue::Table(t);
     let reply = RestoreReply::from_lua(val, &lua).unwrap();
     assert_eq!(reply.body.unwrap().first_line_text(), "body");
     assert_eq!(reply.header.unwrap().first_line_text(), "header");
+    assert_eq!(reply.agent.as_deref(), agent);
 }
 
 fn enqueue_test_lua() -> Lua {
