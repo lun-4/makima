@@ -1,8 +1,10 @@
-# makima Vision
+# Vision
 
-makima is an extensible harness for AI coding agents built on a small, durable Rust kernel and a programmable Luau guest environment.
+makima is an extensible harness for AI coding agents built on a small, durable Rust kernel and a programmable Luau guest environment. The native host provides a dependable foundation for state persistence and concurrent execution, while the surrounding agent behavior lives in guest plugins. Because the default capabilities are built on the same public contracts available to any user, every part of the workflow can be customized or replaced without forking the core.
 
-makima began as a hardfork of [maki](https://github.com/tontinton/maki). While upstream ideas are still adopted when they fit, makima is not bound to `maki`'s legacy, wire formats, configuration schemas, or APIs. Any subsystem can be redesigned or replaced to build a dependable, hackable harness with a clean separation between mechanism and policy.
+The session engine is decoupled from presentation so that a single runtime can be deployed anywhere and driven from any interface. Sessions run as a durable graph of actors that scales from a single interactive prompt to a coordinated swarm of subagents, paired with responsive interface affordances that make it easy to guide the agent while work is in flight.
+
+makima began as a hardfork of [maki](https://github.com/tontinton/maki). While good ideas from upstream are still welcome, makima has no obligation to preserve compatibility with `maki` and will freely redesign any subsystem or API to serve its own architectural goals.
 
 ## Design touchstones
 
