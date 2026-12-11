@@ -2,6 +2,7 @@
 //! with [`from_lua`] (or [`from_lua_data`] next to callbacks) and written with
 //! [`to_lua`]. See "Structured values" in `api/AGENTS.md`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -28,6 +29,9 @@ const NON_UTF8_ERR: &str = "JSON value cannot hold non-UTF-8 bytes";
 const ONE_OR_MANY_EXPECTED: &str = "a value or a list of values";
 const NO_CALLBACKS_NOTE: &str = "this spec takes no callbacks";
 const CALLBACKS_NOTE: &str = "callbacks are";
+const STRINGISH_EXPECTED: &str = "a string or a number";
+const LUA_FIXED_POINT_MIN: i32 = -5;
+const LUA_FIXED_POINT_MAX: i32 = 21;
 
 /// Absent `Option` fields become `nil` (no key) rather than mlua's null sentinel.
 pub(crate) fn serialize_options() -> SerializeOptions {
@@ -346,6 +350,120 @@ impl Visitor<'_> for JsonKeyVisitor {
     }
 }
 
+/// A string, or a number written as Lua's `tostring` would (integers without
+/// `.0`), as Neovim accepts for argv entries, environment values and headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LuaStringish(pub(crate) String);
+
+impl From<LuaStringish> for String {
+    fn from(value: LuaStringish) -> Self {
+        value.0
+    }
+}
+
+impl<'de> Deserialize<'de> for LuaStringish {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StringishVisitor)
+    }
+}
+
+struct StringishVisitor;
+
+impl Visitor<'_> for StringishVisitor {
+    type Value = LuaStringish;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(STRINGISH_EXPECTED)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(value.to_owned()))
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<LuaStringish, E> {
+        std::str::from_utf8(value)
+            .map(|text| LuaStringish(text.to_owned()))
+            .map_err(|_| de::Error::invalid_value(de::Unexpected::Bytes(value), &self))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(value.to_string()))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(value.to_string()))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<LuaStringish, E> {
+        Ok(LuaStringish(lua_number_text(value)))
+    }
+}
+
+/// Luau's `tostring` for a float: the shortest digits that round-trip, in fixed
+/// point while the decimal point sits within 5 places before and 21 after the
+/// digits, else scientific with a signed exponent of at least two digits.
+fn lua_number_text(number: f64) -> String {
+    if number.is_nan() {
+        return "nan".to_owned();
+    }
+    let sign = if number.is_sign_negative() { "-" } else { "" };
+    if number.is_infinite() {
+        return format!("{sign}inf");
+    }
+    if number == 0.0 {
+        return format!("{sign}0");
+    }
+    let scientific = format!("{:e}", number.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits = mantissa.replace('.', "");
+    let exponent: i32 = exponent.parse().unwrap_or_default();
+    let point = exponent + 1;
+    let body = if (LUA_FIXED_POINT_MIN..=LUA_FIXED_POINT_MAX).contains(&point) {
+        let leading = usize::try_from(point).unwrap_or_default();
+        if point <= 0 {
+            format!("0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+        } else if leading >= digits.len() {
+            format!("{digits}{}", "0".repeat(leading - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..leading], &digits[leading..])
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let fraction = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        let exponent_sign = if exponent < 0 { '-' } else { '+' };
+        format!(
+            "{first}{fraction}e{exponent_sign}{:02}",
+            exponent.unsigned_abs()
+        )
+    };
+    format!("{sign}{body}")
+}
+
+fn plain_strings(entries: HashMap<String, LuaStringish>) -> HashMap<String, String> {
+    entries
+        .into_iter()
+        .map(|(key, value)| (key, value.0))
+        .collect()
+}
+
+/// `deserialize_with` for `HashMap<String, String>` fields that accept number values.
+pub(crate) fn stringish_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, String>, D::Error> {
+    HashMap::deserialize(deserializer).map(plain_strings)
+}
+
+/// `deserialize_with` for `Option<HashMap<String, String>>` fields that accept number values.
+pub(crate) fn optional_stringish_map<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, String>>, D::Error> {
+    Option::deserialize(deserializer).map(|entries| entries.map(plain_strings))
+}
+
 /// A list a plugin may also write as its single element: `"a"` or `{ "a", "b" }`.
 /// An empty table reads as an empty list.
 #[derive(Debug, Clone, PartialEq)]
@@ -576,6 +694,27 @@ mod tests {
         assert!(err.to_string().contains(MISSPELLED_CALLBACK), "{err}");
         let err = reject_unknown_callbacks(table.pairs(), &[]).unwrap_err();
         assert!(err.to_string().contains(NO_CALLBACKS_NOTE), "{err}");
+    }
+
+    #[test]
+    fn stringish_numbers_read_as_lua_tostring_writes_them() {
+        let lua = Lua::new();
+        let chunk = "{ 1, -7, 1.5, 1/3, 100/3, 2^53, 1e20, 1e21, 1e15, 1.5e-7, 1e-5, 1e-6, 0.0001, 12345678901234.5, 123456.789e10, 'text' }";
+        let value = eval(&lua, chunk);
+        let expected: Vec<String> = lua
+            .load(format!("local out = {{}} for i, v in ipairs({chunk}) do out[i] = tostring(v) end return out"))
+            .eval()
+            .unwrap();
+        let decoded: Vec<LuaStringish> = from_lua(value).unwrap();
+        let decoded: Vec<String> = decoded.into_iter().map(String::from).collect();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test_case("{ true }" ; "boolean")]
+    #[test_case("{ { 1 } }" ; "table")]
+    fn stringish_rejects_other_types(chunk: &str) {
+        let err = decode_err::<Vec<LuaStringish>>(chunk);
+        assert!(err.contains(STRINGISH_EXPECTED), "{err}");
     }
 
     #[test]

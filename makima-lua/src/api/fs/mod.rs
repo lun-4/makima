@@ -27,7 +27,9 @@ use mlua::{Buffer, Lua, Result as LuaResult, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::api::util::convert::bytes_arg;
-use crate::api::util::lua_serde::{OneOrMany, from_lua, from_lua_serde, into_lua_serde, to_lua};
+use crate::api::util::lua_serde::{
+    LuaStringish, OneOrMany, from_lua, from_lua_serde, into_lua_serde, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::validate_fs_mutation;
@@ -193,8 +195,11 @@ impl GrepOpts {
 
 /// A string or a list of strings, rejected with `err` when it is neither.
 fn string_list(value: Value, err: &str) -> LuaResult<Vec<String>> {
-    from_lua::<OneOrMany<String>>(value)
-        .map(|OneOrMany(items)| items)
+    if value.is_integer() || value.is_number() {
+        return Err(mlua::Error::runtime(err));
+    }
+    from_lua::<OneOrMany<LuaStringish>>(value)
+        .map(|OneOrMany(items)| items.into_iter().map(String::from).collect())
         .map_err(|cause| mlua::Error::runtime(format!("{err}: {cause}")))
 }
 
@@ -663,6 +668,18 @@ mod tests {
     use mlua::{Lua, Table};
     use tempfile::TempDir;
     use test_case::test_case;
+
+    const STRING_LIST_ERR: &str = "string list";
+
+    #[test]
+    fn string_lists_accept_numbers() {
+        let lua = Lua::new();
+        let list: Value = lua.load("return { 'a', 2, 0.5 }").eval().unwrap();
+        assert_eq!(
+            string_list(list, STRING_LIST_ERR).unwrap(),
+            ["a", "2", "0.5"]
+        );
+    }
 
     const FIRST_CONTENT: &str = "first";
     const BINARY_CONTENT: &[u8] = b"\0\xff\x80\r\n";

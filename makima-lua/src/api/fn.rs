@@ -21,7 +21,8 @@ use crate::api::env::resolved_shell;
 use crate::api::registry::release_keys;
 use crate::api::util::command::{UiAction, WinView, ui_roundtrip, ui_send};
 use crate::api::util::lua_serde::{
-    from_lua, from_lua_data, from_lua_serde, into_lua_serde, table_expected,
+    LuaStringish, from_lua, from_lua_data, from_lua_serde, into_lua_serde, optional_stringish_map,
+    table_expected,
 };
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
@@ -102,7 +103,10 @@ impl FromLua for JobCommand {
         match value {
             Value::String(cmd) => Ok(Self::Shell(cmd.to_str()?.to_string())),
             Value::Table(_) => {
-                let argv: Vec<String> = from_lua(value)?;
+                let argv: Vec<String> = from_lua::<Vec<LuaStringish>>(value)?
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
                 if argv.is_empty() {
                     return Err(mlua::Error::runtime(EMPTY_ARGV_ERR));
                 }
@@ -125,6 +129,7 @@ enum JobLifetime {
 #[derive(Default, Deserialize)]
 struct JobStartFields {
     cwd: Option<String>,
+    #[serde(default, deserialize_with = "optional_stringish_map")]
     env: Option<HashMap<String, String>>,
     #[serde(default)]
     owner: JobLifetime,
@@ -808,6 +813,33 @@ mod tests {
     use crate::test_support::{HANG_GUARD, poll_until};
 
     const TEST_PLUGIN: &str = "test-plugin";
+    const NUMERIC_ARGV: &str = "{ 'sleep', 1, 0.5 }";
+    const NUMERIC_ENV: &str = "{ env = { RETRIES = 3, RATIO = 0.5, NAME = 'x' } }";
+
+    #[test]
+    fn jobstart_argv_numbers_become_text() {
+        let lua = Lua::new();
+        let argv: Value = lua.load(format!("return {NUMERIC_ARGV}")).eval().unwrap();
+        let JobCommand::Argv(argv) = JobCommand::from_lua(argv, &lua).unwrap() else {
+            panic!("expected argv");
+        };
+        assert_eq!(argv, ["sleep", "1", "0.5"]);
+    }
+
+    #[test]
+    fn jobstart_env_numbers_become_text() {
+        let lua = Lua::new();
+        let opts: Value = lua.load(format!("return {NUMERIC_ENV}")).eval().unwrap();
+        let env = JobStartOpts::from_lua(opts, &lua)
+            .unwrap()
+            .fields
+            .env
+            .unwrap();
+        let expected: HashMap<String, String> = [("RETRIES", "3"), ("RATIO", "0.5"), ("NAME", "x")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into();
+        assert_eq!(env, expected);
+    }
 
     fn make_store() -> JobStore {
         JobStore::new()
