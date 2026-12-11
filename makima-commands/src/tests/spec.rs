@@ -202,6 +202,8 @@ fn pending_hint_covers_what_is_left(input: &str, expected: Option<&str>) {
 #[test_case("src a/x ", Some("[thinking=value] [fast=true|false]") ; "model_lacks_options")]
 #[test_case("src a/x thinking=high ", Some("[fast=true|false]") ; "model_has_thinking")]
 #[test_case("src a/x{fast=true} ", Some("[thinking=value]") ; "brace_option")]
+#[test_case("src \"a/fast=x\" ", Some("[thinking=value] [fast=true|false]") ; "quoted_model_id")]
+#[test_case("src a/x{fast=true, ", None ; "open_brace")]
 fn last_model_pending_hint_lists_missing_options(input: &str, expected: Option<&str>) {
     let arguments = CommandArguments::Positional(Arc::from([
         PositionalArgument::required("source", ArgumentKind::File),

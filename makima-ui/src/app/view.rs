@@ -347,15 +347,19 @@ impl App {
                     })
                     .or_else(|| self.lua_hint_line());
             let cwd = self.focused_cwd().to_string_lossy().into_owned();
-            let ghost = self
-                .command_palette
-                .argument_ghost(&self.input_box.buffer.value());
+            let focused = !self.any_overlay_open();
+            let buffer = &self.input_box.buffer;
+            let ghost = (focused
+                && buffer.line_count() == 1
+                && buffer.cursor_byte_offset() == buffer.line(0).len())
+            .then(|| self.command_palette.argument_ghost(buffer.line(0)))
+            .flatten();
             self.input_box.view(
                 frame,
                 layout.input_area,
                 placeholder,
                 self.separator_style(),
-                !self.any_overlay_open(),
+                focused,
                 panel_hint,
                 &cwd,
                 ghost.as_deref(),

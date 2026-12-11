@@ -554,7 +554,7 @@ impl InputBox {
                     self.buffer.selection_on_line(y, chars.len()),
                     styled.as_deref(),
                     y == 0,
-                    ghost.filter(|_| self.buffer.line_count() == 1),
+                    ghost,
                 ));
             }
             styled_lines

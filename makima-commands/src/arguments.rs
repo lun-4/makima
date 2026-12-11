@@ -273,19 +273,21 @@ impl CommandArguments {
             Some((None, _)) => return None,
             None => None,
         };
+        if open_model_brace(schema, input, input.len()).is_some() {
+            return None;
+        }
         let mut hint = String::new();
         if let Some((index, tokens)) = last
             && lists_model_options(schema, index)
+            && let Ok(selections) = parse_model_selections(
+                &input[tokens[0].range.start..tokens[tokens.len() - 1].range.end],
+            )
+            && let Some(selection) = selections.last()
         {
-            for option in ModelOption::ALL {
-                let assignment = format!("{}=", option.key());
-                if !tokens
-                    .iter()
-                    .any(|token| input[token.range.clone()].contains(&assignment))
-                {
-                    push_model_option(&mut hint, option);
-                }
-            }
+            ModelOption::ALL
+                .into_iter()
+                .filter(|option| option.get(&selection.settings).is_none())
+                .for_each(|option| push_model_option(&mut hint, option));
         }
         let next = last.map_or(0, |(index, _)| index + 1);
         if last.is_none_or(|(index, _)| !schema[index].variadic) {
