@@ -1,46 +1,37 @@
--- Claude Agent: Claude through the user's own Claude Code login. The
--- TypeScript bridge in `claude-agent-bridge/` runs the Claude Agent SDK and
--- listens on a Unix socket; this provider forwards each request to it
--- unchanged and turns its event stream back into provider events. Makima keeps
--- the agent loop, tools and permissions: the bridge offers Makima's tools to
--- Claude and ends a step when Claude calls one.
+-- Claude Agent: Claude through the user's own Claude Code login. Each Makima
+-- conversation runs the user's installed `claude` with its own tools,
+-- settings, hooks, MCP servers and CLAUDE.md files turned off, and offers
+-- Claude Makima's tools instead. Makima keeps the agent loop, tools and
+-- permissions: a step ends when Claude calls one of Makima's tools, and
+-- Claude's turn waits for the result the next step brings.
 
 local anthropic = require("providers.anthropic_provider")
+local claude_code = require("providers.claude_code")
 local codec = require("providers.anthropic")
-local http = require("providers.http")
-local sse = require("providers.sse")
+local conversations = require("providers.claude_agent_conversations")
+local convert = require("providers.claude_agent_convert")
 local usage = require("providers.usage")
 
 local M = {}
 
 local CONTRACT = makima.api.provider_contract()
-local NO_RETRY = CONTRACT.retry.none
 local MANUAL_DELIVERY = CONTRACT.delivery.manual
 
 M.ID = "claude-agent"
-M.PROTOCOL_VERSION = 1
 M.STATE_DIR = "claude-agent"
-M.SOCKET_FILE = "bridge.sock"
 M.CACHE_FILE = "claude-agent-models.json"
+-- Claude Code keeps a session's transcript per working directory, so every
+-- process runs in this one under the state directory, which lets a session
+-- resume wherever Makima runs. Claude has no tools that touch it.
+M.WORKDIR = "workdir"
+M.RECORDS_DIR = "conversations"
+M.PROBE_TTL_SECS = 60
+M.USAGE_TTL_SECS = 40
 
-local BASE_URL = "http://claude-agent"
-local STATUS_PATH = "/v1/status"
-local MODELS_PATH = "/v1/models"
-local STEPS_PATH = "/v1/steps"
-local USAGE_PATH = "/v1/usage"
-local NOT_FOUND = 404
-local END_PATH = "/v1/conversations/%s/end"
-local CONTENT_TYPE = { ["Content-Type"] = "application/json" }
 local LONG_CONTEXT_SUFFIX = "[1m]"
 -- Claude Code's own pick, which changes under the user; Makima names a model.
 local CLAUDE_DEFAULT = "default"
 local TIERS = { { "opus", "strong" }, { "sonnet", "medium" }, { "haiku", "weak" } }
-local NO_SOCKET = "no state directory for the Claude Agent bridge socket; set `socket` in providers.toml"
-local BRIDGE_DOWN = "the Claude Agent bridge is not running at %s; start it with `node claude-agent-bridge/src/main.ts`"
-local NOT_LOGGED_IN = "Claude Code is not logged in; run `makima auth login claude-agent`"
-local NO_RESULT = "the Claude Agent bridge closed the step without a result"
-local CANCELLED = "cancelled"
-local CONNECT_FAILED = "could not connect"
 local LOGIN_COMMAND = { "claude", "auth", "login" }
 
 local function alias(id, tier)
@@ -74,75 +65,19 @@ function M.cached_models(path)
   return M.MODELS
 end
 
--- `socket` from providers.toml, else `bridge.sock` in the bridge's
--- directory under Makima's state directory, where the bridge listens by
--- default.
-function M.socket(config)
-  if type(config.socket) == "string" and config.socket ~= "" then
-    return config.socket
-  end
-  local state = makima.env.state_dir()
-  return state and makima.fs.joinpath(state, M.STATE_DIR, M.SOCKET_FILE)
-end
-
-local function send(ctx, socket, method, path, body)
-  return ctx.send({
-    url = BASE_URL .. path,
-    unix_socket = socket,
-    method = method,
-    headers = body and CONTENT_TYPE or nil,
-    body = body and assert(makima.json.encode(body)) or nil,
-  })
-end
-
--- A refused connection on the first attempt means the bridge is not
--- running, which only the user can fix. On a retry the step was already
--- accepted, so the bridge is restarting and the step can replay. Other
--- transport failures keep their message for `http.classify`.
-local function unreachable(socket, err, attempt)
-  attempt = attempt or 0
-  if tostring(err):find(CONNECT_FAILED, 1, true) then
-    if attempt > 0 then
-      return { message = BRIDGE_DOWN:format(socket), retry = CONTRACT.retry.connect }
-    end
-    return http.config_error(BRIDGE_DOWN:format(socket))
-  end
-  return err
-end
-
--- The bridge answers a refused request with its error table as JSON.
-local function refused(response)
-  local status = response.status
-  local body = http.read_json(response)
-  if type(body) == "table" and type(body.message) == "string" then
-    return body
-  end
-  return { status = status, message = "HTTP " .. status, retry = NO_RETRY }
-end
-
-local function get_json(ctx, socket, path)
-  local response, err = send(ctx, socket, "GET", path)
-  if not response then
-    return nil, unreachable(socket, err)
-  end
-  if response.status ~= 200 then
-    return nil, refused(response)
-  end
-  return http.read_json(response)
-end
-
--- A descriptor for a model Claude Code reports, or nil for its default.
+-- A descriptor for a model {row} of Claude Code's `initialize` answer, with
+-- the {context_window} Claude Code reported for it, or nil for its default.
 -- Claude Code lists the newest model of each family only as an alias
 -- (`opus`), so the model is named by the id the alias resolves to and keeps
 -- it until the user picks another. Only aliases get a tier, so each tier's
--- default is the newest model of its family. The context window is the one
--- Claude Code reports, else a guess from the `[1m]` suffix.
-function M.describe(row)
+-- default is the newest model of its family. Without a reported window, the
+-- `[1m]` suffix decides.
+function M.describe(row, context_window)
   local value = row.value
   if type(value) ~= "string" or value == CLAUDE_DEFAULT then
     return nil
   end
-  local resolved = type(row.resolved_model) == "string" and row.resolved_model ~= "" and row.resolved_model or nil
+  local resolved = type(row.resolvedModel) == "string" and row.resolvedModel ~= "" and row.resolvedModel or nil
   local id = resolved or value
   local tier
   if resolved and resolved ~= value then
@@ -154,26 +89,25 @@ function M.describe(row)
     end
   end
   local long = id:sub(-#LONG_CONTEXT_SUFFIX) == LONG_CONTEXT_SUFFIX
-  local reported = type(row.context_window) == "number" and row.context_window > 0 and row.context_window or nil
+  local reported = type(context_window) == "number" and context_window > 0 and context_window or nil
   return {
     id = id,
     tier = not long and tier or nil,
     context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
-    supports_thinking = row.supports_adaptive_thinking ~= false,
+    supports_thinking = row.supportsAdaptiveThinking ~= false,
     supports_vision = true,
   }
 end
 
--- The login's plan usage from the bridge, or nil where plan limits do not
--- apply. Claude Code reports the windows of claude.ai's usage endpoint, which
--- the anthropic provider already reads, plus per-model weekly windows, listed
--- here before the extra-usage credits.
-function M.parse_usage(body)
-  local login = type(body) == "table" and body.usage
-  if type(login) ~= "table" or login.available ~= true or type(login.rate_limits) ~= "table" then
+-- The login's plan usage from {plan} (`claude_agent_convert.plan_usage`), or
+-- nil where plan limits do not apply. Claude Code reports the windows of
+-- claude.ai's usage endpoint, which the anthropic provider already reads,
+-- plus per-model weekly windows, listed here before the extra-usage credits.
+function M.parse_usage(plan)
+  if type(plan) ~= "table" or plan.available ~= true or type(plan.rate_limits) ~= "table" then
     return nil
   end
-  local rate_limits = login.rate_limits
+  local rate_limits = plan.rate_limits
   local limits = anthropic.parse_usage(rate_limits).limits
   local credits = #limits > 0 and limits[#limits].kind == usage.CREDITS and table.remove(limits) or nil
   for _, row in ipairs(type(rate_limits.model_scoped) == "table" and rate_limits.model_scoped or {}) do
@@ -182,39 +116,67 @@ function M.parse_usage(body)
     end
   end
   limits[#limits + 1] = credits
-  return { plan = type(login.plan) == "string" and login.plan or nil, limits = limits }
+  return { plan = plan.plan, limits = limits }
 end
 
--- Reads the step's event stream: events go to {emit}, and the one terminal
--- frame is the result or the bridge's error table. A stream that ends
--- without one lost its bridge, and the bridge replays the step from its
--- saved record when it accepts it again.
-function M.read_step(response, emit)
-  local next_event = sse.events(response)
-  while true do
-    local event, read_err = next_event()
-    if not event then
-      response:close()
-      return nil, { message = read_err or NO_RESULT, retry = CONTRACT.retry.connect }
+-- {load} with its answer kept for {ttl} seconds, failures included.
+local function cached(ttl, load)
+  local entry
+  return function()
+    local now = makima.time.now().secs
+    if not entry or now >= entry.expires then
+      local value, err = load()
+      entry = { value = value, err = err, expires = now + ttl }
     end
-    local data, decode_err = makima.json.decode(event.data)
-    if decode_err then
-      response:close()
-      return nil, { message = "invalid bridge frame: " .. decode_err, retry = NO_RETRY }
-    end
-    if event.event == "event" then
-      if not emit(data) then
-        response:close()
-        return nil, { message = CANCELLED, retry = NO_RETRY }
+    return entry.value, entry.err
+  end
+end
+
+local function state_path(...)
+  local dir = makima.env.state_dir()
+  return dir and makima.fs.joinpath(dir, M.STATE_DIR, ...)
+end
+
+-- The directory every Claude Code process runs in, created on first use, or
+-- nil to run in Makima's own where the host has no state directory.
+local function workdir()
+  local dir = state_path(M.WORKDIR)
+  if dir then
+    makima.fs.mkdir(dir, { parents = true })
+  end
+  return dir
+end
+
+-- Starts Claude Code without a prompt, makes no model call, and runs {use}
+-- on its session and `initialize` answer.
+local function probe(command, use)
+  local session, err = claude_code.start({ command = command, persist = false }, workdir(), makima.uv.os_environ())
+  if not session then
+    return nil, err
+  end
+  local init, init_err = session:initialize("")
+  local value, use_err
+  if init then
+    value, use_err = use(session, init)
+  end
+  session:stop()
+  return value, init_err or use_err
+end
+
+-- Each model's context window from Claude Code's own accounting; a model it
+-- cannot answer for is left out.
+local function context_windows(session, models)
+  local windows = {}
+  for _, row in ipairs(models) do
+    if session:request("set_model", { model = row.value }) then
+      local context = session:request("get_context_usage", { detail = "summary" })
+      local tokens = type(context) == "table" and tonumber(context.rawMaxTokens)
+      if tokens and tokens > 0 then
+        windows[row.value] = tokens
       end
-    elseif event.event == "done" then
-      response:close()
-      return data
-    elseif event.event == "error" then
-      response:close()
-      return nil, data
     end
   end
+  return windows
 end
 
 -- {cache} is where discovery is kept between runs, nil to keep none.
@@ -233,45 +195,76 @@ function M.provider(cache)
       },
     },
     docs = {
-      endpoint = "unix:<state dir>/claude-agent/bridge.sock",
-      notes = "Uses your Claude Code login through the Claude Agent SDK. Start the bridge first: `npm install --omit=optional` and then `node src/main.ts` in `claude-agent-bridge/` (Node 24 or later). It runs your installed `claude` with its own tools, settings, hooks, MCP servers and CLAUDE.md files turned off, and offers Claude Makima's tools instead, so Makima's permissions apply to every call. `socket` in the `[claude-agent]` section of `providers.toml` points at a bridge listening elsewhere. Claude Code retries failed requests itself; Makima retries only a step whose bridge connection was lost, replaying it from the saved conversation. With a Claude subscription login, the usage view shows your plan's 5-hour and weekly limits; an API key login has none.",
+      endpoint = "your installed `claude`",
+      notes = "Uses your Claude Code login: Makima runs your installed `claude` (2.1.345 or later) with its own tools, settings, hooks, MCP servers and CLAUDE.md files turned off, and offers Claude Makima's tools instead, so Makima's permissions apply to every call. `command` in the `[claude-agent]` section of `providers.toml` names a different `claude` executable. Claude Code retries failed requests itself, so Makima does not. With a Claude subscription login, the usage view shows your plan's 5-hour and weekly limits; an API key login has none.",
     },
   }
 
-  function spec.auth_status(ctx, config)
-    local socket = M.socket(config)
-    if not socket then
-      return { state = "missing", detail = NO_SOCKET }
-    end
-    local status = get_json(ctx, socket, STATUS_PATH)
-    if type(status) ~= "table" then
-      return { state = "missing", detail = BRIDGE_DOWN:format(socket) }
-    elseif not status.ready then
-      return { state = "failed", detail = status.error }
-    elseif not status.logged_in then
-      return { state = "missing", detail = NOT_LOGGED_IN }
-    end
-    local account = type(status.account) == "table" and status.account or {}
-    return { state = "configured", detail = account.email or account.subscription }
+  local function command(config)
+    return type(config.command) == "string" and config.command ~= "" and config.command or nil
   end
 
-  function spec.discover(ctx, config)
-    local socket = M.socket(config)
-    if not socket then
-      return M.cached_models(cache)
+  local state = {}
+  local function shared(config)
+    local key = command(config) or claude_code.COMMAND
+    local entry = state[key]
+    if entry then
+      return entry
     end
-    local body, err = get_json(ctx, socket, MODELS_PATH)
-    if not body then
-      -- Discovery is best effort: a bridge that is down, or a Claude Code
-      -- that is not logged in, only matters to a step. `prepare` reports it
-      -- then, and `auth_status` reports it from the login picker, so the
-      -- cached models stay listed without a warning at startup.
-      makima.log.debug("claude-agent: model discovery failed: " .. http.message(err))
+    local records_dir = state_path(M.RECORDS_DIR)
+    entry = {
+      conversations = conversations.new({
+        records = records_dir and conversations.file_records(records_dir) or conversations.memory_records(),
+        command = command(config),
+        environ = makima.uv.os_environ,
+        cwd = workdir,
+        now = function()
+          return makima.time.now().secs
+        end,
+      }),
+      status = cached(M.PROBE_TTL_SECS, function()
+        return probe(command(config), function(_, init)
+          return { version = init.claude_code_version, account = init.account or {} }
+        end)
+      end),
+      models = cached(M.PROBE_TTL_SECS, function()
+        return probe(command(config), function(session, init)
+          local models = type(init.models) == "table" and init.models or {}
+          return { models = models, windows = context_windows(session, models) }
+        end)
+      end),
+      usage = cached(M.USAGE_TTL_SECS, function()
+        return probe(command(config), function(session)
+          return session:request("get_usage", { skip_behaviors = true })
+        end)
+      end),
+    }
+    state[key] = entry
+    return entry
+  end
+
+  function spec.auth_status(_, config)
+    local status, err = shared(config).status()
+    if not status then
+      return { state = "failed", detail = err }
+    elseif not conversations.logged_in(status.account) then
+      return { state = "missing", detail = conversations.NOT_LOGGED_IN }
+    end
+    return { state = "configured", detail = status.account.email or status.account.subscriptionType }
+  end
+
+  function spec.discover(_, config)
+    local found, err = shared(config).models()
+    if not found then
+      -- Discovery is best effort: a missing or logged out Claude Code only
+      -- matters to a step. `prepare` reports it then, and `auth_status`
+      -- from the login picker, so the cached models stay listed.
+      makima.log.debug("claude-agent: model discovery failed: " .. tostring(err))
       return M.cached_models(cache)
     end
     local models, seen = {}, {}
-    for _, row in ipairs(type(body.models) == "table" and body.models or {}) do
-      local model = M.describe(row)
+    for _, row in ipairs(found.models) do
+      local model = M.describe(row, found.windows[row.value])
       if model and not seen[model.id] then
         seen[model.id] = true
         models[#models + 1] = model
@@ -283,62 +276,29 @@ function M.provider(cache)
         makima.log.warn("claude-agent: model cache not written: " .. write_err)
       end
     end
-    return models
+    return #models > 0 and models or M.cached_models(cache)
   end
 
   function spec.prepare(_, _, config)
-    local socket = M.socket(config)
-    if not socket then
-      return nil, http.config_error(NO_SOCKET)
-    end
-    -- The bridge takes the conversation over, and may move its
-    -- predecessor's Claude session to it, as soon as a step arrives: before
-    -- it answers, and even for a step it then refuses.
+    local entry = shared(config)
+    -- Claude's session takes the conversation over as soon as the step
+    -- reaches Claude Code, so delivery is marked just before.
     local instance = { request_delivery_marker = MANUAL_DELIVERY }
 
     function instance.stream(ctx, request, emit)
-      if not ctx.mark_request_delivery() then
-        return nil, { message = CANCELLED, retry = NO_RETRY }
-      end
-      local response, err =
-        send(ctx, socket, "POST", STEPS_PATH, { protocol_version = M.PROTOCOL_VERSION, request = request })
-      if not response then
-        return nil, unreachable(socket, err, request.invocation.attempt)
-      end
-      if response.status ~= 200 then
-        return nil, refused(response)
-      end
-      return M.read_step(response, emit)
+      return entry.conversations:step(request, emit, ctx.mark_request_delivery)
     end
 
-    -- A bridge older than the usage route answers 404: no usage, not an error.
-    function instance.fetch_usage(ctx)
-      local response, err = send(ctx, socket, "GET", USAGE_PATH)
-      if not response then
-        return nil, unreachable(socket, err)
+    function instance.fetch_usage()
+      local raw, err = entry.usage()
+      if not raw then
+        return nil, { message = tostring(err), retry = CONTRACT.retry.none }
       end
-      if response.status == NOT_FOUND then
-        response:close()
-        return nil
-      end
-      if response.status ~= 200 then
-        return nil, refused(response)
-      end
-      local body, read_err = http.read_json(response)
-      if not body then
-        return nil, read_err
-      end
-      return M.parse_usage(body)
+      return M.parse_usage(convert.plan_usage(raw))
     end
 
-    function instance.end_conversation(ctx, conversation_id, reason)
-      local path = END_PATH:format(http.urlencode(conversation_id))
-      local response, err = send(ctx, socket, "POST", path, { reason = reason })
-      if not response then
-        makima.log.warn(string.format("claude-agent: ending %s failed: %s", conversation_id, http.message(err)))
-        return
-      end
-      response:close()
+    function instance.end_conversation(_, conversation_id, reason)
+      entry.conversations:finish(conversation_id, reason)
     end
 
     return instance

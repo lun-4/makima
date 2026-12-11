@@ -1,73 +1,785 @@
 local anthropic = require("providers.anthropic")
 local claude_agent = require("providers.claude_agent")
+local claude_code = require("providers.claude_code")
+local conversations = require("providers.claude_agent_conversations")
+local convert = require("providers.claude_agent_convert")
 local t = require("makima.test_helpers")
 
-local SOCKET = "/run/user/1000/bridge.sock"
-local CONFIG = { socket = SOCKET }
-local CONNECT_FAILED = "could not connect to claude-agent: connection refused"
+local VERSION = "2.1.345"
+local SESSION = "11111111-1111-4111-8111-111111111111"
+local FORKED_SESSION = "22222222-2222-4222-8222-222222222222"
+local TOOL = { name = "read", description = "Read a file.", input_schema = { type = "object" } }
+local CLAUDE_TOOL = claude_code.TOOL_PREFIX .. "read"
+local ACCOUNT = { email = "a@example.com", subscriptionType = "max" }
 local RESET = "2026-02-06T22:00:00+00:00"
 local RESET_MS = 1770415200000
 local WEEK_RESET = "2026-02-09T00:00:00+00:00"
 local WEEK_RESET_MS = 1770595200000
-local PLAN_USAGE = {
-  plan = "pro",
-  available = true,
-  rate_limits = {
-    five_hour = { utilization = 24.4, resets_at = RESET },
-    seven_day = { utilization = 31, resets_at = WEEK_RESET },
-    model_scoped = { { display_name = "Fable", utilization = 5, resets_at = WEEK_RESET }, { utilization = 9 } },
-    extra_usage = { is_enabled = true, utilization = 12, used_credits = 25384, decimal_places = 2, currency = "BRL" },
-  },
-}
-local REQUEST = {
-  model = { id = "sonnet" },
-  messages = { { role = "user", content = { { type = "text", text = "hi" } } } },
-  invocation = { conversation_id = "c1", operation_id = "o1", attempt = 0, purpose = "agent" },
-}
-local DONE = {
-  message = { role = "assistant", content = { { type = "text", text = "hello" } } },
-  usage = { input_tokens = 3, output_tokens = 1, cache_creation_input_tokens = 0, cache_read_input_tokens = 0 },
-  stop_reason = "end_turn",
-}
+local DENIED_EXIT = "Claude Code exited with code 1: boom"
+local NULL = makima.json.decode("null")
+local TOOL_CALL_PREFIX = "cli-"
+local HANDSHAKE_PREFIX = "mcp-"
 
-local spec = claude_agent.provider()
-
-local function frame(event, data)
-  return "event: " .. event .. "\ndata: " .. assert(makima.json.encode(data)) .. "\n\n"
+local function user(text)
+  return { role = "user", content = { { type = "text", text = text } } }
 end
 
-local function json(value, status)
-  return t.response({ assert(makima.json.encode(value)) }, { status = status })
+local function assistant(text)
+  return { role = "assistant", content = { { type = "text", text = text } } }
 end
 
-local function failing_ctx(err)
-  local ctx = t.provider_ctx({})
-  ctx.send = function(request)
-    ctx.requests[#ctx.requests + 1] = request
-    return nil, err
+local function request(id, messages, extra)
+  local req = {
+    model = { id = "haiku" },
+    system = "You are terse.",
+    messages = messages,
+    tools = { TOOL },
+    thinking = { kind = "adaptive" },
+    invocation = { conversation_id = id, operation_id = "o-" .. id, attempt = 0, purpose = "agent" },
+  }
+  for key, value in pairs(extra or {}) do
+    req[key] = value
   end
-  return ctx
+  return req
 end
 
-local function stream(responses, emit)
-  local ctx = t.provider_ctx(responses)
-  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
-  local result, err = instance.stream(ctx, REQUEST, emit or t.recorder())
-  return ctx, result, err
-end
+-- A scripted Claude Code. Each user message it receives runs the next of
+-- {turns}, a function of the fake and the message that queues output with
+-- the helpers below. Control requests get Claude Code's usual answers.
+local function fake_claude(turns, opts)
+  opts = opts or {}
+  local fake = { written = {}, out = {}, turns = turns, killed = false, stdin_closed = false, exit_code = nil }
 
-t.case("socket_comes_from_config", function()
-  t.eq(claude_agent.socket(CONFIG), SOCKET)
-  local default = claude_agent.socket({ socket = "" })
-  if default then
-    t.has(default, "claude-agent/bridge.sock")
+  function fake:emit(message)
+    self.out[#self.out + 1] = assert(makima.json.encode(message))
   end
+
+  function fake:text_reply(id, text, stop_reason)
+    self:emit({
+      type = "system",
+      subtype = "init",
+      session_id = self.session,
+      mcp_servers = opts.mcp_servers or {
+        { name = "makima", status = "connected" },
+      },
+    })
+    self:emit({
+      type = "stream_event",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      event = {
+        type = "message_start",
+        message = { id = id, usage = { input_tokens = 10, output_tokens = 1, cache_read_input_tokens = 5 } },
+      },
+    })
+    self:emit({
+      type = "stream_event",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      event = {
+        type = "content_block_delta",
+        index = 0,
+        delta = { type = "text_delta", text = text },
+      },
+    })
+    self:emit({
+      type = "assistant",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      uuid = "uuid-" .. id,
+      message = {
+        id = id,
+        content = { { type = "text", text = text } },
+        usage = { input_tokens = 10, output_tokens = 4, cache_read_input_tokens = 5 },
+      },
+    })
+    self:emit({
+      type = "stream_event",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      event = {
+        type = "message_stop",
+      },
+    })
+    self:emit({
+      type = "result",
+      subtype = "success",
+      stop_reason = stop_reason or "end_turn",
+      session_id = self.session,
+    })
+  end
+
+  -- A response calling Makima's tool: the stream, then Claude Code's MCP call
+  -- before the response ends, as Claude Code orders them.
+  function fake:tool_reply(id, tool_ids)
+    self:emit({
+      type = "stream_event",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      event = {
+        type = "message_start",
+        message = { id = id, usage = { input_tokens = 7, output_tokens = 1 } },
+      },
+    })
+    local content = {}
+    for index, tool_id in ipairs(tool_ids) do
+      self:emit({
+        type = "stream_event",
+        parent_tool_use_id = NULL,
+        session_id = self.session,
+        event = {
+          type = "content_block_start",
+          index = index - 1,
+          content_block = { type = "tool_use", id = tool_id, name = CLAUDE_TOOL, input = {} },
+        },
+      })
+      content[index] = { type = "tool_use", id = tool_id, name = CLAUDE_TOOL, input = { path = "a.txt" } }
+    end
+    self:emit({
+      type = "assistant",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      uuid = "uuid-" .. id,
+      message = {
+        id = id,
+        content = content,
+        usage = { input_tokens = 7, output_tokens = 9 },
+      },
+    })
+    self:tool_call(tool_ids[1])
+    self:emit({
+      type = "stream_event",
+      parent_tool_use_id = NULL,
+      session_id = self.session,
+      event = {
+        type = "message_stop",
+      },
+    })
+  end
+
+  function fake:tool_call(tool_id)
+    self.calls = (self.calls or 0) + 1
+    self:emit({
+      type = "control_request",
+      request_id = TOOL_CALL_PREFIX .. self.calls,
+      request = {
+        subtype = "mcp_message",
+        server_name = "makima",
+        message = {
+          jsonrpc = "2.0",
+          id = self.calls,
+          method = "tools/call",
+          params = { name = "read", arguments = { path = "a.txt" }, _meta = { ["claudecode/toolUseId"] = tool_id } },
+        },
+      },
+    })
+  end
+
+  function fake:messages(kind)
+    local found = {}
+    for _, message in ipairs(self.written) do
+      if message.type == kind then
+        found[#found + 1] = message
+      end
+    end
+    return found
+  end
+
+  function fake:requests(subtype)
+    local found = {}
+    for _, message in ipairs(self:messages("control_request")) do
+      if message.request.subtype == subtype then
+        found[#found + 1] = message.request
+      end
+    end
+    return found
+  end
+
+  -- The MCP replies sent back for the requests whose id starts with {prefix}.
+  function fake:mcp_answers(prefix)
+    local found = {}
+    for _, message in ipairs(self:messages("control_response")) do
+      local response = message.response.response
+      if message.response.request_id:sub(1, #prefix) == prefix and response and response.mcp_response then
+        found[#found + 1] = response.mcp_response
+      end
+    end
+    return found
+  end
+
+  -- The MCP results sent back for Claude Code's tool calls.
+  function fake:tool_answers()
+    local found = {}
+    for _, answer in ipairs(self:mcp_answers(TOOL_CALL_PREFIX)) do
+      if answer.result then
+        found[#found + 1] = answer
+      end
+    end
+    return found
+  end
+
+  -- Claude Code connects to an SDK MCP server from `--mcp-config` while it
+  -- answers `initialize`.
+  function fake:handshake()
+    for index, method in ipairs({ "initialize", "notifications/initialized", "tools/list" }) do
+      self:emit({
+        type = "control_request",
+        request_id = HANDSHAKE_PREFIX .. index,
+        request = {
+          subtype = "mcp_message",
+          server_name = "makima",
+          message = { jsonrpc = "2.0", id = not method:find("^notifications/") and index or nil, method = method },
+        },
+      })
+    end
+  end
+
+  local process = {}
+  function process:write(data)
+    if fake.stdin_closed then
+      return nil, "stdin is closed"
+    end
+    local message = makima.json.decode(data)
+    fake.written[#fake.written + 1] = message
+    if message.type == "control_request" then
+      local subtype = message.request.subtype
+      local response = {}
+      if subtype == "initialize" then
+        if fake.mcp_config then
+          fake:handshake()
+        end
+        response = {
+          claude_code_version = opts.version or VERSION,
+          account = opts.account or ACCOUNT,
+          models = opts.models or {},
+        }
+      elseif subtype == "interrupt" then
+        fake.interrupted = true
+      elseif subtype == "get_context_usage" then
+        response = { rawMaxTokens = opts.context_window or 0 }
+      elseif subtype == "get_usage" then
+        response = opts.usage or {}
+      end
+      fake:emit({
+        type = "control_response",
+        response = { subtype = "success", request_id = message.request_id, response = response },
+      })
+      if subtype == "interrupt" and fake.running then
+        fake.running = false
+        fake:emit({ type = "result", subtype = "error_during_execution", session_id = fake.session, errors = {} })
+      end
+    elseif
+      message.type == "control_response"
+      and fake.on_answer
+      and message.response.request_id:sub(1, #TOOL_CALL_PREFIX) == TOOL_CALL_PREFIX
+    then
+      fake.on_answer(fake, message)
+    elseif message.type == "user" then
+      local turn = table.remove(fake.turns, 1)
+      assert(turn, "the fake got a user message it has no turn for")
+      fake.running = true
+      turn(fake, message)
+    end
+    return true
+  end
+  function process:read_line()
+    local line = table.remove(fake.out, 1)
+    if line then
+      local decoded = makima.json.decode(line)
+      if decoded.type == "result" then
+        fake.running = false
+      end
+      return line
+    end
+    if fake.exit_code or fake.stdin_closed then
+      self.exit_code = fake.exit_code or 0
+      return nil
+    end
+    error("the provider read from the fake with nothing queued")
+  end
+  function process:close_stdin()
+    fake.stdin_closed = true
+  end
+  function process:kill()
+    fake.killed = true
+  end
+  function process:stderr()
+    return fake.stderr or ""
+  end
+  fake.process = process
+  fake.session = opts.session or SESSION
+  return fake
+end
+
+-- Installs {fakes} as the processes `claude_code.spawn` hands out, in order.
+local function with_fakes(fakes, fn)
+  local original = claude_code.spawn
+  local spawned = {}
+  claude_code.spawn = function(argv, opts)
+    local fake = table.remove(fakes, 1)
+    assert(fake, "spawned more Claude Code processes than the test expected")
+    fake.argv, fake.opts = argv, opts
+    for index, value in ipairs(argv) do
+      if value == "--mcp-config" then
+        fake.mcp_config = makima.json.decode(argv[index + 1])
+      end
+    end
+    spawned[#spawned + 1] = fake
+    return fake.process
+  end
+  local ok, err = pcall(fn, spawned)
+  claude_code.spawn = original
+  if not ok then
+    error(err, 0)
+  end
+end
+
+local function has_arg(fake, arg)
+  for _, value in ipairs(fake.argv) do
+    if value == arg then
+      return true
+    end
+  end
+  return false
+end
+
+local function new_conversations(records, clock)
+  return conversations.new({
+    records = records or conversations.memory_records(),
+    environ = function()
+      return { PATH = "/bin" }
+    end,
+    cwd = function()
+      return "/tmp"
+    end,
+    now = function()
+      return clock and clock.now or 0
+    end,
+  })
+end
+
+local function delivered()
+  return true
+end
+
+t.case("short_names_keep_simple_names_and_hash_the_rest", function()
+  t.eq(claude_code.short_name("read"), "read")
+  local long = claude_code.short_name(string.rep("x", 80) .. "/tool")
+  t.eq(#(claude_code.TOOL_PREFIX .. long) <= 64, true)
+  t.eq(long:match("^[%w_%-]+$") ~= nil, true)
+  t.eq(
+    claude_code.original_name(claude_code.TOOL_PREFIX .. long, { { name = string.rep("x", 80) .. "/tool" } }),
+    string.rep("x", 80) .. "/tool"
+  )
+end)
+
+t.case("the_child_environment_drops_a_parent_claude_session", function()
+  local env = claude_code.env({
+    PATH = "/bin",
+    ANTHROPIC_BASE_URL = "https://proxy",
+    CLAUDECODE = "1",
+    CLAUDE_CODE_PLUGIN_DIRS = "/plugins",
+    CLAUDE_CONFIG_DIR = "/config",
+    MCP_TOOL_TIMEOUT = "5",
+  })
+  t.eq(env.PATH, "/bin")
+  t.eq(env.ANTHROPIC_BASE_URL, "https://proxy")
+  t.eq(env.CLAUDE_CONFIG_DIR, "/config")
+  t.eq(env.CLAUDECODE, nil)
+  t.eq(env.CLAUDE_CODE_PLUGIN_DIRS, nil)
+  t.eq(env.MCP_TOOL_TIMEOUT, nil)
+  t.eq(env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1")
+end)
+
+t.case("args_name_the_session_and_thinking", function()
+  local function args(launch)
+    return table.concat(claude_code.args(launch), " ")
+  end
+  t.has(args({ model = "haiku", persist = true }), "--thinking=adaptive --thinking-display=summarized --model=haiku")
+  t.has(args({ thinking = { kind = "off" } }), "--thinking=disabled --no-session-persistence")
+  t.has(args({ thinking = { kind = "budget", tokens = 2048 } }), "--max-thinking-tokens=2048")
+  t.has(args({ session = { resume = SESSION } }), "--resume=" .. SESSION)
+  t.has(
+    args({ session = { fork = SESSION, at = "u1" } }),
+    "--resume=" .. SESSION .. " --resume-session-at=u1 --fork-session"
+  )
+  t.eq(claude_code.args({ command = "/opt/claude" })[1], "/opt/claude")
+end)
+
+t.case("versions_older_than_the_minimum_are_refused", function()
+  t.eq(claude_code.version_error(VERSION), nil)
+  t.eq(claude_code.version_error("2.2.0"), nil)
+  t.eq(claude_code.version_error("3.0.0 (Claude Code)"), nil)
+  t.has(claude_code.version_error("2.1.344"), "too old")
+  t.has(claude_code.version_error("2.1"), "too old")
+  t.has(claude_code.version_error(nil), "did not report")
+end)
+
+t.case("a_turn_streams_text_and_returns_the_reply", function()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "hello")
+    end,
+  })
+  with_fakes({ fake }, function()
+    local emit, events = t.recorder()
+    local result = assert(new_conversations():step(request("c1", { user("/help hi") }), emit, delivered))
+    t.same(events, { { type = "text_delta", text = "hello" } })
+    t.same(result.message, assistant("hello"))
+    t.eq(result.stop_reason, "end_turn")
+    t.same(
+      result.usage,
+      { input_tokens = 10, output_tokens = 4, cache_creation_input_tokens = 0, cache_read_input_tokens = 5 }
+    )
+
+    local init = fake:requests("initialize")[1]
+    t.same(init.systemPrompt, { "You are terse." })
+    t.eq(makima.json.encode(init.skills), "[]")
+    t.eq(init.sdkMcpServers, nil)
+    t.same(fake.mcp_config, { mcpServers = { makima = { type = "sdk", name = "makima" } } })
+    local initialized, acknowledged, listed = table.unpack(fake:mcp_answers(HANDSHAKE_PREFIX))
+    t.eq(initialized.result.serverInfo.name, "makima")
+    t.same(acknowledged.result, {})
+    t.eq(listed.result.tools[1].name, "read")
+    local sent = fake:messages("user")[1]
+    t.eq(sent.client_composed, true)
+    t.same(sent.message.content, { { type = "text", text = "/help hi" } })
+    t.eq(fake.opts.clear_env, true)
+    t.eq(fake.opts.owner, "plugin")
+  end)
+end)
+
+t.case("a_tool_call_ends_the_step_and_the_next_step_answers_it", function()
+  local fake = fake_claude({
+    function(f)
+      f:tool_reply("m1", { "toolu_1" })
+    end,
+  })
+  fake.on_answer = function(f)
+    f:text_reply("m2", "done")
+  end
+  with_fakes({ fake }, function()
+    local convs = new_conversations()
+    local emit, events = t.recorder()
+    local first = assert(convs:step(request("c1", { user("read it") }), emit, delivered))
+    t.eq(first.stop_reason, "tool_use")
+    t.same(first.message.content, { { type = "tool_use", id = "toolu_1", name = "read", input = { path = "a.txt" } } })
+    t.same(events[1], { type = "tool_use_start", id = "toolu_1", name = "read" })
+    t.eq(#fake:tool_answers(), 0)
+
+    local messages = {
+      user("read it"),
+      first.message,
+      { role = "user", content = { { type = "tool_result", tool_use_id = "toolu_1", content = "file body" } } },
+    }
+    local second = assert(convs:step(request("c1", messages), t.recorder(), delivered))
+    t.same(second.message, assistant("done"))
+    local answers = fake:tool_answers()
+    t.eq(#answers, 1)
+    t.eq(answers[1].id, 1)
+    t.same(answers[1].result.content, { { type = "text", text = "file body" } })
+    t.eq(answers[1].result.isError, false)
+    t.eq(#fake:messages("user"), 1)
+  end)
+end)
+
+t.case("tools_called_one_after_another_are_answered_as_claude_asks", function()
+  local fake = fake_claude({
+    function(f)
+      f:tool_reply("m1", { "toolu_1", "toolu_2" })
+    end,
+  })
+  fake.on_answer = function(f)
+    if #f:tool_answers() == 1 then
+      f:tool_call("toolu_2")
+    else
+      f:text_reply("m2", "both read")
+    end
+  end
+  with_fakes({ fake }, function()
+    local convs = new_conversations()
+    local first = assert(convs:step(request("c1", { user("read both") }), t.recorder(), delivered))
+    local messages = {
+      user("read both"),
+      first.message,
+      {
+        role = "user",
+        content = {
+          { type = "tool_result", tool_use_id = "toolu_1", content = "one" },
+          { type = "tool_result", tool_use_id = "toolu_2", content = "two" },
+        },
+      },
+    }
+    local second = assert(convs:step(request("c1", messages), t.recorder(), delivered))
+    t.same(second.message, assistant("both read"))
+    local answers = fake:tool_answers()
+    t.same({ answers[1].result.content[1].text, answers[2].result.content[1].text }, { "one", "two" })
+  end)
+end)
+
+t.case("a_continuation_with_a_missing_result_fails_and_forks_next_time", function()
+  local fake = fake_claude({
+    function(f)
+      f:tool_reply("m1", { "toolu_1" })
+    end,
+  })
+  with_fakes({ fake }, function()
+    local convs = new_conversations()
+    local first = assert(convs:step(request("c1", { user("read") }), t.recorder(), delivered))
+    local _, err =
+      convs:step(request("c1", { user("read"), first.message, user("never mind") }), t.recorder(), delivered)
+    t.has(err.message, "missing results for tool calls toolu_1")
+    t.eq(fake.killed, true)
+  end)
+end)
+
+t.case("a_finished_call_interrupts_claude_and_the_next_step_forks", function()
+  local first = fake_claude({
+    function(f)
+      f:text_reply("m1", "first")
+    end,
+    function(f)
+      f:emit({
+        type = "stream_event",
+        parent_tool_use_id = NULL,
+        session_id = f.session,
+        event = {
+          type = "content_block_delta",
+          index = 0,
+          delta = { type = "text_delta", text = "partial" },
+        },
+      })
+    end,
+  })
+  local second = fake_claude({
+    function(f)
+      f:text_reply("m3", "again")
+    end,
+  }, { session = FORKED_SESSION })
+  with_fakes({ first, second }, function(spawned)
+    local convs = new_conversations()
+    local reply = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
+    local history = { user("one"), reply.message, user("two") }
+    local _, err = convs:step(request("c1", history), function()
+      return false
+    end, delivered)
+    t.eq(err.message, conversations.CANCELLED)
+    t.eq(first.interrupted, true)
+
+    local again = assert(convs:step(request("c1", history), t.recorder(), delivered))
+    t.same(again.message, assistant("again"))
+    t.eq(#spawned, 2)
+    t.eq(has_arg(spawned[2], "--resume=" .. SESSION), true)
+    t.eq(has_arg(spawned[2], "--resume-session-at=uuid-m1"), true)
+    t.eq(has_arg(spawned[2], "--fork-session"), true)
+    t.same(second:messages("user")[1].message.content, { { type = "text", text = "two" } })
+  end)
+end)
+
+t.case("a_step_abandoned_mid_way_is_repaired_by_the_next", function()
+  local fake = fake_claude({
+    function(f)
+      f:emit({
+        type = "stream_event",
+        parent_tool_use_id = NULL,
+        session_id = f.session,
+        event = {
+          type = "content_block_delta",
+          index = 0,
+          delta = { type = "text_delta", text = "part" },
+        },
+      })
+    end,
+  })
+  local fresh = fake_claude({
+    function(f)
+      f:text_reply("m2", "recovered")
+    end,
+  })
+  with_fakes({ fake, fresh }, function()
+    local convs = new_conversations()
+    local ok = pcall(function()
+      convs:step(request("c1", { user("one") }), function()
+        error("the call was dropped")
+      end, delivered)
+    end)
+    t.eq(ok, false)
+    local result = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
+    t.eq(fake.interrupted, true)
+    t.same(result.message, assistant("recovered"))
+  end)
+end)
+
+t.case("a_process_that_exits_mid_step_reports_its_stderr", function()
+  local fake = fake_claude({
+    function(f)
+      f.exit_code = 1
+      f.stderr = "boom"
+    end,
+  })
+  with_fakes({ fake }, function()
+    local _, err = new_conversations():step(request("c1", { user("hi") }), t.recorder(), delivered)
+    t.eq(err.message, DENIED_EXIT)
+    t.eq(err.retry, "none")
+  end)
+end)
+
+t.case("a_logged_out_or_old_claude_is_a_config_error", function()
+  with_fakes({ fake_claude({}, { account = {} }), fake_claude({}, { version = "2.1.0" }) }, function()
+    local _, logged_out = new_conversations():step(request("c1", { user("hi") }), t.recorder(), delivered)
+    t.eq(logged_out.kind, "config")
+    t.eq(logged_out.message, conversations.NOT_LOGGED_IN)
+    local _, old = new_conversations():step(request("c2", { user("hi") }), t.recorder(), delivered)
+    t.eq(old.kind, "config")
+    t.has(old.message, "too old")
+  end)
+end)
+
+t.case("a_retired_call_starts_no_process", function()
+  with_fakes({}, function()
+    local _, err = new_conversations():step(request("c1", { user("hi") }), t.recorder(), function()
+      return false
+    end)
+    t.eq(err.message, conversations.CANCELLED)
+  end)
+end)
+
+t.case("a_missing_tool_server_fails_the_step", function()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "hi")
+    end,
+  }, { mcp_servers = { { name = "makima", status = "failed" } } })
+  with_fakes({ fake }, function()
+    local _, err = new_conversations():step(request("c1", { user("hi") }), t.recorder(), delivered)
+    t.eq(err.message, conversations.TOOL_SERVER_MISSING)
+  end)
+end)
+
+t.case("a_conversation_resumes_its_session_after_a_restart", function()
+  local records = conversations.memory_records()
+  local before = fake_claude({
+    function(f)
+      f:text_reply("m1", "first")
+    end,
+  })
+  local after = fake_claude({
+    function(f)
+      f:text_reply("m2", "second")
+    end,
+  })
+  with_fakes({ before, after }, function()
+    local reply = assert(new_conversations(records):step(request("c1", { user("one") }), t.recorder(), delivered))
+    local history = { user("one"), reply.message, user("two") }
+    assert(new_conversations(records):step(request("c1", history), t.recorder(), delivered))
+    t.eq(has_arg(after, "--resume=" .. SESSION), true)
+    t.same(after:messages("user")[1].message.content, { { type = "text", text = "two" } })
+  end)
+end)
+
+t.case("a_successor_takes_over_its_predecessors_process", function()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "first")
+    end,
+    function(f)
+      f:text_reply("m2", "second")
+    end,
+  })
+  with_fakes({ fake }, function(spawned)
+    local convs = new_conversations()
+    local reply = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
+    convs:finish("c1", "rewound")
+    local history = { user("one"), reply.message, user("two") }
+    local successor = request("c2", history)
+    successor.invocation.previous = { id = "c1", relation = "continues", shared = 2 }
+    assert(convs:step(successor, t.recorder(), delivered))
+    t.eq(#spawned, 1)
+    t.eq(convs.active.c1, nil)
+  end)
+end)
+
+t.case("a_branch_forks_the_source_session_at_its_last_shared_reply", function()
+  local source = fake_claude({
+    function(f)
+      f:text_reply("m1", "first")
+    end,
+  })
+  local branch = fake_claude({
+    function(f)
+      f:text_reply("m2", "branched")
+    end,
+  }, { session = FORKED_SESSION })
+  with_fakes({ source, branch }, function()
+    local convs = new_conversations()
+    local reply = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
+    local forked = request("c2", { user("one"), reply.message, user("other") })
+    forked.invocation.previous = { id = "c1", relation = "branches", shared = 2 }
+    assert(convs:step(forked, t.recorder(), delivered))
+    t.eq(has_arg(branch, "--resume-session-at=uuid-m1"), true)
+    t.eq(has_arg(branch, "--fork-session"), true)
+    t.eq(source.killed, false)
+  end)
+end)
+
+t.case("closing_a_conversation_stops_its_process_and_forgets_it", function()
+  local records = conversations.memory_records()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "hi")
+    end,
+  })
+  with_fakes({ fake }, function()
+    local convs = new_conversations(records)
+    assert(convs:step(request("c1", { user("hi") }), t.recorder(), delivered))
+    t.eq(records.saved.c1 ~= nil, true)
+    convs:finish("c1", "closed")
+    t.eq(fake.killed, true)
+    t.eq(records.saved.c1, nil)
+  end)
+end)
+
+t.case("idle_processes_stop_when_another_conversation_steps", function()
+  local clock = { now = 0 }
+  local idle = fake_claude({
+    function(f)
+      f:text_reply("m1", "hi")
+    end,
+  })
+  local busy = fake_claude({
+    function(f)
+      f:text_reply("m2", "hi")
+    end,
+  })
+  with_fakes({ idle, busy }, function()
+    local convs = new_conversations(nil, clock)
+    assert(convs:step(request("c1", { user("hi") }), t.recorder(), delivered))
+    clock.now = conversations.LIMITS.idle_secs
+    assert(convs:step(request("c2", { user("hi") }), t.recorder(), delivered))
+    t.eq(idle.killed, true)
+    t.eq(busy.killed, false)
+  end)
+end)
+
+t.case("a_failed_turn_maps_overflow_and_login_errors", function()
+  local translator = convert.translator({})
+  local _, overflow = translator:finish({ subtype = "success", is_error = true, result = "Prompt is too long" })
+  t.eq(overflow.overflow, true)
+  translator:translate({ type = "assistant", error = "authentication_failed", message = {} })
+  local _, login = translator:finish({ subtype = "error_during_execution", errors = { "401" } })
+  t.eq(login.kind, "config")
+end)
+
+t.case("catch_up_wraps_earlier_turns_in_a_checkpoint", function()
+  local blocks = convert.catch_up({ user("one"), assistant("reply"), user("two") })
+  t.has(blocks[1].text, "<conversation-checkpoint>")
+  t.same(blocks[#blocks], { type = "text", text = "two" })
 end)
 
 t.case("aliases_are_named_by_the_model_they_resolve_to", function()
-  t.eq(claude_agent.describe({ value = "default", resolved_model = "claude-opus-5-5" }), nil)
+  t.eq(claude_agent.describe({ value = "default", resolvedModel = "claude-opus-5-5" }), nil)
   t.same(
-    claude_agent.describe({ value = "opus", resolved_model = "claude-opus-5-5", supports_adaptive_thinking = true }),
+    claude_agent.describe({ value = "opus", resolvedModel = "claude-opus-5-5", supportsAdaptiveThinking = true }),
     {
       id = "claude-opus-5-5",
       tier = "strong",
@@ -76,171 +788,14 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
       supports_vision = true,
     }
   )
-  local older = claude_agent.describe({ value = "claude-opus-4-8", resolved_model = "claude-opus-4-8" })
-  t.eq(older.id, "claude-opus-4-8")
+  local older = claude_agent.describe({ value = "claude-opus-4-8", resolvedModel = "claude-opus-4-8" })
   t.eq(older.tier, nil)
   t.eq(claude_agent.describe({ value = "sonnet" }).id, "sonnet")
-  local long = claude_agent.describe({ value = "sonnet[1m]", resolved_model = "claude-sonnet-5-5[1m]" })
+  local long = claude_agent.describe({ value = "sonnet[1m]", resolvedModel = "claude-sonnet-5-5[1m]" })
   t.eq(long.context_window, anthropic.LONG_CONTEXT_WINDOW)
   t.eq(long.tier, nil)
-  t.eq(claude_agent.describe({ value = "haiku", supports_adaptive_thinking = false }).supports_thinking, false)
-  t.eq(claude_agent.describe({ value = "opus", context_window = 1000000 }).context_window, 1000000)
-end)
-
-t.case("a_step_posts_the_request_and_streams_its_events", function()
-  local emit, events = t.recorder()
-  local ctx, result = stream({
-    t.response({
-      frame("event", { type = "text_delta", text = "hel" }),
-      ": heartbeat\n\n" .. frame("event", { type = "text_delta", text = "lo" }),
-      frame("done", DONE),
-    }),
-  }, emit)
-  local sent = ctx.requests[1]
-  t.eq(sent.unix_socket, SOCKET)
-  t.eq(sent.method, "POST")
-  t.has(sent.url, "/v1/steps")
-  local body = makima.json.decode(sent.body)
-  t.eq(body.protocol_version, claude_agent.PROTOCOL_VERSION)
-  t.same(body.request, REQUEST)
-  t.same(events, { { type = "text_delta", text = "hel" }, { type = "text_delta", text = "lo" } })
-  t.same(result, DONE)
-  t.eq(ctx.delivered_after, 0)
-end)
-
-t.case("the_bridge_error_table_is_returned_as_is", function()
-  local failure = { status = 529, message = "overloaded", retry = "none" }
-  local _, result, err = stream({ t.response({ frame("error", failure) }) })
-  t.eq(result, nil)
-  t.same(err, failure)
-end)
-
-t.case("a_refused_step_returns_the_bridge_table", function()
-  local conflict = { message = "step o1/0 was already started", retry = "none" }
-  local ctx, _, err = stream({ json(conflict, 409) })
-  t.same(err, conflict)
-  t.eq(ctx.delivered_after, 0)
-end)
-
-t.case("a_retired_call_sends_no_step", function()
-  local ctx = t.provider_ctx({})
-  ctx.retired = true
-  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
-  t.eq(instance.request_delivery_marker, "manual")
-  local result, err = instance.stream(ctx, REQUEST, t.recorder())
-  t.eq(result, nil)
-  t.eq(err.retry, "none")
-  t.eq(#ctx.requests, 0)
-end)
-
-t.case("a_stream_without_a_result_is_retried", function()
-  local _, _, err = stream({ t.response({ frame("event", { type = "text_delta", text = "x" }) }) })
-  t.eq(err.retry, "connect")
-  t.has(err.message, "without a result")
-  local _, _, read_err = stream({ t.response({}, { read_error = "idle timeout waiting for response body" }) })
-  t.eq(read_err.retry, "connect")
-  t.has(read_err.message, "idle timeout")
-end)
-
-t.case("a_finished_call_stops_reading", function()
-  local response = t.response({ frame("event", { type = "text_delta", text = "x" }), frame("done", DONE) })
-  local _, result, err = stream({ response }, function()
-    return false
-  end)
-  t.eq(result, nil)
-  t.eq(err.retry, "none")
-  t.eq(response.closed, true)
-end)
-
-t.case("a_bridge_that_is_not_running_is_a_config_error", function()
-  local ctx = failing_ctx(CONNECT_FAILED)
-  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
-  local _, err = instance.stream(ctx, REQUEST, t.recorder())
-  t.eq(err.kind, "config")
-  t.has(err.message, SOCKET)
-  local _, other = instance.stream(failing_ctx("connection reset"), REQUEST, t.recorder())
-  t.eq(other, "connection reset")
-end)
-
-t.case("a_retry_waits_for_the_bridge_to_restart", function()
-  local ctx = failing_ctx(CONNECT_FAILED)
-  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
-  local retry = {
-    model = REQUEST.model,
-    messages = REQUEST.messages,
-    invocation = { conversation_id = "c1", operation_id = "o1", attempt = 1, purpose = "agent" },
-  }
-  local _, err = instance.stream(ctx, retry, t.recorder())
-  t.eq(err.retry, "connect")
-  t.has(err.message, SOCKET)
-end)
-
-t.case("auth_status_follows_the_bridge", function()
-  t.eq(spec.auth_status(failing_ctx(CONNECT_FAILED), CONFIG).state, "missing")
-  local function status(body)
-    return spec.auth_status(t.provider_ctx({ json(body) }), CONFIG)
-  end
-  t.same(
-    status({ ready = false, error = "claude did not start" }),
-    { state = "failed", detail = "claude did not start" }
-  )
-  t.eq(status({ ready = true, logged_in = false }).state, "missing")
-  t.same(
-    status({ ready = true, logged_in = true, account = { email = "a@example.com" } }),
-    { state = "configured", detail = "a@example.com" }
-  )
-end)
-
-t.case("discovery_lists_each_model_once", function()
-  local ctx = t.provider_ctx({
-    json({
-      models = {
-        { value = "default", resolved_model = "claude-opus-5-5" },
-        { value = "opus", resolved_model = "claude-opus-5-5" },
-        { value = "claude-opus-5-5", resolved_model = "claude-opus-5-5" },
-        { value = "haiku", resolved_model = "claude-haiku-5-5" },
-      },
-    }),
-  })
-  local models = spec.discover(ctx, CONFIG)
-  t.eq(ctx.requests[1].method, "GET")
-  t.has(ctx.requests[1].url, "/v1/models")
-  t.eq(#models, 2)
-  t.eq(models[1].id, "claude-opus-5-5")
-  t.eq(models[1].tier, "strong")
-  t.eq(models[2].tier, "weak")
-end)
-
-t.case("discovery_is_cached_for_the_next_start", function()
-  local dir = t.mktmpdir("claude-agent")
-  local cache = makima.fs.joinpath(dir, claude_agent.CACHE_FILE)
-  t.same(claude_agent.provider(cache).models, claude_agent.MODELS)
-  local cached = claude_agent.provider(cache)
-  cached.discover(
-    t.provider_ctx({ json({ models = { { value = "opus", resolved_model = "claude-opus-5-5" } } }) }),
-    CONFIG
-  )
-  local models = claude_agent.provider(cache).models
-  t.eq(models[1].id, "claude-opus-5-5")
-  t.eq(models[1].supports_thinking, true)
-  t.rmtree(dir)
-end)
-
-t.case("discovery_keeps_the_cached_models_when_the_bridge_does_not_answer", function()
-  local dir = t.mktmpdir("claude-agent")
-  local cache = makima.fs.joinpath(dir, claude_agent.CACHE_FILE)
-  local provider = claude_agent.provider(cache)
-  provider.discover(
-    t.provider_ctx({ json({ models = { { value = "opus", resolved_model = "claude-opus-5-5" } } }) }),
-    CONFIG
-  )
-  local down = provider.discover(failing_ctx(CONNECT_FAILED), CONFIG)
-  t.eq(#down, 1)
-  t.eq(down[1].id, "claude-opus-5-5")
-  local failed = provider.discover(t.provider_ctx({ json({ message = "not logged in" }, 500) }), CONFIG)
-  t.eq(#failed, 1)
-  t.eq(failed[1].id, "claude-opus-5-5")
-  t.rmtree(dir)
+  t.eq(claude_agent.describe({ value = "haiku", supportsAdaptiveThinking = false }).supports_thinking, false)
+  t.eq(claude_agent.describe({ value = "opus" }, 1000000).context_window, 1000000)
 end)
 
 t.case("aliases_can_think_before_any_discovery", function()
@@ -249,21 +804,50 @@ t.case("aliases_can_think_before_any_discovery", function()
   end
 end)
 
-t.case("ending_a_conversation_posts_the_reason", function()
-  local ctx = t.provider_ctx({ json({}) })
-  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
-  instance.end_conversation(ctx, "c/1", "cancelled")
-  t.has(ctx.requests[1].url, "/v1/conversations/c%2F1/end")
-  t.same(makima.json.decode(ctx.requests[1].body), { reason = "cancelled" })
+t.case("discovery_lists_each_model_once_with_its_context_window", function()
+  local fake = fake_claude({}, {
+    models = {
+      { value = "default", resolvedModel = "claude-opus-5-5" },
+      { value = "opus", resolvedModel = "claude-opus-5-5" },
+      { value = "haiku", resolvedModel = "claude-haiku-5-5" },
+    },
+    context_window = 1000000,
+  })
+  with_fakes({ fake }, function()
+    local models = claude_agent.provider().discover(t.provider_ctx({}), {})
+    t.eq(#models, 2)
+    t.eq(models[1].id, "claude-opus-5-5")
+    t.eq(models[1].context_window, 1000000)
+    t.eq(models[2].tier, "weak")
+    t.eq(has_arg(fake, "--no-session-persistence"), true)
+    t.eq(fake.killed, true)
+  end)
 end)
 
-local function fetch_usage(ctx)
-  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
-  return instance.fetch_usage(ctx)
-end
+t.case("auth_status_follows_the_login", function()
+  with_fakes({ fake_claude({}), fake_claude({}, { account = {} }) }, function()
+    t.same(
+      claude_agent.provider().auth_status(t.provider_ctx({}), {}),
+      { state = "configured", detail = ACCOUNT.email }
+    )
+    t.eq(claude_agent.provider().auth_status(t.provider_ctx({}), {}).state, "missing")
+  end)
+end)
 
-t.case("parse_usage_lists_plan_windows_then_model_windows_then_credits", function()
-  t.same(claude_agent.parse_usage({ usage = PLAN_USAGE }), {
+t.case("plan_usage_lists_plan_windows_then_model_windows_then_credits", function()
+  local plan = convert.plan_usage({
+    subscription_type = "pro",
+    rate_limits_available = true,
+    rate_limits = {
+      five_hour = { utilization = 24.4, resets_at = RESET },
+      seven_day = { utilization = 31, resets_at = WEEK_RESET },
+      seven_day_opus = NULL,
+      model_scoped = { { display_name = "Fable", utilization = 5, resets_at = WEEK_RESET }, { utilization = 9 } },
+      extra_usage = { is_enabled = true, utilization = 12, used_credits = 25384, decimal_places = 2, currency = "BRL" },
+      cinder_cove = { utilization = 1 },
+    },
+  })
+  t.same(claude_agent.parse_usage(plan), {
     plan = "pro",
     limits = {
       { kind = { Hours = 5 }, percentage = 24, reset_at = RESET_MS },
@@ -274,50 +858,8 @@ t.case("parse_usage_lists_plan_windows_then_model_windows_then_credits", functio
   })
 end)
 
-t.case("parse_usage_skips_disabled_credits_and_empty_model_windows", function()
-  local usage = claude_agent.parse_usage({
-    usage = {
-      available = true,
-      rate_limits = {
-        five_hour = { utilization = 110, resets_at = RESET },
-        model_scoped = { { display_name = "Fable", resets_at = WEEK_RESET } },
-        extra_usage = { is_enabled = false, used_credits = 25384, decimal_places = 2, currency = "BRL" },
-      },
-    },
-  })
-  t.same(usage, { limits = { { kind = { Hours = 5 }, percentage = 110, reset_at = RESET_MS } } })
-end)
-
-t.case("parse_usage_without_plan_limits_is_unsupported", function()
-  t.eq(claude_agent.parse_usage({ usage = { plan = "pro", available = false } }), nil)
-  t.eq(claude_agent.parse_usage({}), nil)
-end)
-
-t.case("fetch_usage_reads_the_bridge", function()
-  local ctx = t.provider_ctx({ json({ usage = PLAN_USAGE }) })
-  local usage = assert(fetch_usage(ctx))
-  t.eq(ctx.requests[1].method, "GET")
-  t.eq(ctx.requests[1].unix_socket, SOCKET)
-  t.has(ctx.requests[1].url, "/v1/usage")
-  t.eq(usage.plan, "pro")
-end)
-
-t.case("fetch_usage_on_an_old_bridge_is_unsupported", function()
-  local usage, err = fetch_usage(t.provider_ctx({ json({ message = "no route GET /v1/usage" }, 404) }))
-  t.eq(usage, nil)
-  t.eq(err, nil)
-end)
-
-t.case("fetch_usage_returns_the_bridge_error", function()
-  local failure = { message = "claude did not answer", retry = "none" }
-  local _, err = fetch_usage(t.provider_ctx({ json(failure, 500) }))
-  t.same(err, failure)
-end)
-
-t.case("fetch_usage_with_the_bridge_down_is_a_config_error", function()
-  local _, err = fetch_usage(failing_ctx(CONNECT_FAILED))
-  t.eq(err.kind, "config")
-  t.has(err.message, SOCKET)
+t.case("plan_usage_without_plan_limits_is_unsupported", function()
+  t.eq(claude_agent.parse_usage(convert.plan_usage({ subscription_type = "pro", rate_limits_available = false })), nil)
 end)
 
 t.report()
