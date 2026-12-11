@@ -523,7 +523,8 @@ impl FromLua for ExecOpts {
 /// reload, which loads them again) and carries `data.plugins`, the names of
 /// the bundled plugins loaded. Init files run before bundled plugins, so a
 /// registration where the last one wins is overridden by the bundled plugin
-/// unless it is made in a `"PluginsLoaded"` callback. Plugins can fire their own events with
+/// unless it is made in a `"PluginsLoaded"` callback, as with the bundled
+/// `model_labels` plugin's `makima.ui.set_assistant_label` policy. Plugins can fire their own events with
 /// `exec_autocmds`.
 ///
 /// @param event string|string[] Event name or list of names.

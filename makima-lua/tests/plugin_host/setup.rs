@@ -604,10 +604,13 @@ fn host_after_init(init: &str) -> (PluginHost, flume::Receiver<UiAction>) {
     (host, rx)
 }
 
+/// Bundled plugins send other UI actions while they load (label policies, for
+/// one), so only flashes count.
 fn next_flash(rx: &flume::Receiver<UiAction>) -> String {
-    match rx.recv_timeout(HANG_GUARD).expect("no UI action arrived") {
-        UiAction::Flash(message) => message,
-        _ => panic!("expected a flash"),
+    loop {
+        if let UiAction::Flash(message) = rx.recv_timeout(HANG_GUARD).expect("no flash arrived") {
+            return message;
+        }
     }
 }
 
@@ -625,7 +628,11 @@ fn plugins_loaded_fires_once_after_builtins_and_not_before() {
         .unwrap();
     assert_eq!(observed, LOADED_FLASH);
     assert!(plugin_count.parse::<usize>().unwrap() > 0);
-    assert!(rx.try_recv().is_err(), "the event fires exactly once");
+    assert!(
+        !rx.try_iter()
+            .any(|action| matches!(action, UiAction::Flash(_))),
+        "the event fires exactly once"
+    );
 }
 
 #[test]
