@@ -50,12 +50,20 @@ use makima_domain::id::MakimaId;
 #[cfg(test)]
 use makima_lua::Bundle;
 use makima_providers::Message;
+#[cfg(test)]
+use makima_providers::ModelId;
 use makima_providers::TokenUsage;
 
 pub type AppSession = makima_storage::sessions::Session<Message, TokenUsage, ToolOutput>;
 
 #[cfg(test)]
 static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
+
+/// A test fixture's `provider/model` text as the id it names.
+#[cfg(test)]
+pub(crate) fn model_id(text: &str) -> ModelId {
+    ModelId::parse(text).expect("test model id is provider/model")
+}
 
 pub use event_loop::{EventLoopParams, OpenedSessions, StartupSessions};
 

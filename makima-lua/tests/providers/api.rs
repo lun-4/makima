@@ -17,9 +17,9 @@ use makima_lua::test_support::bounded;
 use makima_lua::test_support::poll_until;
 use makima_providers::{
     AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Invocation,
-    InvocationPurpose, Message, ModelTiers, PreparedProvider, ProviderEvent, ProviderRegistry,
-    RequestDelivery, RequestDeliveryTracker, RequestOptions, RetryKind, Role, StopReason,
-    UsageLimit, UsageWindow,
+    InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers, PreparedProvider,
+    ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker, RetryKind, Role,
+    StopReason, UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -30,7 +30,6 @@ const PROVIDER: &str = "fake";
 const PLUGIN: &str = "fake_plugin";
 const OTHER_PLUGIN: &str = "other_plugin";
 const MODEL: &str = "fake-1";
-const SPEC: &str = "fake/fake-1";
 const DISPLAY_NAME: &str = "Fake Provider";
 const CONTEXT_WINDOW: u32 = 4242;
 const CONVERSATION: &str = "conv-1";
@@ -180,7 +179,7 @@ fn prepare_fake_with(instance: &str, timeouts: Timeouts) -> (PluginHost, Prepare
     let providers = host
         .provider_registry(timeouts, ModelTiers::default())
         .unwrap();
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
     (host, prepared)
 }
@@ -229,7 +228,7 @@ fn stream_tracked(
         SYSTEM,
         &json!([]),
         events,
-        RequestOptions::default(),
+        ModelSettings::default(),
         None,
         &invocation(),
         delivery,
@@ -279,7 +278,7 @@ fn unknown_delivery_marker_fails_preparation() {
     host.load_source(PLUGIN, &spec_source(PROVIDER, "", &instance))
         .unwrap();
     let providers = registry(&host);
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     let error = smol::block_on(bounded(providers.prepare(model)))
         .err()
         .unwrap();
@@ -358,7 +357,7 @@ fn unknown_model_descriptor_fields_are_ignored() {
         })"#,
     )
     .unwrap();
-    assert!(registry(&host).model("x/m").is_ok());
+    assert!(registry(&host).model(&ModelId::new("x", "m")).is_ok());
 }
 
 #[test]
@@ -425,15 +424,15 @@ fn registry_resolves_plugin_models() {
     host.load_source(PLUGIN, &spec_source(PROVIDER, "", ECHO_INSTANCE))
         .unwrap();
     let providers = registry(&host);
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     assert_eq!(model.context_window, CONTEXT_WINDOW);
     assert_eq!(
         providers.display_name(PROVIDER).as_deref(),
         Some(DISPLAY_NAME)
     );
     assert_eq!(
-        providers.spec_for_tier(PROVIDER, makima_providers::ModelTier::Strong),
-        Some(SPEC.to_string())
+        providers.id_for_tier(PROVIDER, makima_providers::ModelTier::Strong),
+        Some(ModelId::new(PROVIDER, MODEL))
     );
 }
 
@@ -494,7 +493,7 @@ fn prepare_may_adjust_the_model_but_not_its_id() {
     )
     .unwrap();
     let providers = registry(&host);
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     let error = smol::block_on(bounded(providers.prepare(model)))
         .err()
         .unwrap();
@@ -631,7 +630,7 @@ fn dropping_the_stream_cancels_the_call_and_closes_the_emitter() {
         SYSTEM,
         &tools,
         &events_tx,
-        RequestOptions::default(),
+        ModelSettings::default(),
         None,
         &invocation,
         RequestDelivery::untracked(),
@@ -745,12 +744,12 @@ fn prepare_and_discover_read_the_provider_config_at_call_time() {
         false,
         |batch| batches.extend(batch.models),
     )));
-    let spec = format!("{PROVIDER}/{CONFIGURED_URL}");
-    assert!(batches.contains(&spec), "{batches:?}");
+    let id = ModelId::new(PROVIDER, CONFIGURED_URL);
+    assert!(batches.contains(&id), "{batches:?}");
 
-    let model = providers.model(&spec).unwrap();
+    let model = providers.model(&id).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
-    assert_eq!(prepared.model.id, CONFIGURED_URL);
+    assert_eq!(prepared.model.id, id);
     assert_eq!(prepared.model.context_window as usize, CONFIGURED_URL.len());
 }
 
@@ -766,8 +765,8 @@ fn discover_receives_the_refresh_request(refresh: bool) {
         refresh,
         |batch| batches.extend(batch.models),
     )));
-    let spec = format!("{PROVIDER}/{refresh}");
-    assert!(batches.contains(&spec), "{batches:?}");
+    let id = ModelId::new(PROVIDER, refresh.to_string());
+    assert!(batches.contains(&id), "{batches:?}");
 }
 
 #[test]
@@ -878,7 +877,7 @@ fn instance_without_stream_fails_prepare() {
     host.load_source(PLUGIN, &spec_source(PROVIDER, "", "return {}"))
         .unwrap();
     let providers = registry(&host);
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     let error = smol::block_on(bounded(providers.prepare(model)))
         .err()
         .unwrap();

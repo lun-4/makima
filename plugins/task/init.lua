@@ -155,7 +155,7 @@ local function prepare(input, ctx)
 
   local model, model_err = makima.agent.resolve_model(ctx, {
     tier = input.model_tier,
-    spec = opts.allow_model and input.model or nil,
+    model = opts.allow_model and input.model or nil,
   })
   if model_err then
     return nil, { llm_output = model_err, is_error = true }
@@ -179,7 +179,7 @@ local function prepare(input, ctx)
 
   local tool_defs, tools_err = makima.agent.tools(ctx, {
     audience = audience,
-    spec = model.spec,
+    model = model,
   })
   if tools_err then
     return nil, { llm_output = tools_err, is_error = true }
@@ -198,7 +198,7 @@ end
 
 local function spawn_options(spec, input)
   return {
-    model = { spec = spec.model.spec, thinking = input.thinking },
+    model = { provider = spec.model.provider, id = spec.model.id, thinking = input.thinking },
     system = spec.system,
     tools = spec.tools,
     output_schema = spec.output_schema,

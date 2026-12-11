@@ -32,8 +32,8 @@ use makima_lua::test_support::spawn_host;
 use makima_lua::{PluginHost, UiAction};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ObservationSource, ProviderEvent,
-    RequestDelivery, RequestOptions, Role, StreamResponse,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelId, ModelSettings,
+    ObservationSource, ProviderEvent, RequestDelivery, Role, StreamResponse,
 };
 use makima_storage::checkpoint::accept_all;
 use makima_storage::session_state::StoredAgentLifecycle;
@@ -101,7 +101,7 @@ makima.agent.spawn = function(ctx, opts)
 end
 
 makima.agent.resolve_model = function()
-  return { spec = "anthropic/claude-sonnet-4-20250514" }
+  return { provider = "anthropic", id = "claude-sonnet-4-20250514" }
 end
 
 makima.agent.system_prompt = function()
@@ -141,7 +141,7 @@ makima.api.register_tool({
   handler = function()
     local session, err = makima.agent.spawn(retained_ctx, {
       audience = {},
-      model = { spec = "not/a/model" },
+      model = { provider = "not", id = "a/model" },
     })
     if session ~= nil or err ~= "$EXPIRED_CONTEXT_ERROR" then
       return { llm_output = "unexpected foreign context result: " .. tostring(err), is_error = true }
@@ -398,7 +398,7 @@ makima.agent.spawn = function(ctx, opts)
 end
 
 makima.agent.resolve_model = function()
-  return { spec = "anthropic/claude-sonnet-4-20250514" }
+  return { provider = "anthropic", id = "claude-sonnet-4-20250514" }
 end
 
 makima.agent.system_prompt = function()
@@ -819,11 +819,11 @@ async fn spawn_managed_parent(
 }
 
 struct RecordingProvider {
-    requests: flume::Sender<(String, RequestOptions)>,
+    requests: flume::Sender<(String, ModelSettings)>,
 }
 
 struct NestedRecordingProvider {
-    requests: flume::Sender<(String, RequestOptions)>,
+    requests: flume::Sender<(String, ModelSettings)>,
     calls: std::sync::atomic::AtomicUsize,
 }
 
@@ -835,13 +835,13 @@ impl Provider for NestedRecordingProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            self.requests.send((model.spec(), opts)).unwrap();
+            self.requests.send((model.id.to_string(), opts)).unwrap();
             if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 Ok(support::canned_tool_use("spawn_nested", json!({})))
             } else {
@@ -859,13 +859,13 @@ impl Provider for RecordingProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            self.requests.send((model.spec(), opts)).unwrap();
+            self.requests.send((model.id.to_string(), opts)).unwrap();
             Ok(support::canned_reply(SILENT_REPLY))
         })
     }
@@ -886,8 +886,8 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             Arc::new(InMemoryFs::new()),
             None,
             Some(Arc::new(move |model| {
-                prepared_tx.send(model.spec()).unwrap();
-                if model.spec() != SELECTED_MODEL {
+                prepared_tx.send(model.id.to_string()).unwrap();
+                if model.id.to_string() != SELECTED_MODEL {
                     return Err(PREPARATION_ERROR.into());
                 }
                 Ok((model, Arc::clone(&prepared_provider)))
@@ -918,12 +918,12 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
                 description = "create and retain a configured child",
                 schema = { type = "object", properties = {} },
                 handler = function(_, ctx)
-                    local rejected, policy_err = makima.agent.spawn(ctx, { model = { spec = "openai/gpt-4.1" } })
+                    local rejected, policy_err = makima.agent.spawn(ctx, { model = { provider = "openai", id = "gpt-4.1" } })
                     assert(rejected == nil and policy_err ~= nil)
-                    local failed, preparation_err = makima.agent.spawn(ctx, { model = { spec = "anthropic/claude-opus-5" } })
+                    local failed, preparation_err = makima.agent.spawn(ctx, { model = { provider = "anthropic", id = "claude-opus-5" } })
                     assert(failed == nil and preparation_err == "$PREPARATION_ERROR")
                     child = assert(makima.agent.spawn(ctx, {
-                        model = { spec = "anthropic/claude-opus-4-20250514", fast = true, thinking = "off" }, auto_deliver = false,
+                        model = { provider = "anthropic", id = "claude-opus-4-20250514", fast = true, thinking = "off" }, auto_deliver = false,
                         audience = "general_sub",
                         tools = {{ name = "spawn_nested", description = "spawn nested", input_schema = { type = "object", properties = {} } }},
                     }))
@@ -943,8 +943,8 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         context.provider = Arc::new(RecordingProvider {
             requests: parent_tx,
         });
-        context.model = Arc::new(Model::from_spec("anthropic/claude-opus-5").unwrap());
-        let parent_model = context.model.spec();
+        context.model = Arc::new(Model::from_id(ModelId::new("anthropic", "claude-opus-5")));
+        let parent_model = context.model.id.to_string();
         context.model_policy =
             Arc::new(makima_domain::ModelPolicy::new(&["anthropic/*".to_owned()], &[]).unwrap());
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
@@ -980,12 +980,12 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             prepared_rx.try_iter().collect::<Vec<_>>(),
             [parent_model.clone(), SELECTED_MODEL.to_owned()]
         );
-        assert_eq!(initial.model.spec(), SELECTED_MODEL);
-        assert_ne!(initial.model.spec(), parent_model);
+        assert_eq!(initial.model.id.to_string(), SELECTED_MODEL);
+        assert_ne!(initial.model.id.to_string(), parent_model);
         assert!(Arc::ptr_eq(&initial.provider, &selected_provider));
         assert!(parent_rx.is_empty());
         let (model, opts) = first_rx.try_recv().unwrap();
-        assert_eq!(model, initial.model.spec());
+        assert_eq!(model, initial.model.id.to_string());
         assert_eq!(opts.fast, initial.fast);
         assert_eq!(opts.thinking, initial.thinking);
         assert!(!initial.fast);
@@ -995,7 +995,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
             requests: updated_tx,
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        updated.settings.model = Model::from_spec(&parent_model).unwrap();
+        updated.settings.model = Model::from_id(support::model_id(&parent_model));
         updated.settings.fast = false;
         updated.settings.thinking = makima_providers::ThinkingConfig::Budget(4096);
         updated.settings.workflow = true;
@@ -1025,7 +1025,7 @@ fn managed_lua_requests_follow_resolved_and_updated_configuration() {
         // spawned from, so the updated provider serves its prompt too.
         assert_eq!(requests.len(), 3);
         for (model, opts) in requests {
-            assert_eq!(model, updated.model.spec());
+            assert_eq!(model, updated.model.id.to_string());
             assert!(!opts.fast);
             assert_eq!(opts.thinking, updated.thinking);
         }
@@ -1058,7 +1058,7 @@ impl Provider for PendingProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1215,7 +1215,7 @@ impl Provider for AutoDeliveryProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1505,7 +1505,7 @@ impl Provider for ScriptedTaskProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,

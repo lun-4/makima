@@ -38,7 +38,7 @@ use makima_lua::test_support::{MAX_INFLIGHT_TOOLS, RESERVED_STRATEGY_ERROR};
 use makima_lua::{
     PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,
 };
-use makima_providers::Model;
+use makima_providers::{Model, ModelId};
 #[cfg(unix)]
 use rustix::process::{Pid, test_kill_process_group};
 use serde_json::{Value, json};
@@ -87,7 +87,7 @@ fn builtins_host() -> (Arc<ToolRegistry>, PluginHost) {
 /// A tool can be registered and still stay invisible to the model, so this
 /// goes through the definitions a real request is built from.
 fn tool_description(reg: &ToolRegistry, agent: &makima_config::AgentConfig, name: &str) -> String {
-    let model = Model::from_spec("anthropic/claude-opus-4-8").unwrap();
+    let model = Model::from_id(ModelId::new("anthropic", "claude-opus-4-8"));
     let filter = ToolFilter::from_config(agent, &model, &[]);
     let ctx = DescriptionContext {
         filter: &filter,
@@ -121,8 +121,8 @@ fn test_session(host: &PluginHost) -> makima_agent::session::coordinator::Sessio
             session_id: id,
             catalog: host.event_handle().session_option_catalog(),
             definitions: builtin_option_definitions(
-                "test/model",
-                [Arc::from("test/model")],
+                &ModelId::new("test", "model"),
+                [ModelId::new("test", "model")],
                 false,
                 false,
                 false,

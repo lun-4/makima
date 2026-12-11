@@ -2,10 +2,12 @@ use makima_providers::PreparedProvider;
 use std::sync::Arc;
 
 use makima_agent::actor::{AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch};
-use makima_domain::ModelSelection;
+use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_providers::model::FastSupport;
 
 use test_case::test_case;
+
+use crate::model_id;
 
 use super::options::{apply_source_patch, assert_linked_parent, implementation_index};
 use super::{
@@ -21,7 +23,7 @@ fn set_fast_support(
     support: FastSupport,
 ) -> ConfigCommit {
     let provider = Arc::clone(&actor.effective_config().unwrap().provider);
-    let mut model = capable_model(&actor.effective_config().unwrap().model.spec());
+    let mut model = capable_model(actor.effective_config().unwrap().model.id.clone());
     model.fast_support = Some(support);
     apply_source_patch(
         event_loop,
@@ -48,12 +50,7 @@ fn settled_fast(event_loop: &EventLoop<'_>, index: usize) -> bool {
     let folded = stored.latest_state().unwrap();
     let stored_config = folded.scopes[&Some(root)].config.as_ref().unwrap();
     assert_eq!(stored_config.fast, config.fast);
-    assert_eq!(
-        stored_config
-            .options
-            .get(super::FAST_PENDING_MODEL_OPTION_ID),
-        None
-    );
+    assert_eq!(stored_config.options.pending_fast_model, None);
     config.fast
 }
 
@@ -90,14 +87,20 @@ fn explicit_root_approval_supersedes_saved_fast(fast_only: bool, pending: bool, 
         let pending_fast_model = seed_pending_fast(event_loop, index);
         event_loop.sessions[index]
             .app
-            .stage_plan_selection(ModelSelection {
-                spec: (!fast_only).then(|| TARGET_MODEL.into()),
-                fast: fast_only.then_some(false),
-                ..Default::default()
+            .stage_plan_selection(ModelSelectionPatch {
+                model: if fast_only {
+                    Default::default()
+                } else {
+                    model_id(TARGET_MODEL).into()
+                },
+                settings: ModelSettingsPatch {
+                    fast: fast_only.then_some(false),
+                    ..Default::default()
+                },
             });
         let prepare = Arc::clone(&event_loop.ctx.prepare_provider);
-        event_loop.ctx.prepare_provider = Arc::new(move |spec| {
-            let prepared = prepare(spec);
+        event_loop.ctx.prepare_provider = Arc::new(move |model| {
+            let prepared = prepare(model);
             Box::pin(async move {
                 let mut prepared = prepared.await?;
                 prepared.model.fast_support = Some(support);
@@ -115,11 +118,7 @@ fn explicit_root_approval_supersedes_saved_fast(fast_only: bool, pending: bool, 
         event_loop.handle_internal(prepared);
         let committed = next_ready(event_loop);
         assert!(!committed_config(&committed).config.fast);
-        assert_pending_fast(
-            event_loop,
-            index,
-            linked.then_some(pending_fast_model.as_str()),
-        );
+        assert_pending_fast(event_loop, index, linked.then_some(&pending_fast_model));
         event_loop.handle_internal(committed);
         pump_until(event_loop, |event_loop| {
             implementation_index(event_loop, source, linked).is_some_and(|implementation| {

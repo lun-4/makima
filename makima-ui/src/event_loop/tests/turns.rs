@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use crate::model_id;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
 use makima_providers::PreparedProvider;
@@ -21,7 +22,7 @@ impl Provider for GoalProvider {
         _system: &'a str,
         tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -114,7 +115,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 &[],
                 registry.clone(),
                 Arc::new(ModelArgSource::new(
-                    ctx.catalog.specs(),
+                    ctx.catalog.models(),
                     crate::model_capabilities::test_support::seeded(&[], &[]),
                 )),
                 Arc::new(ThemeArgSource::new(
@@ -785,7 +786,7 @@ fn failed_turn_keeps_actor_queue_visible(cancel: bool) {
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-            _opts: RequestOptions,
+            _opts: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -888,9 +889,9 @@ fn turn_submitted_at_startup_completes_on_prepared_provider() {
         let runtime = event_loop
             .ctx
             .spawn_runtime_with_provider(
-                AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd),
+                AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd),
                 Some(PreparedProvider {
-                    model: Model::from_spec(PREPARED_MODEL).unwrap(),
+                    model: Model::from_id(model_id(PREPARED_MODEL)),
                     provider: Arc::clone(&pending) as Arc<dyn Provider>,
                 }),
             )
@@ -913,7 +914,7 @@ fn turn_submitted_at_startup_completes_on_prepared_provider() {
             usage: TokenUsage::default(),
         }));
         StartupPrepare {
-            spec: Arc::from(PREPARED_MODEL),
+            model: model_id(PREPARED_MODEL),
             pending,
             root: false,
             targets: vec![(event_loop.sessions[index].id(), seeded)],
@@ -926,7 +927,7 @@ fn turn_submitted_at_startup_completes_on_prepared_provider() {
         release.send(()).unwrap();
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            PREPARED_MODEL
+            model_id(PREPARED_MODEL)
         );
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
@@ -982,7 +983,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             }
             let ctx = harness.ctx();
             let mut session = harness.session();
-            session.model = PREPARED_MODEL.into();
+            session.model = model_id(PREPARED_MODEL);
             session.bind_root_id(root).unwrap();
             session.push_message(Message::user(STARTUP_PROMPT.into()));
             session.push_state(StoredStateRecord {
@@ -995,7 +996,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
                 },
             });
             session.save(&ctx.storage).unwrap();
-            let mut saved_model = Model::from_spec(PREPARED_MODEL).unwrap();
+            let mut saved_model = Model::from_id(model_id(PREPARED_MODEL));
             saved_model.pricing.input = SAVED_INPUT_PRICE;
             let mut runtime = ctx
                 .prepare_runtime_with_options(
@@ -1020,12 +1021,11 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             let actor = runtime.handles.manager_and_root().0.actor(root).unwrap();
             let ticket = actor.turn_ticket(turn).unwrap();
             let config = actor.effective_config().unwrap();
-            assert_eq!(config.model.spec(), PREPARED_MODEL);
+            assert_eq!(config.model.id, model_id(PREPARED_MODEL));
             assert_eq!(config.model.pricing.input, SAVED_INPUT_PRICE);
             let mut startup_model = event_loop.ctx.model_slot.load().model.clone();
             startup_model.context_window = PREPARED_WINDOW;
             startup_model.pricing.input = FALLBACK_INPUT_PRICE;
-            let startup_spec = startup_model.spec();
             let startup_id = startup_model.id.clone();
             let prepared_startup = PreparedProvider {
                 model: startup_model,
@@ -1038,7 +1038,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
                 );
             }
             StartupPrepare {
-                spec: Arc::from(PREPARED_MODEL),
+                model: model_id(PREPARED_MODEL),
                 pending: waiter,
                 root: false,
                 targets: vec![(
@@ -1061,7 +1061,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
                 event_loop.sessions[0].app.flash_text(),
                 Some(
                     restore_warning(
-                        PREPARED_MODEL,
+                        &model_id(PREPARED_MODEL),
                         &ConfigChangeError::ModelPreparation(RESTORE_FAILURE.into()).to_string(),
                         &prepared_startup.model,
                     )
@@ -1070,16 +1070,13 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             );
             if startup_pending {
                 assert_eq!(
-                    actor.effective_config().unwrap().model.spec(),
-                    PREPARED_MODEL
+                    actor.effective_config().unwrap().model.id,
+                    model_id(PREPARED_MODEL)
                 );
                 assert!(requests_rx.is_empty());
                 smol::block_on(startup.fill(Ok(prepared_startup)));
             }
-            assert_eq!(
-                requests_rx.recv_timeout(PUMP_TIMEOUT).unwrap(),
-                startup_spec
-            );
+            assert_eq!(requests_rx.recv_timeout(PUMP_TIMEOUT).unwrap(), startup_id);
             let outcome = smol::block_on(bounded_session_op(
                 async { Ok(ticket.wait().await) },
                 PUMP_TIMEOUT,
@@ -1095,7 +1092,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             let state = saved.latest_state().unwrap();
             assert_eq!(
                 state.scopes[&Some(root)].config.as_ref().unwrap().model,
-                startup_spec
+                startup_id
             );
             assert_eq!(saved.usage_by_model().len(), 1);
             assert_eq!(
@@ -1109,16 +1106,16 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             while let Some(SessionEvent::Agent(envelope)) = events.try_next() {
                 match envelope.event {
                     AgentEvent::ModelSwitched {
-                        spec,
+                        model,
                         context_window,
                     } => {
-                        switched = Some((spec, context_window));
+                        switched = Some((model, context_window));
                     }
                     AgentEvent::TurnComplete(event) => completed = Some(event),
                     _ => {}
                 }
             }
-            assert_eq!(switched, Some((startup_spec, PREPARED_WINDOW)));
+            assert_eq!(switched, Some((startup_id.clone(), PREPARED_WINDOW)));
             let completed = completed.unwrap();
             assert_eq!(completed.model, startup_id);
             assert_eq!(completed.cost, Some(FALLBACK_COST));

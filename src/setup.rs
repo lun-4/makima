@@ -3,46 +3,48 @@ use color_eyre::eyre::{Context, eyre};
 
 use makima_agent::login::auth_status;
 use makima_config::providers::file_path;
-use makima_providers::ProviderRegistry;
 use makima_providers::login::AuthState;
 use makima_providers::model::{Model, ModelTier};
+use makima_providers::{ModelId, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 
 pub fn resolve_model(
     providers: &ProviderRegistry,
-    explicit: Option<&str>,
+    explicit: Option<&ModelId>,
     provider_config: &makima_config::ProviderConfig,
     storage: &StateDir,
 ) -> Result<Model> {
     let policy = &provider_config.model_policy;
-    if let Some(spec) = explicit {
-        if !policy.allows(spec) {
+    if let Some(model) = explicit {
+        if !policy.allows(model) {
             return Err(eyre!(
-                "model {spec:?} is not allowed by provider model policy"
+                "model \"{model}\" is not allowed by provider model policy"
             ));
         }
-        return providers.model(spec).context("invalid --model spec");
+        return providers.model(model).context("invalid --model");
     }
-    if let Some(spec) = DefaultsStore::shared(storage).current().model {
-        if policy.allows(&spec)
-            && let Ok(m) = providers.model(&spec)
+    if let Some(saved) = DefaultsStore::shared(storage).current().model {
+        if policy.allows(&saved)
+            && let Ok(m) = providers.model(&saved)
         {
             return Ok(m);
         }
         tracing::warn!(
-            spec,
+            model = %saved,
             "saved model unavailable or disallowed, falling back to default"
         );
     }
-    if let Some(spec) = provider_config.default_model.as_deref() {
-        if !policy.allows(spec) {
+    if let Some(text) = provider_config.default_model.as_deref() {
+        let model = ModelId::parse(text)
+            .with_context(|| format!("invalid default_model {text:?} in config"))?;
+        if !policy.allows(&model) {
             return Err(eyre!(
-                "default model {spec:?} is not allowed by provider model policy"
+                "default model {text:?} is not allowed by provider model policy"
             ));
         }
         return providers
-            .model(spec)
+            .model(&model)
             .context("invalid default_model in config");
     }
     auto_detect_model(providers, policy, storage).ok_or_else(|| {

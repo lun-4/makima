@@ -611,12 +611,13 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
             &format!(
                 r#"
             local parent = assert(ctx:agent())
-            assert(parent:set_model(ctx, {{ spec = "{FAST_MODEL}", thinking = "low", fast = true }}))
+            assert(parent:set_model(ctx, {{ {fast_model}, thinking = "low", fast = true }}))
             assert(parent:set_mode(ctx, "plan") == "plan")
             local child = assert(makima.agent.spawn(ctx, {{ silent = true, tools = {{}} }}))
             assert(assert(assert(child:send(ctx, "turn snapshot", {{ when = "idle" }})):wait(ctx)).text == "{FIRST_REPLY}")
             assert(child:close(ctx))
-        "#
+        "#,
+                fast_model = support::lua_model(FAST_MODEL)
             ),
         );
         bounded_at("model checkpoint stage", entries.recv_async())
@@ -625,8 +626,15 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
         assert!(fixture.root_ticket.peek_result().is_none());
         assert!(!path.exists());
         assert_eq!(
-            committed.lock().unwrap().as_ref().unwrap().model.spec(),
-            support::default_model().spec()
+            committed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .model
+                .id
+                .to_string(),
+            support::default_model().id.to_string()
         );
         release.send(()).unwrap();
         bounded_at("mode checkpoint stage", entries.recv_async())
@@ -651,12 +659,12 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
             .unwrap();
         let host = committed.lock().unwrap().clone().unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(parent.model.spec(), FAST_MODEL);
-        assert_eq!(host.model.spec(), parent.model.spec());
+        assert_eq!(parent.model.id.to_string(), FAST_MODEL);
+        assert_eq!(host.model.id.to_string(), parent.model.id.to_string());
         assert_eq!(host.thinking, parent.thinking);
         assert_eq!(host.fast, parent.fast);
         assert_eq!(host.mode, parent.mode);
-        assert_eq!(saved["model"], parent.model.spec());
+        assert_eq!(saved["model"], parent.model.id.to_string());
         assert_eq!(saved["thinking"], parent.thinking.to_string());
         assert_eq!(saved["fast"], parent.fast);
         assert_eq!(saved["mode"], parent.mode.id().key());
@@ -693,11 +701,14 @@ fn tool_spawn_preserves_executing_turn_configuration_after_committed_change() {
             .effective_config()
             .unwrap()
             .unwrap();
-        assert_eq!(config.model.spec(), support::default_model().spec());
+        assert_eq!(
+            config.model.id.to_string(),
+            support::default_model().id.to_string()
+        );
         assert_eq!(config.thinking, ThinkingConfig::Off);
         assert!(!config.fast);
         assert_eq!(config.mode, AgentMode::Build);
-        assert_eq!(request.model, support::default_model().spec());
+        assert_eq!(request.model, support::default_model().id.to_string());
         assert_eq!(request.options.thinking, config.thinking);
         assert!(!request.options.fast);
         request
@@ -1219,17 +1230,17 @@ fn spawn_takes_the_shared_selection_and_rejects_other_options() {
                 inherit_provider = true, silent = true, tools = {{}}, model = selection,
             }}))
             local copied = assert(child:config(ctx)).model
-            assert(copied.spec == selection.spec and copied.thinking == selection.thinking and copied.fast == selection.fast)
+            assert(copied.provider == selection.provider and copied.id == selection.id and copied.thinking == selection.thinking and copied.fast == selection.fast)
             assert(child:close(ctx))
             for key, opts in pairs({{
-                model_spec = {{ model_spec = selection.spec }},
+                model_spec = {{ model_spec = selection.id }},
                 thinking = {{ thinking = "high" }},
                 fast = {{ fast = true }},
             }}) do
                 local spawned, err = makima.agent.spawn(ctx, opts)
                 assert(spawned == nil and err == "{UNKNOWN_SPAWN_OPTION}: " .. key, tostring(err))
             end
-            local spawned, err = makima.agent.spawn(ctx, {{ model = {{ spec = selection.spec, fast = "maybe" }} }})
+            local spawned, err = makima.agent.spawn(ctx, {{ model = {{ provider = selection.provider, id = selection.id, fast = "maybe" }} }})
             assert(spawned == nil and err == "{FAST_INVALID}", tostring(err))
         "#,
                 FAST_INVALID = makima_providers::ModelSelectionError::InvalidFast,

@@ -48,7 +48,7 @@ fn provider_usage_limit(limit: makima_providers::UsageLimit) -> ProviderUsageLim
 fn provider_id(model: &Model, identity: ProviderIdentity) -> String {
     format!(
         "{}:{}:{}",
-        model.provider, identity.instance.0, identity.auth.0
+        model.id.provider, identity.instance.0, identity.auth.0
     )
 }
 
@@ -96,8 +96,8 @@ impl EventLoop<'_> {
             "ProviderChanged",
             serde_json::json!({
                 "provider_id": provider_id(&current.model, provider),
-                "provider": self.provider_display_name(&current.model.provider),
-                "model": current.model.id,
+                "provider": self.provider_display_name(&current.model.id.provider),
+                "model": current.model.id.id,
             }),
         );
     }
@@ -255,8 +255,8 @@ impl EventLoop<'_> {
         let current = self.focused_model_slot().load();
         ProviderUsageSnapshot {
             provider_id: provider_id(&current.model, current.provider.identity()),
-            provider: self.provider_display_name(&current.model.provider),
-            model: current.model.id.clone(),
+            provider: self.provider_display_name(&current.model.id.provider),
+            model: current.model.id.id.to_string(),
             status: status.into(),
             limits,
             plan,

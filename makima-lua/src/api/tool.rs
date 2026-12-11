@@ -2,8 +2,8 @@
 
 use makima_domain::LockExt;
 use std::borrow::Cow;
-
 use std::cell::RefCell;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,9 +24,11 @@ use makima_config::{Effect, Permission, ToolOutputLines};
 use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{
-    Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Result as LuaResult, Table,
-    Value as LuaValue,
+    AnyUserData, FromLua, Function, IntoLua, Lua, MultiValue, RegistryKey, Result as LuaResult,
+    Table, Value as LuaValue,
 };
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::completion::add_completion_fns;
@@ -35,8 +37,10 @@ use crate::api::registry::PluginRegistrations;
 use crate::api::session_option::add_session_option_fn;
 use crate::api::ui::buf::{BufHandle, line_to_lua};
 use crate::api::util::command::PendingCommandMap;
-use crate::api::util::convert::{json_to_lua, lua_to_json};
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::{
+    LuaJson, from_lua_data, from_lua_serde, into_lua_serde, table_expected, to_lua,
+};
 use crate::runtime::{LiveCtx, Request};
 
 mod command;
@@ -61,37 +65,25 @@ const TOOL_HANDLER_RETURN_ERR: &str =
 const OUTPUT_TIMEOUT_ERR: &str = "timeout exceeded";
 const OUTPUT_CANCELLED_ERR: &str = "cancelled";
 const TIMEOUT_PARSE_ERR: &str = "register_tool: 'timeout' must be a positive number, 0, or false";
-const RESUMABLE_PARSE_ERR: &str = "register_tool: 'resumable' must be a boolean";
-const TUI_ONLY_ERR: &str = "register_command: 'tui_only' must be a boolean";
-const ARGUMENT_HINT_ERR: &str = "register_command: 'argument_hint' must be a string";
-const ARGUMENTS_ERR: &str = "register_command: 'arguments' must be an array of argument tables";
-const ARGUMENT_NAME_ERR: &str = "register_command: argument 'name' must be a non-empty string";
-const ARGUMENT_TYPE_ERR: &str =
-    "register_command: argument 'type' must be string, integer, enum, file, directory, or model";
-const ARGUMENT_ENUM_ERR: &str =
-    "register_command: enum argument 'choices' must be a non-empty array of strings";
-const ARGUMENT_OPTIONAL_ERR: &str = "register_command: argument 'optional' must be a boolean";
-const ARGUMENT_VARIADIC_ERR: &str = "register_command: argument 'variadic' must be a boolean";
-const ARGUMENT_KEYS: &[&str] = &["name", "type", "optional", "variadic", "completion"];
-const ENUM_ARGUMENT_KEYS: &[&str] = &[
-    "name",
-    "type",
-    "choices",
-    "optional",
-    "variadic",
-    "completion",
-];
-const COMPLETION_KEYS: &[&str] = &[
-    "items",
-    "get_items",
-    "mode",
-    "policy",
-    "on_highlight",
-    "on_accept",
-    "on_cancel",
-    "navigation",
-];
-const PERMISSION_RULE_KEYS: &[&str] = &["tool", "scope", "effect"];
+const TOOL_SPEC_TYPE: &str = "tool spec";
+const HANDLER_REQUIRED_ERR: &str = "register_tool: missing 'handler'";
+const PERMISSION_SCOPE_REMOVED_ERR: &str = "register_tool: 'permission_scope' was removed; use permission_scopes = \"<field>\" or permission_scopes = function(input) ... end";
+const EXAMPLES_TYPE_ERR: &str =
+    "register_tool: 'examples' must be a table (array of example inputs)";
+const START_ANNOTATION_KIND_ERR: &str = "register_tool: start_annotation.kind must be 'timeout'";
+const START_ANNOTATION_TIMEOUT_KIND: &str = "timeout";
+const AUDIENCES_EMPTY_ERR: &str = "'audiences' must be omitted or non-empty";
+const AUDIENCE_ALL: &str = "all";
+const HANDLER_KEY: &str = "handler";
+const HEADER_KEY: &str = "header";
+const RESTORE_KEY: &str = "restore";
+const START_KEY: &str = "start";
+const DESCRIBE_KEY: &str = "describe";
+const LIFECYCLE_KEY: &str = "lifecycle";
+const MUTABLE_PATH_KEY: &str = "mutable_path";
+const PERMISSION_SCOPES_KEY: &str = "permission_scopes";
+const PERMISSION_SCOPE_KEY: &str = "permission_scope";
+const BODY_KEY: &str = "body";
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MUTABLE_PATH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -814,8 +806,8 @@ fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Ins
 ///   end,
 /// })
 #[lua_fn]
-fn register_tool(lua: &Lua, #[ctx] pending: PendingTools, spec: Table) -> LuaResult<()> {
-    register_tool_from_lua(lua, &spec, pending)
+fn register_tool(lua: &Lua, #[ctx] pending: PendingTools, spec: ToolSpec) -> LuaResult<()> {
+    register_tool_from_lua(lua, spec, pending)
 }
 
 /// Return a list of all registered tools. Useful for building UI that shows
@@ -834,30 +826,22 @@ fn register_tool(lua: &Lua, #[ctx] pending: PendingTools, spec: Table) -> LuaRes
 ///   print(t.name, t.enabled)
 /// end
 #[lua_fn]
-fn get_tools(lua: &Lua, opts: Option<Table>) -> LuaResult<Table> {
+fn get_tools(lua: &Lua, opts: Option<GetToolsOpts>) -> LuaResult<Vec<ToolEntry>> {
     let registry = lua
         .app_data_ref::<Arc<ToolRegistry>>()
         .map(|r| Arc::clone(&r))
         .ok_or_else(|| mlua::Error::runtime("get_tools: tool registry not available"))?;
-    let mut disabled: Vec<String> = Vec::new();
-    if let Some(o) = opts
-        && let Some(config) = o.get::<Option<Table>>("config")?
-    {
-        disabled = config
-            .get::<Option<Vec<String>>>("disabled_tools")?
-            .unwrap_or_default();
-    }
-
-    let out = lua.create_table()?;
-    for (i, entry) in registry.iter().iter().enumerate() {
-        let t = tool_entry_to_lua(lua, entry)?;
-        t.set(
-            "enabled",
-            entry.tool.enabled_by_default() && is_tool_enabled(&disabled, entry.name()),
-        )?;
-        out.set(i + 1, t)?;
-    }
-    Ok(out)
+    let disabled = opts.unwrap_or_default().config.disabled_tools;
+    Ok(registry
+        .iter()
+        .iter()
+        .map(|entry| ToolEntry {
+            enabled: Some(
+                entry.tool.enabled_by_default() && is_tool_enabled(&disabled, entry.name()),
+            ),
+            ..ToolEntry::new(entry)
+        })
+        .collect())
 }
 
 /// Look up a single tool by name. Returns its metadata table or nil if the
@@ -873,24 +857,22 @@ fn get_tools(lua: &Lua, opts: Option<Table>) -> LuaResult<Table> {
 ///   print("bash audiences:", table.concat(t.audiences, ", "))
 /// end
 #[lua_fn]
-fn get_tool(lua: &Lua, name: String) -> LuaResult<LuaValue> {
+fn get_tool(lua: &Lua, name: String) -> LuaResult<Option<ToolHandleEntry>> {
     let registry = lua
         .app_data_ref::<Arc<ToolRegistry>>()
         .map(|r| Arc::clone(&r))
         .ok_or_else(|| mlua::Error::runtime("get_tool: tool registry not available"))?;
     let Some(entry) = registry.get(&name) else {
-        return Ok(LuaValue::Nil);
+        return Ok(None);
     };
-    let t = tool_entry_to_lua(lua, &entry)?;
-    if let Some((header, restore)) = local_tool_handles(&name) {
-        if let Some(f) = header {
-            t.set("header", wrap_header(lua, name.clone(), f)?)?;
-        }
-        if let Some(f) = restore {
-            t.set("restore", wrap_restore(lua, name, f)?)?;
-        }
-    }
-    Ok(LuaValue::Table(t))
+    let (header, restore) = local_tool_handles(&name).unwrap_or_default();
+    Ok(Some(ToolHandleEntry {
+        entry: ToolEntry::new(&entry),
+        header: header
+            .map(|f| wrap_header(lua, name.clone(), f))
+            .transpose()?,
+        restore: restore.map(|f| wrap_restore(lua, name, f)).transpose()?,
+    }))
 }
 
 lua_table! {
@@ -942,26 +924,101 @@ pub(crate) fn create_api_table(
     Ok(t)
 }
 
-pub(crate) fn audiences_to_lua(lua: &Lua, audience: ToolAudience) -> LuaResult<Table> {
-    let out = lua.create_table()?;
-    for (flag, name) in makima_agent::tools::registry::AUDIENCE_NAMES {
-        if audience.contains(*flag) {
-            out.push(*name)?;
+/// A tool's audiences: `{ "main", "sub" }`, where `"all"` names every audience.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<&'static str>")]
+pub(crate) struct ToolAudiences(pub(crate) ToolAudience);
+
+from_lua_serde!(ToolAudiences);
+into_lua_serde!(ToolAudiences);
+
+impl TryFrom<Vec<String>> for ToolAudiences {
+    type Error = String;
+
+    fn try_from(names: Vec<String>) -> Result<Self, String> {
+        if names.is_empty() {
+            return Err(AUDIENCES_EMPTY_ERR.to_owned());
         }
+        names
+            .iter()
+            .try_fold(ToolAudience::empty(), |flags, name| {
+                let flag = match name.as_str() {
+                    AUDIENCE_ALL => ToolAudience::all(),
+                    other => ToolAudience::parse_name(other)
+                        .ok_or_else(|| format!("unknown audience: {other}"))?,
+                };
+                Ok(flags | flag)
+            })
+            .map(Self)
     }
-    Ok(out)
 }
 
-fn tool_entry_to_lua(lua: &Lua, entry: &RegisteredTool) -> LuaResult<Table> {
-    let t = lua.create_table()?;
-    t.set("name", entry.name())?;
-    t.set("schema", json_to_lua(lua, &entry.tool.schema())?)?;
-    t.set("audiences", audiences_to_lua(lua, entry.tool.audience())?)?;
-    t.set("enabled_by_default", entry.tool.enabled_by_default())?;
-    if let Some(kind) = entry.tool.tool_kind() {
-        t.set("kind", kind)?;
+impl From<ToolAudiences> for Vec<&'static str> {
+    fn from(ToolAudiences(audience): ToolAudiences) -> Self {
+        makima_agent::tools::registry::AUDIENCE_NAMES
+            .iter()
+            .filter(|(flag, _)| audience.contains(*flag))
+            .map(|(_, name)| *name)
+            .collect()
     }
-    Ok(t)
+}
+
+#[derive(Default, Deserialize)]
+struct GetToolsOpts {
+    #[serde(default)]
+    config: DisabledToolsConfig,
+}
+
+from_lua_serde!(GetToolsOpts);
+
+#[derive(Default, Deserialize)]
+struct DisabledToolsConfig {
+    #[serde(default)]
+    disabled_tools: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ToolEntry {
+    name: String,
+    schema: LuaJson,
+    audiences: ToolAudiences,
+    enabled_by_default: bool,
+    kind: Option<String>,
+    enabled: Option<bool>,
+}
+
+into_lua_serde!(ToolEntry);
+
+impl ToolEntry {
+    fn new(entry: &RegisteredTool) -> Self {
+        Self {
+            name: entry.name().to_owned(),
+            schema: LuaJson(entry.tool.schema()),
+            audiences: ToolAudiences(entry.tool.audience()),
+            enabled_by_default: entry.tool.enabled_by_default(),
+            kind: entry.tool.tool_kind().map(str::to_owned),
+            enabled: None,
+        }
+    }
+}
+
+/// A [`ToolEntry`] plus the never-throwing `header` and `restore` handles of a
+/// Lua-registered tool.
+struct ToolHandleEntry {
+    entry: ToolEntry,
+    header: Option<Function>,
+    restore: Option<Function>,
+}
+
+impl IntoLua for ToolHandleEntry {
+    fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
+        let value = to_lua(lua, &self.entry)?;
+        if let LuaValue::Table(table) = &value {
+            table.set(HEADER_KEY, self.header)?;
+            table.set(RESTORE_KEY, self.restore)?;
+        }
+        Ok(value)
+    }
 }
 
 /// Async so wrapped fns can yield (e.g. bash restore highlights inline).
@@ -990,20 +1047,13 @@ fn wrap_nothrow(
 /// the standalone header style, a buf return contributes its first line.
 fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
     wrap_nothrow(lua, tool, "header", f, |lua, v| match v {
-        LuaValue::String(s) => {
-            let span = lua.create_table()?;
-            span.raw_set(1, s)?;
-            span.raw_set(2, PLAIN_HEADER_STYLE)?;
-            let line = lua.create_table()?;
-            line.raw_set(1, span)?;
-            Ok(LuaValue::Table(line))
-        }
+        LuaValue::String(s) => to_lua(lua, &[(s, PLAIN_HEADER_STYLE)]),
         LuaValue::UserData(ud) => {
             let Ok(h) = ud.borrow::<BufHandle>() else {
                 return Ok(LuaValue::Nil);
             };
             match h.buf.read().first() {
-                Some(line) => Ok(LuaValue::Table(line_to_lua(lua, line)?)),
+                Some(line) => line_to_lua(lua, line),
                 None => Ok(LuaValue::Nil),
             }
         }
@@ -1020,51 +1070,72 @@ fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
     let prepped = lua.create_async_function(move |lua, mut args: MultiValue| {
         let f = f.clone();
         async move {
-            let ctx = normalize_restore_ctx(&lua, args.get(3))?;
+            let ctx = RestoreCtxArg::from_lua(args.get(3).cloned().unwrap_or(LuaValue::Nil), &lua)?
+                .into_ctx(&lua)?;
             while args.len() < 4 {
                 args.push_back(LuaValue::Nil);
             }
-            args[3] = ctx;
+            args[3] = LuaValue::UserData(ctx);
             f.call_async::<MultiValue>(args).await
         }
     })?;
-    wrap_nothrow(lua, tool, "restore", prepped, |_lua, v| {
-        Ok(match &v {
-            LuaValue::UserData(ud) if ud.is::<BufHandle>() => v,
-            LuaValue::Table(t) => t
-                .get::<mlua::AnyUserData>("body")
-                .ok()
-                .filter(|ud| ud.is::<BufHandle>())
-                .map(LuaValue::UserData)
-                .unwrap_or(LuaValue::Nil),
-            _ => LuaValue::Nil,
-        })
+    wrap_nothrow(lua, tool, "restore", prepped, |lua, v| {
+        RestoredBody::from_lua(v, lua)?.0.into_lua(lua)
     })
 }
 
-fn normalize_restore_ctx(lua: &Lua, v: Option<&LuaValue>) -> LuaResult<LuaValue> {
-    if let Some(LuaValue::UserData(ud)) = v
-        && ud.is::<LuaCtx>()
-    {
-        return Ok(LuaValue::UserData(ud.clone()));
+/// What a restore fn returned: its body buf, directly or as `{ body = buf }`.
+struct RestoredBody(Option<AnyUserData>);
+
+impl FromLua for RestoredBody {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let body = match value {
+            LuaValue::UserData(ud) => Some(ud),
+            LuaValue::Table(reply) => reply.get::<AnyUserData>(BODY_KEY).ok(),
+            _ => None,
+        };
+        Ok(Self(body.filter(|ud| ud.is::<BufHandle>())))
     }
-    let (tol, state) = match v {
-        Some(LuaValue::Table(t)) => (
-            t.get::<LuaValue>("tool_output_lines")
-                .ok()
-                .and_then(|v| lua.from_value::<ToolOutputLines>(v).ok())
-                .unwrap_or_default(),
-            t.get::<LuaValue>("state")
-                .ok()
-                .and_then(|v| lua_to_json(lua, &v).ok())
-                .filter(|v| !v.is_null()),
-        ),
-        _ => (ToolOutputLines::default(), None),
-    };
-    let mut ctx = LuaCtx::restore(tol, state, None);
-    ctx.bind_origin(&crate::runtime::active_task(lua));
-    let ud = lua.create_userdata(ctx)?;
-    Ok(LuaValue::UserData(ud))
+}
+
+/// The ctx a restore fn is called with: a real `LuaCtx`, or the plain
+/// `{ tool_output_lines =, state = }` table batch drives child restores with.
+enum RestoreCtxArg {
+    Ctx(AnyUserData),
+    Fields(RestoreCtxFields),
+}
+
+#[derive(Default, Deserialize)]
+struct RestoreCtxFields {
+    #[serde(default)]
+    tool_output_lines: ToolOutputLines,
+    state: Option<LuaJson>,
+}
+
+impl FromLua for RestoreCtxArg {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        Ok(match value {
+            LuaValue::UserData(ud) if ud.is::<LuaCtx>() => Self::Ctx(ud),
+            LuaValue::Table(_) => Self::Fields(from_lua_data(value)?),
+            _ => Self::Fields(RestoreCtxFields::default()),
+        })
+    }
+}
+
+impl RestoreCtxArg {
+    fn into_ctx(self, lua: &Lua) -> LuaResult<AnyUserData> {
+        let fields = match self {
+            Self::Ctx(ud) => return Ok(ud),
+            Self::Fields(fields) => fields,
+        };
+        let state = fields
+            .state
+            .map(|LuaJson(state)| state)
+            .filter(|state| !state.is_null());
+        let mut ctx = LuaCtx::restore(fields.tool_output_lines, state, None);
+        ctx.bind_origin(&crate::runtime::active_task(lua));
+        lua.create_userdata(ctx)
+    }
 }
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -1079,47 +1150,129 @@ fn is_valid_tool_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub(crate) fn parse_audience(
-    audiences: Option<mlua::Table>,
-    default: ToolAudience,
-) -> LuaResult<ToolAudience> {
-    let Some(arr) = audiences else {
-        return Ok(default);
-    };
-    let mut flags = ToolAudience::empty();
-    let mut count = 0;
-    for item in arr.sequence_values::<String>() {
-        let s = item?;
-        count += 1;
-        flags |= match s.as_str() {
-            "all" => ToolAudience::all(),
-            other => ToolAudience::parse_name(other)
-                .ok_or_else(|| mlua::Error::runtime(format!("unknown audience: {other}")))?,
+/// A tool's execution timeout in seconds; `0` or `false` disables it.
+#[derive(Default)]
+struct ToolTimeout(Option<Duration>);
+
+impl<'de> Deserialize<'de> for ToolTimeout {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ToolTimeoutVisitor).map(Self)
+    }
+}
+
+struct ToolTimeoutVisitor;
+
+impl Visitor<'_> for ToolTimeoutVisitor {
+    type Value = Option<Duration>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(TIMEOUT_PARSE_ERR)
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Option<Duration>, E> {
+        if value {
+            return Err(E::custom(TIMEOUT_PARSE_ERR));
+        }
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Option<Duration>, E> {
+        u64::try_from(value)
+            .map_err(|_| E::custom(TIMEOUT_PARSE_ERR))
+            .and_then(|secs| self.visit_u64(secs))
+    }
+
+    fn visit_u64<E: de::Error>(self, secs: u64) -> Result<Option<Duration>, E> {
+        Ok((secs > 0).then(|| Duration::from_secs(secs)))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Option<Duration>, E> {
+        if value == 0.0 {
+            return Ok(None);
+        }
+        if value > 0.0 && value.is_finite() {
+            return Ok(Some(Duration::from_secs(value as u64)));
+        }
+        Err(E::custom(TIMEOUT_PARSE_ERR))
+    }
+}
+
+/// `start_annotation`: a count field name, or `{ field, kind = "timeout" }`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StartAnnotationSpec {
+    Count(String),
+    Timeout { field: String, kind: String },
+}
+
+/// A spec field that names a schema field or computes the value in Lua.
+enum FieldOrCallback {
+    Field(String),
+    Callback(Function),
+}
+
+#[derive(Deserialize)]
+struct ToolSpecFields {
+    name: String,
+    #[serde(default)]
+    description: String,
+    schema: LuaJson,
+    audiences: Option<ToolAudiences>,
+    permission: Option<String>,
+    kind: Option<String>,
+    enabled_by_default: Option<bool>,
+    #[serde(default)]
+    resumable: bool,
+    #[serde(default)]
+    timeout: ToolTimeout,
+    start_annotation: Option<StartAnnotationSpec>,
+    examples: Option<LuaJson>,
+}
+
+/// The `register_tool` spec: data fields plus the tool's Lua callbacks.
+struct ToolSpec {
+    fields: ToolSpecFields,
+    handler: Function,
+    header: Option<Function>,
+    restore: Option<Function>,
+    start: Option<Function>,
+    describe: Option<Function>,
+    lifecycle: Option<Function>,
+    mutable_path: Option<FieldOrCallback>,
+    permission_scopes: Option<FieldOrCallback>,
+}
+
+impl FromLua for ToolSpec {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(spec) = &value else {
+            return Err(table_expected(&value, TOOL_SPEC_TYPE));
         };
+        if !spec.get::<LuaValue>(PERMISSION_SCOPE_KEY)?.is_nil() {
+            return Err(mlua::Error::runtime(PERMISSION_SCOPE_REMOVED_ERR));
+        }
+        let field_or_callback = |key: &str| match spec.get::<LuaValue>(key)? {
+            LuaValue::Nil => Ok(None),
+            LuaValue::String(field) => Ok(Some(FieldOrCallback::Field(field.to_str()?.to_owned()))),
+            LuaValue::Function(callback) => Ok(Some(FieldOrCallback::Callback(callback))),
+            _ => Err(mlua::Error::runtime(format!(
+                "register_tool: '{key}' must be a string field name or a function"
+            ))),
+        };
+        let handler = spec
+            .get::<Option<Function>>(HANDLER_KEY)?
+            .ok_or_else(|| mlua::Error::runtime(HANDLER_REQUIRED_ERR))?;
+        Ok(Self {
+            handler,
+            header: spec.get(HEADER_KEY)?,
+            restore: spec.get(RESTORE_KEY)?,
+            start: spec.get(START_KEY)?,
+            describe: spec.get(DESCRIBE_KEY)?,
+            lifecycle: spec.get(LIFECYCLE_KEY)?,
+            mutable_path: field_or_callback(MUTABLE_PATH_KEY)?,
+            permission_scopes: field_or_callback(PERMISSION_SCOPES_KEY)?,
+            fields: from_lua_data(value)?,
+        })
     }
-    if count == 0 {
-        return Err(mlua::Error::runtime(
-            "register_tool: 'audiences' must be omitted or non-empty",
-        ));
-    }
-    Ok(flags)
-}
-
-fn parse_timeout(spec: &Table) -> LuaResult<Option<Duration>> {
-    let value: LuaValue = spec.get("timeout").unwrap_or(LuaValue::Nil);
-    match value {
-        LuaValue::Nil | LuaValue::Boolean(false) => Ok(None),
-        LuaValue::Integer(0) => Ok(None),
-        LuaValue::Integer(n) if n > 0 => Ok(Some(Duration::from_secs(n as u64))),
-        LuaValue::Number(n) if n > 0.0 && n.is_finite() => Ok(Some(Duration::from_secs(n as u64))),
-        LuaValue::Number(0.0) => Ok(None),
-        _ => Err(mlua::Error::runtime(TIMEOUT_PARSE_ERR)),
-    }
-}
-
-fn spec_opt<T: mlua::FromLua>(spec: &Table, key: &str, expected: &str) -> LuaResult<Option<T>> {
-    spec.get::<Option<T>>(key)
-        .map_err(|_| mlua::Error::runtime(format!("register_tool: '{key}' must be {expected}")))
 }
 
 fn check_schema_field(schema: &Value, key: &str, field: &str, expected: &str) -> LuaResult<()> {
@@ -1138,81 +1291,60 @@ fn check_schema_field(schema: &Value, key: &str, field: &str, expected: &str) ->
     }
 }
 
-fn parse_start_annotation(spec: &Table, schema: &Value) -> LuaResult<Option<StartAnnotation>> {
-    match spec.get::<Option<LuaValue>>("start_annotation")? {
-        None => Ok(None),
-        Some(LuaValue::String(s)) => {
-            let field = s.to_str()?.to_owned();
+fn start_annotation(spec: StartAnnotationSpec, schema: &Value) -> LuaResult<StartAnnotation> {
+    Ok(match spec {
+        StartAnnotationSpec::Count(field) => {
             check_schema_field(schema, "start_annotation", &field, "array")?;
-            Ok(Some(StartAnnotation::Count(Arc::from(field.as_str()))))
+            StartAnnotation::Count(Arc::from(field))
         }
-        Some(LuaValue::Table(t)) => {
-            let field: String = t.get("field").map_err(|_| {
-                mlua::Error::runtime("register_tool: start_annotation.field required")
-            })?;
-            if t.get::<Option<String>>("kind")?.as_deref() != Some("timeout") {
-                return Err(mlua::Error::runtime(
-                    "register_tool: start_annotation.kind must be 'timeout'",
-                ));
+        StartAnnotationSpec::Timeout { field, kind } => {
+            if kind != START_ANNOTATION_TIMEOUT_KIND {
+                return Err(mlua::Error::runtime(START_ANNOTATION_KIND_ERR));
             }
             check_schema_field(schema, "start_annotation", &field, "integer")?;
-            Ok(Some(StartAnnotation::Timeout(Arc::from(field.as_str()))))
+            StartAnnotation::Timeout(Arc::from(field))
         }
-        Some(_) => Err(mlua::Error::runtime(
-            "register_tool: 'start_annotation' must be a string field name or a table",
-        )),
-    }
+    })
 }
 
-fn register_tool_from_lua(lua: &Lua, spec: &Table, pending: PendingTools) -> LuaResult<()> {
-    let name: String = spec
-        .get("name")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'name'"))?;
+fn register_tool_from_lua(lua: &Lua, spec: ToolSpec, pending: PendingTools) -> LuaResult<()> {
+    let ToolSpec {
+        fields,
+        handler,
+        header,
+        restore,
+        start,
+        describe,
+        lifecycle,
+        mutable_path,
+        permission_scopes,
+    } = spec;
+    let name = fields.name;
     if !is_valid_tool_name(&name) {
         return Err(mlua::Error::runtime(format!(
             "register_tool: invalid name '{name}'"
         )));
     }
-    let description: String = spec.get("description").unwrap_or_default();
+    let description = fields.description;
     if description.trim().is_empty() {
         return Err(mlua::Error::runtime(
             "register_tool: description must be non-empty",
         ));
     }
-    let handler: Function = spec
-        .get("handler")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'handler'"))?;
-    let schema_table: LuaValue = spec
-        .get("schema")
-        .map_err(|_| mlua::Error::runtime("register_tool: missing 'schema'"))?;
-    let audiences: Option<Table> = spec_opt(spec, "audiences", "a table of audience names")?;
-
-    let schema_val: Value = lua.from_value(schema_table)?;
+    let LuaJson(schema_val) = fields.schema;
     let param_schema = try_from_json(&schema_val).map_err(mlua::Error::runtime)?;
 
-    if !spec.get::<LuaValue>("permission_scope")?.is_nil() {
-        return Err(mlua::Error::runtime(
-            "register_tool: 'permission_scope' was removed; use permission_scopes = \"<field>\" or permission_scopes = function(input) ... end",
-        ));
-    }
-    let mutable_path = match spec.get::<Option<LuaValue>>("mutable_path")? {
+    let mutable_path = match mutable_path {
         None => None,
-        Some(LuaValue::String(s)) => {
-            let field = s.to_str()?.to_owned();
+        Some(FieldOrCallback::Field(field)) => {
             check_schema_field(&schema_val, "mutable_path", &field, "string")?;
-            Some(MutablePathSpec::Field(Arc::from(field.as_str())))
+            Some(MutablePathSpec::Field(Arc::from(field)))
         }
-        Some(LuaValue::Function(f)) => {
+        Some(FieldOrCallback::Callback(f)) => {
             Some(MutablePathSpec::Callback(lua.create_registry_value(f)?))
         }
-        Some(_) => {
-            return Err(mlua::Error::runtime(
-                "register_tool: 'mutable_path' must be a string field name or a function",
-            ));
-        }
     };
-    let declared_permission = spec.get::<Option<String>>("permission")?;
-    let permission = match declared_permission {
+    let permission = match fields.permission {
         Some(ref key) => Some(Permission::from_key(key).ok_or_else(|| {
             mlua::Error::runtime(format!(
                 "register_tool: unknown permission '{key}' (valid: {})",
@@ -1234,94 +1366,56 @@ fn register_tool_from_lua(lua: &Lua, spec: &Table, pending: PendingTools) -> Lua
         )));
     }
 
-    let permission_scopes = match spec.get::<LuaValue>("permission_scopes")? {
-        LuaValue::Nil => None,
-        LuaValue::String(s) => {
-            let field = s.to_str()?.to_owned();
+    let permission_scopes = match permission_scopes {
+        None => None,
+        Some(FieldOrCallback::Field(field)) => {
             check_schema_field(&schema_val, "permission_scopes", &field, "string")?;
-            Some(PermissionScopeSpec::Field(Arc::from(field.as_str())))
+            Some(PermissionScopeSpec::Field(Arc::from(field)))
         }
-        LuaValue::Function(f) => Some(PermissionScopeSpec::Callback(lua.create_registry_value(f)?)),
-        _ => {
-            return Err(mlua::Error::runtime(
-                "register_tool: 'permission_scopes' must be a string field name or a function",
-            ));
+        Some(FieldOrCallback::Callback(f)) => {
+            Some(PermissionScopeSpec::Callback(lua.create_registry_value(f)?))
         }
     };
 
-    let header_fn: Option<Function> = spec_opt(spec, "header", "a function")?;
-    let restore_fn: Option<Function> = spec_opt(spec, "restore", "a function")?;
-    let start_fn: Option<Function> = spec_opt(spec, "start", "a function")?;
-    let kind: Option<Arc<str>> =
-        spec_opt::<String>(spec, "kind", "a string")?.map(|s| Arc::from(s.as_str()));
-    let audience = parse_audience(audiences, ToolAudience::default())?;
-    let enabled_by_default = match spec.get::<LuaValue>("enabled_by_default")? {
-        LuaValue::Nil => true,
-        LuaValue::Boolean(enabled) => enabled,
-        _ => {
-            return Err(mlua::Error::runtime(
-                "register_tool: 'enabled_by_default' must be a boolean",
-            ));
-        }
-    };
-    let lifecycle_key = spec
-        .get::<Option<Function>>("lifecycle")?
-        .map(|callback| lua.create_registry_value(callback))
-        .transpose()?;
-    if lifecycle_key.is_some() && enabled_by_default {
+    let enabled_by_default = fields.enabled_by_default.unwrap_or(true);
+    if lifecycle.is_some() && enabled_by_default {
         return Err(mlua::Error::runtime(
             "tool lifecycle requires enabled_by_default = false",
         ));
     }
-    let resumable = match spec.get::<LuaValue>("resumable")? {
-        LuaValue::Nil => false,
-        LuaValue::Boolean(value) => value,
-        _ => return Err(mlua::Error::runtime(RESUMABLE_PARSE_ERR)),
+    let start_annotation = fields
+        .start_annotation
+        .map(|spec| start_annotation(spec, &schema_val))
+        .transpose()?;
+    let examples = match fields.examples {
+        None => None,
+        Some(LuaJson(examples @ (Value::Array(_) | Value::Object(_)))) => Some(examples),
+        Some(_) => return Err(mlua::Error::runtime(EXAMPLES_TYPE_ERR)),
     };
-    let timeout = parse_timeout(spec)?;
-    let start_annotation = parse_start_annotation(spec, &schema_val)?;
-    let handler_key: RegistryKey = lua.create_registry_value(handler)?;
-    let header_key = header_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-    let restore_key = restore_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-    let start_key = start_fn.map(|f| lua.create_registry_value(f)).transpose()?;
-
-    let describe_fn: Option<Function> = spec_opt(spec, "describe", "a function")?;
-    let describe_key = describe_fn
-        .map(|f| lua.create_registry_value(f))
-        .transpose()?;
-
-    let examples: Option<Value> =
-        spec_opt::<Table>(spec, "examples", "a table (array of example inputs)")?
-            .map(|t| lua.from_value(LuaValue::Table(t)))
-            .transpose()
-            .map_err(|e| mlua::Error::runtime(format!("register_tool: invalid examples: {e}")))?;
-
-    let name: Arc<str> = Arc::from(name.as_str());
+    let register = |f: Option<Function>| f.map(|f| lua.create_registry_value(f)).transpose();
 
     pending.lock_unpoisoned().push(PendingTool {
-        name,
+        name: Arc::from(name),
         description,
         schema: param_schema,
         enabled_by_default,
-        audience,
-        resumable,
-        kind,
-        handler_key,
-        header_key,
-        restore_key,
-        start_key,
+        audience: fields
+            .audiences
+            .map_or_else(ToolAudience::default, |ToolAudiences(a)| a),
+        resumable: fields.resumable,
+        kind: fields.kind.map(Arc::from),
+        handler_key: lua.create_registry_value(handler)?,
+        header_key: register(header)?,
+        restore_key: register(restore)?,
+        start_key: register(start)?,
         permission_scopes,
         permission,
         mutable_path,
-        timeout,
+        timeout: fields.timeout.0,
         start_annotation,
         examples,
-        describe_key,
-        lifecycle_key,
+        describe_key: register(describe)?,
+        lifecycle_key: register(lifecycle)?,
     });
 
     Ok(())

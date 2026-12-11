@@ -98,8 +98,8 @@ use makima_lua::{
 #[cfg(test)]
 use makima_providers::Model;
 use makima_providers::{
-    ContentBlock, Message, ModelCapabilities, ModelSelection, ProviderRegistry, ThinkingConfig,
-    format_tokens,
+    ContentBlock, Message, ModelCapabilities, ModelId, ModelSelectionPatch, ModelSettingsPatch,
+    ProviderRegistry, ThinkingConfig, format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -162,7 +162,7 @@ impl makima_providers::provider::Provider for DetachedProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a makima_domain::id::SessionRef>,
         _invocation: &'a makima_providers::Invocation,
         _delivery: makima_providers::RequestDelivery,
@@ -431,7 +431,7 @@ pub struct App {
     /// when it starts, so a model changed part-way through applies to the next
     /// turn; this is what lets the status bar say so instead of showing a name
     /// the running turn is not using.
-    pub(crate) run_model: Option<String>,
+    pub(crate) run_model: Option<ModelId>,
     pub(crate) run_context_window: Option<u32>,
     pub(super) zones: ZoneRegistry,
     pub(super) hits: HitRegistry,
@@ -458,8 +458,8 @@ pub struct App {
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
-    pub(crate) available_models: Arc<ArcSwapOption<Vec<String>>>,
-    model_picker_models: Arc<ArcSwapOption<Vec<String>>>,
+    pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     #[cfg(test)]
@@ -547,7 +547,7 @@ impl App {
         agent_config: &AgentConfig,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<String>>>,
+        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -688,7 +688,7 @@ impl App {
         app.model_picker.set_recents(
             makima_storage::model::read_recents(&app.storage)
                 .into_iter()
-                .filter(|spec| model_policy.allows(spec))
+                .filter(|model| model_policy.allows(model))
                 .collect(),
         );
         Ok(PreparedApp {
@@ -703,7 +703,7 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<String>>>,
+        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -802,14 +802,14 @@ impl App {
             .unwrap_or_else(|| Arc::clone(&self.seed_config))
     }
 
-    pub(super) fn focused_model_spec(&self) -> String {
+    pub(super) fn focused_model(&self) -> ModelId {
         self.focused_config()
-            .map(|config| config.model.spec())
+            .map(|config| config.model.id.clone())
             .unwrap_or_else(|| {
                 self.chats[self.active_chat]
                     .model_id
                     .clone()
-                    .unwrap_or_else(|| self.root_config().model.spec())
+                    .unwrap_or_else(|| self.root_config().model.id.clone())
             })
     }
 
@@ -916,7 +916,7 @@ impl App {
             })
     }
 
-    pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelection) {
+    pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelectionPatch) {
         if let (Some(target), Some(path)) = (self.focused_plan_agent(), self.focused_plan_path())
             && let Err(error) =
                 makima_agent::plan_state::set_staged_model(&target, &path, selection.clone())
@@ -1044,10 +1044,10 @@ impl App {
         self.focused_plan_path().is_some() && self.plan_form.is_visible()
     }
 
-    pub(crate) fn record_recent_model(&mut self, spec: &str) {
-        let recents = makima_storage::model::push_recent(&self.storage, spec)
+    pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
+        let recents = makima_storage::model::push_recent(&self.storage, model)
             .into_iter()
-            .filter(|spec| self.model_policy.allows(spec))
+            .filter(|model| self.model_policy.allows(model))
             .collect();
         self.model_picker.set_recents(recents);
     }
@@ -1115,8 +1115,8 @@ impl App {
     fn login_picker_actions(&self, action: LoginPickerAction) -> Vec<Action> {
         match action {
             LoginPickerAction::Consumed | LoginPickerAction::Close => vec![],
-            LoginPickerAction::Authenticated { model_spec } => {
-                vec![Action::ChangeModel(model_spec), Action::RefreshModels]
+            LoginPickerAction::Authenticated { model } => {
+                vec![Action::ChangeModel(model), Action::RefreshModels]
             }
             LoginPickerAction::Configured { slug } => {
                 vec![Action::RefreshProvider { slug }, Action::RefreshModels]
@@ -1620,10 +1620,12 @@ impl App {
             }
             MenuAction::Mode(key) => vec![Action::ChangeMode(key)],
             MenuAction::Thinking(thinking) => {
-                vec![Action::SelectModel(makima_commands::ModelSelection {
-                    spec: None,
-                    thinking: Some(thinking),
-                    fast: None,
+                vec![Action::SelectModel(ModelSelectionPatch {
+                    settings: ModelSettingsPatch {
+                        thinking: Some(thinking),
+                        fast: None,
+                    },
+                    ..ModelSelectionPatch::default()
                 })]
             }
         }
@@ -2082,7 +2084,7 @@ impl App {
 
         // plan_form is non-modal: Passthrough falls through to the rest of dispatch
         if self.plan_form_active() {
-            let model = self.focused_model_spec();
+            let model = self.focused_model();
             let before = self.plan_form.implementation_selection().clone();
             self.plan_form.clear_model_if_current(&model);
             let selection = self.plan_form.implementation_selection().clone();
@@ -2156,8 +2158,8 @@ impl App {
         None
     }
 
-    pub(crate) fn project_model_discovery(&mut self, specs: Vec<String>) {
-        self.model_picker_models.store(Some(Arc::new(specs)));
+    pub(crate) fn project_model_discovery(&mut self, models: Vec<ModelId>) {
+        self.model_picker_models.store(Some(Arc::new(models)));
         self.command_palette.refresh_model_arguments();
         self.pending_dirty |= self.model_picker.refresh();
     }
@@ -2180,7 +2182,7 @@ impl App {
         self.model_picker.open(
             config.model_selection(),
             ModelCapabilities::from(&config.model),
-            &ModelSelection::default(),
+            &ModelSelectionPatch::default(),
         );
         Ok(())
     }
@@ -2207,7 +2209,7 @@ impl App {
             ModelPickerPurpose::PlanImplementation => {
                 self.plan_form.implementation_selection().clone()
             }
-            ModelPickerPurpose::Session => ModelSelection::default(),
+            ModelPickerPurpose::Session => ModelSelectionPatch::default(),
         };
         self.model_picker_target = None;
         self.model_picker_purpose = purpose;
@@ -2245,8 +2247,10 @@ impl App {
                     vec![Action::SelectModel(selection)]
                 }
             }
-            ModelPickerAction::AssignTier(spec, tier) => vec![Action::AssignTier(spec, tier)],
-            ModelPickerAction::UnassignTier(spec, tier) => vec![Action::UnassignTier(spec, tier)],
+            ModelPickerAction::AssignTier(model, tier) => vec![Action::AssignTier(model, tier)],
+            ModelPickerAction::UnassignTier(model, tier) => {
+                vec![Action::UnassignTier(model, tier)]
+            }
             ModelPickerAction::Close => {
                 self.close_model_picker();
                 vec![]
@@ -2983,12 +2987,12 @@ impl App {
         // can stop marking the switch as queued.
         if envelope.subagent.is_none()
             && let AgentEvent::ModelSwitched {
-                spec,
+                model,
                 context_window,
             } = &envelope.event
         {
             self.chats[0].retry_info = None;
-            self.run_model = Some(spec.clone());
+            self.run_model = Some(model.clone());
             self.run_context_window = Some(*context_window);
             return vec![];
         }
@@ -3368,7 +3372,7 @@ impl App {
         let name = name();
         self.chats[0].update_tool_summary(id, &name);
         if let Some(ref model) = subagent.model {
-            self.chats[0].update_tool_model(id, model);
+            self.chats[0].update_tool_model(id, &model.to_string());
         }
         let mut chat = Chat::new(
             name,
@@ -3539,7 +3543,7 @@ impl App {
                             .collect::<Vec<_>>()
                             .into(),
                     ),
-                    HostContextRequest::ModelSpecs
+                    HostContextRequest::Models
                     | HostContextRequest::WorkingDirectory
                     | HostContextRequest::FastModeSupported => {
                         return Err(CommandError::StaleTarget);
@@ -3575,7 +3579,7 @@ impl App {
                 self.open_model_picker(ModelPickerPurpose::Session);
                 vec![Action::RefreshModels]
             }
-            BuiltinOperation::SetModel { spec } => vec![Action::ChangeModel(spec.to_string())],
+            BuiltinOperation::SetModel { model } => vec![Action::ChangeModel(model)],
             BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel(selection)],
             BuiltinOperation::OpenThemePicker => {
                 self.theme_picker.open();
@@ -4218,7 +4222,7 @@ impl App {
     fn handle_plan_form_action(&mut self, action: PlanFormAction) -> Vec<Action> {
         match action {
             PlanFormAction::UseCurrentModel => {
-                self.stage_plan_selection(ModelSelection::default());
+                self.stage_plan_selection(ModelSelectionPatch::default());
                 vec![]
             }
             PlanFormAction::OpenModelPicker => {
@@ -4263,7 +4267,7 @@ impl App {
     pub(crate) fn plan_approval_matches(
         &self,
         target: AgentId,
-        selection: &ModelSelection,
+        selection: &ModelSelectionPatch,
         parallel: bool,
     ) -> bool {
         let key = self.plan_form_key(target);

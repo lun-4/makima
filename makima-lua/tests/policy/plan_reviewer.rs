@@ -36,7 +36,7 @@ makima.agent.spawn = function(ctx, opts)
   return real_spawn(ctx, opts)
 end
 makima.agent.resolve_model = function(ctx, opts)
-  return { spec = "anthropic/claude-sonnet-4-20250514" }
+  return { provider = "anthropic", id = "claude-sonnet-4-20250514" }
 end
 makima.agent.system_prompt = function(ctx, opts)
   return "sys"

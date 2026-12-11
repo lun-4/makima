@@ -27,7 +27,7 @@ use makima_config::{ToolKey, ToolOutputLines, UiConfig};
 use makima_domain::id::MakimaId;
 use makima_lua::WinView;
 use makima_providers::{
-    ContentBlock, ImageSource, Message, ObservationSource, Role, format_tokens,
+    ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
@@ -104,14 +104,14 @@ pub struct Chat {
     pub cost: Option<f64>,
     pub context_size: u32,
     pub(crate) retry_info: Option<RetryInfo>,
-    pub model_id: Option<String>,
+    pub model_id: Option<ModelId>,
     /// Compatibility identity retained for display and persistence.
     pub subagent_id: Option<String>,
     pub agent_id: Option<AgentId>,
     pub(crate) parent_agent_id: Option<AgentId>,
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
-    pub opts: Option<makima_providers::RequestOptions>,
+    pub opts: Option<makima_providers::ModelSettings>,
     pending_turn_usage: Option<String>,
     messages_panel: MessagesPanel,
     finished: bool,
@@ -1312,7 +1312,7 @@ mod tests {
                     ..Default::default()
                 },
                 usage: Default::default(),
-                model: String::new(),
+                model: crate::components::test_model().id,
                 cost: None,
                 context_size: None,
                 context_window: 0,

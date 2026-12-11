@@ -15,7 +15,7 @@ use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_entries};
 
 use crate::AppSession;
-use makima_providers::RequestOptions;
+use makima_providers::ModelSettings;
 
 use super::App;
 
@@ -277,15 +277,15 @@ impl App {
                 .map_or(0, |(_, result)| result.outcome.context_size);
             if let Some(config) = scope.and_then(|scope| scope.config.as_ref()) {
                 chat.model_id = Some(config.model.clone());
-                chat.opts = Some(RequestOptions {
+                chat.opts = Some(ModelSettings {
                     thinking: config.thinking.map(Into::into).unwrap_or_default(),
                     fast: config.fast,
                 });
             } else if let Some(spec) = &record.spec {
-                chat.model_id = spec.model.spec.as_ref().map(ToString::to_string);
-                chat.opts = spec.model.thinking.map(|thinking| RequestOptions {
+                chat.model_id = spec.model.model_id();
+                chat.opts = spec.model.settings.thinking.map(|thinking| ModelSettings {
                     thinking,
-                    fast: spec.model.fast.unwrap_or_default(),
+                    fast: spec.model.settings.fast.unwrap_or_default(),
                 });
             }
             self.chats.push(chat);
@@ -382,7 +382,7 @@ impl App {
         let ended_id = self.state.projection.id;
         let config = self.root_config();
         let session = AppSession::new(
-            &config.model.spec(),
+            config.model.id.clone(),
             &config.context.cwd().to_string_lossy(),
         );
         vec![Action::ReplaceSession(Box::new(
@@ -458,10 +458,10 @@ mod tests {
     use makima_agent::permissions::PermissionSnapshot;
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
-    use makima_providers::{
-        ContentBlock, Effort, Message, ModelSelection, RequestOptions, Role, ThinkingConfig,
-    };
+    use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
     use std::sync::Arc;
+
+    use crate::model_id;
 
     use makima_storage::session_state::{
         StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentSpec, StoredModeCeiling,
@@ -575,7 +575,7 @@ mod tests {
     fn stored_config() -> StoredAgentConfig {
         StoredAgentConfig {
             cwd: "/tmp".into(),
-            model: CONFIG_MODEL.into(),
+            model: model_id(CONFIG_MODEL),
             thinking: Some(ThinkingConfig::Effort(Effort::High).into()),
             fast: true,
             workflow: true,
@@ -646,10 +646,7 @@ mod tests {
         record.depth = 1;
         record.transcript_key = TRANSCRIPT.into();
         record.spec = Some(StoredAgentSpec {
-            model: ModelSelection {
-                spec: Some(SPAWN_MODEL.into()),
-                ..Default::default()
-            },
+            model: model_id(SPAWN_MODEL).into(),
             system: String::new(),
             replace_system: false,
             tools: Vec::new(),
@@ -685,10 +682,10 @@ mod tests {
         app.restore_display();
         let chat = &app.chats[1];
         assert_eq!(chat.agent_id, Some(child));
-        assert_eq!(chat.model_id.as_deref(), Some(CONFIG_MODEL));
+        assert_eq!(chat.model_id, Some(model_id(CONFIG_MODEL)));
         assert_eq!(
             chat.opts,
-            Some(RequestOptions {
+            Some(ModelSettings {
                 thinking: if default_thinking {
                     ThinkingConfig::Off
                 } else {
@@ -701,7 +698,7 @@ mod tests {
 
     #[test]
     fn content_check_ignores_blank_root_but_keeps_folded_mode_and_children() {
-        let mut session = crate::AppSession::new(CONFIG_MODEL, "/tmp");
+        let mut session = crate::AppSession::new(model_id(CONFIG_MODEL), "/tmp");
         session.meta.mode = None;
         assert!(!session_has_content(
             &SessionJournal::from_session(&session).unwrap().projection()

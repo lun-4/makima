@@ -6,26 +6,62 @@ use std::{
 
 use futures::future::BoxFuture;
 use futures_lite::future::race;
-use makima_agent::CompactionOutcome;
 use makima_agent::manager::{ManagerError, RetainedTurn};
+use makima_agent::{CompactionOutcome, CompactionStatus};
 use makima_agent::{
     CurrentManagedTurn, PromptWaitError, TurnCancellationReason, TurnId, TurnTicket,
 };
 use makima_lua_macro::{lua_class, lua_fn};
 use makima_storage::session_state::StoredOffloadRef;
-use mlua::{Lua, Table, UserDataRef};
+use mlua::{Lua, UserDataRef, Value as LuaValue};
+use serde::{Deserialize, Serialize};
 use smol::Timer;
 
 use super::authority::{authorize, observe};
-use super::projection::result_table;
+use super::projection::TurnResultView;
 use super::{LuaAgent, LuaAgentCompaction, LuaAgentTurn, compaction_guard};
 use crate::agent_errors::AgentApiError;
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::{from_lua, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration;
 use crate::runtime::CANCELLED_MSG;
 
 const UNSETTLED_TURN_RESULT: &str = "turn has no settled result";
+
+/// `AgentTurn:wait` and `AgentCompaction:wait` options.
+#[derive(Deserialize)]
+struct WaitOpts {
+    timeout: Option<u64>,
+}
+
+fn wait_timeout(opts: Option<LuaValue>) -> mlua::Result<Option<Duration>> {
+    Ok(opts
+        .map(from_lua::<WaitOpts>)
+        .transpose()?
+        .and_then(|opts| opts.timeout)
+        .map(Duration::from_secs))
+}
+
+/// How a compaction settled: `{ status, context_size?, error? }`.
+#[derive(Serialize)]
+struct CompactionResult {
+    status: CompactionStatus,
+    context_size: Option<u32>,
+    error: Option<String>,
+}
+
+into_lua_serde!(CompactionResult);
+
+impl From<&CompactionOutcome> for CompactionResult {
+    fn from(outcome: &CompactionOutcome) -> Self {
+        Self {
+            status: outcome.status(),
+            context_size: outcome.context_size(),
+            error: outcome.error().map(str::to_owned),
+        }
+    }
+}
 
 pub(super) fn observe_turn(
     lua: &Lua,
@@ -92,9 +128,9 @@ fn turn_agent_id(_lua: &Lua, this: &LuaAgentTurn) -> mlua::Result<Pair<String>> 
     Ok((Some(this.agent.identity()), None))
 }
 
-fn turn_result(lua: &Lua, ticket: &TurnTicket) -> mlua::Result<Pair<Table>> {
+fn turn_result(ticket: &TurnTicket) -> mlua::Result<Pair<TurnResultView>> {
     let result = try_pair!(ticket.peek_result().ok_or(UNSETTLED_TURN_RESULT));
-    Ok((Some(result_table(lua, &result)?), None))
+    Ok((Some(TurnResultView::from(&result)), None))
 }
 
 /// Read a retained result without waiting or consuming it.
@@ -105,11 +141,11 @@ fn ticket_result(
     lua: &Lua,
     this: &LuaAgentTurn,
     ctx: UserDataRef<LuaCtx>,
-) -> mlua::Result<Pair<Table>> {
+) -> mlua::Result<Pair<TurnResultView>> {
     compaction_guard(&ctx, None)?;
     try_pair!(observe(lua, &ctx, &this.agent));
     match try_pair!(this.current_ticket(lua)) {
-        Some(ticket) if ticket.peek().is_some() => turn_result(lua, &ticket),
+        Some(ticket) if ticket.peek().is_some() => turn_result(&ticket),
         _ => Ok((None, None)),
     }
 }
@@ -136,8 +172,8 @@ async fn ticket_wait(
     lua: Lua,
     this: UserDataRef<LuaAgentTurn>,
     ctx: UserDataRef<LuaCtx>,
-    opts: Option<Table>,
-) -> mlua::Result<Pair<Table>> {
+    opts: Option<LuaValue>,
+) -> mlua::Result<Pair<TurnResultView>> {
     wait_for_ticket(lua, this, ctx, opts).await
 }
 
@@ -145,8 +181,8 @@ fn wait_for_ticket(
     lua: Lua,
     this: UserDataRef<LuaAgentTurn>,
     ctx: UserDataRef<LuaCtx>,
-    opts: Option<Table>,
-) -> BoxFuture<'static, mlua::Result<Pair<Table>>> {
+    opts: Option<LuaValue>,
+) -> BoxFuture<'static, mlua::Result<Pair<TurnResultView>>> {
     Box::pin(wait_for_ticket_inner(lua, this, ctx, opts))
 }
 
@@ -154,8 +190,8 @@ async fn wait_for_ticket_inner(
     lua: Lua,
     this: UserDataRef<LuaAgentTurn>,
     ctx: UserDataRef<LuaCtx>,
-    opts: Option<Table>,
-) -> mlua::Result<Pair<Table>> {
+    opts: Option<LuaValue>,
+) -> mlua::Result<Pair<TurnResultView>> {
     compaction_guard(&ctx, None)?;
     let result = wait_for_ticket_unguarded(lua, this, &ctx, opts).await;
     compaction_guard(&ctx, None)?;
@@ -166,22 +202,18 @@ async fn wait_for_ticket_unguarded(
     lua: Lua,
     this: UserDataRef<LuaAgentTurn>,
     ctx: &LuaCtx,
-    opts: Option<Table>,
-) -> mlua::Result<Pair<Table>> {
+    opts: Option<LuaValue>,
+) -> mlua::Result<Pair<TurnResultView>> {
     let active = try_pair!(observe(&lua, ctx, &this.agent));
     let agent = this.agent.clone();
     let turn_id = this.turn.turn_id();
-    let timeout = opts
-        .map(|opts| opts.get::<Option<u64>>("timeout"))
-        .transpose()?
-        .flatten()
-        .map(Duration::from_secs);
+    let timeout = wait_timeout(opts)?;
     let ticket = try_pair!(this.current_ticket(&lua));
     if let Some(ticket) = &ticket
         && ticket.peek().is_some()
     {
         withdraw_delivery(active.as_ref(), turn_id);
-        return turn_result(&lua, ticket);
+        return turn_result(ticket);
     }
     if timeout == Some(Duration::ZERO) {
         return Ok((None, None));
@@ -233,7 +265,7 @@ async fn wait_for_ticket_unguarded(
     }
     try_pair!(ctx.validate_origin(&lua));
     withdraw_delivery(active.as_ref(), turn_id);
-    turn_result(&lua, &ticket)
+    turn_result(&ticket)
 }
 
 async fn with_timeout<T>(
@@ -270,22 +302,14 @@ fn ticket_cancel(
     Ok((Some(true), None))
 }
 
-fn compaction_result(lua: &Lua, outcome: &CompactionOutcome) -> mlua::Result<Table> {
-    let table = lua.create_table()?;
-    table.set("status", outcome.status().as_str())?;
-    table.set("context_size", outcome.context_size())?;
-    table.set("error", outcome.error())?;
-    Ok(table)
-}
-
 /// Read how the compaction settled without waiting.
 /// @return (table?, string?) `{ status, context_size?, error? }`, or nil without an error while it has not settled.
 #[lua_fn(name = "result")]
-fn compaction_peek(lua: &Lua, this: &LuaAgentCompaction) -> mlua::Result<Pair<Table>> {
-    match this.handle.peek() {
-        Some(outcome) => Ok((Some(compaction_result(lua, &outcome)?), None)),
-        None => Ok((None, None)),
-    }
+fn compaction_peek(_lua: &Lua, this: &LuaAgentCompaction) -> mlua::Result<Pair<CompactionResult>> {
+    Ok((
+        this.handle.peek().as_ref().map(CompactionResult::from),
+        None,
+    ))
 }
 
 /// Wait until the compaction settles. Timeout stops waiting, not the
@@ -298,15 +322,11 @@ async fn compaction_wait(
     lua: Lua,
     this: UserDataRef<LuaAgentCompaction>,
     ctx: UserDataRef<LuaCtx>,
-    opts: Option<Table>,
-) -> mlua::Result<Pair<Table>> {
+    opts: Option<LuaValue>,
+) -> mlua::Result<Pair<CompactionResult>> {
     compaction_guard(&ctx, None)?;
     let active = try_pair!(observe(&lua, &ctx, &this.agent));
-    let timeout = opts
-        .map(|opts| opts.get::<Option<u64>>("timeout"))
-        .transpose()?
-        .flatten()
-        .map(Duration::from_secs);
+    let timeout = wait_timeout(opts)?;
     let handle = this.handle.clone();
     let agent_id = this.agent.id;
     drop(this);
@@ -350,7 +370,7 @@ async fn compaction_wait(
     compaction_guard(&ctx, None)?;
     let outcome = try_pair!(try_pair!(waited.ok_or(CANCELLED_MSG)));
     try_pair!(ctx.validate_origin(&lua));
-    Ok((Some(compaction_result(&lua, &outcome)?), None))
+    Ok((Some(CompactionResult::from(&outcome)), None))
 }
 
 lua_class! {

@@ -1,3 +1,4 @@
+use makima_providers::ModelId;
 use thiserror::Error;
 
 use crate::{ActorError, AgentId, TurnId};
@@ -35,7 +36,7 @@ pub enum ReactivationError {
     #[error("provider_unavailable: {provider}: {reason}")]
     ProviderUnavailable { provider: String, reason: String },
     #[error("model_unavailable: {model}: {reason}")]
-    ModelUnavailable { model: String, reason: String },
+    ModelUnavailable { model: ModelId, reason: String },
     #[error("tool_unavailable: {tool}")]
     ToolUnavailable { tool: String },
     #[error("mcp_unavailable: {server}")]

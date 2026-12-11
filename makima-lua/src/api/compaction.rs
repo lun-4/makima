@@ -9,9 +9,13 @@ use makima_agent::agent::compaction::{
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{Function, Lua, Result as LuaResult};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::fmt;
 
 use crate::api::registry::PluginRegistry;
+use crate::api::util::lua_serde::from_lua_serde;
 use crate::bundle::Bundle;
 use crate::runtime::{Request, loading_plugin_is, require_plugin_load};
 
@@ -21,8 +25,6 @@ pub const UNKNOWN_STRATEGY_ERROR: &str = "unknown compaction strategy";
 const BLANK_STRATEGY_ERROR: &str = "compaction strategy name must not be blank";
 pub const RESERVE_ERROR: &str =
     "compaction strategy reserve must be a whole number of tokens from 0 to 4294967295";
-pub const REGISTER_OPTIONS_ERROR: &str = "makima.compaction.register accepts only the option";
-const RESERVE_OPTION: &str = "reserve";
 const RESERVED_STRATEGIES: [&str; 3] = ["summary", "instruct", "auto"];
 const INDEX_METAMETHOD: &str = "__index";
 /// What an agent whose strategy is gone compacts with.
@@ -371,9 +373,11 @@ fn register(
     #[ctx] plugin: Arc<str>,
     name: String,
     run: Function,
-    opts: Option<Table>,
+    opts: Option<RegisterOpts>,
 ) -> LuaResult<()> {
-    let reserve = opts.map_or(Ok(0), parse_reserve)?;
+    let reserve = opts
+        .and_then(|opts| opts.reserve)
+        .map_or(0, |Reserve(tokens)| tokens);
     require_plugin_load(lua, &plugin, "makima.compaction.register")?;
     if name.trim().is_empty() {
         return Err(mlua::Error::runtime(BLANK_STRATEGY_ERROR));
@@ -407,26 +411,46 @@ fn register(
     Ok(())
 }
 
-fn parse_reserve(opts: Table) -> LuaResult<u32> {
-    for pair in opts.pairs::<LuaValue, LuaValue>() {
-        let (key, _) = pair?;
-        if key.as_string().is_none_or(|key| key != RESERVE_OPTION) {
-            return Err(mlua::Error::runtime(format!(
-                "{REGISTER_OPTIONS_ERROR} {RESERVE_OPTION:?}"
-            )));
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterOpts {
+    reserve: Option<Reserve>,
+}
+
+from_lua_serde!(RegisterOpts);
+
+/// A whole number of tokens that fits a `u32`.
+struct Reserve(u32);
+
+impl<'de> Deserialize<'de> for Reserve {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ReserveVisitor).map(Self)
     }
-    match opts.raw_get::<LuaValue>(RESERVE_OPTION)? {
-        LuaValue::Nil => Ok(0),
-        LuaValue::Integer(tokens) => {
-            u32::try_from(tokens).map_err(|_| mlua::Error::runtime(RESERVE_ERROR))
-        }
-        LuaValue::Number(tokens)
-            if tokens.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&tokens) =>
-        {
+}
+
+struct ReserveVisitor;
+
+impl Visitor<'_> for ReserveVisitor {
+    type Value = u32;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(RESERVE_ERROR)
+    }
+
+    fn visit_i64<E: de::Error>(self, tokens: i64) -> Result<u32, E> {
+        u32::try_from(tokens).map_err(|_| E::custom(RESERVE_ERROR))
+    }
+
+    fn visit_u64<E: de::Error>(self, tokens: u64) -> Result<u32, E> {
+        u32::try_from(tokens).map_err(|_| E::custom(RESERVE_ERROR))
+    }
+
+    fn visit_f64<E: de::Error>(self, tokens: f64) -> Result<u32, E> {
+        if tokens.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&tokens) {
             Ok(tokens as u32)
+        } else {
+            Err(E::custom(RESERVE_ERROR))
         }
-        _ => Err(mlua::Error::runtime(RESERVE_ERROR)),
     }
 }
 
@@ -468,9 +492,12 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use mlua::{FromLua, Value as LuaValue};
     use test_case::test_case;
 
     use super::*;
+
+    const UNKNOWN_OPTION_ERROR: &str = "unknown field `reserved`, expected `reserve`";
 
     #[test_case("{}",                     Ok(0)         ; "absent_reserve_is_zero")]
     #[test_case("{ reserve = 16384 }",    Ok(16_384)    ; "whole_tokens")]
@@ -479,11 +506,13 @@ mod tests {
     #[test_case("{ reserve = 1.5 }",      Err(RESERVE_ERROR) ; "fraction_rejected")]
     #[test_case("{ reserve = 4294967296 }", Err(RESERVE_ERROR) ; "too_large_rejected")]
     #[test_case("{ reserve = '1' }",      Err(RESERVE_ERROR) ; "string_rejected")]
-    #[test_case("{ reserved = 1 }",       Err(REGISTER_OPTIONS_ERROR) ; "unknown_option_rejected")]
+    #[test_case("{ reserved = 1 }",       Err(UNKNOWN_OPTION_ERROR) ; "unknown_option_rejected")]
     fn reserve_option(source: &str, expected: Result<u32, &str>) {
         let lua = Lua::new();
-        let opts: Table = lua.load(format!("return {source}")).eval().unwrap();
-        match (parse_reserve(opts), expected) {
+        let opts: LuaValue = lua.load(format!("return {source}")).eval().unwrap();
+        let reserve = RegisterOpts::from_lua(opts, &lua)
+            .map(|opts| opts.reserve.map_or(0, |Reserve(tokens)| tokens));
+        match (reserve, expected) {
             (Ok(reserve), Ok(expected)) => assert_eq!(reserve, expected),
             (Err(error), Err(expected)) => assert!(error.to_string().contains(expected), "{error}"),
             (actual, expected) => panic!("{actual:?} != {expected:?}"),

@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use makima_agent::CompactionOutcome;
 use makima_agent::actor::{ActorHistory, AgentContextSnapshot};
-use makima_agent::config_change::unresolved_model;
 use makima_agent::manager::AgentResidency;
 use makima_agent::permissions::{
     DEFAULT_DENY_GUIDANCE, PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager,
@@ -45,8 +44,8 @@ use makima_lua::test_support::bounded;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, StreamResponse,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelId, ModelSettings, ProviderEvent,
+    RequestDelivery, StreamResponse,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
@@ -274,10 +273,8 @@ const TASK_OUTPUT_TOKENS: u64 = 9;
 
 fn task_retire_host(state_dir: &Path) -> support::RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session = support::TestSession::new(
-        &support::default_model().spec(),
-        state_dir.to_str().unwrap(),
-    );
+    let mut session =
+        support::TestSession::new(support::default_model().id, state_dir.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     for (name, source) in [
@@ -370,7 +367,7 @@ impl Provider for TaskRestartProvider {
         system: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _: RequestDelivery,
@@ -410,10 +407,8 @@ impl Provider for TaskRestartProvider {
 
 fn task_restart_host(state_dir: &Path) -> support::RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session = support::TestSession::new(
-        &support::default_model().spec(),
-        state_dir.to_str().unwrap(),
-    );
+    let mut session =
+        support::TestSession::new(support::default_model().id, state_dir.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     for (name, source) in [("task", TASK_SRC), ("task_restart", TASK_RESTART_SOURCE)] {
@@ -1850,8 +1845,8 @@ fn session_for(host: &PluginHost) -> SessionCoordinatorHandle {
         session_id: id,
         catalog: host.event_handle().session_option_catalog(),
         definitions: builtin_option_definitions(
-            "test/model",
-            [Arc::from("test/model")],
+            &ModelId::new("test", "model"),
+            [ModelId::new("test", "model")],
             false,
             false,
             false,
@@ -2185,15 +2180,10 @@ fn exec_bash_real(
     session
         .bind_actor(
             root.clone(),
-            Arc::new(move |spec| {
-                let model = Model::from_spec(&spec);
+            Arc::new(move |id| {
+                let model = Model::from_id(id);
                 let provider = Arc::clone(&prepared_provider);
-                Box::pin(async move {
-                    Ok(PreparedProvider {
-                        model: model.map_err(unresolved_model)?,
-                        provider,
-                    })
-                })
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
             }),
             Arc::new(|_| {}),
         )

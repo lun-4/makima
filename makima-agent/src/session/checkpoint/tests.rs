@@ -6,6 +6,7 @@ use crate::{
     session::options::SessionOptions,
     session::writer::StoredSession,
 };
+use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_storage::{
     checkpoint::CheckpointAck, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
@@ -14,13 +15,12 @@ use makima_storage::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     fs::read,
     io,
     sync::{Arc, Mutex},
 };
 
-const MODEL: &str = "checkpoint-test";
+const MODEL: &str = "checkpoint/test";
 const CWD: &str = "/checkpoint-test";
 const SLOT: &str = "test:checkpoint";
 
@@ -35,7 +35,7 @@ fn request(session_id: MakimaId) -> CheckpointRequest<SessionCheckpoint> {
             kind: SessionCheckpointKind::Options,
             history_revision: None,
             history: None,
-            options: SessionOptions::new(Vec::new(), &BTreeMap::new())
+            options: SessionOptions::new(Vec::new(), &Default::default())
                 .unwrap()
                 .snapshot(),
             config: None,
@@ -49,7 +49,7 @@ fn request(session_id: MakimaId) -> CheckpointRequest<SessionCheckpoint> {
 fn guarded_receipt_persists_only_installed_journal_changes(publish: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(MODEL, CWD);
+        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();
@@ -113,7 +113,7 @@ fn guarded_receipt_persists_only_installed_journal_changes(publish: bool) {
 fn checkpoint_ignores_retired_journal_pending_changes() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(MODEL, CWD);
+        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let retired = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&retired)).await.unwrap();
@@ -147,7 +147,7 @@ fn checkpoint_ignores_retired_journal_pending_changes() {
 fn checkpoint_waits_for_pending_journal_records_before_acknowledgment(guarded: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(MODEL, CWD);
+        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();
@@ -224,7 +224,7 @@ impl crate::session::writer::SessionIo for GatedSync {
 #[test]
 fn prepared_publication_waits_for_fsync_before_success() {
     smol::block_on(async {
-        let session = StoredSession::new(MODEL, CWD);
+        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let (entered, syncing) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
         let writer = SessionWriter::with_io(
@@ -285,7 +285,7 @@ impl crate::session::writer::SessionIo for FailingIo {
 #[test]
 fn checkpoint_receipt_reports_writer_failure() {
     smol::block_on(async {
-        let session = StoredSession::new(MODEL, CWD);
+        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
         let writer = SessionWriter::with_io(session.id, FailingIo, 0);
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         journal.bind_writer(writer.clone()).unwrap();

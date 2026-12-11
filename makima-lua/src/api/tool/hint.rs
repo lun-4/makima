@@ -1,51 +1,98 @@
 use super::MAX_HINT_CONTENT_SIZE;
+use crate::api::util::lua_serde::{OneOrMany, from_lua_data, table_expected};
 use crate::runtime::{HintContent, PromptHintRegistration};
-use makima_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
+use makima_agent::prompt::{PromptId, Slot, SlotKind};
 use makima_domain::LockExt;
 use makima_lua_macro::lua_fn;
-use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use serde::Deserialize;
 use std::sync::Arc;
 
-pub(super) fn parse_slot(spec: &Table) -> LuaResult<Slot> {
-    spec.get::<String>("slot")
-        .map_err(|_| mlua::Error::runtime("'slot' is required"))?
-        .parse()
-        .map_err(|_| {
-            mlua::Error::runtime(format!("unknown 'slot'. Valid: {}", Slot::valid_names()))
-        })
+const SPEC_TYPE: &str = "prompt hint spec";
+const CONTENT_KEY: &str = "content";
+const CONTENT_REQUIRED: &str = "'content' is required";
+const CONTENT_EMPTY: &str = "'content' must not be empty";
+const CONTENT_TYPE: &str = "'content' must be a string or function";
+const PROMPT_EMPTY: &str = "'prompt' table is empty or has no sequence entries; expected a list like {\"system\", \"general\"}";
+const NAME_INVALID: &str = "'name' must be non-empty and must not start with '#'";
+const ORDINAL_PREFIX: char = '#';
+
+/// The data fields of a prompt hint spec; `content` may be a function, so
+/// [`PromptHintSpec`] reads it by hand.
+#[derive(Deserialize)]
+struct PromptHintFields {
+    slot: Slot,
+    name: Option<String>,
+    prompt: Option<OneOrMany<PromptId>>,
 }
 
-pub(super) fn parse_prompt_field(spec: &Table) -> LuaResult<Option<Vec<PromptId>>> {
-    let parse_one = |s: &str| -> mlua::Result<PromptId> {
-        s.parse().map_err(|_| {
-            mlua::Error::runtime(format!(
-                "unknown 'prompt'. Valid: {}",
-                PromptId::valid_names()
-            ))
+enum SpecContent {
+    Static(String),
+    Callback(Function),
+}
+
+pub(super) struct PromptHintSpec {
+    slot: Slot,
+    name: Option<Arc<str>>,
+    prompts: Option<Vec<PromptId>>,
+    content: SpecContent,
+}
+
+impl FromLua for PromptHintSpec {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(spec) = &value else {
+            return Err(table_expected(&value, SPEC_TYPE));
+        };
+        let content = match spec.get::<LuaValue>(CONTENT_KEY)? {
+            LuaValue::Nil => return Err(mlua::Error::runtime(CONTENT_REQUIRED)),
+            LuaValue::String(text) => {
+                let text = text.to_string_lossy();
+                if text.is_empty() {
+                    return Err(mlua::Error::runtime(CONTENT_EMPTY));
+                }
+                if text.len() > MAX_HINT_CONTENT_SIZE {
+                    return Err(mlua::Error::runtime(format!(
+                        "content exceeds the {MAX_HINT_CONTENT_SIZE} byte limit"
+                    )));
+                }
+                SpecContent::Static(text)
+            }
+            LuaValue::Function(callback) => SpecContent::Callback(callback),
+            _ => return Err(mlua::Error::runtime(CONTENT_TYPE)),
+        };
+        let fields: PromptHintFields = from_lua_data(value)?;
+        let name = match fields.name {
+            Some(name) if name.is_empty() || name.starts_with(ORDINAL_PREFIX) => {
+                return Err(mlua::Error::runtime(NAME_INVALID));
+            }
+            name => name.map(Arc::from),
+        };
+        let prompts = match fields.prompt {
+            Some(OneOrMany(prompts)) if prompts.is_empty() => {
+                return Err(mlua::Error::runtime(PROMPT_EMPTY));
+            }
+            prompts => prompts.map(|OneOrMany(prompts)| prompts),
+        };
+        validate_slot_prompt_compatibility(fields.slot, &prompts)?;
+        Ok(Self {
+            slot: fields.slot,
+            name,
+            prompts,
+            content,
         })
-    };
-    match spec.get::<LuaValue>("prompt") {
-        Ok(LuaValue::String(s)) => Ok(Some(vec![parse_one(&s.to_str()?)?])),
-        Ok(LuaValue::Table(t)) => {
-            let mut ids = Vec::new();
-            for pair in t.sequence_values::<mlua::String>() {
-                ids.push(parse_one(&pair?.to_str()?)?);
-            }
-            if ids.is_empty() {
-                return Err(mlua::Error::runtime(
-                    "'prompt' table is empty or has no sequence entries; expected a list like {\"system\", \"general\"}",
-                ));
-            }
-            Ok(Some(ids))
-        }
-        Ok(LuaValue::Nil) | Err(_) => Ok(None),
-        Ok(_) => Err(mlua::Error::runtime(
-            "'prompt' must be a string or list of strings",
-        )),
     }
 }
 
-pub(super) fn validate_slot_prompt_compatibility(
+impl SpecContent {
+    fn register(self, lua: &Lua) -> LuaResult<HintContent> {
+        Ok(match self {
+            Self::Static(text) => HintContent::Static(text),
+            Self::Callback(callback) => HintContent::Callback(lua.create_registry_value(callback)?),
+        })
+    }
+}
+
+fn validate_slot_prompt_compatibility(
     slot: Slot,
     prompts: &Option<Vec<PromptId>>,
 ) -> LuaResult<()> {
@@ -60,33 +107,6 @@ pub(super) fn validate_slot_prompt_compatibility(
         }
     }
     Ok(())
-}
-
-pub(super) fn parse_hint_content(lua: &Lua, spec: &Table) -> LuaResult<HintContent> {
-    let has_content = spec.contains_key("content")?;
-    if !has_content {
-        return Err(mlua::Error::runtime("'content' is required"));
-    }
-
-    match spec.get("content")? {
-        LuaValue::String(s) => {
-            let text = s.to_string_lossy();
-            if text.is_empty() {
-                return Err(mlua::Error::runtime("'content' must not be empty"));
-            }
-            if text.len() > MAX_HINT_CONTENT_SIZE {
-                return Err(mlua::Error::runtime(format!(
-                    "content exceeds the {} byte limit",
-                    MAX_HINT_CONTENT_SIZE
-                )));
-            }
-            Ok(HintContent::Static(text))
-        }
-        LuaValue::Function(f) => Ok(HintContent::Callback(lua.create_registry_value(f)?)),
-        _ => Err(mlua::Error::runtime(
-            "'content' must be a string or function",
-        )),
-    }
 }
 
 /// Add a piece of text to an aggregate prompt slot. Multiple plugins can each
@@ -114,10 +134,10 @@ pub(super) fn register_prompt_hint(
     lua: &Lua,
     #[ctx] pending: crate::runtime::PendingPromptHintCallbacks,
     #[ctx] plugin: Arc<str>,
-    spec: Table,
+    spec: PromptHintSpec,
 ) -> LuaResult<()> {
     crate::runtime::require_plugin_load(lua, &plugin, "register_prompt_hint")?;
-    let slot = parse_slot(&spec)?;
+    let slot = spec.slot;
     if slot.kind() == SlotKind::Singleton {
         return Err(mlua::Error::runtime(format!(
             "register_prompt_hint is for aggregate slots ({}); \
@@ -126,48 +146,30 @@ pub(super) fn register_prompt_hint(
             Slot::names_for_kind(SlotKind::Singleton),
         )));
     }
-    let prompts = parse_prompt_field(&spec)?;
-    validate_slot_prompt_compatibility(slot, &prompts)?;
-
-    let name = match spec.get::<LuaValue>("name")? {
-        LuaValue::Nil => None,
-        LuaValue::String(name) => {
-            let name = name.to_str()?;
-            if name.is_empty() || name.starts_with('#') {
-                return Err(mlua::Error::runtime(
-                    "'name' must be non-empty and must not start with '#'",
-                ));
-            }
-            Some(Arc::<str>::from(&*name))
-        }
-        _ => return Err(mlua::Error::runtime("'name' must be a UTF-8 string")),
-    };
-    let content = parse_hint_content(lua, &spec)?;
     let mut pending = pending.lock_unpoisoned();
     let registrations = pending.entry(plugin).or_default();
-    let name = name.unwrap_or_else(|| {
+    let name = spec.name.unwrap_or_else(|| {
         let ordinal = registrations
             .iter()
-            .filter(|registration| registration.slot == slot && registration.name.starts_with('#'))
+            .filter(|registration| {
+                registration.slot == slot && registration.name.starts_with(ORDINAL_PREFIX)
+            })
             .count();
-        format!("#{ordinal}").into()
+        format!("{ORDINAL_PREFIX}{ordinal}").into()
     });
     if registrations
         .iter()
         .any(|r| r.slot == slot && r.name == name)
     {
-        if let HintContent::Callback(key) = content {
-            lua.remove_registry_value(key)?;
-        }
         return Err(mlua::Error::runtime(format!(
             "duplicate prompt hint name '{name}' in slot '{slot}'"
         )));
     }
     registrations.push(PromptHintRegistration {
-        prompts,
+        prompts: spec.prompts,
         slot,
         name,
-        content,
+        content: spec.content.register(lua)?,
     });
     Ok(())
 }
@@ -196,10 +198,10 @@ pub(super) fn set_prompt(
     lua: &Lua,
     #[ctx] pending: crate::runtime::PendingPromptHintCallbacks,
     #[ctx] plugin: Arc<str>,
-    spec: Table,
+    spec: PromptHintSpec,
 ) -> LuaResult<()> {
     crate::runtime::require_plugin_load(lua, &plugin, "set_prompt")?;
-    let slot: Slot = parse_slot(&spec)?;
+    let slot = spec.slot;
     if slot.kind() == SlotKind::Aggregate {
         return Err(mlua::Error::runtime(format!(
             "set_prompt is for singleton slots ({}); \
@@ -208,14 +210,11 @@ pub(super) fn set_prompt(
             Slot::names_for_kind(SlotKind::Aggregate),
         )));
     }
-    let prompts = parse_prompt_field(&spec)?;
-    validate_slot_prompt_compatibility(slot, &prompts)?;
-    let content = parse_hint_content(lua, &spec)?;
     let reg = PromptHintRegistration {
-        prompts,
+        prompts: spec.prompts,
         slot,
         name: "default".into(),
-        content,
+        content: spec.content.register(lua)?,
     };
     let mut pending = pending.lock_unpoisoned();
     let registrations = pending.entry(plugin).or_default();

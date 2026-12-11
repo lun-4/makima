@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, Result as LuaResult, Value};
+use serde::Serialize;
 
-use crate::api::autocmd;
+use crate::api::autocmd::{self, EventData};
 use crate::api::registry::PluginRegistry;
 
 /// Autocmd event fired on every store change. `data` carries `registry` and,
@@ -81,14 +82,16 @@ impl PluginRegistry for Store {
     }
 }
 
+#[derive(Serialize)]
+struct StoreChanged<'a> {
+    registry: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+}
+
 pub(crate) fn dispatch_changed(lua: &Lua, registry: &str, key: Option<&str>) {
-    let data = lua.create_table().and_then(|data| {
-        data.set("registry", registry)?;
-        data.set("key", key)?;
-        Ok(data)
-    });
-    match data {
-        Ok(data) => autocmd::dispatch(lua, STORE_CHANGED, None, Value::Table(data), None),
+    match serde_json::to_value(StoreChanged { registry, key }) {
+        Ok(data) => autocmd::dispatch(lua, STORE_CHANGED, None, EventData::Host(&data), None),
         Err(error) => tracing::warn!(registry, %error, "failed to build StoreChanged data"),
     }
 }
@@ -186,21 +189,21 @@ fn collect(
     #[ctx] pending: PendingStore,
     #[ctx] plugin: Arc<str>,
     registry: String,
-) -> LuaResult<Table> {
-    let result = lua.create_table()?;
+) -> LuaResult<HashMap<String, Value>> {
+    let mut result = HashMap::new();
     let loading = crate::runtime::loading_plugin_is(lua, &plugin);
     if let Some(store) = lua.app_data_ref::<Store>()
         && let Some(entries) = store.entries.get(&registry)
     {
         for (key, entry) in entries {
             if !loading || entry.owner != plugin {
-                result.set(key.as_str(), entry.value.clone())?;
+                result.insert(key.clone(), entry.value.clone());
             }
         }
     }
     if loading && let Some(entries) = pending.lock_unpoisoned().entries.get(&registry) {
         for (key, entry) in entries {
-            result.set(key.as_str(), entry.value.clone())?;
+            result.insert(key.clone(), entry.value.clone());
         }
     }
     Ok(result)

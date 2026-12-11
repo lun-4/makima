@@ -8,10 +8,12 @@ use makima_agent::actor::{AgentActorHandle, ConfigChange, ConfigCommit, ConfigPa
 use makima_agent::session::checkpoint::stored_agent_config;
 use makima_agent::session::options::SessionOptionError;
 use makima_domain::id::MakimaId;
-use makima_domain::{Effort, ModelSelection, ThinkingConfig};
+use makima_domain::{Effort, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig};
 use makima_providers::model::FastSupport;
-use makima_providers::{RequestOptions, ThinkingSupport};
+use makima_providers::{ModelSettings, ThinkingSupport};
 use test_case::test_case;
+
+use crate::model_id;
 
 use super::{
     APPROVAL_CHANGED, ActorStatus, AppSession, ApprovalStep, EventLoop, HISTORY, InternalEvent,
@@ -104,10 +106,16 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
 ) {
     with_event_loop(|event_loop| {
         let (index, _, requests, _host) = setup(event_loop);
-        let selection = ModelSelection {
-            spec: (!options_only).then(|| TARGET_MODEL.into()),
-            thinking: disable.then_some(ThinkingConfig::Off),
-            fast: (disable || options_only).then_some(false),
+        let selection = ModelSelectionPatch {
+            model: if options_only {
+                Default::default()
+            } else {
+                model_id(TARGET_MODEL).into()
+            },
+            settings: ModelSettingsPatch {
+                thinking: disable.then_some(ThinkingConfig::Off),
+                fast: (disable || options_only).then_some(false),
+            },
         };
         event_loop.sessions[index]
             .app
@@ -122,7 +130,7 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
                 thinking: Some(ThinkingConfig::Effort(Effort::High)),
                 fast: Some(true),
                 model: Some(PreparedProvider {
-                    model: capable_model(SOURCE_MODEL),
+                    model: capable_model(model_id(SOURCE_MODEL)),
                     provider: Arc::new(RecordingProvider {
                         requests: record.clone(),
                         release: None,
@@ -135,7 +143,7 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
         let preparation_count = Arc::clone(&preparations);
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
             preparation_count.fetch_add(1, Ordering::SeqCst);
-            let mut model = capable_model(&model.spec());
+            let mut model = capable_model(model.id);
             if required {
                 model.thinking_support = Some(ThinkingSupport::Required);
             }
@@ -167,8 +175,8 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
             .handles
             .manager_and_root();
         let implementation_actor = implementation_manager.actor(implementation_root).unwrap();
-        let (spec, options, messages, _) = recorded.recv_timeout(WAIT).unwrap();
-        let expected = RequestOptions {
+        let (model, options, messages, _) = recorded.recv_timeout(WAIT).unwrap();
+        let expected = ModelSettings {
             thinking: if required {
                 ThinkingConfig::Effort(Effort::Minimal)
             } else if disable {
@@ -183,7 +191,7 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
         } else {
             TARGET_MODEL
         };
-        assert_eq!(spec, expected_spec);
+        assert_eq!(model, model_id(expected_spec));
         assert_eq!(options, expected);
         super::assert_actor_selection(&implementation_actor, expected_spec, expected);
         if clear {
@@ -225,7 +233,7 @@ fn approval_selection_uses_predecessor_and_explicit_disables(
             .config
             .as_ref()
             .unwrap();
-        assert_eq!(config.model, expected_spec);
+        assert_eq!(config.model, model_id(expected_spec));
         assert_eq!(config.thinking, Some(expected.thinking.into()));
         assert_eq!(config.fast, expected.fast);
         assert_eq!(config.mode.id, ModeId::Build.key());
@@ -247,7 +255,7 @@ fn approval_option_only_change_makes_request_stale() {
         approve(event_loop, index, false);
         let ready = final_ready(event_loop, &requests);
         let mut selection = implementation_selection();
-        selection.fast = Some(true);
+        selection.settings.fast = Some(true);
         event_loop.sessions[index]
             .app
             .stage_plan_selection(selection.clone());
@@ -291,14 +299,14 @@ fn approval_rejects_unsupported_explicit_options(fast: bool, clear: bool) {
         let defaults = saved_defaults(event_loop);
         let mut selection = implementation_selection();
         if fast {
-            selection.fast = Some(true);
+            selection.settings.fast = Some(true);
         }
         event_loop.sessions[index]
             .app
             .stage_plan_selection(selection.clone());
         let prepare = event_loop.ctx.prepare_provider.clone();
-        event_loop.ctx.prepare_provider = Arc::new(move |spec| {
-            let prepared = prepare(spec);
+        event_loop.ctx.prepare_provider = Arc::new(move |model| {
+            let prepared = prepare(model);
             Box::pin(async move {
                 let mut prepared = prepared.await?;
                 if fast {

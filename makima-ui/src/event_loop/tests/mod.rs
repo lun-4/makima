@@ -36,7 +36,7 @@ use makima_commands::{BuiltinOperation, CommandError, HostResponse};
 use makima_lua::orchestration::{PinnedCommandTarget, TrustedTarget};
 use makima_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
 use makima_lua::{SessionRequest, UiReply};
-use makima_providers::{Message, PreparedProvider};
+use makima_providers::{Message, ModelId, PreparedProvider};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_lock::SessionPublicationGuard;
 use serde_json::json;
@@ -74,10 +74,10 @@ use makima_agent::{
     ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentInput, BackendResult, BufferSnapshot,
     WorkKind,
 };
-use makima_domain::{ModelSelection, StoredThinking, ThinkingConfig as DomainThinkingConfig};
+use makima_domain::{StoredThinking, ThinkingConfig as DomainThinkingConfig};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, RequestDelivery, RequestOptions, Role, StreamResponse,
+    AgentError, ContentBlock, Invocation, ModelSettings, RequestDelivery, Role, StreamResponse,
 };
 use makima_storage::defaults::SavedDefaults;
 use makima_storage::model::read_model;
@@ -161,11 +161,10 @@ pub(super) fn sync_preparer(
     prepare: impl Fn(Model) -> Result<PreparedProvider, Arc<str>> + Send + Sync + 'static,
 ) -> ModelPreparer {
     let prepare = Arc::new(prepare);
-    Arc::new(move |spec| {
+    Arc::new(move |id| {
         let prepare = Arc::clone(&prepare);
         Box::pin(async move {
-            let model =
-                Model::from_spec(&spec).map_err(makima_agent::config_change::unresolved_model)?;
+            let model = Model::from_id(id);
             smol::unblock(move || prepare(model))
                 .await
                 .map_err(ConfigChangeError::ModelPreparation)
@@ -257,7 +256,7 @@ impl ActorBackend for ForwardedCommandBackend {
     }
 }
 
-fn pending_fast_model(runtime: &SessionRuntime) -> Option<String> {
+fn pending_fast_model(runtime: &SessionRuntime) -> Option<ModelId> {
     let (manager, root) = runtime.handles.manager_and_root();
     manager
         .journal()
@@ -269,12 +268,7 @@ fn pending_fast_model(runtime: &SessionRuntime) -> Option<String> {
             makima_storage::session_state::StateChange::Config(config)
                 if record.agent == Some(root) =>
             {
-                Some(
-                    config
-                        .options
-                        .get(makima_agent::session::options::FAST_PENDING_MODEL_OPTION_ID)
-                        .cloned(),
-                )
+                Some(config.options.pending_fast_model.clone())
             }
             _ => None,
         })
@@ -294,7 +288,7 @@ async fn settled_config(
 
 fn model_named(id: &str) -> Model {
     let mut model = crate::components::test_model();
-    model.id = id.into();
+    model.id.id = id.into();
     model
 }
 
@@ -323,7 +317,7 @@ impl Provider for StubProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -348,7 +342,7 @@ impl Provider for FocusedProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -483,7 +477,7 @@ fn run_event_loop(
         notifier: None,
         sessions_dir: ctx.sessions_dir.clone(),
         orchestration: {
-            let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.specs()));
+            let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
             ctx.catalog.attach(&orchestration);
             orchestration
         },
@@ -540,7 +534,7 @@ pub(super) fn select_child_chat(event_loop: &mut EventLoop<'_>, child: AgentId, 
                 parent_tool_use_id: history_key,
                 name: name.into(),
                 prompt: None,
-                model: Some(config.model.spec()),
+                model: Some(config.model.id.clone()),
                 opts: None,
                 cancel: None,
             }),
@@ -603,7 +597,7 @@ impl RuntimeHarness {
             &[],
             command_registry,
             Arc::new(ModelArgSource::new(
-                catalog.specs(),
+                catalog.models(),
                 crate::model_capabilities::test_support::seeded(&[], &[]),
             )),
             Arc::new(ThemeArgSource::new(
@@ -673,7 +667,7 @@ impl RuntimeHarness {
 
     fn session(&self) -> AppSession {
         let cwd = self._temp_dir.path().to_string_lossy();
-        AppSession::new(&self.ctx().model_slot.load().model.spec(), cwd.as_ref())
+        AppSession::new(self.ctx().model_slot.load().model.id.clone(), cwd.as_ref())
     }
 
     fn prepare(&self) -> PreparedSessionRuntime {
@@ -800,7 +794,7 @@ pub(super) fn release_runtime(runtime: SessionRuntime) {
 
 /// Answers every request at once, reporting the model it was sent.
 struct AnsweringProvider {
-    requests: flume::Sender<String>,
+    requests: flume::Sender<ModelId>,
     usage: TokenUsage,
 }
 
@@ -812,7 +806,7 @@ impl Provider for AnsweringProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -821,7 +815,7 @@ impl Provider for AnsweringProvider {
         Result<makima_providers::StreamResponse, makima_providers::AgentError>,
     > {
         Box::pin(async move {
-            self.requests.send(model.spec()).unwrap();
+            self.requests.send(model.id.clone()).unwrap();
             Ok(makima_providers::StreamResponse {
                 message: Message {
                     role: makima_providers::Role::Assistant,
@@ -849,7 +843,7 @@ fn gated_preparer(
 ) -> (ModelPreparer, flume::Receiver<()>, flume::Sender<()>) {
     let (started_tx, started_rx) = flume::unbounded();
     let (release_tx, release_rx) = flume::unbounded::<()>();
-    let prepare: ModelPreparer = Arc::new(move |spec| {
+    let prepare: ModelPreparer = Arc::new(move |id| {
         let started_tx = started_tx.clone();
         let release_rx = release_rx.clone();
         let provider = Arc::clone(&provider);
@@ -857,7 +851,7 @@ fn gated_preparer(
             started_tx.send_async(()).await.unwrap();
             release_rx.recv_async().await.unwrap();
             Ok(PreparedProvider {
-                model: Model::from_spec(&spec).unwrap(),
+                model: Model::from_id(id),
                 provider,
             })
         })

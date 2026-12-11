@@ -1,10 +1,9 @@
-use crate::{Model, RequestOptions, ThinkingConfig, ThinkingSupport};
-use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use crate::{Model, ThinkingSupport};
 
 pub use makima_domain::{
-    FAST_VALUES, MODEL_FAST_KEY, MODEL_SPEC_KEY, MODEL_THINKING_KEY, ModelOption, ModelSelection,
-    ModelSelectionError, parse_fast, parse_thinking,
+    FAST_VALUES, MODEL_FAST_KEY, MODEL_THINKING_KEY, ModelId, ModelIdError, ModelIdPatch,
+    ModelOption, ModelSelection, ModelSelectionError, ModelSelectionPatch, ModelSettings,
+    ModelSettingsPatch, parse_fast, parse_thinking,
 };
 
 const THINKING_REQUIRED_NOTE: &str = "off uses minimal effort";
@@ -55,71 +54,54 @@ impl From<&Model> for ModelCapabilities {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompleteModelSelection {
-    pub spec: Arc<str>,
-    #[serde(with = "makima_domain::selection::thinking")]
-    pub thinking: ThinkingConfig,
-    pub fast: bool,
-}
-
-impl CompleteModelSelection {
-    pub fn from_model(model: &Model, options: RequestOptions) -> Self {
-        let options = options.clamped(model);
-        Self {
-            spec: Arc::from(model.spec()),
-            thinking: options.thinking,
-            fast: options.fast,
-        }
-    }
-}
-
-impl From<CompleteModelSelection> for ModelSelection {
-    fn from(selection: CompleteModelSelection) -> Self {
-        Self {
-            spec: Some(selection.spec),
-            thinking: Some(selection.thinking),
-            fast: Some(selection.fast),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CompleteModelSelection, ModelCapabilities, ModelOption, ModelSelection};
+    use super::{
+        ModelCapabilities, ModelId, ModelOption, ModelSelection, ModelSelectionPatch, ModelSettings,
+    };
     use crate::model::FastSupport;
-    use crate::{Effort, Model, ThinkingConfig, ThinkingSupport};
+    use crate::{Effort, Model, ModelReport, ModelResolved, ThinkingConfig, ThinkingSupport};
     use serde_json::json;
-    use std::sync::Arc;
     use test_case::test_case;
 
-    #[test_case(ThinkingConfig::Off, json!("off"); "disabled")]
-    #[test_case(ThinkingConfig::Adaptive, json!("adaptive"); "adaptive")]
-    #[test_case(ThinkingConfig::Effort(Effort::High), json!("high"); "effort")]
-    #[test_case(ThinkingConfig::Budget(2048), json!(2048); "budget")]
-    fn complete_selection_round_trips_as_patch(
-        thinking: ThinkingConfig,
-        expected: serde_json::Value,
-    ) {
-        let selection = CompleteModelSelection {
-            spec: Arc::from("openai/gpt-5"),
-            thinking,
-            fast: false,
+    const PROVIDER: &str = "anthropic";
+    const MODEL: &str = "claude-opus-4-6";
+
+    #[test]
+    fn resolved_selection_is_flat_and_reports_like_plain() {
+        let model = Model::from_id(ModelId::new(PROVIDER, MODEL));
+        let settings = ModelSettings {
+            thinking: ThinkingConfig::Effort(Effort::High),
+            fast: true,
         };
-        let value = serde_json::to_value(&selection).unwrap();
+        let resolved =
+            serde_json::to_value(ModelReport::Resolved(model.clone().resolve(settings))).unwrap();
+        let plain = serde_json::to_value(ModelReport::Unresolved(model.select(settings))).unwrap();
         assert_eq!(
-            value,
-            json!({"spec": "openai/gpt-5", "thinking": expected, "fast": false})
+            plain,
+            json!({"provider": PROVIDER, "id": MODEL, "thinking": "high", "fast": true})
         );
+        for key in ["provider", "id", "thinking", "fast"] {
+            assert_eq!(resolved[key], plain[key], "{key}");
+        }
+        assert!(resolved["context_window"].is_number());
         assert_eq!(
-            serde_json::from_value::<CompleteModelSelection>(value.clone()).unwrap(),
-            selection
+            serde_json::from_value::<ModelSelectionPatch>(resolved).unwrap(),
+            ModelSelectionPatch::from(model.select(settings))
         );
+    }
+
+    #[test]
+    fn model_defaults_clamp_to_capabilities() {
+        let mut model = Model::from_id(ModelId::new(PROVIDER, MODEL));
+        model.thinking_support = Some(ThinkingSupport::Required);
+        let selection = ModelSelection::from(&model);
+        assert_eq!(selection.model, model.id);
         assert_eq!(
-            serde_json::from_value::<ModelSelection>(value).unwrap(),
-            ModelSelection::from(selection)
+            selection.settings.thinking,
+            ThinkingConfig::Effort(Effort::Minimal)
         );
+        assert_eq!(ModelResolved::from(model).map(ModelId::from), selection);
     }
 
     #[test_case(ThinkingSupport::No, FastSupport::Supported, false, true, None; "fast_only")]
@@ -131,7 +113,7 @@ mod tests {
         supports_fast: bool,
         thinking_note: Option<&str>,
     ) {
-        let mut model = Model::from_spec("anthropic/claude-opus-4-6").unwrap();
+        let mut model = Model::from_id(ModelId::new(PROVIDER, MODEL));
         model.thinking_support = Some(thinking);
         model.fast_support = Some(fast);
         let capabilities = ModelCapabilities::from(&model);

@@ -27,8 +27,8 @@ use makima_commands::{
     InputDispatch, ResolutionError, TargetHandle,
 };
 use makima_domain::LockExt;
-use makima_providers::Message;
 use makima_providers::provider::BoxFuture;
+use makima_providers::{Message, Model};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
 use makima_storage::sessions::HistorySnapshot;
@@ -646,7 +646,7 @@ pub fn frontend_root(
 ) -> AgentOrchestration {
     let root_id = target.target.id();
     let root = target.target.clone();
-    let services = AgentOrchestration::new(catalog.specs());
+    let services = AgentOrchestration::new(catalog.models());
     services.register_root(
         target,
         Some(Arc::new(move |target, publication| {
@@ -793,7 +793,7 @@ pub trait OrchestrationServices: Send + Sync + 'static {
         Err("host target template is unavailable".into())
     }
 
-    fn available_models(&self, _target: &AgentRef) -> Result<Vec<String>, String> {
+    fn available_models(&self, _target: &AgentRef) -> Result<Vec<Model>, String> {
         Err("host model catalog is unavailable".into())
     }
 

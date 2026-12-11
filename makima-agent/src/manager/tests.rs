@@ -1,5 +1,6 @@
 use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
+use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use std::fs::File;
 use std::future::Future;
@@ -28,7 +29,7 @@ use futures_lite::future::{or, poll_once, zip};
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    Invocation, Message, Model, ProviderEvent, RequestDelivery, RequestOptions, StreamResponse,
+    Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
     TokenUsage,
 };
 use makima_storage::StateDir;
@@ -700,7 +701,7 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
                 input: 1,
                 ..Default::default()
             };
-            journal.record_usage(SPAWN_MODEL, usage, None);
+            journal.record_usage(&ModelId::parse(SPAWN_MODEL).unwrap(), usage, None);
             let after = journal.projection();
             let _ = done.send((before, after, usage));
         });
@@ -729,7 +730,7 @@ fn child_spawn_spec_and_config_exist_in_first_durable_revision(private_tools: bo
                 .state
                 .iter()
                 .any(|state| state.agent == Some(child.id)
-                    && matches!(&state.change, StateChange::Config(saved) if saved.model == SPAWN_MODEL))
+                    && matches!(&state.change, StateChange::Config(saved) if saved.model == ModelId::parse(SPAWN_MODEL).unwrap()))
         );
         assert_eq!(child.id, handle.id());
         assert!(handle.actor().is_ok());
@@ -750,7 +751,7 @@ fn lifecycle_revision_waits_for_earlier_receipt(
 ) {
     receipt_test(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(SPAWN_MODEL, ".");
+        let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
         let path = directory.path().join(format!("{}.jsonl", session.id));
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
@@ -939,7 +940,7 @@ fn durable_admission_prefix_preserves_user_input() {
 
     receipt_test(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(SPAWN_MODEL, ".");
+        let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
         let path = directory.path().join(format!("{}.jsonl", session.id));
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
@@ -1770,7 +1771,7 @@ fn temporary_child_writes_no_journal_records() {
             .unwrap()
             .temporary_usage()
             .unwrap()
-            .charge(SPAWN_MODEL, SPENT, None, None);
+            .charge(&ModelId::parse(SPAWN_MODEL).unwrap(), SPENT, None, None);
         assert!(matches!(
             grandchild_ticket.wait().await,
             TurnOutcome::Completed { .. }
@@ -2634,7 +2635,10 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
         assert_eq!(source.config.identity, config.identity);
         assert!(Arc::ptr_eq(&source.config.config, &config.config));
         assert_eq!(source.config.generation, config.generation);
-        assert_eq!(source.config.config.settings.model.spec(), SPAWN_MODEL);
+        assert_eq!(
+            source.config.config.settings.model.id.to_string(),
+            SPAWN_MODEL
+        );
         assert_eq!(
             source.history.messages[0].first_text_content(),
             Some(SOURCE)
@@ -3062,7 +3066,7 @@ impl Provider for ConfigTestProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -3075,7 +3079,7 @@ fn config(model: &str, fast: bool) -> EffectiveAgentConfig {
     EffectiveAgentConfig::new(
         crate::RunSettings {
             provider: Arc::new(ConfigTestProvider),
-            model: Model::from_spec(model).unwrap(),
+            model: Model::from_id(ModelId::parse(model).unwrap()),
             fast,
             workflow: false,
             thinking: Default::default(),
@@ -3670,7 +3674,10 @@ fn child_config_changes_leave_the_new_session_defaults() {
         let (manager, root, current, gate) = active_root_async(AgentLimits::default()).await;
         let store = DefaultsStore::shared(&storage);
         crate::session::defaults::follow_root(&storage, &root.actor().unwrap(), || true, true);
-        assert_eq!(store.current().model.as_deref(), Some(ROOT_MODEL));
+        assert_eq!(
+            store.current().model,
+            Some(ModelId::parse(ROOT_MODEL).unwrap())
+        );
         let child = current
             .spawn_child_with_config(
                 config(ROOT_MODEL, false),
@@ -3697,14 +3704,26 @@ fn child_config_changes_leave_the_new_session_defaults() {
             .await
             .unwrap();
         assert_eq!(
-            child.effective_config().unwrap().unwrap().model.spec(),
+            child
+                .effective_config()
+                .unwrap()
+                .unwrap()
+                .model
+                .id
+                .to_string(),
             CHILD_MODEL
         );
         gate.release(1);
         manager.shutdown(HANG_GUARD).await;
-        assert_eq!(store.current().model.as_deref(), Some(ROOT_MODEL));
+        assert_eq!(
+            store.current().model,
+            Some(ModelId::parse(ROOT_MODEL).unwrap())
+        );
         store.persist().unwrap();
-        assert_eq!(read_model(&storage).as_deref(), Some(ROOT_MODEL));
+        assert_eq!(
+            read_model(&storage),
+            Some(ModelId::parse(ROOT_MODEL).unwrap())
+        );
     });
 }
 
@@ -4343,9 +4362,9 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
         .created_seq;
     assert_eq!(snapshot.state.iter().len(), 1);
     assert!(
-        matches!(&snapshot.state.iter().next().unwrap().change, StateChange::Config(saved) if saved.model == SPAWN_MODEL)
+        matches!(&snapshot.state.iter().next().unwrap().change, StateChange::Config(saved) if saved.model == ModelId::parse(SPAWN_MODEL).unwrap())
     );
-    let mut session = Session::new(SPAWN_MODEL, ".");
+    let mut session = Session::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
     session.adopt_history(&snapshot.histories[&id]);
     snapshot.apply_to(&mut session).unwrap();
     assert_eq!(session.messages().len(), 1);
@@ -4388,8 +4407,10 @@ fn supplied_root_identity_journals_config_and_reopens_without_recreating(deferre
 fn journaled_root_history_clear_survives_checkpoint_reload() {
     const MODEL: &str = "test/model";
     const INITIAL: &str = "root history before clear";
-    let mut session =
-        Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::new(MODEL, ".");
+    let mut session = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::new(
+        ModelId::parse(MODEL).unwrap(),
+        ".",
+    );
     let id = crate::AgentId::generate();
     session.bind_root_id(id).unwrap();
     let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
@@ -4511,8 +4532,10 @@ fn disk_restored_delivery_queue_preserves_exact_capacity(byte_bound: bool) {
         const MODEL: &str = "test/model";
         const TEXT: &str = "queued result";
         const HALF_PREVIEW: usize = crate::actor::MAX_DELIVERY_PREVIEW_BYTES / 2;
-        let mut session =
-            Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::new(MODEL, ".");
+        let mut session = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::new(
+            ModelId::parse(MODEL).unwrap(),
+            ".",
+        );
         let parent = crate::AgentId::generate();
         session.bind_root_id(parent).unwrap();
         let journal = SessionJournal::from_session(&session).unwrap();
@@ -4595,8 +4618,10 @@ fn disk_restored_terminal_delivery_deduplicates_before_bounds(op: StoredDelivery
     smol::block_on(async {
         const MODEL: &str = "test/model";
         const TEXT: &str = "terminal delivery";
-        let mut session =
-            Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::new(MODEL, ".");
+        let mut session = Session::<makima_providers::Message, TokenUsage, crate::ToolOutput>::new(
+            ModelId::parse(MODEL).unwrap(),
+            ".",
+        );
         let parent = crate::AgentId::generate();
         session.bind_root_id(parent).unwrap();
         let journal = SessionJournal::from_session(&session).unwrap();
@@ -4825,7 +4850,7 @@ fn child_graph_metadata_is_persisted_and_explicit_close_is_durable() {
     ));
     assert_eq!(journal.snapshot().revision, snapshot.revision);
     assert_eq!(journal.agent(child.id()).unwrap().created_seq, created);
-    let mut session = Session::new("test/model", ".");
+    let mut session = Session::new(ModelId::new("test", "model"), ".");
     snapshot.apply_to(&mut session).unwrap();
     let directory = tempfile::tempdir().unwrap();
     session.save_to(directory.path()).unwrap();
@@ -4900,7 +4925,7 @@ fn journal_batch_validation_is_atomic_and_projection_rejects_sequence_collisions
             ..Default::default()
         })
         .unwrap();
-    let mut session = Session::new("test/model", ".");
+    let mut session = Session::new(ModelId::new("test", "model"), ".");
     session.push_state(makima_storage::session_state::StoredStateRecord {
         seq: journal.snapshot().seq,
         agent: None,
@@ -5200,7 +5225,7 @@ fn suspend_preserves_active_and_queued_root_and_child_admissions(
                 .try_iter()
                 .any(|(_, event)| matches!(event, crate::ActorEvent::End(_)))
         );
-        let mut session = Session::new("test/model", ".");
+        let mut session = Session::new(ModelId::new("test", "model"), ".");
         session.bind_root_id(root.id()).unwrap();
         after.apply_to(&mut session).unwrap();
         let reopened = SessionJournal::from_session(&session).unwrap();
@@ -7174,7 +7199,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
     smol::block_on(async {
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(SPAWN_MODEL, ".");
+        let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         manager.journal().bind_writer(writer).unwrap();
         let root_gate = Gate::new();
@@ -7358,7 +7383,7 @@ fn rewinding_a_child_preserves_root_history_and_reopens() {
     const GRANDCHILD_LABEL: &str = "child's own subagent";
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(SPAWN_MODEL, ".");
+        let session = StoredSession::new(ModelId::parse(SPAWN_MODEL).unwrap(), ".");
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();

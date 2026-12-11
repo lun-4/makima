@@ -9,7 +9,7 @@ use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket, prepare
 use makima_agent::session::coordinator::{ModelPreparer, canonical_directory, publication_claim};
 use makima_commands::{
     BuiltinOperation, CommandError, CommandFuture, CommandHost, FrontendFeedback,
-    HostContextRequest, HostContextResponse, HostRequest, HostResponse, ModelSelection,
+    HostContextRequest, HostContextResponse, HostRequest, HostResponse, ModelSelectionPatch,
 };
 use makima_storage::checkpoint::CheckpointPublication;
 
@@ -73,13 +73,13 @@ impl PinnedCommandHost {
                     ),
                 ))
             }),
-            HostRequest::Context(HostContextRequest::ModelSpecs) => Box::pin(async move {
-                let specs = target
+            HostRequest::Context(HostContextRequest::Models) => Box::pin(async move {
+                let models = target
                     .template
                     .providers
-                    .offline_specs(&target.template.model_policy);
-                Ok(HostResponse::Context(HostContextResponse::Values(
-                    specs.iter().map(|spec| Arc::from(spec.as_str())).collect(),
+                    .offline_ids(&target.template.model_policy);
+                Ok(HostResponse::Context(HostContextResponse::Models(
+                    models.into(),
                 )))
             }),
             request @ HostRequest::Builtin(BuiltinOperation::ReloadContext) => {
@@ -105,13 +105,10 @@ impl PinnedCommandHost {
             HostRequest::Builtin(BuiltinOperation::SelectModel(selection)) => {
                 Box::pin(select_model(services, target, selection, prepare_model))
             }
-            HostRequest::Builtin(BuiltinOperation::SetModel { spec }) => Box::pin(select_model(
+            HostRequest::Builtin(BuiltinOperation::SetModel { model }) => Box::pin(select_model(
                 services,
                 target,
-                ModelSelection {
-                    spec: Some(spec),
-                    ..Default::default()
-                },
+                ModelSelectionPatch::from(model),
                 prepare_model,
             )),
             request => return Err(request),
@@ -290,7 +287,7 @@ async fn change_directory(
 async fn select_model(
     services: Weak<AgentOrchestration>,
     target: PinnedCommandTarget,
-    selection: ModelSelection,
+    selection: ModelSelectionPatch,
     prepare_model: ModelPreparer,
 ) -> Result<HostResponse, CommandError> {
     let services = live(&services)?;

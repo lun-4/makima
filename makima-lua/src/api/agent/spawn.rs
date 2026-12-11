@@ -1,15 +1,16 @@
 use super::structured_output::StructuredOutput;
 use super::{
-    INVALID_SHOW_OPTION, LOCAL_TOOLS_NOT_RESTORABLE, LuaSession, SPAWN_OPTIONS,
-    SYSTEM_OPTION_SHAPE, SessionProviderPreparer, UNNAMED_AGENT_LABEL, build_session_provider,
-    call_local_tool, dispatch_ctx, request_tools_json, send_post,
+    LOCAL_TOOLS_NOT_RESTORABLE, LuaSession, SessionProviderPreparer, UNNAMED_AGENT_LABEL,
+    build_session_provider, call_local_tool, dispatch_ctx, request_tools_json, send_post,
 };
 use super::{LuaActorBackend, LuaActorState, SessionBlueprint, relay_session_events_scoped};
 use crate::agent_errors::AgentApiError;
-use crate::api::tool::parse_audience;
-use crate::api::util::convert::{lua_to_json, messages_from_lua};
+use crate::api::tool::ToolAudiences;
+use crate::api::util::convert::messages_from_lua;
 use crate::api::util::ctx::{AgentContext, LuaCtx};
+use crate::api::util::lua_serde::{LuaJson, from_lua_data, table_expected, unknown_callback_key};
 use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::selection::selection_from_lua;
 use crate::orchestration::TrustedContext;
 use makima_agent::actor::{ActorBackend, AgentContextSnapshot, EffectiveAgentConfig, ModeCeiling};
 use makima_agent::agent::compaction::CompactionInvocation;
@@ -31,14 +32,127 @@ use makima_agent::{
 use makima_domain::conversation::ConversationLink;
 use makima_domain::id::MakimaId;
 use makima_providers::provider;
-use makima_providers::{Message, Model, ModelSelection, RequestOptions};
+use makima_providers::{Message, Model, ModelSelection, ModelSelectionPatch, ModelSettings};
 use makima_storage::session_state::{StoredAgentSpec, StoredForkInputs, StoredModeCeiling};
-use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value as JsonValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
+
+const SPAWN_OPTIONS_TYPE: &str = "spawn options";
+const LOCAL_TOOL_TYPE: &str = "local tool spec";
+const MODEL_KEY: &str = "model";
+const MESSAGES_KEY: &str = "messages";
+const LOCAL_TOOLS_KEY: &str = "local_tools";
+const HANDLER_KEY: &str = "handler";
+
+/// The data fields of `makima.agent.spawn`'s options. `model`, `messages` and
+/// `local_tools` are read by hand in [`SpawnOptions`].
+#[derive(Deserialize)]
+struct SpawnFields {
+    system: Option<SystemOption>,
+    tools: Option<LuaJson>,
+    name: Option<String>,
+    audience: Option<String>,
+    #[serde(default)]
+    inherit_provider: bool,
+    mcp: Option<bool>,
+    #[serde(default)]
+    temporary: bool,
+    #[serde(default)]
+    silent: bool,
+    auto_deliver: Option<bool>,
+    compaction: Option<String>,
+    show: Option<ShowOption>,
+    output_schema: Option<LuaJson>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+/// `system = "text"` appends to the mode prompt; `{ replace = "text" }` is the
+/// whole system prompt.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "system must be a string or { replace = string }"
+)]
+enum SystemOption {
+    Append(String),
+    Replace { replace: String },
+}
+
+/// `show = true | false | "description"`.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "show must be a boolean or string")]
+enum ShowOption {
+    Flag(bool),
+    Description(String),
+}
+
+pub(super) struct SpawnOptions {
+    fields: SpawnFields,
+    /// A malformed selection is reported, not raised.
+    model: Option<Result<ModelSelectionPatch, String>>,
+    /// Seed history; a malformed list is reported, not raised.
+    messages: Option<LuaValue>,
+    local_tools: Option<BTreeMap<String, LocalToolSpec>>,
+}
+
+impl FromLua for SpawnOptions {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(opts) = &value else {
+            return Err(table_expected(&value, SPAWN_OPTIONS_TYPE));
+        };
+        let model = opts
+            .get::<Option<LuaValue>>(MODEL_KEY)?
+            .map(selection_from_lua);
+        let messages = opts.get(MESSAGES_KEY)?;
+        let local_tools = opts.get(LOCAL_TOOLS_KEY)?;
+        let unknown_callback = unknown_callback_key(opts.pairs(), &[])?;
+        let mut fields: SpawnFields = from_lua_data(value)?;
+        fields
+            .unknown
+            .extend(unknown_callback.map(|key| (key, IgnoredAny)));
+        Ok(Self {
+            fields,
+            model,
+            messages,
+            local_tools,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct LocalToolFields {
+    description: Option<String>,
+    input_schema: Option<LuaJson>,
+    #[serde(default)]
+    capture_input: bool,
+    audiences: Option<ToolAudiences>,
+}
+
+/// One `local_tools` entry; `handler` is a function.
+pub(super) struct LocalToolSpec {
+    fields: LocalToolFields,
+    handler: Option<Function>,
+}
+
+impl FromLua for LocalToolSpec {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(spec) = &value else {
+            return Err(table_expected(&value, LOCAL_TOOL_TYPE));
+        };
+        let handler = spec.get(HANDLER_KEY)?;
+        Ok(Self {
+            fields: from_lua_data(value)?,
+            handler,
+        })
+    }
+}
 
 /// Who a new session answers to: the parent agent context it inherits from and
 /// the authority that must still hold after every suspension point.
@@ -210,13 +324,13 @@ impl SessionParent {
 }
 
 pub(super) struct SessionOptions {
-    pub(super) selection: ModelSelection,
+    pub(super) selection: ModelSelectionPatch,
     pub(super) system: Option<String>,
     pub(super) replace_system: bool,
     /// Seed history, with dangling tool calls already closed.
     pub(super) messages: Vec<Message>,
-    pub(super) tools: Option<LuaValue>,
-    pub(super) local_tools: Option<Table>,
+    pub(super) tools: Option<JsonValue>,
+    pub(super) local_tools: Option<BTreeMap<String, LocalToolSpec>>,
     pub(super) name: String,
     pub(super) audience: ToolAudience,
     pub(super) inherit_provider: bool,
@@ -236,38 +350,36 @@ pub(super) struct SessionOptions {
 impl SessionOptions {
     pub(super) fn parse(
         lua: &Lua,
-        opts: &Table,
+        opts: SpawnOptions,
         parent: &SessionParent,
     ) -> LuaResult<Result<Self, String>> {
-        for pair in opts.pairs::<LuaValue, LuaValue>() {
-            let (key, _) = pair?;
-            let known =
-                matches!(&key, LuaValue::String(name) if SPAWN_OPTIONS.contains(&&*name.to_str()?));
-            if !known {
-                return Ok(Err(format!(
-                    "{}: {}",
-                    crate::agent_errors::AgentApiError::UnknownSpawnOption.message(),
-                    key.to_string()?
-                )));
-            }
+        let SpawnOptions {
+            fields,
+            model,
+            messages,
+            local_tools,
+        } = opts;
+        if let Some(key) = fields
+            .unknown
+            .keys()
+            .find(|key| ![MODEL_KEY, MESSAGES_KEY, LOCAL_TOOLS_KEY].contains(&key.as_str()))
+        {
+            return Ok(Err(format!(
+                "{}: {key}",
+                AgentApiError::UnknownSpawnOption.message()
+            )));
         }
-        let selection = match opts.get::<Option<LuaValue>>("model")? {
-            Some(value) => match crate::api::util::selection::selection_from_lua(lua, value) {
-                Ok(selection) => selection,
-                Err(error) => return Ok(Err(error)),
-            },
+        let selection = match model {
+            Some(Ok(selection)) => selection,
+            Some(Err(error)) => return Ok(Err(error)),
             None => Default::default(),
         };
-        let (system, replace_system) = match opts.get::<LuaValue>("system")? {
-            LuaValue::Nil => (None, false),
-            LuaValue::String(text) => (Some(text.to_str()?.to_owned()), false),
-            LuaValue::Table(table) => match table.get::<LuaValue>("replace")? {
-                LuaValue::String(text) => (Some(text.to_str()?.to_owned()), true),
-                _ => return Err(mlua::Error::runtime(SYSTEM_OPTION_SHAPE)),
-            },
-            _ => return Err(mlua::Error::runtime(SYSTEM_OPTION_SHAPE)),
+        let (system, replace_system) = match fields.system {
+            None => (None, false),
+            Some(SystemOption::Append(text)) => (Some(text), false),
+            Some(SystemOption::Replace { replace }) => (Some(replace), true),
         };
-        let messages = match opts.get::<Option<LuaValue>>("messages")? {
+        let messages = match messages {
             Some(value) => match messages_from_lua(lua, &value)? {
                 Ok(mut messages) => {
                     close_dangling_tool_calls(&mut messages, UNAVAILABLE_RESULT);
@@ -277,26 +389,21 @@ impl SessionOptions {
             },
             None => Vec::new(),
         };
-        let tools = opts.get("tools")?;
-        let local_tools = opts.get("local_tools")?;
-        let name: Option<String> = opts.get("name")?;
-        let audience = match opts.get::<Option<String>>("audience")? {
+        let tools = fields.tools.map(request_tools_json).transpose()?;
+        let audience = match fields.audience {
             Some(s) => match ToolAudience::parse_name(&s) {
                 Some(audience) => audience,
                 None => return Ok(Err(format!("unknown audience: {s}"))),
             },
             None => parent.context.audience,
         };
-        let inherit_provider = opts
-            .get::<Option<bool>>("inherit_provider")?
-            .unwrap_or(false);
-        let fast = selection.fast.unwrap_or(parent.context.opts.fast);
-        let mcp = opts.get::<Option<bool>>("mcp")?.unwrap_or(true);
-        let temporary =
-            opts.get::<Option<bool>>("temporary")?.unwrap_or(false) || parent.is_temporary();
-        let silent = temporary || opts.get::<Option<bool>>("silent")?.unwrap_or(false);
-        let auto_deliver = opts.get::<Option<bool>>("auto_deliver")?.unwrap_or(true);
-        let compaction = opts.get::<Option<String>>("compaction")?;
+        let inherit_provider = fields.inherit_provider;
+        let fast = selection.settings.fast.unwrap_or(parent.context.opts.fast);
+        let mcp = fields.mcp.unwrap_or(true);
+        let temporary = fields.temporary || parent.is_temporary();
+        let silent = temporary || fields.silent;
+        let auto_deliver = fields.auto_deliver.unwrap_or(true);
+        let compaction = fields.compaction;
         if let Some(name) = &compaction
             && let Err(error) = crate::api::compaction::validate_strategy(lua, name)
         {
@@ -313,28 +420,21 @@ impl SessionOptions {
         } else {
             Ok(())
         };
-        let show = match opts.get::<LuaValue>("show")? {
-            LuaValue::Nil => showable.is_ok().then_some(None),
-            LuaValue::Boolean(false) => None,
-            LuaValue::Boolean(true) => match showable {
+        let show = match fields.show {
+            None => showable.is_ok().then_some(None),
+            Some(ShowOption::Flag(false)) => None,
+            Some(ShowOption::Flag(true)) => match showable {
                 Ok(()) => Some(None),
                 Err(error) => return Ok(Err(error.into())),
             },
-            LuaValue::String(description) => {
+            Some(ShowOption::Description(description)) => {
                 if let Err(error) = showable {
                     return Ok(Err(error.into()));
                 }
-                let description = description.to_str()?.to_owned();
                 if description.trim().is_empty() {
                     return Ok(Err(AgentApiError::BlankPost.into()));
                 }
                 Some(Some(description))
-            }
-            other => {
-                return Err(mlua::Error::runtime(format!(
-                    "{INVALID_SHOW_OPTION}, got {}",
-                    other.type_name()
-                )));
             }
         };
         Ok(Ok(Self {
@@ -344,7 +444,7 @@ impl SessionOptions {
             messages,
             tools,
             local_tools,
-            name: name.unwrap_or_default(),
+            name: fields.name.unwrap_or_default(),
             audience,
             inherit_provider,
             fast,
@@ -388,21 +488,21 @@ pub(super) struct SessionTools {
 impl SessionTools {
     pub(super) fn assemble(
         lua: &Lua,
-        opts: &Table,
         parent: &SessionParent,
         options: &SessionOptions,
+        output_schema: Option<&JsonValue>,
         model: &Model,
     ) -> LuaResult<Result<Self, String>> {
         let (parent_tools, parent_allowed) = parent.callable_tools();
         let mut definitions = match &options.tools {
-            Some(value) => request_tools_json(lua, value)?,
+            Some(tools) => tools.clone(),
             None => match inherited_tool_definitions(&parent.context, model, &parent_allowed) {
                 Ok(definitions) => definitions,
                 Err(error) => return Ok(Err(error)),
             },
         };
-        let structured = match opts.get::<Option<LuaValue>>("output_schema")? {
-            Some(value) => match StructuredOutput::compile(lua_to_json(lua, &value)?) {
+        let structured = match output_schema {
+            Some(schema) => match StructuredOutput::compile(schema.clone()) {
                 Ok(structured) => Some(structured),
                 Err(error) => return Ok(Err(error)),
             },
@@ -413,8 +513,8 @@ impl SessionTools {
         } else {
             HashMap::new()
         };
-        if let Some(table) = &options.local_tools
-            && let Err(error) = add_lua_local_tools(lua, table, &mut definitions, &mut local)?
+        if let Some(specs) = &options.local_tools
+            && let Err(error) = add_lua_local_tools(lua, specs, &mut definitions, &mut local)?
         {
             return Ok(Err(error));
         }
@@ -523,31 +623,36 @@ pub(super) fn inherited_local_tools(
 
 pub(super) fn add_lua_local_tools(
     lua: &Lua,
-    table: &Table,
+    specs: &BTreeMap<String, LocalToolSpec>,
     definitions: &mut JsonValue,
     local: &mut HashMap<String, LocalTool>,
 ) -> LuaResult<Result<(), String>> {
     let definitions = definitions.as_array_mut().expect("checked above");
-    for pair in table.pairs::<String, Table>() {
-        let (name, spec) = pair?;
-        let Ok(description) = spec.get::<String>("description") else {
+    for (name, spec) in specs {
+        let Some(description) = &spec.fields.description else {
             return Ok(Err(format!(
                 "local_tools.{name}: 'description' is required"
             )));
         };
-        let input_schema = lua_to_json(lua, &spec.get::<LuaValue>("input_schema")?)?;
+        let input_schema = spec
+            .fields
+            .input_schema
+            .as_ref()
+            .map_or(JsonValue::Null, |LuaJson(schema)| schema.clone());
         let sanitized_schema = sanitize_tool_input_schema(input_schema);
-        let Ok(handler) = spec.get::<Function>("handler") else {
+        let Some(handler) = spec.handler.clone() else {
             return Ok(Err(format!("local_tools.{name}: 'handler' is required")));
         };
-        let capture_input = spec.get::<Option<bool>>("capture_input")?.unwrap_or(false);
+        let capture_input = spec.fields.capture_input;
         definitions.push(serde_json::json!({
             "name": name,
             "description": description,
             "input_schema": sanitized_schema,
         }));
-        let audience =
-            parse_audience(spec.get::<Option<Table>>("audiences")?, ToolAudience::MODEL)?;
+        let audience = spec
+            .fields
+            .audiences
+            .map_or(ToolAudience::MODEL, |ToolAudiences(audience)| audience);
         let weak = lua.weak();
         let owner = crate::runtime::current_plugin(lua)
             .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin));
@@ -558,7 +663,7 @@ pub(super) fn add_lua_local_tools(
             handler.call::<mlua::MultiValue>(input)
         })?;
         local.insert(
-            name,
+            name.clone(),
             makima_agent::tools::local_tool(audience, move |input, ctx| {
                 let result = call_local_tool(
                     &weak,
@@ -579,7 +684,7 @@ pub(super) fn add_lua_local_tools(
 pub(super) struct ChildSettings {
     pub(super) model: Model,
     pub(super) provider: Arc<dyn provider::Provider>,
-    pub(super) opts: RequestOptions,
+    pub(super) opts: ModelSettings,
     pub(super) mode: AgentMode,
 }
 
@@ -593,13 +698,13 @@ impl ChildSettings {
         let parent_thinking = parent.context.opts.thinking;
         let thinking = options
             .selection
+            .settings
             .thinking
             .map_or(parent_thinking, |t| t.clamp_to(parent_thinking));
-        let opts = RequestOptions {
+        let opts = model.clamp(ModelSettings {
             thinking,
             fast: options.fast,
-        }
-        .clamped(&model);
+        });
         let mode = parent.context.mode.clone();
         Self {
             model,
@@ -862,12 +967,18 @@ pub(super) fn register_session(
 pub(super) async fn build_session(
     lua: Lua,
     ctx: mlua::UserDataRef<LuaCtx>,
-    opts: Table,
+    opts: LuaValue,
 ) -> LuaResult<Pair<LuaSession>> {
     let mut parent = try_pair!(SessionParent::resolve(&lua, &ctx));
-    let mut options = try_pair!(SessionOptions::parse(&lua, &opts, &parent)?);
+    let mut opts = SpawnOptions::from_lua(opts, &lua)?;
+    let output_schema = opts
+        .fields
+        .output_schema
+        .take()
+        .map(|LuaJson(schema)| schema);
+    let mut options = try_pair!(SessionOptions::parse(&lua, opts, &parent)?);
 
-    let required_output = opts.get::<Option<LuaValue>>("output_schema")?.is_some();
+    let required_output = output_schema.is_some();
     let initial_mode_def = parent
         .context
         .mode_def
@@ -882,10 +993,10 @@ pub(super) async fn build_session(
     let prepare = lua
         .app_data_ref::<SessionProviderPreparer>()
         .map(|p| Arc::clone(&p));
-    let model_spec = options.selection.spec.as_deref().map(str::to_owned);
+    let requested = options.selection.model_id();
     let (model, provider) = try_pair!(
         build_session_provider(
-            &model_spec,
+            requested.as_ref(),
             options.inherit_provider,
             &parent.context,
             prepare
@@ -895,7 +1006,11 @@ pub(super) async fn build_session(
     try_pair!(parent.revalidate(&lua, &ctx));
 
     let tools = try_pair!(SessionTools::assemble(
-        &lua, &opts, &parent, &options, &model
+        &lua,
+        &parent,
+        &options,
+        output_schema.as_ref(),
+        &model
     )?);
     let child = ChildSettings::new(&parent, &options, model, provider);
     let commit = Arc::new(Mutex::new(None));
@@ -907,11 +1022,7 @@ pub(super) async fn build_session(
     ));
 
     let spec = StoredAgentSpec {
-        model: ModelSelection {
-            spec: Some(child.model.spec().into()),
-            thinking: Some(child.opts.thinking),
-            fast: Some(child.opts.fast),
-        },
+        model: ModelSelection::new(child.model.id.clone(), child.opts).into(),
         system: options.system.clone().unwrap_or_default(),
         replace_system: options.replace_system,
         tools: tools
@@ -922,10 +1033,7 @@ pub(super) async fn build_session(
             .unwrap_or_default(),
         audience: options.audience.name().unwrap_or("model").into(),
         mcp: child_template.mcp.is_some(),
-        output_schema: opts
-            .get::<Option<LuaValue>>("output_schema")?
-            .map(|value| lua_to_json(&lua, &value))
-            .transpose()?,
+        output_schema,
         name: (!options.name.is_empty()).then(|| options.name.clone()),
         silent: options.silent,
         auto_deliver: options.auto_deliver,
@@ -993,7 +1101,7 @@ pub(super) async fn open_session(
     publication: SpawnPublication,
     seed: SessionSeed,
 ) -> Result<LuaSession, String> {
-    let model_annotation = child.model.spec();
+    let model_annotation = child.model.id.to_string();
     let model_id = child.model.id.clone();
     let audience = options.audience;
     let name = options.name.clone();
@@ -1150,11 +1258,14 @@ pub(in crate::api::agent) async fn build_fork(
         structured: None,
     };
     let options = SessionOptions {
-        selection: ModelSelection {
-            spec: Some(policy.model.spec().into()),
-            thinking: Some(policy.thinking),
-            fast: Some(policy.fast),
-        },
+        selection: ModelSelection::new(
+            policy.model.id.clone(),
+            ModelSettings {
+                thinking: policy.thinking,
+                fast: policy.fast,
+            },
+        )
+        .into(),
         system: Some(inputs.system.clone()),
         replace_system: true,
         messages: Vec::new(),
@@ -1174,7 +1285,7 @@ pub(in crate::api::agent) async fn build_fork(
     let child = ChildSettings {
         model: policy.model.clone(),
         provider: Arc::clone(&policy.provider),
-        opts: RequestOptions {
+        opts: ModelSettings {
             thinking: policy.thinking,
             fast: policy.fast,
         },

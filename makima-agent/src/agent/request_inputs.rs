@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use makima_domain::conversation::{ConversationLink, ConversationRelation};
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Message, Model, RequestOptions, estimate_overhead_tokens};
+use makima_providers::{Message, Model, ModelId, ModelSettings, estimate_overhead_tokens};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
 };
@@ -92,7 +92,7 @@ pub struct RequestInputs {
     pub tools: Vec<RequestTool>,
     pub provider: Arc<dyn Provider>,
     pub model: Arc<Model>,
-    pub options: RequestOptions,
+    pub options: ModelSettings,
     pub(crate) bindings: Arc<TurnToolBindings>,
     pub(crate) attachments: Option<Arc<HashMap<String, ToolActivation>>>,
     /// The agent whose activations `attachments` are.
@@ -105,11 +105,11 @@ pub struct RequestInputs {
 /// without vision, and options are clamped to what the model supports.
 #[derive(PartialEq, Serialize)]
 struct ProviderView {
-    spec: String,
+    model: ModelId,
     context_window: u32,
     max_output_tokens: Option<u32>,
     vision: bool,
-    options: RequestOptions,
+    options: ModelSettings,
 }
 
 fn schema_name(schema: &Value) -> &str {
@@ -164,7 +164,7 @@ impl RequestInputs {
         mcp: Option<McpSession>,
         provider: Arc<dyn Provider>,
         model: Arc<Model>,
-        options: RequestOptions,
+        options: ModelSettings,
     ) -> Self {
         let tools = schemas
             .as_array()
@@ -220,7 +220,7 @@ impl RequestInputs {
         mcp: Option<McpSession>,
         provider: Arc<dyn Provider>,
         model: Arc<Model>,
-        options: RequestOptions,
+        options: ModelSettings,
     ) -> Self {
         let schemas = saved
             .iter()
@@ -268,11 +268,11 @@ impl RequestInputs {
     /// What of the model and options the provider receives.
     fn provider_view(&self) -> ProviderView {
         ProviderView {
-            spec: self.model.spec(),
+            model: self.model.id.clone(),
             context_window: self.model.context_window,
             max_output_tokens: self.model.max_output_tokens,
             vision: self.model.supports_vision(),
-            options: self.options.clamped(&self.model),
+            options: self.model.clamp(self.options),
         }
     }
 
@@ -438,7 +438,7 @@ mod tests {
             None,
             Arc::clone(provider),
             Arc::new(model),
-            RequestOptions {
+            ModelSettings {
                 thinking: ThinkingConfig::Effort(Effort::High),
                 fast: false,
             },
@@ -479,7 +479,7 @@ mod tests {
     #[test_case(drop_thinking, false ; "refreshed_thinking_support_uses_current")]
     fn fork_reuses_baseline_only_for_same_model(refresh: fn(&mut Model), exact: bool) {
         smol::block_on(async {
-            let mut model = Model::from_spec(SPEC).unwrap();
+            let mut model = Model::from_id(ModelId::parse(SPEC).unwrap());
             model.max_output_tokens = Some(OUTPUT_LIMIT);
             model.vision = Some(true);
             model.thinking_support = Some(ThinkingSupport::Yes);
@@ -515,7 +515,7 @@ mod tests {
     }
 
     fn model() -> Model {
-        let mut model = Model::from_spec(SPEC).unwrap();
+        let mut model = Model::from_id(ModelId::parse(SPEC).unwrap());
         model.max_output_tokens = Some(OUTPUT_LIMIT);
         model
     }

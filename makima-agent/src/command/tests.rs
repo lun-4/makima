@@ -1,10 +1,11 @@
 use crate::session::coordinator::SessionCoordinatorHandle;
 use makima_commands::CommandHost;
-use makima_commands::ModelSelection;
 use makima_config::locations::{CLAUDE_COMMANDS_DIR, COMMANDS_DIR, PROJECT_DIR};
 use makima_domain::LockExt;
 use makima_domain::ModelPolicy;
-use makima_providers::{Effort, ThinkingConfig};
+use makima_providers::{
+    Effort, Model, ModelId, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig,
+};
 use makima_storage::checkpoint::ClaimingWriter;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -51,7 +52,7 @@ fn parse_command_fields(
 struct FakeCommandHost;
 fn test_coordinator(
     model: &str,
-    models: impl IntoIterator<Item = Arc<str>>,
+    models: &[&str],
 ) -> (
     crate::session::coordinator::SessionCoordinatorHandle,
     crate::headless::InteractiveHandle,
@@ -63,8 +64,8 @@ fn test_coordinator(
             session_id,
             catalog: Default::default(),
             definitions: crate::session::coordinator::builtin_option_definitions(
-                model,
-                models,
+                &ModelId::parse(model).unwrap(),
+                models.iter().map(|model| ModelId::parse(model).unwrap()),
                 false,
                 false,
                 false,
@@ -78,7 +79,7 @@ fn test_coordinator(
     )
     .unwrap();
     let handle = crate::headless::tests::command_fixture(
-        Model::from_spec(model).unwrap(),
+        Model::from_id(ModelId::parse(model).unwrap()),
         coordinator.clone(),
     );
     smol::block_on(handle.initialized_root()).unwrap();
@@ -103,8 +104,8 @@ impl makima_commands::CommandHost for RecordingCommandHost {
             }
             HostRequest::Context(request) => Box::pin(async move {
                 let response = match request {
-                    HostContextRequest::ModelSpecs => {
-                        HostContextResponse::Values(Arc::from([Arc::from("openai/gpt-5")]))
+                    HostContextRequest::Models => {
+                        HostContextResponse::Models(Arc::from([ModelId::new("openai", "gpt-5")]))
                     }
                     HostContextRequest::ThemeNames => {
                         HostContextResponse::Values(Arc::from([Arc::from("dark")]))
@@ -274,10 +275,10 @@ fn builtin_arguments_are_centrally_interpreted() {
         vec![
             makima_commands::BuiltinOperation::OpenModelPicker,
             makima_commands::BuiltinOperation::SetModel {
-                spec: Arc::from("openai/gpt-5"),
+                model: ModelId::new("openai", "gpt-5"),
             },
             makima_commands::BuiltinOperation::SetModel {
-                spec: Arc::from("openai/gpt-5"),
+                model: ModelId::new("openai", "gpt-5"),
             },
             makima_commands::BuiltinOperation::OpenThemePicker,
             makima_commands::BuiltinOperation::SetTheme {
@@ -321,24 +322,35 @@ fn dispatch_model_input(input: &str) -> (makima_commands::InputDispatch, Vec<Bui
 
 #[test_case(
     &format!("/model {STRUCTURED_MODEL_SPEC}{{thinking=high, fast=true}}"),
-    ModelSelection {
-        spec: Some(Arc::from(STRUCTURED_MODEL_SPEC)),
-        thinking: Some(ThinkingConfig::Effort(Effort::High)),
-        fast: Some(true),
+    ModelSelectionPatch {
+        model: ModelId::parse(STRUCTURED_MODEL_SPEC).unwrap().into(),
+        settings: ModelSettingsPatch {
+            thinking: Some(ThinkingConfig::Effort(Effort::High)),
+            fast: Some(true),
+        },
     }
     ; "spec_with_brace_options"
 )]
 #[test_case(
     "/model fast=false",
-    ModelSelection { fast: Some(false), ..Default::default() }
+    ModelSelectionPatch {
+        settings: ModelSettingsPatch { fast: Some(false), ..Default::default() },
+        ..Default::default()
+    }
     ; "fast_only"
 )]
 #[test_case(
     "/model thinking=2048",
-    ModelSelection { thinking: Some(ThinkingConfig::Budget(2048)), ..Default::default() }
+    ModelSelectionPatch {
+        settings: ModelSettingsPatch {
+            thinking: Some(ThinkingConfig::Budget(2048)),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
     ; "thinking_budget_only"
 )]
-fn structured_model_routes_options(input: &str, expected: ModelSelection) {
+fn structured_model_routes_options(input: &str, expected: ModelSelectionPatch) {
     let (dispatched, operations) = dispatch_model_input(input);
     assert!(matches!(
         dispatched,
@@ -413,10 +425,7 @@ fn portable_target_separates_compaction_from_session_replacement() {
 
 #[test]
 fn session_host_dispatches_portable_state_operations() {
-    let (coordinator, handle) = test_coordinator(
-        FAST_MODEL,
-        [Arc::from(FAST_MODEL), Arc::from(OFFLINE_MODEL)],
-    );
+    let (coordinator, handle) = test_coordinator(FAST_MODEL, &[FAST_MODEL, OFFLINE_MODEL]);
     let host = SessionCommandHost::new(
         handle.control_tx.clone(),
         coordinator.clone(),
@@ -490,16 +499,16 @@ fn session_host_dispatches_portable_state_operations() {
         Ok(HostResponse::Context(HostContextResponse::WorkingDirectory(path))) if path == elsewhere
     ));
 
-    let model = Model::from_spec(OFFLINE_MODEL).unwrap();
+    let model = ModelId::parse(OFFLINE_MODEL).unwrap();
     let result = smol::block_on(host.request(HostRequest::Builtin(
         makima_commands::BuiltinOperation::SetModel {
-            spec: Arc::from(OFFLINE_MODEL),
+            model: model.clone(),
         },
     )));
     assert!(matches!(result, Ok(HostResponse::Completed)));
     assert_eq!(
         option_value(&coordinator, crate::session::options::MODEL_OPTION_ID),
-        model.spec().into()
+        model.to_string().into()
     );
     let registry = CommandRegistry::new();
     let _commands =
@@ -542,7 +551,7 @@ fn portable_fast_rejects_ineligible_model_before_host_operation() {
     let registry = makima_commands::CommandRegistry::new();
     let _commands =
         StandardCommands::register(&registry, &[], StandardCompletions::default()).unwrap();
-    let (coordinator, handle) = test_coordinator(OFFLINE_MODEL, [Arc::from(OFFLINE_MODEL)]);
+    let (coordinator, handle) = test_coordinator(OFFLINE_MODEL, &[OFFLINE_MODEL]);
     let host = Arc::new(SessionCommandHost::new(
         handle.control_tx.clone(),
         coordinator.clone(),

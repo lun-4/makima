@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use crate::model_id;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
 use test_case::test_case;
@@ -73,7 +74,10 @@ fn ui_queue_and_mode_model_projection() {
         assert!(!initial.workflow);
         assert!(selected.workflow);
         assert_eq!(selected.model.id, runtime.model_slot.load().model.id);
-        assert_eq!(runtime.app.state.projection.model(), selected.model.spec());
+        assert_eq!(
+            runtime.app.state.projection.model(),
+            Some(&selected.model.id)
+        );
         release_runtime(runtime);
     });
 }
@@ -88,10 +92,15 @@ fn workflow_toggle_completion_does_not_mutate_another_runtime() {
         let (untouched_manager, untouched_root) = untouched.handles.manager_and_root();
         let untouched_actor = untouched_manager.actor(untouched_root).unwrap();
         let initial_actor_config = untouched_actor.effective_config().unwrap();
-        let initial_actor_model = initial_actor_config.settings.model.spec();
+        let initial_actor_model = initial_actor_config.settings.model.id.clone();
         let initial_actor_mode = initial_actor_config.mode.clone();
         let initial_actor_workflow = initial_actor_config.settings.workflow;
-        wait_projected_option(&untouched, "model", &initial_actor_config.model.spec()).await;
+        wait_projected_option(
+            &untouched,
+            "model",
+            &initial_actor_config.model.id.to_string(),
+        )
+        .await;
         let initial_options = untouched.coordinator.read().options();
         let initial_app_model = untouched.app.state.projection.model().to_owned();
 
@@ -102,7 +111,7 @@ fn workflow_toggle_completion_does_not_mutate_another_runtime() {
         assert!(!untouched.app.root_config().workflow);
         assert_eq!(untouched.app.state.projection.model(), initial_app_model);
         let untouched_config = untouched_actor.effective_config().unwrap();
-        assert_eq!(untouched_config.settings.model.spec(), initial_actor_model);
+        assert_eq!(untouched_config.settings.model.id, initial_actor_model);
         assert_eq!(untouched_config.mode, initial_actor_mode);
         assert_eq!(untouched_config.settings.workflow, initial_actor_workflow);
         let values = |snapshot: SessionOptionsSnapshot| {
@@ -531,10 +540,7 @@ fn pending_fast_runtime() -> SessionRuntime {
             _ => None,
         })
         .unwrap();
-    config.options.insert(
-        makima_agent::session::options::FAST_PENDING_MODEL_OPTION_ID.into(),
-        config.model.clone(),
-    );
+    config.options.pending_fast_model = Some(config.model.clone());
     journal
         .commit(makima_agent::journal::JournalCommit {
             changes: vec![makima_agent::journal::JournalChange {
@@ -591,7 +597,7 @@ fn restored_fast_lands_on_the_discovered_model_once(switch: Option<&str>, settle
         let queued = queued.commit_when_ready(Some(change)).await.unwrap().config;
         assert!(runtime.project_config(&queued));
         let settled = settled_config(&actor).await;
-        assert_eq!(&*settled.model.id, settled_model);
+        assert_eq!(&*settled.model.id.id, settled_model);
         assert!(settled.fast);
         assert_eq!(commits.try_iter().count(), 2);
         assert!(pending_fast_model(&runtime).is_none());
@@ -636,7 +642,7 @@ fn model_switch_supersedes_pending_fast_before_stale_discovery() {
         assert_eq!(discovered.generation, switched.generation);
         assert!(!runtime.project_config(&discovered));
         let settled = settled_config(&actor).await;
-        assert_eq!(&*settled.model.id, SWITCHED_FAST_MODEL);
+        assert_eq!(&*settled.model.id.id, SWITCHED_FAST_MODEL);
         assert!(!settled.fast);
         assert!(pending_fast_model(&runtime).is_none());
         release_runtime(runtime);
@@ -695,7 +701,7 @@ fn combined_model_thinking_toggle_uses_predecessor_atomically() {
         let commit = combined.await.unwrap().config;
         assert!(commit.config.workflow);
         assert!(commit.config.thinking.is_enabled());
-        assert_eq!(commit.config.model.id, "replacement");
+        assert_eq!(&*commit.config.model.id.id, "replacement");
         release_runtime(runtime);
     });
 }
@@ -870,7 +876,7 @@ fn retired_runtime_completion_and_projection_are_ignored() {
             let app = &event_loop.sessions[0].app;
             assert_eq!(
                 app.state.projection.model(),
-                model_named("replacement-model").spec()
+                Some(&model_named("replacement-model").id)
             );
             assert_eq!(app.root_mode().id_key(), "build");
             assert_eq!(app.root_config().thinking, replacement_thinking);
@@ -901,10 +907,10 @@ fn lua_model_option_updates_actor_policy() {
         let coordinator = runtime.coordinator.clone();
         let target_model = model_named("test-model");
         let version = coordinator.read().options().version;
-        let spec = target_model.spec();
+        let value = target_model.id.to_string();
         let setter = smol::spawn(async move {
             coordinator
-                .set_option_if_version("model", spec, Some(version))
+                .set_option_if_version("model", value, Some(version))
                 .await
         });
         reservation
@@ -919,13 +925,10 @@ fn lua_model_option_updates_actor_policy() {
             .unwrap();
         setter.await.unwrap();
         runtime.config_commits.recv_async().await.unwrap();
+        assert_eq!(actor.effective_config().unwrap().model.id, target_model.id);
         assert_eq!(
-            actor.effective_config().unwrap().model.spec(),
-            target_model.spec()
-        );
-        assert_eq!(
-            runtime.coordinator.read().model().unwrap().as_ref(),
-            target_model.spec()
+            runtime.coordinator.read().model(),
+            Some(target_model.id.clone())
         );
         release_runtime(runtime);
     });
@@ -1066,7 +1069,7 @@ fn direct_option_changes_project_into_tui_and_reload_state() {
     assert!(runtime.app.root_config().workflow);
     let (manager, root) = runtime.handles.manager_and_root();
     let policy = manager.effective_config(root).unwrap().unwrap();
-    assert_eq!(policy.model.spec(), runtime.model_slot.load().model.spec());
+    assert_eq!(policy.model.id, runtime.model_slot.load().model.id);
     assert!(policy.workflow);
     assert!(!policy.fast);
 
@@ -1155,11 +1158,13 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
         let mut stored = folded.scopes[&Some(root)].config.clone().unwrap();
         stored
             .options
+            .values
             .insert(PERSISTENT.into(), ENABLED_VALUE.into());
         stored
             .options
+            .values
             .insert(TRANSIENT.into(), ENABLED_VALUE.into());
-        stored.options.remove(NEW_DEFAULT);
+        stored.options.values.remove(NEW_DEFAULT);
         session.push_state(StoredStateRecord {
             seq: session.state().last().unwrap().seq + 1,
             agent: Some(root),
@@ -1191,15 +1196,15 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
     assert!(manager.actor(root).unwrap().latest_ticket().is_none());
     let expected = runtime.coordinator.read().options().config_values();
     assert_eq!(
-        expected[PERSISTENT],
+        expected.values[PERSISTENT],
         if resumed {
             ENABLED_VALUE
         } else {
             DISABLED_VALUE
         }
     );
-    assert_eq!(expected[TRANSIENT], DISABLED_VALUE);
-    assert_eq!(expected[NEW_DEFAULT], DISABLED_VALUE);
+    assert_eq!(expected.values[TRANSIENT], DISABLED_VALUE);
+    assert_eq!(expected.values[NEW_DEFAULT], DISABLED_VALUE);
     let snapshot = manager.journal().snapshot();
     assert_eq!(manager.journal().published_revision(), snapshot.revision);
     let folded = snapshot.fold().unwrap();
@@ -1361,7 +1366,7 @@ fn replacement_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool, r
         &PermissionAnswer::AllowSession,
     );
     let mut replacement = if reset { harness.session() } else { session };
-    replacement.model = runtime.app.root_config().model.spec();
+    replacement.model = runtime.app.root_config().model.id.clone();
     replacement.meta.session_rules = vec![makima_storage::sessions::StoredRule {
         tool: "bash".into(),
         scope: Some("target".into()),
@@ -1555,7 +1560,7 @@ fn observed_cwds(event_loop: &EventLoop<'_>, host: &PluginHost) -> Vec<String> {
 fn failed_directory_persistence_does_not_publish_actor_context() {
     with_event_loop(|event_loop| {
         let model = event_loop.sessions[0].app.root_config().model.clone();
-        let session = AppSession::new(&model.spec(), &event_loop.ctx.workspace_cwd);
+        let session = AppSession::new(model.id.clone(), &event_loop.ctx.workspace_cwd);
         let prepared = event_loop
             .ctx
             .prepare_runtime_with_provider(
@@ -1590,12 +1595,12 @@ fn failed_directory_persistence_does_not_publish_actor_context() {
 fn session_model_picker_commits_provider_and_options_together(thinking: &str, fast: bool) {
     use crate::components::model_picker::ModelPicker;
     use crate::model_capabilities::test_support::seeded;
-    use makima_providers::{RequestOptions, ThinkingSupport};
+    use makima_providers::{ModelSettings, ThinkingSupport};
 
     const MODEL: &str = "anthropic/picker-committed-model";
     const PROMPT: &str = "record picker selection";
 
-    struct RecordingProvider(flume::Sender<(String, RequestOptions)>);
+    struct RecordingProvider(flume::Sender<(ModelId, ModelSettings)>);
 
     impl Provider for RecordingProvider {
         fn stream_message<'a>(
@@ -1605,7 +1610,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-            options: RequestOptions,
+            options: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a makima_providers::Invocation,
             _delivery: makima_providers::RequestDelivery,
@@ -1614,7 +1619,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
             Result<makima_providers::StreamResponse, makima_providers::AgentError>,
         > {
             Box::pin(async move {
-                self.0.send((model.spec(), options)).unwrap();
+                self.0.send((model.id.clone(), options)).unwrap();
                 std::future::pending().await
             })
         }
@@ -1664,8 +1669,8 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         event_loop
             .ctx
             .catalog
-            .specs()
-            .store(Some(Arc::new(vec![MODEL.into()])));
+            .models()
+            .store(Some(Arc::new(vec![model_id(MODEL)])));
         event_loop.sync_orchestration();
         event_loop.sync_model_discovery();
         let app = &mut event_loop.sessions[0].app;
@@ -1675,14 +1680,14 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
             seeded(
                 &[(
                     MODEL,
-                    ModelCapabilities::from(&adjusted(Model::from_spec(MODEL).unwrap())),
+                    ModelCapabilities::from(&adjusted(Model::from_id(model_id(MODEL)))),
                 )],
                 &[],
             ),
         );
         app.run_builtin(BuiltinAction::ModelPicker);
         app.update(Msg::Paste(MODEL.split_once('/').unwrap().1.into()));
-        assert_eq!(app.model_picker.highlighted_spec(), Some(MODEL));
+        assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
         app.update(Msg::Key(crate::components::key(KeyCode::Tab)));
         app.update(Msg::Paste(thinking.into()));
         app.update(Msg::Key(crate::components::key(KeyCode::Tab)));
@@ -1700,8 +1705,9 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         let expected_thinking = thinking.parse::<DomainThinkingConfig>().unwrap();
         assert!(
             matches!(actions.as_slice(), [Action::SelectPinnedModel { target, selection }]
-                if target.target.id() == root && selection.spec.as_deref() == Some(MODEL)
-                    && selection.thinking == Some(expected_thinking) && selection.fast == Some(fast))
+                if target.target.id() == root && selection.model_id() == Some(model_id(MODEL))
+                    && selection.settings.thinking == Some(expected_thinking)
+                    && selection.settings.fast == Some(fast))
         );
         event_loop.dispatch(0, actions);
         finish_selection(event_loop);
@@ -1713,20 +1719,19 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         assert!(Arc::ptr_eq(&after.config.provider, &tracked));
         let view = runtime.app.state.projection.fold().unwrap();
         let projected = view.scopes[&Some(root)].config.as_ref().unwrap();
-        assert_eq!(runtime.app.state.projection.model(), MODEL);
-        assert_eq!(projected.model, MODEL);
+        assert_eq!(runtime.app.state.projection.model(), Some(&model_id(MODEL)));
+        assert_eq!(projected.model, model_id(MODEL));
         let stored = AppSession::load(runtime.id(), &event_loop.ctx.storage).unwrap();
         let stored_view = stored.latest_state().unwrap();
         assert_eq!(
             stored_view.scopes[&Some(root)].config.as_ref(),
             Some(projected)
         );
-        assert_eq!(after.config.model.spec(), MODEL);
-        let expected = RequestOptions {
+        assert_eq!(after.config.model.id, model_id(MODEL));
+        let expected = after.config.model.clamp(ModelSettings {
             thinking: expected_thinking,
             fast,
-        }
-        .clamped(&after.config.model);
+        });
         assert_eq!(projected.thinking, Some(expected.thinking.into()));
         assert_eq!(projected.fast, expected.fast);
         assert_eq!(after.config.thinking, expected.thinking);
@@ -1735,7 +1740,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         event_loop.submit_text(0, PROMPT.into()).unwrap();
         assert_eq!(
             received.recv_timeout(SESSION_OP_TIMEOUT).unwrap(),
-            (MODEL.into(), expected)
+            (model_id(MODEL), expected)
         );
     });
 }

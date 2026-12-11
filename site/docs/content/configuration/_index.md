@@ -246,7 +246,7 @@ makima.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `auto_mode` | boolean | `false` | - | Classify every bash command before executing it (accept/deny with reason). |
-| `auto_model` | string | - | - | Model spec for the bash auto-mode classifier. Unset: inherits the current session model. |
+| `auto_model` | string | - | - | Model for the bash auto-mode classifier, as `provider/model-id`. Unset: inherits the current session model. |
 | `auto_timeout_secs` | integer | `30` | 5 | Stop the auto-mode classifier after this many seconds and fall back to normal permission handling. |
 | `background_on_timeout` | boolean | `false` | - | Move a command that hits its timeout to the background instead of killing it. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool's model output. |

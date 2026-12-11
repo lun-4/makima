@@ -19,6 +19,7 @@ use crate::{
     ActorWorkIdentity, ActorWorkKind, DoneReason, McpPromptRef, ModeRegistry, ToolOutput,
     TurnResult,
 };
+use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_providers::{
@@ -111,7 +112,7 @@ impl Provider for GatedHeadlessProvider {
         _: &'a str,
         _: &'a Value,
         events: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -445,7 +446,7 @@ fn scripted_registry() -> Arc<ToolRegistry> {
 
 fn interactive_params(session_id: MakimaId, history: Vec<Message>) -> InteractiveParams {
     InteractiveParams {
-        model: Model::from_spec(TEST_MODEL).unwrap(),
+        model: Model::from_id(ModelId::parse(TEST_MODEL).unwrap()),
         providers: Arc::default(),
         config: AgentConfig::default(),
         permissions_config: PermissionsConfig::default(),
@@ -500,7 +501,7 @@ fn coordinator_binding(
                 .map_err(|error| error.to_string())?;
             let prepare: ModelPreparer = Arc::new(move |spec| {
                 let provider = Arc::clone(&provider);
-                let model = Model::from_spec(&spec).unwrap();
+                let model = Model::from_id(spec);
                 Box::pin(async move { Ok(PreparedProvider { provider, model }) })
             });
             match initialization {
@@ -523,8 +524,8 @@ fn coordinator(session_id: MakimaId, checkpoint: Checkpoint) -> SessionCoordinat
         session_id,
         catalog: Default::default(),
         definitions: builtin_option_definitions(
-            Arc::from(TEST_MODEL),
-            [Arc::from(TEST_MODEL)],
+            &ModelId::parse(TEST_MODEL).unwrap(),
+            [ModelId::parse(TEST_MODEL).unwrap()],
             false,
             false,
             false,
@@ -599,7 +600,7 @@ fn tui_backend(
 ) {
     let cwd = PathBuf::from(ADMITTED_CWD);
     let (provider, requests) = recording();
-    let model = Model::from_spec(TEST_MODEL).unwrap();
+    let model = Model::from_id(ModelId::parse(TEST_MODEL).unwrap());
     let (events, received) = flume::unbounded();
     let params = AgentParams {
         agent_id: AgentId::generate(),
@@ -717,7 +718,7 @@ fn a_setup_failure_reaches_the_user(has_policy: bool, tui: bool) {
             let model = emitted.next().unwrap();
             assert_eq!(model.presentation(), Some(PRESENTATION));
             assert!(
-                matches!(model.event, AgentEvent::ModelSwitched { spec, .. } if spec == TEST_MODEL)
+                matches!(model.event, AgentEvent::ModelSwitched { model, .. } if model.to_string() == TEST_MODEL)
             );
         }
         if tui {
@@ -1076,12 +1077,15 @@ fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
         let mut definition = crate::ModeDef::default_for(crate::ModeId::Plan);
         definition.restrict_write_to = Some(plan_path.clone());
         let cwd = directory.path().to_string_lossy();
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &cwd);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &cwd,
+        );
         let root_id = AgentId::generate();
         session.bind_root_id(root_id).unwrap();
         session
             .resolve_legacy_config(makima_storage::session_state::StoredAgentConfig {
-                model: TEST_MODEL.into(),
+                model: ModelId::parse(TEST_MODEL).unwrap(),
                 cwd: cwd.into_owned(),
                 mode: definition.stored_snapshot(&AgentMode::Plan(plan_path)),
                 thinking: None,
@@ -1094,7 +1098,7 @@ fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
         session.save(&storage).unwrap();
         let id = session.id;
         let mut params = interactive_params(id, Vec::new());
-        params.model = Model::from_spec(STARTUP_MODEL).unwrap();
+        params.model = Model::from_id(ModelId::parse(STARTUP_MODEL).unwrap());
         let opening = open_session(
             &storage,
             SessionSource::Existing(id),
@@ -1108,7 +1112,7 @@ fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
         )
         .unwrap();
         assert!(opening.warning.is_some());
-        assert_eq!(opening.model.spec(), STARTUP_MODEL);
+        assert_eq!(opening.model.id.to_string(), STARTUP_MODEL);
         params.model = opening.model.clone();
         let (checkpoint, _lock, recovered) =
             opening.recover(&storage, &params.modes).await.unwrap();
@@ -1133,7 +1137,7 @@ fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
                     assert!(root.actor().is_err());
                     let config = initialization.unwrap().actor.config_snapshot().unwrap();
                     assert!(crate::modes::is_read_only_fallback(&config.config.mode));
-                    assert_eq!(config.config.model.spec(), STARTUP_MODEL);
+                    assert_eq!(config.config.model.id.to_string(), STARTUP_MODEL);
                     let view = manager.journal().snapshot().fold().unwrap();
                     let stored = view.scopes[&Some(root_id)].config.as_ref().unwrap();
                     assert_eq!(stored.model, expected_config.model);
@@ -1166,20 +1170,20 @@ fn restored_plan_fallback_publication(reject_binding: bool, deferred: bool) {
         if reject_binding {
             assert!(initialized.unwrap_err().contains(BINDING_ERROR));
             assert_eq!(config.mode.id, recovered_config.mode.id);
-            assert_eq!(config.model, TEST_MODEL);
+            assert_eq!(config.model, ModelId::parse(TEST_MODEL).unwrap());
         } else {
             let effective = initialized.unwrap().effective_config().unwrap().unwrap();
             assert!(crate::modes::is_read_only_fallback(&effective.mode));
-            assert_eq!(effective.model.spec(), STARTUP_MODEL);
+            assert_eq!(effective.model.id.to_string(), STARTUP_MODEL);
             if deferred {
                 assert!(handle.runner_start.is_some());
                 let template = bounded(handle.template.recv_async()).await.unwrap();
                 assert_eq!(template.mode, effective.mode);
                 assert_eq!(config.mode.id, recovered_config.mode.id);
-                assert_eq!(config.model, TEST_MODEL);
+                assert_eq!(config.model, ModelId::parse(TEST_MODEL).unwrap());
             } else {
                 assert_eq!(config.mode.id, effective.mode.id().key());
-                assert_eq!(config.model, STARTUP_MODEL);
+                assert_eq!(config.model, ModelId::parse(STARTUP_MODEL).unwrap());
             }
         }
         assert!(requests.is_empty());
@@ -1196,7 +1200,10 @@ fn permissions_restore_and_bind_before_root_ready(seed_yolo: bool, stored_yolo: 
     const RULE_SCOPE: &str = "blocked *";
     smol::block_on(async {
         let root_id = AgentId::generate();
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         session.bind_root_id(root_id).unwrap();
         let rules = vec![makima_storage::sessions::StoredRule {
             tool: RULE_TOOL.into(),
@@ -1285,7 +1292,10 @@ fn folded_config_is_installed_before_recovered_root_binding(
         let directory = tempfile::tempdir().unwrap();
         let cwd = directory.path().to_path_buf();
         let root_id = AgentId::generate();
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         session.bind_root_id(root_id).unwrap();
         let definition = crate::ModeDef {
             id: crate::ModeId::parse(MODE_NAME),
@@ -1296,7 +1306,7 @@ fn folded_config_is_installed_before_recovered_root_binding(
         };
         let mode = AgentMode::Custom(definition.id.clone());
         let stored = makima_storage::session_state::StoredAgentConfig {
-            model: RESTORED_MODEL.into(),
+            model: ModelId::parse(RESTORED_MODEL).unwrap(),
             cwd: cwd.to_string_lossy().into_owned(),
             mode: definition.stored_snapshot(&mode),
             thinking: Some(makima_providers::ThinkingConfig::Off.into()),
@@ -1316,7 +1326,7 @@ fn folded_config_is_installed_before_recovered_root_binding(
         let handle = spawn_interactive_with_binding(
             params,
             Box::new(move |model| {
-                assert_eq!(model.spec(), RESTORED_MODEL);
+                assert_eq!(model.id.to_string(), RESTORED_MODEL);
                 prepared.send(()).unwrap();
                 Box::pin(async move { Ok(PreparedProvider { model, provider }) })
             }),
@@ -1325,7 +1335,7 @@ fn folded_config_is_installed_before_recovered_root_binding(
                 Box::pin(async move {
                     assert!(root.actor().is_err());
                     let config = initialization.unwrap().actor.config_snapshot().unwrap();
-                    assert_eq!(config.config.model.spec(), stored.model);
+                    assert_eq!(config.config.model.id, stored.model);
                     assert_eq!(config.config.context.cwd(), Path::new(&stored.cwd));
                     assert_eq!(config.config.mode, mode);
                     assert_eq!(config.config.mode_def.as_ref(), Some(&definition));
@@ -1374,7 +1384,10 @@ fn fresh_root_seeds_configured_compaction_strategy() {
 #[test_case(true; "hidden_root_initializer")]
 fn cancelled_recovered_startup_settles_readiness_without_running_provider(initialize: bool) {
     smol::block_on(async {
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         let root_id = AgentId::generate();
         session.bind_root_id(root_id).unwrap();
         let mut params = interactive_params(session.id, Vec::new());
@@ -1432,7 +1445,10 @@ fn rejected_recovery_publication_never_activates_root_or_prepares_provider() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         let root_id = AgentId::generate();
         session.bind_root_id(root_id).unwrap();
         let mut params = interactive_params(session.id, Vec::new());
@@ -1481,7 +1497,8 @@ fn unsaved_extracted_compaction_fails_its_turn() {
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let root_id = AgentId::generate();
         let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
-            TEST_MODEL, &TEST_CWD,
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
         );
         session.bind_root_id(root_id).unwrap();
         session.push_message(Message::user(FIRST.into()));
@@ -1557,7 +1574,8 @@ fn recovered_startup_preserves_identity_and_resumes_work(continue_turns: bool) {
         let root_id = AgentId::generate();
         let turn = TurnId::generate();
         let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
-            TEST_MODEL, &TEST_CWD,
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
         );
         session.bind_root_id(root_id).unwrap();
         session.push_message(Message::user(ORIGINAL_RECOVERY_INPUT.into()));
@@ -1645,7 +1663,10 @@ fn oversized_results_survive_headless_restart_and_wake() {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         let session_id = session.id;
         let provider: Arc<dyn Provider> = MockProvider::repeating(oversized_response);
         let coordinator = coordinator(session_id, checkpoint());
@@ -1872,7 +1893,10 @@ fn startup_checkpoint_publishes_coherent_config_and_rules_once(yolo: Option<bool
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
-        let session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         let mut params = interactive_params(session.id, Vec::new());
         params.yolo = seed;
         let (provider, requests) = recording();
@@ -1921,7 +1945,7 @@ fn startup_checkpoint_publishes_coherent_config_and_rules_once(yolo: Option<bool
         assert_eq!(view.scopes[&None].yolo, yolo);
         assert_eq!(
             view.scopes[&Some(root.id())].config.as_ref().unwrap().model,
-            TEST_MODEL
+            ModelId::parse(TEST_MODEL).unwrap()
         );
         let before = journal.snapshot();
         bounded(checkpoint_startup_config(&root, &coordinator))
@@ -1983,7 +2007,10 @@ fn startup_checkpoint_adopts_the_actor_history_identity(restored: bool) {
     smol::block_on(async {
         let state = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
-        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+        let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
+        );
         let root_id = AgentId::generate();
         let initial = restored.then(|| {
             let mut history = History::new(vec![Message::user(SAVED_OUTPUT.into())]);
@@ -2045,7 +2072,7 @@ fn startup_checkpoint_adopts_the_actor_history_identity(restored: bool) {
                 root.clone(),
                 Arc::new(move |spec| {
                     let provider = Arc::clone(&provider);
-                    let model = Model::from_spec(&spec).unwrap();
+                    let model = Model::from_id(spec);
                     Box::pin(async move { Ok(PreparedProvider { provider, model }) })
                 }),
                 Arc::new(|_| {}),
@@ -2607,7 +2634,7 @@ fn headless_queued_settings_survive_config_change() {
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                 model: Some(PreparedProvider {
                     provider: second_provider.clone(),
-                    model: Model::from_spec("anthropic/claude-opus-4-8").unwrap(),
+                    model: Model::from_id(ModelId::new("anthropic", "claude-opus-4-8")),
                 }),
                 fast: Some(true),
                 workflow: Some(true),
@@ -2834,7 +2861,8 @@ fn extracted_compaction_replays_only_when_suspension_stopped_it(suspended: bool)
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let root_id = AgentId::generate();
         let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
-            TEST_MODEL, &TEST_CWD,
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
         );
         session.bind_root_id(root_id).unwrap();
         session.push_message(Message::user(FIRST.into()));
@@ -3049,7 +3077,8 @@ fn cancelled_pre_turn_compaction_keeps_the_prompt(turn_scoped: bool) {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let mut session = Session::<Message, makima_providers::TokenUsage, ToolOutput>::new(
-            TEST_MODEL, &TEST_CWD,
+            ModelId::parse(TEST_MODEL).unwrap(),
+            &TEST_CWD,
         );
         session.bind_root_id(AgentId::generate()).unwrap();
         session.push_message(Message::user(FIRST.into()));
@@ -3513,7 +3542,7 @@ impl Provider for ToolRoundProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         _: RequestDelivery,
@@ -3744,8 +3773,10 @@ fn binding_precedes_first_admission(restored: bool) {
         let root_id = AgentId::generate();
         params.root_id = Some(root_id);
         if restored {
-            let mut session =
-                Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+            let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+                ModelId::parse(TEST_MODEL).unwrap(),
+                &TEST_CWD,
+            );
             session.id = session_id;
             session.bind_root_id(root_id).unwrap();
             params.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
@@ -3866,7 +3897,10 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
     };
     let stored = result.to_stored(session_id, Some(&store)).unwrap();
     assert!(matches!(&stored.text, StoredPayload::Offloaded(_)));
-    let mut session = Session::<Message, TokenUsage, ToolOutput>::new(TEST_MODEL, &TEST_CWD);
+    let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
+        ModelId::parse(TEST_MODEL).unwrap(),
+        &TEST_CWD,
+    );
     session.id = session_id;
     if persistent {
         manager.journal().bind_session(session_id).unwrap();

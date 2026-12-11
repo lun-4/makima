@@ -23,7 +23,7 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
             _: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             _: RequestDelivery,
@@ -71,7 +71,7 @@ fn sdk_created_session_restores_title_tool_output_post_and_cost() {
     let modes = Arc::new(ModeRegistry::builtin());
     let policy = Arc::new(ModelPolicy::default());
     let cwd = dir.path().to_str().unwrap();
-    let seed = AppSession::new(&model.spec(), cwd);
+    let seed = AppSession::new(model.id.clone(), cwd);
     let id = seed.id;
     smol::block_on(futures_lite::future::race(
         async {
@@ -217,10 +217,11 @@ fn resumed_compacted_session_shows_only_the_checkpoint() {
 #[test_case(true; "ambiguous_legacy_link")]
 fn legacy_post_link_opens_migrated_chat_after_disk_restore(ambiguous: bool) {
     const TRANSCRIPT: &str = "legacy-linked-transcript";
+    const LEGACY_MODEL: &str = "provider/m";
     let tmp = TempDir::new().unwrap();
     let mut app = app_without_splash();
     let id = app.session_projection().id;
-    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":"m", "cwd":"/tmp", "created_at":1});
+    let header = serde_json::json!({"t":"header", "v":2, "id":id, "model":LEGACY_MODEL, "cwd":"/tmp", "created_at":1});
     let meta = serde_json::json!({"t":"meta", "title":"legacy", "token_usage":TokenUsage::default(), "updated_at":2,
         "subagents":[{"tool_use_id":TRANSCRIPT, "name":TRANSCRIPT, "ambiguous":ambiguous}]});
     let history =
@@ -538,7 +539,7 @@ fn reset_session_request_keeps_completion_lifecycle_active() {
 #[test]
 fn session_switch_cancels_completion_lifecycle_once() {
     let (mut app, probe, _producer) = lifecycle_app();
-    let session = AppSession::new("test-model", "/tmp/test");
+    let session = AppSession::new(test_model().id, "/tmp/test");
 
     app.apply_loaded_session(session, &test_model());
 
@@ -751,7 +752,7 @@ fn picker_escape_restores_chat() {
 
 #[test]
 fn session_has_content_covers_each_branch() {
-    let mut session = AppSession::new("test-model", "/tmp/test");
+    let mut session = AppSession::new(test_model().id, "/tmp/test");
     assert!(!session_has_content(
         &SessionJournal::from_session(&session).unwrap().projection()
     ));

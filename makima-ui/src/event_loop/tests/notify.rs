@@ -165,7 +165,7 @@ fn status_bar_global_cost_grows_after_actor_turns() {
                 assert_eq!(snapshot["usage"]["total"]["cost"], json!(cost));
                 assert_eq!(
                     requests_rx.try_recv().unwrap(),
-                    crate::components::test_model().spec()
+                    crate::components::test_model().id
                 );
                 let app = &mut event_loop.sessions[0].app;
                 app.active_chat = child_chat;

@@ -14,7 +14,7 @@ use makima_agent::session::options::SessionOptionError;
 use makima_agent::tools::{
     Deadline, RequestTools, ToolAudience, ToolContext, TurnToolBindings, TurnToolRoute,
 };
-use makima_providers::{ModelError, ModelSelection, RequestOptions};
+use makima_providers::{ModelError, ModelSelection, ModelSelectionPatch, ModelSettings};
 use makima_storage::session_state::{
     SessionStateView, StoredAgentConfig, StoredAgentRecord, StoredAgentSpec, StoredForkInputs,
 };
@@ -74,15 +74,15 @@ pub(super) async fn prepare(
         context
             .providers
             .listings()
-            .find(|provider| provider.id == model.provider.as_ref())
-            .is_some_and(|provider| provider.models.iter().any(|info| info.id == model.id))
+            .find(|provider| provider.id == model.id.provider.as_ref())
+            .is_some_and(|provider| provider.models.iter().any(|info| *info.id == *model.id.id))
     };
     if !catalog_contains_model() {
         let mut warnings = Vec::new();
         context
             .providers
             .fetch_all(&context.model_policy, true, |batch| {
-                if batch.provider.as_deref() == Some(model.provider.as_ref()) {
+                if batch.provider.as_deref() == Some(model.id.provider.as_ref()) {
                     warnings.extend(batch.warnings);
                 }
             })
@@ -95,7 +95,7 @@ pub(super) async fn prepare(
                 }
             } else {
                 ReactivationError::ProviderUnavailable {
-                    provider: model.provider.to_string(),
+                    provider: model.id.provider.to_string(),
                     reason: warnings.join("; "),
                 }
             });
@@ -131,18 +131,14 @@ pub(super) async fn prepare(
     let config = EffectiveAgentConfig::from_stored(stored, prepared, (mode, definition))
         .map_err(|error| not_restorable(error.to_string()))?
         .with_mode_authority(ceiling);
-    let opts = RequestOptions {
+    let opts = ModelSettings {
         thinking: config.thinking,
         fast: config.fast,
     };
     let audience = ToolAudience::parse_name(&spec.audience)
         .ok_or_else(|| not_restorable(format!("unknown saved audience: {}", spec.audience)))?;
     let options = SessionOptions {
-        selection: ModelSelection {
-            spec: Some(config.model.spec().into()),
-            thinking: Some(opts.thinking),
-            fast: Some(opts.fast),
-        },
+        selection: ModelSelectionPatch::from(ModelSelection::new(config.model.id.clone(), opts)),
         system: Some(spec.system.clone()),
         replace_system: spec.replace_system,
         messages: Vec::new(),
@@ -394,14 +390,14 @@ mod tests {
         let mut template = stub_ctx(&AgentMode::Build);
         template.cwd = directory.path().into();
         template.providers = Arc::new(offline_registry(vec![(
-            template.model.provider.as_ref(),
-            vec![ModelInfo::id_only(template.model.id.clone())],
+            template.model.id.provider.as_ref(),
+            vec![ModelInfo::id_only(template.model.id.id.to_string())],
         )]));
         let mut definition = ModeDef::default_for(ModeId::Plan);
         definition.restrict_write_to = Some(plan_path.clone());
         let stored = StoredAgentConfig {
             cwd: directory.path().to_string_lossy().into_owned(),
-            model: template.model.spec(),
+            model: template.model.id.clone(),
             thinking: None,
             fast: false,
             workflow: false,

@@ -24,8 +24,8 @@ use makima_lua::test_support::bounded;
 use makima_lua::{PluginHost, RestoreItem, agent_errors::AgentApiError};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    RequestDelivery, Role, StopReason, StreamResponse, TokenUsage,
 };
 use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, StoredAgentLifecycle};
 use serde_json::{Value, json};
@@ -181,7 +181,7 @@ end
 
 makima.agent.resolve_model = function(ctx, opts)
   recorder.resolve_opts = opts
-  return { spec = "test/model" }
+  return { provider = "test", id = "model" }
 end
 
 makima.agent.system_prompt = function(ctx, opts)
@@ -522,7 +522,7 @@ fn model_spec_forwards_full_spec_to_resolve_model() {
     let opts = snap["resolve_opts"]
         .as_object()
         .expect("resolve_opts missing");
-    assert_eq!(opts["spec"], json!(FULL_MODEL_SPEC));
+    assert_eq!(opts["model"], json!(FULL_MODEL_SPEC));
     assert!(
         opts.get("tier").is_none_or(Value::is_null),
         "tier should be unset when only model spec is given"
@@ -544,8 +544,8 @@ fn model_spec_ignored_when_allow_model_off() {
         .as_object()
         .expect("resolve_opts missing");
     assert!(
-        opts.get("spec").is_none_or(Value::is_null),
-        "spec should not be forwarded when allow_model is off"
+        opts.get("model").is_none_or(Value::is_null),
+        "model should not be forwarded when allow_model is off"
     );
 }
 
@@ -1386,7 +1386,7 @@ makima.agent.spawn = function(ctx, opts)
 end
 
 makima.agent.resolve_model = function(ctx, opts)
-  return { spec = "anthropic/claude-sonnet-4-20250514" }
+  return { provider = "anthropic", id = "claude-sonnet-4-20250514" }
 end
 
 makima.agent.system_prompt = function(ctx, opts)
@@ -1484,7 +1484,7 @@ fn task_system_is_fixed_from_admitted_recorded_context(subagent_type: &str) {
             system: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             _: RequestDelivery,
@@ -1846,7 +1846,7 @@ impl Provider for GatedProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1875,7 +1875,7 @@ impl Provider for SteeringReportProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -2626,7 +2626,7 @@ impl Provider for NestedTaskProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -2692,7 +2692,7 @@ makima.agent.spawn = function(ctx, opts)
     opts.auto_deliver = false
     return real_spawn(ctx, opts)
 end
-makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet-4-20250514" } end
+makima.agent.resolve_model = function() return { provider = "anthropic", id = "claude-sonnet-4-20250514" } end
 "#;
     struct ContextProvider {
         requests: flume::Sender<(bool, String)>,
@@ -2706,7 +2706,7 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
             system: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             _: RequestDelivery,
@@ -2731,7 +2731,7 @@ makima.agent.resolve_model = function() return { spec = "anthropic/claude-sonnet
     let directory = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(directory.path().into());
     let mut session = TestSession::new(
-        &support::default_model().spec(),
+        support::default_model().id,
         directory.path().to_str().unwrap(),
     );
     session.save(&state).unwrap();
@@ -2887,7 +2887,7 @@ impl Provider for TaskListProvider {
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,

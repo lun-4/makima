@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use makima_domain::RwLockExt;
+use makima_domain::{ModelId, RwLockExt};
 
 use crate::model::ModelTier;
 
-/// Keyed by tier (not spec) so inserting a model automatically evicts the
+/// Keyed by tier (not model) so inserting a model automatically evicts the
 /// previous holder.
-pub type TierOverrides = BTreeMap<ModelTier, String>;
+pub type TierOverrides = BTreeMap<ModelTier, ModelId>;
 
 type Persist = Box<dyn Fn(&TierOverrides) + Send + Sync>;
 
@@ -38,31 +38,31 @@ impl ModelTiers {
         }))
     }
 
-    /// The spec the user assigned to `tier`, whatever its provider.
-    pub fn tier_override(&self, tier: ModelTier) -> Option<String> {
+    /// The model the user assigned to `tier`, whatever its provider.
+    pub fn tier_override(&self, tier: ModelTier) -> Option<ModelId> {
         self.0.overrides.read_unpoisoned().get(&tier).cloned()
     }
 
-    /// Tiers whose override points at `spec`, in descending tier order.
-    pub fn override_tiers(&self, spec: &str) -> Vec<ModelTier> {
-        override_tiers_in(&self.0.overrides.read_unpoisoned(), spec)
+    /// Tiers whose override points at `model`, in descending tier order.
+    pub fn override_tiers(&self, model: &ModelId) -> Vec<ModelTier> {
+        override_tiers_in(&self.0.overrides.read_unpoisoned(), model)
     }
 
-    /// A spec may hold several tiers; the strongest agent tier wins, and
+    /// A model may hold several tiers; the strongest agent tier wins, and
     /// Compaction only when it is the sole assignment. Without an override the
     /// descriptor's tier stands, else Medium.
-    pub fn tier_for(&self, spec: &str, declared: Option<ModelTier>) -> ModelTier {
-        tier_for_in(&self.0.overrides.read_unpoisoned(), spec, declared)
+    pub fn tier_for(&self, model: &ModelId, declared: Option<ModelTier>) -> ModelTier {
+        tier_for_in(&self.0.overrides.read_unpoisoned(), model, declared)
     }
 
-    pub fn assign(&self, spec: String, tier: ModelTier) {
+    pub fn assign(&self, model: ModelId, tier: ModelTier) {
         self.update(|overrides| {
-            overrides.insert(tier, spec);
+            overrides.insert(tier, model);
         });
     }
 
-    pub fn unassign(&self, spec: &str, tier: ModelTier) {
-        self.update(|overrides| unset(overrides, spec, tier));
+    pub fn unassign(&self, model: &ModelId, tier: ModelTier) {
+        self.update(|overrides| unset(overrides, model, tier));
     }
 
     /// Persisting must never run while holding the lock.
@@ -78,23 +78,27 @@ impl ModelTiers {
     }
 }
 
-fn unset(overrides: &mut TierOverrides, spec: &str, tier: ModelTier) {
-    if overrides.get(&tier).map(String::as_str) == Some(spec) {
+fn unset(overrides: &mut TierOverrides, model: &ModelId, tier: ModelTier) {
+    if overrides.get(&tier) == Some(model) {
         overrides.remove(&tier);
     }
 }
 
-fn override_tiers_in(overrides: &TierOverrides, spec: &str) -> Vec<ModelTier> {
+fn override_tiers_in(overrides: &TierOverrides, model: &ModelId) -> Vec<ModelTier> {
     overrides
         .iter()
         .rev()
-        .filter(|(_, s)| s.as_str() == spec)
+        .filter(|(_, assigned)| *assigned == model)
         .map(|(&t, _)| t)
         .collect()
 }
 
-fn tier_for_in(overrides: &TierOverrides, spec: &str, declared: Option<ModelTier>) -> ModelTier {
-    let mut tiers = override_tiers_in(overrides, spec).into_iter();
+fn tier_for_in(
+    overrides: &TierOverrides,
+    model: &ModelId,
+    declared: Option<ModelTier>,
+) -> ModelTier {
+    let mut tiers = override_tiers_in(overrides, model).into_iter();
     match tiers.next() {
         Some(ModelTier::Compaction) => tiers.next().unwrap_or(ModelTier::Compaction),
         Some(tier) => tier,
@@ -107,31 +111,37 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const PROVIDER: &str = "p";
+
+    fn model(id: &str) -> ModelId {
+        ModelId::new(PROVIDER, id)
+    }
+
     fn overrides_of(pairs: &[(ModelTier, &str)]) -> TierOverrides {
-        pairs.iter().map(|(t, s)| (*t, s.to_string())).collect()
+        pairs.iter().map(|(t, id)| (*t, model(id))).collect()
     }
 
-    #[test_case("p/pinned", Some(ModelTier::Strong), ModelTier::Weak ; "override_beats_declared")]
-    #[test_case("p/other", Some(ModelTier::Strong), ModelTier::Strong ; "declared_without_override")]
-    #[test_case("p/other", None, ModelTier::Medium ; "medium_without_either")]
-    #[test_case("p/multi", None, ModelTier::Strong ; "strongest_of_several")]
-    #[test_case("p/compact", Some(ModelTier::Strong), ModelTier::Compaction ; "compaction_when_sole_override")]
-    fn tier_for_resolution(spec: &str, declared: Option<ModelTier>, expected: ModelTier) {
+    #[test_case("pinned", Some(ModelTier::Strong), ModelTier::Weak ; "override_beats_declared")]
+    #[test_case("other", Some(ModelTier::Strong), ModelTier::Strong ; "declared_without_override")]
+    #[test_case("other", None, ModelTier::Medium ; "medium_without_either")]
+    #[test_case("multi", None, ModelTier::Strong ; "strongest_of_several")]
+    #[test_case("compact", Some(ModelTier::Strong), ModelTier::Compaction ; "compaction_when_sole_override")]
+    fn tier_for_resolution(id: &str, declared: Option<ModelTier>, expected: ModelTier) {
         let overrides = overrides_of(&[
-            (ModelTier::Weak, "p/pinned"),
-            (ModelTier::Medium, "p/multi"),
-            (ModelTier::Strong, "p/multi"),
-            (ModelTier::Compaction, "p/compact"),
+            (ModelTier::Weak, "pinned"),
+            (ModelTier::Medium, "multi"),
+            (ModelTier::Strong, "multi"),
+            (ModelTier::Compaction, "compact"),
         ]);
-        assert_eq!(tier_for_in(&overrides, spec, declared), expected);
+        assert_eq!(tier_for_in(&overrides, &model(id), declared), expected);
     }
 
-    #[test_case("p/a", ModelTier::Strong, true ; "matching_override_removed")]
-    #[test_case("p/b", ModelTier::Strong, false ; "mismatched_spec_kept")]
-    #[test_case("p/a", ModelTier::Weak, false ; "mismatched_tier_kept")]
-    fn unset_removes_only_a_matching_override(spec: &str, tier: ModelTier, removed: bool) {
-        let mut overrides = overrides_of(&[(ModelTier::Strong, "p/a")]);
-        unset(&mut overrides, spec, tier);
+    #[test_case("a", ModelTier::Strong, true ; "matching_override_removed")]
+    #[test_case("b", ModelTier::Strong, false ; "mismatched_spec_kept")]
+    #[test_case("a", ModelTier::Weak, false ; "mismatched_tier_kept")]
+    fn unset_removes_only_a_matching_override(id: &str, tier: ModelTier, removed: bool) {
+        let mut overrides = overrides_of(&[(ModelTier::Strong, "a")]);
+        unset(&mut overrides, &model(id), tier);
         assert_eq!(overrides.is_empty(), removed);
     }
 }

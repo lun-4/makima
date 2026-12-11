@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use async_lock::RwLockReadGuardArc;
 use makima_domain::LockExt;
+use makima_domain::ModelId;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::MakimaId;
 use makima_providers::{
@@ -566,7 +567,7 @@ impl History {
         self.journal.as_ref().map(|(_, journal)| journal)
     }
 
-    pub(crate) fn record_usage(&self, model: &str, usage: TokenUsage, cost: Option<f64>) {
+    pub(crate) fn record_usage(&self, model: &ModelId, usage: TokenUsage, cost: Option<f64>) {
         if let Some((_, journal)) = &self.journal {
             journal.record_usage(model, usage, cost);
         }

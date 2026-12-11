@@ -12,8 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, Result as LuaResult};
+use serde::{Deserialize, Serialize};
 
+use crate::api::util::lua_serde::{from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, try_pair};
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
@@ -21,15 +23,29 @@ const MILLIS_PER_SEC: u128 = 1_000;
 const SECS_PER_MIN: u64 = 60;
 const SECS_PER_HOUR: u64 = 60 * SECS_PER_MIN;
 const SECS_PER_DAY: u64 = 24 * SECS_PER_HOUR;
-const U64_RANGE_END: f64 = 18_446_744_073_709_551_616.0;
 const ID_WITHOUT_TIME_ERR: &str = "id carries no creation time";
 const TIMESTAMP_FIELD_ERR: &str =
     "timestamp requires non-negative integer secs and nanosecs 0..1e9";
 
-#[derive(Clone, Copy)]
-struct Timestamp {
+/// An opaque point in wall-clock time, `{secs, nanosecs}` since the Unix epoch.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Timestamp {
     secs: u64,
     nanosecs: u32,
+}
+
+from_lua_serde!(Timestamp);
+into_lua_serde!(Timestamp);
+
+impl Timestamp {
+    pub(crate) fn since_epoch(&self) -> LuaResult<Duration> {
+        if u128::from(self.nanosecs) >= NANOS_PER_SEC {
+            return Err(mlua::Error::runtime(TIMESTAMP_FIELD_ERR));
+        }
+        Duration::from_secs(self.secs)
+            .checked_add(Duration::from_nanos(self.nanosecs.into()))
+            .ok_or_else(|| mlua::Error::runtime(TIMESTAMP_FIELD_ERR))
+    }
 }
 
 fn system_now() -> Duration {
@@ -44,39 +60,6 @@ fn now_timestamp() -> Timestamp {
         secs: d.as_secs(),
         nanosecs: d.subsec_nanos(),
     }
-}
-
-fn ts_to_table(lua: &Lua, ts: Timestamp) -> LuaResult<Table> {
-    let t = lua.create_table()?;
-    t.set("secs", ts.secs)?;
-    t.set("nanosecs", ts.nanosecs)?;
-    Ok(t)
-}
-
-fn timestamp_field(t: &Table, field: &str) -> LuaResult<u64> {
-    match t.get::<Value>(field)? {
-        Value::Integer(value) if value >= 0 => Ok(value as u64),
-        Value::Number(value)
-            if value.is_finite()
-                && (0.0..U64_RANGE_END).contains(&value)
-                && value.fract() == 0.0 =>
-        {
-            Ok(value as u64)
-        }
-        _ => Err(mlua::Error::runtime(TIMESTAMP_FIELD_ERR)),
-    }
-}
-
-/// Decode the opaque Lua timestamp table into a Unix-epoch [`Duration`].
-pub(crate) fn duration_from_table(t: &Table) -> LuaResult<Duration> {
-    let secs = timestamp_field(t, "secs")?;
-    let nanosecs = timestamp_field(t, "nanosecs")?;
-    if nanosecs >= NANOS_PER_SEC as u64 {
-        return Err(mlua::Error::runtime(TIMESTAMP_FIELD_ERR));
-    }
-    Duration::from_secs(secs)
-        .checked_add(Duration::from_nanos(nanosecs))
-        .ok_or_else(|| mlua::Error::runtime(TIMESTAMP_FIELD_ERR))
 }
 
 /// Return the current wall-clock time as a timestamp table.
@@ -98,8 +81,8 @@ pub(crate) fn duration_from_table(t: &Table) -> LuaResult<Duration> {
 /// -- ...work...
 /// print(makima.time.ago(t0))
 #[lua_fn]
-fn now(lua: &Lua) -> LuaResult<Table> {
-    ts_to_table(lua, now_timestamp())
+fn now(_lua: &Lua) -> LuaResult<Timestamp> {
+    Ok(now_timestamp())
 }
 
 /// Wrap a whole-second Unix timestamp (e.g. a session's `updated_at`) into a
@@ -110,8 +93,8 @@ fn now(lua: &Lua) -> LuaResult<Table> {
 /// @example
 /// print(makima.time.ago(makima.time.at(session.updated_at)))
 #[lua_fn]
-fn at(lua: &Lua, secs: u64) -> LuaResult<Table> {
-    ts_to_table(lua, Timestamp { secs, nanosecs: 0 })
+fn at(_lua: &Lua, secs: u64) -> LuaResult<Timestamp> {
+    Ok(Timestamp { secs, nanosecs: 0 })
 }
 
 /// Read when a makima id (agent, turn, session, ...) was created, as a
@@ -124,7 +107,7 @@ fn at(lua: &Lua, secs: u64) -> LuaResult<Table> {
 /// @example
 /// print(makima.time.ago(makima.time.of_id(turn:id())))
 #[lua_fn]
-fn of_id(lua: &Lua, id: String) -> LuaResult<Pair<Table>> {
+fn of_id(_lua: &Lua, id: String) -> LuaResult<Pair<Timestamp>> {
     let id = try_pair!(id.parse::<MakimaId>());
     let created = try_pair!(id.created_at().ok_or(ID_WITHOUT_TIME_ERR));
     let since_epoch = try_pair!(
@@ -136,7 +119,7 @@ fn of_id(lua: &Lua, id: String) -> LuaResult<Pair<Table>> {
         secs: since_epoch.as_secs(),
         nanosecs: since_epoch.subsec_nanos(),
     };
-    Ok((Some(ts_to_table(lua, timestamp)?), None))
+    Ok((Some(timestamp), None))
 }
 
 /// Format {instant} as a live delta like `9s` or `4d 7h 23m 9s`.
@@ -153,10 +136,10 @@ fn of_id(lua: &Lua, id: String) -> LuaResult<Pair<Table>> {
 /// -- ...work...
 /// print(makima.time.ago(t0))
 #[lua_fn]
-fn ago(_lua: &Lua, instant: Table, reference: Option<Table>) -> LuaResult<String> {
-    let from = duration_from_table(&instant)?;
+fn ago(_lua: &Lua, instant: Timestamp, reference: Option<Timestamp>) -> LuaResult<String> {
+    let from = instant.since_epoch()?;
     let to = match reference {
-        Some(t) => duration_from_table(&t)?,
+        Some(reference) => reference.since_epoch()?,
         None => system_now(),
     };
     Ok(format_ago(to.saturating_sub(from)))
@@ -210,6 +193,8 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::util::lua_serde::from_lua;
+    use mlua::{Table, Value};
     use test_case::test_case;
 
     const ONE_SEC_MS: u64 = 1_000;
@@ -278,7 +263,9 @@ mod tests {
     #[test]
     fn timestamp_decoder_rejects_invalid_fields() {
         let lua = Lua::new();
-        let into_duration = |t: &Table| duration_from_table(t).map(|d| d.as_nanos());
+        let into_duration = |t: &Table| {
+            from_lua::<Timestamp>(Value::Table(t.clone())).and_then(|ts| ts.since_epoch())
+        };
 
         let bad_range = ts_tbl(&lua, EPOCH_SECS, NANOS_PER_SEC as u32);
         assert!(into_duration(&bad_range).is_err());
