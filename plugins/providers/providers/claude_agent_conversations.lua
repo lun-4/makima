@@ -34,6 +34,8 @@ local CONTINUES = "continues"
 local DENIED = "Makima offers Claude only its own tools."
 local EFFORTS = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
 local ENDS_FOR_GOOD = { compacted = true, closed = true }
+local API_RETRY = "api_retry"
+local RETRY_LOG = "Claude Code is retrying a failed request: attempt %s of %s in %sms after %s %s"
 
 local function failure(message)
   return { message = message, retry = RETRY_NONE }
@@ -607,6 +609,18 @@ function Conversations:run(conversation, request, emit, deliver)
           return self:abort(conversation, failure(M.TOOL_SERVER_MISSING))
         end
         tool_server_checked = true
+      end
+      if message.type == "system" and message.subtype == API_RETRY then
+        makima.log.warn(
+          string.format(
+            RETRY_LOG,
+            tostring(message.attempt),
+            tostring(message.max_retries),
+            tostring(message.retry_delay_ms),
+            tostring(message.error_status),
+            tostring(message.error)
+          )
+        )
       end
       for _, event in ipairs(translator:translate(message)) do
         if not emit(event) then
