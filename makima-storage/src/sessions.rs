@@ -1029,7 +1029,7 @@ where
 
     let mut id: Option<MakimaId> = None;
     let mut model = None;
-    let mut legacy_header_model = None;
+    let mut legacy_resolver = None;
     let mut cwd = String::new();
     let mut created_at = 0u64;
     let mut messages: Vec<M> = Vec::new();
@@ -1121,10 +1121,10 @@ where
                 let mut value = decode_log_record(value);
                 if value["t"] == "header" {
                     if value["v"].as_u64() < Some(LOG_FORMAT_VERSION.into()) {
-                        legacy_header_model = Some(legacy_models::upgrade_header(&mut value)?);
+                        legacy_resolver = Some(legacy_models::upgrade_header(&mut value)?);
                     }
-                } else if let Some(header) = &legacy_header_model {
-                    legacy_models::upgrade_record(&mut value, header)?;
+                } else if let Some(models) = &mut legacy_resolver {
+                    models.upgrade_record(&mut value)?;
                 }
                 if version == LEGACY_LOG_FORMAT_VERSION {
                     match value["t"].as_str() {
