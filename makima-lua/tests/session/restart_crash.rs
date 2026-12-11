@@ -14,8 +14,8 @@ use makima_domain::id::SessionRef;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_lua::test_support::{bounded, bounded_at};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, Role, StreamResponse,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    RequestDelivery, Role, StreamResponse,
     provider::{BoxFuture, Provider},
 };
 use makima_storage::{
@@ -222,7 +222,7 @@ impl Provider for GatedProvider {
         _: &'a str,
         _: &'a Value,
         events: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _: RequestDelivery,
@@ -341,10 +341,7 @@ fn contains(request: &Request, text: &str) -> bool {
 fn published_crash_prefix_continues_exact_lua_tickets(continuation: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        tmp.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
     session.save(&state).unwrap();
     let session_id = session.id;
     let fs = Arc::new(InMemoryFs::new());
@@ -493,10 +490,7 @@ fn published_crash_prefix_continues_exact_lua_tickets(continuation: bool) {
 fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        tmp.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(
@@ -608,10 +602,7 @@ fn suspend_reopens_only_the_turn_that_was_not_cancelled(cancel: bool) {
 fn child_with_only_a_queued_compact_wakes_after_crash() {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        tmp.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(
@@ -675,10 +666,7 @@ fn child_with_only_a_queued_compact_wakes_after_crash() {
 fn child_with_only_held_input_wakes_and_cancels_after_crash() {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        tmp.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(
@@ -754,10 +742,7 @@ fn child_with_only_held_input_wakes_and_cancels_after_crash() {
 fn published_task_wait_resumes_parent_and_child_without_respawning(graceful: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        tmp.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
     session.save(&state).unwrap();
     let session_id = session.id;
     let fs = Arc::new(InMemoryFs::new());
@@ -1121,10 +1106,7 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
     const JOINED: &str = "joined request across restart";
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(
-        &support::default_model().spec(),
-        tmp.path().to_str().unwrap(),
-    );
+    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
     session.save(&state).unwrap();
     let (send, requests) = flume::unbounded();
     let fs = Arc::new(InMemoryFs::new());
@@ -1211,7 +1193,7 @@ const OVERSIZED_CHARS: usize = 700_000;
 
 fn open_checkpoint_host(tmp: &std::path::Path) -> (RestartHost, flume::Receiver<Request>, AgentId) {
     let state = StateDir::from_path(tmp.into());
-    let mut session = TestSession::new(&support::default_model().spec(), tmp.to_str().unwrap());
+    let mut session = TestSession::new(support::default_model().id, tmp.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     fs.seed(

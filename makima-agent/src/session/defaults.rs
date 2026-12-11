@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use makima_config::SessionDefaults;
 use makima_domain::ModelPolicy;
-use makima_domain::StoredThinking;
+use makima_domain::{ModelId, StoredThinking};
 use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
 use makima_storage::StateDir;
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
@@ -55,20 +55,20 @@ pub fn saved_model(
     providers: &ProviderRegistry,
     policy: &ModelPolicy,
 ) -> Option<Model> {
-    let spec = DefaultsStore::shared(storage).current().model?;
+    let saved = DefaultsStore::shared(storage).current().model?;
     let model = policy
-        .allows(&spec)
-        .then(|| providers.model(&spec).ok())
+        .allows(&saved)
+        .then(|| providers.model(&saved).ok())
         .flatten();
     if model.is_none() {
-        warn!(spec, "saved model unavailable or disallowed, falling back");
+        warn!(model = %saved, "saved model unavailable or disallowed, falling back");
     }
     model
 }
 
 fn saved_values(config: &EffectiveAgentConfig) -> SavedDefaults {
     SavedDefaults {
-        model: Some(config.model.spec()),
+        model: Some(config.model.id.clone()),
         thinking: Some(StoredThinking::from(config.thinking)),
     }
 }
@@ -98,7 +98,7 @@ pub(crate) fn follow_root(
             save(
                 &store,
                 &published,
-                values.model.as_deref(),
+                values.model.as_ref(),
                 values.thinking,
                 None,
             );
@@ -111,7 +111,7 @@ pub(crate) fn follow_root(
             match &last {
                 Some(last) => {
                     let model = (last.model != observed.model)
-                        .then_some(observed.model.as_deref())
+                        .then_some(observed.model.as_ref())
                         .flatten();
                     let thinking = (last.thinking != observed.thinking)
                         .then_some(observed.thinking)
@@ -122,7 +122,7 @@ pub(crate) fn follow_root(
                     save(
                         &store,
                         &published,
-                        observed.model.as_deref(),
+                        observed.model.as_ref(),
                         observed.thinking,
                         None,
                     );
@@ -171,7 +171,7 @@ pub fn reselect_thinking(
 fn save(
     store: &Arc<DefaultsStore>,
     published: &impl Fn() -> bool,
-    model: Option<&str>,
+    model: Option<&ModelId>,
     thinking: Option<StoredThinking>,
     running: Option<&SavedDefaults>,
 ) {
@@ -214,7 +214,7 @@ mod tests {
     }
 
     fn model(supported: bool) -> Model {
-        let mut model = Model::from_spec(SPEC).unwrap();
+        let mut model = Model::from_id(ModelId::parse(SPEC).unwrap());
         model.fast_support = Some(if supported {
             FastSupport::Supported
         } else {

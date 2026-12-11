@@ -11,7 +11,7 @@ use makima_providers::login::{
     AuthState, AuthStatus, ChoiceOption, ConfigField, InteractionRequest, InteractionService,
 };
 use makima_providers::registry::{Entry, ProviderRegistry};
-use makima_providers::{AgentError, ModelTier};
+use makima_providers::{AgentError, ModelId, ModelTier};
 use makima_storage::auth::{delete_credentials, load_credentials, save_credentials};
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::{StateDir, StorageError};
@@ -42,7 +42,7 @@ pub struct LoginRequest {
 pub struct LoginOutcome {
     pub provider: Arc<str>,
     pub display_name: Arc<str>,
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
 }
 
 fn config_error(message: impl Into<String>) -> AgentError {
@@ -118,18 +118,18 @@ pub async fn drive_login(
         providers.save_to(providers_file)?;
     }
     let model = match model {
-        Some(model) => Some(format!("{id}/{model}")),
+        Some(model) => Some(ModelId::new(Arc::clone(id), model)),
         None => [ModelTier::Strong, ModelTier::Medium]
             .into_iter()
             .find_map(|tier| registry.model_for_tier(id, tier, policy).ok())
-            .map(|model| model.spec()),
+            .map(ModelId::from),
     }
-    .filter(|spec| policy.allows(spec));
-    if let Some(spec) = &model {
-        match DefaultsStore::shared(storage).save(Some(spec), None) {
+    .filter(|model| policy.allows(model));
+    if let Some(model) = &model {
+        match DefaultsStore::shared(storage).save(Some(model), None) {
             Ok(()) | Err(StorageError::LockBusy(_)) => {}
             Err(error) => {
-                warn!(provider = %id, model = %spec, error = %error, "login default model not saved")
+                warn!(provider = %id, %model, error = %error, "login default model not saved")
             }
         }
     }
@@ -639,7 +639,7 @@ mod tests {
         LoginOutcome {
             provider: PROVIDER.into(),
             display_name: DISPLAY_NAME.into(),
-            model: Some(format!("{PROVIDER}/{model}")),
+            model: Some(ModelId::new(PROVIDER, model)),
         }
     }
 
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(fixture.saved_key(), Some(json!(KEY)));
         assert_eq!(
             read_model(&fixture.storage),
-            Some(format!("{PROVIDER}/{STRONG_MODEL}"))
+            Some(ModelId::new(PROVIDER, STRONG_MODEL))
         );
     }
 
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(fixture.saved_url().as_deref(), Some(ANSWERED_URL));
         assert_eq!(
             read_model(&fixture.storage),
-            Some(format!("{PROVIDER}/{CHOSEN_MODEL}"))
+            Some(ModelId::new(PROVIDER, CHOSEN_MODEL))
         );
     }
 

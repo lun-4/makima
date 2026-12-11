@@ -1,7 +1,7 @@
 //! Shared canned-provider harness for makima-lua integration tests.
 //!
 //! Every test here drives the real code path without a model API: `CannedProvider`
-//! hands back deterministic single-turn replies and records the `RequestOptions`
+//! hands back deterministic single-turn replies and records the `ModelSettings`
 //! (thinking) and the tools JSON each spawned session received, so tests can
 //! assert what actually reached the "model".
 
@@ -43,13 +43,13 @@ use makima_lua::{Bundle, PluginHost};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_registry;
 use makima_providers::{
-    AgentError, ContentBlock, FastSupport, Invocation, Message, Model, ModelInfo, ModelTier,
-    ProviderEvent, ProviderRegistry, RequestDelivery, RequestOptions, Role, StopReason,
+    AgentError, ContentBlock, FastSupport, Invocation, Message, Model, ModelId, ModelInfo,
+    ModelSettings, ModelTier, ProviderEvent, ProviderRegistry, RequestDelivery, Role, StopReason,
     StreamResponse, ThinkingConfig, TokenUsage,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::session_state::{StateChange, StoredStateRecord};
+use makima_storage::session_state::{StateChange, StoredOptions, StoredStateRecord};
 use makima_storage::sessions::{SESSIONS_DIR, Session};
 use serde_json::Value;
 
@@ -59,11 +59,11 @@ const PARKED_ROOT_PROMPT: &str = "parked root turn";
 
 /// A provider that hands back canned single-turn responses so a run completes
 /// deterministically without any network or credentials. It records the
-/// thinking config (`RequestOptions.thinking`) and the tools JSON passed to
+/// thinking config (`ModelSettings.thinking`) and the tools JSON passed to
 /// `stream_message`, so tests can assert what the model was offered.
 pub struct CannedProvider {
     replies: Mutex<Vec<StreamResponse>>,
-    captured_opts: Mutex<Vec<RequestOptions>>,
+    captured_opts: Mutex<Vec<ModelSettings>>,
     captured_tools: Mutex<Vec<Value>>,
 }
 
@@ -100,7 +100,7 @@ impl Provider for CannedProvider {
         _system: &'a str,
         tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -138,8 +138,17 @@ pub fn normalized_history_epoch_state(state: &[StoredStateRecord]) -> Vec<Stored
     state
 }
 
+pub fn model_id(text: &str) -> ModelId {
+    ModelId::parse(text).unwrap()
+}
+
+pub fn lua_model(text: &str) -> String {
+    let id = model_id(text);
+    format!("provider = {:?}, id = {:?}", id.provider, id.id)
+}
+
 pub fn default_model() -> Model {
-    Model::from_spec(DEFAULT_MODEL).unwrap()
+    Model::from_id(model_id(DEFAULT_MODEL))
 }
 
 /// The providers of the specs these tests name, each model with every
@@ -154,7 +163,8 @@ pub fn test_providers() -> Arc<ProviderRegistry> {
         supports_tool_examples: Some(true),
         ..ModelInfo::id_only(id.into())
     };
-    let (provider, default_id) = Model::parse_spec(DEFAULT_MODEL).unwrap();
+    let default_model = model_id(DEFAULT_MODEL);
+    let (provider, default_id) = (default_model.provider.as_ref(), default_model.id.as_ref());
     Arc::new(offline_registry(vec![
         (
             provider,
@@ -374,7 +384,7 @@ impl RestartHost {
         let (mut context, events, cancel) = ctx_with_canned_provider();
         context.session_id = Some(session_id.into());
         context.cwd = session.cwd.clone().into();
-        context.model = Arc::new(Model::from_spec(&session.model).unwrap());
+        context.model = Arc::new(Model::from_id(session.model.clone()));
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let history: SharedMessages = Arc::default();
         let root = smol::block_on(
@@ -488,7 +498,7 @@ impl RestartHost {
         });
         if unresolved {
             context.cwd = session.cwd.clone().into();
-            context.model = Arc::new(Model::from_spec(&session.model).unwrap());
+            context.model = Arc::new(Model::from_id(session.model.clone()));
             context.opts.fast = session.meta.fast;
             context.opts.thinking = session.meta.thinking.map(Into::into).unwrap_or_default();
             context.workflow = session.meta.workflow;
@@ -509,7 +519,14 @@ impl RestartHost {
                 ));
             session
                 .resolve_legacy_config(
-                    stored_agent_config(&initial, session.meta.session_options.clone()).unwrap(),
+                    stored_agent_config(
+                        &initial,
+                        StoredOptions {
+                            values: session.meta.session_options.clone(),
+                            pending_fast_model: None,
+                        },
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
             session.save(&state).unwrap();
@@ -567,7 +584,7 @@ impl RestartHost {
                     &stored,
                     PreparedProvider {
                         provider: root_provider,
-                        model: Model::from_spec(&stored.model).unwrap(),
+                        model: Model::from_id(stored.model.clone()),
                     },
                     (restored.mode, restored.definition),
                 )
@@ -598,8 +615,8 @@ impl RestartHost {
             session_id,
             catalog: host.event_handle().session_option_catalog(),
             definitions: builtin_option_definitions(
-                config.model.spec(),
-                [Arc::from(config.model.spec())],
+                &config.model.id,
+                [config.model.id.clone()],
                 yolo.unwrap_or_default(),
                 config.fast,
                 config.workflow,

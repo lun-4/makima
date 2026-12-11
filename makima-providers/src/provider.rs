@@ -6,13 +6,14 @@ use std::sync::Arc;
 use flume::Sender;
 use serde_json::Value;
 
+use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
 
 use crate::model::Model;
 use crate::registry::PreparedProvider;
 use crate::{
-    AgentError, ConversationEnd, Invocation, Message, ProviderEvent, ProviderUsage,
-    RequestDelivery, RequestOptions, StreamResponse,
+    AgentError, ConversationEnd, Invocation, Message, ModelSettings, ProviderEvent, ProviderUsage,
+    RequestDelivery, StreamResponse,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -31,7 +32,7 @@ pub trait Provider: Any + Send + Sync {
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -90,7 +91,7 @@ impl Provider for UnconfiguredProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -106,6 +107,6 @@ impl Provider for UnconfiguredProvider {
 pub struct ModelBatch {
     /// The one provider this batch lists, if it lists one.
     pub provider: Option<Arc<str>>,
-    pub models: Vec<String>,
+    pub models: Vec<ModelId>,
     pub warnings: Vec<String>,
 }

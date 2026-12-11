@@ -1,7 +1,7 @@
 use crate::sessions::StoredRule;
 use imbl::{OrdMap, OrdSet};
 use makima_domain::id::{AgentId, MakimaId, TurnId};
-use makima_domain::{ModelSelection, StoredThinking, StoredTokenUsage};
+use makima_domain::{ModelId, ModelSelectionPatch, StoredThinking, StoredTokenUsage};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
@@ -108,14 +108,25 @@ fn plugin_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Val
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAgentConfig {
     pub cwd: String,
-    pub model: String,
+    pub model: ModelId,
     pub thinking: Option<StoredThinking>,
     pub fast: bool,
     pub workflow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<String>,
     pub mode: StoredModeSnapshot,
-    pub options: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub options: StoredOptions,
+}
+
+/// Session option values, and the model fast mode waits on: the user asked
+/// for fast while that model's support was still unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOptions {
+    #[serde(rename = "options")]
+    pub values: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fast_model: Option<ModelId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +166,7 @@ pub struct StoredAgentRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredAgentSpec {
-    pub model: ModelSelection,
+    pub model: ModelSelectionPatch,
     pub system: String,
     /// `system` is the whole system prompt rather than an addition to the
     /// mode prompt.
@@ -949,7 +960,7 @@ mod tests {
 
     const SLOT: &str = "test.slot";
     fn config() -> Value {
-        json!({"cwd":"/saved", "model":"test/model", "thinking":{"kind":"off"},
+        json!({"cwd":"/saved", "model":{"provider":"test", "id":"model"}, "thinking":{"kind":"off"},
             "fast":true, "workflow":false, "options":{"key":"value"},
             "mode":{"id":"custom", "label":"Custom", "system_prompt":"saved prompt",
                 "restrict_write_to":"plan.md", "tools":[]}})

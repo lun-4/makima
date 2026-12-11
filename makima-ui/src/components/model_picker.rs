@@ -7,8 +7,8 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 
 use makima_providers::{
-    CompleteModelSelection, ModelCapabilities, ModelOption, ModelSelection, ModelTier,
-    ProviderRegistry,
+    ModelCapabilities, ModelId, ModelOption, ModelSelection, ModelSelectionPatch,
+    ModelSettingsPatch, ModelTier, ProviderRegistry,
 };
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
@@ -68,15 +68,14 @@ fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
 
 pub enum ModelPickerAction {
     Consumed,
-    Select(ModelSelection),
-    AssignTier(String, ModelTier),
-    UnassignTier(String, ModelTier),
+    Select(ModelSelectionPatch),
+    AssignTier(ModelId, ModelTier),
+    UnassignTier(ModelId, ModelTier),
     Close,
 }
 
 struct ModelEntry {
-    spec: String,
-    id: String,
+    model: ModelId,
     provider_display: String,
     suffix: Option<String>,
     tier: String,
@@ -85,7 +84,7 @@ struct ModelEntry {
 
 impl PickerItem for ModelEntry {
     fn label(&self) -> &str {
-        &self.id
+        &self.model.id
     }
 
     fn suffix(&self) -> Option<&str> {
@@ -107,15 +106,15 @@ impl PickerItem for ModelEntry {
 
 pub struct ModelPicker {
     picker: ListPicker<ModelEntry>,
-    models: Arc<ArcSwapOption<Vec<String>>>,
-    available: Watch<Vec<String>>,
-    recents: Vec<String>,
+    models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    available: Watch<Vec<ModelId>>,
+    recents: Vec<ModelId>,
     providers: Arc<ProviderRegistry>,
     capabilities: Arc<ModelCapabilityCache>,
     draft: Option<Draft>,
     needs_rebuild: bool,
-    /// User-moved entry to restore on refresh: `(was_recent, spec)`.
-    anchor: Option<(bool, String)>,
+    /// User-moved entry to restore on refresh: `(was_recent, model)`.
+    anchor: Option<(bool, ModelId)>,
 }
 
 /// What the open picker edits. Each option keeps its own editor; an empty
@@ -125,7 +124,7 @@ pub struct ModelPicker {
 struct Draft {
     current: ModelSelection,
     current_capabilities: ModelCapabilities,
-    initial_spec: String,
+    initial: ModelId,
     editors: [TextBuffer; ModelOption::ALL.len()],
     focus: Option<ModelOption>,
     error: Option<(ModelOption, String)>,
@@ -147,7 +146,7 @@ impl Draft {
 
 impl ModelPicker {
     pub fn new(
-        models: Arc<ArcSwapOption<Vec<String>>>,
+        models: Arc<ArcSwapOption<Vec<ModelId>>>,
         providers: Arc<ProviderRegistry>,
         capabilities: Arc<ModelCapabilityCache>,
     ) -> Self {
@@ -164,7 +163,7 @@ impl ModelPicker {
         }
     }
 
-    pub fn set_recents(&mut self, recents: Vec<String>) {
+    pub fn set_recents(&mut self, recents: Vec<ModelId>) {
         self.recents = recents;
         self.needs_rebuild = true;
     }
@@ -173,16 +172,16 @@ impl ModelPicker {
     /// overrides already filled in.
     pub fn open(
         &mut self,
-        current: CompleteModelSelection,
+        current: ModelSelection,
         current_capabilities: ModelCapabilities,
-        draft: &ModelSelection,
+        draft: &ModelSelectionPatch,
     ) {
         self.draft = Some(Draft {
-            initial_spec: draft.spec.as_deref().unwrap_or(&current.spec).to_owned(),
-            current: current.into(),
+            initial: draft.model_id().unwrap_or_else(|| current.model.clone()),
+            current,
             current_capabilities,
             editors: ModelOption::ALL.map(|option| {
-                let mut editor = TextBuffer::new(option.get(draft).unwrap_or_default());
+                let mut editor = TextBuffer::new(option.get(&draft.settings).unwrap_or_default());
                 editor.move_to_end();
                 editor
             }),
@@ -211,13 +210,13 @@ impl ModelPicker {
         let scroll_line = self.picker.scroll_line();
         let entries = self.load_entries();
         self.picker.replace_items(entries);
-        if let Some((was_recent, spec)) = &self.anchor {
-            let spec = spec.clone();
+        if let Some((was_recent, model)) = &self.anchor {
+            let (was_recent, model) = (*was_recent, model.clone());
             if !self
                 .picker
-                .select_item_by(|e| e.spec == spec && e.suffix().is_some() == *was_recent)
+                .select_item_by(|e| e.model == model && e.suffix().is_some() == was_recent)
             {
-                self.picker.select_item_by(|e| e.spec == spec);
+                self.picker.select_item_by(|e| e.model == model);
             }
         } else {
             self.preselect_initial_model();
@@ -229,69 +228,69 @@ impl ModelPicker {
     }
 
     fn load_entries(&self) -> Vec<ModelEntry> {
-        let specs = self.available.get();
+        let models = self.available.get();
         let mut entries = Vec::new();
-        for spec in &self.recents {
-            if specs.is_none_or(|specs| specs.contains(spec))
-                && let Some(mut entry) = parse_model_entry(spec, &self.providers)
+        for model in &self.recents {
+            if models.is_none_or(|models| models.contains(model))
+                && let Some(mut entry) = model_entry(model, &self.providers)
             {
                 entry.suffix = Some(std::mem::take(&mut entry.provider_display));
                 entry.provider_display = RECENT_SECTION.to_string();
                 entries.push(entry);
             }
         }
-        let mut full: Vec<ModelEntry> = specs
-            .map(|specs| {
-                specs
+        let mut full: Vec<ModelEntry> = models
+            .map(|models| {
+                models
                     .iter()
-                    .filter_map(|spec| parse_model_entry(spec, &self.providers))
+                    .filter_map(|model| model_entry(model, &self.providers))
                     .collect()
             })
             .unwrap_or_default();
         full.sort_by(|a, b| {
             a.provider_display
                 .cmp(&b.provider_display)
-                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.model.id.cmp(&b.model.id))
         });
         entries.extend(full);
         let draft = self.draft.as_ref();
         let pinned = [
-            draft.and_then(|draft| draft.current.spec.as_deref()),
-            draft.map(|draft| draft.initial_spec.as_str()),
-            self.highlighted_spec(),
+            draft.map(|draft| &draft.current.model),
+            draft.map(|draft| &draft.initial),
+            self.highlighted_model(),
         ];
-        for spec in pinned.into_iter().flatten() {
-            if !entries.iter().any(|entry| entry.spec == spec) {
-                entries.push(fallback_model_entry(spec, &self.providers));
+        for model in pinned.into_iter().flatten() {
+            if !entries.iter().any(|entry| entry.model == *model) {
+                entries.push(fallback_model_entry(model, &self.providers));
             }
         }
         entries
     }
 
     fn preselect_initial_model(&mut self) {
-        let Some(initial) = self.draft.as_ref().map(|draft| draft.initial_spec.clone()) else {
+        let Some(initial) = self.draft.as_ref().map(|draft| draft.initial.clone()) else {
             return;
         };
         if !self
             .picker
-            .select_item_by(|entry| entry.spec == initial && entry.suffix().is_none())
+            .select_item_by(|entry| entry.model == initial && entry.suffix().is_none())
         {
-            self.picker.select_item_by(|entry| entry.spec == initial);
+            self.picker.select_item_by(|entry| entry.model == initial);
         }
     }
 
-    pub(crate) fn highlighted_spec(&self) -> Option<&str> {
-        self.picker.selected_item().map(|entry| entry.spec.as_str())
+    pub(crate) fn highlighted_model(&self) -> Option<&ModelId> {
+        self.picker.selected_item().map(|entry| &entry.model)
     }
 
     /// Capabilities of the highlighted model; `None` while they resolve.
     fn highlighted_capabilities(&self) -> Option<ModelCapabilities> {
         let draft = self.draft.as_ref()?;
-        let spec = self.highlighted_spec()?;
-        if draft.current.spec.as_deref() == Some(spec) {
+        let model = self.highlighted_model()?;
+        if draft.current.model == *model {
             Some(draft.current_capabilities)
         } else {
-            self.capabilities.get(spec)
+            self.capabilities.get(model)
         }
     }
 
@@ -348,7 +347,7 @@ impl ModelPicker {
             picker
                 .picker
                 .selected_item()
-                .map(|entry| (entry.suffix().is_some(), entry.spec.clone()))
+                .map(|entry| (entry.suffix().is_some(), entry.model.clone()))
         };
         let before = entry(self);
         let result = f(self);
@@ -432,7 +431,7 @@ impl ModelPicker {
 
     fn confirm(&mut self) -> ModelPickerAction {
         let capabilities = self.highlighted_capabilities();
-        let Some(spec) = self.highlighted_spec().map(Arc::<str>::from) else {
+        let Some(model) = self.highlighted_model().cloned() else {
             return ModelPickerAction::Consumed;
         };
         let Some(draft) = self.draft.as_mut() else {
@@ -443,16 +442,20 @@ impl ModelPicker {
         else {
             return ModelPickerAction::Consumed;
         };
-        let mut selection = ModelSelection {
-            spec: (draft.current.spec.as_ref() != Some(&spec)).then_some(spec),
-            ..ModelSelection::default()
+        let mut selection = if draft.current.model == model {
+            ModelSelectionPatch::default()
+        } else {
+            ModelSelectionPatch::from(model)
         };
         for option in ModelOption::ALL
             .into_iter()
             .filter(|option| capabilities.supports(*option))
         {
             let value = draft.editor(option).value();
-            if let Err(error) = option.set(&mut selection, (!value.is_empty()).then_some(&*value)) {
+            if let Err(error) = option.set(
+                &mut selection.settings,
+                (!value.is_empty()).then_some(&*value),
+            ) {
                 draft.error = Some((option, error.to_string()));
                 draft.focus = Some(option);
                 return ModelPickerAction::Consumed;
@@ -487,12 +490,12 @@ impl ModelPicker {
         if let Some(tier) = tier_for_shortcut(event)
             && let Some(entry) = self.picker.selected_item()
         {
-            let spec = entry.spec.clone();
+            let model = entry.model.clone();
             self.needs_rebuild = true;
             return if entry.override_tiers.contains(&tier) {
-                ModelPickerAction::UnassignTier(spec, tier)
+                ModelPickerAction::UnassignTier(model, tier)
             } else {
-                ModelPickerAction::AssignTier(spec, tier)
+                ModelPickerAction::AssignTier(model, tier)
             };
         }
         match self.picker.handle_key(event) {
@@ -537,7 +540,9 @@ impl ModelPicker {
             Span::styled(format!("{}: ", option.label()), t.keybind_key),
         ];
         if value.is_empty() {
-            let current = option.get(&draft.current).unwrap_or_default();
+            let current = option
+                .get(&ModelSettingsPatch::from(draft.current.settings))
+                .unwrap_or_default();
             spans.push(Span::styled(
                 format!("{USE_CURRENT} ({current})"),
                 t.tool_dim,
@@ -661,13 +666,11 @@ impl Overlay for ModelPicker {
     }
 }
 
-fn fallback_model_entry(spec: &str, providers: &ProviderRegistry) -> ModelEntry {
-    let (provider, id) = spec.split_once('/').unwrap_or(("Model", spec));
-    let override_tiers = providers.tiers().override_tiers(spec);
+fn fallback_model_entry(model: &ModelId, providers: &ProviderRegistry) -> ModelEntry {
+    let override_tiers = providers.tiers().override_tiers(model);
     ModelEntry {
-        spec: spec.to_owned(),
-        id: id.to_owned(),
-        provider_display: provider.to_owned(),
+        model: model.clone(),
+        provider_display: model.provider.to_string(),
         suffix: None,
         tier: format_tier_label("", &override_tiers, false),
         override_tiers,
@@ -691,20 +694,16 @@ fn format_tier_label(tier: &str, override_tiers: &[ModelTier], free: bool) -> St
     }
 }
 
-fn parse_model_entry(spec: &str, providers: &ProviderRegistry) -> Option<ModelEntry> {
-    let (provider_str, model_id) = spec.split_once('/')?;
-    let provider_display = providers.display_name(provider_str)?.to_string();
-
-    let override_tiers = providers.tiers().override_tiers(spec);
-    let (tier, free) = match providers.model(spec) {
+fn model_entry(model: &ModelId, providers: &ProviderRegistry) -> Option<ModelEntry> {
+    let provider_display = providers.display_name(&model.provider)?.to_string();
+    let override_tiers = providers.tiers().override_tiers(model);
+    let (tier, free) = match providers.model(model) {
         Ok(m) => (m.tier.to_string(), m.free),
         Err(_) => (String::new(), false),
     };
     let tier = format_tier_label(&tier, &override_tiers, free);
-    let id = model_id.to_string();
     Some(ModelEntry {
-        spec: spec.to_string(),
-        id,
+        model: model.clone(),
         provider_display,
         suffix: None,
         tier,
@@ -715,21 +714,22 @@ fn parse_model_entry(spec: &str, providers: &ProviderRegistry) -> Option<ModelEn
 #[cfg(test)]
 mod tests {
     use super::{
-        CONFIRM_HINTS, LOADING_OPTIONS, ModelPicker, ModelPickerAction, RECENT_SECTION,
-        parse_model_entry,
+        CONFIRM_HINTS, LOADING_OPTIONS, ModelPicker, ModelPickerAction, RECENT_SECTION, model_entry,
     };
     use crate::click::ClickTarget;
     use crate::components::key;
     use crate::components::keybindings::key as kb;
     use crate::model_capabilities::ModelCapabilityCache;
     use crate::model_capabilities::test_support::{THINKING_ONLY, seeded};
+    use crate::model_id;
     use crate::repaint::Dirty;
     use arc_swap::ArcSwapOption;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use makima_providers::test_util::{offline_ids, offline_registry};
     use makima_providers::{
-        CompleteModelSelection, Effort, ModelCapabilities, ModelInfo, ModelOption, ModelSelection,
-        ModelTier, ProviderRegistry, ThinkingConfig, ThinkingSupport,
+        Effort, ModelCapabilities, ModelId, ModelInfo, ModelOption, ModelSelection,
+        ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ModelTier, ProviderRegistry,
+        ThinkingConfig, ThinkingSupport,
     };
     use ratatui::{Terminal, backend::TestBackend, layout::Position};
     use std::sync::Arc;
@@ -743,6 +743,7 @@ mod tests {
     const THIRD: &str = "zai/glm-5";
     const UNRESOLVED: &str = "openai/gpt-5";
     const FALLBACK: &str = "llama-cpp/default";
+    const FIRST_GENERATED: &str = "zai/model-00";
     const INVALID: &str = "not-a-value";
     const SAME_SIZED_LIST: &str = "a republished list of the same length is still a new list";
     const ALL_OPTIONS: ModelCapabilities = ModelCapabilities {
@@ -754,10 +755,12 @@ mod tests {
     #[test_case(true; "absolute")]
     fn refresh_preserves_manual_viewport(absolute: bool) {
         let models = Arc::new(ArcSwapOption::empty());
-        let specs: Vec<String> = (0..40).map(|i| format!("zai/model-{i:02}")).collect();
+        let specs: Vec<ModelId> = (0..40)
+            .map(|i| ModelId::new(ZAI, format!("model-{i:02}")))
+            .collect();
         models.store(Some(Arc::new(specs.clone())));
         let mut picker = picker(Arc::clone(&models));
-        open(&mut picker, &specs[0]);
+        open(&mut picker, FIRST_GENERATED);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| {
@@ -784,7 +787,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(picker.scroll_line(), offset);
-        assert_eq!(picker.picker.selected_item().unwrap().spec, "zai/model-00");
+        assert_eq!(
+            picker.picker.selected_item().unwrap().model,
+            model_id(FIRST_GENERATED)
+        );
         picker.handle_key(key(KeyCode::Down));
         terminal
             .draw(|frame| {
@@ -880,13 +886,13 @@ mod tests {
         assert_eq!(picker.focus(), None);
     }
 
-    fn models(specs: &[&str]) -> Arc<ArcSwapOption<Vec<String>>> {
+    fn models(specs: &[&str]) -> Arc<ArcSwapOption<Vec<ModelId>>> {
         Arc::new(ArcSwapOption::from(Some(Arc::new(
-            specs.iter().map(|spec| (*spec).to_owned()).collect(),
+            specs.iter().map(|spec| model_id(spec)).collect(),
         ))))
     }
 
-    fn test_models() -> Arc<ArcSwapOption<Vec<String>>> {
+    fn test_models() -> Arc<ArcSwapOption<Vec<ModelId>>> {
         models(&[CURRENT, OTHER, THIRD])
     }
 
@@ -902,27 +908,29 @@ mod tests {
         Arc::new(offline_ids(&[ANTHROPIC, ZAI, "openai", "llama-cpp"]))
     }
 
-    fn picker(models: Arc<ArcSwapOption<Vec<String>>>) -> ModelPicker {
+    fn picker(models: Arc<ArcSwapOption<Vec<ModelId>>>) -> ModelPicker {
         ModelPicker::new(models, test_providers(), cache())
     }
 
-    fn current(spec: &str) -> CompleteModelSelection {
-        CompleteModelSelection {
-            spec: Arc::from(spec),
-            thinking: ThinkingConfig::Off,
-            fast: false,
-        }
+    fn current(spec: &str) -> ModelSelection {
+        ModelSelection::new(
+            model_id(spec),
+            ModelSettings {
+                thinking: ThinkingConfig::Off,
+                fast: false,
+            },
+        )
     }
 
     fn open(picker: &mut ModelPicker, spec: &str) {
-        picker.open(current(spec), ALL_OPTIONS, &ModelSelection::default());
+        picker.open(current(spec), ALL_OPTIONS, &ModelSelectionPatch::default());
     }
 
     fn editor(picker: &ModelPicker, option: ModelOption) -> String {
         picker.draft.as_ref().unwrap().editor(option).value()
     }
 
-    fn confirm(picker: &mut ModelPicker) -> ModelSelection {
+    fn confirm(picker: &mut ModelPicker) -> ModelSelectionPatch {
         match picker.handle_key(key(KeyCode::Enter)) {
             ModelPickerAction::Select(selection) => selection,
             _ => panic!("expected a structured selection"),
@@ -947,12 +955,13 @@ mod tests {
     }
 
     fn highlight(picker: &mut ModelPicker, spec: &str) {
+        let model = model_id(spec);
         picker.track_anchor(|picker| {
             picker
                 .picker
-                .select_item_by(|entry| entry.spec == spec && entry.suffix.is_none())
+                .select_item_by(|entry| entry.model == model && entry.suffix.is_none())
         });
-        assert_eq!(picker.highlighted_spec(), Some(spec));
+        assert_eq!(picker.highlighted_model(), Some(&model));
     }
 
     #[test]
@@ -961,7 +970,7 @@ mod tests {
         let mut picker = picker(Arc::clone(&models));
         open(&mut picker, CURRENT);
         assert_eq!(picker.refresh(), Dirty::NO);
-        models.store(Some(Arc::new(vec![THIRD.to_owned()])));
+        models.store(Some(Arc::new(vec![model_id(THIRD)])));
         assert_eq!(picker.refresh(), Dirty::YES, "{SAME_SIZED_LIST}");
         assert!(
             picker
@@ -969,9 +978,9 @@ mod tests {
                 .items()
                 .unwrap()
                 .iter()
-                .any(|entry| entry.spec == THIRD)
+                .any(|entry| entry.model == model_id(THIRD))
         );
-        assert_eq!(picker.highlighted_spec(), Some(CURRENT));
+        assert_eq!(picker.highlighted_model(), Some(&model_id(CURRENT)));
     }
 
     #[test_case(key(KeyCode::Esc); "esc")]
@@ -987,7 +996,7 @@ mod tests {
         ));
         assert!(!picker.is_open());
         open(&mut picker, CURRENT);
-        assert_eq!(confirm(&mut picker), ModelSelection::default());
+        assert_eq!(confirm(&mut picker), ModelSelectionPatch::default());
     }
 
     #[test_case("high", ThinkingConfig::Effort(Effort::High); "effort")]
@@ -1002,10 +1011,12 @@ mod tests {
         picker.handle_key(key(KeyCode::Left));
         assert_eq!(
             confirm(&mut picker),
-            ModelSelection {
-                spec: None,
-                thinking: Some(expected),
-                fast: Some(false),
+            ModelSelectionPatch {
+                settings: ModelSettingsPatch {
+                    thinking: Some(expected),
+                    fast: Some(false),
+                },
+                ..ModelSelectionPatch::default()
             }
         );
         assert!(!picker.is_open());
@@ -1014,17 +1025,20 @@ mod tests {
     #[test]
     fn staged_current_identity_is_not_an_override() {
         let mut picker = picker(test_models());
-        let draft = ModelSelection {
-            spec: Some(Arc::from(CURRENT)),
+        let fast = ModelSettingsPatch {
             fast: Some(true),
-            ..ModelSelection::default()
+            ..ModelSettingsPatch::default()
+        };
+        let draft = ModelSelectionPatch {
+            settings: fast,
+            ..ModelSelectionPatch::from(model_id(CURRENT))
         };
         picker.open(current(CURRENT), ALL_OPTIONS, &draft);
         assert_eq!(
             confirm(&mut picker),
-            ModelSelection {
-                fast: Some(true),
-                ..ModelSelection::default()
+            ModelSelectionPatch {
+                settings: fast,
+                ..ModelSelectionPatch::default()
             }
         );
     }
@@ -1047,7 +1061,7 @@ mod tests {
         picker.handle_key(kb::KILL_LINE.to_key_event());
         picker.handle_paste("high");
         assert_eq!(
-            confirm(&mut picker).thinking,
+            confirm(&mut picker).settings.thinking,
             Some(ThinkingConfig::Effort(Effort::High))
         );
     }
@@ -1104,10 +1118,7 @@ mod tests {
         highlight(&mut picker, THIRD);
         assert_eq!(
             confirm(&mut picker),
-            ModelSelection {
-                spec: Some(Arc::from(THIRD)),
-                ..ModelSelection::default()
-            }
+            ModelSelectionPatch::from(model_id(THIRD))
         );
     }
 
@@ -1117,12 +1128,14 @@ mod tests {
         open(&mut picker, CURRENT);
         highlight(&mut picker, UNRESOLVED);
         assert!(render(&mut picker, 120, 24).contains(LOADING_OPTIONS.trim()));
-        assert_eq!(confirm(&mut picker).spec.as_deref(), Some(UNRESOLVED));
+        assert_eq!(confirm(&mut picker).model_id(), Some(model_id(UNRESOLVED)));
 
-        let draft = ModelSelection {
-            spec: Some(Arc::from(UNRESOLVED)),
-            thinking: Some(ThinkingConfig::Off),
-            ..ModelSelection::default()
+        let draft = ModelSelectionPatch {
+            settings: ModelSettingsPatch {
+                thinking: Some(ThinkingConfig::Off),
+                ..ModelSettingsPatch::default()
+            },
+            ..ModelSelectionPatch::from(model_id(UNRESOLVED))
         };
         picker.open(current(CURRENT), ALL_OPTIONS, &draft);
         assert!(matches!(
@@ -1139,7 +1152,7 @@ mod tests {
             thinking: ThinkingSupport::Required,
             fast: false,
         };
-        picker.open(current(CURRENT), required, &ModelSelection::default());
+        picker.open(current(CURRENT), required, &ModelSelectionPatch::default());
         assert!(render(&mut picker, 120, 24).contains("off uses minimal effort"));
     }
 
@@ -1150,11 +1163,11 @@ mod tests {
         open(&mut picker, CURRENT);
         picker.handle_key(key(KeyCode::Tab));
         picker.handle_paste("high");
-        models.store(Some(Arc::new(vec![CURRENT.into(), THIRD.into()])));
+        models.store(Some(Arc::new(vec![model_id(CURRENT), model_id(THIRD)])));
         assert_eq!(picker.refresh(), Dirty::YES);
         assert_eq!(picker.focus(), Some(ModelOption::Thinking));
         assert_eq!(editor(&picker, ModelOption::Thinking), "high");
-        assert_eq!(picker.highlighted_spec(), Some(CURRENT));
+        assert_eq!(picker.highlighted_model(), Some(&model_id(CURRENT)));
         assert_eq!(picker.refresh(), Dirty::NO);
     }
 
@@ -1162,16 +1175,13 @@ mod tests {
     fn staged_undiscovered_identity_survives_refresh() {
         let models = test_models();
         let mut picker = picker(Arc::clone(&models));
-        let draft = ModelSelection {
-            spec: Some(Arc::from(UNRESOLVED)),
-            ..ModelSelection::default()
-        };
+        let draft = ModelSelectionPatch::from(model_id(UNRESOLVED));
         picker.open(current(CURRENT), ALL_OPTIONS, &draft);
-        assert_eq!(picker.highlighted_spec(), Some(UNRESOLVED));
-        models.store(Some(Arc::new(vec![THIRD.into()])));
+        assert_eq!(picker.highlighted_model(), Some(&model_id(UNRESOLVED)));
+        models.store(Some(Arc::new(vec![model_id(THIRD)])));
         let _ = picker.refresh();
-        assert_eq!(picker.highlighted_spec(), Some(UNRESOLVED));
-        assert_eq!(confirm(&mut picker).spec.as_deref(), Some(UNRESOLVED));
+        assert_eq!(picker.highlighted_model(), Some(&model_id(UNRESOLVED)));
+        assert_eq!(confirm(&mut picker).model_id(), Some(model_id(UNRESOLVED)));
     }
 
     #[test]
@@ -1192,9 +1202,9 @@ mod tests {
         let mut picker = picker(Arc::clone(&models));
         open(&mut picker, CURRENT);
         picker.handle_paste("opus");
-        models.store(Some(Arc::new(vec![CURRENT.into(), OTHER.into()])));
+        models.store(Some(Arc::new(vec![model_id(CURRENT), model_id(OTHER)])));
         let _ = picker.refresh();
-        assert_eq!(confirm(&mut picker).spec.as_deref(), Some(OTHER));
+        assert_eq!(confirm(&mut picker).model_id(), Some(model_id(OTHER)));
     }
 
     #[test_case(key(KeyCode::Char('!')), ModelTier::Strong; "legacy_strong")]
@@ -1206,7 +1216,7 @@ mod tests {
         let mut picker = picker(test_models());
         open(&mut picker, CURRENT);
         assert!(
-            matches!(picker.handle_key(event), ModelPickerAction::AssignTier(spec, tier) if spec == CURRENT && tier == expected)
+            matches!(picker.handle_key(event), ModelPickerAction::AssignTier(model, tier) if model == model_id(CURRENT) && tier == expected)
         );
         assert!(picker.is_open());
     }
@@ -1231,16 +1241,16 @@ mod tests {
         open(&mut picker, FALLBACK);
         assert!(matches!(
             picker.handle_key(key(KeyCode::Char('!'))),
-            ModelPickerAction::AssignTier(spec, ModelTier::Strong) if spec == FALLBACK
+            ModelPickerAction::AssignTier(model, ModelTier::Strong) if model == model_id(FALLBACK)
         ));
         providers
             .tiers()
-            .assign(FALLBACK.to_owned(), ModelTier::Strong);
+            .assign(model_id(FALLBACK), ModelTier::Strong);
         assert_eq!(picker.refresh(), Dirty::YES);
-        assert_eq!(picker.highlighted_spec(), Some(FALLBACK));
+        assert_eq!(picker.highlighted_model(), Some(&model_id(FALLBACK)));
         assert!(matches!(
             picker.handle_key(key(KeyCode::Char('!'))),
-            ModelPickerAction::UnassignTier(spec, ModelTier::Strong) if spec == FALLBACK
+            ModelPickerAction::UnassignTier(model, ModelTier::Strong) if model == model_id(FALLBACK)
         ));
         assert!(picker.is_open());
     }
@@ -1251,13 +1261,13 @@ mod tests {
         let mut picker = picker(Arc::clone(&models));
         open(&mut picker, OTHER);
         models.store(Some(Arc::new(vec![
-            CURRENT.into(),
-            OTHER.into(),
-            THIRD.into(),
+            model_id(CURRENT),
+            model_id(OTHER),
+            model_id(THIRD),
         ])));
         let _ = picker.refresh();
-        assert_eq!(picker.highlighted_spec(), Some(OTHER));
-        assert_eq!(confirm(&mut picker), ModelSelection::default());
+        assert_eq!(picker.highlighted_model(), Some(&model_id(OTHER)));
+        assert_eq!(confirm(&mut picker), ModelSelectionPatch::default());
     }
 
     #[test_case(false; "provider_anchor")]
@@ -1265,17 +1275,17 @@ mod tests {
     fn refresh_preserves_recent_and_provider_anchors(recent: bool) {
         let models = test_models();
         let mut picker = picker(Arc::clone(&models));
-        picker.set_recents(vec![THIRD.into(), CURRENT.into()]);
+        picker.set_recents(vec![model_id(THIRD), model_id(CURRENT)]);
         open(&mut picker, CURRENT);
         picker.track_anchor(|picker| {
-            picker
-                .picker
-                .select_item_by(|entry| entry.spec == THIRD && entry.suffix.is_some() == recent);
+            picker.picker.select_item_by(|entry| {
+                entry.model == model_id(THIRD) && entry.suffix.is_some() == recent
+            });
         });
-        models.store(Some(Arc::new(vec![CURRENT.into(), THIRD.into()])));
+        models.store(Some(Arc::new(vec![model_id(CURRENT), model_id(THIRD)])));
         let _ = picker.refresh();
         let entry = picker.picker.selected_item().unwrap();
-        assert_eq!(entry.spec, THIRD);
+        assert_eq!(entry.model, model_id(THIRD));
         assert_eq!(entry.suffix.is_some(), recent);
     }
 
@@ -1283,7 +1293,7 @@ mod tests {
     fn refresh_after_collapse_anchors_to_provider_entry() {
         let models = test_models();
         let mut picker = picker(Arc::clone(&models));
-        picker.set_recents(vec![THIRD.into(), CURRENT.into()]);
+        picker.set_recents(vec![model_id(THIRD), model_id(CURRENT)]);
         open(&mut picker, CURRENT);
         models.store(None);
         let _ = picker.refresh();
@@ -1292,9 +1302,9 @@ mod tests {
             RECENT_SECTION
         );
         models.store(Some(Arc::new(vec![
-            CURRENT.into(),
-            OTHER.into(),
-            THIRD.into(),
+            model_id(CURRENT),
+            model_id(OTHER),
+            model_id(THIRD),
         ])));
         let _ = picker.refresh();
         assert_eq!(
@@ -1306,28 +1316,28 @@ mod tests {
     #[test]
     fn reopen_preselects_current_model_in_provider_section() {
         let mut picker = picker(test_models());
-        picker.set_recents(vec![THIRD.into(), CURRENT.into()]);
+        picker.set_recents(vec![model_id(THIRD), model_id(CURRENT)]);
         open(&mut picker, CURRENT);
         picker.picker.select(0);
-        assert_eq!(confirm(&mut picker).spec.as_deref(), Some(THIRD));
+        assert_eq!(confirm(&mut picker).model_id(), Some(model_id(THIRD)));
         open(&mut picker, THIRD);
         assert_eq!(picker.picker.selected_item().unwrap().provider_display, ZAI);
     }
 
     #[test_case(None, "weak" ; "paid_model_shows_tier")]
     #[test_case(Some(true), "Free · weak" ; "free_model_prefixes_tier")]
-    fn parse_model_entry_preserves_provider_tier_and_price(free: Option<bool>, expected: &str) {
+    fn model_entry_preserves_provider_tier_and_price(free: Option<bool>, expected: &str) {
         let info = ModelInfo {
             tier: Some(ModelTier::Weak),
             free,
             ..ModelInfo::id_only(CURRENT_ID.into())
         };
         let providers = offline_registry(vec![(ANTHROPIC, vec![info])]);
-        let entry = parse_model_entry(CURRENT, &providers).unwrap();
-        assert_eq!(entry.id, CURRENT_ID);
+        let entry = model_entry(&model_id(CURRENT), &providers).unwrap();
+        assert_eq!(entry.model, ModelId::new(ANTHROPIC, CURRENT_ID));
         assert_eq!(entry.provider_display, ANTHROPIC);
         assert_eq!(entry.tier, expected);
-        assert!(parse_model_entry("no-slash", &ProviderRegistry::default()).is_none());
+        assert!(model_entry(&model_id(CURRENT), &ProviderRegistry::default()).is_none());
     }
 
     #[test_case(120, 24; "wide")]

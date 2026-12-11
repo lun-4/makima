@@ -1,4 +1,5 @@
 use crate::SubmitWhen;
+use makima_domain::ModelId;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -1732,7 +1733,10 @@ fn rediscovered_refreshes_only_changed_models(model_id: &str, expected: Option<u
         };
         assert!(Arc::ptr_eq(&expected.provider, &config.provider));
         assert!(Arc::ptr_eq(&replacement.provider, &config.provider));
-        assert_eq!(expected.model.spec(), replacement.model.spec());
+        assert_eq!(
+            expected.model.id.to_string(),
+            replacement.model.id.to_string()
+        );
         replacement.model.context_window
     });
     assert_eq!(window, expected);
@@ -1759,8 +1763,8 @@ fn a_reselection_saves_only_what_the_published_root_still_holds(
             session_id,
             catalog: Default::default(),
             definitions: builtin_option_definitions(
-                "test/model",
-                [Arc::from("test/model")],
+                &ModelId::new("test", "model"),
+                [ModelId::new("test", "model")],
                 false,
                 false,
                 false,
@@ -1812,8 +1816,8 @@ fn a_late_reselection_never_overwrites_another_roots_newer_choice() {
             session_id,
             catalog: Default::default(),
             definitions: builtin_option_definitions(
-                "test/model",
-                [Arc::from("test/model")],
+                &ModelId::new("test", "model"),
+                [ModelId::new("test", "model")],
                 false,
                 false,
                 false,
@@ -1859,7 +1863,7 @@ fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
             root.initialize_config(config).unwrap();
             follow_root(&dir, root, || true, false);
         }
-        let changed_model = Model::from_spec("openai/gpt-5").unwrap();
+        let changed_model = Model::from_id(ModelId::new("openai", "gpt-5"));
         model_root
             .reserve_prepared_operation(None)
             .unwrap()
@@ -1884,8 +1888,8 @@ fn two_roots_changing_a_model_and_a_thinking_level_both_reach_the_files() {
         let store = DefaultsStore::shared(&dir);
         store.persist().unwrap();
         assert_eq!(
-            makima_storage::model::read_model(&dir).as_deref(),
-            Some(changed_model.spec().as_str())
+            makima_storage::model::read_model(&dir),
+            Some(changed_model.id.clone())
         );
         assert_eq!(
             makima_storage::sessions::read_prefs(&dir).default_thinking,

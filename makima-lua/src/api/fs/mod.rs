@@ -19,11 +19,17 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use makima_agent::GrepFileEntry;
+use makima_agent::tools::grep::GrepParams;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::expand_tilde;
-use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
+use mlua::{Buffer, Lua, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 
-use crate::api::util::convert::{bytes_arg, opt_bool};
+use crate::api::util::convert::bytes_arg;
+use crate::api::util::lua_serde::{
+    LuaStringish, OneOrMany, from_lua, from_lua_serde, into_lua_serde, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::validate_fs_mutation;
@@ -42,6 +48,10 @@ pub(crate) const TYPE_UNKNOWN: &str = "unknown";
 pub(crate) const DIR_MISSING_PREFIX: &str = "dir: path does not exist: ";
 pub(crate) const DIR_NOT_A_DIR_PREFIX: &str = "dir: not a directory: ";
 const NO_FS_BACKEND: &str = "makima.fs: this Lua state has no file system backend";
+const ROOT_MARKER_ERR: &str = "fs.root: marker must be a string or list of strings";
+const GLOB_PATTERNS_ERR: &str = "glob: patterns must be a string or array of strings";
+const SORT_MTIME: &str = "mtime";
+const DEFAULT_DIR_DEPTH: u32 = 1;
 
 /// Metadata as seen by plugins.
 #[derive(Debug)]
@@ -93,8 +103,104 @@ pub trait FsBackend: Send + Sync + std::any::Any {
     ) -> BoxFuture<'_, Result<Vec<String>, FsError>>;
     fn grep(
         &self,
-        params: makima_agent::tools::grep::GrepParams,
-    ) -> BoxFuture<'_, Result<(PathBuf, Vec<makima_agent::GrepFileEntry>), FsError>>;
+        params: GrepParams,
+    ) -> BoxFuture<'_, Result<(PathBuf, Vec<GrepFileEntry>), FsError>>;
+}
+
+/// What `metadata` returns; `mtime` is fractional seconds since the Unix epoch.
+#[derive(Serialize)]
+struct Metadata {
+    size: u64,
+    is_file: bool,
+    is_dir: bool,
+    mtime: Option<f64>,
+}
+
+into_lua_serde!(Metadata, DirEntry);
+
+impl From<FsMeta> for Metadata {
+    fn from(meta: FsMeta) -> Self {
+        Self {
+            size: meta.size,
+            is_file: meta.is_file,
+            is_dir: meta.is_dir,
+            mtime: meta
+                .mtime
+                .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+                .map(|since| since.as_secs_f64()),
+        }
+    }
+}
+
+/// `{name, type}`, a `dir` entry.
+#[derive(Serialize)]
+struct DirEntry(String, &'static str);
+
+#[derive(Deserialize)]
+struct DirOpts {
+    depth: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RmOpts {
+    recursive: bool,
+    force: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MkdirOpts {
+    parents: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct GlobOpts {
+    path: Option<String>,
+    limit: Option<usize>,
+    gitignore: Option<bool>,
+    sort: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct GrepOpts {
+    path: Option<String>,
+    include: Option<String>,
+    context_before: Option<usize>,
+    context_after: Option<usize>,
+    limit: Option<usize>,
+    #[serde(default)]
+    unlimited: bool,
+    max_line_bytes: Option<usize>,
+}
+
+from_lua_serde!(DirOpts, RmOpts, MkdirOpts, GlobOpts, GrepOpts);
+
+impl GrepOpts {
+    fn into_params(self, pattern: String) -> GrepParams {
+        let mut params = GrepParams::new(pattern);
+        params.path = self.path;
+        params.include = self.include;
+        params.context_before = self.context_before.unwrap_or(params.context_before);
+        params.context_after = self.context_after.unwrap_or(params.context_after);
+        params.limit = match self.limit {
+            Some(limit) => limit,
+            None if self.unlimited => usize::MAX,
+            None => params.limit,
+        };
+        params.max_line_bytes = self.max_line_bytes.unwrap_or(params.max_line_bytes);
+        params
+    }
+}
+
+/// A string or a list of strings, rejected with `err` when it is neither.
+fn string_list(value: Value, err: &str) -> LuaResult<Vec<String>> {
+    if value.is_integer() || value.is_number() {
+        return Err(mlua::Error::runtime(err));
+    }
+    from_lua::<OneOrMany<LuaStringish>>(value)
+        .map(|OneOrMany(items)| items.into_iter().map(String::from).collect())
+        .map_err(|cause| mlua::Error::runtime(format!("{err}: {cause}")))
 }
 
 pub(crate) struct FsBackendHandle(pub(crate) std::sync::Arc<dyn FsBackend>);
@@ -178,22 +284,11 @@ async fn read_bytes(lua: Lua, path: String) -> LuaResult<Pair<Buffer>> {
 ///   print("size: " .. meta.size)
 /// end
 #[lua_fn(guard = FsRead)]
-async fn metadata(lua: Lua, path: String) -> LuaResult<Pair<Table>> {
+async fn metadata(lua: Lua, path: String) -> LuaResult<Pair<Metadata>> {
     let abs = make_absolute(&path)?;
     let fs = backend(&lua)?;
     match fs.stat(abs).await {
-        Ok(meta) => {
-            let tbl = lua.create_table()?;
-            tbl.set("size", meta.size)?;
-            tbl.set("is_file", meta.is_file)?;
-            tbl.set("is_dir", meta.is_dir)?;
-            if let Some(mtime) = meta.mtime
-                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-            {
-                tbl.set("mtime", dur.as_secs_f64())?;
-            }
-            Ok((Some(tbl), None))
-        }
+        Ok(meta) => Ok((Some(meta.into()), None)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok((None, None)),
         Err(e) => Ok(err_pair(e)),
     }
@@ -287,19 +382,13 @@ fn abspath(_lua: &Lua, path: String) -> LuaResult<String> {
 /// local dirs = makima.fs.parents("/home/user/project/src")
 /// -- { "/home/user/project", "/home/user", "/home", "/" }
 #[lua_fn]
-fn parents(lua: &Lua, path: String) -> LuaResult<Table> {
-    let p = Path::new(&path);
-    let tbl = lua.create_table()?;
-    let mut i = 1;
-    let mut current = p.parent();
-    while let Some(parent) = current {
-        if let Some(s) = parent.to_str() {
-            tbl.set(i, s)?;
-            i += 1;
-        }
-        current = parent.parent();
-    }
-    Ok(tbl)
+fn parents(_lua: &Lua, path: String) -> LuaResult<Vec<String>> {
+    Ok(Path::new(&path)
+        .ancestors()
+        .skip(1)
+        .filter_map(Path::to_str)
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Walk upward from {source} looking for a directory that contains one of the
@@ -314,21 +403,7 @@ fn parents(lua: &Lua, path: String) -> LuaResult<Table> {
 /// if root then print("project root: " .. root) end
 #[lua_fn(guard = FsRead)]
 async fn root(lua: Lua, source: String, marker: Value) -> LuaResult<Option<String>> {
-    let markers: Vec<String> = match marker {
-        Value::String(s) => vec![s.to_str()?.to_owned()],
-        Value::Table(t) => {
-            let mut v = Vec::new();
-            for pair in t.sequence_values::<String>() {
-                v.push(pair?);
-            }
-            v
-        }
-        _ => {
-            return Err(mlua::Error::runtime(
-                "fs.root: marker must be a string or list of strings",
-            ));
-        }
-    };
+    let markers = string_list(marker, ROOT_MARKER_ERR)?;
 
     let fs = backend(&lua)?;
     // `stat` follows symlinks, like the old `is_file`/`exists` probes.
@@ -413,25 +488,17 @@ fn ext(_lua: &Lua, path: String) -> LuaResult<Option<String>> {
 ///   print(e[1], e[2]) -- "main.rs"  "file"
 /// end
 #[lua_fn(guard = FsRead)]
-async fn dir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
+async fn dir(lua: Lua, path: String, opts: Option<DirOpts>) -> LuaResult<Pair<Vec<DirEntry>>> {
     let abs = make_absolute(&path)?;
-    let max_depth: u32 = match &opts {
-        Some(t) => t.get::<u32>("depth").unwrap_or(1),
-        None => 1,
-    };
-    let fs = backend(&lua)?;
-
-    let result = fs.dir(abs, max_depth).await;
-
-    let entries = try_pair!(result);
-    let tbl = lua.create_table()?;
-    for (i, (name, typ)) in entries.iter().enumerate() {
-        let entry = lua.create_table()?;
-        entry.set(1, name.as_str())?;
-        entry.set(2, *typ)?;
-        tbl.set(i + 1, entry)?;
-    }
-    Ok((Some(tbl), None))
+    let max_depth = opts
+        .and_then(|opts| opts.depth)
+        .unwrap_or(DEFAULT_DIR_DEPTH);
+    let entries = try_pair!(backend(&lua)?.dir(abs, max_depth).await);
+    let entries = entries
+        .into_iter()
+        .map(|(name, kind)| DirEntry(name, kind))
+        .collect();
+    Ok((Some(entries), None))
 }
 
 /// Write {content} to the file at {path}, creating it if it does not exist
@@ -484,16 +551,9 @@ async fn atomic_write(lua: Lua, path: String, content: Value) -> LuaResult<Pair<
 /// if err then print("rm failed: " .. err) end
 /// makima.fs.rm("stale_dir", { recursive = true, force = true })
 #[lua_fn(guard = FsWrite)]
-async fn rm(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
+async fn rm(lua: Lua, path: String, opts: Option<RmOpts>) -> LuaResult<Pair<bool>> {
     let abs = make_absolute(&path)?;
-    let recursive = opts
-        .as_ref()
-        .and_then(|t| opt_bool(t, "recursive"))
-        .unwrap_or(false);
-    let force = opts
-        .as_ref()
-        .and_then(|t| opt_bool(t, "force"))
-        .unwrap_or(false);
+    let RmOpts { recursive, force } = opts.unwrap_or_default();
     let fs = backend(&lua)?;
     try_pair!(validate_fs_mutation(&lua));
     let result = fs.rm(abs, recursive, force).await;
@@ -509,12 +569,9 @@ async fn rm(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>
 /// @example
 /// makima.fs.mkdir("a/b/c", { parents = true })
 #[lua_fn(guard = FsWrite)]
-async fn mkdir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
+async fn mkdir(lua: Lua, path: String, opts: Option<MkdirOpts>) -> LuaResult<Pair<bool>> {
     let abs = make_absolute(&path)?;
-    let parents = opts
-        .as_ref()
-        .and_then(|t| opt_bool(t, "parents"))
-        .unwrap_or(false);
+    let MkdirOpts { parents } = opts.unwrap_or_default();
     let fs = backend(&lua)?;
     try_pair!(validate_fs_mutation(&lua));
     let result = fs.mkdir(abs, parents).await;
@@ -533,44 +590,20 @@ async fn mkdir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bo
 /// if err then return end
 /// for _, f in ipairs(files) do print(f) end
 #[lua_fn(guard = FsRead)]
-async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let patterns: Vec<String> = match pattern {
-        Value::String(s) => vec![s.to_str()?.to_owned()],
-        Value::Table(t) => {
-            let mut v = Vec::new();
-            for val in t.sequence_values::<String>() {
-                v.push(val?);
-            }
-            v
-        }
-        _ => {
-            return Err(mlua::Error::runtime(
-                "glob: patterns must be a string or array of strings",
-            ));
-        }
-    };
-
-    let path = opts.as_ref().and_then(|t| t.get::<String>("path").ok());
-    let limit = opts.as_ref().and_then(|t| t.get::<usize>("limit").ok());
-    let gitignore = opts
-        .as_ref()
-        .and_then(|t| opt_bool(t, "gitignore"))
-        .unwrap_or(true);
-    let sort = opts.as_ref().and_then(|t| t.get::<String>("sort").ok());
-    let sort_mtime = sort.as_deref() == Some("mtime");
-
-    let fs = backend(&lua)?;
-    let result: Result<Vec<String>, String> = fs
-        .glob(patterns, path, limit, gitignore, sort_mtime)
-        .await
-        .map_err(|e| e.to_string());
-
+async fn glob(lua: Lua, pattern: Value, opts: Option<GlobOpts>) -> LuaResult<Pair<Vec<String>>> {
+    let patterns = string_list(pattern, GLOB_PATTERNS_ERR)?;
+    let GlobOpts {
+        path,
+        limit,
+        gitignore,
+        sort,
+    } = opts.unwrap_or_default();
+    let sort_mtime = sort.as_deref() == Some(SORT_MTIME);
+    let result = backend(&lua)?
+        .glob(patterns, path, limit, gitignore.unwrap_or(true), sort_mtime)
+        .await;
     let paths = try_pair!(result.map_err(|e| format!("glob: {e}")));
-    let tbl = lua.create_table()?;
-    for (i, path) in paths.iter().enumerate() {
-        tbl.set(i + 1, path.as_str())?;
-    }
-    Ok((Some(tbl), None))
+    Ok((Some(paths), None))
 }
 
 /// Search file contents for a regex {pattern}. Returns structured matches
@@ -593,57 +626,18 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
 ///   end
 /// end
 #[lua_fn(guard = FsRead)]
-async fn grep(lua: Lua, pattern: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let mut params = makima_agent::tools::grep::GrepParams::new(pattern);
-    if let Some(ref opts) = opts {
-        if let Ok(v) = opts.get::<String>("path") {
-            params.path = Some(v);
-        }
-        if let Ok(v) = opts.get::<String>("include") {
-            params.include = Some(v);
-        }
-        if let Ok(v) = opts.get::<usize>("context_before") {
-            params.context_before = v;
-        }
-        if let Ok(v) = opts.get::<usize>("context_after") {
-            params.context_after = v;
-        }
-        if let Ok(v) = opts.get::<usize>("limit") {
-            params.limit = v;
-        } else if opt_bool(opts, "unlimited").unwrap_or(false) {
-            params.limit = usize::MAX;
-        }
-        if let Ok(v) = opts.get::<usize>("max_line_bytes") {
-            params.max_line_bytes = v;
-        }
-    }
-
-    let fs = backend(&lua)?;
-    let result = fs.grep(params).await;
-
+async fn grep(lua: Lua, pattern: String, opts: Option<GrepOpts>) -> LuaResult<Pair<Value>> {
+    let params = opts.unwrap_or_default().into_params(pattern);
+    let result = backend(&lua)?.grep(params).await;
     let (base, entries) = try_pair!(result.map_err(|e| e.to_string()));
-    let arr = lua.create_table()?;
-    for (i, entry) in entries.iter().enumerate() {
-        let etbl = lua.create_table()?;
-        etbl.set("path", base.join(&entry.path).to_string_lossy().as_ref())?;
-        let groups_tbl = lua.create_table()?;
-        for (gi, group) in entry.groups.iter().enumerate() {
-            let gtbl = lua.create_table()?;
-            let lines_tbl = lua.create_table()?;
-            for (li, line) in group.lines.iter().enumerate() {
-                let ltbl = lua.create_table()?;
-                ltbl.set("line_nr", line.line_nr)?;
-                ltbl.set("text", line.text.as_str())?;
-                ltbl.set("is_match", line.is_match)?;
-                lines_tbl.set(li + 1, ltbl)?;
-            }
-            gtbl.set("lines", lines_tbl)?;
-            groups_tbl.set(gi + 1, gtbl)?;
-        }
-        etbl.set("groups", groups_tbl)?;
-        arr.set(i + 1, etbl)?;
-    }
-    Ok((Some(arr), None))
+    let entries: Vec<GrepFileEntry> = entries
+        .into_iter()
+        .map(|entry| GrepFileEntry {
+            path: base.join(&entry.path).to_string_lossy().into_owned(),
+            groups: entry.groups,
+        })
+        .collect();
+    Ok((Some(to_lua(&lua, &entries)?), None))
 }
 
 lua_table! {
@@ -671,9 +665,21 @@ mod tests {
 
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
-    use mlua::Lua;
+    use mlua::{Lua, Table};
     use tempfile::TempDir;
     use test_case::test_case;
+
+    const STRING_LIST_ERR: &str = "string list";
+
+    #[test]
+    fn string_lists_accept_numbers() {
+        let lua = Lua::new();
+        let list: Value = lua.load("return { 'a', 2, 0.5 }").eval().unwrap();
+        assert_eq!(
+            string_list(list, STRING_LIST_ERR).unwrap(),
+            ["a", "2", "0.5"]
+        );
+    }
 
     const FIRST_CONTENT: &str = "first";
     const BINARY_CONTENT: &[u8] = b"\0\xff\x80\r\n";
@@ -1124,6 +1130,24 @@ mod tests {
         for path in kept {
             assert!(tmp.path().join(path).exists(), "{path} must survive");
         }
+    }
+
+    #[test_case("rm", "{ recursive = 'yes' }", "recursive" ; "rm_recursive")]
+    #[test_case("mkdir", "{ parents = 1 }", "parents" ; "mkdir_parents")]
+    #[test_case("dir", "{ depth = 'deep' }", "depth" ; "dir_depth")]
+    #[test_case("glob", "{ gitignore = 'no' }", "gitignore" ; "glob_gitignore")]
+    #[test_case("grep", "{ limit = 1.5 }", "limit" ; "grep_limit")]
+    fn wrongly_typed_option_is_rejected(method: &str, opts: &str, field: &str) {
+        let tmp = TempDir::new().unwrap();
+        let lua = Lua::new();
+        let function: mlua::Function = real_fs_table(&lua).get(method).unwrap();
+        let opts: Table = lua.load(opts).eval().unwrap();
+        let err = smol::block_on(
+            function.call_async::<Value>((tmp.path().join(RM_TARGET).to_str().unwrap(), opts)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(&format!("{field}: ")), "{err}");
     }
 
     #[test_case("newdir", false, true ; "single_dir")]

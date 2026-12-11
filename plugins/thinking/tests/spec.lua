@@ -20,7 +20,6 @@ local function selector(events, target)
     flash = makima.ui.flash,
     register_command = makima.api.register_command,
     keymap = makima.keymap.set,
-    info = makima.model.info,
     levels = makima.model.thinking_levels,
     default = makima.session.set_default_thinking,
     confirm = makima.session.confirm_default_thinking,
@@ -32,9 +31,6 @@ local function selector(events, target)
     command = spec.handler
   end
   makima.keymap.set = function() end
-  makima.model.info = function()
-    return { supports_thinking = true }
-  end
   makima.model.thinking_levels = function()
     return { "off", "low", "high" }
   end
@@ -43,14 +39,14 @@ local function selector(events, target)
   end
   makima.session.set_default_thinking = function()
     replayed = true
-    return { mode = "replayed" }
+    return { thinking = "replayed" }
   end
-  makima.session.confirm_default_thinking = function(level)
+  makima.session.confirm_default_thinking = function(settings)
     if target.save_err then
       return nil, target.save_err
     end
-    saved = level
-    return { mode = level }
+    saved = settings.thinking
+    return { thinking = saved }
   end
   makima.agent.root = function()
     return {
@@ -86,7 +82,7 @@ local function selector(events, target)
       return target.child and CHILD_ID or ROOT_ID
     end,
     config = function()
-      return { model = { spec = "fixture", thinking = "low" } }
+      return { model = { provider = "fixture", id = "model", thinking = "low", thinking_support = "yes" } }
     end,
     set_model = function(_, _, patch)
       committed = patch.thinking
@@ -103,7 +99,7 @@ local function selector(events, target)
   end)
   makima.ui.buf, makima.ui.open_win, makima.ui.flash = originals.buf, originals.open_win, originals.flash
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
-  makima.model.info, makima.model.thinking_levels = originals.info, originals.levels
+  makima.model.thinking_levels = originals.levels
   makima.session.set_default_thinking = originals.default
   makima.session.confirm_default_thinking = originals.confirm
   makima.session.saves_defaults = originals.saves

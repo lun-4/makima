@@ -1,6 +1,6 @@
 //! Thinking settings reach the provider through a managed child.
 //!
-//! The provider records `RequestOptions.thinking`, including the agent layer's
+//! The provider records `ModelSettings.thinking`, including the agent layer's
 //! clamp to Off for models that do not support thinking.
 
 use crate::support::BUNDLE;
@@ -12,7 +12,7 @@ use makima_agent::{ActorBackend, AgentLimits, AgentManagerHandle};
 use makima_lua::PluginHost;
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
-use makima_providers::{Effort, Model, ThinkingConfig, ThinkingSupport};
+use makima_providers::{Effort, Model, ModelId, ThinkingConfig, ThinkingSupport};
 use serde_json::{Value, json};
 
 use crate::support;
@@ -102,7 +102,7 @@ fn thinking_clamped_to_off_for_non_supporting_model() {
     ctx.opts.thinking = ThinkingConfig::Effort(Effort::High);
     let non_thinking = Arc::new(Model {
         thinking_support: Some(ThinkingSupport::No),
-        ..Model::from_spec("ollama/qwen3").unwrap()
+        ..Model::from_id(ModelId::new("ollama", "qwen3"))
     });
     assert!(
         non_thinking.supports_thinking() == Some(false),

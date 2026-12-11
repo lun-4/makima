@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+pub use makima_domain::ThinkingConfig;
 pub use makima_domain::conversation::{ConversationLink, ConversationRelation};
 use makima_domain::title::TitleSource;
-pub use makima_domain::{Effort, ThinkingConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strum::{Display, IntoStaticStr};
@@ -558,32 +558,6 @@ impl ThinkingConfigExt for ThinkingConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct RequestOptions {
-    pub thinking: ThinkingConfig,
-    /// Raw user preference, reconciled by [`RequestOptions::clamped`] before use.
-    pub fast: bool,
-}
-
-impl RequestOptions {
-    /// Reconciles options with the model's capabilities. Called once before
-    /// every request so UI state, restored sessions, and subagent flags all go
-    /// through the same gate. Despite the name, thinking clamps both ways:
-    /// down to `Off` when unsupported, up to minimal effort when required.
-    pub fn clamped(self, model: &crate::model::Model) -> Self {
-        Self {
-            thinking: if model.supports_thinking() != Some(true) {
-                ThinkingConfig::Off
-            } else if model.requires_thinking() && !self.thinking.enabled() {
-                ThinkingConfig::Effort(Effort::Minimal)
-            } else {
-                self.thinking
-            },
-            fast: self.fast && model.supports_fast(),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct StreamResponse {
     pub message: Message,
@@ -668,7 +642,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::Effort;
     use crate::model::ThinkingSupport as Support;
+    use crate::{ModelId, ModelSettings};
     use serde_json::json;
     use test_case::test_case;
 
@@ -932,7 +908,7 @@ mod tests {
     fn test_model() -> Model {
         Model {
             vision: Some(true),
-            ..Model::from_spec("test/test-model").unwrap()
+            ..Model::from_id(ModelId::new("test", "test-model"))
         }
     }
 
@@ -941,31 +917,31 @@ mod tests {
     #[test_case(Some(Support::Yes),      ThinkingConfig::Off,      ThinkingConfig::Off             ; "supported_keeps_off")]
     #[test_case(Some(Support::Required), ThinkingConfig::Off,      ThinkingConfig::Effort(Minimal) ; "required_raises_off_to_minimal")]
     #[test_case(Some(Support::Required), ThinkingConfig::Adaptive, ThinkingConfig::Adaptive        ; "required_keeps_enabled")]
-    fn request_options_clamped_thinking(
+    fn clamp_reconciles_thinking(
         thinking_support: Option<Support>,
         thinking: ThinkingConfig,
         expected: ThinkingConfig,
     ) {
         let mut model = test_model();
         model.thinking_support = thinking_support;
-        let opts = RequestOptions {
+        let settings = ModelSettings {
             thinking,
             fast: false,
         };
-        assert_eq!(opts.clamped(&model).thinking, expected);
+        assert_eq!(model.clamp(settings).thinking, expected);
     }
 
     #[test]
-    fn request_options_clamped_fast_requires_model_support() {
+    fn clamp_fast_requires_model_support() {
         let model = Model {
             fast_support: None,
             ..test_model()
         };
-        let opts = RequestOptions {
+        let settings = ModelSettings {
             thinking: ThinkingConfig::Off,
             fast: true,
         };
-        assert!(!opts.clamped(&model).fast);
+        assert!(!model.clamp(settings).fast);
     }
 
     #[test_case("",         ThinkingConfig::Off,      Ok(ThinkingConfig::Adaptive)  ; "toggle_on")]

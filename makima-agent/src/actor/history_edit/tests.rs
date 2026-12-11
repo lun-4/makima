@@ -11,8 +11,8 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, Role, StreamResponse, TokenUsage,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    RequestDelivery, Role, StreamResponse, TokenUsage,
 };
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
@@ -82,7 +82,7 @@ fn approval_receipt_round_trips_recovery() {
         AgentContextSnapshot, AgentManagerHandle, ModeRegistry, ToolOutput, plan_state,
         session::checkpoint::stored_agent_config, session::recovery::RecoveryCandidate,
     };
-    use makima_providers::ModelSelection;
+    use makima_domain::ModelSelectionPatch;
     use makima_storage::plans::PlanSlot;
     use makima_storage::session_state::StateChange;
     use makima_storage::sessions::Session;
@@ -109,10 +109,7 @@ fn approval_receipt_round_trips_recovery() {
         let original = actor.committed_history_snapshot();
         let saved_config =
             stored_agent_config(&actor.effective_config().unwrap(), Default::default()).unwrap();
-        let selection = ModelSelection {
-            spec: Some(saved_config.model.clone().into()),
-            ..Default::default()
-        };
+        let selection = ModelSelectionPatch::from(saved_config.model.clone());
         let edit = plan_state::approval_edit(&root, &path, PLAN.into(), selection.clone()).unwrap();
         let operation = actor.reserve_prepared_operation(None).unwrap();
         operation.resolve(None).unwrap();
@@ -149,7 +146,7 @@ fn approval_receipt_round_trips_recovery() {
             })
             .unwrap();
         let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
-            &saved_config.model,
+            saved_config.model.clone(),
             &directory.path().to_string_lossy(),
         );
         journal.snapshot().apply_to(&mut session).unwrap();
@@ -1424,7 +1421,7 @@ impl Provider for EndRecorder {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _delivery: RequestDelivery,

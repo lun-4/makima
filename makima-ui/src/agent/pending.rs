@@ -9,8 +9,8 @@ use async_lock::OnceCell;
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, ProviderUsage,
-    RequestDelivery, RequestOptions, StreamResponse,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    ProviderUsage, RequestDelivery, StreamResponse,
 };
 use serde_json::Value;
 
@@ -74,7 +74,7 @@ impl Provider for PendingProvider {
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -89,7 +89,7 @@ impl Provider for PendingProvider {
                     system,
                     tools,
                     event_tx,
-                    opts.clamped(&prepared.model),
+                    prepared.model.clamp(opts),
                     session_id,
                     invocation,
                     delivery,

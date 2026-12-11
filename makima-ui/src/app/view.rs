@@ -160,7 +160,7 @@ impl App {
             0
         } else if form_visible {
             self.plan_form
-                .height(inner.width, &self.focused_model_spec())
+                .height(inner.width, &self.focused_model())
                 .min(max_bottom)
         } else {
             let panel_h: u16 = self.float_mgr.panel_reqs().iter().map(|(_, h)| *h).sum();
@@ -315,7 +315,7 @@ impl App {
             // The active permission form is painted by the topmost pass
             // (`render_active_input`) so it lands above pickers/modals.
         } else if self.plan_form_active() {
-            let model = self.focused_model_spec();
+            let model = self.focused_model();
             self.hits.surface(Surface::Plan, layout.bottom_area, false);
             let hits = self.plan_form.view(frame, layout.bottom_area, &model);
             self.absorb_hits(hits);
@@ -535,23 +535,22 @@ impl App {
         let (mode_label, mode_style) = self.mode_label();
         // A subagent chat names its own model. The main chat shows the model the
         // run is on, and marks a change the run has not reached yet.
-        let session_model = self.root_config().model.spec();
-        let (model_id, model_switch_queued) = match chat.model_id.as_deref() {
-            Some(model_id) => (model_id, false),
-            None => match self.run_model.as_deref() {
+        let root_config = self.root_config();
+        let session_model = &root_config.model.id;
+        let (model, model_switch_queued) = match &chat.model_id {
+            Some(model) => (model, false),
+            None => match &self.run_model {
                 Some(running) if self.status == Status::Streaming => {
                     (running, running != session_model)
                 }
-                _ => (session_model.as_str(), false),
+                _ => (session_model, false),
             },
         };
         let config = self.focused_config();
         let model_switch_queued = render_chat == 0 && model_switch_queued;
-        let model_spec = config.as_ref().map(|config| config.model.spec());
-        let model_id = if model_switch_queued {
-            model_id
-        } else {
-            model_spec.as_deref().unwrap_or(model_id)
+        let model_label = match &config {
+            Some(config) if !model_switch_queued => config.model.id.to_string(),
+            _ => model.to_string(),
         };
         let opts = self.displayed_config(render_chat).options();
         let status = if self.focused_streaming() {
@@ -565,7 +564,7 @@ impl App {
             status: &status,
             mode_label,
             mode_style,
-            model_id,
+            model_id: &model_label,
             model_switch_queued,
             stats: UsageStats {
                 global_cost: self.session_cost(),

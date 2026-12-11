@@ -7,6 +7,7 @@ use color_eyre::eyre::bail;
 use makima_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use makima_config::AgentConfig;
 use makima_config::project::TrustMode;
+use makima_providers::ModelId;
 
 use crate::print::OutputFormat;
 
@@ -43,9 +44,9 @@ pub struct Cli {
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<PathBuf>,
 
-    /// Model spec (provider/model-id). Defaults to the saved, configured, or auto-detected model
+    /// Model as provider/model-id. Defaults to the saved, configured, or auto-detected model
     #[arg(short, long)]
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
 
     /// Include full turn-by-turn messages in --print output
     #[arg(long)]
@@ -279,9 +280,9 @@ pub enum Command {
     Rollback,
     /// Run as an ACP (Agent Client Protocol) server over stdio
     Acp {
-        /// Model spec (provider/model-id)
+        /// Model as provider/model-id
         #[arg(short, long)]
-        model: Option<String>,
+        model: Option<ModelId>,
         /// Skip all permission prompts
         #[arg(long)]
         yolo: bool,

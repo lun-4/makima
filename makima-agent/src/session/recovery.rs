@@ -164,12 +164,12 @@ impl OpenModel<'_> {
             .scopes
             .get(&session.root_agent_id())
             .and_then(|scope| scope.config.as_ref())
-            .map_or(session.model.as_str(), |config| config.model.as_str());
-        if recorded == self.startup.spec() && self.policy.allows(recorded) {
+            .map_or(&session.model, |config| &config.model);
+        if *recorded == self.startup.id && self.policy.allows(recorded) {
             return Ok((self.startup.clone(), None));
         }
         let reason = match self.providers.model(recorded) {
-            Ok(model) if self.policy.allows(&model.spec()) => return Ok((model, None)),
+            Ok(model) if self.policy.allows(&model.id) => return Ok((model, None)),
             Ok(_) => "rejected by model policy".to_owned(),
             Err(error) => error.to_string(),
         };
@@ -177,7 +177,7 @@ impl OpenModel<'_> {
             self.startup.clone(),
             Some(format!(
                 "failed to restore model {recorded}: {reason}; using {}",
-                self.startup.spec()
+                self.startup.id
             )),
         ))
     }

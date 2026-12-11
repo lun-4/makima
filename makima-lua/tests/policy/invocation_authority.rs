@@ -62,7 +62,7 @@ fn suspended_command_effects_use_captured_owner(accepted: bool) {
                     for _, effect in ipairs({
                         function() return makima.api.mode.define({ name = 'revoked_mode' }) end,
                         function() return makima.api.mode.reset('build') end,
-                        function() return makima.session.set_default_thinking('off') end,
+                        function() return makima.session.set_default_thinking({ thinking = 'off' }) end,
                     }) do
                         local value, effect_err = effect()
                         assert(not value and effect_err == expected_error, effect_err)

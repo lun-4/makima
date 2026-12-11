@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use makima_domain::ModelPolicy;
-use makima_domain::ModelSelection;
 use makima_domain::id::MakimaId;
+use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ThinkingConfig};
 use makima_storage::checkpoint::{
@@ -17,6 +17,7 @@ use makima_storage::checkpoint::{
     CheckpointVersion, CheckpointWriter,
 };
 use makima_storage::session_state::StateChange;
+use makima_storage::session_state::StoredOptions;
 use makima_storage::sessions::HistorySnapshot;
 use thiserror::Error;
 
@@ -38,11 +39,11 @@ use crate::manager::{AgentRef, ManagerError};
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::checkpoint::{CheckpointFailure, stored_agent_config};
 use crate::session::options::{
-    DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, FAST_PENDING_MODEL_OPTION_ID, FreeValueDomain,
-    MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionError,
-    SessionOptionOwner, SessionOptionValue, SessionOptions, SessionOptionsCandidate,
-    SessionOptionsReservation, SessionOptionsSnapshot, SessionOptionsSubscription,
-    THINKING_OPTION_ID, WORKFLOW_OPTION_ID, YOLO_OPTION_ID,
+    DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, FreeValueDomain, MODEL_OPTION_ID,
+    SessionOptionCategory, SessionOptionDefinition, SessionOptionError, SessionOptionOwner,
+    SessionOptionValue, SessionOptions, SessionOptionsCandidate, SessionOptionsReservation,
+    SessionOptionsSnapshot, SessionOptionsSubscription, THINKING_OPTION_ID, WORKFLOW_OPTION_ID,
+    YOLO_OPTION_ID,
 };
 use crate::{AgentActorHandle, SessionMailbox};
 
@@ -99,7 +100,7 @@ impl PublicationLifetime {
 /// Resolves a spec and prepares its provider without changing host state or
 /// awaiting the actor runner.
 pub type ModelPreparer = Arc<
-    dyn Fn(Arc<str>) -> BoxFuture<'static, Result<PreparedProvider, ConfigChangeError>>
+    dyn Fn(ModelId) -> BoxFuture<'static, Result<PreparedProvider, ConfigChangeError>>
         + Send
         + Sync,
 >;
@@ -308,12 +309,7 @@ impl SessionTransactionReservation {
                         _ => None,
                     })
             {
-                candidate.set_pending_fast(
-                    saved
-                        .options
-                        .get(FAST_PENDING_MODEL_OPTION_ID)
-                        .map(String::as_str),
-                );
+                candidate.set_pending_fast(saved.options.pending_fast_model.as_ref());
             }
         }
         let candidate = Arc::new(Mutex::new(candidate));
@@ -431,7 +427,7 @@ pub struct SessionCoordinatorParams {
     pub session_id: MakimaId,
     pub catalog: SessionOptionCatalog,
     pub definitions: Vec<SessionOptionDefinition>,
-    pub persisted_options: BTreeMap<String, String>,
+    pub persisted_options: StoredOptions,
     pub model_policy: Arc<ModelPolicy>,
     pub checkpoint: Arc<dyn CheckpointWriter<SessionCheckpoint>>,
     pub mailbox: SessionMailbox,
@@ -528,7 +524,7 @@ fn actor_options(
     Ok(read
         .options
         .prepare_actor_config(
-            &config.model.spec(),
+            &config.model.id,
             boolean(config.fast),
             &config.thinking.to_string(),
             boolean(config.workflow),
@@ -1053,7 +1049,7 @@ impl SessionCoordinatorHandle {
 
     async fn commit_patch(
         &self,
-        spec: Option<Arc<str>>,
+        model: Option<ModelId>,
         patch: ConfigPatch,
         publication: CheckpointPublication,
         claim: CheckpointClaim,
@@ -1063,7 +1059,7 @@ impl SessionCoordinatorHandle {
         ticket
             .commit(async |_, _| {
                 let patch =
-                    prepare_patch(patch, spec.as_deref(), policy, &binding.prepare_model).await?;
+                    prepare_patch(patch, model.as_ref(), policy, &binding.prepare_model).await?;
                 Ok((claim, ConfigChange::Patch(patch)))
             })
             .await?;
@@ -1126,8 +1122,14 @@ impl SessionCoordinatorHandle {
         let id = id.into();
         let value = value.into();
         let enabled = value.as_ref() == ENABLED_VALUE;
-        let (spec, patch) = match id.as_ref() {
-            MODEL_OPTION_ID => (Some(value), ConfigPatch::default()),
+        let (model, patch) = match id.as_ref() {
+            MODEL_OPTION_ID => (
+                Some(
+                    ModelId::parse(&value)
+                        .map_err(|_| SessionOptionError::InvalidValue { id, value })?,
+                ),
+                ConfigPatch::default(),
+            ),
             THINKING_OPTION_ID | FAST_OPTION_ID | WORKFLOW_OPTION_ID => {
                 self.read.options.prepare_set(&id, &value)?;
                 let patch = match id.as_ref() {
@@ -1157,7 +1159,7 @@ impl SessionCoordinatorHandle {
                     .await;
             }
         };
-        self.commit_patch(spec, patch, publication, claim).await
+        self.commit_patch(model, patch, publication, claim).await
     }
 
     /// Flips {id} on the state the toggle lands on, so a toggle queued behind
@@ -1250,7 +1252,7 @@ impl SessionCoordinatorHandle {
 
     pub async fn set_model(
         &self,
-        selection: ModelSelection,
+        selection: ModelSelectionPatch,
     ) -> Result<SessionOptionsSnapshot, ConfigChangeError> {
         self.set_model_with_claim(
             selection,
@@ -1262,12 +1264,12 @@ impl SessionCoordinatorHandle {
 
     pub async fn set_model_with_claim(
         &self,
-        selection: ModelSelection,
+        selection: ModelSelectionPatch,
         publication: CheckpointPublication,
         claim: CheckpointClaim,
     ) -> Result<SessionOptionsSnapshot, ConfigChangeError> {
         self.commit_patch(
-            selection.spec.clone(),
+            selection.model_id(),
             ConfigPatch::from_model_selection(&selection),
             publication,
             claim,
@@ -1393,9 +1395,13 @@ impl SessionCoordinatorHandle {
     /// while a change holds the lease is applied after it, not dropped.
     pub async fn update_model_values(
         &self,
-        specs: Vec<Arc<str>>,
+        models: Vec<ModelId>,
     ) -> Result<SessionOptionsSnapshot, ConfigChangeError> {
         self.ensure_live()?;
+        let specs = models
+            .iter()
+            .map(|model| Arc::from(model.to_string()))
+            .collect();
         let reservation = self.reserve_options_in_turn().await?;
         let (reply, response) = flume::bounded(1);
         self.tx
@@ -1611,6 +1617,9 @@ impl SessionReadHandle {
     pub fn session_id(&self) -> MakimaId {
         self.session_id
     }
+    pub fn model_policy(&self) -> &ModelPolicy {
+        &self.model_policy
+    }
     pub fn options(&self) -> SessionOptionsSnapshot {
         let mut snapshot = self.options.snapshot();
         let binding = self.binding.lock_unpoisoned().clone();
@@ -1629,12 +1638,7 @@ impl SessionReadHandle {
                         _ => None,
                     })
             {
-                snapshot.set_pending_fast_model(
-                    config
-                        .options
-                        .get(FAST_PENDING_MODEL_OPTION_ID)
-                        .map(String::as_str),
-                );
+                snapshot.set_pending_fast_model(config.options.pending_fast_model.as_ref());
             }
         }
         if let Some(permissions) = self.permissions.lock_unpoisoned().clone() {
@@ -1648,8 +1652,8 @@ impl SessionReadHandle {
         binding.agent.effective_config().ok().flatten()
     }
 
-    pub fn model(&self) -> Option<Arc<str>> {
-        self.config().map(|config| Arc::from(config.model.spec()))
+    pub fn model(&self) -> Option<ModelId> {
+        self.config().map(|config| config.model.id.clone())
     }
     pub fn cwd(&self) -> Option<PathBuf> {
         self.config()
@@ -2210,13 +2214,7 @@ async fn prepare_catalog_publications(
                     if let Some(config) = latest {
                         let options = stored.options;
                         stored = config.clone();
-                        stored.options = options;
-                        stored.options.remove(FAST_PENDING_MODEL_OPTION_ID);
-                        if let Some(model) = config.options.get(FAST_PENDING_MODEL_OPTION_ID) {
-                            stored
-                                .options
-                                .insert(FAST_PENDING_MODEL_OPTION_ID.into(), model.clone());
-                        }
+                        stored.options.values = options.values;
                     }
                     if latest != Some(&stored) {
                         commit.changes.push(JournalChange {
@@ -2424,13 +2422,7 @@ async fn checkpoint_options_for_actor(
                 if let Some(config) = latest {
                     let options = stored.options;
                     stored = config.clone();
-                    stored.options = options;
-                    stored.options.remove(FAST_PENDING_MODEL_OPTION_ID);
-                    if let Some(model) = config.options.get(FAST_PENDING_MODEL_OPTION_ID) {
-                        stored
-                            .options
-                            .insert(FAST_PENDING_MODEL_OPTION_ID.into(), model.clone());
-                    }
+                    stored.options.values = options.values;
                 }
                 let mut changes: Vec<_> = (latest != Some(&stored))
                     .then_some(JournalChange {
@@ -2638,20 +2630,25 @@ pub async fn canonical_directory(cwd: &Path, path: PathBuf) -> Result<PathBuf, C
     .map_err(|error| ConfigChangeError::DirectoryPreparation(error.into()))
 }
 
+/// The model option's values are the `provider/model-id` text a session
+/// option carries to frontends and the ACP wire.
 pub fn builtin_option_definitions(
-    current_model: impl Into<Arc<str>>,
-    model_specs: impl IntoIterator<Item = Arc<str>>,
+    current_model: &ModelId,
+    models: impl IntoIterator<Item = ModelId>,
     yolo: bool,
     fast: bool,
     workflow: bool,
     thinking: ThinkingConfig,
 ) -> Vec<SessionOptionDefinition> {
-    let current_model = current_model.into();
-    let mut models: Vec<_> = model_specs
+    let current_model: Arc<str> = Arc::from(current_model.to_string());
+    let mut models: Vec<_> = models
         .into_iter()
-        .map(|spec| SessionOptionValue {
-            name: Arc::clone(&spec),
-            value: spec,
+        .map(|model| {
+            let text: Arc<str> = Arc::from(model.to_string());
+            SessionOptionValue {
+                name: Arc::clone(&text),
+                value: text,
+            }
         })
         .collect();
     if !models.iter().any(|value| value.value == current_model) {

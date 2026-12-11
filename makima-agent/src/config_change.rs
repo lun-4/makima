@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, MutexGuard};
 
 use makima_domain::ModelPolicy;
-use makima_domain::ModelSelection;
+use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_providers::ModelError;
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
@@ -312,44 +312,44 @@ impl<'a> ConfigChangeTicket<'a> {
     }
 }
 
-/// Resolves {spec} under {policy} and prepares its provider.
+/// Resolves {model} under {policy} and prepares its provider.
 pub async fn prepare_model(
-    spec: &str,
+    model: &ModelId,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
 ) -> Result<PreparedProvider, ConfigChangeError> {
-    if !policy.allows(spec) {
-        return Err(SessionOptionError::PolicyRejected(spec.into()).into());
+    if !policy.allows(model) {
+        return Err(SessionOptionError::PolicyRejected(model.to_string().into()).into());
     }
-    prepare(Arc::from(spec)).await
+    prepare(model.clone()).await
 }
 
-/// The error a preparer reports for a spec that names no model.
+/// The error a preparer reports for an id that names no model.
 pub fn unresolved_model(error: ModelError) -> ConfigChangeError {
     SessionOptionError::UnresolvedModel(error.to_string().into()).into()
 }
 
-/// Fills {patch}'s model from {spec}, when one is given.
+/// Fills {patch}'s model from {model}, when one is given.
 pub async fn prepare_patch(
     mut patch: ConfigPatch,
-    spec: Option<&str>,
+    model: Option<&ModelId>,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
 ) -> Result<ConfigPatch, ConfigChangeError> {
-    if let Some(spec) = spec {
-        patch.model = Some(prepare_model(spec, policy, prepare).await?);
+    if let Some(model) = model {
+        patch.model = Some(prepare_model(model, policy, prepare).await?);
     }
     Ok(patch)
 }
 
 pub async fn prepare_selection(
-    selection: &ModelSelection,
+    selection: &ModelSelectionPatch,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
 ) -> Result<ConfigPatch, ConfigChangeError> {
     prepare_patch(
         ConfigPatch::from_model_selection(selection),
-        selection.spec.as_deref(),
+        selection.model_id().as_ref(),
         policy,
         prepare,
     )
@@ -358,6 +358,7 @@ pub async fn prepare_selection(
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use std::sync::Arc;
 
     use makima_domain::ModelPolicy;
@@ -371,7 +372,11 @@ mod tests {
     fn prepare_model_rejects_disallowed_spec_before_preparing() {
         let policy = ModelPolicy::new(&[ALLOWED_SPEC.into()], &[]).unwrap();
         let prepare: ModelPreparer = Arc::new(|_| unreachable!());
-        let result = smol::block_on(prepare_model(DISALLOWED_SPEC, &policy, &prepare));
+        let result = smol::block_on(prepare_model(
+            &ModelId::parse(DISALLOWED_SPEC).unwrap(),
+            &policy,
+            &prepare,
+        ));
         assert!(matches!(
             result,
             Err(ConfigChangeError::Option(SessionOptionError::PolicyRejected(spec)))

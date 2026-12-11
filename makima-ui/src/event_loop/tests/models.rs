@@ -1,5 +1,6 @@
 use super::*;
-use makima_providers::PreparedProvider;
+use crate::model_id;
+use makima_providers::{ModelSelectionPatch, PreparedProvider};
 use test_case::test_case;
 
 const STARTUP_MODEL_ID: &str = "tui-discovery-startup";
@@ -21,15 +22,15 @@ fn models_discovered_refreshes_live_context_window(
     refreshed: bool,
 ) {
     let (models, providers) = discovery_providers();
-    let spec = |id: &str| format!("{DISCOVERY_PROVIDER}/{id}");
+    let discovery_model = |id: &str| ModelId::new(DISCOVERY_PROVIDER, id);
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
-            let startup = providers.model(&spec(STARTUP_MODEL_ID)).unwrap();
+            let startup = providers.model(&discovery_model(STARTUP_MODEL_ID)).unwrap();
             harness.ctx.as_mut().unwrap().model_slot =
                 ProviderSlot::new(startup, Arc::new(StubProvider)).0;
             let resumed = (session_model != STARTUP_MODEL_ID).then(|| PreparedProvider {
-                model: providers.model(&spec(session_model)).unwrap(),
+                model: providers.model(&discovery_model(session_model)).unwrap(),
                 provider: Arc::new(StubProvider),
             });
             harness
@@ -40,7 +41,7 @@ fn models_discovered_refreshes_live_context_window(
         |event_loop| {
             let runtime = &event_loop.sessions[0];
             let before = runtime.config().unwrap();
-            assert_eq!(before.model.spec(), spec(session_model));
+            assert_eq!(before.model.id, discovery_model(session_model));
             assert_ne!(before.model.context_window, DISCOVERED_WINDOW);
             let identity = runtime.model_slot.load().provider.identity();
             discover_window(&models, &providers, discovered);
@@ -79,11 +80,11 @@ fn models_discovered_refreshes_live_context_window(
 #[test_case(false ; "session_lease")]
 fn busy_discovery_refresh_applies_once_released(idle_guard: bool) {
     let (models, providers) = discovery_providers();
-    let spec = format!("{DISCOVERY_PROVIDER}/{BUSY_MODEL_ID}");
+    let model = ModelId::new(DISCOVERY_PROVIDER, BUSY_MODEL_ID);
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
-            let startup = providers.model(&spec).unwrap();
+            let startup = providers.model(&model).unwrap();
             harness.ctx.as_mut().unwrap().model_slot =
                 ProviderSlot::new(startup, Arc::new(StubProvider)).0;
             harness
@@ -136,13 +137,13 @@ fn login_refresh_reprepares_the_originating_session() {
     const PROVIDER: &str = "anthropic";
 
     with_event_loop(|event_loop| {
-        for spec in [FOCUSED, BACKGROUND] {
+        for model in [FOCUSED, BACKGROUND] {
             let runtime = event_loop
                 .ctx
                 .spawn_runtime_with_provider(
-                    AppSession::new(spec, &event_loop.ctx.workspace_cwd),
+                    AppSession::new(model_id(model), &event_loop.ctx.workspace_cwd),
                     Some(PreparedProvider {
-                        model: Model::from_spec(spec).unwrap(),
+                        model: Model::from_id(model_id(model)),
                         provider: Arc::new(StubProvider),
                     }),
                 )
@@ -151,7 +152,7 @@ fn login_refresh_reprepares_the_originating_session() {
         }
         let (prepared_tx, prepared_rx) = flume::unbounded();
         event_loop.ctx.prepare_provider = sync_preparer(move |requested| {
-            prepared_tx.send(requested.spec()).unwrap();
+            prepared_tx.send(requested.id.clone()).unwrap();
             Ok(PreparedProvider {
                 model: requested.clone(),
                 provider: Arc::new(StubProvider),
@@ -166,7 +167,7 @@ fn login_refresh_reprepares_the_originating_session() {
         );
         assert_eq!(
             prepared_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            BACKGROUND
+            model_id(BACKGROUND)
         );
     });
 }
@@ -180,20 +181,20 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
     let worker = std::thread::spawn(move || {
         let mut harness = RuntimeHarness::new();
         let mut session = harness.session();
-        session.model = PREPARED_MODEL.into();
+        session.model = model_id(PREPARED_MODEL);
         session.push_message(Message::user(STARTUP_PROMPT.into()));
         let ctx = harness.ctx.take().unwrap();
         session.save(&ctx.storage).unwrap();
-        let prepare: ModelPreparer = Arc::new(move |spec| {
+        let prepare: ModelPreparer = Arc::new(move |model| {
             let gate = gate.clone();
             let started = started_tx.clone();
             Box::pin(async move {
-                if spec.as_ref() == PREPARED_MODEL {
+                if model == model_id(PREPARED_MODEL) {
                     started.send(()).unwrap();
                     let _ = gate.recv_async().await;
                 }
                 Ok(PreparedProvider {
-                    model: Model::from_spec(&spec).unwrap(),
+                    model: Model::from_id(model),
                     provider: Arc::new(StubProvider),
                 })
             })
@@ -239,8 +240,8 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
         )
         .unwrap();
         assert_eq!(
-            event_loop.sessions[0].app.root_config().model.spec(),
-            PREPARED_MODEL
+            event_loop.sessions[0].app.root_config().model.id,
+            model_id(PREPARED_MODEL)
         );
         let report = event_loop.run(None).unwrap();
         finished_tx
@@ -268,10 +269,10 @@ fn gated_tab_open_prepare_keeps_loop_running_then_opens_tab() {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
         event_loop.ctx.prepare_provider = prepare;
         assert_ne!(
-            event_loop.ctx.model_slot.load().model.spec(),
-            PREPARED_MODEL
+            event_loop.ctx.model_slot.load().model.id,
+            model_id(PREPARED_MODEL)
         );
-        let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         stored.push_message(Message::user(STARTUP_PROMPT.into()));
         stored.save(&event_loop.ctx.storage).unwrap();
         event_loop.sessions[0]
@@ -298,8 +299,8 @@ fn gated_tab_open_prepare_keeps_loop_running_then_opens_tab() {
         assert_eq!(event_loop.focused, index);
         assert_eq!(event_loop.sessions.len(), 2);
         assert_eq!(
-            event_loop.sessions[index].model_slot.load().model.spec(),
-            PREPARED_MODEL
+            event_loop.sessions[index].model_slot.load().model.id,
+            model_id(PREPARED_MODEL)
         );
     });
 }
@@ -311,9 +312,9 @@ fn startup_provider_preparation_saves_no_defaults() {
         let runtime = event_loop
             .ctx
             .spawn_runtime_with_provider(
-                AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd),
+                AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd),
                 Some(PreparedProvider {
-                    model: Model::from_spec(PREPARED_MODEL).unwrap(),
+                    model: Model::from_id(model_id(PREPARED_MODEL)),
                     provider: Arc::clone(&pending) as Arc<dyn Provider>,
                 }),
             )
@@ -324,7 +325,7 @@ fn startup_provider_preparation_saves_no_defaults() {
         let seeded = actor.effective_config().unwrap();
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
         StartupPrepare {
-            spec: Arc::from(PREPARED_MODEL),
+            model: model_id(PREPARED_MODEL),
             pending,
             root: false,
             targets: vec![(
@@ -365,12 +366,15 @@ fn resumed_session_uses_its_stored_model_and_provider() {
             provider: Arc::new(FocusedProvider),
         })
     });
-    assert_ne!(harness.ctx().model_slot.load().model.spec(), STORED_MODEL);
+    assert_ne!(
+        harness.ctx().model_slot.load().model.id,
+        model_id(STORED_MODEL)
+    );
     let mut session = harness.session();
-    session.model = STORED_MODEL.into();
+    session.model = model_id(STORED_MODEL);
     session.push_message(Message::user("stored history".into()));
     let provider = PreparedProvider {
-        model: Model::from_spec(STORED_MODEL).unwrap(),
+        model: Model::from_id(model_id(STORED_MODEL)),
         provider: Arc::new(FocusedProvider),
     };
     let runtime = harness
@@ -378,14 +382,14 @@ fn resumed_session_uses_its_stored_model_and_provider() {
         .spawn_runtime_with_provider(session, Some(provider))
         .unwrap();
 
-    assert_eq!(runtime.model_slot.load().model.spec(), STORED_MODEL);
+    assert_eq!(runtime.model_slot.load().model.id, model_id(STORED_MODEL));
     assert_eq!(
         runtime.model_slot.load().provider.key_count(),
         FOCUSED_KEY_COUNT
     );
     assert_eq!(
-        runtime.coordinator.read().model().unwrap().as_ref(),
-        STORED_MODEL
+        runtime.coordinator.read().model(),
+        Some(model_id(STORED_MODEL))
     );
     let options = runtime.coordinator.read().options();
     assert_eq!(
@@ -403,13 +407,10 @@ fn resumed_session_uses_its_stored_model_and_provider() {
     smol::block_on(
         runtime
             .coordinator
-            .set_model(makima_commands::ModelSelection {
-                spec: Some(Arc::from(STORED_MODEL)),
-                ..Default::default()
-            }),
+            .set_model(ModelSelectionPatch::from(model_id(STORED_MODEL))),
     )
     .unwrap();
-    assert_eq!(runtime.model_slot.load().model.spec(), STORED_MODEL);
+    assert_eq!(runtime.model_slot.load().model.id, model_id(STORED_MODEL));
     release_runtime(runtime);
 }
 
@@ -429,24 +430,24 @@ fn startup_prepare_does_not_retarget_an_authoritative_runtime(root_prepare: bool
                 provider: Arc::clone(&current.provider),
             },
         );
-        assert_ne!(current.model.spec(), STALE_SPEC);
+        assert_ne!(current.model.id, model_id(STALE_SPEC));
         event_loop.complete_startup_prepare(
-            Arc::from(STALE_SPEC),
+            model_id(STALE_SPEC),
             root_prepare,
             vec![target],
             Ok(PreparedProvider {
-                model: Model::from_spec(STALE_SPEC).unwrap(),
+                model: Model::from_id(model_id(STALE_SPEC)),
                 provider: Arc::new(StubProvider),
             }),
             None,
         );
         let settled = smol::block_on(settled_config(&actor));
-        assert_eq!(settled.model.spec(), current.model.spec());
+        assert_eq!(settled.model.id, current.model.id);
         assert!(Arc::ptr_eq(&settled.provider, &current.provider));
         drain_config_commits(&mut event_loop.sessions[0]);
         assert_eq!(
-            event_loop.sessions[0].app.root_config().model.spec(),
-            current.model.spec()
+            event_loop.sessions[0].app.root_config().model.id,
+            current.model.id
         );
     });
 }
@@ -458,9 +459,9 @@ fn replacement_preparation_installs_the_session_provider_on_activation() {
     let harness = RuntimeHarness::new();
     let previous_provider = harness.ctx().model_slot.load().provider.identity();
     let mut session = harness.session();
-    session.model = REPLACEMENT_MODEL.into();
+    session.model = model_id(REPLACEMENT_MODEL);
     let provider = PreparedProvider {
-        model: Model::from_spec(REPLACEMENT_MODEL).unwrap(),
+        model: Model::from_id(model_id(REPLACEMENT_MODEL)),
         provider: Arc::new(StubProvider),
     };
     let prepared = harness
@@ -470,8 +471,11 @@ fn replacement_preparation_installs_the_session_provider_on_activation() {
     let runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
     let installed = harness.ctx().model_slot.load();
 
-    assert_eq!(runtime.app.root_config().model.spec(), REPLACEMENT_MODEL);
-    assert_eq!(installed.model.spec(), REPLACEMENT_MODEL);
+    assert_eq!(
+        runtime.app.root_config().model.id,
+        model_id(REPLACEMENT_MODEL)
+    );
+    assert_eq!(installed.model.id, model_id(REPLACEMENT_MODEL));
     assert_ne!(installed.provider.identity(), previous_provider);
 
     drop(installed);
@@ -483,8 +487,8 @@ fn replacement_with_unavailable_saved_model_uses_startup() {
     const INVALID_MODEL: &str = "unsupported-provider/test-model";
 
     with_event_loop(|event_loop| {
-        let startup = event_loop.ctx.model_slot.load().model.spec();
-        let mut session = AppSession::new(INVALID_MODEL, &event_loop.ctx.workspace_cwd);
+        let startup = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model_id(INVALID_MODEL), &event_loop.ctx.workspace_cwd);
         session.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.bring_up(RuntimeTarget::Open { reply: reply_tx }, session.clone());
@@ -492,7 +496,7 @@ fn replacement_with_unavailable_saved_model_uses_startup() {
 
         assert!(reply_rx.try_recv().unwrap().is_ok());
         let runtime = &event_loop.sessions[event_loop.position(session.id).unwrap()];
-        assert_eq!(runtime.config().unwrap().model.spec(), startup);
+        assert_eq!(runtime.config().unwrap().model.id, startup);
         assert!(
             runtime
                 .app
@@ -508,13 +512,13 @@ fn replacement_with_unavailable_saved_model_uses_startup() {
 fn saved_provider_preparation_failure_uses_startup_without_retrying() {
     const PREPARE_FAILURE: &str = "test provider unavailable";
     with_event_loop(|event_loop| {
-        let startup = event_loop.ctx.model_slot.load().model.spec();
+        let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let (attempt_tx, attempts) = flume::unbounded();
-        event_loop.ctx.prepare_provider = Arc::new(move |spec| {
-            attempt_tx.send(spec).unwrap();
+        event_loop.ctx.prepare_provider = Arc::new(move |model| {
+            attempt_tx.send(model).unwrap();
             Box::pin(async { Err(ConfigChangeError::from(PREPARE_FAILURE)) })
         });
-        let mut session = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+        let mut session = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         session.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.bring_up(RuntimeTarget::Open { reply: reply_tx }, session.clone());
@@ -522,11 +526,11 @@ fn saved_provider_preparation_failure_uses_startup_without_retrying() {
 
         assert!(reply_rx.try_recv().unwrap().is_ok());
         let runtime = &event_loop.sessions[event_loop.position(session.id).unwrap()];
-        assert_eq!(runtime.config().unwrap().model.spec(), startup);
+        assert_eq!(runtime.config().unwrap().model.id, startup);
         assert!(runtime.app.state.warnings.iter().any(|warning| {
             warning.contains(PREPARED_MODEL) && warning.contains(PREPARE_FAILURE)
         }));
-        assert_eq!(attempts.try_recv().unwrap().as_ref(), PREPARED_MODEL);
+        assert_eq!(attempts.try_recv().unwrap(), model_id(PREPARED_MODEL));
         assert!(attempts.is_empty());
     });
 }

@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use makima_providers::provider::Provider;
 use makima_providers::{
     ContentBlock, ConversationEnd, IMAGE_PLACEHOLDER, InvocationPurpose, Message, Model,
-    ProviderRegistry, RequestDeliveryTracker, RequestOptions, Role, StopReason, StreamResponse,
+    ModelSettings, ProviderRegistry, RequestDeliveryTracker, Role, StopReason, StreamResponse,
     estimate_message_tokens,
 };
 
@@ -110,7 +110,7 @@ pub struct Agent<'h> {
     reauth_attempts: u32,
     interactive_reauth: bool,
     permissions: Arc<PermissionManager>,
-    opts: RequestOptions,
+    opts: ModelSettings,
     session_id: Option<SessionRef>,
     mailbox: Option<SessionMailbox>,
     timeouts: makima_domain::Timeouts,
@@ -228,7 +228,7 @@ impl<'h> Agent<'h> {
             agent.mode = policy.mode.clone();
             agent.workflow = policy.workflow;
             agent.compaction = policy.compaction.clone();
-            agent.opts = RequestOptions {
+            agent.opts = ModelSettings {
                 thinking: policy.thinking,
                 fast: policy.fast,
             };
@@ -268,7 +268,7 @@ impl<'h> Agent<'h> {
             mcp: None,
             reauth_attempts: 0,
             interactive_reauth: params.interactive_reauth,
-            opts: RequestOptions::default(),
+            opts: ModelSettings::default(),
             session_id: params.session_id,
             mailbox: params.mailbox,
             file_tracker: params.file_tracker,
@@ -640,7 +640,7 @@ impl<'h> Agent<'h> {
     async fn prepare_turn(&mut self) -> Result<(), AgentError> {
         if self.prepare_model().await? {
             self.event_tx.send(AgentEvent::ModelSwitched {
-                spec: self.model.spec(),
+                model: self.model.id.clone(),
                 context_window: self.model.context_window,
             })?;
         }
@@ -659,7 +659,6 @@ impl<'h> Agent<'h> {
             .map_err(|_| AgentError::Cancelled)??
             .clone();
         let switched = self.model.id != prepared.model.id
-            || self.model.provider != prepared.model.provider
             || self.model.context_window != prepared.model.context_window;
         self.provider = prepared.provider;
         self.model = Arc::new(prepared.model);
@@ -1137,7 +1136,7 @@ impl<'h> Agent<'h> {
     }
 
     fn emit_turn_complete(&self, response: &StreamResponse) -> Result<(), AgentError> {
-        let fast = self.opts.clamped(&self.model).fast;
+        let fast = self.model.clamp(self.opts).fast;
         let cost = self.model.billed_cost(&response.usage, fast);
         let list_cost = self.model.list_cost(&response.usage, fast);
         self.ledger.add(response.usage, cost, list_cost);

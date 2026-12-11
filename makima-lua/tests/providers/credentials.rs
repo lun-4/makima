@@ -13,8 +13,8 @@ use makima_lua::test_support::InMemoryFs;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::spawn_host;
 use makima_providers::{
-    ContentBlock, Invocation, InvocationPurpose, ModelTiers, PreparedProvider, RequestDelivery,
-    RequestOptions,
+    ContentBlock, Invocation, InvocationPurpose, ModelId, ModelSettings, ModelTiers,
+    PreparedProvider, RequestDelivery,
 };
 use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, lock_tokens, save_credentials};
@@ -175,8 +175,10 @@ impl Fixture {
         let providers = host
             .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
             .unwrap();
-        let prepared =
-            smol::block_on(bounded(providers.prepare(providers.model(SPEC).unwrap()))).unwrap();
+        let prepared = smol::block_on(bounded(
+            providers.prepare(providers.model(&ModelId::parse(SPEC).unwrap()).unwrap()),
+        ))
+        .unwrap();
         Self {
             _host: host,
             prepared,
@@ -273,7 +275,7 @@ async fn run_script(prepared: &PreparedProvider, script: &str) -> String {
             script,
             &json!([]),
             &events,
-            RequestOptions::default(),
+            ModelSettings::default(),
             None,
             &invocation,
             RequestDelivery::untracked(),
@@ -498,7 +500,7 @@ fn concurrent_provider_prepares_read_one_cached_store() {
     let providers = host
         .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
         .unwrap();
-    let model = providers.model(SPEC).unwrap();
+    let model = providers.model(&ModelId::parse(SPEC).unwrap()).unwrap();
     let results = smol::block_on(bounded(futures::future::join_all(
         (0..PREPARES).map(|_| providers.prepare(model.clone())),
     )));

@@ -263,7 +263,7 @@ pub(crate) fn append_model_identity(system: &mut String, model: &Model) {
     }
     system.push_str(&format!(
         "# Model identity\n- Model: {}\n- Provider: {}",
-        model.id, model.provider
+        model.id.id, model.id.provider
     ));
 }
 

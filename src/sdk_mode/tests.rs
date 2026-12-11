@@ -11,7 +11,8 @@ use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
 use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
 use makima_agent::session::options::{
-    SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner, SessionOptionValue,
+    MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner,
+    SessionOptionValue,
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
 use makima_agent::test_util::HANG_GUARD;
@@ -24,20 +25,20 @@ use makima_domain::ModelPolicy;
 use makima_domain::StoredThinking;
 use makima_domain::conversation::{ConversationRelation, ConversationState};
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
-use makima_providers::StopReason;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{AUTH_FAILED_MESSAGE, ModelTiers, ProviderRegistry};
 use makima_providers::{
-    ContentBlock, Invocation, ModelInfo, PreparedProvider, ProviderBackend, ProviderEvent,
-    RegisteredProvider, RequestDelivery, RequestOptions, Role, StreamResponse,
+    ContentBlock, Invocation, ModelInfo, ModelSettings, PreparedProvider, ProviderBackend,
+    ProviderEvent, RegisteredProvider, RequestDelivery, Role, StreamResponse,
 };
+use makima_providers::{Model, StopReason};
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
 use makima_storage::session_state::ParentLink;
 use makima_storage::session_state::{
-    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredStateRecord,
-    StoredTurnOrigin,
+    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredOptions,
+    StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{HistorySnapshot, Prefs, SessionMeta, StoredEffect, StoredRule};
 use std::collections::BTreeMap;
@@ -126,7 +127,7 @@ fn reset_sdk_params(cwd: PathBuf) -> HeadlessParams {
     HeadlessParams {
         cli: Cli::parse_from(["makima"]),
         cwd: cwd.clone(),
-        model: Model::from_spec(RESET_MODEL).unwrap(),
+        model: Model::from_id(model_id(RESET_MODEL)),
         explicit_model: false,
         config: Default::default(),
         permissions_config: Default::default(),
@@ -373,7 +374,10 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let plan = directory.path().join(LEGACY_PLAN_FILE);
     std::fs::write(&plan, LEGACY_PLAN_CONTENT).unwrap();
-    let mut saved = StoredSession::new(RESET_RESTORED_MODEL, &directory.path().to_string_lossy());
+    let mut saved = StoredSession::new(
+        model_id(RESET_RESTORED_MODEL),
+        &directory.path().to_string_lossy(),
+    );
     saved.replace_messages(vec![Message::user(SDK_ROOT_PROMPT.into())]);
     saved.save(&storage).unwrap();
     let path = storage
@@ -387,6 +391,7 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
         .collect();
     records.retain(|record| !matches!(record["t"].as_str(), Some("agent" | "state")));
     records[0]["v"] = Value::from(2);
+    records[0]["model"] = Value::from(RESET_RESTORED_MODEL);
     let meta = records
         .iter_mut()
         .find(|record| record["t"] == "meta")
@@ -411,7 +416,7 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     assert_eq!(resumed.handle.session_id.id(), saved.id);
     let resumed_config = resumed.root.target.effective_config().unwrap().unwrap();
     assert_eq!(resumed_config.mode, AgentMode::Plan(plan.clone()));
-    assert_eq!(resumed_config.model.spec(), RESET_RESTORED_MODEL);
+    assert_eq!(resumed_config.model.id.to_string(), RESET_RESTORED_MODEL);
     let migrated = StoredSession::load(saved.id, &storage).unwrap();
     let plans = makima_agent::plan_state::plan_entries(&migrated.latest_state().unwrap()).unwrap();
     assert_eq!(plans[&root].path, plan);
@@ -433,7 +438,7 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     assert_ne!(fresh.handle.session_id.id(), saved.id);
     assert_ne!(fresh.root.target.id(), root);
     let fresh_config = fresh.root.target.effective_config().unwrap().unwrap();
-    assert_eq!(fresh_config.model.spec(), RESET_MODEL);
+    assert_eq!(fresh_config.model.id.to_string(), RESET_MODEL);
     assert_eq!(fresh_config.mode, AgentMode::Build);
     let mut replacement = StoredSession::load(fresh.handle.session_id.id(), &storage).unwrap();
     fresh
@@ -484,7 +489,7 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let cwd = directory.path().to_string_lossy().into_owned();
-        let mut saved = StoredSession::new(STARTUP_MODEL, &cwd);
+        let mut saved = StoredSession::new(model_id(STARTUP_MODEL), &cwd);
         let parent = ParentLink {
             session: MakimaId::generate(),
             message: None,
@@ -498,20 +503,20 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
             args.push(saved.id.to_string());
         }
         let cli = Cli::parse_from(args);
-        let source = sdk_session_source(&cli, &cwd, &storage, STARTUP_MODEL).unwrap();
+        let source = sdk_session_source(&cli, &cwd, &storage, model_id(STARTUP_MODEL)).unwrap();
         let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         let competing_lease = session_lock::claim(&sessions_dir, &saved.id)
             .unwrap()
             .unwrap();
         let root = AgentId::generate();
         saved.bind_root_id(root).unwrap();
-        saved.set_model(RESTORED_MODEL.into());
+        saved.set_model(model_id(RESTORED_MODEL));
         saved.push_message(Message::user(SDK_ROOT_PROMPT.into()));
         saved.meta.input_draft = Some(SDK_CHILD_PROMPT.into());
         let modes = ModeRegistry::builtin();
         let config = StoredAgentConfig {
             cwd: cwd.clone(),
-            model: RESTORED_MODEL.into(),
+            model: model_id(RESTORED_MODEL),
             thinking: None,
             fast: true,
             workflow: false,
@@ -520,7 +525,7 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
                 .get(&ModeId::Build)
                 .unwrap()
                 .stored_snapshot(&AgentMode::Build),
-            options: BTreeMap::new(),
+            options: StoredOptions::default(),
         };
         saved.push_state(StoredStateRecord {
             seq: saved.sequence_high_water().unwrap_or_default() + 1,
@@ -547,13 +552,13 @@ fn sdk_open_loads_checkpoint_published_after_source_selection(flag: &str, existi
         )
         .unwrap();
         assert!(opening.resumed);
-        assert_eq!(opening.model.spec(), RESTORED_MODEL);
+        assert_eq!(opening.model.id.to_string(), RESTORED_MODEL);
         let (checkpoint, lease, recovered) = opening.recover(&storage, &modes).await.unwrap();
         checkpoint.drain().await.unwrap();
         assert!(std::fs::read(&path).unwrap().starts_with(&before_recovery));
         let durable = StoredSession::load(saved.id, &storage).unwrap();
         for session in [recovered.session(), &durable] {
-            assert_eq!(session.model, RESTORED_MODEL);
+            assert_eq!(session.model, model_id(RESTORED_MODEL));
             assert_eq!(session.root_agent_id(), Some(root));
             assert_eq!(session.parent(), Some(&parent));
             assert_eq!(session.messages(), saved.messages());
@@ -592,20 +597,23 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
     const FORK_MODE: &str = "review";
     let destination = directory.path().join("destination");
     std::fs::create_dir(&destination).unwrap();
-    let mut source = StoredSession::new(RESTORED_MODEL, &cwd);
+    let mut source = StoredSession::new(model_id(RESTORED_MODEL), &cwd);
     source.push_message(Message::user(SDK_ROOT_PROMPT.into()));
     let source_root = AgentId::generate();
     source.bind_root_id(source_root).unwrap();
     let mode = ModeDef::default_for(ModeId::Custom(FORK_MODE.into()));
     let source_config = StoredAgentConfig {
         cwd: cwd.clone(),
-        model: RESTORED_MODEL.into(),
+        model: model_id(RESTORED_MODEL),
         thinking: Some(StoredThinking::Off),
         fast: true,
         workflow: true,
         compaction: None,
         mode: mode.stored_snapshot(&AgentMode::Custom(mode.id.clone())),
-        options: BTreeMap::from([(FORK_OPTION.into(), FORK_VALUE.into())]),
+        options: StoredOptions {
+            values: BTreeMap::from([(FORK_OPTION.into(), FORK_VALUE.into())]),
+            pending_fast_model: None,
+        },
     };
     let rules = vec![StoredRule {
         tool: "bash".into(),
@@ -673,7 +681,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
         args.extend(["--permission-mode".into(), mode.into()]);
     }
     params.cli = Cli::parse_from(args);
-    params.model = Model::from_spec(STARTUP_MODEL).unwrap();
+    params.model = Model::from_id(model_id(STARTUP_MODEL));
     params.explicit_model = explicit_model;
     params.providers = Arc::new(makima_providers::test_util::offline_registry(vec![(
         "anthropic",
@@ -726,7 +734,8 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
             .unwrap()
             .settings
             .model
-            .spec(),
+            .id
+            .to_string(),
         expected
     );
     smol::block_on(runtime.handle.drain()).unwrap();
@@ -739,7 +748,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
             .as_ref()
             .unwrap()
             .model,
-        expected
+        model_id(expected)
     );
     let state = saved.latest_state().unwrap();
     let config = state.scopes[&Some(runtime.root.target.id())]
@@ -750,7 +759,7 @@ fn sdk_fork_preserves_v3_root_config_and_rules(
     assert_eq!(config.thinking, source_config.thinking);
     assert!(config.fast);
     assert!(config.workflow);
-    assert_eq!(config.options[FORK_OPTION], FORK_VALUE);
+    assert_eq!(config.options.values[FORK_OPTION], FORK_VALUE);
     assert_eq!(
         config.mode.id,
         permission_mode.map_or(FORK_MODE, |mode| {
@@ -797,11 +806,11 @@ fn sdk_recovery_does_not_recreate_previously_resolved_missing_session() {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let cwd = directory.path().to_string_lossy().into_owned();
-        let mut saved = StoredSession::new(RESTORED_MODEL, &cwd);
+        let mut saved = StoredSession::new(model_id(RESTORED_MODEL), &cwd);
         saved.push_message(Message::user(SDK_ROOT_PROMPT.into()));
         saved.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
-        let source = sdk_session_source(&cli, &cwd, &storage, STARTUP_MODEL).unwrap();
+        let source = sdk_session_source(&cli, &cwd, &storage, model_id(STARTUP_MODEL)).unwrap();
         let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
         let competing_lease = session_lock::claim(&sessions_dir, &saved.id)
             .unwrap()
@@ -950,7 +959,7 @@ fn live_lua_repeated_reset_rebinds_observers_and_retires_old_commands() {
             .unwrap()
             .commit_when_ready(Some(ConfigChange::Patch(ConfigPatch {
                 model: Some(PreparedProvider {
-                    model: Model::from_spec(RESET_MODEL).unwrap(),
+                    model: Model::from_id(model_id(RESET_MODEL)),
                     provider: Arc::new(ResetToolProvider),
                 }),
                 ..Default::default()
@@ -995,7 +1004,7 @@ impl Provider for ResetToolProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _: RequestDelivery,
@@ -1028,11 +1037,15 @@ impl Provider for ResetToolProvider {
     }
 }
 
-/// {spec} without fast mode, which none of these models offer.
-fn sdk_model(spec: &str) -> Model {
+fn model_id(text: &str) -> ModelId {
+    ModelId::parse(text).unwrap()
+}
+
+/// {id} without fast mode, which none of these models offer.
+fn sdk_model(id: ModelId) -> Model {
     Model {
         fast_support: Some(makima_providers::model::FastSupport::Unsupported),
-        ..Model::from_spec(spec).unwrap()
+        ..Model::from_id(id)
     }
 }
 
@@ -1045,7 +1058,7 @@ fn sdk_startup_model_precedence(explicit: bool, reject_recorded: bool, expected:
     let directory = tempfile::tempdir().unwrap();
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let cwd = directory.path().to_string_lossy();
-    let mut saved = StoredSession::new(STARTUP_MODEL, &cwd);
+    let mut saved = StoredSession::new(model_id(STARTUP_MODEL), &cwd);
     let root = AgentId::generate();
     saved.bind_root_id(root).unwrap();
     saved.push_state(StoredStateRecord {
@@ -1054,7 +1067,7 @@ fn sdk_startup_model_precedence(explicit: bool, reject_recorded: bool, expected:
         generation: 0,
         change: StateChange::Config(StoredAgentConfig {
             cwd: cwd.into_owned(),
-            model: RESTORED_MODEL.into(),
+            model: model_id(RESTORED_MODEL),
             thinking: None,
             fast: false,
             workflow: false,
@@ -1062,14 +1075,14 @@ fn sdk_startup_model_precedence(explicit: bool, reject_recorded: bool, expected:
             mode: ModeRegistry::builtin()
                 .current(&AgentMode::Build)
                 .stored_snapshot(&AgentMode::Build),
-            options: BTreeMap::new(),
+            options: StoredOptions::default(),
         }),
     });
     saved.save(&storage).unwrap();
 
     let mut params = reset_sdk_params(directory.path().to_path_buf());
     params.cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
-    params.model = sdk_model(STARTUP_MODEL);
+    params.model = sdk_model(model_id(STARTUP_MODEL));
     params.explicit_model = explicit;
     params.providers = Arc::new(makima_providers::test_util::offline_ids(&["anthropic"]));
     if reject_recorded {
@@ -1092,7 +1105,7 @@ fn sdk_startup_model_precedence(explicit: bool, reject_recorded: bool, expected:
             .as_ref()
             .unwrap()
             .model,
-        expected
+        model_id(expected)
     );
     smol::block_on(runtime.close()).unwrap();
 }
@@ -1190,7 +1203,7 @@ fn idle_params() -> InteractiveParams {
     InteractiveParams {
         answers: true,
         ..InteractiveParams::new(
-            Model::from_spec(STARTUP_MODEL).unwrap(),
+            Model::from_id(model_id(STARTUP_MODEL)),
             Arc::new(makima_providers::test_util::offline_ids(&[
                 "anthropic",
                 "openai",
@@ -1217,7 +1230,7 @@ impl Provider for GatedProvider {
         _: &'a str,
         _: &'a Value,
         events: &'a Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1641,7 +1654,7 @@ fn sdk_permission_mode_with_pending_root(
             vec![RegisteredProvider {
                 id: RESET_PROVIDER.into(),
                 display_name: RESET_PROVIDER.into(),
-                models: vec![ModelInfo::id_only(params.model.id.clone())],
+                models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
                 backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
                     entered: entered.clone(),
                     release: released.clone(),
@@ -1741,7 +1754,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     let storage = StateDir::from_path(cwd.to_path_buf());
     let root_id = AgentId::generate();
     let turn = TurnId::generate();
-    let mut saved = StoredSession::new(RESET_MODEL, &cwd.to_string_lossy());
+    let mut saved = StoredSession::new(model_id(RESET_MODEL), &cwd.to_string_lossy());
     saved.bind_root_id(root_id).unwrap();
     saved.push_message(Message::user(SDK_ROOT_PROMPT.into()));
     saved.push_state(StoredStateRecord {
@@ -1764,7 +1777,7 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
         vec![RegisteredProvider {
             id: RESET_PROVIDER.into(),
             display_name: RESET_PROVIDER.into(),
-            models: vec![ModelInfo::id_only(params.model.id.clone())],
+            models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
             backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
                 entered,
                 release: released,
@@ -1855,7 +1868,7 @@ fn isolated_question_runs_during_primary_and_interrupt_cancels_both() {
         vec![RegisteredProvider {
             id: RESET_PROVIDER.into(),
             display_name: RESET_PROVIDER.into(),
-            models: vec![ModelInfo::id_only(params.model.id.clone())],
+            models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
             backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
                 entered,
                 release: released,
@@ -1995,8 +2008,8 @@ fn unbound_coordinator(
             session_id,
             catalog: Default::default(),
             definitions: makima_agent::session::coordinator::builtin_option_definitions(
-                STARTUP_MODEL,
-                [Arc::from(STARTUP_MODEL)],
+                &model_id(STARTUP_MODEL),
+                [model_id(STARTUP_MODEL)],
                 false,
                 false,
                 false,
@@ -2043,7 +2056,7 @@ fn sdk_resolve_session_rejects_session_from_other_cwd() {
 
     let tmp = tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = StoredSession::new(STARTUP_MODEL, OTHER_CWD);
+    let mut session = StoredSession::new(model_id(STARTUP_MODEL), OTHER_CWD);
     session.save(&storage).unwrap();
     let id = session.id.to_string();
     for flags in [vec!["-c".to_string()], vec!["--session-id".to_string()]] {
@@ -2067,10 +2080,10 @@ fn sdk_resolve_session_rejects_conflicting_destination(latest: bool, existing: b
 
     let tmp = tempfile::tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut source = StoredSession::new(STARTUP_MODEL, THIS_CWD);
+    let mut source = StoredSession::new(model_id(STARTUP_MODEL), THIS_CWD);
     source.push_message(Message::user(SDK_ROOT_PROMPT.into()));
     source.save(&storage).unwrap();
-    let mut destination = StoredSession::new(STARTUP_MODEL, OTHER_CWD);
+    let mut destination = StoredSession::new(model_id(STARTUP_MODEL), OTHER_CWD);
     if existing {
         destination.save(&storage).unwrap();
     }
@@ -2106,9 +2119,9 @@ fn sdk_fork_rejects_existing_destination() {
 
     let tmp = tempfile::tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut source = StoredSession::new(STARTUP_MODEL, THIS_CWD);
+    let mut source = StoredSession::new(model_id(STARTUP_MODEL), THIS_CWD);
     source.save(&storage).unwrap();
-    let mut destination = StoredSession::new(RESTORED_MODEL, THIS_CWD);
+    let mut destination = StoredSession::new(model_id(RESTORED_MODEL), THIS_CWD);
     destination.save(&storage).unwrap();
     let destination_path = storage
         .path()
@@ -2140,7 +2153,7 @@ fn sdk_open_rejects_session_open_elsewhere(flag: &str) {
 
     let tmp = tempdir().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = StoredSession::new(STARTUP_MODEL, THIS_CWD);
+    let mut session = StoredSession::new(model_id(STARTUP_MODEL), THIS_CWD);
     session.save(&storage).unwrap();
     let sessions_dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
 
@@ -2182,7 +2195,7 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
     const STORED_SENT: usize = 2;
     const NO_SPAWN_SPEC: &str = "legacy child has no stored spawn specification";
     let cwd = tmp.path().to_string_lossy();
-    let mut session = StoredSession::new(STARTUP_MODEL, &cwd);
+    let mut session = StoredSession::new(model_id(STARTUP_MODEL), &cwd);
     session.adopt_history(&HistorySnapshot::new(vec![
         Message::user("first".into()),
         Message::user("second".into()),
@@ -2338,8 +2351,8 @@ fn sdk_restoration_preserves_compacted_history(fork: bool, legacy: bool, latest:
                 session_id: handle.session_id.id(),
                 catalog: Default::default(),
                 definitions: makima_agent::session::coordinator::builtin_option_definitions(
-                    STARTUP_MODEL,
-                    [Arc::from(STARTUP_MODEL)],
+                    &model_id(STARTUP_MODEL),
+                    [model_id(STARTUP_MODEL)],
                     false,
                     false,
                     false,
@@ -2465,7 +2478,7 @@ fn sdk_commands_projection_includes_shared_producers_and_session_builtins() {
 }
 
 struct RecordingSdkProvider {
-    requests: Sender<(String, RequestOptions)>,
+    requests: Sender<(String, ModelSettings)>,
     grandchild_entered: Sender<()>,
     grandchild_release: Receiver<()>,
 }
@@ -2478,13 +2491,13 @@ impl Provider for RecordingSdkProvider {
         _: &'a str,
         _: &'a Value,
         events: &'a Sender<ProviderEvent>,
-        options: RequestOptions,
+        options: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            self.requests.send((model.spec(), options)).unwrap();
+            self.requests.send((model.id.to_string(), options)).unwrap();
             let prompt = messages
                 .iter()
                 .flat_map(|message| &message.content)
@@ -2635,6 +2648,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         ),
     )
     .unwrap();
+    let startup = model_id(STARTUP_MODEL);
     host.load_source(SDK_NESTED_TOOL, &format!(r#"
         makima.api.register_tool({{
             name = "{SDK_NESTED_TOOL}", description = "Exercise nested SDK tasks",
@@ -2648,11 +2662,12 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
                 if input.child then
                     local inherited = assert(ctx:model())
                     local child = assert(ctx:agent())
-                    local selected = assert(child:set_model(ctx, {{ spec = "{STARTUP_MODEL}", thinking = "off", fast = false }}))
-                    assert(selected.spec == "{STARTUP_MODEL}")
-                    assert(assert(child:config(ctx)).model.spec == "{STARTUP_MODEL}")
+                    local selected = assert(child:set_model(ctx, {{ provider = "{startup_provider}", id = "{startup_id}", thinking = "off", fast = false }}))
+                    assert(selected.provider == "{startup_provider}" and selected.id == "{startup_id}")
+                    local configured = assert(child:config(ctx)).model
+                    assert(configured.provider == "{startup_provider}" and configured.id == "{startup_id}")
                     local captured = assert(ctx:model())
-                    assert(captured.spec == inherited.spec)
+                    assert(captured.provider == inherited.provider and captured.id == inherited.id)
                     assert(makima.json.encode(captured.thinking) == makima.json.encode(inherited.thinking))
                     assert(captured.fast == inherited.fast)
                 end
@@ -2670,11 +2685,11 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
                 return result.result.text
             end,
         }})
-    "#)).unwrap();
+    "#, startup_provider = startup.provider, startup_id = startup.id)).unwrap();
     let lua_handle = host.event_handle();
     let prepared_provider = Arc::clone(&provider);
     let thinking = makima_providers::ThinkingConfig::Off;
-    let model = Model::from_spec(STARTUP_MODEL).unwrap();
+    let model = Model::from_id(model_id(STARTUP_MODEL));
     let defaults = session_defaults::resolve(
         SessionDefaults {
             fast: true,
@@ -2756,8 +2771,8 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             session_id: id,
             catalog: Default::default(),
             definitions: makima_agent::session::coordinator::builtin_option_definitions(
-                STARTUP_MODEL,
-                [Arc::from(STARTUP_MODEL), Arc::from(TARGET_MODEL)],
+                &model_id(STARTUP_MODEL),
+                [model_id(STARTUP_MODEL), model_id(TARGET_MODEL)],
                 false,
                 true,
                 false,
@@ -2777,9 +2792,9 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         &root_target,
         Arc::new({
             let provider = Arc::clone(&provider);
-            move |spec: Arc<str>| {
+            move |id: ModelId| {
                 let provider = Arc::clone(&provider);
-                let model = sdk_model(&spec);
+                let model = sdk_model(id);
                 Box::pin(async move { Ok(PreparedProvider { model, provider }) })
             }
         }),
@@ -2807,7 +2822,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let (child_completion_release, child_completion_resume) = flume::bounded(1);
     let root_id = agent.id();
     let child_storage = StateDir::from_path(state_dir.path().to_path_buf());
-    let mut child_seed = StoredSession::new(STARTUP_MODEL, &cwd.to_string_lossy());
+    let mut child_seed = StoredSession::new(model_id(STARTUP_MODEL), &cwd.to_string_lossy());
     child_seed.id = id;
     child_seed.save(&child_storage).unwrap();
     let child_path = child_storage
@@ -2834,7 +2849,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     ));
     smol::block_on(child_checkpoint.bind_journal(handle.manager.journal())).unwrap();
     let catalog = ModelCatalog::default();
-    smol::block_on(catalog.apply(vec![STARTUP_MODEL.into(), TARGET_MODEL.into()], None));
+    smol::block_on(catalog.apply(vec![model_id(STARTUP_MODEL), model_id(TARGET_MODEL)], None));
     let services = Arc::new_cyclic(|weak| {
         let persistence = makima_lua::orchestration::child_persistence(
             "SDK",
@@ -2902,7 +2917,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         let initialized = &saved[0];
         assert_eq!(initialized.kind, SessionCheckpointKind::Config);
         let config = &initialized.config.as_ref().unwrap().config;
-        assert_eq!(config.model.spec(), STARTUP_MODEL);
+        assert_eq!(config.model.id.to_string(), STARTUP_MODEL);
         assert_eq!(config.thinking, thinking);
         let journal = initialized.journal.as_ref().unwrap();
         assert!(journal.state.iter().any(|record| {
@@ -2927,7 +2942,10 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         smol::block_on(commands.dispatch_input("/model not-a-model", &[])),
         InputDispatch::Dispatched(CommandOutcome::Failed(_))
     ));
-    assert_eq!(coordinator.read().model().unwrap().as_ref(), STARTUP_MODEL);
+    assert_eq!(
+        coordinator.read().model().unwrap().to_string(),
+        STARTUP_MODEL
+    );
     assert_eq!(
         checkpointed.lock_unpoisoned().len(),
         initial_checkpoint_count
@@ -2938,7 +2956,10 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         matches!(result, InputDispatch::Dispatched(CommandOutcome::Completed)),
         "{result:?}"
     );
-    assert_eq!(coordinator.read().model().unwrap().as_ref(), TARGET_MODEL);
+    assert_eq!(
+        coordinator.read().model().unwrap().to_string(),
+        TARGET_MODEL
+    );
     assert_eq!(
         coordinator.read().options().options[0]
             .current_value
@@ -2956,7 +2977,8 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             .unwrap()
             .config
             .model
-            .spec(),
+            .id
+            .to_string(),
         TARGET_MODEL
     );
     assert_eq!(
@@ -2966,16 +2988,17 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             .unwrap()
             .settings
             .model
-            .spec(),
+            .id
+            .to_string(),
         TARGET_MODEL
     );
 
-    smol::block_on(catalog.apply(vec![SDK_DISCOVERED_MODEL.into()], None));
+    smol::block_on(catalog.apply(vec![model_id(SDK_DISCOVERED_MODEL)], None));
     assert!(
         OrchestrationServices::available_models(&*services, &agent)
             .unwrap()
             .iter()
-            .any(|spec| spec == SDK_DISCOVERED_MODEL)
+            .any(|model| model.id == model_id(SDK_DISCOVERED_MODEL))
     );
     assert_eq!(
         checkpointed.lock_unpoisoned().len(),
@@ -3062,7 +3085,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let child_ref = handle.manager.lookup(child.agent_id).unwrap();
     let child_key = services.history_key(&child_ref).unwrap();
     let child_config = child_ref.effective_config().unwrap().unwrap();
-    assert_eq!(child_config.model.spec(), STARTUP_MODEL);
+    assert_eq!(child_config.model.id.to_string(), STARTUP_MODEL);
     assert_eq!(child_config.thinking, makima_providers::ThinkingConfig::Off);
     assert!(!child_config.fast);
     let persisted = StoredSession::load(id, &child_storage).unwrap();
@@ -3073,7 +3096,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     assert_eq!(stored.label, child.metadata.label);
     let state = persisted.latest_state().unwrap();
     let config = state.scopes[&Some(child.agent_id)].config.as_ref().unwrap();
-    assert_eq!(config.model, child_config.model.spec());
+    assert_eq!(config.model, child_config.model.id);
     assert_eq!(config.thinking, Some(child_config.thinking.into()));
     assert_eq!(config.fast, child_config.fast);
     let child_history = &persisted.subagent_messages()[&child_key];
@@ -3095,7 +3118,10 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             .iter()
             .any(|block| matches!(block, ContentBlock::Text { text } if text == SDK_CHILD_RESPONSE))
     }));
-    assert_eq!(coordinator.read().model().unwrap().as_ref(), TARGET_MODEL);
+    assert_eq!(
+        coordinator.read().model().unwrap().to_string(),
+        TARGET_MODEL
+    );
     assert_eq!(
         checkpointed.lock_unpoisoned().len(),
         initial_checkpoint_count + 1
@@ -3114,13 +3140,13 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         &child_ref,
         ConfigPatch {
             model: Some(PreparedProvider {
-                model: sdk_model(TARGET_MODEL),
+                model: sdk_model(model_id(TARGET_MODEL)),
                 provider: Arc::clone(&provider),
             }),
             ..Default::default()
         },
     );
-    assert_eq!(committed.config.model.spec(), TARGET_MODEL);
+    assert_eq!(committed.config.model.id.to_string(), TARGET_MODEL);
     let saved = StoredSession::load(id, &child_storage).unwrap();
     assert_eq!(
         saved.latest_state().unwrap().scopes[&Some(child.agent_id)]
@@ -3128,14 +3154,14 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             .as_ref()
             .unwrap()
             .model,
-        TARGET_MODEL
+        model_id(TARGET_MODEL)
     );
     child_completion_release.send(()).unwrap();
     terminal_gate.recv_timeout(HANG_GUARD).unwrap();
     let persisted = StoredSession::load(id, &child_storage).unwrap();
     let state = persisted.latest_state().unwrap();
     let saved = state.scopes[&Some(child.agent_id)].config.as_ref().unwrap();
-    assert_eq!(saved.model, TARGET_MODEL);
+    assert_eq!(saved.model, model_id(TARGET_MODEL));
     assert_eq!(
         saved.thinking,
         Some(makima_providers::ThinkingConfig::Off.into())
@@ -3203,7 +3229,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             ..Default::default()
         },
     );
-    assert_eq!(committed.config.model.spec(), TARGET_MODEL);
+    assert_eq!(committed.config.model.id.to_string(), TARGET_MODEL);
     assert!(!committed.config.fast);
     assert_eq!(committed.config.thinking, selected_thinking);
     assert_eq!(
@@ -3216,7 +3242,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         initial_checkpoint_count + 2
     );
     catalog.attach(&services);
-    smol::block_on(catalog.apply(vec![SDK_LATE_MODEL.into()], None));
+    smol::block_on(catalog.apply(vec![model_id(SDK_LATE_MODEL)], None));
     let options = coordinator.read().options();
     let values = &options.options[0].definition.values;
     for spec in [SDK_DISCOVERED_MODEL, SDK_LATE_MODEL] {
@@ -3231,7 +3257,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         assert!(published_options.config.is_none());
         assert_eq!(published_options.options, options);
     }
-    smol::block_on(catalog.apply(vec![SDK_LATE_MODEL.into()], None));
+    smol::block_on(catalog.apply(vec![model_id(SDK_LATE_MODEL)], None));
     assert_eq!(
         checkpointed.lock_unpoisoned().len(),
         initial_checkpoint_count + 3
@@ -3285,7 +3311,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     assert_eq!(durable.token_usage, expected_usage);
     assert_eq!(durable.usage_by_model().len(), 1);
     assert_eq!(
-        durable.usage_by_model()[&sdk_model(TARGET_MODEL).id],
+        durable.usage_by_model()[&sdk_model(model_id(TARGET_MODEL)).id],
         expected_usage.billed(None)
     );
     let graph = manager.snapshot();
@@ -3329,8 +3355,8 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
             session_id: id,
             catalog: Default::default(),
             definitions: makima_agent::session::coordinator::builtin_option_definitions(
-                STARTUP_MODEL,
-                [Arc::from(STARTUP_MODEL)],
+                &model_id(STARTUP_MODEL),
+                [model_id(STARTUP_MODEL)],
                 true,
                 false,
                 false,
@@ -3382,11 +3408,11 @@ fn sdk_permission_mode_disables_persisted_yolo(mode: PermissionMode) {
     coordinator
         .bind_actor(
             root,
-            Arc::new(move |spec| {
+            Arc::new(move |id| {
                 let provider = Arc::clone(&provider);
                 Box::pin(async move {
                     Ok(PreparedProvider {
-                        model: Model::from_spec(&spec).unwrap(),
+                        model: Model::from_id(id),
                         provider,
                     })
                 })
@@ -4023,7 +4049,7 @@ fn command_result_takes_the_spend_settled_during_it(end: DispatchResult) {
         makima_agent::TurnCompleteEvent {
             message: Message::default(),
             usage: TokenUsage::default(),
-            model: String::new(),
+            model: model_id(STARTUP_MODEL),
             cost: Some(TURN_COST),
             context_size: None,
             context_window: 0,
@@ -4077,7 +4103,7 @@ fn command_result_leaves_a_running_prompts_spend() {
         event: AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
             message: Message::default(),
             usage: TokenUsage::default(),
-            model: String::new(),
+            model: model_id(STARTUP_MODEL),
             cost: Some(TURN_COST),
             context_size: None,
             context_window: 0,
@@ -4172,7 +4198,7 @@ fn result_cost_includes_compaction_spend(reported: bool, expected: f64) {
         makima_agent::TurnCompleteEvent {
             message: Message::default(),
             usage: TokenUsage::default(),
-            model: String::new(),
+            model: model_id(STARTUP_MODEL),
             cost: Some(TURN_COST),
             context_size: None,
             context_window: 0,
@@ -4195,13 +4221,12 @@ fn result_cost_includes_compaction_spend(reported: bool, expected: f64) {
     assert_eq!(result["total_cost_usd"], expected);
 }
 
-#[test_case("claude-opus-4-6", "anthropic/claude-opus-4-6"; "bare_id_of_a_known_spec")]
-#[test_case("claude-future", "claude-future"; "bare_claude_id_not_in_registry")]
-#[test_case("openai/gpt-4", "openai/gpt-4"; "explicit_provider")]
-#[test_case("gpt-4o", "gpt-4o"; "unknown_passthrough")]
-fn resolve_model_spec_cases(input: &str, expected: &str) {
-    let known = ["openai/gpt-5", "anthropic/claude-opus-4-6"];
-    assert_eq!(resolve_model_spec(input, &known), expected);
+#[test_case("claude-opus-4-6", Some("anthropic/claude-opus-4-6"); "bare_id_of_a_known_model")]
+#[test_case("claude-future", None; "bare_id_not_in_registry")]
+#[test_case("openai/gpt-4", Some("openai/gpt-4"); "explicit_provider")]
+fn resolve_wire_model_cases(input: &str, expected: Option<&str>) {
+    let known = [model_id(TARGET_MODEL), model_id(RESTORED_MODEL)];
+    assert_eq!(resolve_wire_model(input, &known), expected.map(model_id));
 }
 
 #[test]
@@ -4233,9 +4258,9 @@ fn decode_permission_response_variants() {
 
 #[test]
 fn resolve_set_model_null_keeps_current_model() {
-    let current = "openai/gpt-5";
-    let result = resolve_set_model(Some(&Value::Null), current, &[]).unwrap();
-    assert_eq!(result, current);
+    let current = model_id(TARGET_MODEL);
+    let result = resolve_set_model(Some(&Value::Null), Some(current.clone()), &[]);
+    assert_eq!(result, Some(current));
 }
 
 #[test]

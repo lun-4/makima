@@ -51,7 +51,13 @@ impl App {
 
     pub(crate) fn session_fixture(&self) -> AppSession {
         let snapshot = self.journal().unwrap().projection();
-        let mut session = AppSession::new(snapshot.model(), snapshot.cwd());
+        let mut session = AppSession::new(
+            snapshot
+                .model()
+                .cloned()
+                .expect("fixture session has a model"),
+            snapshot.cwd(),
+        );
         session.id = snapshot.id;
         session.updated_at = snapshot.updated_at;
         session.meta = snapshot.seed_meta().clone();

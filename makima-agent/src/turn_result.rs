@@ -65,7 +65,7 @@ impl From<&TurnOutcome> for TurnResult {
 
 #[cfg(test)]
 mod tests {
-    use makima_providers::{Message, TokenUsage};
+    use makima_providers::{Message, ModelId, TokenUsage};
     use test_case::test_case;
 
     use super::{TurnEnd, TurnResult, add_event_cost};
@@ -101,7 +101,7 @@ mod tests {
         AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
             message: Message::user(String::new()),
             usage: usage(),
-            model: String::new(),
+            model: ModelId::new("test", "model"),
             cost: Some(COST),
             context_size: None,
             context_window: 0,

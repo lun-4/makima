@@ -2,16 +2,21 @@
 //! shared `ModeRegistry` (built-ins `build`/`plan` included), so every
 //! frontend sees the same modes. `Agent:set_mode` switches an agent's mode.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use makima_agent::{ModeDefSpec, ModeId, ModeRegistry};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 
 use crate::agent_errors::AgentApiError;
+use crate::api::util::lua_serde::{from_lua_data, into_lua_serde, table_expected, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 
 const NO_REGISTRY_ERR: &str = "mode registry not available";
+const MODE_SPEC_TYPE: &str = "mode spec";
+const SYSTEM_PROMPT_KEY: &str = "system_prompt";
 
 fn registry(lua: &Lua) -> Result<Arc<ModeRegistry>, mlua::Error> {
     lua.app_data_ref::<Arc<ModeRegistry>>()
@@ -19,51 +24,101 @@ fn registry(lua: &Lua) -> Result<Arc<ModeRegistry>, mlua::Error> {
         .ok_or_else(|| mlua::Error::runtime(NO_REGISTRY_ERR))
 }
 
-/// Evaluate a Lua `system_prompt` function (or pass a plain string through)
-/// with the `{ cwd, plan_path }` context.
-fn eval_system_prompt(lua: &Lua, value: Value) -> LuaResult<Option<String>> {
-    match value {
-        Value::Nil => Ok(None),
-        Value::String(s) => Ok(Some(s.to_str()?.to_owned())),
-        Value::Function(f) => {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let ctx = lua.create_table()?;
-            ctx.set("cwd", cwd)?;
-            ctx.set("plan_path", Value::Nil)?;
-            match f.call::<mlua::Value>(ctx)? {
-                Value::Nil => Ok(None),
-                Value::String(s) => Ok(Some(s.to_str()?.to_owned())),
-                other => Err(mlua::Error::runtime(format!(
-                    "system_prompt function must return a string or nil, got {:?}",
+#[derive(Deserialize)]
+struct ModeFields {
+    name: String,
+    label: Option<Arc<str>>,
+    restrict_write_to: Option<PathBuf>,
+    tools: Option<Vec<String>>,
+}
+
+enum SystemPrompt {
+    Text(String),
+    Callback(Function),
+}
+
+/// `makima.api.mode.define`'s argument; `system_prompt` may be a function, so
+/// it is read by hand.
+struct ModeSpec {
+    fields: ModeFields,
+    system_prompt: Option<SystemPrompt>,
+}
+
+impl FromLua for ModeSpec {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(spec) = &value else {
+            return Err(table_expected(&value, MODE_SPEC_TYPE));
+        };
+        let system_prompt = match spec.get::<Value>(SYSTEM_PROMPT_KEY)? {
+            Value::Nil => None,
+            Value::String(text) => Some(SystemPrompt::Text(text.to_str()?.to_owned())),
+            Value::Function(callback) => Some(SystemPrompt::Callback(callback)),
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "system_prompt must be a string, function, or nil, got {:?}",
                     other.type_name()
-                ))),
+                )));
             }
-        }
-        other => Err(mlua::Error::runtime(format!(
-            "system_prompt must be a string, function, or nil, got {:?}",
-            other.type_name()
-        ))),
+        };
+        Ok(Self {
+            fields: from_lua_data(value)?,
+            system_prompt,
+        })
     }
 }
 
-fn spec_from_table(lua: &Lua, opts: Table) -> LuaResult<ModeDefSpec> {
-    let name: String = opts.get("name")?;
-    let label = opts.get::<Option<String>>("label")?.map(Arc::from);
-    let system_prompt = eval_system_prompt(lua, opts.get("system_prompt")?)?;
-    let restrict_write_to = opts
-        .get::<Option<String>>("restrict_write_to")?
-        .map(Into::into);
-    let tools = opts.get::<Option<Vec<String>>>("tools")?;
-    Ok(ModeDefSpec {
-        name,
-        label,
-        system_prompt,
-        restrict_write_to,
-        tools,
-    })
+/// What a `system_prompt` function is called with.
+#[derive(Serialize)]
+struct PromptContext {
+    cwd: String,
 }
+
+impl ModeSpec {
+    fn into_def_spec(self, lua: &Lua) -> LuaResult<ModeDefSpec> {
+        let system_prompt = match self.system_prompt {
+            None => None,
+            Some(SystemPrompt::Text(text)) => Some(text),
+            Some(SystemPrompt::Callback(callback)) => {
+                let context = PromptContext {
+                    cwd: std::env::current_dir()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                };
+                match callback.call::<Value>(to_lua(lua, &context)?)? {
+                    Value::Nil => None,
+                    Value::String(s) => Some(s.to_str()?.to_owned()),
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "system_prompt function must return a string or nil, got {:?}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+        };
+        let ModeFields {
+            name,
+            label,
+            restrict_write_to,
+            tools,
+        } = self.fields;
+        Ok(ModeDefSpec {
+            name,
+            label,
+            system_prompt,
+            restrict_write_to,
+            tools,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct ModeRow {
+    name: String,
+    label: Arc<str>,
+}
+
+into_lua_serde!(ModeRow);
 
 /// Defines a new mode or fully overrides an existing one (built-ins included).
 ///
@@ -72,12 +127,12 @@ fn spec_from_table(lua: &Lua, opts: Table) -> LuaResult<ModeDefSpec> {
 /// @example
 /// makima.api.mode.define({ name = "plan", label = "[PLAN]", tools = { "read", "write" } })
 #[lua_fn]
-fn define(lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
+fn define(lua: &Lua, opts: Value) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let spec = spec_from_table(lua, opts)?;
+    let spec = ModeSpec::from_lua(opts, lua)?.into_def_spec(lua)?;
     let reg = registry(lua)?;
     match reg.define(spec) {
         Ok(()) => Ok((Some(true), None)),
@@ -91,16 +146,16 @@ fn define(lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
 /// @example
 /// for _, m in ipairs(makima.api.mode.list()) do print(m.name) end
 #[lua_fn]
-fn list(lua: &Lua) -> LuaResult<Pair<Table>> {
-    let reg = registry(lua)?;
-    let out = lua.create_table()?;
-    for (i, def) in reg.list().iter().enumerate() {
-        let row = lua.create_table()?;
-        row.set("name", def.id.key())?;
-        row.set("label", def.label.as_ref())?;
-        out.set(i + 1, row)?;
-    }
-    Ok((Some(out), None))
+fn list(lua: &Lua) -> LuaResult<Pair<Vec<ModeRow>>> {
+    let rows = registry(lua)?
+        .list()
+        .iter()
+        .map(|def| ModeRow {
+            name: def.id.key().to_owned(),
+            label: Arc::clone(&def.label),
+        })
+        .collect();
+    Ok((Some(rows), None))
 }
 
 /// Restores a built-in's default definition, dropping any plugin override.
@@ -237,14 +292,16 @@ mod tests {
     }
 
     #[test]
-    fn spec_from_table_parses_all_fields() {
+    fn mode_spec_parses_all_fields() {
         let lua = Lua::new();
         lua.set_app_data(Arc::new(ModeRegistry::builtin()));
         let t = lua
             .load(r#"{ name = "x", label = "[X]", system_prompt = "p", restrict_write_to = "out.md", tools = {"a"} }"#)
-            .eval::<Table>()
+            .eval::<Value>()
             .unwrap();
-        let spec = spec_from_table(&lua, t).unwrap();
+        let spec = ModeSpec::from_lua(t, &lua)
+            .and_then(|spec| spec.into_def_spec(&lua))
+            .unwrap();
         assert_eq!(spec.name, "x");
         assert_eq!(spec.label.as_deref(), Some("[X]"));
         assert_eq!(spec.system_prompt.as_deref(), Some("p"));

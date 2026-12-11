@@ -12,7 +12,7 @@ use std::fmt;
 use jiff::Timestamp;
 use jiff::civil::Weekday;
 use jiff::tz::Offset;
-use makima_domain::StoredTokenUsage;
+use makima_domain::{ModelId, StoredTokenUsage};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Model, TokenUsage};
@@ -157,7 +157,7 @@ impl fmt::Display for PricingSchedule {
 /// cost instead of a made up "$0.000".
 pub fn settle_session(
     total: &TokenUsage,
-    by_model: &mut HashMap<String, StoredTokenUsage>,
+    by_model: &mut HashMap<ModelId, StoredTokenUsage>,
     current: &Model,
     fast: bool,
     providers: &ProviderRegistry,
@@ -175,10 +175,8 @@ pub fn settle_session(
 }
 
 /// One model's slice of [`settle_session`], as `/usage` breaks it down per row.
-/// Usage is keyed by bare model id, so resolving it needs the session's
-/// provider put back in front.
 pub fn model_cost(
-    id: &str,
+    id: &ModelId,
     usage: &StoredTokenUsage,
     current: &Model,
     fast: bool,
@@ -187,14 +185,10 @@ pub fn model_cost(
     if let Some(cost) = usage.cost {
         return Some(cost);
     }
-    if id == current.id {
+    if *id == current.id {
         return current.list_cost(&(*usage).into(), fast);
     }
-    providers
-        .model(id)
-        .or_else(|_| providers.model(&format!("{}/{}", current.provider, id)))
-        .ok()?
-        .list_cost(&(*usage).into(), fast)
+    providers.model(id).ok()?.list_cost(&(*usage).into(), fast)
 }
 
 #[cfg(test)]
@@ -256,7 +250,7 @@ mod tests {
                 input: input_rate,
                 ..ModelPricing::ZERO
             },
-            ..Model::from_spec(&format!("{PROVIDER}/{id}")).unwrap()
+            ..Model::from_id(ModelId::new(PROVIDER, id))
         }
     }
 
@@ -268,10 +262,10 @@ mod tests {
         }
     }
 
-    fn breakdown(entries: &[(&str, Option<f64>)]) -> HashMap<String, StoredTokenUsage> {
+    fn breakdown(entries: &[(&str, Option<f64>)]) -> HashMap<ModelId, StoredTokenUsage> {
         entries
             .iter()
-            .map(|(id, cost)| ((*id).to_owned(), stored(*cost)))
+            .map(|(id, cost)| (ModelId::new(PROVIDER, *id), stored(*cost)))
             .collect()
     }
 
@@ -422,7 +416,7 @@ mod tests {
             Some(LIST_PRICE)
         );
 
-        *by_model.entry(CURRENT.to_owned()).or_default() += stored(Some(RECORDED));
+        *by_model.entry(current.id.clone()).or_default() += stored(Some(RECORDED));
 
         assert_eq!(
             settle_session(
@@ -439,7 +433,7 @@ mod tests {
     /// The sibling is priced differently on purpose, so passing here cannot be
     /// `current`'s rates leaking through.
     #[test]
-    fn bare_ids_resolve_against_the_current_provider() {
+    fn other_models_price_through_the_registry() {
         let current = model(CURRENT, INPUT_RATE);
         let pricing = |input| ModelPricing {
             input,
@@ -454,7 +448,8 @@ mod tests {
         )]);
         let usage = stored(None);
 
-        let cost = model_cost(SIBLING, &usage, &current, false, &registry);
+        let sibling = ModelId::new(PROVIDER, SIBLING);
+        let cost = model_cost(&sibling, &usage, &current, false, &registry);
         assert_eq!(
             cost,
             model(SIBLING, SIBLING_INPUT_RATE).list_cost(&usage.into(), false)
@@ -470,7 +465,7 @@ mod tests {
         let current = model(CURRENT, input_rate);
         assert_eq!(
             model_cost(
-                CURRENT,
+                &current.id,
                 &stored(Some(RECORDED)),
                 &current,
                 false,

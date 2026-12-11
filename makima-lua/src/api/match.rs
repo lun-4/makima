@@ -8,8 +8,17 @@ use makima_lua_macro::{lua_fn, lua_table};
 use makima_match::{
     CompletionMatchOptions, CompletionRanking, compare_completion_rankings, completion_match,
 };
-use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{Lua, Result as LuaResult, Value as LuaValue};
 use nucleo_matcher::pattern::{CaseMatching, Normalization};
+use serde::{Deserialize, Serialize};
+
+use crate::api::util::lua_serde::{error_text, from_lua, into_lua_serde};
+
+const COMPLETION_OPTS: &str = "match.completion: opts";
+const COMPARE_LEFT: &str = "match.compare: left";
+const COMPARE_RIGHT: &str = "match.compare: right";
+const MAX_QUALITY_RANK: u8 = 4;
+const MAX_BOUNDARY_RANK: u8 = 1;
 
 fn string_arg(val: &LuaValue, what: &str) -> LuaResult<String> {
     match val {
@@ -21,6 +30,18 @@ fn string_arg(val: &LuaValue, what: &str) -> LuaResult<String> {
         ))),
     }
 }
+
+fn decode_arg<T: serde::de::DeserializeOwned>(value: LuaValue, what: &str) -> LuaResult<T> {
+    from_lua(value).map_err(|error| mlua::Error::runtime(format!("{what}: {}", error_text(&error))))
+}
+
+#[derive(Serialize)]
+struct FuzzyMatch {
+    score: u32,
+    indices: Vec<u32>,
+}
+
+into_lua_serde!(FuzzyMatch);
 
 /// Compatibility/raw-score fuzzy matching for {query} against {text} with
 /// nucleo, the same matcher makima's built-in pickers use. Every
@@ -36,93 +57,119 @@ fn string_arg(val: &LuaValue, what: &str) -> LuaResult<String> {
 ///   print(m.score) -- matched codepoint offsets in m.indices
 /// end
 #[lua_fn]
-fn fuzzy(lua: &Lua, query: LuaValue, text: LuaValue) -> LuaResult<Option<Table>> {
+fn fuzzy(_lua: &Lua, query: LuaValue, text: LuaValue) -> LuaResult<Option<FuzzyMatch>> {
     let query = string_arg(&query, "match.fuzzy: query")?;
     let text = string_arg(&text, "match.fuzzy: text")?;
-    let Some((score, indices)) = makima_match::fuzzy_match(&query, &text) else {
-        return Ok(None);
-    };
-    let t = lua.create_table()?;
-    t.set("score", score)?;
-    t.set("indices", indices)?;
-    Ok(Some(t))
+    Ok(makima_match::fuzzy_match(&query, &text)
+        .map(|(score, indices)| FuzzyMatch { score, indices }))
 }
 
-fn parse_case(value: LuaValue) -> LuaResult<CaseMatching> {
-    match value {
-        LuaValue::Nil => Ok(CaseMatching::Smart),
-        LuaValue::String(value) => match value
-            .to_str()
-            .map_err(|_| {
-                mlua::Error::runtime("match.completion: opts.case: expected valid UTF-8 string")
-            })?
-            .as_ref()
-        {
-            "smart" => Ok(CaseMatching::Smart),
-            "ignore" => Ok(CaseMatching::Ignore),
-            "respect" => Ok(CaseMatching::Respect),
-            other => Err(mlua::Error::runtime(format!(
-                "match.completion: opts.case: unsupported value {other:?} (expected smart, ignore, or respect)"
-            ))),
-        },
-        other => Err(mlua::Error::runtime(format!(
-            "match.completion: opts.case: expected string or nil, got {} ({other:?})",
-            other.type_name()
-        ))),
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum CaseOpt {
+    #[default]
+    Smart,
+    Ignore,
+    Respect,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum NormalizationOpt {
+    #[default]
+    Smart,
+    Never,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CompletionOpts {
+    case: CaseOpt,
+    normalization: NormalizationOpt,
+}
+
+impl From<CompletionOpts> for CompletionMatchOptions {
+    fn from(opts: CompletionOpts) -> Self {
+        Self {
+            case_matching: match opts.case {
+                CaseOpt::Smart => CaseMatching::Smart,
+                CaseOpt::Ignore => CaseMatching::Ignore,
+                CaseOpt::Respect => CaseMatching::Respect,
+            },
+            normalization: match opts.normalization {
+                NormalizationOpt::Smart => Normalization::Smart,
+                NormalizationOpt::Never => Normalization::Never,
+            },
+        }
     }
 }
 
-fn parse_normalization(value: LuaValue) -> LuaResult<Normalization> {
-    match value {
-        LuaValue::Nil => Ok(Normalization::Smart),
-        LuaValue::String(value) => match value
-            .to_str()
-            .map_err(|_| {
-                mlua::Error::runtime(
-                    "match.completion: opts.normalization: expected valid UTF-8 string",
-                )
-            })?
-            .as_ref()
-        {
-            "smart" => Ok(Normalization::Smart),
-            "never" => Ok(Normalization::Never),
-            other => Err(mlua::Error::runtime(format!(
-                "match.completion: opts.normalization: unsupported value {other:?} (expected smart or never)"
-            ))),
-        },
-        other => Err(mlua::Error::runtime(format!(
-            "match.completion: opts.normalization: expected string or nil, got {} ({other:?})",
-            other.type_name()
-        ))),
+/// A completion ranking as Lua sees it: `start_index` is one-based.
+#[derive(Serialize, Deserialize)]
+struct Ranking {
+    quality_rank: u8,
+    boundary_rank: u8,
+    start_index: usize,
+    gap_count: usize,
+    span_length: usize,
+    unmatched_suffix: usize,
+    fuzzy_score: u32,
+}
+
+impl From<CompletionRanking> for Ranking {
+    fn from(ranking: CompletionRanking) -> Self {
+        Self {
+            quality_rank: ranking.quality_rank,
+            boundary_rank: ranking.boundary_rank,
+            start_index: ranking.start_index + 1,
+            gap_count: ranking.gap_count,
+            span_length: ranking.span_length,
+            unmatched_suffix: ranking.unmatched_suffix,
+            fuzzy_score: ranking.fuzzy_score,
+        }
     }
 }
 
-fn parse_completion_options(value: Option<LuaValue>) -> LuaResult<CompletionMatchOptions> {
-    let Some(value) = value else {
-        return Ok(CompletionMatchOptions::default());
-    };
-    let LuaValue::Table(opts) = value else {
-        return Err(mlua::Error::runtime(format!(
-            "match.completion: opts: expected table or nil, got {} ({value:?})",
-            value.type_name()
-        )));
-    };
-    Ok(CompletionMatchOptions {
-        case_matching: parse_case(opts.get("case")?)?,
-        normalization: parse_normalization(opts.get("normalization")?)?,
-    })
+impl TryFrom<Ranking> for CompletionRanking {
+    type Error = String;
+
+    fn try_from(ranking: Ranking) -> Result<Self, String> {
+        if ranking.quality_rank > MAX_QUALITY_RANK {
+            return Err(format!(
+                "ranking.quality_rank: expected an integer from 0 through {MAX_QUALITY_RANK}"
+            ));
+        }
+        if ranking.boundary_rank > MAX_BOUNDARY_RANK {
+            return Err(format!(
+                "ranking.boundary_rank: expected an integer from 0 through {MAX_BOUNDARY_RANK}"
+            ));
+        }
+        let Some(start_index) = ranking.start_index.checked_sub(1) else {
+            return Err("ranking.start_index: expected a one-based positive integer".to_owned());
+        };
+        Ok(Self {
+            quality_rank: ranking.quality_rank,
+            boundary_rank: ranking.boundary_rank,
+            start_index,
+            gap_count: ranking.gap_count,
+            span_length: ranking.span_length,
+            unmatched_suffix: ranking.unmatched_suffix,
+            fuzzy_score: ranking.fuzzy_score,
+        })
+    }
 }
 
-fn set_ranking(lua: &Lua, result: &Table, ranking: CompletionRanking) -> LuaResult<()> {
-    let ranking_table = lua.create_table()?;
-    ranking_table.set("quality_rank", ranking.quality_rank)?;
-    ranking_table.set("boundary_rank", ranking.boundary_rank)?;
-    ranking_table.set("start_index", ranking.start_index + 1)?;
-    ranking_table.set("gap_count", ranking.gap_count)?;
-    ranking_table.set("span_length", ranking.span_length)?;
-    ranking_table.set("unmatched_suffix", ranking.unmatched_suffix)?;
-    ranking_table.set("fuzzy_score", ranking.fuzzy_score)?;
-    result.set("ranking", ranking_table)
+#[derive(Serialize)]
+struct CompletionResult {
+    indices: Vec<u32>,
+    ranking: Ranking,
+}
+
+into_lua_serde!(CompletionResult);
+
+#[derive(Deserialize)]
+struct RankedResult {
+    ranking: Ranking,
 }
 
 /// Match {query} against a completion {label}, returning one-based Lua
@@ -142,105 +189,29 @@ fn set_ranking(lua: &Lua, result: &Table, ranking: CompletionRanking) -> LuaResu
 /// `ranking` table, or nil when the label does not match.
 #[lua_fn]
 fn completion(
-    lua: &Lua,
+    _lua: &Lua,
     query: LuaValue,
     label: LuaValue,
     opts: Option<LuaValue>,
-) -> LuaResult<Option<Table>> {
+) -> LuaResult<Option<CompletionResult>> {
     let query = string_arg(&query, "match.completion: query")?;
     let label = string_arg(&label, "match.completion: label")?;
-    let options = parse_completion_options(opts)?;
-    let Some(matched) = completion_match(&query, &label, options) else {
-        return Ok(None);
+    let options: CompletionOpts = match opts {
+        Some(opts) => decode_arg(opts, COMPLETION_OPTS)?,
+        None => CompletionOpts::default(),
     };
-    let result = lua.create_table()?;
-    let indices: Vec<u32> = matched.indices.into_iter().map(|index| index + 1).collect();
-    result.set("indices", indices)?;
-    set_ranking(lua, &result, matched.ranking)?;
-    Ok(Some(result))
+    Ok(
+        completion_match(&query, &label, options.into()).map(|matched| CompletionResult {
+            indices: matched.indices.into_iter().map(|index| index + 1).collect(),
+            ranking: matched.ranking.into(),
+        }),
+    )
 }
 
-fn nonnegative_integer(table: &Table, field: &str, side: &str) -> LuaResult<u64> {
-    let value: LuaValue = table.get(field)?;
-    match value {
-        LuaValue::Integer(value) if value >= 0 => Ok(value as u64),
-        other => Err(mlua::Error::runtime(format!(
-            "match.compare: {side}.ranking.{field}: expected a non-negative integer, got {} ({other:?})",
-            other.type_name()
-        ))),
-    }
-}
-
-fn ranking_from_table(table: &Table, side: &str) -> LuaResult<CompletionRanking> {
-    let ranking: LuaValue = table.get("ranking")?;
-    let LuaValue::Table(ranking) = ranking else {
-        return Err(mlua::Error::runtime(format!(
-            "match.compare: {side}.ranking: expected table, got {} ({ranking:?})",
-            ranking.type_name()
-        )));
-    };
-    let quality_rank = u8::try_from(nonnegative_integer(&ranking, "quality_rank", side)?)
-        .ok()
-        .filter(|value| *value <= 4)
-        .ok_or_else(|| {
-            mlua::Error::runtime(format!(
-                "match.compare: {side}.ranking.quality_rank: expected an integer from 0 through 4"
-            ))
-        })?;
-    let boundary_rank = u8::try_from(nonnegative_integer(&ranking, "boundary_rank", side)?)
-        .ok()
-        .filter(|value| *value <= 1)
-        .ok_or_else(|| {
-            mlua::Error::runtime(format!(
-                "match.compare: {side}.ranking.boundary_rank: expected an integer from 0 through 1"
-            ))
-        })?;
-    let start_index = nonnegative_integer(&ranking, "start_index", side)?;
-    if start_index == 0 {
-        return Err(mlua::Error::runtime(format!(
-            "match.compare: {side}.ranking.start_index: expected a one-based positive integer"
-        )));
-    }
-    let start_index = usize::try_from(start_index - 1).map_err(|_| {
-        mlua::Error::runtime(format!(
-            "match.compare: {side}.ranking.start_index: value is out of range"
-        ))
-    })?;
-    let gap_count =
-        usize::try_from(nonnegative_integer(&ranking, "gap_count", side)?).map_err(|_| {
-            mlua::Error::runtime(format!(
-                "match.compare: {side}.ranking.gap_count: value is out of range"
-            ))
-        })?;
-    let span_length = usize::try_from(nonnegative_integer(&ranking, "span_length", side)?)
-        .map_err(|_| {
-            mlua::Error::runtime(format!(
-                "match.compare: {side}.ranking.span_length: value is out of range"
-            ))
-        })?;
-    let unmatched_suffix =
-        usize::try_from(nonnegative_integer(&ranking, "unmatched_suffix", side)?).map_err(
-            |_| {
-                mlua::Error::runtime(format!(
-                    "match.compare: {side}.ranking.unmatched_suffix: value is out of range"
-                ))
-            },
-        )?;
-    let fuzzy_score =
-        u32::try_from(nonnegative_integer(&ranking, "fuzzy_score", side)?).map_err(|_| {
-            mlua::Error::runtime(format!(
-                "match.compare: {side}.ranking.fuzzy_score: value is out of range"
-            ))
-        })?;
-    Ok(CompletionRanking {
-        quality_rank,
-        boundary_rank,
-        start_index,
-        gap_count,
-        span_length,
-        unmatched_suffix,
-        fuzzy_score,
-    })
+fn ranking_arg(value: LuaValue, what: &str) -> LuaResult<CompletionRanking> {
+    let result: RankedResult = decode_arg(value, what)?;
+    CompletionRanking::try_from(result.ranking)
+        .map_err(|error| mlua::Error::runtime(format!("{what}: {error}")))
 }
 
 /// Compare the textual ranking of two results from {completion}.
@@ -256,24 +227,8 @@ fn ranking_from_table(table: &Table, side: &str) -> LuaResult<CompletionRanking>
 /// @return (integer) -1, 0, or 1.
 #[lua_fn]
 fn compare(_lua: &Lua, left: LuaValue, right: LuaValue) -> LuaResult<i32> {
-    let left = match left {
-        LuaValue::Table(table) => ranking_from_table(&table, "left")?,
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "match.compare: left: expected table, got {} ({other:?})",
-                other.type_name()
-            )));
-        }
-    };
-    let right = match right {
-        LuaValue::Table(table) => ranking_from_table(&table, "right")?,
-        other => {
-            return Err(mlua::Error::runtime(format!(
-                "match.compare: right: expected table, got {} ({other:?})",
-                other.type_name()
-            )));
-        }
-    };
+    let left = ranking_arg(left, COMPARE_LEFT)?;
+    let right = ranking_arg(right, COMPARE_RIGHT)?;
     Ok(match compare_completion_rankings(&left, &right) {
         Ordering::Less => -1,
         Ordering::Equal => 0,
@@ -303,6 +258,8 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
+
+    use super::{COMPARE_LEFT, COMPLETION_OPTS};
 
     #[test]
     fn completion_returns_one_based_indices_and_ranking() {
@@ -375,21 +332,23 @@ mod tests {
         let t = super::create_match_table(&lua).unwrap();
         let completion: mlua::Function = t.get("completion").unwrap();
         lua.globals().set("completion", completion).unwrap();
+        let case = format!("{COMPLETION_OPTS}: case");
+        let normalization = format!("{COMPLETION_OPTS}: normalization");
         for (call, expected) in [
-            (r#"completion("a", "a", 1)"#, "match.completion: opts"),
-            (r#"completion("a", "a", { case = 1 })"#, "opts.case"),
-            (r#"completion("a", "a", { case = "wrong" })"#, "opts.case"),
+            (r#"completion("a", "a", 1)"#, COMPLETION_OPTS),
+            (r#"completion("a", "a", { case = 1 })"#, case.as_str()),
+            (r#"completion("a", "a", { case = "wrong" })"#, &case),
             (
                 r#"completion("a", "a", { normalization = true })"#,
-                "opts.normalization",
+                &normalization,
             ),
             (
                 r#"completion("a", "a", { normalization = "wrong" })"#,
-                "opts.normalization",
+                &normalization,
             ),
             (
                 r#"completion("a", "a", { case = string.char(255) })"#,
-                "opts.case",
+                &case,
             ),
         ] {
             let msg: String = lua
@@ -441,28 +400,36 @@ mod tests {
         let t = super::create_match_table(&lua).unwrap();
         let compare: mlua::Function = t.get("compare").unwrap();
         lua.globals().set("compare", compare).unwrap();
+        let ranking = format!("{COMPARE_LEFT}: ranking");
         let cases = [
-            (r#"compare(1, {})"#, "match.compare: left"),
-            (r#"compare({}, {})"#, "left.ranking"),
+            (r#"compare(1, {})"#, COMPARE_LEFT.to_owned()),
+            (
+                r#"compare({}, {})"#,
+                format!("{COMPARE_LEFT}: missing field `ranking`"),
+            ),
             (
                 r#"compare({ ranking = {} }, {})"#,
-                "left.ranking.quality_rank",
+                format!("{ranking}: missing field `quality_rank`"),
             ),
             (
                 r#"compare({ ranking = { quality_rank = 1 } }, {})"#,
-                "left.ranking.boundary_rank",
+                format!("{ranking}: missing field `boundary_rank`"),
             ),
             (
-                r#"compare({ ranking = { quality_rank = 1, boundary_rank = 0, start_index = 0 } }, {})"#,
-                "left.ranking.start_index",
+                r#"compare({ ranking = { quality_rank = 9, boundary_rank = 0, start_index = 1, gap_count = 0, span_length = 0, unmatched_suffix = 0, fuzzy_score = 0 } }, {})"#,
+                format!("{ranking}.quality_rank"),
+            ),
+            (
+                r#"compare({ ranking = { quality_rank = 1, boundary_rank = 0, start_index = 0, gap_count = 0, span_length = 0, unmatched_suffix = 0, fuzzy_score = 0 } }, {})"#,
+                format!("{ranking}.start_index"),
             ),
             (
                 r#"compare({ ranking = { quality_rank = 1, boundary_rank = 0, start_index = 1, gap_count = -1 } }, {})"#,
-                "left.ranking.gap_count",
+                format!("{ranking}.gap_count"),
             ),
             (
                 r#"compare({ score = 1, indices = {} }, {})"#,
-                "left.ranking",
+                format!("{COMPARE_LEFT}: missing field `ranking`"),
             ),
         ];
         for (call, expected) in cases {
@@ -472,7 +439,7 @@ mod tests {
                 ))
                 .eval()
                 .unwrap();
-            assert!(msg.contains(expected), "{call}: {msg}");
+            assert!(msg.contains(&expected), "{call}: {msg}");
         }
     }
 

@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, RegistryKey, Result as LuaResult, Table};
+use mlua::{Lua, RegistryKey, Result as LuaResult};
+use serde::Deserialize;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::{PluginRegistry, release_keys};
+use crate::api::util::lua_serde::from_lua_serde;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 
 static NEXT_KEYMAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -352,6 +354,13 @@ pub(crate) fn publish_keymap_snapshot(lua: &Lua) {
     }
 }
 
+#[derive(Deserialize)]
+struct KeymapOpts {
+    desc: Option<String>,
+}
+
+from_lua_serde!(KeymapOpts);
+
 fn loading(lua: &Lua, plugin: &str) -> bool {
     crate::runtime::loading_plugin_is(lua, plugin)
 }
@@ -382,7 +391,7 @@ fn set(
     mode: String,
     lhs: String,
     rhs: mlua::Function,
-    opts: Option<Table>,
+    opts: Option<KeymapOpts>,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
@@ -395,10 +404,7 @@ fn set(
             )));
         }
         let (key, modifiers) = parse_key_notation(&lhs).map_err(mlua::Error::runtime)?;
-        let desc = opts
-            .as_ref()
-            .and_then(|o| o.get::<String>("desc").ok())
-            .unwrap_or_default();
+        let desc = opts.and_then(|opts| opts.desc).unwrap_or_default();
         let registry_key = lua.create_registry_value(rhs)?;
         if loading(lua, &plugin) {
             pending

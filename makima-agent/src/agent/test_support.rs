@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ContentBlock, ConversationEnd, Invocation, Message, Model, ProviderEvent,
-    RequestDelivery, RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
+    AgentError, ContentBlock, ConversationEnd, Invocation, Message, Model, ModelSettings,
+    ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, TokenUsage,
 };
 use serde_json::Value;
 
@@ -20,7 +20,7 @@ pub(crate) struct Captured {
     pub(crate) messages: Vec<Message>,
     pub(crate) system: String,
     pub(crate) tools: Value,
-    pub(crate) options: RequestOptions,
+    pub(crate) options: ModelSettings,
     pub(crate) invocation: Invocation,
 }
 
@@ -82,14 +82,14 @@ impl Provider for MockProvider {
         system: &'a str,
         tools: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        options: RequestOptions,
+        options: ModelSettings,
         _: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let _ = self.capture.send(Captured {
-                model: model.spec(),
+                model: model.id.to_string(),
                 messages: messages.to_vec(),
                 system: system.to_owned(),
                 tools: tools.clone(),

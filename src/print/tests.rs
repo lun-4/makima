@@ -20,12 +20,13 @@ use makima_commands::{
 use makima_config::ProjectConfig;
 use makima_domain::ModelPolicy;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
+use makima_providers::ModelId;
 use makima_providers::PreparedProvider;
 use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
 use makima_providers::{
-    ContentBlock, FastSupport, Invocation, Message, ModelInfo, ProviderEvent, RequestDelivery,
-    RequestOptions, Role, StopReason, StreamResponse, TokenUsage,
+    ContentBlock, FastSupport, Invocation, Message, ModelInfo, ModelSettings, ProviderEvent,
+    RequestDelivery, Role, StopReason, StreamResponse, TokenUsage,
     provider::{BoxFuture, ModelBatch, Provider},
 };
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
@@ -57,15 +58,19 @@ const DISCOVERY_MODEL_ID: &str = "print-discovery-root";
 const DISCOVERED_WINDOW: u32 = 777_000;
 const MODELS_COMMAND: &str = "/print_models";
 
+fn print_model() -> ModelId {
+    ModelId::parse(PRINT_MODEL).unwrap()
+}
+
 /// The provider of [`PRINT_MODEL`], which supports fast mode.
 fn print_providers() -> Arc<ProviderRegistry> {
-    let (provider, id) = Model::parse_spec(PRINT_MODEL).unwrap();
+    let model = print_model();
     Arc::new(makima_providers::test_util::offline_registry(vec![(
-        provider,
+        &*model.provider,
         vec![makima_providers::ModelInfo {
             supports_fast: Some(FastSupport::Supported),
             supports_thinking: Some(true),
-            ..makima_providers::ModelInfo::id_only(id.into())
+            ..makima_providers::ModelInfo::id_only(model.id.to_string())
         }],
     )]))
 }
@@ -281,7 +286,7 @@ fn print_params(cwd: &Path, state_dir: Option<PathBuf>) -> InteractiveParams {
     InteractiveParams {
         state_dir,
         ..InteractiveParams::new(
-            Model::from_spec(PRINT_MODEL).unwrap(),
+            Model::from_id(print_model()),
             print_providers(),
             Arc::default(),
             EventHandle::disconnected_for_test().mode_registry(),
@@ -381,7 +386,7 @@ impl makima_providers::provider::Provider for RecordingPrintProvider {
         system: &'a str,
         _: &'a Value,
         events: &'a flume::Sender<makima_providers::ProviderEvent>,
-        options: makima_providers::RequestOptions,
+        options: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -391,7 +396,7 @@ impl makima_providers::provider::Provider for RecordingPrintProvider {
     > {
         Box::pin(async move {
             self.requests
-                .send((model.spec(), system.to_owned(), options.fast))
+                .send((model.id.to_string(), system.to_owned(), options.fast))
                 .unwrap();
             let mut content = ContentBlock::Text {
                 text: PRINT_RESPONSE.into(),
@@ -532,7 +537,7 @@ impl Provider for GatedToolProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -634,7 +639,7 @@ fn print_root_starts_on_its_discovered_provider() {
     let models = Arc::<std::sync::Mutex<Vec<ModelInfo>>>::default();
     let providers =
         makima_lua::test_support::offline_registry(DISCOVERY_PROVIDER, Arc::clone(&models));
-    let spec = format!("{DISCOVERY_PROVIDER}/{DISCOVERY_MODEL_ID}");
+    let discovered = ModelId::new(DISCOVERY_PROVIDER, DISCOVERY_MODEL_ID);
     let registry = CommandRegistry::new();
     let (ui, notices) = makima_lua::test_support::RecordingUi::new();
     let host = makima_lua::PluginHost::with_session_provider_preparer(
@@ -657,7 +662,7 @@ fn print_root_starts_on_its_discovered_provider() {
                 handler = function(_, ctx)
                     local found = false
                     for _, model in ipairs(assert(assert(ctx:agent()):available_models(ctx))) do
-                        found = found or model == "{spec}"
+                        found = found or (model.provider == "{DISCOVERY_PROVIDER}" and model.id == "{DISCOVERY_MODEL_ID}")
                     end
                     makima.ui.flash(tostring(found))
                 end,
@@ -668,7 +673,7 @@ fn print_root_starts_on_its_discovered_provider() {
     .unwrap();
     let lua_handle = host.event_handle();
     let mut params = print_params(&std::env::temp_dir(), None);
-    params.model = providers.model(&spec).unwrap();
+    params.model = providers.model(&discovered).unwrap();
     params.providers = Arc::clone(&providers);
     assert_ne!(params.model.context_window, DISCOVERED_WINDOW);
     let (requests, _) = flume::unbounded();
@@ -693,7 +698,7 @@ fn print_root_starts_on_its_discovered_provider() {
                         .await;
                     on_ready(ModelBatch {
                         provider: Some(DISCOVERY_PROVIDER.into()),
-                        models: vec![spec],
+                        models: vec![discovered],
                         warnings: Vec::new(),
                     });
                 },
@@ -810,7 +815,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                     local selection = assert(agent:config(ctx)).model
                     local root_ref = assert(makima.agent.root(ctx))
                     if input.child then
-                        assert(selection.spec == "{PRINT_MODEL}" and selection.fast)
+                        assert(selection.provider .. "/" .. selection.id == "{PRINT_MODEL}" and selection.fast)
                     else
                         local root = assert(makima.agent.get(ctx, root_ref))
                         assert(root:id() == agent:id())
@@ -877,7 +882,7 @@ fn print_turn_uses_initialized_config(nested: bool, outcome: &str) {
                     local root = assert(ctx:agent())
                     assert(root:id() == assert(makima.agent.root(ctx)):id())
                     local selection = assert(root:config(ctx)).model
-                    assert(selection.spec == "{PRINT_MODEL}" and selection.fast)
+                    assert(selection.provider .. "/" .. selection.id == "{PRINT_MODEL}" and selection.fast)
                     local slow = assert(root:set_model(ctx, {{ fast = false }}))
                     assert(not slow.fast and not assert(root:config(ctx)).model.fast)
                     assert(assert(root:set_model(ctx, {{ fast = true }})).fast)
@@ -1338,7 +1343,7 @@ fn event_cost_counts_compaction_spend() {
         AgentEvent::TurnComplete(Box::new(makima_agent::TurnCompleteEvent {
             message: makima_providers::Message::default(),
             usage: TokenUsage::default(),
-            model: String::new(),
+            model: print_model(),
             cost: Some(TURN_COST),
             context_size: None,
             context_window: 0,

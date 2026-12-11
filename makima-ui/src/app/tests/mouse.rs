@@ -152,7 +152,7 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
         assert!(matches!(
             app.model_picker.handle_key(key(KeyCode::Enter)),
             crate::components::model_picker::ModelPickerAction::Select(selection)
-                if selection.spec.as_deref() == Some("anthropic/model-0")
+                if selection.model_id() == Some(model_id("anthropic/model-0"))
         ));
     }
 }
@@ -740,12 +740,12 @@ fn mouse_up_clears_edge_scroll() {
 )]
 #[test_case(
     "thinking=off fast=false".into(),
-    ModelSelection { spec: None, thinking: Some(ThinkingConfig::Off), fast: Some(false) }
+    model_selection(None, Some(ThinkingConfig::Off), Some(false))
     ; "options_only"
 )]
-fn model_structured_selection_emits_one_atomic_action(args: String, expected: ModelSelection) {
+fn model_structured_selection_emits_one_atomic_action(args: String, expected: ModelSelectionPatch) {
     let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(vec![LATE_MODEL_SPEC.into()])));
+    models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
     let actions = app.execute_command(
         ParsedCommand {
             name: "/model".into(),
@@ -765,7 +765,7 @@ fn model_structured_selection_emits_one_atomic_action(args: String, expected: Mo
 #[test_case("unknown=value" ; "unknown_option")]
 fn model_invalid_selection_emits_no_model_change(args: &str) {
     let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(vec![LATE_MODEL_SPEC.into()])));
+    models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
     let actions = app.execute_command(
         ParsedCommand {
             name: "/model".into(),

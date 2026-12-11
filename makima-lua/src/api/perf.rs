@@ -3,7 +3,18 @@
 //! readouts (the bundled `perf` plugin turns one on from Lua).
 
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, Result as LuaResult, Table};
+use mlua::{Lua, Result as LuaResult};
+use serde::Serialize;
+
+use crate::api::util::lua_serde::into_lua_serde;
+
+#[derive(Serialize)]
+struct Timings {
+    render_ms: f32,
+    fps: f32,
+}
+
+into_lua_serde!(Timings);
 
 /// Read the splash render timings the host measured: how long the most
 /// recent `splash.render` invocation took and how many renders completed in
@@ -18,16 +29,16 @@ use mlua::{Lua, Result as LuaResult, Table};
 /// @example
 /// local t = makima.perf.timings()
 #[lua_fn]
-fn timings(lua: &Lua) -> LuaResult<Table> {
+fn timings(lua: &Lua) -> LuaResult<Timings> {
     let perf = lua
         .app_data_ref::<crate::splash::PerfInfo>()
         .as_deref()
         .cloned()
         .unwrap_or_default();
-    let t = lua.create_table()?;
-    t.set("render_ms", perf.render_ms)?;
-    t.set("fps", perf.fps())?;
-    Ok(t)
+    Ok(Timings {
+        render_ms: perf.render_ms,
+        fps: perf.fps(),
+    })
 }
 
 lua_table! {
@@ -41,6 +52,7 @@ lua_table! {
 mod tests {
     use super::*;
     use crate::splash::PerfInfo;
+    use mlua::Table;
     use std::time::Duration;
 
     fn timings(lua: &Lua) -> Table {

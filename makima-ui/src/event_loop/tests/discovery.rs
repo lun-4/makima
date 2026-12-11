@@ -1,6 +1,7 @@
 use super::with_event_loop_providers;
 use crate::components::{Action, key, model_picker::ModelPickerAction};
 use crate::event_loop::EventLoop;
+use crate::model_id;
 use crossterm::event::KeyCode;
 use makima_domain::ModelPolicy;
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
@@ -10,7 +11,7 @@ use makima_providers::{
     RegisteredProvider,
 };
 use makima_providers::{
-    CompleteModelSelection, ModelCapabilities, ModelSelection, ThinkingConfig, ThinkingSupport,
+    ModelCapabilities, ModelSelection, ModelSelectionPatch, ModelSettings, ThinkingSupport,
 };
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::Value;
@@ -87,15 +88,11 @@ impl ProviderBackend for SlowFailingBackend {
     }
 }
 
-fn current_selection(spec: &str) -> CompleteModelSelection {
-    CompleteModelSelection {
-        spec: Arc::from(spec),
-        thinking: ThinkingConfig::Off,
-        fast: false,
-    }
+fn current_selection(model: &str) -> ModelSelection {
+    ModelSelection::new(model_id(model), ModelSettings::default())
 }
 
-fn open_with_draft(event_loop: &mut EventLoop<'_>, current: &str, draft: ModelSelection) {
+fn open_with_draft(event_loop: &mut EventLoop<'_>, current: &str, draft: ModelSelectionPatch) {
     event_loop.sessions[0].app.model_picker.open(
         current_selection(current),
         ModelCapabilities {
@@ -106,8 +103,8 @@ fn open_with_draft(event_loop: &mut EventLoop<'_>, current: &str, draft: ModelSe
     );
 }
 
-fn open(event_loop: &mut EventLoop<'_>, spec: &str) {
-    open_with_draft(event_loop, spec, ModelSelection::default());
+fn open(event_loop: &mut EventLoop<'_>, model: &str) {
+    open_with_draft(event_loop, model, ModelSelectionPatch::default());
 }
 
 fn picker_text(event_loop: &mut EventLoop<'_>) -> String {
@@ -142,23 +139,20 @@ fn assert_picker_usable(event_loop: &mut EventLoop<'_>) {
             .app
             .model_picker
             .handle_key(key(KeyCode::Enter)),
-        ModelPickerAction::Select(selection) if selection == ModelSelection::default()
+        ModelPickerAction::Select(selection) if selection == ModelSelectionPatch::default()
     ));
 
     open_with_draft(
         event_loop,
         RECENT,
-        ModelSelection {
-            spec: Some(Arc::from(CATALOG)),
-            ..ModelSelection::default()
-        },
+        ModelSelectionPatch::from(model_id(CATALOG)),
     );
     assert!(matches!(
         event_loop.sessions[0]
             .app
             .model_picker
             .handle_key(key(KeyCode::Enter)),
-        ModelPickerAction::Select(selection) if selection.spec.as_deref() == Some(CATALOG)
+        ModelPickerAction::Select(selection) if selection.model_id() == Some(model_id(CATALOG))
     ));
 }
 
@@ -188,24 +182,24 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
             .handles
             .orchestration_template
             .model_policy = Arc::clone(&policy);
-        let catalog = Arc::new(vec![RECENT.into(), CATALOG.into()]);
+        let catalog = Arc::new(vec![model_id(RECENT), model_id(CATALOG)]);
         event_loop
             .ctx
             .catalog
-            .specs()
+            .models()
             .store(Some(Arc::clone(&catalog)));
         event_loop.sync_orchestration();
         event_loop.sessions[0]
             .app
             .model_picker
-            .set_recents(vec![RECENT.into()]);
+            .set_recents(vec![model_id(RECENT)]);
         assert_picker_usable(event_loop);
         open(event_loop, RECENT);
 
         event_loop.handle_action(0, Action::RefreshModels);
         entered_rx.recv_timeout(TIMEOUT).unwrap();
         assert!(Arc::ptr_eq(
-            &event_loop.ctx.catalog.specs().load_full().unwrap(),
+            &event_loop.ctx.catalog.models().load_full().unwrap(),
             &catalog
         ));
         event_loop.sync_model_discovery();
@@ -218,7 +212,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
                 .app
                 .model_picker
                 .handle_key(key(KeyCode::Enter)),
-            ModelPickerAction::Select(selection) if selection == ModelSelection::default()
+            ModelPickerAction::Select(selection) if selection == ModelSelectionPatch::default()
         ));
         assert_picker_usable(event_loop);
         open(event_loop, RECENT);
@@ -237,7 +231,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
                 .app
                 .model_picker
                 .handle_key(key(KeyCode::Enter)),
-            ModelPickerAction::Select(selection) if selection == ModelSelection::default()
+            ModelPickerAction::Select(selection) if selection == ModelSelectionPatch::default()
         ));
         event_loop.sessions[0]
             .handles
@@ -260,7 +254,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         }
         event_loop.sync_model_discovery();
         assert!(Arc::ptr_eq(
-            &event_loop.ctx.catalog.specs().load_full().unwrap(),
+            &event_loop.ctx.catalog.models().load_full().unwrap(),
             &catalog
         ));
         assert_picker_usable(event_loop);
@@ -268,7 +262,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
         event_loop
             .ctx
             .catalog
-            .specs()
+            .models()
             .store(Some(Arc::new(Vec::new())));
         event_loop.sync_model_discovery();
         open(event_loop, RECENT);
@@ -281,7 +275,7 @@ fn refresh_keeps_catalog_and_recents_through_slow_provider_failure() {
                 .app
                 .model_picker
                 .handle_key(key(KeyCode::Enter)),
-            ModelPickerAction::Select(selection) if selection == ModelSelection::default()
+            ModelPickerAction::Select(selection) if selection == ModelSelectionPatch::default()
         ));
     });
 }

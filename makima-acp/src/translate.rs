@@ -533,6 +533,7 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 mod tests {
     use std::sync::Arc;
 
+    use makima_domain::ModelId;
     use makima_providers::ImageSource;
     use serde_json::json;
     use test_case::test_case;
@@ -919,7 +920,7 @@ mod tests {
                 cache_creation: 0,
                 cache_read: 50_000,
             },
-            model: "test-model".into(),
+            model: ModelId::new("test", "model"),
             cost,
             context_size,
             context_window,

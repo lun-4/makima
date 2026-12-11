@@ -284,7 +284,7 @@ local opts = makima.api.register_options(output_limits.extend({
   },
   auto_model = {
     type = "string",
-    desc = "Model spec for the bash auto-mode classifier. Unset: inherits the current session model.",
+    desc = "Model for the bash auto-mode classifier, as `provider/model-id`. Unset: inherits the current session model.",
   },
   auto_timeout_secs = {
     default = 30,

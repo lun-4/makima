@@ -55,7 +55,7 @@ fn plugin_values_include_transient_candidate_values_without_builtins() {
             transient,
             persistent,
         ],
-        &BTreeMap::new(),
+        &StoredOptions::default(),
     )
     .unwrap();
     let before = options.snapshot().values();
@@ -102,7 +102,7 @@ fn catalog_generation_change_preserves_complete_values(persistent: bool) {
         generation: 1,
     };
     original.persistent = persistent;
-    let options = SessionOptions::new(vec![original.clone()], &BTreeMap::new()).unwrap();
+    let options = SessionOptions::new(vec![original.clone()], &StoredOptions::default()).unwrap();
     set(&options, OPTION, ENABLED_VALUE).unwrap();
     let before = options.snapshot();
     let mut replacement = original;
@@ -145,10 +145,10 @@ fn resume_filters_transient_values_from_complete_config(persistent: bool, expect
         generation: 1,
     };
     option.persistent = persistent;
-    let options = SessionOptions::new(vec![option.clone()], &BTreeMap::new()).unwrap();
+    let options = SessionOptions::new(vec![option.clone()], &StoredOptions::default()).unwrap();
     set(&options, OPTION, ENABLED_VALUE).unwrap();
-    let saved = options.snapshot().values();
-    assert_eq!(saved[OPTION], ENABLED_VALUE);
+    let saved = options.snapshot().config_values();
+    assert_eq!(saved.values[OPTION], ENABLED_VALUE);
     let resumed = SessionOptions::new(vec![option], &saved).unwrap();
     assert_eq!(resumed.snapshot().values()[OPTION], expected);
 }
@@ -156,6 +156,7 @@ fn resume_filters_transient_values_from_complete_config(persistent: bool, expect
 #[test]
 fn pending_fast_is_internal_persistent_and_survives_complete_candidates() {
     const MODEL: &str = "provider/model";
+    let model_id = ModelId::parse(MODEL).unwrap();
     let mut model = definition(MODEL_OPTION_ID, MODEL);
     model.values = Arc::from([SessionOptionValue {
         value: Arc::from(MODEL),
@@ -168,12 +169,15 @@ fn pending_fast_is_internal_persistent_and_survives_complete_candidates() {
             definition(THINKING_OPTION_ID, DISABLED_VALUE),
             definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
         ],
-        &BTreeMap::from([(FAST_PENDING_MODEL_OPTION_ID.into(), MODEL.into())]),
+        &StoredOptions {
+            values: BTreeMap::new(),
+            pending_fast_model: Some(model_id.clone()),
+        },
     )
     .unwrap();
     let before = options.snapshot();
-    assert_eq!(before.pending_fast_model.as_deref(), Some(MODEL));
-    assert_eq!(before.values()[FAST_PENDING_MODEL_OPTION_ID], MODEL);
+    assert_eq!(before.pending_fast_model(), Some(&model_id));
+    assert!(!before.values().contains_key(FAST_PENDING_MODEL_OPTION_ID));
     assert!(
         before
             .options
@@ -185,41 +189,31 @@ fn pending_fast_is_internal_persistent_and_survives_complete_candidates() {
         Err(SessionOptionError::UnknownId(_))
     ));
     let candidate = options
-        .prepare_actor_config(MODEL, DISABLED_VALUE, DISABLED_VALUE, ENABLED_VALUE)
+        .prepare_actor_config(&model_id, DISABLED_VALUE, DISABLED_VALUE, ENABLED_VALUE)
         .unwrap()
         .unwrap();
     assert_eq!(
-        SessionOptions::candidate_snapshot(&candidate)
-            .pending_fast_model
-            .as_deref(),
-        Some(MODEL)
+        SessionOptions::candidate_snapshot(&candidate).pending_fast_model(),
+        Some(&model_id)
     );
     options.reserve(&candidate).unwrap().commit(candidate);
     let mut candidate = options.unchanged_candidate();
     candidate.clear_pending_fast();
     assert!(
         SessionOptions::candidate_snapshot(&candidate)
-            .pending_fast_model
-            .as_deref()
+            .pending_fast_model()
             .is_none()
     );
-    assert_eq!(
-        options.snapshot().pending_fast_model.as_deref(),
-        Some(MODEL)
-    );
+    assert_eq!(options.snapshot().pending_fast_model(), Some(&model_id));
     options.reserve(&candidate).unwrap().commit(candidate);
-    assert!(
-        !options
-            .snapshot()
-            .values()
-            .contains_key(FAST_PENDING_MODEL_OPTION_ID)
-    );
+    assert!(options.snapshot().pending_fast_model().is_none());
 }
 
 #[test_case(true; "enabled")]
 #[test_case(false; "changed_model")]
 fn actor_config_clears_pending_fast_intent(enabled: bool) {
     const MODEL: &str = "provider/model";
+    let model_id = ModelId::parse(MODEL).unwrap();
     let mut model = definition(MODEL_OPTION_ID, MODEL);
     model.values = Arc::from([SessionOptionValue {
         value: Arc::from(MODEL),
@@ -232,12 +226,16 @@ fn actor_config_clears_pending_fast_intent(enabled: bool) {
             definition(THINKING_OPTION_ID, DISABLED_VALUE),
             definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
         ],
-        &BTreeMap::from([(FAST_PENDING_MODEL_OPTION_ID.into(), MODEL.into())]),
+        &StoredOptions {
+            values: BTreeMap::new(),
+            pending_fast_model: Some(model_id.clone()),
+        },
     )
     .unwrap();
+    let other = ModelId::new("provider", "other");
     let candidate = options
         .prepare_actor_config(
-            if enabled { MODEL } else { "provider/other" },
+            if enabled { &model_id } else { &other },
             if enabled {
                 ENABLED_VALUE
             } else {
@@ -250,23 +248,19 @@ fn actor_config_clears_pending_fast_intent(enabled: bool) {
         .unwrap();
     assert!(
         SessionOptions::candidate_snapshot(&candidate)
-            .pending_fast_model
-            .as_deref()
+            .pending_fast_model()
             .is_none()
     );
-    assert_eq!(
-        options.snapshot().pending_fast_model.as_deref(),
-        Some(MODEL)
-    );
+    assert_eq!(options.snapshot().pending_fast_model(), Some(&model_id));
     options.reserve(&candidate).unwrap().commit(candidate);
-    assert!(options.snapshot().pending_fast_model.as_deref().is_none());
+    assert!(options.snapshot().pending_fast_model().is_none());
 }
 
 #[test]
 fn session_option_values_are_isolated_per_session() {
     let definitions = vec![definition(YOLO_OPTION_ID, DISABLED_VALUE)];
-    let first = SessionOptions::new(definitions.clone(), &BTreeMap::new()).unwrap();
-    let second = SessionOptions::new(definitions, &BTreeMap::new()).unwrap();
+    let first = SessionOptions::new(definitions.clone(), &StoredOptions::default()).unwrap();
+    let second = SessionOptions::new(definitions, &StoredOptions::default()).unwrap();
 
     set(&first, YOLO_OPTION_ID, ENABLED_VALUE).unwrap();
 
@@ -288,7 +282,7 @@ fn snapshot_order_is_stable() {
         definition(FAST_OPTION_ID, DISABLED_VALUE),
         definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
     ];
-    let options = SessionOptions::new(definitions, &BTreeMap::new()).unwrap();
+    let options = SessionOptions::new(definitions, &StoredOptions::default()).unwrap();
 
     assert_eq!(
         options
@@ -320,13 +314,18 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
             definition(THINKING_OPTION_ID, DISABLED_VALUE),
             definition(WORKFLOW_OPTION_ID, DISABLED_VALUE),
         ],
-        &BTreeMap::new(),
+        &StoredOptions::default(),
     )
     .unwrap();
     let before = options.snapshot();
 
     let candidate = options
-        .prepare_actor_config("new/model", ENABLED_VALUE, ENABLED_VALUE, DISABLED_VALUE)
+        .prepare_actor_config(
+            &ModelId::new("new", "model"),
+            ENABLED_VALUE,
+            ENABLED_VALUE,
+            DISABLED_VALUE,
+        )
         .unwrap()
         .unwrap();
     let staged = SessionOptions::candidate_snapshot(&candidate);
@@ -347,7 +346,7 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
 fn failed_option_set_is_atomic() {
     let options = SessionOptions::new(
         vec![definition(FAST_OPTION_ID, DISABLED_VALUE)],
-        &BTreeMap::new(),
+        &StoredOptions::default(),
     )
     .unwrap();
     let before = options.snapshot();
@@ -387,9 +386,13 @@ fn failed_option_set_is_atomic() {
 
 #[test]
 fn persisted_value_is_used_only_when_still_selectable() {
-    let mut persisted = BTreeMap::new();
-    persisted.insert(YOLO_OPTION_ID.into(), ENABLED_VALUE.into());
-    persisted.insert(FAST_OPTION_ID.into(), "removed".into());
+    let persisted = StoredOptions {
+        values: BTreeMap::from([
+            (YOLO_OPTION_ID.into(), ENABLED_VALUE.into()),
+            (FAST_OPTION_ID.into(), "removed".into()),
+        ]),
+        pending_fast_model: None,
+    };
     let options = SessionOptions::new(
         vec![
             definition(YOLO_OPTION_ID, DISABLED_VALUE),

@@ -64,7 +64,7 @@ use crate::{
 use makima_config::ToolOutputLines;
 use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
-use makima_providers::RequestOptions;
+use makima_providers::ModelSettings;
 use makima_providers::provider::Provider;
 use makima_providers::{
     Invocation, Model, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
@@ -573,7 +573,7 @@ pub struct ToolContext {
     pub prompt_slots: Arc<crate::prompt::ResolvedSlots>,
     pub root_context: Option<Arc<RootContext>>,
     pub modes: Arc<crate::ModeRegistry>,
-    pub opts: RequestOptions,
+    pub opts: ModelSettings,
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub ledger: Arc<RunLedger>,
     pub registry: Arc<ToolRegistry>,
@@ -644,7 +644,7 @@ impl ToolContext {
         self.cwd = config.context.cwd().to_path_buf();
         self.model = Arc::new(config.settings.model.clone());
         self.provider = Arc::clone(&config.settings.provider);
-        self.opts = RequestOptions {
+        self.opts = ModelSettings {
             thinking: config.settings.thinking,
             fast: config.settings.fast,
         };
@@ -722,7 +722,7 @@ impl Provider for NullProvider {
         _: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -780,7 +780,7 @@ fn modelless_ctx(
         prompt_slots: Arc::new(crate::prompt::ResolvedSlots::default()),
         root_context: None,
         modes,
-        opts: RequestOptions::default(),
+        opts: ModelSettings::default(),
         subagent_cancels: Arc::new(CancelMap::new()),
         ledger: Arc::new(RunLedger::default()),
         turn_bindings: Arc::new(TurnToolBindings::capture(
@@ -1054,6 +1054,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use std::env;
     use std::fs::{self, File};
     use std::time::SystemTime;
@@ -1122,7 +1123,7 @@ mod tests {
     #[test_case(true  ; "vision_model_keeps_view_image")]
     #[test_case(false ; "text_only_model_loses_view_image")]
     fn from_config_gates_view_image_on_vision(vision: bool) {
-        let mut model = Model::from_spec("anthropic/claude-opus-4-8").unwrap();
+        let mut model = Model::from_id(ModelId::new("anthropic", "claude-opus-4-8"));
         model.vision = Some(vision);
         let filter = ToolFilter::from_config(&AgentConfig::default(), &model, &[]);
         assert_eq!(filter.matches(VIEW_IMAGE_TOOL_NAME), vision);

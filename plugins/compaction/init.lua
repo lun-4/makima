@@ -93,7 +93,7 @@ local function summary(agent, ctx, opts)
       -- Standard options: fast mode bills at premium rates and the summary
       -- needs no thinking budget. The provider still clamps thinking on a
       -- model that requires it.
-      model = { spec = config.model.spec, thinking = "off", fast = false },
+      model = { provider = config.model.provider, id = config.model.id, thinking = "off", fast = false },
       temporary = true,
     }))
     local ok, result, err = pcall(ask, summarizer, ctx, prompts.summary_user(opts.instructions))

@@ -253,13 +253,10 @@ impl EventLoop<'_> {
             Action::SetSessionOption { id, enabled } => {
                 dispatch_option_change(&self.sessions[idx], id, Some(enabled), &self.internal_tx);
             }
-            Action::ChangeModel(spec) => self.dispatch_model_selection(
+            Action::ChangeModel(model) => self.dispatch_model_selection(
                 idx,
                 self.selected_pinned_target(idx),
-                makima_commands::ModelSelection {
-                    spec: Some(Arc::from(spec)),
-                    ..Default::default()
-                },
+                model.into(),
                 None,
             ),
             Action::SelectPinnedModel { target, selection } => {
@@ -292,11 +289,11 @@ impl EventLoop<'_> {
             }
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),
-            Action::AssignTier(spec, tier) => {
-                self.ctx.providers.tiers().assign(spec, tier);
+            Action::AssignTier(model, tier) => {
+                self.ctx.providers.tiers().assign(model, tier);
             }
-            Action::UnassignTier(spec, tier) => {
-                self.ctx.providers.tiers().unassign(&spec, tier);
+            Action::UnassignTier(model, tier) => {
+                self.ctx.providers.tiers().unassign(&model, tier);
             }
             Action::ToggleMcp(server_name, enabled) => {
                 self.sessions[idx].handles.send_mcp(McpCommand::Toggle {

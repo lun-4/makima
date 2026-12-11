@@ -1,6 +1,7 @@
 use super::*;
 use crate::BUNDLE;
-use makima_providers::PreparedProvider;
+use crate::model_id;
+use makima_providers::{ModelSelectionPatch, ModelSettingsPatch, PreparedProvider};
 use test_case::test_case;
 
 enum ForwardedEffect {
@@ -70,8 +71,11 @@ fn queued_command_rejects_reactivated_target(effect: ForwardedEffect) {
                         path: config.context.cwd().to_path_buf(),
                     },
                     ForwardedEffect::Model | ForwardedEffect::PickerConfirmation => {
-                        BuiltinOperation::SelectModel(makima_commands::ModelSelection {
-                            fast: Some(!config.fast),
+                        BuiltinOperation::SelectModel(ModelSelectionPatch {
+                            settings: ModelSettingsPatch {
+                                fast: Some(!config.fast),
+                                ..Default::default()
+                            },
                             ..Default::default()
                         })
                     }
@@ -210,8 +214,8 @@ fn initial_cli_model_prompt_syncs_admission_before_submission(explicit_model: bo
                     .effective_config()
                     .unwrap()
                     .model
-                    .spec(),
-                MODEL
+                    .id,
+                model_id(MODEL)
             );
         } else {
             let app = &event_loop.sessions[0].app;
@@ -534,8 +538,8 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
         event_loop
             .ctx
             .catalog
-            .specs()
-            .store(Some(Arc::new(vec![ALLOWED.into(), EXCLUDED.into()])));
+            .models()
+            .store(Some(Arc::new(vec![model_id(ALLOWED), model_id(EXCLUDED)])));
         event_loop.sessions[0]
             .handles
             .orchestration_template
@@ -543,16 +547,16 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
         event_loop.sync_orchestration();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let target = manager.lookup(root).unwrap();
-        let Ok(HostResponse::Context(makima_commands::HostContextResponse::Values(specs))) =
-            event_loop.target_model_specs(
+        let Ok(HostResponse::Context(makima_commands::HostContextResponse::Models(models))) =
+            event_loop.target_models(
                 &command_runtime
                     .target_admission(&event_loop.sessions[0].app.command_target)
                     .unwrap(),
             )
         else {
-            panic!("model specs request failed");
+            panic!("models request failed");
         };
-        assert_eq!(&*specs, [Arc::<str>::from(ALLOWED)]);
+        assert_eq!(&*models, [model_id(ALLOWED)]);
         let complete = |target: &makima_commands::TargetHandle| {
             let registry = &command_runtime.registry;
             let command = registry.resolve_for(target, "/model").unwrap();
@@ -580,29 +584,29 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
             items.iter().any(|spec| spec == "fast=true"),
             config.model.supports_fast()
         );
-        let current = |spec: &str| {
+        let current = |model: &str| {
             let mut selection = config.model_selection();
-            selection.spec = Arc::from(spec);
+            selection.model = model_id(model);
             selection
         };
         let picker = &mut event_loop.sessions[0].app.model_picker;
-        picker.set_recents(vec![EXCLUDED.into()]);
+        picker.set_recents(vec![model_id(EXCLUDED)]);
         picker.open(
             current(EXCLUDED),
             ModelCapabilities::NONE,
-            &makima_commands::ModelSelection::default(),
+            &ModelSelectionPatch::default(),
         );
-        assert_eq!(picker.highlighted_spec(), Some(EXCLUDED));
+        assert_eq!(picker.highlighted_model(), Some(&model_id(EXCLUDED)));
         assert!(matches!(
             picker.handle_key(crate::components::key(KeyCode::Enter)),
             crate::components::model_picker::ModelPickerAction::Select(selection)
-                if selection == makima_commands::ModelSelection::default()
+                if selection == ModelSelectionPatch::default()
         ));
 
         picker.open(
             current(ALLOWED),
             ModelCapabilities::NONE,
-            &makima_commands::ModelSelection::default(),
+            &ModelSelectionPatch::default(),
         );
         event_loop.sessions[0]
             .handles
@@ -610,13 +614,13 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
             .model_policy = Arc::new(ModelPolicy::new(&[], &[ALLOWED.into()]).unwrap());
         event_loop.sync_orchestration();
         assert_eq!(
-            event_loop.sessions[0].app.model_picker.highlighted_spec(),
-            Some(ALLOWED)
+            event_loop.sessions[0].app.model_picker.highlighted_model(),
+            Some(&model_id(ALLOWED))
         );
         assert!(matches!(
             event_loop.sessions[0].app.model_picker.handle_key(crate::components::key(KeyCode::Enter)),
             crate::components::model_picker::ModelPickerAction::Select(selection)
-                if selection == makima_commands::ModelSelection::default()
+                if selection == ModelSelectionPatch::default()
         ));
 
         let mut second = test_runtime(model_named("other-model"));
@@ -646,7 +650,7 @@ impl Provider for ReplyProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1035,12 +1039,12 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         )
         .unwrap();
         select_child_chat(event_loop, child, CHILD_CHAT);
-        let root_model = event_loop.sessions[0].app.root_config().model.spec();
-        assert_ne!(root_model, CHILD_MODEL);
-        event_loop.ctx.catalog.specs().store(Some(Arc::new(vec![
+        let root_model = event_loop.sessions[0].app.root_config().model.id.clone();
+        assert_ne!(root_model, model_id(CHILD_MODEL));
+        event_loop.ctx.catalog.models().store(Some(Arc::new(vec![
             root_model.clone(),
-            CHILD_MODEL.into(),
-            NEXT_MODEL.into(),
+            model_id(CHILD_MODEL),
+            model_id(NEXT_MODEL),
         ])));
         event_loop.sync_orchestration();
         open_picker(event_loop);
@@ -1063,7 +1067,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                     .effective_config()
                     .unwrap()
                     .model
-                    .spec(),
+                    .id,
                 root_model
             );
             return;
@@ -1079,8 +1083,11 @@ fn model_picker_keeps_admitted_child_through_confirmation(
             matches!(actions.as_slice(), [Action::SelectPinnedModel { target, selection }]
                 if target.target.id() == child && selection.is_empty())
         );
-        assert_eq!(app.root_config().model.spec(), root_model);
-        assert_eq!(actor.effective_config().unwrap().model.spec(), CHILD_MODEL);
+        assert_eq!(app.root_config().model.id, root_model);
+        assert_eq!(
+            actor.effective_config().unwrap().model.id,
+            model_id(CHILD_MODEL)
+        );
 
         app.active_chat = 1;
         event_loop.sync_orchestration();
@@ -1098,7 +1105,7 @@ fn model_picker_keeps_admitted_child_through_confirmation(
         let actions = app.update(crate::app::Msg::Key(crate::components::key(KeyCode::Enter)));
         assert!(
             matches!(actions.as_slice(), [Action::SelectPinnedModel { target, selection }]
-                if target.target.id() == child && selection.spec.as_deref() == Some(NEXT_MODEL)
+                if target.target.id() == child && selection.model_id() == Some(model_id(NEXT_MODEL))
                     && !selection.has_option_overrides())
         );
         event_loop.dispatch(0, actions);
@@ -1126,11 +1133,14 @@ fn model_picker_keeps_admitted_child_through_confirmation(
                 .effective_config()
                 .unwrap()
                 .model
-                .spec(),
+                .id,
             root_model
         );
         if !close_child {
-            assert_eq!(actor.effective_config().unwrap().model.spec(), NEXT_MODEL);
+            assert_eq!(
+                actor.effective_config().unwrap().model.id,
+                model_id(NEXT_MODEL)
+            );
         }
     });
 }
