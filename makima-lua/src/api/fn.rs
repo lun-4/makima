@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -42,10 +42,32 @@ pub(crate) enum JobOwner {
 struct JobMeta {
     owner: JobOwner,
     pid: u32,
-    on_stdout: Option<RegistryKey>,
-    on_stderr: Option<RegistryKey>,
-    on_exit: Option<RegistryKey>,
+    callbacks: JobCallbacks,
     event_rx: Option<flume::Receiver<JobEvent>>,
+}
+
+/// How to spawn a job's process.
+#[derive(Default)]
+pub(crate) struct JobSpawn {
+    pub cwd: Option<String>,
+    pub env: HashMap<String, String>,
+    /// Start from an empty environment instead of inheriting makima's.
+    pub clear_env: bool,
+    pub pipe_stdin: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct JobCallbacks {
+    pub on_stdout: Option<RegistryKey>,
+    pub on_stderr: Option<RegistryKey>,
+    pub on_exit: Option<RegistryKey>,
+}
+
+pub(crate) struct StartedJob {
+    pub id: u32,
+    pub pid: u32,
+    /// Present only when the job was spawned with `pipe_stdin`.
+    pub stdin: Option<ChildStdin>,
 }
 
 pub(crate) struct JobStore {
@@ -123,24 +145,24 @@ impl JobStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         owner: JobOwner,
         cmd: impl Into<JobCommand>,
-        cwd: Option<String>,
-        env: Option<HashMap<String, String>>,
-        on_stdout: Option<RegistryKey>,
-        on_stderr: Option<RegistryKey>,
-        on_exit: Option<RegistryKey>,
+        spawn: JobSpawn,
+        callbacks: JobCallbacks,
         shell: impl Into<ResolvedShell>,
-    ) -> Result<u32, String> {
+    ) -> Result<StartedJob, String> {
         let cmd = cmd.into();
         let mut command = cmd.build(shell);
         command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::null());
+            .stdin(if spawn.pipe_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
 
         #[cfg(unix)]
         {
@@ -154,23 +176,23 @@ impl JobStore {
             }
         }
 
-        if let Some(dir) = cwd.as_deref().map(|dir| expand_tilde(Path::new(dir))) {
+        if let Some(dir) = spawn.cwd.as_deref().map(|dir| expand_tilde(Path::new(dir))) {
             if !dir.is_dir() {
                 return Err(format!("cwd is not a directory: {}", dir.display()));
             }
             command.current_dir(dir);
         }
-        if let Some(ref env_map) = env {
-            for (k, v) in env_map {
-                command.env(k, v);
-            }
+        if spawn.clear_env {
+            command.env_clear();
         }
+        command.envs(spawn.env);
 
         let mut child = command.spawn().map_err(|e| e.to_string())?;
         let pid = child.id();
         let id = self.next_id;
         self.next_id += 1;
 
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (event_tx, event_rx) = flume::unbounded();
@@ -220,14 +242,12 @@ impl JobStore {
             JobMeta {
                 owner,
                 pid,
-                on_stdout,
-                on_stderr,
-                on_exit,
+                callbacks,
                 event_rx: Some(event_rx),
             },
         );
 
-        Ok(id)
+        Ok(StartedJob { id, pid, stdin })
     }
 
     pub fn is_empty(&self, owner: &JobOwner) -> bool {
@@ -235,11 +255,11 @@ impl JobStore {
     }
 
     pub fn callback_key(&self, job_id: u32, event: &JobEvent) -> Option<&RegistryKey> {
-        let meta = self.jobs.get(&job_id)?;
+        let callbacks = &self.jobs.get(&job_id)?.callbacks;
         match event {
-            JobEvent::Stdout(_) => meta.on_stdout.as_ref(),
-            JobEvent::Stderr(_) => meta.on_stderr.as_ref(),
-            JobEvent::Exit(_) => meta.on_exit.as_ref(),
+            JobEvent::Stdout(_) => callbacks.on_stdout.as_ref(),
+            JobEvent::Stderr(_) => callbacks.on_stderr.as_ref(),
+            JobEvent::Exit(_) => callbacks.on_exit.as_ref(),
         }
     }
 
@@ -352,12 +372,12 @@ impl JobStore {
             if kill {
                 kill_job(&mut job);
             }
-            for key in [job.on_stdout, job.on_stderr, job.on_exit]
-                .into_iter()
-                .flatten()
-            {
-                release_keys(lua, [key]);
-            }
+            let JobCallbacks {
+                on_stdout,
+                on_stderr,
+                on_exit,
+            } = job.callbacks;
+            release_keys(lua, [on_stdout, on_stderr, on_exit].into_iter().flatten());
         }
     }
 
@@ -375,7 +395,7 @@ impl Drop for JobStore {
 }
 
 impl CheckedOutReceiver {
-    fn get(&self) -> &flume::Receiver<JobEvent> {
+    pub(crate) fn get(&self) -> &flume::Receiver<JobEvent> {
         self.receiver.as_ref().expect("receiver is checked out")
     }
 }
@@ -404,17 +424,22 @@ impl JobMeta {
 }
 
 fn kill_job(meta: &mut JobMeta) {
-    let pid = meta.pid;
+    kill_process_group(meta.pid);
+}
+
+/// Kill {pid} and the process group it leads (every job runs in its own
+/// session). Touches no Lua state, so it is safe from a `Drop`.
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         use rustix::io::Errno;
-        use rustix::process::{Pid, Signal, kill_process_group};
+        use rustix::process::{Pid, Signal};
         let raw = match i32::try_from(pid) {
             Ok(raw) => raw,
             Err(_) => return,
         };
         if let Some(group) = Pid::from_raw(raw)
-            && let Err(error) = kill_process_group(group, Signal::KILL)
+            && let Err(error) = rustix::process::kill_process_group(group, Signal::KILL)
             && error != Errno::SRCH
         {
             tracing::warn!(pid, %error, "failed to kill plugin job process group");
@@ -450,6 +475,31 @@ fn parse_command(cmd: Value) -> LuaResult<JobCommand> {
     }
 }
 
+/// The owner a job started with {opts} gets: `owner = "task"` (the default)
+/// or `"plugin"`. {api} names the caller in errors.
+pub(crate) fn parse_owner(
+    lua: &Lua,
+    plugin: &Arc<str>,
+    opts: Option<&Table>,
+    api: &str,
+) -> LuaResult<JobOwner> {
+    let owner_name: Option<String> = opts.map(|opts| opts.get("owner")).transpose()?.flatten();
+    match owner_name.as_deref() {
+        None | Some("task") => job_task_id(lua).map(JobOwner::Task).ok_or_else(|| {
+            mlua::Error::runtime(format!("{api}: no active task; use owner = \"plugin\""))
+        }),
+        Some("plugin") => Ok(loading_plugin_generation(lua, plugin)
+            .map(|generation| JobOwner::PluginCandidate {
+                plugin: Arc::clone(plugin),
+                generation,
+            })
+            .unwrap_or_else(|| JobOwner::Plugin(Arc::clone(plugin)))),
+        Some(other) => Err(mlua::Error::runtime(format!(
+            "{api}: unknown owner {other:?}; expected \"task\" or \"plugin\""
+        ))),
+    }
+}
+
 /// Run a shell command in the background. The command runs through
 /// `bash -c` on Unix, and on Windows through whatever `agent.shell` selects
 /// (Git Bash by default). You get back a job id that you can pass to
@@ -475,60 +525,45 @@ fn parse_command(cmd: Value) -> LuaResult<JobCommand> {
 #[lua_fn(guard = Run)]
 fn jobstart(lua: &Lua, #[ctx] plugin: Arc<str>, cmd: Value, opts: Option<Table>) -> LuaResult<u32> {
     let cmd = parse_command(cmd)?;
-    let owner_name: Option<String> = opts
-        .as_ref()
-        .map(|opts| opts.get("owner"))
-        .transpose()?
-        .flatten();
-    let owner = match owner_name.as_deref() {
-        None | Some("task") => job_task_id(lua).map(JobOwner::Task).ok_or_else(|| {
-            mlua::Error::runtime("jobstart: no active task; use owner = \"plugin\"")
-        })?,
-        Some("plugin") => loading_plugin_generation(lua, &plugin)
-            .map(|generation| JobOwner::PluginCandidate {
-                plugin: Arc::clone(&plugin),
-                generation,
-            })
-            .unwrap_or_else(|| JobOwner::Plugin(Arc::clone(&plugin))),
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "jobstart: unknown owner {other:?}; expected \"task\" or \"plugin\""
-            )));
-        }
-    };
+    let owner = parse_owner(lua, &plugin, opts.as_ref(), "jobstart")?;
 
-    let (cwd, env, on_stdout, on_stderr, on_exit) = match opts {
+    let (spawn, callbacks) = match opts {
         Some(ref opts) => {
-            let cwd: Option<String> = opts.get("cwd").ok();
-            let env: Option<HashMap<String, String>> = opts
-                .get::<Table>("env")
-                .ok()
-                .map(|t| t.pairs::<String, String>().filter_map(Result::ok).collect());
-            let on_stdout = opts
-                .get::<Function>("on_stdout")
-                .ok()
-                .map(|f| lua.create_registry_value(f))
-                .transpose()?;
-            let on_stderr = opts
-                .get::<Function>("on_stderr")
-                .ok()
-                .map(|f| lua.create_registry_value(f))
-                .transpose()?;
-            let on_exit = opts
-                .get::<Function>("on_exit")
-                .ok()
-                .map(|f| lua.create_registry_value(f))
-                .transpose()?;
-            (cwd, env, on_stdout, on_stderr, on_exit)
+            let callback = |name: &str| {
+                opts.get::<Function>(name)
+                    .ok()
+                    .map(|f| lua.create_registry_value(f))
+                    .transpose()
+            };
+            let spawn = JobSpawn {
+                cwd: opts.get("cwd").ok(),
+                env: env_option(opts),
+                ..JobSpawn::default()
+            };
+            let callbacks = JobCallbacks {
+                on_stdout: callback("on_stdout")?,
+                on_stderr: callback("on_stderr")?,
+                on_exit: callback("on_exit")?,
+            };
+            (spawn, callbacks)
         }
-        None => (None, None, None, None, None),
+        None => Default::default(),
     };
 
     let shell = resolved_shell(lua);
     with_jobs(lua, |store| {
-        store.start(owner, &cmd, cwd, env, on_stdout, on_stderr, on_exit, shell)
+        store.start(owner, &cmd, spawn, callbacks, shell)
     })
+    .map(|job| job.id)
     .map_err(mlua::Error::runtime)
+}
+
+/// The `env` table of a job's {opts}; entries that are not string pairs are skipped.
+pub(crate) fn env_option(opts: &Table) -> HashMap<String, String> {
+    opts.get::<Table>("env")
+        .ok()
+        .map(|t| t.pairs::<String, String>().filter_map(Result::ok).collect())
+        .unwrap_or_default()
 }
 
 /// Kill a running job immediately (SIGKILL on Unix). Safe to call on
@@ -760,14 +795,12 @@ mod tests {
             .start(
                 task_owner(1),
                 "echo hello",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
             .unwrap()
+            .id
     }
 
     #[cfg(unix)]
@@ -792,14 +825,12 @@ mod tests {
             .start(
                 task_owner(1),
                 "sleep 30",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
-            .expect("job started");
+            .expect("job started")
+            .id;
         let pid = store.jobs[&id].pid;
         assert!(group_alive(pid), "job should be running before the drop");
 
@@ -814,11 +845,11 @@ mod tests {
         let result = store.start(
             task_owner(1),
             "echo hello",
-            Some("/nonexistent_dir_abc_xyz_123".into()),
-            None,
-            None,
-            None,
-            None,
+            JobSpawn {
+                cwd: Some("/nonexistent_dir_abc_xyz_123".into()),
+                ..JobSpawn::default()
+            },
+            JobCallbacks::default(),
             Shell::default(),
         );
         assert!(result.is_err());
@@ -887,14 +918,12 @@ mod tests {
             .start(
                 plugin_owner(),
                 "echo hello",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
-            .unwrap();
+            .unwrap()
+            .id;
 
         assert!(store.take_receiver(id, Some(1), "other-plugin").is_none());
         assert!(store.take_receiver(id, None, TEST_PLUGIN).is_some());
@@ -909,14 +938,12 @@ mod tests {
             .start(
                 task_owner(1),
                 "sleep 30",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
-            .unwrap();
+            .unwrap()
+            .id;
         let pid = store.jobs[&id].pid;
 
         store.kill(id, Some(2), TEST_PLUGIN);
@@ -938,26 +965,22 @@ mod tests {
             .start(
                 task.clone(),
                 "sleep 30",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
-            .unwrap();
+            .unwrap()
+            .id;
         let plugin_id = store
             .start(
                 plugin.clone(),
                 "sleep 30",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
-            .unwrap();
+            .unwrap()
+            .id;
         let task_pid = store.jobs[&task_id].pid;
         let plugin_pid = store.jobs[&plugin_id].pid;
 
@@ -1007,14 +1030,12 @@ mod tests {
             .start(
                 plugin_owner(),
                 "echo plugin",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
-            .unwrap();
+            .unwrap()
+            .id;
 
         let mut buf = Vec::new();
         poll_until("exit event for completed job", || {
@@ -1130,9 +1151,10 @@ mod tests {
                 JobMeta {
                     owner: task_owner(1),
                     pid: 0,
-                    on_stdout: None,
-                    on_stderr: None,
-                    on_exit: Some(callback_key),
+                    callbacks: JobCallbacks {
+                        on_exit: Some(callback_key),
+                        ..JobCallbacks::default()
+                    },
                     event_rx: None,
                 },
             );
@@ -1160,9 +1182,10 @@ mod tests {
             JobMeta {
                 owner: task_owner(1),
                 pid: 0,
-                on_stdout: Some(callback_key),
-                on_stderr: None,
-                on_exit: None,
+                callbacks: JobCallbacks {
+                    on_stdout: Some(callback_key),
+                    ..JobCallbacks::default()
+                },
                 event_rx: None,
             },
         );
