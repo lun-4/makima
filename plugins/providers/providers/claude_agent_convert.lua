@@ -54,6 +54,11 @@ local function convert_block(block)
   return nil
 end
 
+-- A tool result as tagged text, for Claude to read in a user message.
+function M.result_text(block)
+  return convert_block(block)
+end
+
 local function append_converted(blocks, content)
   for _, block in ipairs(content) do
     blocks[#blocks + 1] = convert_block(block)

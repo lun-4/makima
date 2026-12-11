@@ -236,12 +236,13 @@ end
 local Session = {}
 Session.__index = Session
 
--- Starts Claude Code for {launch} (see `M.args`) in Makima's working
--- directory, so the environment Claude Code reports matches the system
--- prompt's, with {environ}.
+-- Starts Claude Code for {launch} (see `M.args`) with {environ}, in
+-- `launch.cwd` (Makima's working directory when nil), which Claude Code
+-- reports to the model as its own.
 -- The process belongs to the plugin, so it outlives the call that started it.
 function M.start(launch, environ)
   local process, err = M.spawn(M.args(launch), {
+    cwd = launch.cwd,
     env = M.env(environ),
     clear_env = true,
     owner = "plugin",
@@ -282,6 +283,11 @@ function Session:next(timeout)
   if message then
     return message
   end
+  return self:read(timeout)
+end
+
+-- Like `next`, but past the backlog.
+function Session:read(timeout)
   while true do
     local line, err = self.process:read_line(timeout)
     if not line then
@@ -299,42 +305,44 @@ function Session:next(timeout)
   end
 end
 
--- Puts {messages} back in front of the backlog, in order.
-function Session:requeue(messages)
-  table.move(self.backlog, 1, #self.backlog, #messages + 1, messages)
-  self.backlog = messages
-end
-
 function Session:respond(request_id, response, err)
   local body = err and { subtype = "error", request_id = request_id, error = err }
     or { subtype = "success", request_id = request_id, response = response or {} }
   return self:send({ type = "control_response", response = body })
 end
 
--- Sends a control request and reads until its response. Other messages read
--- meanwhile are kept for `next`, except Claude Code's own control requests,
--- which {on_request} answers.
-function Session:request(subtype, fields, on_request, timeout)
+-- Sends a control request without reading its response, which a later read
+-- passes over. Returns the request id.
+function Session:send_request(subtype, fields)
   self.next_request = self.next_request + 1
   local request_id = "req_" .. self.next_request
   local request = { subtype = subtype }
   for key, value in pairs(fields or {}) do
     request[key] = value
   end
-  local sent, send_err = self:send({ type = "control_request", request_id = request_id, request = request })
+  local sent, err = self:send({ type = "control_request", request_id = request_id, request = request })
   if not sent then
+    return nil, err
+  end
+  return request_id
+end
+
+-- Sends a control request and reads until its response. Other messages read
+-- meanwhile join the backlog for `next` at once, so none is lost if the
+-- caller is abandoned, except Claude Code's own control requests, which
+-- {on_request} answers.
+function Session:request(subtype, fields, on_request, timeout)
+  local request_id, send_err = self:send_request(subtype, fields)
+  if not request_id then
     return nil, send_err
   end
-  local held = {}
   while true do
-    local message, err = self:next(timeout or M.CONTROL_TIMEOUT_SECS)
+    local message, err = self:read(timeout or M.CONTROL_TIMEOUT_SECS)
     if not message then
-      self:requeue(held)
       return nil, string.format("%s: %s", subtype, err)
     end
     local response = message.type == "control_response" and message.response
     if response and response.request_id == request_id then
-      self:requeue(held)
       if response.subtype == "error" then
         return nil, string.format("%s: %s", subtype, tostring(response.error))
       end
@@ -342,7 +350,7 @@ function Session:request(subtype, fields, on_request, timeout)
     elseif message.type == "control_request" and on_request then
       on_request(message)
     else
-      held[#held + 1] = message
+      self.backlog[#self.backlog + 1] = message
     end
   end
 end
@@ -425,6 +433,13 @@ function Session:stop()
     while self.process:read_line(M.STOP_TIMEOUT_SECS) do
     end
   end
+  self.process:kill()
+end
+
+-- Ends the process at once, without reading anything more from it.
+function Session:close()
+  self.ended = true
+  self.process:close_stdin()
   self.process:kill()
 end
 

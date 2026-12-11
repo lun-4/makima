@@ -5,9 +5,12 @@
 -- conversation resume after a restart, take over its predecessor's session,
 -- or fork another conversation's session at a finished reply.
 --
--- A step whose call Makima abandons runs no more Lua, so each step leaves
--- `in_flight` set until it finishes, and whoever touches the conversation
--- next repairs it.
+-- Only a step reads a conversation's process, and one step at a time: a
+-- step owns its conversation until it returns. A step whose call Makima
+-- abandons runs no more Lua, so its ownership lapses once its call is over,
+-- and the record's `in_flight`, which every step leaves set until it
+-- finishes, tells whoever touches the conversation next to repair it.
+-- `finish` and the idle sweep never wait on a process.
 
 local claude_code = require("providers.claude_code")
 local convert = require("providers.claude_agent_convert")
@@ -25,6 +28,10 @@ M.LIMITS = {
 M.CANCELLED = "cancelled"
 M.NOT_LOGGED_IN = "Claude Code is not logged in; run `makima auth login claude-agent`"
 M.TOOL_SERVER_MISSING = "the Makima tool server did not connect to Claude Code"
+M.BUSY = "another step is still running in this conversation"
+M.CONTINUE_TEXT = "Continue."
+M.INTERRUPTED_RESULTS =
+  "An interruption cut these tool calls off for you, but Makima had already run them. Their results:"
 
 local NULL = makima.json.decode("null")
 local RETRY_NONE = "none"
@@ -36,6 +43,7 @@ local EFFORTS = { minimal = "low", low = "low", medium = "medium", high = "high"
 local ENDS_FOR_GOOD = { compacted = true, closed = true }
 local API_RETRY = "api_retry"
 local RETRY_LOG = "Claude Code is retrying a failed request: attempt %s of %s in %sms after %s %s"
+local FRESH_SESSION_LOG = "claude-agent: Claude's session could not be resumed, starting a new one: %s"
 
 local function failure(message)
   return { message = message, retry = RETRY_NONE }
@@ -73,17 +81,17 @@ function M.effort(request)
 end
 
 -- What a running process cannot change: the system prompt, the tools and the
--- kind of thinking. Model and effort change on the running process.
+-- kind of thinking. Model and effort change on the running process, and an
+-- effort level launches as adaptive thinking.
 local function launch_key(request)
   local thinking = request.thinking or { kind = "adaptive" }
-  local budget = thinking.kind == "budget" and thinking.tokens or nil
+  local kind = thinking.kind == "effort" and "adaptive" or thinking.kind
+  local budget = kind == "budget" and thinking.tokens or nil
   local tools = {}
   for index, tool in ipairs(request.tools or {}) do
     tools[index] = { tool.name, tool.description or "", tool.input_schema or {} }
   end
-  return hex_digest(
-    assert(makima.json.encode({ request.system or "", tools, thinking.kind or "adaptive", budget or false }))
-  )
+  return hex_digest(assert(makima.json.encode({ request.system or "", tools, kind or "adaptive", budget or false })))
 end
 
 -- Claude Code reports a token source only in some releases; an account email
@@ -123,8 +131,10 @@ local function last(list)
 end
 
 -- The messages after {record}'s `seen` that Claude has not seen. After an
--- interrupt Claude's transcript already holds its partial reply and the
--- cancelled tool results, so Makima's copies of them are left out.
+-- interrupt Claude's transcript already holds its partial reply, so Makima's
+-- copy is left out, and calls it was waiting on, as cancelled. A result
+-- Makima has for one of those goes in as text: the call may have run, and
+-- Claude must not think it did not.
 function M.unseen(record, messages)
   local rest = table.move(messages, record.seen + 1, #messages, 1, {})
   local interrupted = record.interrupted
@@ -145,11 +155,17 @@ function M.unseen(record, messages)
   for _, id in ipairs(interrupted.tools) do
     cancelled[id] = true
   end
-  local kept = {}
+  local kept, noted = {}, false
   for _, message in ipairs(rest) do
     local content = {}
     for _, block in ipairs(message.content) do
-      if block.type ~= "tool_result" or not cancelled[block.tool_use_id] then
+      if block.type == "tool_result" and cancelled[block.tool_use_id] then
+        if not noted then
+          content[#content + 1] = { type = "text", text = M.INTERRUPTED_RESULTS }
+          noted = true
+        end
+        content[#content + 1] = convert.result_text(block)
+      else
         content[#content + 1] = block
       end
     end
@@ -244,12 +260,27 @@ function Conversations:stop_live(conversation)
   end
 end
 
+-- Ends {conversation}'s process at once, for callers that must not wait.
+function Conversations:close_live(conversation)
+  local live = conversation.live
+  if live then
+    conversation.live = nil
+    live.session:close()
+  end
+end
+
 function Conversations:discard(conversation)
   if self.active[conversation.id] == conversation then
     self.active[conversation.id] = nil
   end
-  self:stop_live(conversation)
+  self:close_live(conversation)
   self.records.remove(conversation.id)
+end
+
+-- Whether a step other than {owner} still runs in {conversation}.
+local function held(conversation, owner)
+  local holder = conversation.owner
+  return holder ~= nil and holder ~= owner and holder.alive()
 end
 
 -- Answers Claude Code's own control requests. A `tools/call` waits in
@@ -322,7 +353,7 @@ function Conversations:settle(conversation)
     if not interrupt(live) then
       self:stop_live(conversation)
     end
-    record.interrupted = { tools = record.waiting or {} }
+    record.interrupted = { tools = record.waiting or {}, cancelled = conversation.cancelled }
     record.waiting = nil
   elseif record.waiting then
     conversation.record = forked_record(record, last(record.boundaries))
@@ -332,36 +363,51 @@ end
 -- Repairs a conversation whose last step was abandoned mid-way: Claude
 -- consumed its input, but Makima never received the reply.
 function Conversations:recover(conversation)
-  local in_flight = conversation.in_flight
+  local record = conversation.record
+  local in_flight = record.in_flight
   if not in_flight then
     return
   end
-  conversation.in_flight = nil
-  local record = conversation.record
+  record.in_flight = nil
   record.seen = in_flight.messages
   for index = #record.boundaries, in_flight.boundaries + 1, -1 do
     record.boundaries[index] = nil
   end
-  record.interrupted = { tools = record.waiting or {} }
-  record.waiting = nil
   local live = conversation.live
-  if live and live.running and not interrupt(live) then
+  local clean = live ~= nil and (not live.running or interrupt(live))
+  if live and not clean then
     self:stop_live(conversation)
   end
+  -- Only a turn Claude Code ended itself leaves a transcript to carry on from.
+  record.interrupted = { tools = record.waiting or {}, cancelled = clean and conversation.cancelled or nil }
+  record.waiting = nil
   self:save(conversation)
 end
 
--- Stops idle processes and drops conversations whose grace has run out.
+-- Stops idle processes, repairs steps abandoned with nobody coming back, and
+-- drops conversations whose grace has run out. It never waits on a process.
 function Conversations:sweep(except)
   local now = self.now()
-  for id, conversation in pairs(self.active) do
-    if id ~= except and not conversation.in_flight then
+  local ids = {}
+  for id in pairs(self.active) do
+    ids[#ids + 1] = id
+  end
+  for _, id in ipairs(ids) do
+    local conversation = self.active[id]
+    if id ~= except and not held(conversation) then
+      local idle = now - conversation.last_used
       if conversation.grace_until and now >= conversation.grace_until then
         self:discard(conversation)
+      elseif conversation.record.in_flight then
+        if idle >= self.limits.idle_secs then
+          conversation.owner = nil
+          self:close_live(conversation)
+          self:recover(conversation)
+        end
       elseif conversation.live then
         local limit = conversation.record.waiting and self.limits.orphan_secs or self.limits.idle_secs
-        if now - (conversation.last_used or now) >= limit then
-          self:stop_live(conversation)
+        if idle >= limit then
+          self:close_live(conversation)
         end
       end
     end
@@ -371,7 +417,8 @@ end
 -- Sets up a conversation not seen before: one saved before a restart, one
 -- that takes over its predecessor's session, one forked from its source, or
 -- a fresh one.
-function Conversations:adopt(conversation, request)
+-- A source a live step still runs in is only forked from, never touched.
+function Conversations:adopt(conversation, request, owner)
   local saved = self.records.load(conversation.id)
   if saved then
     conversation.record = saved
@@ -382,15 +429,19 @@ function Conversations:adopt(conversation, request)
     return
   end
   local source = self.active[previous.id]
-  if source then
+  local busy = source ~= nil and held(source, owner)
+  if source and not busy then
+    source.owner = owner
     self:recover(source)
+    source.owner = nil
   end
   local record = source and source.record or self.records.load(previous.id)
   if not record then
     return
   end
-  if previous.relation == CONTINUES and previous.shared >= record.seen then
+  if not busy and previous.relation == CONTINUES and previous.shared >= record.seen then
     if source then
+      source.owner = owner
       self:settle(source)
       conversation.live = source.live
       source.live = nil
@@ -432,9 +483,12 @@ end
 
 -- The live process for {request}: the running one when it still fits, else a
 -- new one, with the request's model and effort applied.
+-- The third result is true when Claude Code exited before it answered, as it
+-- does when the session it was asked to resume is gone.
 function Conversations:open(conversation, request, key)
   local live = conversation.live
-  if live and (live.session.ended or live.launch ~= key) then
+  local cwd = request.invocation.cwd
+  if live and (live.session.ended or live.launch ~= key or live.cwd ~= cwd) then
     self:stop_live(conversation)
     live = nil
   end
@@ -442,6 +496,7 @@ function Conversations:open(conversation, request, key)
     local effort = M.effort(request)
     local session, err = claude_code.start({
       command = self.command,
+      cwd = cwd,
       model = request.model.id,
       thinking = request.thinking,
       effort = effort,
@@ -452,13 +507,22 @@ function Conversations:open(conversation, request, key)
     if not session then
       return nil, config_error(err)
     end
-    live = { session = session, launch = key, model = request.model.id, effort = effort, pending = {}, answers = {} }
+    live = {
+      session = session,
+      launch = key,
+      cwd = cwd,
+      model = request.model.id,
+      effort = effort,
+      pending = {},
+      answers = {},
+    }
     local init, init_err = session:initialize(request.system, function(message)
       handle_request(live, message)
     end)
     if not init then
+      local exited = session.ended
       session:stop()
-      return nil, config_error("Claude Code could not start: " .. init_err)
+      return nil, config_error("Claude Code could not start: " .. init_err), exited
     end
     if not M.logged_in(init.account) then
       session:stop()
@@ -493,7 +557,11 @@ end
 function Conversations:plan(conversation, messages)
   local record = conversation.record
   if not record.waiting then
-    return { content = convert.catch_up(M.unseen(record, messages)) }
+    local content = convert.catch_up(M.unseen(record, messages))
+    if #content == 0 then
+      content = { { type = "text", text = M.CONTINUE_TEXT } }
+    end
+    return { content = content }
   end
   local continuation, err = convert.continuation(
     messages[record.seen + 1],
@@ -511,28 +579,48 @@ function Conversations:plan(conversation, messages)
 end
 
 -- Runs one Makima step of {request}, sending events to {emit}. {deliver} is
--- `ctx.mark_request_delivery`.
+-- `ctx.mark_request_delivery`. The step marks delivery first, since taking a
+-- predecessor over changes its state, and holds the conversation while that
+-- call is live.
 function Conversations:step(request, emit, deliver)
+  if not deliver() then
+    return nil, failure(M.CANCELLED)
+  end
+  local owner = { alive = deliver }
   local invocation = request.invocation
   local id = invocation.conversation_id
   local conversation = self.active[id]
-  if not conversation then
-    conversation = { id = id, persist = invocation.purpose == AGENT, record = fresh_record() }
+  if conversation and held(conversation, owner) then
+    return nil, failure(M.BUSY)
+  end
+  if conversation then
+    conversation.owner = owner
+  else
+    conversation = { id = id, persist = invocation.purpose == AGENT, record = fresh_record(), owner = owner }
     self.active[id] = conversation
-    self:adopt(conversation, request)
+    self:adopt(conversation, request, owner)
   end
   self:recover(conversation)
   conversation.grace_until = nil
-  self:sweep(id)
-  local result, err = self:run(conversation, request, emit, deliver)
   conversation.last_used = self.now()
+  self:sweep(id)
+  local result, err = self:run(conversation, request, emit)
+  conversation.last_used = self.now()
+  if conversation.owner == owner then
+    conversation.owner = nil
+  end
+  local finished = conversation.finished
+  if finished then
+    conversation.finished = nil
+    self:end_now(conversation, finished)
+  end
   return result, err
 end
 
 -- Fails the open step: Claude's turn is interrupted and its record marks it.
 function Conversations:abort(conversation, err)
-  conversation.in_flight = nil
   local record = conversation.record
+  record.in_flight = nil
   record.interrupted = { tools = record.waiting or {} }
   record.waiting = nil
   local live = conversation.live
@@ -543,7 +631,7 @@ function Conversations:abort(conversation, err)
   return nil, err
 end
 
-function Conversations:run(conversation, request, emit, deliver)
+function Conversations:run(conversation, request, emit)
   local messages = request.messages
   local key = launch_key(request)
   local saved = conversation.record
@@ -567,10 +655,17 @@ function Conversations:run(conversation, request, emit, deliver)
   if not plan then
     return nil, plan_err
   end
-  if not deliver() then
-    return nil, failure(M.CANCELLED)
+  local opened, open_err, exited = self:open(conversation, request, key)
+  local resumed = conversation.record.session or conversation.record.fork
+  if not opened and exited and resumed then
+    makima.log.warn(string.format(FRESH_SESSION_LOG, open_err.message))
+    conversation.record = fresh_record()
+    plan, plan_err = self:plan(conversation, messages)
+    if not plan then
+      return nil, plan_err
+    end
+    opened, open_err = self:open(conversation, request, key)
   end
-  local opened, open_err = self:open(conversation, request, key)
   if not opened then
     return nil, open_err
   end
@@ -592,7 +687,7 @@ function Conversations:run(conversation, request, emit, deliver)
   record.seen = #messages
   record.interrupted = nil
   record.launch = key
-  conversation.in_flight = { messages = #messages, boundaries = #record.boundaries }
+  record.in_flight = { messages = #messages, boundaries = #record.boundaries }
   self:save(conversation)
   local tool_server_checked = #(request.tools or {}) == 0
   while true do
@@ -634,7 +729,7 @@ function Conversations:run(conversation, request, emit, deliver)
       if translator:ends_tool_step(message) then
         record.waiting = translator.tool_calls
         record.seen = record.seen + 1
-        conversation.in_flight = nil
+        record.in_flight = nil
         self:save(conversation)
         return translator:result("tool_use")
       end
@@ -653,7 +748,7 @@ function Conversations:run(conversation, request, emit, deliver)
             reply_hash = convert.reply_hash(result.message),
           }
         end
-        conversation.in_flight = nil
+        record.in_flight = nil
         self:save(conversation)
         return result
       end
@@ -662,7 +757,10 @@ function Conversations:run(conversation, request, emit, deliver)
 end
 
 -- Ends conversation {id} for {reason}: `compacted` and `closed` end it for
--- good; `cancelled` and `rewound` keep it a while for a successor.
+-- good; `cancelled` and `rewound` keep it a while for a successor. It never
+-- waits on Claude Code: an open turn is told to stop, and the next step to
+-- touch the conversation reads the rest. One that a live step holds ends
+-- when that step returns.
 function Conversations:finish(id, reason)
   local conversation = self.active[id]
   if not conversation then
@@ -671,17 +769,23 @@ function Conversations:finish(id, reason)
     end
     return
   end
-  self:recover(conversation)
+  if held(conversation) then
+    conversation.finished = reason
+    return
+  end
+  self:end_now(conversation, reason)
+end
+
+function Conversations:end_now(conversation, reason)
   if ENDS_FOR_GOOD[reason] then
     self:discard(conversation)
     return
   end
-  self:settle(conversation)
-  local interrupted = conversation.record.interrupted
-  if reason == M.CANCELLED and interrupted then
-    interrupted.cancelled = true
+  local live = conversation.live
+  if live and live.running then
+    live.session:send_request("interrupt")
   end
-  self:save(conversation)
+  conversation.cancelled = reason == M.CANCELLED or nil
   conversation.grace_until = self.now() + self.limits.grace_secs
 end
 

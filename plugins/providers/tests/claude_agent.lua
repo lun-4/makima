@@ -16,6 +16,7 @@ local RESET_MS = 1770415200000
 local WEEK_RESET = "2026-02-09T00:00:00+00:00"
 local WEEK_RESET_MS = 1770595200000
 local DENIED_EXIT = "Claude Code exited with code 1: boom"
+local NO_SESSION = "No conversation found with session ID: " .. SESSION
 local NULL = makima.json.decode("null")
 local TOOL_CALL_PREFIX = "cli-"
 local HANDSHAKE_PREFIX = "mcp-"
@@ -244,7 +245,10 @@ local function fake_claude(turns, opts)
     if message.type == "control_request" then
       local subtype = message.request.subtype
       local response = {}
-      if subtype == "initialize" then
+      if subtype == "initialize" and opts.fail_initialize then
+        fake.exit_code, fake.stderr = 1, NO_SESSION
+        return true
+      elseif subtype == "initialize" then
         if fake.mcp_config then
           fake:handshake()
         end
@@ -283,6 +287,7 @@ local function fake_claude(turns, opts)
     return true
   end
   function process:read_line()
+    fake.reads = (fake.reads or 0) + 1
     local line = table.remove(fake.out, 1)
     if line then
       local decoded = makima.json.decode(line)
@@ -357,6 +362,29 @@ end
 
 local function delivered()
   return true
+end
+
+-- A call whose delivery marker reports false once it is dropped, as the
+-- host's does, and an `emit` that drops it.
+local function droppable_call()
+  local call = { dropped = false }
+  function call.deliver()
+    return not call.dropped
+  end
+  function call.drop()
+    call.dropped = true
+    error("the call was dropped")
+  end
+  return call
+end
+
+local function partial_turn(f)
+  f:emit({
+    type = "stream_event",
+    parent_tool_use_id = NULL,
+    session_id = f.session,
+    event = { type = "content_block_delta", index = 0, delta = { type = "text_delta", text = "part" } },
+  })
 end
 
 t.case("short_names_keep_simple_names_and_hash_the_rest", function()
@@ -607,10 +635,9 @@ t.case("a_step_abandoned_mid_way_is_repaired_by_the_next", function()
   })
   with_fakes({ fake, fresh }, function()
     local convs = new_conversations()
+    local call = droppable_call()
     local ok = pcall(function()
-      convs:step(request("c1", { user("one") }), function()
-        error("the call was dropped")
-      end, delivered)
+      convs:step(request("c1", { user("one") }), call.drop, call.deliver)
     end)
     t.eq(ok, false)
     local result = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
@@ -768,6 +795,162 @@ t.case("idle_processes_stop_when_another_conversation_steps", function()
     t.eq(idle.killed, true)
     t.eq(busy.killed, false)
   end)
+end)
+
+t.case("finishing_a_cancelled_step_stops_claude_without_reading", function()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "first")
+    end,
+    partial_turn,
+    function(f)
+      f:text_reply("m3", "second")
+    end,
+  })
+  with_fakes({ fake }, function(spawned)
+    local convs = new_conversations()
+    local reply = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
+    local call = droppable_call()
+    pcall(function()
+      convs:step(request("c1", { user("one"), reply.message, user("two") }), call.drop, call.deliver)
+    end)
+    local reads = fake.reads
+    convs:finish("c1", "cancelled")
+    t.eq(fake.interrupted, true)
+    t.eq(fake.reads, reads)
+
+    local history = { user("one"), reply.message, user("two"), assistant("part"), user("three") }
+    local successor = request("c2", history)
+    successor.invocation.previous = { id = "c1", relation = "continues", shared = 4, cancelled = true }
+    local result = assert(convs:step(successor, t.recorder(), delivered))
+    t.same(result.message, assistant("second"))
+    t.eq(#spawned, 1)
+    t.same(fake:messages("user")[3].message.content, { { type = "text", text = "three" } })
+  end)
+end)
+
+t.case("an_abandoned_step_nobody_returns_to_is_stopped_by_the_sweep", function()
+  local clock = { now = 0 }
+  local abandoned = fake_claude({ partial_turn })
+  local other = fake_claude({
+    function(f)
+      f:text_reply("m2", "hi")
+    end,
+  })
+  local records = conversations.memory_records()
+  with_fakes({ abandoned, other }, function()
+    local convs = new_conversations(records, clock)
+    local call = droppable_call()
+    pcall(function()
+      convs:step(request("c1", { user("one") }), call.drop, call.deliver)
+    end)
+    clock.now = conversations.LIMITS.idle_secs
+    assert(convs:step(request("c2", { user("hi") }), t.recorder(), delivered))
+    t.eq(abandoned.killed, true)
+    t.eq(records.saved.c1.in_flight, nil)
+    t.eq(records.saved.c1.interrupted ~= nil, true)
+  end)
+end)
+
+t.case("a_session_that_cannot_be_resumed_starts_over_from_the_history", function()
+  local records = conversations.memory_records()
+  records.save("c1", { session = SESSION, seen = 2, boundaries = {} })
+  local gone = fake_claude({}, { fail_initialize = true })
+  local fresh = fake_claude({
+    function(f)
+      f:text_reply("m3", "fresh")
+    end,
+  })
+  with_fakes({ gone, fresh }, function()
+    local history = { user("one"), assistant("first"), user("two") }
+    local result = assert(new_conversations(records):step(request("c1", history), t.recorder(), delivered))
+    t.same(result.message, assistant("fresh"))
+    t.eq(has_arg(gone, "--resume=" .. SESSION), true)
+    t.eq(has_arg(fresh, "--resume=" .. SESSION), false)
+    t.has(fresh:messages("user")[1].message.content[1].text, "<conversation-checkpoint>")
+  end)
+end)
+
+t.case("switching_to_an_effort_level_keeps_a_waiting_turn", function()
+  local fake = fake_claude({
+    function(f)
+      f:tool_reply("m1", { "toolu_1" })
+    end,
+  })
+  fake.on_answer = function(f)
+    f:text_reply("m2", "done")
+  end
+  with_fakes({ fake }, function(spawned)
+    local convs = new_conversations()
+    local first = assert(convs:step(request("c1", { user("read it") }), t.recorder(), delivered))
+    local messages = {
+      user("read it"),
+      first.message,
+      { role = "user", content = { { type = "tool_result", tool_use_id = "toolu_1", content = "body" } } },
+    }
+    local next = request("c1", messages, { thinking = { kind = "effort", level = "high" } })
+    t.same(assert(convs:step(next, t.recorder(), delivered)).message, assistant("done"))
+    t.eq(#spawned, 1)
+    t.eq(fake:requests("apply_flag_settings")[1].settings.effortLevel, "high")
+  end)
+end)
+
+t.case("claude_runs_in_the_agents_directory_and_moves_with_it", function()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "first")
+    end,
+  })
+  local moved = fake_claude({
+    function(f)
+      f:text_reply("m2", "second")
+    end,
+  })
+  with_fakes({ fake, moved }, function()
+    local convs = new_conversations()
+    local first = request("c1", { user("one") })
+    first.invocation.cwd = "/work/a"
+    local reply = assert(convs:step(first, t.recorder(), delivered))
+    local second = request("c1", { user("one"), reply.message, user("two") })
+    second.invocation.cwd = "/work/b"
+    assert(convs:step(second, t.recorder(), delivered))
+    t.eq(fake.opts.cwd, "/work/a")
+    t.eq(moved.opts.cwd, "/work/b")
+    t.eq(has_arg(moved, "--resume=" .. SESSION), true)
+  end)
+end)
+
+t.case("results_of_calls_claude_saw_cancelled_go_in_as_text", function()
+  local record = { seen = 1, boundaries = {}, interrupted = { tools = { "toolu_1", "toolu_2" } } }
+  local messages = {
+    user("go"),
+    { role = "assistant", content = { { type = "tool_use", id = "toolu_1", name = "bash", input = {} } } },
+    { role = "user", content = { { type = "tool_result", tool_use_id = "toolu_1", content = "committed" } } },
+    {
+      role = "user",
+      content = { { type = "tool_result", tool_use_id = "toolu_2", content = "interrupted", is_error = true } },
+    },
+  }
+  local unseen = conversations.unseen(record, messages)
+  local texts = {}
+  for _, message in ipairs(unseen) do
+    for _, block in ipairs(message.content) do
+      t.eq(block.type == "tool_result", false)
+      if message.role == "user" then
+        texts[#texts + 1] = block.text
+      end
+    end
+  end
+  t.eq(texts[1], conversations.INTERRUPTED_RESULTS)
+  t.has(texts[2], "committed")
+  t.has(texts[3], "interrupted")
+end)
+
+t.case("a_step_with_nothing_new_asks_claude_to_continue", function()
+  local convs = new_conversations()
+  local conversation = { id = "c1", record = { seen = 1, boundaries = {} } }
+  local plan = convs:plan(conversation, { user("one") })
+  t.same(plan.content, { { type = "text", text = conversations.CONTINUE_TEXT } })
 end)
 
 t.case("a_failed_turn_maps_overflow_and_login_errors", function()
