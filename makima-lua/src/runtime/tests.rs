@@ -1090,7 +1090,6 @@ fn command_registration_propagates_completion_callback_clone_errors() {
             generation: 0,
             handler: enqueue_dummy(&lua),
             description: Arc::from("complete"),
-            argument_hint: None,
             arguments: CommandArguments::Positional(Arc::from([
                 makima_commands::PositionalArgument::required(
                     "value",
@@ -1206,7 +1205,6 @@ fn lua_command_handler_generation_rejects_stale_requests() {
             generation: 2,
             handler: new,
             description: Arc::from("new"),
-            argument_hint: None,
             arguments: CommandArguments::raw(false),
             tui_only: false,
             argument_completions: Vec::new(),

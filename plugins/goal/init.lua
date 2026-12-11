@@ -1,5 +1,10 @@
 local reducer = require("goal_reducer")
 local KEY = "goal"
+local VERBS = {
+  { name = "pause", description = "Pause the active goal" },
+  { name = "resume", description = "Resume a paused goal" },
+  { name = "clear", description = "Clear the goal" },
+}
 local sessions = {}
 
 local function root_session(ctx)
@@ -198,8 +203,22 @@ makima.api.register_tool({
 makima.api.register_command({
   name = "/goal",
   description = "Show, set, pause, resume, or clear the root session goal",
-  argument_hint = "[<objective>|pause|resume|clear]",
-  arguments = { raw = true },
+  arguments = {
+    raw = true,
+    name = "objective",
+    completion = {
+      get_items = function(ctx)
+        local items = {}
+        if ctx.index ~= 0 then
+          return items
+        end
+        for _, verb in ipairs(VERBS) do
+          items[#items + 1] = { label = verb.name, insertion = verb.name, description = verb.description }
+        end
+        return items
+      end,
+    },
+  },
   tui_only = true,
   handler = function(opts, ctx)
     local root, root_err = root_session(ctx)

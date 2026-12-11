@@ -543,7 +543,6 @@ browsing memory files or toggling settings.
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
   - `tui_only` (`boolean`) Required. If true, the command is available only in the interactive TUI.
-  - `argument_hint` (`string`) Optional. Short hint describing the command arguments.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
     `type` of `string`, `integer`, `enum`, `file`,
@@ -587,6 +586,9 @@ browsing memory files or toggling settings.
   - `arguments` (`table`) Use `{ raw = true }` for an unparsed argument
     remainder. Add `required = true` to reject empty
     input. Raw handlers receive `opts.args` only.
+    A `name` describes the text in the usage hint,
+    and a named raw argument may take a `completion`
+    table, as a typed descriptor does.
   - `handler` (`function`) Required. Called as `handler(opts, ctx)` after the
     command arguments pass validation. `ctx` is a trusted
     invocation-scoped LuaCtx, or nil if the host has no

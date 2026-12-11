@@ -7,20 +7,19 @@ use makima_commands::{ArgumentKind, CommandArguments, CompletionPolicy, Position
 use tree_sitter::{Node, Parser};
 
 const REQUIRED_FIELDS: [&str; 3] = ["name", "description", "tui_only"];
-const DOCUMENTED_FIELDS: [&str; 5] = [
-    "name",
-    "description",
+const DOCUMENTED_FIELDS: [&str; 4] = ["name", "description", "arguments", "tui_only"];
+const REMOVED_FIELDS: [&str; 5] = [
+    "nargs",
+    "completion",
+    "argument_completion",
+    "completions",
     "argument_hint",
-    "arguments",
-    "tui_only",
 ];
-const REMOVED_FIELDS: [&str; 4] = ["nargs", "completion", "argument_completion", "completions"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaPluginCommand {
     pub name: String,
     pub description: String,
-    pub argument_hint: Option<String>,
     pub arguments: CommandArguments,
     pub tui_only: bool,
 }
@@ -134,7 +133,6 @@ fn parse_command(node: Node<'_>, source: &str) -> Result<LuaPluginCommand> {
 
     let mut name = None;
     let mut description = None;
-    let mut argument_hint = None;
     let mut arguments = None;
     let mut tui_only = None;
     let mut seen = [false; DOCUMENTED_FIELDS.len()];
@@ -198,13 +196,6 @@ fn parse_command(node: Node<'_>, source: &str) -> Result<LuaPluginCommand> {
         match key.as_str() {
             "name" => name = Some(string_field(value, source, &key)?),
             "description" => description = Some(string_field(value, source, &key)?),
-            "argument_hint" => {
-                argument_hint = if value.kind() == "nil" {
-                    None
-                } else {
-                    Some(string_field(value, source, &key)?)
-                };
-            }
             "arguments" => {
                 if arguments.is_some() {
                     return Err(node_error(
@@ -249,7 +240,6 @@ fn parse_command(node: Node<'_>, source: &str) -> Result<LuaPluginCommand> {
     Ok(LuaPluginCommand {
         name: name.expect("required field checked"),
         description: description.expect("required field checked"),
-        argument_hint,
         arguments: arguments.unwrap_or_else(|| CommandArguments::Positional(Arc::from([]))),
         tui_only: tui_only.expect("required field checked"),
     })
@@ -279,6 +269,7 @@ fn parse_arguments(node: Node<'_>, source: &str) -> Result<CommandArguments> {
     }) {
         let mut raw = None;
         let mut required = false;
+        let mut name = None;
         for field in fields {
             let key = table_field_name(field, source)?;
             let value = field.child_by_field_name("value").ok_or_else(|| {
@@ -299,16 +290,18 @@ fn parse_arguments(node: Node<'_>, source: &str) -> Result<CommandArguments> {
                     }
                 }
                 "required" => required = boolean_field(value, source, "raw required")?,
+                "name" => name = Some(Arc::from(string_field(value, source, "raw name")?)),
+                "completion" => {}
                 _ => {
                     return Err(node_error(
                         key_node(field),
                         source,
-                        "raw arguments accept only `raw` and `required`",
+                        "raw arguments accept only `raw`, `required`, `name` and `completion`",
                     ));
                 }
             }
         }
-        return Ok(CommandArguments::raw(required));
+        return Ok(CommandArguments::Raw { required, name });
     }
     let mut arguments = Vec::new();
     for field in fields {
@@ -852,7 +845,10 @@ mod tests {
         assert!(commands[1].tui_only);
         assert!(matches!(
             &commands[1].arguments,
-            CommandArguments::Raw { required: false, .. }
+            CommandArguments::Raw {
+                required: false,
+                ..
+            }
         ));
     }
 
@@ -898,7 +894,10 @@ mod tests {
         ));
         assert!(matches!(
             &commands[1].arguments,
-            CommandArguments::Raw { required: false, .. }
+            CommandArguments::Raw {
+                required: false,
+                ..
+            }
         ));
     }
 

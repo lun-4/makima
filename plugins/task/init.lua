@@ -326,7 +326,6 @@ makima.api.register_command({
   name = "/task-retire",
   description = "Retire an accessible quiescent leaf agent, preserving its history and results.",
   tui_only = false,
-  argument_hint = "<task_or_agent_id>",
   arguments = {
     { name = "task_or_agent_id", type = "string" },
   },

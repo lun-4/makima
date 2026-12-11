@@ -111,7 +111,7 @@ fn goal_bundled_command_metadata_and_disable(enabled: bool) {
     if let Some(goal) = goal {
         assert_eq!(
             goal.spec().arguments,
-            makima_commands::CommandArguments::raw(false)
+            makima_commands::CommandArguments::named_raw(false, "objective")
         );
         assert!(
             goal.spec()
@@ -132,17 +132,7 @@ fn bundled_commands_project_complete_metadata() {
             (
                 command.spec().name.to_string(),
                 command.spec().docs.summary.to_string(),
-                command
-                    .spec()
-                    .docs
-                    .argument_hint
-                    .as_deref()
-                    .map(str::to_owned),
-                command
-                    .spec()
-                    .arguments
-                    .usage_hint()
-                    .map(|hint| hint.to_string()),
+                command.spec().argument_hint().map(|hint| hint.to_string()),
                 command
                     .spec()
                     .required_capabilities
@@ -159,27 +149,23 @@ fn bundled_commands_project_complete_metadata() {
                 "/automode".into(),
                 "Toggle bash auto mode (classifier gates every bash command)".into(),
                 None,
-                None,
                 false
             ),
             (
                 "/build".into(),
                 "Switch to build mode (full tool access)".into(),
                 None,
-                None,
                 false
             ),
             (
                 "/goal".into(),
                 "Show, set, pause, resume, or clear the root session goal".into(),
-                Some("[<objective>|pause|resume|clear]".into()),
-                None,
+                Some("[objective]".into()),
                 true
             ),
             (
                 "/memory".into(),
                 "View, edit, and delete memory files".into(),
-                None,
                 None,
                 true
             ),
@@ -187,13 +173,11 @@ fn bundled_commands_project_complete_metadata() {
                 "/options".into(),
                 "Browse and change session options".into(),
                 None,
-                None,
                 true
             ),
             (
                 "/plan".into(),
                 "Switch to plan mode (analyse and write only the plan file)".into(),
-                None,
                 None,
                 false
             ),
@@ -201,27 +185,23 @@ fn bundled_commands_project_complete_metadata() {
                 "/rename".into(),
                 "Rename the current session".into(),
                 None,
-                None,
                 true
             ),
             (
                 "/sessions".into(),
                 "Browse and switch sessions".into(),
-                None,
                 Some("[query]".into()),
                 true
             ),
             (
                 "/splash".into(),
                 "Preview and select a splash renderer".into(),
-                None,
                 Some("[splash]".into()),
                 true
             ),
             (
                 "/splash-fps".into(),
                 "Toggle the splash fps overlay: live fps and per-frame render time.".into(),
-                None,
                 None,
                 true
             ),
@@ -230,20 +210,17 @@ fn bundled_commands_project_complete_metadata() {
                 "Retire an accessible quiescent leaf agent, preserving its history and results."
                     .into(),
                 Some("<task_or_agent_id>".into()),
-                Some("<task_or_agent_id>".into()),
                 false
             ),
             (
                 "/thinking".into(),
                 "Set thinking effort (bare opens a selector)".into(),
-                None,
                 Some("[effort]".into()),
                 false
             ),
             (
                 "/usage".into(),
                 "Show provider quota and focused-session token usage".into(),
-                None,
                 None,
                 true
             ),
@@ -261,7 +238,7 @@ fn register_command_happy_path() {
         makima.api.register_command({
             name = "/hello",
             description = "says hello",
-            argument_hint = "[name]",
+            arguments = { raw = true, name = "name" },
             tui_only = true,
             handler = function(opts) end,
 
@@ -278,7 +255,7 @@ fn register_command_happy_path() {
         "says hello"
     );
     assert_eq!(
-        snapshot.commands()[0].spec().docs.argument_hint.as_deref(),
+        snapshot.commands()[0].spec().argument_hint().as_deref(),
         Some("[name]")
     );
     assert!(
@@ -1208,8 +1185,12 @@ fn nested_run_command_rejects_unknown_command() {
     "tui_only" ; "invalid_tui_only"
 )]
 #[test_case::test_case(
-    r#"makima.api.register_command({ name = "/test", argument_hint = true, handler = function() end })"#,
-    "argument_hint" ; "invalid_argument_hint"
+    r#"makima.api.register_command({ name = "/test", tui_only = false, argument_hint = "[x]", handler = function() end })"#,
+    "unsupported field 'argument_hint'" ; "removed_argument_hint"
+)]
+#[test_case::test_case(
+    r#"makima.api.register_command({ name = "/test", tui_only = false, arguments = { raw = true, completion = { items = {} } }, handler = function() end })"#,
+    "requires a non-empty 'name'" ; "unnamed_raw_completion"
 )]
 #[test_case::test_case(
     r#"makima.api.register_command({ name = "/test", tui_only = false, arguments = { [2] = { name = "value", type = "string" } }, handler = function() end })"#,
@@ -1677,4 +1658,41 @@ fn install_command_root(host: &PluginHost, runner: CommandRunner) -> AgentManage
         .install_orchestration_services(Arc::new(services));
     host.wait_for_worker_barrier_for_test();
     manager
+}
+
+#[test_case::test_case("pa", 0, &["clear", "pause", "resume"] ; "first_word")]
+#[test_case::test_case("ship it", 1, &[] ; "objective_text")]
+fn goal_completes_verbs_only_for_the_first_word(arguments: &str, index: usize, expected: &[&str]) {
+    let mut plugins = std::collections::HashMap::new();
+    plugins.insert(
+        "goal".into(),
+        makima_config::PluginFileConfig {
+            enabled: Some(true),
+            ..Default::default()
+        },
+    );
+    let (_registry, host) = builtins_host_with(&PluginsConfig::from_plugins(plugins));
+    let registry = host.command_registry();
+    let target = registry.bind_target(
+        makima_commands::TargetCapabilities::ALL,
+        Arc::new(FakeCommandHost),
+    );
+    let command = registry.resolve_for(&target, "/goal").unwrap();
+    let session = registry.open_completion(command, target.id()).unwrap();
+    let argument = arguments.rsplit(' ').next().unwrap();
+    let result = smol::block_on(session.complete(
+        Arc::from(arguments),
+        Arc::from(argument),
+        index,
+        Arc::from("insert"),
+    ));
+    let makima_commands::CompletionResult::Items(items) = result else {
+        panic!("expected completion items, got {result:?}");
+    };
+    let mut insertions: Vec<_> = items
+        .iter()
+        .map(|item| item.item().insertion.to_string())
+        .collect();
+    insertions.sort();
+    assert_eq!(insertions, expected);
 }

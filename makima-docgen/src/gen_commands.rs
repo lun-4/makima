@@ -41,15 +41,10 @@ fn argument_mode(arguments: &CommandArguments) -> &'static str {
         CommandArguments::Positional(arguments) if arguments.is_empty() => "none",
         CommandArguments::Positional(_) => "typed",
         CommandArguments::Raw { required: true, .. } => "raw (required)",
-        CommandArguments::Raw { required: false, .. } => "raw (optional)",
+        CommandArguments::Raw {
+            required: false, ..
+        } => "raw (optional)",
     }
-}
-
-fn argument_hint(arguments: &CommandArguments, explicit_hint: Option<&str>) -> String {
-    explicit_hint
-        .map(str::to_owned)
-        .or_else(|| arguments.usage_hint().map(|hint| hint.to_string()))
-        .unwrap_or_default()
 }
 
 fn frontends(required: TargetCapabilities) -> &'static str {
@@ -65,7 +60,6 @@ fn write_row(
     name: &str,
     description: &str,
     arguments: &CommandArguments,
-    explicit_hint: Option<&str>,
     required: TargetCapabilities,
 ) {
     doc_line!(
@@ -74,7 +68,7 @@ fn write_row(
         markdown_cell(name),
         markdown_cell(description),
         argument_mode(arguments),
-        markdown_cell(&argument_hint(arguments, explicit_hint)),
+        markdown_cell(arguments.usage_hint().as_deref().unwrap_or_default()),
         frontends(required),
     );
 }
@@ -85,7 +79,6 @@ fn write_plugin_row(out: &mut String, command: &lua_util::LuaPluginCommand) {
         &command.name,
         &command.description,
         &command.arguments,
-        command.argument_hint.as_deref(),
         if command.tui_only {
             TargetCapabilities::from_capability(makima_commands::TargetCapability::InteractiveUi)
         } else {
@@ -133,7 +126,6 @@ pub fn generate() -> color_eyre::Result<String> {
             cmd.name,
             cmd.description,
             &spec.arguments,
-            spec.docs.argument_hint.as_deref(),
             cmd.required_capabilities,
         );
         for alias in cmd.aliases {
@@ -142,7 +134,6 @@ pub fn generate() -> color_eyre::Result<String> {
                 alias,
                 &format!("Alias for `{}`", cmd.name),
                 &spec.arguments,
-                spec.docs.argument_hint.as_deref(),
                 cmd.required_capabilities,
             );
         }
@@ -380,19 +371,18 @@ mod tests {
     use super::generate;
 
     #[test]
-    fn plugin_row_preserves_explicit_argument_hint() {
+    fn plugin_row_renders_raw_argument_name() {
         let command = crate::lua_util::LuaPluginCommand {
             name: "/custom".into(),
             description: "Custom".into(),
-            argument_hint: Some("<title>".into()),
-            arguments: CommandArguments::raw(false),
+            arguments: CommandArguments::named_raw(true, "title"),
             tui_only: false,
         };
         let mut generated = String::new();
         super::write_plugin_row(&mut generated, &command);
         assert_eq!(
             generated,
-            "| `/custom` | Custom | raw (optional) | <title> | all |\n"
+            "| `/custom` | Custom | raw (required) | <title> | all |\n"
         );
     }
 
@@ -404,7 +394,6 @@ mod tests {
             "name|value",
             "line 1\nline 2",
             &CommandArguments::raw(true),
-            None,
             TargetCapabilities::NONE,
         );
         assert_eq!(
