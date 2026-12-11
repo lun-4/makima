@@ -384,13 +384,18 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 ///
 /// Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 /// `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
-/// `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"` and
-/// `"StoreChanged"`. `"SessionReset"` and `"SessionFocusChanged"` carry
+/// `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
+/// `"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 /// `data.session_id`: the session left behind, and the one now focused, which
 /// also has `data.previous_session_id` except on initial startup.
 /// `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 /// directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
-/// and, for registrations, `data.key`. Plugins can fire their own events with
+/// and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
+/// every `init.lua` and bundled plugin has loaded (again after each config
+/// reload, which loads them again) and carries `data.plugins`, the names of
+/// the bundled plugins loaded. Init files run before bundled plugins, so a
+/// registration where the last one wins is overridden by the bundled plugin
+/// unless it is made in a `"PluginsLoaded"` callback. Plugins can fire their own events with
 /// `exec_autocmds`.
 ///
 /// @param event string|string[] Event name or list of names.
