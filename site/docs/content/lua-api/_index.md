@@ -8552,6 +8552,30 @@ Requires the `env` [plugin permission](#plugin-permissions).
 local editor = makima.uv.os_getenv("EDITOR") or "vi"
 ```
 
+---
+
+### `makima.uv.os_environ()` {#makima-uv-os_environ}
+
+```lua
+makima.uv.os_environ()
+```
+
+Every environment variable of the makima process, keyed by name. Like
+`vim.uv.os_environ`. Variables whose name or value is not valid UTF-8
+are left out.
+
+Requires the `env` [plugin permission](#plugin-permissions).
+
+**Returns:** (`table`) `{ NAME = "value" }` for each variable.
+
+**Example:**
+
+```lua
+for name, value in pairs(makima.uv.os_environ()) do
+  print(name .. "=" .. value)
+end
+```
+
 
 ## makima.yaml {#makima-yaml}
 
