@@ -247,16 +247,19 @@ fn completion_argument_metadata(
     argument_index: usize,
     argument_range: Option<&Range<usize>>,
 ) -> CompletionArgumentMetadata {
-    let CommandArguments::Positional(schema) = &command.spec().arguments else {
-        return (
-            None,
-            None,
-            Arc::from([]),
-            CompletionPolicy::Default,
-            None,
-            None,
-            CompletionNavigation::Stay,
-        );
+    let schema = match &command.spec().arguments {
+        CommandArguments::Positional(schema) => schema,
+        CommandArguments::Raw { name, .. } => {
+            return (
+                name.clone(),
+                None,
+                Arc::from([]),
+                CompletionPolicy::Default,
+                None,
+                None,
+                CompletionNavigation::Stay,
+            );
+        }
     };
     let descriptor = schema
         .get(argument_index)
@@ -1010,13 +1013,12 @@ fn providers_for(
     }
 
     let custom = context.argument_name.as_deref().and_then(|name| {
-        let descriptor_index = state
-            .command
-            .spec()
-            .arguments
-            .positional()?
-            .iter()
-            .position(|argument| argument.name.as_ref() == name)?;
+        let descriptor_index = match &state.command.spec().arguments {
+            CommandArguments::Positional(schema) => schema
+                .iter()
+                .position(|argument| argument.name.as_ref() == name)?,
+            CommandArguments::Raw { .. } => 0,
+        };
         state
             .argument_completions
             .get(descriptor_index)

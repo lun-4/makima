@@ -618,3 +618,44 @@ fn accepting_completion_is_terminal_and_fires_once() {
         [CompletionLifecycleEvent::Accept(item)] if item.insertion.as_ref() == "candidate"
     ));
 }
+
+#[test_case(Some("objective"), true ; "named")]
+#[test_case(None, false ; "unnamed")]
+fn raw_argument_takes_one_completion_provider_with_a_name(name: Option<&str>, accepted: bool) {
+    let registry = CommandRegistry::new();
+    let producer = registry.create_producer(ProducerPrecedence::Application);
+    let mut registration = registration_with(
+        "/goal",
+        &[],
+        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+        TargetCapabilities::NONE,
+    );
+    registration.spec.arguments = CommandArguments::Raw {
+        required: false,
+        name: name.map(Arc::from),
+    };
+    registration.argument_completions = vec![Some(Arc::new(StaticCompletion("pause")))];
+    let replaced = producer.replace(vec![registration]);
+    assert_eq!(replaced.is_ok(), accepted, "{replaced:?}");
+    if !accepted {
+        return;
+    }
+    let target = registry.bind_target(TargetCapabilities::NONE, Arc::new(Host));
+    let command = registry.resolve_for(&target, "/goal").unwrap();
+    let session = registry.open_completion(command, target.id()).unwrap();
+    let CompletionResult::Items(items) = futures_lite::future::block_on(session.complete(
+        Arc::from("pa"),
+        Arc::from("pa"),
+        0,
+        Arc::from("insert"),
+    )) else {
+        panic!("expected completion items");
+    };
+    assert_eq!(
+        items
+            .iter()
+            .map(|candidate| candidate.item().insertion.as_ref())
+            .collect::<Vec<_>>(),
+        ["pause"]
+    );
+}
