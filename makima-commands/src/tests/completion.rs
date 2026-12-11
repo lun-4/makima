@@ -659,3 +659,30 @@ fn raw_argument_takes_one_completion_provider_with_a_name(name: Option<&str>, ac
         ["pause"]
     );
 }
+
+#[test_case("a/x thinking=high hel{lo thi", None ; "brace_in_earlier_string")]
+#[test_case("a/x thinking=high note b/y{fast=true, thi", Some("thi") ; "brace_after_multi_token_argument")]
+#[test_case("a/x note b/y{thinking=high,", Some("") ; "empty_option_after_comma")]
+#[test_case("a/x note \"b/y{thi", None ; "quoted_brace")]
+fn model_brace_follows_argument_ownership(arguments: &str, option: Option<&str>) {
+    let schema = [
+        PositionalArgument::required("base", ArgumentKind::Model),
+        PositionalArgument::required("note", ArgumentKind::String),
+        PositionalArgument::optional("model", ArgumentKind::Model),
+    ];
+    let start = arguments
+        .rfind(char::is_whitespace)
+        .map_or(0, |index| index + 1);
+    let input = CompletionInput {
+        arguments: Arc::from(arguments),
+        argument: Arc::from(&arguments[start..]),
+        argument_index: 2,
+        argument_range: Some(start..arguments.len()),
+        mode: Arc::from("insert"),
+    };
+    let normalized = input.clone().normalized(&schema, arguments.len());
+    match option {
+        Some(option) => assert_eq!(normalized.argument.as_ref(), option),
+        None => assert_eq!(normalized, input),
+    }
+}

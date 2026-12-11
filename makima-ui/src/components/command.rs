@@ -695,13 +695,10 @@ impl CommandPalette {
         };
         let arguments = command_args(input);
         let arguments_start = input.len() - arguments.len();
-        let is_model = typed
-            && command
-                .spec()
-                .arguments
-                .positional()
-                .and_then(|schema| schema.get(index))
-                .is_some_and(|argument| argument.kind == ArgumentKind::Model);
+        let schema = typed
+            .then(|| command.spec().arguments.positional())
+            .flatten()
+            .unwrap_or_default();
         let completion_input = CompletionInput {
             arguments: Arc::from(arguments),
             argument: Arc::from(argument.as_str()),
@@ -709,7 +706,7 @@ impl CommandPalette {
             argument_range: Some(start - arguments_start..end - arguments_start),
             mode: Arc::from(mode),
         }
-        .normalized(is_model, cursor - arguments_start);
+        .normalized(schema, cursor - arguments_start);
         let Some(range) = completion_input.argument_range.as_ref() else {
             self.cancel_arguments();
             return abandoned;

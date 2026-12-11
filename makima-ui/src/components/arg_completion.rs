@@ -227,47 +227,19 @@ impl CommandCompletion for ModelArgSource {
                 .is_some_and(|name| argument.name.as_ref() == name)
         });
         let lists_models = own_argument.is_some_and(|argument| argument.variadic);
-        let preceding_values: Vec<&ArgumentValue> = own_argument
+        let current_query: Option<&ModelQuery> = own_argument
             .into_iter()
             .flat_map(|argument| argument.values.iter())
-            .collect();
-        let preceding: Vec<&str> = preceding_values
-            .iter()
-            .filter_map(|value| match value {
-                ArgumentValue::String(value) => Some(value.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let current_query: Option<&ModelQuery> =
-            preceding_values.iter().rev().find_map(|value| match value {
+            .rev()
+            .find_map(|value| match value {
                 ArgumentValue::Model(query) => Some(query),
                 _ => None,
             });
         let range = context.argument_range.as_ref();
-        let open_brace = range.and_then(|range| {
-            let token_start = makima_commands::lex_tolerant(&context.arguments[..range.start])
-                .ok()
-                .and_then(|tokens| {
-                    tokens
-                        .get(context.argument_index)
-                        .map(|token| token.range.start)
-                })
-                .unwrap_or(range.start);
-            context.arguments[token_start..range.start]
-                .rfind('{')
-                .map(|open| token_start + open)
-                .filter(|open| !context.arguments[*open..range.start].contains('}'))
-        });
-        let named_text = match open_brace {
-            Some(open) => {
-                let head = &context.arguments[..open];
-                head.rsplit(char::is_whitespace)
-                    .next()
-                    .map(|token| token.trim_matches('"'))
-            }
-            None => preceding.iter().copied().find(|value| !value.contains('=')),
-        }
-        .filter(|argument| !argument.is_empty());
+        let open_brace = context.model_brace;
+        let named_text = open_brace
+            .and_then(|open| context.arguments[..open].rsplit(char::is_whitespace).next())
+            .filter(|argument| !argument.is_empty());
         let named_model = named_text
             .map(|query| ModelName::Query {
                 query: Arc::from(query),
@@ -302,11 +274,7 @@ impl CommandCompletion for ModelArgSource {
             .filter(|option| {
                 let prefix = format!("{}=", option.key());
                 let duplicate = embedded_options.map_or_else(
-                    || {
-                        preceding.iter().any(|value| value.starts_with(&prefix))
-                            || current_query
-                                .is_some_and(|query| option.get(&query.settings).is_some())
-                    },
+                    || current_query.is_some_and(|query| option.get(&query.settings).is_some()),
                     |(start, end)| {
                         context.arguments[start..end]
                             .split(',')

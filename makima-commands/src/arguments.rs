@@ -633,6 +633,32 @@ pub fn argument_for_token<'a>(
     index.map(|index| (index, &schema[index]))
 }
 
+/// The open `{` of the model selection being written at `position`: the brace
+/// must sit in a token of a model argument, outside quotes, and not be closed
+/// before `position`.
+pub fn open_model_brace(
+    schema: &[PositionalArgument],
+    arguments: &str,
+    position: usize,
+) -> Option<usize> {
+    let prefix = arguments.get(..position)?;
+    let tokens = lex_tolerant(prefix).ok()?;
+    let (index, tokens) = group_tokens(schema, prefix, &tokens).pop()?;
+    if schema[index?].kind != ArgumentKind::Model {
+        return None;
+    }
+    let token = tokens
+        .iter()
+        .rev()
+        .find(|token| prefix[token.range.clone()].contains(['{', '}']))?;
+    let raw = &prefix[token.range.clone()];
+    if raw.starts_with(['\'', '"', '\\']) {
+        return None;
+    }
+    let open = raw.rfind('{')?;
+    (!raw[open..].contains('}')).then_some(token.range.start + open)
+}
+
 /// Groups tokens by the schema argument that owns them; `None` collects the
 /// tokens past the schema.
 fn group_tokens<'t>(
