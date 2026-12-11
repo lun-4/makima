@@ -213,7 +213,9 @@ makima.api.register_command({
           return items
         end
         for _, verb in ipairs(VERBS) do
-          items[#items + 1] = { label = verb.name, insertion = verb.name, description = verb.description }
+          if verb.name:sub(1, #ctx.arg) == ctx.arg then
+            items[#items + 1] = { label = verb.name, insertion = verb.name, description = verb.description }
+          end
         end
         return items
       end,

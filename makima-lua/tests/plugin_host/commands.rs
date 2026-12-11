@@ -1660,7 +1660,9 @@ fn install_command_root(host: &PluginHost, runner: CommandRunner) -> AgentManage
     manager
 }
 
-#[test_case::test_case("pa", 0, &["clear", "pause", "resume"] ; "first_word")]
+#[test_case::test_case("", 0, &["clear", "pause", "resume"] ; "nothing_typed")]
+#[test_case::test_case("pa", 0, &["pause"] ; "verb_prefix")]
+#[test_case::test_case("use", 0, &[] ; "objective_resembling_a_verb")]
 #[test_case::test_case("ship it", 1, &[] ; "objective_text")]
 fn goal_completes_verbs_only_for_the_first_word(arguments: &str, index: usize, expected: &[&str]) {
     let mut plugins = std::collections::HashMap::new();
