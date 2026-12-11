@@ -323,7 +323,7 @@ lua_table! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{bounded, poll_until};
+    use crate::test_support::bounded;
 
     const TEST_PLUGIN: &str = "test-plugin";
 
@@ -451,6 +451,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dropping_the_handle_kills_the_process() {
+        use crate::test_support::poll_until;
         use rustix::process::{Pid, test_kill_process_group};
         let lua = lua();
         let pid: u32 = run(
