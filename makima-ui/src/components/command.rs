@@ -453,6 +453,22 @@ impl CommandPalette {
         Some((kind, (start, end), input[start..query_end].to_owned()))
     }
 
+    /// The hint for the arguments `input` has not reached, to show after the
+    /// cursor; it starts with a space when the input does not end with one.
+    pub(crate) fn argument_ghost(&self, input: &str) -> Option<String> {
+        let SlashClass::Command(command_input) = classify_input(input) else {
+            return None;
+        };
+        let name = command_input.split_whitespace().next()?;
+        let command = self.registry.resolve_for(&self.target, name).ok()?;
+        let hint = command.spec().arguments.pending_hint(command_args(input))?;
+        Some(if input.ends_with(char::is_whitespace) {
+            hint.to_string()
+        } else {
+            format!(" {hint}")
+        })
+    }
+
     fn argument_command(&self, input: &str) -> Option<(ResolvedCommand, bool)> {
         let SlashClass::Command(input) = classify_input(input) else {
             return None;
@@ -2031,6 +2047,26 @@ mod tests {
             behavior: Arc::new(Noop),
             argument_completions: Vec::new(),
         }
+    }
+
+    #[test_case("/deploy", Some(" <target> [model] [thinking=value] [fast=true|false]") ; "name_only")]
+    #[test_case("/deploy prod ", Some("[model] [thinking=value] [fast=true|false]") ; "after_first")]
+    #[test_case("/deploy prod a/x thinking=high", Some(" [fast=true|false]") ; "inside_model_options")]
+    #[test_case("/deploy prod a/x thinking=high fast=true ", None ; "complete")]
+    #[test_case("/unknown ", None ; "unknown_command")]
+    fn argument_ghost_shows_what_is_left(input: &str, expected: Option<&str>) {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        let mut deploy = registration("/deploy", "Deploy");
+        deploy.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("target", ArgumentKind::String),
+            PositionalArgument::optional("model", ArgumentKind::Model),
+        ]));
+        deploy.argument_completions = vec![None, None];
+        producer.replace(vec![deploy]).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let palette = CommandPalette::new(registry, target);
+        assert_eq!(palette.argument_ghost(input).as_deref(), expected);
     }
 
     type GatedPalette = (

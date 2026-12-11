@@ -179,3 +179,43 @@ fn typed_usage_hint_fallback_preserves_explicit_hints() {
         Some("[path]")
     );
 }
+
+fn review_arguments() -> CommandArguments {
+    CommandArguments::Positional(Arc::from([
+        PositionalArgument::required("source", ArgumentKind::File),
+        PositionalArgument::optional("model", ArgumentKind::Model),
+        PositionalArgument::optional("notes", ArgumentKind::String),
+    ]))
+}
+
+#[test_case("", Some("<source> [model] [thinking=value] [fast=true|false] [notes]") ; "nothing_typed")]
+#[test_case("src", Some("[model] [thinking=value] [fast=true|false] [notes]") ; "first_in_progress")]
+#[test_case("src ", Some("[model] [thinking=value] [fast=true|false] [notes]") ; "first_done")]
+#[test_case("src a/x ", Some("[thinking=value] [fast=true|false] [notes]") ; "model_lacks_options")]
+#[test_case("src a/x thinking=high ", Some("[fast=true|false] [notes]") ; "model_has_thinking")]
+#[test_case("src a/x{fast=true} ", Some("[thinking=value] [notes]") ; "brace_option")]
+#[test_case("src a/x done", None ; "all_begun")]
+#[test_case("src a/x done extra", None ; "past_the_schema")]
+fn pending_hint_covers_what_is_left(input: &str, expected: Option<&str>) {
+    assert_eq!(review_arguments().pending_hint(input).as_deref(), expected);
+}
+
+#[test_case("", Some("[objective]") ; "empty")]
+#[test_case("ship it", None ; "typed")]
+fn raw_pending_hint_disappears_once_typed(input: &str, expected: Option<&str>) {
+    assert_eq!(
+        CommandArguments::named_raw(false, "objective")
+            .pending_hint(input)
+            .as_deref(),
+        expected
+    );
+}
+
+#[test]
+fn variadic_pending_hint_stops_once_begun() {
+    let mut paths = PositionalArgument::optional("paths", ArgumentKind::File);
+    paths.variadic = true;
+    let arguments = CommandArguments::Positional(Arc::from([paths]));
+    assert_eq!(arguments.pending_hint("").as_deref(), Some("[paths]..."));
+    assert_eq!(arguments.pending_hint("a ").as_deref(), None);
+}

@@ -253,19 +253,44 @@ impl CommandArguments {
         let mut hint = String::new();
         match self {
             Self::Raw { required, name } => push_usage(&mut hint, name.as_deref()?, !required),
-            Self::Positional(arguments) => {
-                for argument in arguments.iter() {
-                    if !hint.is_empty() {
-                        hint.push(' ');
-                    }
-                    push_usage(&mut hint, &argument.name, argument.optional);
-                    if argument.variadic {
-                        hint.push_str("...");
-                    } else if argument.kind == ArgumentKind::Model {
-                        push_model_options(&mut hint);
-                    }
+            Self::Positional(arguments) => push_arguments(&mut hint, arguments),
+        }
+        (!hint.is_empty()).then(|| Arc::from(hint))
+    }
+
+    /// The usage hint for what `input` has not reached yet: the arguments
+    /// after the last one begun, preceded by the options a model argument
+    /// still lacks.
+    pub fn pending_hint(&self, input: &str) -> Option<Arc<str>> {
+        let schema = match self {
+            Self::Raw { .. } => return self.usage_hint().filter(|_| input.trim().is_empty()),
+            Self::Positional(schema) => schema,
+        };
+        let tokens = lex_tolerant(input).ok()?;
+        let groups = group_tokens(schema, input, &tokens);
+        let last = match groups.last() {
+            Some((Some(index), tokens)) => Some((*index, *tokens)),
+            Some((None, _)) => return None,
+            None => None,
+        };
+        let mut hint = String::new();
+        if let Some((index, tokens)) = last
+            && schema[index].kind == ArgumentKind::Model
+            && !schema[index].variadic
+        {
+            for option in ModelOption::ALL {
+                let assignment = format!("{}=", option.key());
+                if !tokens
+                    .iter()
+                    .any(|token| input[token.range.clone()].contains(&assignment))
+                {
+                    push_model_option(&mut hint, option);
                 }
             }
+        }
+        let next = last.map_or(0, |(index, _)| index + 1);
+        if last.is_none_or(|(index, _)| !schema[index].variadic) {
+            push_arguments(&mut hint, &schema[next..]);
         }
         (!hint.is_empty()).then(|| Arc::from(hint))
     }
@@ -278,15 +303,33 @@ fn push_usage(hint: &mut String, name: &str, optional: bool) {
     hint.push(close);
 }
 
-fn push_model_options(hint: &mut String) {
-    for option in ModelOption::ALL {
-        let value = if option.accepts_free_input() {
-            MODEL_OPTION_FREE_VALUE.to_owned()
-        } else {
-            option.presets().join("|")
-        };
+fn push_arguments(hint: &mut String, arguments: &[PositionalArgument]) {
+    for argument in arguments {
+        push_separator(hint);
+        push_usage(hint, &argument.name, argument.optional);
+        if argument.variadic {
+            hint.push_str("...");
+        } else if argument.kind == ArgumentKind::Model {
+            ModelOption::ALL
+                .into_iter()
+                .for_each(|option| push_model_option(hint, option));
+        }
+    }
+}
+
+fn push_model_option(hint: &mut String, option: ModelOption) {
+    let value = if option.accepts_free_input() {
+        MODEL_OPTION_FREE_VALUE.to_owned()
+    } else {
+        option.presets().join("|")
+    };
+    push_separator(hint);
+    push_usage(hint, &format!("{}={value}", option.key()), true);
+}
+
+fn push_separator(hint: &mut String) {
+    if !hint.is_empty() {
         hint.push(' ');
-        push_usage(hint, &format!("{}={value}", option.key()), true);
     }
 }
 

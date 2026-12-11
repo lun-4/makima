@@ -468,6 +468,7 @@ impl InputBox {
         focused: bool,
         top_right_hint: Option<Line<'_>>,
         cwd: &str,
+        ghost: Option<&str>,
     ) {
         self.last_focused = focused;
         if self.last_width != area.width {
@@ -553,6 +554,7 @@ impl InputBox {
                     self.buffer.selection_on_line(y, chars.len()),
                     styled.as_deref(),
                     y == 0,
+                    ghost.filter(|_| self.buffer.line_count() == 1),
                 ));
             }
             styled_lines
@@ -705,6 +707,7 @@ fn effective_width(content_width: usize) -> usize {
 
 /// Draws the rows of one line that are on screen. {cursor} is the caret's char
 /// when this is the cursor line, and {selected} the chars the selection covers.
+#[allow(clippy::too_many_arguments)]
 fn wrap_line(
     chars: &[char],
     rows: &[Row],
@@ -713,6 +716,7 @@ fn wrap_line(
     selected: Option<Range<usize>>,
     shell_spans: Option<&[Span<'static>]>,
     is_first_line: bool,
+    ghost: Option<&str>,
 ) -> Vec<Line<'static>> {
     let selection_style = theme::current().item_selected;
     let selected = selected.as_ref();
@@ -740,15 +744,20 @@ fn wrap_line(
                 chunk_spans = paint_selection(chunk_spans, from..to, selection_style);
             }
 
-            if let Some(cursor_x) = cursor
-                && cursor_x >= start
-                && (cursor_x < end
-                    || (cursor_x == end && end == chars.len() && row.index + 1 == row_count))
-            {
-                let local_cursor = cursor_x.saturating_sub(start);
-                spans.extend(overlay_cursor(chunk_spans, local_cursor));
-            } else {
-                spans.extend(chunk_spans);
+            let cursor_at_end =
+                |cursor_x| cursor_x == end && end == chars.len() && row.index + 1 == row_count;
+            match (cursor, ghost) {
+                (Some(cursor_x), Some(ghost)) if cursor_at_end(cursor_x) => {
+                    spans.extend(chunk_spans);
+                    spans.extend(ghost_spans(ghost));
+                }
+                (Some(cursor_x), _)
+                    if cursor_x >= start && (cursor_x < end || cursor_at_end(cursor_x)) =>
+                {
+                    let local_cursor = cursor_x.saturating_sub(start);
+                    spans.extend(overlay_cursor(chunk_spans, local_cursor));
+                }
+                _ => spans.extend(chunk_spans),
             }
 
             Line::from(spans)
@@ -959,6 +968,17 @@ fn slice_styled_spans(
         pos = span_end;
     }
     result
+}
+
+/// Hint text after the cursor, which sits on its first character.
+fn ghost_spans(ghost: &str) -> [Span<'static>; 2] {
+    let placeholder = theme::current().input_placeholder;
+    let split = ghost.chars().next().map_or(0, char::len_utf8);
+    let (first, rest) = ghost.split_at(split);
+    [
+        Span::styled(first.to_owned(), placeholder.patch(theme::cursor_style())),
+        Span::styled(rest.to_owned(), placeholder),
+    ]
 }
 
 fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span<'static>> {
@@ -1245,7 +1265,7 @@ abcdef"
         assert_eq!(input.height(5), 4);
         let chars: Vec<char> = "a界界".chars().collect();
         let rows: Vec<Row> = input.layout(5).rows_from(&input.buffer, 0).collect();
-        let lines = wrap_line(&chars, &rows, 2, Some(2), None, None, true);
+        let lines = wrap_line(&chars, &rows, 2, Some(2), None, None, true, None);
         let caret_spans: usize = lines
             .iter()
             .flat_map(|line| &line.spans)
@@ -1503,6 +1523,7 @@ abcdef"
                     true,
                     None,
                     "",
+                    None,
                 );
             })
             .unwrap();
@@ -1746,6 +1767,35 @@ abcdef"
         input.buffer.add_line();
         type_text(&mut input, "line2");
         assert_eq!(input.copy_text(), "❯ line1\n  line2");
+    }
+
+    #[test_case(false, "/cd [path]" ; "cursor_at_end")]
+    #[test_case(true, "/cd" ; "cursor_inside")]
+    fn ghost_follows_the_cursor_at_end(move_left: bool, expected: &str) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.set_input("/cd".into());
+        input.buffer.move_end();
+        if move_left {
+            input.buffer.move_left();
+        }
+        let backend = ratatui::backend::TestBackend::new(40, 4);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                input.view(
+                    frame,
+                    Rect::new(0, 0, 40, 4),
+                    Placeholder::Blank,
+                    Style::new(),
+                    true,
+                    None,
+                    "",
+                    Some(" [path]"),
+                );
+            })
+            .unwrap();
+        let row = rendered_row(&terminal, 1);
+        assert_eq!(row.trim_start_matches(CHEVRON).trim(), expected);
     }
 
     #[test]

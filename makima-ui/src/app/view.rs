@@ -347,6 +347,9 @@ impl App {
                     })
                     .or_else(|| self.lua_hint_line());
             let cwd = self.focused_cwd().to_string_lossy().into_owned();
+            let ghost = self
+                .command_palette
+                .argument_ghost(&self.input_box.buffer.value());
             self.input_box.view(
                 frame,
                 layout.input_area,
@@ -355,6 +358,7 @@ impl App {
                 !self.any_overlay_open(),
                 panel_hint,
                 &cwd,
+                ghost.as_deref(),
             );
             if let Some(hit) = self.input_box.scrollbar_hit() {
                 self.hits
