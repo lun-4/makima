@@ -44,6 +44,7 @@ pub(crate) struct ToolCallReply {
     pub result: ToolCallResult,
     pub snapshot: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
+    pub agent: Option<String>,
     pub live_buf: Option<Arc<SharedBuf>>,
     pub format: LuaOutputFormat,
     pub annotation: Option<String>,
@@ -118,6 +119,7 @@ impl ToolCallReply {
             result,
             snapshot,
             header: header.map(|h| h.buf.take()),
+            agent: fields.agent,
             live_buf,
             format: LuaOutputFormat::from_name(fields.format.as_deref()),
             annotation: fields.annotation,
@@ -188,6 +190,7 @@ impl ToolCallReply {
             result,
             snapshot: None,
             header: None,
+            agent: None,
             live_buf: None,
             format: LuaOutputFormat::default(),
             annotation: None,
@@ -243,6 +246,7 @@ struct ReplyFields {
     diff_after: Option<String>,
     image: Option<ToolImage>,
     state: Option<LuaJson>,
+    agent: Option<String>,
 }
 
 impl FromLua for ToolReply {

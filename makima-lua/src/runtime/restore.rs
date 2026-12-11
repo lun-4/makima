@@ -25,6 +25,7 @@ const RESTORE_SPAWN_ROUNDS: usize = 8;
 const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
 const BODY_KEY: &str = "body";
 const HEADER_KEY: &str = "header";
+const AGENT_KEY: &str = "agent";
 const RESTORE_REPLY_TYPE: &str = "restore reply";
 
 pub struct RestoreItem {
@@ -54,9 +55,10 @@ pub(crate) struct ClickFallback {
 pub(crate) struct RestoreReply {
     pub body: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
+    pub agent: Option<String>,
 }
 
-/// A restore fn returns its body buf, or `{ body = buf, header = buf }`.
+/// A restore fn returns its body buf, or `{ body = buf, header = buf, agent = id }`.
 impl FromLua for RestoreReply {
     fn from_lua(value: LuaValue, _: &Lua) -> mlua::Result<Self> {
         let snapshot = |value: LuaValue| {
@@ -70,11 +72,13 @@ impl FromLua for RestoreReply {
                 Ok(Self {
                     body: Some(handle.buf.take()),
                     header: None,
+                    agent: None,
                 })
             }
             LuaValue::Table(reply) => Ok(Self {
                 body: reply.get(BODY_KEY).ok().and_then(snapshot),
                 header: reply.get(HEADER_KEY).ok().and_then(snapshot),
+                agent: reply.get(AGENT_KEY)?,
             }),
             other => Err(table_expected(&other, RESTORE_REPLY_TYPE)),
         }
@@ -128,6 +132,7 @@ impl RestoreReply {
                     id: tool_use_id.to_owned(),
                     snapshot,
                     theme_gen,
+                    agent: self.agent,
                 },
             );
         }

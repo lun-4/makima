@@ -1,5 +1,7 @@
 use super::*;
 use crate::BUNDLE;
+use makima_agent::SnapshotLine;
+use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
 use test_case::test_case;
 
 #[test]
@@ -57,7 +59,7 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     render_app(&mut app, 100, 40);
     let area = app.msg_area();
     let row = (area.y..area.bottom())
-        .find(|&row| app.chats[0].post_agent_at(row, area).is_some())
+        .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
         .expect("linked post is visible");
     let column = area.x;
     app.update(mouse_event(
@@ -88,6 +90,80 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
             Some(SelectionState::PendingCopy { .. })
         ));
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HeaderClick {
+    Header,
+    MissingTarget,
+    Body,
+}
+
+#[test_case(HeaderClick::Header, false ; "live_header_opens_chat")]
+#[test_case(HeaderClick::Header, true ; "restored_header_opens_chat")]
+#[test_case(HeaderClick::MissingTarget, false ; "missing_target_flashes")]
+#[test_case(HeaderClick::Body, false ; "body_click_keeps_chat")]
+fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
+    const TOOL_ID: &str = "linked_tool";
+    const HEADER_TEXT: &str = "reviewer";
+    const BODY_LINES: [&str; 2] = ["first body line", "second body line"];
+    let mut app = streaming_app();
+    let info = subagent_info(TASK_ID, HEADER_TEXT);
+    app.resolve_or_create_chat(&info);
+    let target = match click {
+        HeaderClick::MissingTarget => AgentId::generate(),
+        HeaderClick::Header | HeaderClick::Body => info.agent_id,
+    };
+    app.update(agent_msg(tool_start(TOOL_ID, TASK_SPAWN_TOOL_NAME)));
+    let body = BufferSnapshot::from_arc(Arc::new(
+        BODY_LINES
+            .iter()
+            .map(|line| SnapshotLine::plain((*line).into()))
+            .collect(),
+    ));
+    for event in [
+        AgentEvent::ToolSnapshot {
+            id: TOOL_ID.into(),
+            snapshot: body,
+            theme_gen: None,
+        },
+        AgentEvent::ToolHeaderSnapshot {
+            id: TOOL_ID.into(),
+            snapshot: BufferSnapshot::plain_text(HEADER_TEXT.into()),
+            theme_gen: None,
+            agent: Some(target.to_string()),
+        },
+    ] {
+        app.update(if restored {
+            agent_msg_with_run_id(event, RESTORE_PRESENTATION)
+        } else {
+            agent_msg(event)
+        });
+    }
+    render_app(&mut app, 100, 40);
+    let area = app.msg_area();
+    let header_row = (area.y..area.bottom())
+        .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
+        .expect("linked tool header is visible");
+    assert_eq!(app.chats[0].agent_link_at(header_row, area), Some(target));
+    let row = match click {
+        HeaderClick::Body => header_row + 1,
+        HeaderClick::Header | HeaderClick::MissingTarget => header_row,
+    };
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, area.x, row));
+    }
+    assert_eq!(
+        app.active_chat,
+        usize::from(matches!(click, HeaderClick::Header))
+    );
+    assert_eq!(
+        app.status_bar.flash_text() == Some(FLASH_NO_AGENT_CHAT),
+        matches!(click, HeaderClick::MissingTarget)
+    );
 }
 
 #[test]
