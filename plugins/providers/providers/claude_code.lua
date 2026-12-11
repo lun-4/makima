@@ -40,20 +40,27 @@ local ISOLATION_ENV = {
   MAX_MCP_OUTPUT_TOKENS = "200000",
   CLAUDE_CODE_ENTRYPOINT = "sdk-py",
 }
--- Inherited `CLAUDE*` variables are dropped, since a Claude Code session sets
--- them for its children and they would point this process at its parent's
--- session, plugins and sockets, except these, which pick the login or backend.
-local KEPT_CLAUDE_ENV = {
-  CLAUDE_CONFIG_DIR = true,
-  CLAUDE_CODE_OAUTH_TOKEN = true,
-  CLAUDE_CODE_USE_BEDROCK = true,
-  CLAUDE_CODE_USE_VERTEX = true,
-  CLAUDE_CODE_USE_FOUNDRY = true,
-  CLAUDE_CODE_SKIP_BEDROCK_AUTH = true,
-  CLAUDE_CODE_SKIP_VERTEX_AUTH = true,
+local DROPPED_ENV = {
+  -- A Claude Code session sets these for the processes it starts. Inherited,
+  -- they would point this process at its parent's session, plugins and sockets.
+  CLAUDECODE = true,
+  CLAUDE_PID = true,
+  CLAUDE_EFFORT = true,
+  CLAUDE_AGENT_SDK_VERSION = true,
+  CLAUDE_CODE_ENTRYPOINT = true,
+  CLAUDE_CODE_EXECPATH = true,
+  CLAUDE_CODE_PLUGIN_DIRS = true,
+  CLAUDE_CODE_SSE_PORT = true,
+  CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS = true,
+  CLAUDE_CODE_SUPPRESS_SESSION_ATTRIBUTION = true,
+  -- Makima's anthropic provider reads these. Claude Code would bill them
+  -- instead of the user's Claude login.
+  ANTHROPIC_API_KEY = true,
+  ANTHROPIC_AUTH_TOKEN = true,
+  -- Would cut off Makima tools that wait on the user, such as a permission prompt.
+  MCP_TOOL_TIMEOUT = true,
 }
--- Would cut off Makima tools that wait on the user, such as a permission prompt.
-local DROPPED_ENV = { MCP_TOOL_TIMEOUT = true }
+local DROPPED_ENV_PREFIXES = { "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_MESSAGING_" }
 
 -- Replaced in tests by a scripted process.
 M.spawn = function(argv, opts)
@@ -93,13 +100,24 @@ function M.original_name(claude_name, tools)
   return nil
 end
 
--- The child's environment: {environ} without Claude Code's session variables,
--- plus the isolation settings.
+local function dropped(name)
+  if DROPPED_ENV[name] then
+    return true
+  end
+  for _, prefix in ipairs(DROPPED_ENV_PREFIXES) do
+    if name:sub(1, #prefix) == prefix then
+      return true
+    end
+  end
+  return false
+end
+
+-- The child's environment: {environ} without a parent Claude Code session's
+-- variables and API keys, plus the isolation settings.
 function M.env(environ)
   local env = {}
   for name, value in pairs(environ) do
-    local claude = name:sub(1, #"CLAUDE") == "CLAUDE"
-    if not DROPPED_ENV[name] and (not claude or KEPT_CLAUDE_ENV[name]) then
+    if not dropped(name) then
       env[name] = value
     end
   end

@@ -389,7 +389,7 @@ Talks to the server at the `base_url` saved by `makima auth login llama-cpp`, el
 | medium | **sonnet** (default) |  | 200K ctx |
 | strong | **opus** (default) |  | 200K ctx |
 
-Uses your Claude Code login: Makima runs your installed `claude` (2.1.345 or later) with its own tools, settings, hooks, MCP servers and CLAUDE.md files turned off, and offers Claude Makima's tools instead, so Makima's permissions apply to every call. `command` in the `[claude-agent]` section of `providers.toml` names a different `claude` executable. Claude Code retries failed requests itself, so Makima does not. With a Claude subscription login, the usage view shows your plan's 5-hour and weekly limits; an API key login has none.
+Uses your Claude Code login: Makima runs your installed `claude` (2.1.345 or later) with its own tools, settings, hooks, MCP servers and CLAUDE.md files turned off, and offers Claude Makima's tools instead, so Makima's permissions apply to every call. `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are not passed on, so Claude Code bills your login rather than a key you set for the `anthropic` provider. `command` in the `[claude-agent]` section of `providers.toml` names a different `claude` executable. Claude Code retries failed requests itself, so Makima does not. With a Claude subscription login, the usage view shows your plan's 5-hour and weekly limits; a Claude Console login has none.
 
 ### Opencode Zen
 

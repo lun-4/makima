@@ -370,20 +370,32 @@ t.case("short_names_keep_simple_names_and_hash_the_rest", function()
   )
 end)
 
-t.case("the_child_environment_drops_a_parent_claude_session", function()
+t.case("the_child_environment_drops_a_parent_claude_session_and_api_keys", function()
   local env = claude_code.env({
     PATH = "/bin",
     ANTHROPIC_BASE_URL = "https://proxy",
+    ANTHROPIC_API_KEY = "sk-ant",
+    ANTHROPIC_AUTH_TOKEN = "token",
     CLAUDECODE = "1",
     CLAUDE_CODE_PLUGIN_DIRS = "/plugins",
+    CLAUDE_CODE_SESSION_ID = "parent",
+    CLAUDE_CODE_CHILD_SESSION = "1",
     CLAUDE_CONFIG_DIR = "/config",
+    CLAUDE_CODE_CLIENT_CERT = "/cert.pem",
+    CLAUDE_CODE_SKIP_FOUNDRY_AUTH = "1",
     MCP_TOOL_TIMEOUT = "5",
   })
   t.eq(env.PATH, "/bin")
   t.eq(env.ANTHROPIC_BASE_URL, "https://proxy")
   t.eq(env.CLAUDE_CONFIG_DIR, "/config")
+  t.eq(env.CLAUDE_CODE_CLIENT_CERT, "/cert.pem")
+  t.eq(env.CLAUDE_CODE_SKIP_FOUNDRY_AUTH, "1")
+  t.eq(env.ANTHROPIC_API_KEY, nil)
+  t.eq(env.ANTHROPIC_AUTH_TOKEN, nil)
   t.eq(env.CLAUDECODE, nil)
   t.eq(env.CLAUDE_CODE_PLUGIN_DIRS, nil)
+  t.eq(env.CLAUDE_CODE_SESSION_ID, nil)
+  t.eq(env.CLAUDE_CODE_CHILD_SESSION, nil)
   t.eq(env.MCP_TOOL_TIMEOUT, nil)
   t.eq(env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1")
 end)
