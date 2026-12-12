@@ -6,8 +6,8 @@ use super::commands::{
 use super::modules::{BundledModules, CodegenQueue, ModuleLoader, install_compiler, queue_codegen};
 use super::request::{Request, RequestLanes, RequestTx};
 use super::task::{
-    LiveTasks, TaskCell, TaskScope, WarmTools, permission_scopes_session, run_callback,
-    run_detached, validate_plugin_effect, with_jobs,
+    LiveTasks, PermissionScopesContext, TaskCell, TaskScope, WarmTools, run_callback, run_detached,
+    validate_plugin_effect, with_jobs,
 };
 use super::tool_call::{plugin_fn, run_describe};
 use super::watchdog::Watchdog;
@@ -36,6 +36,7 @@ use crate::api::util::command::{
     RetiredCommandHandlerMap, StatusContentWriter, UiAction,
 };
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::from_lua;
 use crate::api::util::picker::PickerCallbacks;
 use crate::api::util::setup::ConfigStore;
 use crate::api::{completion, create_makima_global};
@@ -264,6 +265,7 @@ impl LuaRuntime {
         lua.set_app_data(hint_writer);
         lua.set_app_data(StatusContentStore::new());
         lua.set_app_data(ClickRegions::default());
+        lua.set_app_data(crate::api::ui::label::LabelPolicies::default());
         lua.set_app_data(status_content_writer);
         lua.set_app_data(Arc::clone(&registry));
         lua.set_app_data(Arc::clone(&modes));
@@ -1001,19 +1003,7 @@ impl LuaRuntime {
             // No callback to ask: fail closed to a prompt.
             None => return Some(PermissionScopes::force_prompt(input.to_string())),
         };
-        let context = match self.lua.create_table() {
-            Ok(context) => context,
-            Err(error) => {
-                tracing::warn!(plugin, tool, %error, "failed to build permission_scopes context");
-                return Some(PermissionScopes::force_prompt(input.to_string()));
-            }
-        };
-        if let Some(session_id) = session_id
-            && let Err(error) = permission_scopes_session(&self.lua, &context, &session_id)
-        {
-            tracing::warn!(plugin, tool, %error, "failed to build permission_scopes context");
-            return Some(PermissionScopes::force_prompt(input.to_string()));
-        }
+        let context = PermissionScopesContext::new(session_id.as_ref());
         let result: LuaValue =
             match run_callback(&self.lua, func.call_async((lua_input, context))).await {
                 Ok(v) => v,
@@ -1022,33 +1012,24 @@ impl LuaRuntime {
                     return Some(PermissionScopes::force_prompt(input.to_string()));
                 }
             };
-        let table = match result {
-            LuaValue::Table(t) => t,
+        if !result.is_table() {
             // Returning nil means "nothing to enforce": skip the gate
             // entirely (bash auto mode, blank command).
-            _ => return None,
-        };
-        let scopes_table: mlua::Table = table.get("scopes").ok()?;
-        let mut scopes = Vec::new();
-        for (_, s) in scopes_table.pairs::<usize, String>().flatten() {
-            scopes.push(s);
+            return None;
         }
-        let deny_scopes = match table.get::<Option<Vec<String>>>("deny_scopes") {
-            Ok(scopes) => scopes.unwrap_or_default(),
+        let scopes = match from_lua::<PermissionScopes>(result) {
+            Ok(scopes) => scopes,
             Err(error) => {
-                tracing::warn!(plugin, tool, %error, "invalid deny scopes");
+                tracing::warn!(plugin, tool, %error, "invalid permission scopes");
                 return Some(PermissionScopes::force_prompt(input.to_string()));
             }
         };
-        if scopes.is_empty() && deny_scopes.is_empty() {
+        if scopes.scopes.is_empty() && scopes.deny_scopes.is_empty() {
             return None;
         }
-        let force_prompt: bool = table.get("force_prompt").unwrap_or(false);
         Some(PermissionScopes {
-            scopes,
-            deny_scopes,
-            force_prompt,
             ignore_command_head_case: crate::api::env::uses_native_windows_shell(&self.lua, tool),
+            ..scopes
         })
     }
 

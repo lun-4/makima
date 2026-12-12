@@ -8,9 +8,11 @@ use std::sync::Arc;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
-use mlua::{AnyUserData, Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{AnyUserData, Lua, Result as LuaResult, Value as LuaValue};
+use serde::Serialize;
 
 use super::util::convert::bytes_arg;
+use super::util::lua_serde::into_lua_serde;
 use super::util::pair::{Pair, try_pair};
 
 /// Decode-bomb guard: a tiny file can declare huge dimensions and balloon
@@ -153,15 +155,27 @@ lua_class! {
 /// if err then error(err) end
 /// print(info.format, info.width, info.height)
 #[lua_fn]
-fn probe(lua: &Lua, data: LuaValue) -> LuaResult<Pair<Table>> {
+fn probe(_lua: &Lua, data: LuaValue) -> LuaResult<Pair<ImageInfo>> {
     let bytes = bytes_arg(&data, "image.probe")?;
     let (format, width, height) = try_pair!(probe_bytes(&bytes));
-    let info = lua.create_table()?;
-    info.set("format", format_name(format))?;
-    info.set("width", width)?;
-    info.set("height", height)?;
-    Ok((Some(info), None))
+    Ok((
+        Some(ImageInfo {
+            format: format_name(format),
+            width,
+            height,
+        }),
+        None,
+    ))
 }
+
+#[derive(Serialize)]
+struct ImageInfo {
+    format: &'static str,
+    width: u32,
+    height: u32,
+}
+
+into_lua_serde!(ImageInfo);
 
 /// Decode raw image bytes into an Image handle you can resize and re-encode.
 /// Images larger than 50 megapixels are rejected to prevent memory bombs.

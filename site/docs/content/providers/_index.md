@@ -113,6 +113,7 @@ You need `AWS_REGION` and one of these for auth:
 | medium | o4-mini | $1.10 / $4.40 | 200K ctx / 100K out |
 | medium | gpt-5.1-codex-mini | $0.25 / $2.00 | 400K ctx / 128K out |
 | strong | **gpt-6.2-sol** (default) | $2.00 / $10.00 | 1050K ctx / 128K out |
+| strong | gpt-6.3-astra | $8.00 / $40.00 | 1050K ctx / 128K out |
 | strong | gpt-6.2-astra | $8.00 / $40.00 | 1050K ctx / 128K out |
 | strong | gpt-5.6-sol | $5.00 / $30.00 | 372K ctx / 128K out |
 | strong | gpt-6-astra | $10.00 / $50.00 | 1050K ctx / 128K out |

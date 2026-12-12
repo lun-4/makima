@@ -9,14 +9,15 @@ use crate::components::file_completion::{DIRECTORY_SUFFIX, PathDiscovery};
 use crate::theme::{ThemesProvider, apply_theme};
 use arc_swap::ArcSwapOption;
 use makima_commands::{
-    CancellationToken, CommandCompletion, CommandFuture, CompletionContext, CompletionError,
-    CompletionItem, CompletionItemNavigation, CompletionLifecycleEvent, CompletionPublisher,
-    CompletionSessionId, InvocationTargetId, MAX_COMPLETION_CANDIDATES,
+    ArgumentValue, CancellationToken, CommandCompletion, CommandFuture, CompletionContext,
+    CompletionError, CompletionItem, CompletionItemNavigation, CompletionLifecycleEvent,
+    CompletionPublisher, CompletionSessionId, InvocationTargetId, MAX_COMPLETION_CANDIDATES,
+    ModelName, ModelQuery,
 };
 
 use makima_agent::command::resolve_model;
 use makima_lua::orchestration::PinnedCommandTarget;
-use makima_providers::{ModelCapabilities, ModelOption};
+use makima_providers::{ModelCapabilities, ModelId, ModelOption};
 
 use crate::model_capabilities::ModelCapabilityCache;
 
@@ -26,14 +27,14 @@ const PATH_COMPLETION_BATCH_SIZE: usize = 64;
 /// named model supports, or the target's current model when none is named.
 /// Without targets there is no current model, so every option is offered.
 pub(crate) struct ModelArgSource {
-    models: Arc<ArcSwapOption<Vec<String>>>,
+    models: Arc<ArcSwapOption<Vec<ModelId>>>,
     capabilities: Arc<ModelCapabilityCache>,
     targets: Option<Arc<Mutex<HashMap<InvocationTargetId, PinnedCommandTarget>>>>,
 }
 
 impl ModelArgSource {
     pub(crate) fn new(
-        models: Arc<ArcSwapOption<Vec<String>>>,
+        models: Arc<ArcSwapOption<Vec<ModelId>>>,
         capabilities: Arc<ModelCapabilityCache>,
     ) -> Self {
         Self {
@@ -207,21 +208,21 @@ impl CommandCompletion for ModelArgSource {
                 .filter(|target| target.validate().is_ok())
                 .cloned()
         });
-        let allowed: Vec<Arc<str>> = self.models.load_full().map_or_else(Vec::new, |specs| {
-            specs
+        let allowed: Vec<ModelId> = self.models.load_full().map_or_else(Vec::new, |models| {
+            models
                 .iter()
-                .filter(|spec| {
+                .filter(|model| {
                     self.targets.is_none()
                         || target
                             .as_ref()
-                            .is_some_and(|target| target.template.model_policy.allows(spec))
+                            .is_some_and(|target| target.template.model_policy.allows(model))
                 })
-                .map(|spec| Arc::from(spec.as_str()))
+                .cloned()
                 .collect()
         });
         let is_builtin_model =
             context.canonical_name.as_ref() == makima_commands::MODEL_COMMAND_NAME;
-        let preceding: Vec<&str> = context
+        let preceding_values: Vec<&ArgumentValue> = context
             .preceding_arguments
             .iter()
             .filter(|argument| {
@@ -232,8 +233,18 @@ impl CommandCompletion for ModelArgSource {
                         .is_some_and(|name| argument.name.as_ref() == name)
             })
             .flat_map(|argument| argument.values.iter())
+            .collect();
+        let preceding: Vec<&str> = preceding_values
+            .iter()
             .filter_map(|value| match value {
-                makima_commands::ArgumentValue::String(value) => Some(value.as_ref()),
+                ArgumentValue::String(value) => Some(value.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let queries: Vec<&ModelQuery> = preceding_values
+            .iter()
+            .filter_map(|value| match value {
+                ArgumentValue::Model(query) => Some(query),
                 _ => None,
             })
             .collect();
@@ -252,7 +263,7 @@ impl CommandCompletion for ModelArgSource {
                 .map(|open| token_start + open)
                 .filter(|open| !context.arguments[*open..range.start].contains('}'))
         });
-        let named_model = match open_brace {
+        let named_text = match open_brace {
             Some(open) => {
                 let head = &context.arguments[..open];
                 head.rsplit(char::is_whitespace)
@@ -261,18 +272,25 @@ impl CommandCompletion for ModelArgSource {
             }
             None => preceding.iter().copied().find(|value| !value.contains('=')),
         }
-        .filter(|argument| !argument.is_empty())
-        .map(str::to_owned);
+        .filter(|argument| !argument.is_empty());
+        let named_model = named_text
+            .map(|query| ModelName::Query {
+                query: Arc::from(query),
+            })
+            .or_else(|| queries.iter().find_map(|query| query.model.clone()));
         let mut items: Vec<CompletionItem> =
             if named_model.is_some() || open_brace.is_some() || context.argument.contains('=') {
                 Vec::new()
             } else {
                 allowed
                     .iter()
-                    .map(|spec| CompletionItem {
-                        label: Arc::clone(spec),
-                        insertion: Arc::clone(spec),
-                        description: None,
+                    .map(|model| {
+                        let text: Arc<str> = Arc::from(model.to_string());
+                        CompletionItem {
+                            label: Arc::clone(&text),
+                            insertion: text,
+                            description: None,
+                        }
                     })
                     .collect()
             };
@@ -287,7 +305,12 @@ impl CommandCompletion for ModelArgSource {
             .filter(|option| {
                 let prefix = format!("{}=", option.key());
                 let duplicate = embedded_options.map_or_else(
-                    || preceding.iter().any(|value| value.starts_with(&prefix)),
+                    || {
+                        preceding.iter().any(|value| value.starts_with(&prefix))
+                            || queries
+                                .iter()
+                                .any(|query| option.get(&query.settings).is_some())
+                    },
                     |(start, end)| {
                         context.arguments[start..end]
                             .split(',')
@@ -315,16 +338,22 @@ impl CommandCompletion for ModelArgSource {
         let cache = Arc::clone(&self.capabilities);
         Box::pin(async move {
             let capabilities = match named_model {
-                Some(argument) => match resolve_model(&argument, &allowed) {
-                    Ok(spec)
-                        if target
-                            .as_ref()
-                            .is_none_or(|target| target.template.model_policy.allows(&spec)) =>
-                    {
-                        Some(cache.resolve(&spec).await)
+                Some(name) => {
+                    let model = match name {
+                        ModelName::Id(model) => allowed.contains(&model).then_some(model),
+                        ModelName::Query { query } => resolve_model(&query, &allowed).ok(),
+                    };
+                    match model {
+                        Some(model)
+                            if target.as_ref().is_none_or(|target| {
+                                target.template.model_policy.allows(&model)
+                            }) =>
+                        {
+                            Some(cache.resolve(&model).await)
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
                 None => current,
             };
             for option in candidates {
@@ -499,6 +528,7 @@ mod tests {
     use std::pin::Pin;
 
     use crate::model_capabilities::test_support::{ALL_OPTIONS, THINKING_ONLY, seeded};
+    use crate::model_id;
 
     const THINKING_ONLY_MODEL: &str = "zai/glm-5";
     use test_case::test_case;
@@ -610,8 +640,8 @@ mod tests {
                 behavior: Arc::new(NoBehavior),
                 argument_completions: vec![Some(Arc::new(ModelArgSource::new(
                     Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                        "openai/gpt-5".into(),
-                        THINKING_ONLY_MODEL.into(),
+                        model_id("openai/gpt-5"),
+                        model_id(THINKING_ONLY_MODEL),
                     ])))),
                     seeded(
                         &[
@@ -707,9 +737,9 @@ mod tests {
         Arc::new(
             ModelArgSource::new(
                 Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                    "openai/gpt-5".into(),
-                    THINKING_ONLY_MODEL.into(),
-                    "disallowed/model".into(),
+                    model_id("openai/gpt-5"),
+                    model_id(THINKING_ONLY_MODEL),
+                    model_id("disallowed/model"),
                 ])))),
                 seeded(
                     &[

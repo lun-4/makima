@@ -5,6 +5,7 @@ use super::{
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateIo, GatedCall, HANG_GUARD, poll_until};
 use futures_lite::future::or;
+use makima_domain::ModelId;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_providers::Message;
@@ -197,8 +198,13 @@ fn failed_receipt_retains_records_and_retries(fail_write: bool, fail_sync: bool,
             },
             0,
         );
-        let journal =
-            Arc::new(SessionJournal::from_session(&StoredSession::new("test", "/test")).unwrap());
+        let journal = Arc::new(
+            SessionJournal::from_session(&StoredSession::new(
+                ModelId::new("test", "test"),
+                "/test",
+            ))
+            .unwrap(),
+        );
         writer.attach_journal(&journal);
         let receipt = writer.append(vec![output("first")]);
         assert!(receipt.await.is_err());
@@ -232,7 +238,10 @@ fn failed_receipt_retains_records_and_retries(fail_write: bool, fail_sync: bool,
 fn bound_publication_guard_fences_plain_appends(initialized: bool) {
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let session = StoredSession::new("writer-test-model", "/writer-test");
+        let session = StoredSession::new(
+            ModelId::new("writer-test-model", "writer-test-model"),
+            "/writer-test",
+        );
         let lease = makima_storage::session_lock::claim(dir.path(), &session.id)
             .unwrap()
             .unwrap();
@@ -397,8 +406,13 @@ fn stalled_write_is_flagged_until_it_completes() {
                 .take()
                 .ok_or_else(|| io::Error::other("test I/O already opened"))
         });
-        let journal =
-            Arc::new(SessionJournal::from_session(&StoredSession::new("test", "/test")).unwrap());
+        let journal = Arc::new(
+            SessionJournal::from_session(&StoredSession::new(
+                ModelId::new("test", "test"),
+                "/test",
+            ))
+            .unwrap(),
+        );
         writer.attach_journal(&journal);
         writer.append(Vec::new()).await.unwrap();
         assert!(journal.persistence_error().is_none());
@@ -428,7 +442,10 @@ fn typed_root_child_compaction_posts_and_draft_reload() {
 
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let mut session = StoredSession::new("writer-test-model", "/writer-test");
+        let mut session = StoredSession::new(
+            ModelId::new("writer-test-model", "writer-test-model"),
+            "/writer-test",
+        );
         let root = AgentId::generate();
         session.bind_root_id(root).unwrap();
         let child = AgentId::generate();
@@ -549,7 +566,10 @@ fn typed_root_child_compaction_posts_and_draft_reload() {
 fn first_writer_open_archives_and_migrates_v2_once() {
     const AFTER_MIGRATION: &str = "after-migration";
     let dir = tempfile::tempdir().unwrap();
-    let mut session = StoredSession::new("writer-test-model", "/writer-test");
+    let mut session = StoredSession::new(
+        ModelId::new("writer-test-model", "writer-test-model"),
+        "/writer-test",
+    );
     session.save_to(dir.path()).unwrap();
     let path = dir.path().join(format!("{}.jsonl", session.id));
     let bytes = read(&path).unwrap();
@@ -576,7 +596,7 @@ fn first_writer_open_archives_and_migrates_v2_once() {
     let migrated = read(&path).unwrap();
     let header: Value =
         serde_json::from_slice(migrated.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
-    assert_eq!(header["v"], 3);
+    assert_eq!(header["v"], 4);
     forget(dir.path(), session.id).unwrap();
     lease.release().unwrap();
 
@@ -604,7 +624,10 @@ fn appended_records_survive_close_and_reopen(directory_exists: bool) {
     if directory_exists {
         create_dir(&directory).unwrap();
     }
-    let session = StoredSession::new("writer-test-model", "/writer-test");
+    let session = StoredSession::new(
+        ModelId::new("writer-test-model", "writer-test-model"),
+        "/writer-test",
+    );
     let writer = SessionWriter::open_session(&directory, &session).unwrap();
     let first_ack = smol::block_on(writer.append(vec![output(FIRST)])).unwrap();
     forget(&directory, session.id).unwrap();
@@ -630,7 +653,10 @@ fn lease_handoff_reopens_log_and_preserves_record_order() {
     smol::block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let session = StoredSession::new("writer-test-model", "/writer-test");
+        let session = StoredSession::new(
+            ModelId::new("writer-test-model", "writer-test-model"),
+            "/writer-test",
+        );
         let id = session.id;
         let path = dir.join(format!("{id}.jsonl"));
         let mut first_lease = session_lock::claim(dir, &id).unwrap().unwrap();
@@ -692,7 +718,10 @@ fn lease_handoff_reopens_log_and_preserves_record_order() {
 #[test]
 fn explicitly_forgotten_session_can_be_recreated_at_same_path() {
     let dir = tempfile::tempdir().unwrap();
-    let session = StoredSession::new("writer-test-model", "/writer-test");
+    let session = StoredSession::new(
+        ModelId::new("writer-test-model", "writer-test-model"),
+        "/writer-test",
+    );
     smol::block_on(
         SessionWriter::open_session(dir.path(), &session)
             .unwrap()
@@ -765,7 +794,11 @@ fn blocked_io_does_not_hold_status_or_admission_locks() {
         assert_eq!(writer.status().unsaved_records, 1);
         blocked.recv_async().await.unwrap();
         assert_eq!(writer.status().unsaved_records, 1);
-        let journal = SessionJournal::from_session(&StoredSession::new("test", "/test")).unwrap();
+        let journal = SessionJournal::from_session(&StoredSession::new(
+            ModelId::new("test", "test"),
+            "/test",
+        ))
+        .unwrap();
         let before = journal.snapshot().revision;
         journal
             .commit(JournalCommit {

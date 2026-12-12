@@ -158,7 +158,7 @@ fn public_agent_tickets_retain_exact_results_across_queued_turns() {
             .reply
             .send(support::canned_reply("checks complete"))
             .unwrap();
-        assert_eq!(first.model, support::default_model().spec());
+        assert_eq!(first.model, support::default_model().id.to_string());
         assert_eq!(
             first.options.thinking,
             makima_providers::ThinkingConfig::Off
@@ -217,7 +217,7 @@ fn public_agent_model_change_controls_next_request_without_losing_history() {
             ),
         );
         let first = fixture.request().await;
-        assert_eq!(first.model, support::default_model().spec());
+        assert_eq!(first.model, support::default_model().id.to_string());
         first
             .reply
             .send(support::canned_reply(FIRST_REPLY))

@@ -1,8 +1,3 @@
-use super::{
-    ARGUMENT_ENUM_ERR, ARGUMENT_HINT_ERR, ARGUMENT_KEYS, ARGUMENT_NAME_ERR, ARGUMENT_OPTIONAL_ERR,
-    ARGUMENT_TYPE_ERR, ARGUMENT_VARIADIC_ERR, ARGUMENTS_ERR, COMPLETION_KEYS, ENUM_ARGUMENT_KEYS,
-    TUI_ONLY_ERR,
-};
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::util::command::{
@@ -10,6 +5,9 @@ use crate::api::util::command::{
     PendingCommandMap,
 };
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::{
+    from_lua, from_lua_data, reject_unknown_callbacks, table_expected,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{PinnedCommandTarget, TrustedTarget, detached_outcome, services};
 use crate::runtime::{command_depth, command_invocation};
@@ -18,8 +16,379 @@ use makima_commands::{
 };
 use makima_domain::LockExt;
 use makima_lua_macro::lua_fn;
-use mlua::{Function, Lua, Result as LuaResult, Table, UserDataRef, Value as LuaValue};
+use mlua::{
+    FromLua, Function, Lua, RegistryKey, Result as LuaResult, Table, UserDataRef, Value as LuaValue,
+};
+use serde::de::{self, IgnoredAny, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
+
+const TUI_ONLY_ERR: &str = "register_command: 'tui_only' must be a boolean";
+const ARGUMENTS_ERR: &str = "register_command: 'arguments' must be an array of argument tables";
+const ARGUMENT_NAME_ERR: &str = "register_command: argument 'name' must be a non-empty string";
+const ARGUMENT_TYPE_ERR: &str =
+    "register_command: argument 'type' must be string, integer, enum, file, directory, or model";
+const ARGUMENT_ENUM_ERR: &str =
+    "register_command: enum argument 'choices' must be a non-empty array of strings";
+const CHOICES_NOT_ENUM_ERR: &str = "register_command: unknown argument field 'choices'";
+const ARGUMENT_COMPLETION_ERR: &str =
+    "register_command: argument 'completion' must be false, a policy string, or a table";
+const COMPLETION_SOURCE_ERR: &str =
+    "register_command: completion requires exactly one of 'items' or 'get_items'";
+const COMPLETION_MODE_CONFLICT_ERR: &str =
+    "register_command: argument completion accepts only one of 'mode' or 'policy'";
+const NAVIGATION_ERR: &str = "register_command: completion navigation must be \"directory\"";
+const POLICY_TRUE_ERR: &str =
+    "register_command: argument completion policy must be false, disabled, replace, or extend";
+const POLICY_NAME_ERR: &str =
+    "register_command: argument completion policy must be disabled, replace, or extend";
+const POLICY_TYPE_ERR: &str =
+    "register_command: argument completion policy must be false or a string";
+const NAME_EMPTY_ERR: &str = "register_command: name must be non-empty";
+const HANDLER_REQUIRED_ERR: &str = "register_command: missing 'handler'";
+const NOT_INITIALIZED_ERR: &str = "register_command: not initialized";
+const COMMAND_SPEC_TYPE: &str = "command spec";
+const RAW_KEY: &str = "raw";
+const HANDLER_KEY: &str = "handler";
+const ARGUMENTS_KEY: &str = "arguments";
+const CHOICES_KEY: &str = "choices";
+const COMPLETION_KEY: &str = "completion";
+const ITEMS_KEY: &str = "items";
+const GET_ITEMS_KEY: &str = "get_items";
+const ON_HIGHLIGHT_KEY: &str = "on_highlight";
+const ON_ACCEPT_KEY: &str = "on_accept";
+const ON_CANCEL_KEY: &str = "on_cancel";
+const COMPLETION_CALLBACK_KEYS: [&str; 4] = [
+    GET_ITEMS_KEY,
+    ON_HIGHLIGHT_KEY,
+    ON_ACCEPT_KEY,
+    ON_CANCEL_KEY,
+];
+const ENUM_TYPE: &str = "enum";
+const DIRECTORY_NAVIGATION: &str = "directory";
+const COMPLETION_MIGRATION: &str = "set 'completion' on each typed descriptor in 'arguments'";
+const REMOVED_FIELDS: &[(&str, &str)] = &[
+    ("nargs", "use typed descriptors in 'arguments'"),
+    ("completion", COMPLETION_MIGRATION),
+    ("argument_completion", COMPLETION_MIGRATION),
+    ("completions", COMPLETION_MIGRATION),
+];
+
+#[derive(Deserialize)]
+struct CommandSpecFields {
+    name: String,
+    #[serde(default)]
+    description: String,
+    argument_hint: Option<String>,
+    tui_only: Option<bool>,
+}
+
+/// The `register_command` spec: data fields, the handler, and the typed
+/// arguments with their completion callbacks.
+pub(super) struct CommandSpec {
+    fields: CommandSpecFields,
+    handler: Function,
+    arguments: Option<ArgumentsSpec>,
+}
+
+impl FromLua for CommandSpec {
+    fn from_lua(value: LuaValue, lua: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(spec) = &value else {
+            return Err(table_expected(&value, COMMAND_SPEC_TYPE));
+        };
+        for (key, replacement) in REMOVED_FIELDS {
+            if spec.contains_key(*key)? {
+                return Err(mlua::Error::runtime(format!(
+                    "register_command: unsupported field '{key}'; {replacement}"
+                )));
+            }
+        }
+        let handler = spec
+            .get::<Option<Function>>(HANDLER_KEY)
+            .ok()
+            .flatten()
+            .ok_or_else(|| mlua::Error::runtime(HANDLER_REQUIRED_ERR))?;
+        let arguments = match spec.get::<LuaValue>(ARGUMENTS_KEY)? {
+            LuaValue::Nil => None,
+            arguments => Some(ArgumentsSpec::from_lua(arguments, lua)?),
+        };
+        Ok(Self {
+            fields: from_lua_data(value)?,
+            handler,
+            arguments,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawArguments {
+    #[serde(rename = "raw")]
+    _raw: bool,
+    #[serde(default)]
+    required: bool,
+}
+
+/// `arguments`: `{ raw = true, required? }` or a dense list of descriptors.
+enum ArgumentsSpec {
+    Raw { required: bool },
+    Positional(Vec<ArgumentSpec>),
+}
+
+impl FromLua for ArgumentsSpec {
+    fn from_lua(value: LuaValue, lua: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(arguments) = &value else {
+            return Err(mlua::Error::runtime(ARGUMENTS_ERR));
+        };
+        if arguments.get::<Option<bool>>(RAW_KEY)? == Some(true) {
+            let raw: RawArguments =
+                from_lua(value).map_err(|_| mlua::Error::runtime(ARGUMENTS_ERR))?;
+            return Ok(Self::Raw {
+                required: raw.required,
+            });
+        }
+        let descriptors = dense_sequence_values::<LuaValue>(arguments, ARGUMENTS_ERR)?
+            .into_iter()
+            .map(|descriptor| ArgumentSpec::from_lua(descriptor, lua))
+            .collect::<LuaResult<Vec<_>>>()?;
+        let mut names = HashSet::new();
+        if descriptors
+            .iter()
+            .any(|descriptor| !names.insert(descriptor.argument.name.as_ref()))
+        {
+            return Err(mlua::Error::runtime(ARGUMENT_NAME_ERR));
+        }
+        Ok(Self::Positional(descriptors))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArgumentFields {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default)]
+    variadic: bool,
+    #[serde(rename = "choices")]
+    _choices: Option<IgnoredAny>,
+    #[serde(rename = "completion")]
+    _completion: Option<IgnoredAny>,
+}
+
+struct ArgumentSpec {
+    argument: PositionalArgument,
+    completion: Option<CompletionSpec>,
+}
+
+impl FromLua for ArgumentSpec {
+    fn from_lua(value: LuaValue, lua: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(descriptor) = &value else {
+            return Err(mlua::Error::runtime(ARGUMENTS_ERR));
+        };
+        let choices = match descriptor.get::<LuaValue>(CHOICES_KEY)? {
+            LuaValue::Nil => None,
+            LuaValue::Table(choices) => Some(
+                dense_sequence_values::<String>(&choices, ARGUMENT_ENUM_ERR)
+                    .map_err(|_| mlua::Error::runtime(ARGUMENT_ENUM_ERR))?,
+            ),
+            _ => return Err(mlua::Error::runtime(ARGUMENT_ENUM_ERR)),
+        };
+        let (completion, policy) = match descriptor.get::<LuaValue>(COMPLETION_KEY)? {
+            completion @ LuaValue::Table(_) => {
+                let completion = CompletionSpec::from_lua(completion, lua)?;
+                let policy = completion.policy;
+                (Some(completion), policy)
+            }
+            LuaValue::Nil => (None, CompletionPolicy::Default),
+            policy @ (LuaValue::Boolean(false) | LuaValue::String(_)) => {
+                (None, from_lua::<PolicySpec>(policy)?.0)
+            }
+            _ => return Err(mlua::Error::runtime(ARGUMENT_COMPLETION_ERR)),
+        };
+        reject_unknown_callbacks(descriptor.pairs(), &[])?;
+        let fields: ArgumentFields = from_lua_data(value)?;
+        if fields.name.is_empty() {
+            return Err(mlua::Error::runtime(ARGUMENT_NAME_ERR));
+        }
+        let kind = match (fields.kind.as_str(), choices) {
+            (ENUM_TYPE, Some(choices)) => {
+                let mut unique = HashSet::new();
+                if choices.is_empty() || choices.iter().any(|choice| !unique.insert(choice)) {
+                    return Err(mlua::Error::runtime(ARGUMENT_ENUM_ERR));
+                }
+                ArgumentKind::Enum(choices.into_iter().map(Arc::<str>::from).collect())
+            }
+            (ENUM_TYPE, None) => return Err(mlua::Error::runtime(ARGUMENT_ENUM_ERR)),
+            (kind, choices) => {
+                let kind =
+                    scalar_kind(kind).ok_or_else(|| mlua::Error::runtime(ARGUMENT_TYPE_ERR))?;
+                if choices.is_some() {
+                    return Err(mlua::Error::runtime(CHOICES_NOT_ENUM_ERR));
+                }
+                kind
+            }
+        };
+        Ok(Self {
+            argument: PositionalArgument {
+                name: Arc::from(fields.name),
+                kind,
+                optional: fields.optional,
+                variadic: fields.variadic,
+                completion: policy,
+            },
+            completion,
+        })
+    }
+}
+
+fn scalar_kind(name: &str) -> Option<ArgumentKind> {
+    match name {
+        "string" => Some(ArgumentKind::String),
+        "integer" => Some(ArgumentKind::Integer),
+        "file" => Some(ArgumentKind::File),
+        "directory" => Some(ArgumentKind::Directory),
+        "model" => Some(ArgumentKind::Model),
+        _ => None,
+    }
+}
+
+/// A completion policy: `false`, `"disabled"`, `"replace"` or `"extend"`.
+struct PolicySpec(CompletionPolicy);
+
+impl<'de> Deserialize<'de> for PolicySpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(PolicyVisitor).map(Self)
+    }
+}
+
+struct PolicyVisitor;
+
+impl Visitor<'_> for PolicyVisitor {
+    type Value = CompletionPolicy;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(POLICY_TYPE_ERR)
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<CompletionPolicy, E> {
+        if value {
+            return Err(E::custom(POLICY_TRUE_ERR));
+        }
+        Ok(CompletionPolicy::Disabled)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<CompletionPolicy, E> {
+        match value {
+            "disabled" => Ok(CompletionPolicy::Disabled),
+            "replace" => Ok(CompletionPolicy::Replace),
+            "extend" => Ok(CompletionPolicy::Extend),
+            _ => Err(E::custom(POLICY_NAME_ERR)),
+        }
+    }
+
+    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<CompletionPolicy, E> {
+        self.visit_str(&String::from_utf8_lossy(value))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionFields {
+    mode: Option<PolicySpec>,
+    policy: Option<PolicySpec>,
+    navigation: Option<String>,
+    #[serde(rename = "items")]
+    _items: Option<IgnoredAny>,
+    #[serde(rename = "get_items")]
+    _get_items: Option<IgnoredAny>,
+    #[serde(rename = "on_highlight")]
+    _on_highlight: Option<IgnoredAny>,
+    #[serde(rename = "on_accept")]
+    _on_accept: Option<IgnoredAny>,
+    #[serde(rename = "on_cancel")]
+    _on_cancel: Option<IgnoredAny>,
+}
+
+/// A completion provider table on a typed argument descriptor.
+struct CompletionSpec {
+    source: LuaValue,
+    on_highlight: Option<Function>,
+    on_accept: Option<Function>,
+    on_cancel: Option<Function>,
+    navigation: Option<ArgumentCompletionNavigation>,
+    policy: CompletionPolicy,
+}
+
+impl FromLua for CompletionSpec {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(spec) = &value else {
+            return Err(mlua::Error::runtime(ARGUMENT_COMPLETION_ERR));
+        };
+        let items = spec.get::<Option<Table>>(ITEMS_KEY)?;
+        let get_items = spec.get::<Option<Function>>(GET_ITEMS_KEY)?;
+        let source = match (items, get_items) {
+            (Some(items), None) => LuaValue::Table(items),
+            (None, Some(get_items)) => LuaValue::Function(get_items),
+            _ => return Err(mlua::Error::runtime(COMPLETION_SOURCE_ERR)),
+        };
+        let on_highlight = spec.get(ON_HIGHLIGHT_KEY)?;
+        let on_accept = spec.get(ON_ACCEPT_KEY)?;
+        let on_cancel = spec.get(ON_CANCEL_KEY)?;
+        reject_unknown_callbacks(spec.pairs(), &COMPLETION_CALLBACK_KEYS)?;
+        let fields: CompletionFields = from_lua_data(value)?;
+        let policy = match (fields.mode, fields.policy) {
+            (Some(_), Some(_)) => return Err(mlua::Error::runtime(COMPLETION_MODE_CONFLICT_ERR)),
+            (Some(PolicySpec(policy)), None) | (None, Some(PolicySpec(policy))) => policy,
+            (None, None) => CompletionPolicy::Replace,
+        };
+        let navigation = match fields.navigation.as_deref() {
+            None => None,
+            Some(DIRECTORY_NAVIGATION) => Some(ArgumentCompletionNavigation::Directory),
+            Some(_) => return Err(mlua::Error::runtime(NAVIGATION_ERR)),
+        };
+        Ok(Self {
+            source,
+            on_highlight,
+            on_accept,
+            on_cancel,
+            navigation,
+            policy,
+        })
+    }
+}
+
+impl CompletionSpec {
+    fn register(self, lua: &Lua) -> LuaResult<ArgumentCompletion> {
+        let mut staged = ArgumentCompletion {
+            completion: lua.create_registry_value(self.source)?,
+            on_highlight: None,
+            on_accept: None,
+            on_cancel: None,
+            navigation: self.navigation,
+        };
+        let register = |function: Option<Function>| {
+            function
+                .map(|function| lua.create_registry_value(function))
+                .transpose()
+        };
+        let result = (|| {
+            staged.on_highlight = register(self.on_highlight)?;
+            staged.on_accept = register(self.on_accept)?;
+            staged.on_cancel = register(self.on_cancel)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            release_keys(lua, staged.into_keys());
+            return Err(error);
+        }
+        Ok(staged)
+    }
+}
 
 /// Register a slash-command that appears in the user input bar.
 ///
@@ -38,12 +407,15 @@ use std::sync::Arc;
 ///                            `type` of `string`, `integer`, `enum`, `file`,
 ///                            `directory`, or `model`. Enum descriptors also require a
 ///                            non-empty `choices` array of distinct strings.
-///                            A `model` value is a string: a model spec with
+///                            A `model` token is `provider/model-id` text with
 ///                            optional `key=value` options (trailing tokens on a
 ///                            variadic argument, or the brace form
-///                            `spec{key=value,...}`). The handler receives the
-///                            raw string in `opts.values`/`fargs` and parses it
-///                            itself. Trailing options complete only on a
+///                            `provider/model-id{key=value,...}`). The handler
+///                            receives each token parsed in `opts.values`: a
+///                            selection table `{provider, id, thinking, fast}`
+///                            with absent fields nil, or `{query, thinking, fast}`
+///                            when the text has no `/` and names no exact model.
+///                            `fargs` keeps the raw text. Trailing options complete only on a
 ///                            variadic model argument; the brace form completes
 ///                            in any position.
 ///                            `optional` and `variadic` are false by default.
@@ -145,14 +517,13 @@ pub(super) fn register_command(
     lua: &Lua,
     #[ctx] pending: PendingCommandMap,
     #[ctx] plugin: Arc<str>,
-    spec: Table,
+    spec: CommandSpec,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
         return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let registered = || -> LuaResult<()> { register_command_from_lua(lua, &spec, plugin, pending) };
-    registered()?;
+    register_command_from_lua(lua, spec, plugin, pending)?;
     Ok((Some(true), None))
 }
 
@@ -250,103 +621,40 @@ pub(super) async fn run_command(
     Ok((Some(true), None))
 }
 
-pub(super) fn parse_arguments(
+fn register_arguments(
     lua: &Lua,
-    spec: &Table,
+    arguments: Option<ArgumentsSpec>,
 ) -> LuaResult<(CommandArguments, Vec<Option<ArgumentCompletion>>)> {
-    let value = spec.get::<LuaValue>("arguments")?;
-    let Some(value) = (!matches!(value, LuaValue::Nil)).then_some(value) else {
-        return Ok((CommandArguments::Positional(Arc::from([])), Vec::new()));
+    let descriptors = match arguments {
+        None => Vec::new(),
+        Some(ArgumentsSpec::Raw { required }) => {
+            return Ok((CommandArguments::Raw { required }, Vec::new()));
+        }
+        Some(ArgumentsSpec::Positional(descriptors)) => descriptors,
     };
-    let LuaValue::Table(arguments) = value else {
-        return Err(mlua::Error::runtime(ARGUMENTS_ERR));
-    };
-    if arguments.get::<Option<bool>>("raw")? == Some(true) {
-        let required_value = arguments.get::<Option<LuaValue>>("required")?;
-        let required = match required_value {
-            None => false,
-            Some(LuaValue::Boolean(value)) => value,
-            Some(_) => return Err(mlua::Error::runtime(ARGUMENTS_ERR)),
-        };
-        if arguments.raw_len() != 0
-            || arguments.pairs::<LuaValue, LuaValue>().count()
-                != 1 + usize::from(required_value.is_some())
+    let mut parsed = Vec::with_capacity(descriptors.len());
+    let mut completions = Vec::with_capacity(descriptors.len());
+    for descriptor in descriptors {
+        match descriptor
+            .completion
+            .map(|spec| spec.register(lua))
+            .transpose()
         {
-            return Err(mlua::Error::runtime(ARGUMENTS_ERR));
-        }
-        return Ok((CommandArguments::Raw { required }, Vec::new()));
-    }
-    let mut parsed = Vec::new();
-    let mut completions = Vec::new();
-    let result = (|| {
-        for argument in dense_sequence_values::<LuaValue>(&arguments, ARGUMENTS_ERR)? {
-            let argument = match argument {
-                LuaValue::Table(argument) => argument,
-                _ => return Err(mlua::Error::runtime(ARGUMENTS_ERR)),
-            };
-            let name: String = argument
-                .get("name")
-                .map_err(|_| mlua::Error::runtime(ARGUMENT_NAME_ERR))?;
-            if name.is_empty()
-                || parsed
-                    .iter()
-                    .any(|item: &PositionalArgument| item.name.as_ref() == name)
-            {
-                return Err(mlua::Error::runtime(ARGUMENT_NAME_ERR));
+            Ok(completion) => completions.push(completion),
+            Err(error) => {
+                release_completions(lua, completions);
+                return Err(error);
             }
-            let optional = match argument.get::<LuaValue>("optional")? {
-                LuaValue::Nil => false,
-                LuaValue::Boolean(value) => value,
-                _ => return Err(mlua::Error::runtime(ARGUMENT_OPTIONAL_ERR)),
-            };
-            let variadic = match argument.get::<LuaValue>("variadic")? {
-                LuaValue::Nil => false,
-                LuaValue::Boolean(value) => value,
-                _ => return Err(mlua::Error::runtime(ARGUMENT_VARIADIC_ERR)),
-            };
-            let kind = parse_argument_kind(&argument)?;
-            let completion_value = argument.get::<LuaValue>("completion")?;
-            let (completion, policy) = match &completion_value {
-                LuaValue::Table(table) => {
-                    let mode = table.get::<Option<LuaValue>>("mode")?;
-                    let policy = table.get::<Option<LuaValue>>("policy")?;
-                    if mode.is_some() && policy.is_some() {
-                        return Err(mlua::Error::runtime(
-                            "register_command: argument completion accepts only one of 'mode' or 'policy'",
-                        ));
-                    }
-                    let policy = mode
-                        .or(policy)
-                        .map_or(Ok(CompletionPolicy::Replace), parse_completion_policy)?;
-                    (Some(parse_argument_completion(lua, table)?), policy)
-                }
-                LuaValue::Nil | LuaValue::Boolean(false) | LuaValue::String(_) => {
-                    (None, parse_completion_policy(completion_value)?)
-                }
-                _ => {
-                    return Err(mlua::Error::runtime(
-                        "register_command: argument 'completion' must be false, a policy string, or a table",
-                    ));
-                }
-            };
-            parsed.push(PositionalArgument {
-                name: Arc::from(name),
-                kind,
-                optional,
-                variadic,
-                completion: policy,
-            });
-            completions.push(completion);
         }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        for completion in completions.into_iter().flatten() {
-            release_keys(lua, completion.into_keys());
-        }
-        return Err(error);
+        parsed.push(descriptor.argument);
     }
     Ok((CommandArguments::Positional(parsed.into()), completions))
+}
+
+fn release_completions(lua: &Lua, completions: Vec<Option<ArgumentCompletion>>) {
+    for completion in completions.into_iter().flatten() {
+        release_keys(lua, completion.into_keys());
+    }
 }
 
 pub(super) fn dense_sequence_values<T: mlua::FromLua>(
@@ -364,198 +672,40 @@ pub(super) fn dense_sequence_values<T: mlua::FromLua>(
     Ok(values)
 }
 
-pub(super) fn reject_unknown_keys(table: &Table, allowed: &[&str], context: &str) -> LuaResult<()> {
-    for pair in table.clone().pairs::<LuaValue, LuaValue>() {
-        let (key, _) = pair?;
-        let LuaValue::String(key) = key else {
-            return Err(mlua::Error::runtime(format!(
-                "register_command: {context} fields must use string keys"
-            )));
-        };
-        let key = key.to_string_lossy();
-        if !allowed.contains(&key.as_ref()) {
-            return Err(mlua::Error::runtime(format!(
-                "register_command: unknown {context} field '{key}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn parse_argument_kind(argument: &Table) -> LuaResult<ArgumentKind> {
-    let kind: String = argument
-        .get("type")
-        .map_err(|_| mlua::Error::runtime(ARGUMENT_TYPE_ERR))?;
-    reject_unknown_keys(
-        argument,
-        if kind == "enum" {
-            ENUM_ARGUMENT_KEYS
-        } else {
-            ARGUMENT_KEYS
-        },
-        "argument",
-    )?;
-    match kind.as_str() {
-        "string" => Ok(ArgumentKind::String),
-        "integer" => Ok(ArgumentKind::Integer),
-        "file" => Ok(ArgumentKind::File),
-        "directory" => Ok(ArgumentKind::Directory),
-        "model" => Ok(ArgumentKind::Model),
-        "enum" => {
-            let choices: Table = argument
-                .get("choices")
-                .map_err(|_| mlua::Error::runtime(ARGUMENT_ENUM_ERR))?;
-            let choices = dense_sequence_values::<String>(&choices, ARGUMENT_ENUM_ERR)?
-                .into_iter()
-                .map(Arc::<str>::from)
-                .collect::<Vec<_>>();
-            let mut unique = std::collections::HashSet::new();
-            if choices.is_empty() || choices.iter().any(|choice| !unique.insert(choice.as_ref())) {
-                return Err(mlua::Error::runtime(ARGUMENT_ENUM_ERR));
-            }
-            Ok(ArgumentKind::Enum(choices.into()))
-        }
-        _ => Err(mlua::Error::runtime(ARGUMENT_TYPE_ERR)),
-    }
-}
-
-pub(super) fn parse_argument_completion(lua: &Lua, spec: &Table) -> LuaResult<ArgumentCompletion> {
-    reject_unknown_keys(spec, COMPLETION_KEYS, "completion")?;
-    let items = spec.get::<Option<Table>>("items")?;
-    let get_items = spec.get::<Option<Function>>("get_items")?;
-    if items.is_some() == get_items.is_some() {
-        return Err(mlua::Error::runtime(
-            "register_command: completion requires exactly one of 'items' or 'get_items'",
-        ));
-    }
-    let on_highlight = spec.get::<Option<Function>>("on_highlight")?;
-    let on_accept = spec.get::<Option<Function>>("on_accept")?;
-    let on_cancel = spec.get::<Option<Function>>("on_cancel")?;
-    let navigation = match spec.get::<Option<String>>("navigation")? {
-        None => None,
-        Some(value) if value == "directory" => Some(ArgumentCompletionNavigation::Directory),
-        Some(_) => {
-            return Err(mlua::Error::runtime(
-                "register_command: completion navigation must be \"directory\"",
-            ));
-        }
-    };
-    let completion = if let Some(items) = items {
-        lua.create_registry_value(items)?
-    } else {
-        lua.create_registry_value(get_items.expect("validated get_items"))?
-    };
-    let mut staged = ArgumentCompletion {
-        completion,
-        on_highlight: None,
-        on_accept: None,
-        on_cancel: None,
-        navigation,
-    };
-    let result = (|| {
-        staged.on_highlight = on_highlight
-            .map(|function| lua.create_registry_value(function))
-            .transpose()?;
-        staged.on_accept = on_accept
-            .map(|function| lua.create_registry_value(function))
-            .transpose()?;
-        staged.on_cancel = on_cancel
-            .map(|function| lua.create_registry_value(function))
-            .transpose()?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        release_keys(lua, staged.into_keys());
-        return Err(error);
-    }
-    Ok(staged)
-}
-
-pub(super) fn parse_completion_policy(value: LuaValue) -> LuaResult<CompletionPolicy> {
-    match value {
-        LuaValue::Nil => Ok(CompletionPolicy::Default),
-        LuaValue::Boolean(false) => Ok(CompletionPolicy::Disabled),
-        LuaValue::Boolean(true) => Err(mlua::Error::runtime(
-            "register_command: argument completion policy must be false, disabled, replace, or extend",
-        )),
-        LuaValue::String(value) => match value.to_string_lossy().as_ref() {
-            "disabled" => Ok(CompletionPolicy::Disabled),
-            "replace" => Ok(CompletionPolicy::Replace),
-            "extend" => Ok(CompletionPolicy::Extend),
-            _ => Err(mlua::Error::runtime(
-                "register_command: argument completion policy must be disabled, replace, or extend",
-            )),
-        },
-        _ => Err(mlua::Error::runtime(
-            "register_command: argument completion policy must be false or a string",
-        )),
-    }
-}
-
 pub(super) fn register_command_from_lua(
     lua: &Lua,
-    spec: &Table,
+    spec: CommandSpec,
     plugin: Arc<str>,
     pending: PendingCommandMap,
 ) -> LuaResult<()> {
-    let mut name: String = spec
-        .get("name")
-        .map_err(|_| mlua::Error::runtime("register_command: missing 'name'"))?;
+    let CommandSpec {
+        fields,
+        handler,
+        arguments,
+    } = spec;
+    let mut name = fields.name;
     if name.is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_command: name must be non-empty",
-        ));
+        return Err(mlua::Error::runtime(NAME_EMPTY_ERR));
     }
     if !name.starts_with('/') {
         name.insert(0, '/');
     }
-    let description: String = spec.get("description").unwrap_or_default();
-    let argument_hint = match spec.get::<LuaValue>("argument_hint")? {
-        LuaValue::Nil => None,
-        LuaValue::String(value) => Some(Arc::<str>::from(value.to_string_lossy().as_ref())),
-        _ => return Err(mlua::Error::runtime(ARGUMENT_HINT_ERR)),
-    };
-    let tui_only = match spec.get::<LuaValue>("tui_only")? {
-        LuaValue::Boolean(value) => value,
-        _ => return Err(mlua::Error::runtime(TUI_ONLY_ERR)),
-    };
-    for (key, replacement) in [
-        ("nargs", "use typed descriptors in 'arguments'"),
-        (
-            "completion",
-            "set 'completion' on each typed descriptor in 'arguments'",
-        ),
-        (
-            "argument_completion",
-            "set 'completion' on each typed descriptor in 'arguments'",
-        ),
-        (
-            "completions",
-            "set 'completion' on each typed descriptor in 'arguments'",
-        ),
-    ] {
-        if spec.contains_key(key)? {
-            return Err(mlua::Error::runtime(format!(
-                "register_command: unsupported field '{key}'; {replacement}"
-            )));
-        }
-    }
-    let handler: Function = spec
-        .get("handler")
-        .map_err(|_| mlua::Error::runtime("register_command: missing 'handler'"))?;
+    let tui_only = fields
+        .tui_only
+        .ok_or_else(|| mlua::Error::runtime(TUI_ONLY_ERR))?;
     if lua.app_data_ref::<CommandHandlerMap>().is_none() {
-        return Err(mlua::Error::runtime("register_command: not initialized"));
+        return Err(mlua::Error::runtime(NOT_INITIALIZED_ERR));
     }
-    let (arguments, argument_completions) = parse_arguments(lua, spec)?;
-    let handler_key = match lua.create_registry_value(handler) {
+    let (arguments, argument_completions) = register_arguments(lua, arguments)?;
+    let handler_key: RegistryKey = match lua.create_registry_value(handler) {
         Ok(key) => key,
         Err(error) => {
-            for completion in argument_completions.into_iter().flatten() {
-                release_keys(lua, completion.into_keys());
-            }
+            release_completions(lua, argument_completions);
             return Err(error);
         }
     };
+    let argument_hint = fields.argument_hint.map(Arc::<str>::from);
+    let description = fields.description;
     let name: Arc<str> = Arc::from(name.as_str());
     let description: Arc<str> = Arc::from(description.as_str());
 

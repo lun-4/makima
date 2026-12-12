@@ -1,7 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 const FRONTEND_ROOTS: &[&str] = &["makima-ui/src", "makima-acp/src", "src"];
 const SOURCE_SCAN_ERROR: &str = "failed to scan production Rust sources";
@@ -69,6 +70,23 @@ const NON_PROVIDER_HOST_VALUES: &[&str] = &[
 ];
 const URL_SCHEMES: &[&str] = &["https://", "http://"];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
+const TABLE_SCAN_ROOTS: &[&str] = &["makima-lua/src", "makima-lua-macro/src"];
+const TABLE_TYPES: &[&str] = &["Table", "LuaTable"];
+const MLUA_CRATE: &str = "mlua";
+const TABLE_CALLS: &[&str] = &[
+    "create_table",
+    "create_table_with_capacity",
+    "create_table_from",
+    "create_sequence_from",
+    "as_table",
+    "raw_get",
+    "raw_set",
+    "globals",
+];
+const LUA_CONVERSION_TRAITS: &[&str] = &["FromLua", "IntoLua", "FromLuaMulti", "IntoLuaMulti"];
+const METHOD_REGISTRAR_PREFIX: &str = "add_";
+const MODULE_SCOPE: &str = "<module>";
+const WHOLE_FILE: &str = "*";
 const FORBIDDEN_ACP_COMMANDS: &[&str] = &[
     "/compact",
     "/new",
@@ -87,6 +105,224 @@ const FORBIDDEN_ACP_COMMANDS: &[&str] = &[
     "/exit",
     "/reload",
     "/sessions",
+];
+/// Places in makima-lua that may name an mlua `Table` or build one, keyed by
+/// (file, scope, reason). A scope is a fn, `Type::fn` inside an impl,
+/// `scope:method` inside a UserData `add_*("method", ...)` call, or
+/// [`WHOLE_FILE`]. Only what is not a structured value belongs here: Lua
+/// module tables, free-form JSON walkers, sequences of userdata, VM plumbing.
+/// A structured value gets a serde type instead (see `makima-lua/src/api/AGENTS.md`).
+const TABLE_SITES: &[(&str, &str, &str)] = &[
+    (
+        "makima-lua-macro/src/lib.rs",
+        "*",
+        "generates Lua module tables and lua_fn registration",
+    ),
+    (
+        "makima-lua/src/api/agent/handles/module_fns.rs",
+        "list",
+        "sequence of agent userdata handles",
+    ),
+    (
+        "makima-lua/src/api/async.rs",
+        "create_async_table",
+        "module table",
+    ),
+    (
+        "makima-lua/src/api/async.rs",
+        "gather",
+        "`{ok, value}` results hold arbitrary Lua values",
+    ),
+    (
+        "makima-lua/src/api/compaction.rs",
+        "raise_cancelled_as_table",
+        "patches userdata method tables",
+    ),
+    (
+        "makima-lua/src/api/compaction.rs",
+        "raise_cancelled_for_methods",
+        "patches userdata method tables",
+    ),
+    (
+        "makima-lua/src/api/compaction.rs",
+        "raise_cancelled_in_module",
+        "patches module tables",
+    ),
+    (
+        "makima-lua/src/api/compaction.rs",
+        "wrap_cancelled_functions",
+        "patches module tables",
+    ),
+    (
+        "makima-lua/src/api/mod.rs",
+        "*",
+        "builds the `makima` global module table",
+    ),
+    (
+        "makima-lua/src/api/split.rs",
+        "split",
+        "looks up `string.find` to run Lua patterns",
+    ),
+    (
+        "makima-lua/src/api/state.rs",
+        "create_state_table",
+        "module table",
+    ),
+    (
+        "makima-lua/src/api/state.rs",
+        "DOCS",
+        "`DocKind::Table`, a docs kind, not an mlua table",
+    ),
+    (
+        "makima-lua/src/api/tool.rs",
+        "create_api_table",
+        "module table",
+    ),
+    (
+        "makima-lua/src/api/tool/command.rs",
+        "dense_sequence_values",
+        "generic dense-sequence reader",
+    ),
+    (
+        "makima-lua/src/api/treesitter/language.rs",
+        "create_language_module",
+        "module table",
+    ),
+    (
+        "makima-lua/src/api/treesitter/language.rs",
+        "get_filetypes",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/language_tree.rs",
+        "children",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/language_tree.rs",
+        "included_regions",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/language_tree.rs",
+        "parse",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/language_tree.rs",
+        "trees",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/mod.rs",
+        "create_treesitter_table",
+        "module table",
+    ),
+    (
+        "makima-lua/src/api/treesitter/mod.rs",
+        "get_range",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/mod.rs",
+        "node_contains",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/node.rs",
+        "children",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/node.rs",
+        "field",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/node.rs",
+        "named_children",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/query.rs",
+        "CaptureEntry::to_lua_values",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/query.rs",
+        "MatchEntry::to_lua_values",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/treesitter/query.rs",
+        "query_fields:captures",
+        "Neovim treesitter shape: ranges, captures and node lists",
+    ),
+    (
+        "makima-lua/src/api/ui/mod.rs",
+        "create_ui_table",
+        "module table",
+    ),
+    (
+        "makima-lua/src/api/util/convert.rs",
+        "*",
+        "free-form JSON and state-value walkers",
+    ),
+    (
+        "makima-lua/src/api/util/setup.rs",
+        "DOCS",
+        "`DocKind::Table`, a docs kind, not an mlua table",
+    ),
+    (
+        "makima-lua/src/docs.rs",
+        "DocKind",
+        "`DocKind::Table`, a docs kind, not an mlua table",
+    ),
+    (
+        "makima-lua/src/docs_render.rs",
+        "*",
+        "renders docs from virtual module tables",
+    ),
+    (
+        "makima-lua/src/plugin_permissions.rs",
+        "PluginPermissions::from_manifest",
+        "`toml::Value::as_table`, not Lua",
+    ),
+    (
+        "makima-lua/src/runtime/hooks.rs",
+        "run_hook",
+        "free-form slot value, decoded against the original by `lua_to_json_within`",
+    ),
+    (
+        "makima-lua/src/runtime/modules.rs",
+        "ModuleLoader",
+        "module cache",
+    ),
+    (
+        "makima-lua/src/runtime/modules.rs",
+        "ModuleLoader::require",
+        "module cache",
+    ),
+    (
+        "makima-lua/src/runtime/plugins.rs",
+        "LuaRuntime::build_env",
+        "plugin environment table",
+    ),
+    (
+        "makima-lua/src/runtime/plugins.rs",
+        "LuaRuntime::create_require_fn",
+        "`require` module cache",
+    ),
+    (
+        "makima-lua/src/runtime/plugins.rs",
+        "LuaRuntime::new",
+        "VM globals setup",
+    ),
+    (
+        "makima-lua/src/splash.rs",
+        "register_version_api",
+        "module table: installs `makima.version`",
+    ),
 ];
 
 #[test]
@@ -355,7 +591,7 @@ fn parse_source(path: PathBuf) -> Result<Source, String> {
     parse_source_text(path, &text)
 }
 
-fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
+fn parse_tree(path: &Path, text: &str) -> Result<Tree, String> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -366,6 +602,11 @@ fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
     if tree.root_node().has_error() {
         return Err(format!("syntax error while parsing {}", path.display()));
     }
+    Ok(tree)
+}
+
+fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
+    let tree = parse_tree(&path, text)?;
     let mut source = Source {
         path,
         identifiers: Vec::new(),
@@ -461,6 +702,285 @@ fn terminal_identifier(node: Node<'_>, text: &[u8]) -> Option<String> {
         .last()
 }
 
+#[test]
+fn lua_structured_values_are_serde_types() {
+    let mut listed = BTreeMap::new();
+    for (path, scope, reason) in TABLE_SITES {
+        assert!(
+            !reason.is_empty(),
+            "{path} `{scope}` is listed without a reason"
+        );
+        assert!(
+            listed.insert((*path, *scope), *reason).is_none(),
+            "{path} `{scope}` is listed twice"
+        );
+    }
+    let mut used = BTreeSet::new();
+    let mut found = Vec::new();
+    for root in TABLE_SCAN_ROOTS {
+        for path in rust_files(Path::new(root)).expect(SOURCE_SCAN_ERROR) {
+            let text = fs::read_to_string(&path).expect(SOURCE_SCAN_ERROR);
+            let scan = scan_table_sites(&path, &text).expect(SOURCE_SCAN_ERROR);
+            let path = path.to_string_lossy().into_owned();
+            found.extend(
+                scan.aliases
+                    .iter()
+                    .map(|alias| format!("{path}: `{alias}` renames a Table around this scan")),
+            );
+            found.extend(scan.globs.iter().map(|glob| {
+                format!("{path}: `{glob}` imports mlua names by glob, hiding Table from this scan")
+            }));
+            let whole_file = listed_site(&path, WHOLE_FILE);
+            for hit in scan.hits {
+                match whole_file.or_else(|| listed_site(&path, &hit.scope)) {
+                    Some(site) => {
+                        used.insert(site);
+                    }
+                    None => found.push(format!(
+                        "{path}:{} `{}` uses `{}`",
+                        hit.line, hit.scope, hit.what
+                    )),
+                }
+            }
+        }
+    }
+    found.extend(
+        listed
+            .keys()
+            .filter(|key| !used.contains(*key))
+            .map(|(path, scope)| {
+                format!(
+                    "{path} `{scope}` is listed but no longer touches a Table; delete the entry"
+                )
+            }),
+    );
+    assert!(
+        found.is_empty(),
+        "Lua tables outside a serde type (see makima-lua/src/api/AGENTS.md, \"Structured values\"):\n{}",
+        found.join("\n")
+    );
+}
+
+fn listed_site(path: &str, scope: &str) -> Option<(&'static str, &'static str)> {
+    TABLE_SITES
+        .iter()
+        .find(|(listed_path, listed_scope, _)| *listed_path == path && *listed_scope == scope)
+        .map(|(listed_path, listed_scope, _)| (*listed_path, *listed_scope))
+}
+
+struct TableHit {
+    scope: String,
+    what: String,
+    line: usize,
+}
+
+#[derive(Default)]
+struct TableScan {
+    hits: Vec<TableHit>,
+    aliases: Vec<String>,
+    globs: Vec<String>,
+}
+
+/// Every production place in one file that names an mlua `Table` or builds
+/// one, by scope. A manual `FromLua`/`IntoLua` impl for a type the same file
+/// defines is the sanctioned home for that and is skipped.
+fn scan_table_sites(path: &Path, text: &str) -> Result<TableScan, String> {
+    let tree = parse_tree(path, text)?;
+    let text = text.as_bytes();
+    let mut defined = HashSet::new();
+    collect_defined_types(tree.root_node(), text, &mut defined);
+    let mut scan = TableScan::default();
+    collect_table_hits(
+        tree.root_node(),
+        text,
+        &defined,
+        MODULE_SCOPE,
+        None,
+        &mut scan,
+    );
+    Ok(scan)
+}
+
+fn collect_defined_types(node: Node<'_>, text: &[u8], defined: &mut HashSet<String>) {
+    if is_test_item(node, text) {
+        return;
+    }
+    if matches!(
+        node.kind(),
+        "struct_item" | "enum_item" | "union_item" | "type_item"
+    ) && let Some(name) = field_text(node, "name", text)
+    {
+        defined.insert(name);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_defined_types(child, text, defined);
+    }
+}
+
+fn collect_table_hits(
+    node: Node<'_>,
+    text: &[u8],
+    defined: &HashSet<String>,
+    scope: &str,
+    impl_type: Option<&str>,
+    scan: &mut TableScan,
+) {
+    if is_test_item(node, text) {
+        return;
+    }
+    let mut owned_scope = None;
+    let mut impl_type = impl_type.map(str::to_owned);
+    match node.kind() {
+        "use_declaration" => {
+            collect_table_aliases(node, text, scan);
+            collect_mlua_globs(node, text, scan);
+            return;
+        }
+        "impl_item" => {
+            let self_type = node
+                .child_by_field_name("type")
+                .and_then(|ty| type_name(ty, text));
+            let conversion = node
+                .child_by_field_name("trait")
+                .and_then(|tr| type_name(tr, text))
+                .is_some_and(|tr| LUA_CONVERSION_TRAITS.contains(&tr.as_str()));
+            if conversion && self_type.as_ref().is_some_and(|ty| defined.contains(ty)) {
+                return;
+            }
+            impl_type = self_type;
+        }
+        "function_item" | "struct_item" | "enum_item" | "union_item" | "type_item"
+        | "const_item" | "static_item" | "trait_item" => {
+            if let Some(name) = field_text(node, "name", text) {
+                owned_scope = Some(match &impl_type {
+                    Some(ty) => format!("{ty}::{name}"),
+                    None => name,
+                });
+            }
+        }
+        "call_expression" => {
+            if let Some(method) = registered_method(node, text) {
+                owned_scope = Some(format!("{scope}:{method}"));
+            }
+            if let Some(callee) = node
+                .child_by_field_name("function")
+                .and_then(|function| callee_name(function, text))
+                && TABLE_CALLS.contains(&callee.as_str())
+            {
+                push_table_hit(node, scope, callee, scan);
+            }
+        }
+        "identifier" | "type_identifier" => {
+            if let Ok(name) = node.utf8_text(text)
+                && (TABLE_TYPES.contains(&name)
+                    || (node.kind() == "identifier" && TABLE_CALLS.contains(&name)))
+            {
+                push_table_hit(node, scope, name.to_owned(), scan);
+            }
+        }
+        _ => {}
+    }
+    let scope = owned_scope.as_deref().unwrap_or(scope);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_table_hits(child, text, defined, scope, impl_type.as_deref(), scan);
+    }
+}
+
+fn push_table_hit(node: Node<'_>, scope: &str, what: String, scan: &mut TableScan) {
+    scan.hits.push(TableHit {
+        scope: scope.to_owned(),
+        what,
+        line: node.start_position().row + 1,
+    });
+}
+
+fn collect_table_aliases(node: Node<'_>, text: &[u8], scan: &mut TableScan) {
+    if node.kind() == "use_as_clause"
+        && node
+            .child_by_field_name("path")
+            .and_then(|path| path.utf8_text(text).ok())
+            .is_some_and(|path| {
+                path.rsplit("::")
+                    .next()
+                    .is_some_and(|name| TABLE_TYPES.contains(&name))
+            })
+        && let Ok(clause) = node.utf8_text(text)
+    {
+        scan.aliases.push(clause.to_owned());
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_table_aliases(child, text, scan);
+    }
+}
+
+fn collect_mlua_globs(declaration: Node<'_>, text: &[u8], scan: &mut TableScan) {
+    let from_mlua = declaration
+        .child_by_field_name("argument")
+        .and_then(|tree| tree.utf8_text(text).ok())
+        .is_some_and(|tree| tree.trim_start_matches("::").split("::").next() == Some(MLUA_CRATE));
+    if from_mlua && contains_wildcard(declaration) {
+        scan.globs
+            .extend(declaration.utf8_text(text).ok().map(str::to_owned));
+    }
+}
+
+fn contains_wildcard(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "use_wildcard" || node.children(&mut cursor).any(contains_wildcard)
+}
+
+/// The method a UserData `add_*("name", closure)` call registers: its literal
+/// name, or the source of a non-literal one such as `MetaMethod::Index`.
+fn registered_method(call: Node<'_>, text: &[u8]) -> Option<String> {
+    let function = call.child_by_field_name("function")?;
+    let registrar = match function.kind() {
+        "field_expression" => field_text(function, "field", text)?,
+        "generic_function" => field_text(function.child_by_field_name("function")?, "field", text)?,
+        _ => return None,
+    };
+    if !registrar.starts_with(METHOD_REGISTRAR_PREFIX) {
+        return None;
+    }
+    let name = call.child_by_field_name("arguments")?.named_child(0)?;
+    let source = name.utf8_text(text).ok()?;
+    Some(
+        source
+            .strip_prefix('"')
+            .and_then(|literal| literal.strip_suffix('"'))
+            .unwrap_or(source)
+            .to_owned(),
+    )
+}
+
+fn callee_name(function: Node<'_>, text: &[u8]) -> Option<String> {
+    match function.kind() {
+        "identifier" => function.utf8_text(text).ok().map(str::to_owned),
+        "field_expression" => field_text(function, "field", text),
+        "scoped_identifier" => field_text(function, "name", text),
+        "generic_function" => callee_name(function.child_by_field_name("function")?, text),
+        _ => None,
+    }
+}
+
+fn type_name(node: Node<'_>, text: &[u8]) -> Option<String> {
+    match node.kind() {
+        "type_identifier" => node.utf8_text(text).ok().map(str::to_owned),
+        "generic_type" | "reference_type" => type_name(node.child_by_field_name("type")?, text),
+        "scoped_type_identifier" => field_text(node, "name", text),
+        _ => None,
+    }
+}
+
+fn field_text(node: Node<'_>, field: &str, text: &[u8]) -> Option<String> {
+    node.child_by_field_name(field)?
+        .utf8_text(text)
+        .ok()
+        .map(str::to_owned)
+}
+
 #[test_case::test_case("#[test]\nfn test_only() { \"provider/model\"; }", false ; "test")]
 #[test_case::test_case("#[test_case(1)]\nfn test_only(_: u8) { \"provider/model\"; }", false ; "test_case")]
 #[test_case::test_case("#[cfg(test)]\nmod tests { fn test_only() { \"provider/model\"; } }", false ; "cfg_test")]
@@ -495,4 +1015,58 @@ fn source_scan_rejects_syntax_errors() {
     };
 
     assert!(error.contains(path.to_str().unwrap()), "{error}");
+}
+
+#[test_case::test_case("fn read(t: Table) {}", &["read"] ; "table_param")]
+#[test_case::test_case("fn read(v: Value) { if let Value::Table(t) = v {} }", &["read"] ; "value_table_pattern")]
+#[test_case::test_case("fn read(v: Value) { v.as_table(); }", &["read"] ; "as_table_call")]
+#[test_case::test_case("fn build(lua: &Lua) { lua.create_table(); }", &["build"] ; "create_table_call")]
+#[test_case::test_case("fn build(lua: &Lua) { lua.globals(); }", &["build"] ; "globals_call")]
+#[test_case::test_case("fn build() { quote!(lua.create_table()); }", &["build"] ; "inside_macro")]
+#[test_case::test_case("fn build(lua: &Lua) { let get = |l: &Lua| l.create_table(); }", &["build"] ; "closure_in_fn")]
+#[test_case::test_case("struct Own; impl FromLua for Own { fn from_lua(v: Value, _: &Lua) { if let Value::Table(t) = v {} } }", &[] ; "own_from_lua")]
+#[test_case::test_case("struct Own; impl IntoLua for Own { fn into_lua(self, lua: &Lua) { lua.create_table(); } }", &[] ; "own_into_lua")]
+#[test_case::test_case("impl FromLua for Foreign { fn from_lua(v: Value, _: &Lua) { v.as_table(); } }", &["Foreign::from_lua"] ; "foreign_from_lua")]
+#[test_case::test_case("struct Own; impl Own { fn read(t: Table) {} }", &["Own::read"] ; "inherent_method")]
+#[test_case::test_case("struct Own; impl UserData for Own { fn add_methods<M>(m: &mut M) { m.add_method(\"config\", |lua, _, ()| lua.create_table()); } }", &["Own::add_methods:config"] ; "userdata_method")]
+#[test_case::test_case("struct Own; impl UserData for Own { fn add_methods<M>(m: &mut M) { m.add_meta_method(MetaMethod::Index, |_, _, t: Table| ()); } }", &["Own::add_methods:MetaMethod::Index"] ; "userdata_meta_method")]
+#[test_case::test_case("struct Own { opts: Table }", &["Own"] ; "struct_field")]
+#[test_case::test_case("use mlua::{Lua, Table};", &[] ; "plain_import")]
+#[test_case::test_case("#[cfg(test)]\nmod tests { fn read(t: Table) { lua.create_table(); } }", &[] ; "test_module")]
+fn table_scan_scopes(source: &str, expected: &[&str]) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    let scopes: BTreeSet<&str> = scan.hits.iter().map(|hit| hit.scope.as_str()).collect();
+    assert_eq!(scopes, expected.iter().copied().collect());
+}
+
+#[test_case::test_case("use mlua::Table as LuaTable;" ; "direct")]
+#[test_case::test_case("use mlua::{Lua, Table as T};" ; "in_list")]
+fn table_scan_rejects_aliases(source: &str) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    assert_eq!(scan.aliases.len(), 1);
+}
+
+#[test_case::test_case("use mlua::prelude::LuaTable as Alias;" ; "prelude_alias")]
+#[test_case::test_case("use mlua::{Lua, prelude::LuaTable as Alias};" ; "prelude_alias_in_list")]
+fn table_scan_rejects_prelude_aliases(source: &str) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    assert_eq!(scan.aliases.len(), 1);
+}
+
+#[test_case::test_case("fn read(t: LuaTable) {}", &["read"] ; "lua_table_param")]
+#[test_case::test_case("use mlua::prelude::LuaTable;\nfn read(t: LuaTable) {}", &["read"] ; "prelude_import_used")]
+fn table_scan_flags_the_prelude_table_name(source: &str, expected: &[&str]) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    let scopes: BTreeSet<&str> = scan.hits.iter().map(|hit| hit.scope.as_str()).collect();
+    assert_eq!(scopes, expected.iter().copied().collect());
+}
+
+#[test_case::test_case("use mlua::prelude::*;", 1 ; "prelude_glob")]
+#[test_case::test_case("use mlua::*;", 1 ; "crate_glob")]
+#[test_case::test_case("use mlua::{Lua, prelude::*};", 1 ; "glob_in_list")]
+#[test_case::test_case("use mlua::{Lua, Value};", 0 ; "named_imports")]
+#[test_case::test_case("use serde::de::*;", 0 ; "other_crate_glob")]
+fn table_scan_rejects_mlua_globs(source: &str, expected: usize) {
+    let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
+    assert_eq!(scan.globs.len(), expected);
 }

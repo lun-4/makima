@@ -1,10 +1,26 @@
-use super::{PERMISSION_RULE_KEYS, PendingRule, PendingRules};
+use super::{PendingRule, PendingRules};
+use crate::api::util::lua_serde::from_lua_serde;
 use crate::plugin_permissions::PluginPermissions;
 use makima_agent::tools::registry::ToolRegistry;
 use makima_config::{Effect, PermissionRule, ToolKey};
 use makima_domain::LockExt;
 use makima_lua_macro::lua_fn;
-use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{Lua, Result as LuaResult};
+use serde::Deserialize;
+
+const SCOPE_EMPTY_ERR: &str = "register_permission_rule: 'scope' must be non-empty";
+const NOT_NATIVE_ERR: &str =
+    "register_permission_rule: only native tools are allowed (no wildcard or MCP)";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PermissionRuleSpec {
+    tool: String,
+    scope: String,
+    effect: Option<Effect>,
+}
+
+from_lua_serde!(PermissionRuleSpec);
 
 /// Declare an agent permission rule for a native tool. Use it to pre-allow
 /// (or pre-deny) tool calls on paths your plugin owns, like a storage
@@ -30,57 +46,22 @@ use mlua::{Lua, Result as LuaResult, Table, Value as LuaValue};
 pub(super) fn register_permission_rule(
     _lua: &Lua,
     #[ctx] pending_rules: PendingRules,
-    spec: Table,
+    spec: PermissionRuleSpec,
 ) -> LuaResult<()> {
-    for entry in spec.pairs::<String, LuaValue>() {
-        let (key, _) = entry.map_err(|_| {
-            mlua::Error::runtime("register_permission_rule: spec keys must be strings")
-        })?;
-        if !PERMISSION_RULE_KEYS.contains(&key.as_str()) {
-            return Err(mlua::Error::runtime(format!(
-                "register_permission_rule: unknown key '{key}' (valid: tool, scope, effect)"
-            )));
-        }
-    }
-
-    let tool: String = spec.get("tool").map_err(|_| {
-        mlua::Error::runtime("register_permission_rule: 'tool' must be a native tool name string")
-    })?;
-    let tool = match ToolKey::parse(&tool) {
+    let tool = match ToolKey::parse(&spec.tool) {
         Ok(ToolKey::Native(name)) => name,
-        Ok(_) => {
-            return Err(mlua::Error::runtime(
-                "register_permission_rule: only native tools are allowed (no wildcard or MCP)",
-            ));
-        }
+        Ok(_) => return Err(mlua::Error::runtime(NOT_NATIVE_ERR)),
         Err(e) => {
             return Err(mlua::Error::runtime(format!(
                 "register_permission_rule: {e}"
             )));
         }
     };
-
-    let scope: String = spec
-        .get("scope")
-        .map_err(|_| mlua::Error::runtime("register_permission_rule: 'scope' must be a string"))?;
+    let scope = spec.scope;
     if scope.is_empty() {
-        return Err(mlua::Error::runtime(
-            "register_permission_rule: 'scope' must be non-empty",
-        ));
+        return Err(mlua::Error::runtime(SCOPE_EMPTY_ERR));
     }
-
-    let effect = spec
-        .get::<Option<String>>("effect")
-        .map_err(|_| mlua::Error::runtime("register_permission_rule: 'effect' must be a string"))?;
-    let effect = match effect.as_deref() {
-        None | Some("allow") => Effect::Allow,
-        Some("deny") => Effect::Deny,
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "register_permission_rule: invalid effect '{other}' (expected \"allow\" or \"deny\")"
-            )));
-        }
-    };
+    let effect = spec.effect.unwrap_or(Effect::Allow);
 
     // A deny that covers everything is the safest rule a plugin can write, so
     // only an allow is refused.

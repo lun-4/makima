@@ -103,7 +103,8 @@ pub fn build_system_prompt_with_def(
         "\n\nEnvironment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Date: {date}",
     );
     let instructions = format!("{env}{instructions}");
-    let mut out = crate::prompt::assemble(crate::prompt::PromptId::System, slots, &instructions);
+    let mut out =
+        crate::prompt::assemble(crate::prompt::PromptId::System, slots, &instructions, vars);
 
     out.push_str(&build_mode_system_prompt(vars, def, mode));
     out

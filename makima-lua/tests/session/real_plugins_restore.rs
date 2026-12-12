@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use makima_agent::CompactionOutcome;
 use makima_agent::actor::{ActorHistory, AgentContextSnapshot};
-use makima_agent::config_change::unresolved_model;
 use makima_agent::manager::AgentResidency;
 use makima_agent::permissions::{
     DEFAULT_DENY_GUIDANCE, PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager,
@@ -45,8 +44,8 @@ use makima_lua::test_support::bounded;
 use makima_lua::test_support::{InMemoryFs, run_command};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ProviderEvent, RequestDelivery,
-    RequestOptions, StreamResponse,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelId, ModelSettings, ProviderEvent,
+    RequestDelivery, StreamResponse,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{CheckpointWriter, ClaimingWriter};
@@ -233,7 +232,7 @@ const TASK_SEND_TOOL: &str = "task_send";
 const TASK_SEND_LINE_PREFIX: &str = "Instruction line";
 const TASK_SEND_QUOTE_BAR: &str = "│ ";
 const TASK_ID: &str = "task-0123456789abcdef";
-const TASK_SHORT_ID: &str = "89abcdef";
+const TASK_UNNAMED_LABEL: &str = "subagent";
 const TASK_TURN_ID: &str = "turn-restored-result";
 const TASK_INPUT_TURN_ID: &str = "turn-requested";
 const TASK_DESCRIPTION: &str = "Review restored task reports";
@@ -274,10 +273,8 @@ const TASK_OUTPUT_TOKENS: u64 = 9;
 
 fn task_retire_host(state_dir: &Path) -> support::RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session = support::TestSession::new(
-        &support::default_model().spec(),
-        state_dir.to_str().unwrap(),
-    );
+    let mut session =
+        support::TestSession::new(support::default_model().id, state_dir.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     for (name, source) in [
@@ -370,7 +367,7 @@ impl Provider for TaskRestartProvider {
         system: &'a str,
         _: &'a Value,
         _: &'a flume::Sender<ProviderEvent>,
-        _: RequestOptions,
+        _: ModelSettings,
         _: Option<&'a SessionRef>,
         _: &'a Invocation,
         _: RequestDelivery,
@@ -410,10 +407,8 @@ impl Provider for TaskRestartProvider {
 
 fn task_restart_host(state_dir: &Path) -> support::RestartHost {
     let state = StateDir::from_path(state_dir.into());
-    let mut session = support::TestSession::new(
-        &support::default_model().spec(),
-        state_dir.to_str().unwrap(),
-    );
+    let mut session =
+        support::TestSession::new(support::default_model().id, state_dir.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
     for (name, source) in [("task", TASK_SRC), ("task_restart", TASK_RESTART_SOURCE)] {
@@ -950,7 +945,7 @@ fn glob_view_honors_the_grep_output_limit() {
 }
 
 #[test_case::test_case(Some(TASK_DESCRIPTION); "persisted_description")]
-#[test_case::test_case(None; "short_id_fallback")]
+#[test_case::test_case(None; "unnamed_fallback")]
 fn task_wait_restore_running_is_historical(description: Option<&str>) {
     let host = load_host();
     let restored = restore(
@@ -962,11 +957,11 @@ fn task_wait_restore_running_is_historical(description: Option<&str>) {
         Vec::new(),
     );
 
-    assert_eq!(restored.header.trim(), description.unwrap_or(TASK_SHORT_ID));
     assert_eq!(
-        restored.body.lines().collect::<Vec<_>>(),
-        [TASK_RUNNING, TASK_DETAILS_HINT]
+        restored.header.trim(),
+        description.unwrap_or(TASK_UNNAMED_LABEL)
     );
+    assert_eq!(restored.body.lines().collect::<Vec<_>>(), [TASK_RUNNING]);
 }
 
 #[test_case::test_case(false; "without_duration")]
@@ -1066,10 +1061,7 @@ fn task_wait_restore_wait_errors_are_not_child_failures(output: &str, status: &s
         Vec::new(),
     );
 
-    assert_eq!(
-        restored.body.lines().collect::<Vec<_>>(),
-        [status, TASK_DETAILS_HINT]
-    );
+    assert_eq!(restored.body.lines().collect::<Vec<_>>(), [status]);
     assert!(matches!(
         &restored.spans[0].spans[0].style,
         SpanStyle::Named(style) if style == "error"
@@ -1092,7 +1084,7 @@ fn task_wait_restore_legacy_output_uses_text_fallback(output: &str) {
     assert_eq!(restored.body.lines().next(), Some(TASK_LEGACY_STATUS));
     assert!(restored.body.contains(output), "{}", restored.body);
     assert!(
-        restored.body.contains(TASK_DETAILS_HINT),
+        !restored.body.contains(TASK_DETAILS_HINT),
         "{}",
         restored.body
     );
@@ -1134,11 +1126,7 @@ fn task_wait_restore_empty_report_and_expanded_details(captured: bool, message: 
 
     let expanded = restore(&host, TASK_WAIT_TOOL, input.clone(), &output, None, vec![0]);
     assert!(expanded.body.contains(message), "{}", expanded.body);
-    assert!(
-        expanded.body.contains(&format!("Task: {TASK_ID}")),
-        "{}",
-        expanded.body
-    );
+    assert!(!expanded.body.contains(TASK_ID), "{}", expanded.body);
     let turn_id = if captured {
         TASK_TURN_ID
     } else {
@@ -1310,11 +1298,7 @@ fn task_wait_restore_report_truncation_click_roundtrip(in_batch: bool) {
         vec![notice_row],
     );
     assert!(expanded.body.contains(&tail), "{}", expanded.body);
-    assert!(
-        expanded.body.contains(&format!("Task: {TASK_ID}")),
-        "{}",
-        expanded.body
-    );
+    assert!(!expanded.body.contains(TASK_ID), "{}", expanded.body);
     assert!(
         expanded.body.contains(&format!("Turn: {TASK_TURN_ID}")),
         "{}",
@@ -1861,8 +1845,8 @@ fn session_for(host: &PluginHost) -> SessionCoordinatorHandle {
         session_id: id,
         catalog: host.event_handle().session_option_catalog(),
         definitions: builtin_option_definitions(
-            "test/model",
-            [Arc::from("test/model")],
+            &ModelId::new("test", "model"),
+            [ModelId::new("test", "model")],
             false,
             false,
             false,
@@ -2196,15 +2180,10 @@ fn exec_bash_real(
     session
         .bind_actor(
             root.clone(),
-            Arc::new(move |spec| {
-                let model = Model::from_spec(&spec);
+            Arc::new(move |id| {
+                let model = Model::from_id(id);
                 let provider = Arc::clone(&prepared_provider);
-                Box::pin(async move {
-                    Ok(PreparedProvider {
-                        model: model.map_err(unresolved_model)?,
-                        provider,
-                    })
-                })
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
             }),
             Arc::new(|_| {}),
         )

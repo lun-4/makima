@@ -148,7 +148,7 @@ struct AssistantEvent<'a> {
 
 #[derive(Serialize)]
 struct AssistantMessage<'a> {
-    model: &'a str,
+    model: String,
     role: &'static str,
     content: &'a Value,
     usage: &'a TokenUsage,
@@ -326,7 +326,7 @@ fn start_print_session(
     discover: impl FnOnce(&ModelCatalog, String) -> Discovery,
 ) -> Result<PrintSession> {
     let catalog = ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy);
-    let active_provider = params.model.provider.to_string();
+    let active_provider = params.model.id.provider.to_string();
     let mut services =
         HeadlessServices::new("print", &catalog, lua_handle.clone()).ignore_stream_closed();
     let handle = smol::block_on(open(OpenRequest {
@@ -546,7 +546,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                                 cwd,
                                 session_id,
                                 tools: tool_names,
-                                model: &config.model.id,
+                                model: &config.model.id.id,
                             })?;
                         }
 
@@ -598,7 +598,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
                                         out.emit(&AssistantEvent {
                                             event_type: "assistant",
                                             message: AssistantMessage {
-                                                model: &tc.model,
+                                                model: tc.model.to_string(),
                                                 role: "assistant",
                                                 content: &content_value,
                                                 usage: &tc.usage,

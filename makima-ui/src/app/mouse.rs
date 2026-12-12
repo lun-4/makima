@@ -317,7 +317,7 @@ impl App {
                         self.open_agent_chat(id);
                         return (Dirty::YES, vec![]);
                     }
-                    if let Some(id) = self.chats[self.active_chat].post_agent_at(row, area) {
+                    if let Some(id) = self.chats[self.active_chat].agent_link_at(row, area) {
                         self.open_agent_chat(id);
                         return (Dirty::YES, vec![]);
                     } else {

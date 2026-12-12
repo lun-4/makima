@@ -1,5 +1,6 @@
 use super::TOOL_HANDLER_RETURN_ERR;
 use crate::api::ui::buf::BufHandle;
+use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_data};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use makima_agent::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
@@ -7,7 +8,8 @@ use makima_agent::tools::{Deadline, OutputFinalization, ToolContext, ToolOutputM
 use makima_agent::{BufferSnapshot, ImageMediaType, ImageSource, InstructionBlock, SharedBuf};
 use makima_config::AgentConfig;
 use makima_domain::LockExt;
-use mlua::{Lua, Table, Value as LuaValue};
+use mlua::{FromLua, Lua, UserDataRef, Value as LuaValue};
+use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +27,12 @@ pub(super) const LUA_FORMAT_MARKDOWN: &str = "markdown";
 pub(super) const LUA_FORMAT_PLAIN: &str = "plain";
 pub(super) const OUTPUT_PREVIEW_HEAD: &str = "head";
 pub(super) const OUTPUT_PREVIEW_HEAD_TAIL: &str = "head_tail";
+const BODY_KEY: &str = "body";
+const HEADER_KEY: &str = "header";
+const OUTPUT_LIMITS_KEY: &str = "output_limits";
+const OUTPUT_LIMITS_TEXT_ERR: &str = "requires a text llm_output";
+const OUTPUT_LIMITS_FORMAT_ERR: &str = "requires plain text format";
+const IMAGE_DATA_EMPTY_ERR: &str = "tool image 'data' is empty";
 
 pub(crate) struct DiffPayload {
     pub path: String,
@@ -36,6 +44,7 @@ pub(crate) struct ToolCallReply {
     pub result: ToolCallResult,
     pub snapshot: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
+    pub agent: Option<String>,
     pub live_buf: Option<Arc<SharedBuf>>,
     pub format: LuaOutputFormat,
     pub annotation: Option<String>,
@@ -65,58 +74,67 @@ impl ToolCallReply {
         val: &LuaValue,
         limits: OutputLimits,
     ) -> Self {
-        let mut result = coerce_tool_result(val);
-        let LuaValue::Table(t) = val else {
-            return Self::plain(result);
+        match ToolReply::from_lua(val.clone(), lua) {
+            Ok(ToolReply::Text(text)) => Self::plain(Ok(text)),
+            Ok(ToolReply::Reply(reply)) => Self::from_reply(*reply, limits),
+            Err(error) => Self::err(reply_error(error)),
+        }
+    }
+
+    fn from_reply(reply: ReplyTable, limits: OutputLimits) -> Self {
+        let ReplyTable {
+            fields,
+            output_limits,
+            body,
+            header,
+        } = reply;
+        let output_limits = output_limits
+            .map(|opts| opts.and_then(|opts| opts.resolve(&fields, limits)))
+            .transpose();
+        let mut result = match fields.llm_output {
+            Some(output) if fields.is_error => Err(output),
+            Some(output) => Ok(output),
+            None => Err(TOOL_HANDLER_RETURN_ERR.to_owned()),
         };
-        let (snapshot, live_buf) = Self::extract_body_handle(t);
-        let header = t
-            .get::<LuaValue>("header")
-            .ok()
-            .and_then(|v| Self::extract_snapshot(&v));
-        let format = extract_format(t);
-        let annotation = t.get::<String>("annotation").ok();
-        let instructions = extract_instructions(t);
-        let written_path = t.get::<String>("written_path").ok();
-        let diff = t.get::<String>("diff_path").ok().map(|path| DiffPayload {
-            path,
-            before: t.get::<String>("diff_before").ok().unwrap_or_default(),
-            after: t.get::<String>("diff_after").ok().unwrap_or_default(),
-        });
         // A malformed image fails the call; dropping it silently would leave
         // a caption claiming pixels the model never receives.
-        let image = match extract_image(t) {
+        let image = match fields.image.map(ToolImage::into_source).transpose() {
             Ok(image) => image,
             Err(e) => {
                 result = Err(e);
                 None
             }
         };
-        let output_limits = match extract_output_limits(t, limits) {
+        let output_limits = match output_limits {
             Ok(limits) => limits,
             Err(error) => {
                 result = Err(format!("output_limits: {error}"));
                 None
             }
         };
-        let state = match t.get::<LuaValue>("state") {
-            Ok(LuaValue::Nil) | Err(_) => None,
-            Ok(v) => crate::api::util::convert::lua_to_json(lua, &v)
-                .inspect_err(|e| tracing::warn!(error = %e, "tool state is not JSON-serializable, dropping it"))
-                .ok(),
-        };
+        let (snapshot, live_buf) = body
+            .map(|h| (Some(h.buf.take()), Some(Arc::clone(&h.buf))))
+            .unwrap_or_default();
         Self {
             result,
             snapshot,
-            header,
+            header: header.map(|h| h.buf.take()),
+            agent: fields.agent,
             live_buf,
-            format,
-            annotation,
-            instructions,
-            written_path,
-            diff,
+            format: LuaOutputFormat::from_name(fields.format.as_deref()),
+            annotation: fields.annotation,
+            instructions: fields.instructions.filter(|blocks| !blocks.is_empty()),
+            written_path: fields.written_path,
+            diff: fields.diff_path.map(|path| DiffPayload {
+                path,
+                before: fields.diff_before.unwrap_or_default(),
+                after: fields.diff_after.unwrap_or_default(),
+            }),
             image,
-            state,
+            state: fields
+                .state
+                .map(|LuaJson(state)| state)
+                .filter(|state| !state.is_null()),
             output_limits,
             deadline: None,
             timeout_cleanup: false,
@@ -167,30 +185,12 @@ impl ToolCallReply {
         self
     }
 
-    pub(super) fn extract_body_handle(
-        t: &mlua::Table,
-    ) -> (Option<BufferSnapshot>, Option<Arc<SharedBuf>>) {
-        t.get::<LuaValue>("body")
-            .ok()
-            .and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some((Some(h.buf.take()), Some(Arc::clone(&h.buf))))
-            })
-            .unwrap_or((None, None))
-    }
-
-    pub(super) fn extract_snapshot(val: &LuaValue) -> Option<BufferSnapshot> {
-        let ud = val.as_userdata()?;
-        let h = ud.borrow::<BufHandle>().ok()?;
-        Some(h.buf.take())
-    }
-
     pub fn plain(result: ToolCallResult) -> Self {
         Self {
             result,
             snapshot: None,
             header: None,
+            agent: None,
             live_buf: None,
             format: LuaOutputFormat::default(),
             annotation: None,
@@ -210,159 +210,167 @@ impl ToolCallReply {
     }
 }
 
-pub(super) fn extract_output_limits(
-    t: &Table,
-    mut limits: OutputLimits,
-) -> mlua::Result<Option<OutputLimitOptions>> {
-    let opts = match t.get::<LuaValue>("output_limits")? {
-        LuaValue::Nil => return Ok(None),
-        LuaValue::Table(opts) => opts,
-        _ => return Err(mlua::Error::runtime("expected an options table")),
-    };
-    match t.get::<LuaValue>("llm_output")? {
-        LuaValue::String(output) if output.to_str().is_ok() => {}
-        _ => return Err(mlua::Error::runtime("requires a text llm_output")),
-    }
-    for field in [
-        "image",
-        "diff_path",
-        "diff_before",
-        "diff_after",
-        "state",
-        "instructions",
-    ] {
-        if !matches!(t.get::<LuaValue>(field)?, LuaValue::Nil) {
-            return Err(mlua::Error::runtime(format!(
-                "cannot be combined with {field}"
-            )));
+impl LuaOutputFormat {
+    pub(super) fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some(LUA_FORMAT_MARKDOWN) => Self::Markdown,
+            _ => Self::Plain,
         }
     }
-    if !matches!(t.get::<LuaValue>("format")?, LuaValue::Nil)
-        && t.get::<String>("format")? != LUA_FORMAT_PLAIN
-    {
-        return Err(mlua::Error::runtime("requires plain text format"));
-    }
+}
 
-    let trailer = opts.get("trailer")?;
-    let shape = match opts.get::<Option<String>>("preview")?.as_deref() {
-        None | Some(OUTPUT_PREVIEW_HEAD) => PreviewShape::Head,
-        Some(OUTPUT_PREVIEW_HEAD_TAIL) => PreviewShape::HeadTail,
-        Some(other) => {
-            return Err(mlua::Error::runtime(format!(
-                "preview must be \"{OUTPUT_PREVIEW_HEAD}\" or \"{OUTPUT_PREVIEW_HEAD_TAIL}\", got \"{other}\""
-            )));
+/// What a tool handler returns: its output text, or a reply table.
+enum ToolReply {
+    Text(String),
+    Reply(Box<ReplyTable>),
+}
+
+struct ReplyTable {
+    fields: ReplyFields,
+    output_limits: Option<Result<OutputLimitsSpec, String>>,
+    body: Option<UserDataRef<BufHandle>>,
+    header: Option<UserDataRef<BufHandle>>,
+}
+
+#[derive(Deserialize)]
+struct ReplyFields {
+    llm_output: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+    format: Option<String>,
+    annotation: Option<String>,
+    instructions: Option<Vec<InstructionBlock>>,
+    written_path: Option<String>,
+    diff_path: Option<String>,
+    diff_before: Option<String>,
+    diff_after: Option<String>,
+    image: Option<ToolImage>,
+    state: Option<LuaJson>,
+    agent: Option<String>,
+}
+
+impl FromLua for ToolReply {
+    fn from_lua(value: LuaValue, _: &Lua) -> mlua::Result<Self> {
+        let reply = match &value {
+            LuaValue::String(text) => return Ok(Self::Text(text.to_str()?.to_owned())),
+            LuaValue::Table(reply) => reply,
+            _ => return Err(mlua::Error::runtime(TOOL_HANDLER_RETURN_ERR)),
+        };
+        let buf = |key: &str| match reply.get::<LuaValue>(key)? {
+            LuaValue::UserData(ud) => Ok(ud.borrow::<BufHandle>().ok()),
+            _ => Ok::<_, mlua::Error>(None),
+        };
+        let body = buf(BODY_KEY)?;
+        let header = buf(HEADER_KEY)?;
+        let output_limits = match reply.get::<LuaValue>(OUTPUT_LIMITS_KEY)? {
+            LuaValue::Nil => None,
+            opts => Some(from_lua(opts).map_err(reply_error)),
+        };
+        Ok(Self::Reply(Box::new(ReplyTable {
+            fields: from_lua_data(value)?,
+            output_limits,
+            body,
+            header,
+        })))
+    }
+}
+
+/// A reply error as the model reads it, without mlua's error kind prefix.
+fn reply_error(error: mlua::Error) -> String {
+    match error {
+        mlua::Error::RuntimeError(message) => message,
+        other => other.to_string(),
+    }
+}
+
+/// `image = { media_type, data }`, a base64 image the model sees.
+#[derive(Deserialize)]
+struct ToolImage {
+    media_type: String,
+    data: String,
+}
+
+impl ToolImage {
+    fn into_source(self) -> Result<ImageSource, String> {
+        let media_type = ImageMediaType::from_mime(&self.media_type).ok_or_else(|| {
+            let supported: Vec<&str> = ImageMediaType::ALL.iter().map(|m| m.mime()).collect();
+            format!(
+                "unsupported tool image media_type '{}' ({})",
+                self.media_type,
+                supported.join(", ")
+            )
+        })?;
+        // Bad base64 would land in history and fail every later request;
+        // validate once at the boundary.
+        if self.data.is_empty() {
+            return Err(IMAGE_DATA_EMPTY_ERR.to_owned());
         }
-    };
-    let lines_clipped = opts.get::<Option<bool>>("lines_clipped")?.unwrap_or(false);
-    if let Some(max_lines) = opts.get("max_lines")? {
-        limits.max_lines = max_lines;
-    }
-    if let Some(max_bytes) = opts.get("max_bytes")? {
-        limits.max_bytes = max_bytes;
-    }
-
-    Ok(Some(OutputLimitOptions {
-        deadline: None,
-        trailer,
-        shape,
-        lines_clipped,
-        limits,
-    }))
-}
-
-pub(super) fn extract_format(t: &mlua::Table) -> LuaOutputFormat {
-    let Ok(LuaValue::String(s)) = t.get::<LuaValue>("format") else {
-        return LuaOutputFormat::default();
-    };
-    let Ok(s) = s.to_str() else {
-        return LuaOutputFormat::default();
-    };
-    match &*s {
-        LUA_FORMAT_MARKDOWN => LuaOutputFormat::Markdown,
-        LUA_FORMAT_PLAIN => LuaOutputFormat::Plain,
-        _ => LuaOutputFormat::default(),
+        BASE64
+            .decode(self.data.as_bytes())
+            .map_err(|e| format!("tool image 'data' is not valid base64: {e}"))?;
+        Ok(ImageSource::new(media_type, Arc::from(self.data)))
     }
 }
 
-pub(super) fn extract_image(t: &mlua::Table) -> Result<Option<ImageSource>, String> {
-    let entry = match t.get::<LuaValue>("image") {
-        Ok(LuaValue::Table(entry)) => entry,
-        Ok(LuaValue::Nil) | Err(_) => return Ok(None),
-        Ok(other) => {
-            return Err(format!(
-                "tool 'image' field must be a table {{ media_type, data }}, got {}",
-                other.type_name()
-            ));
+/// `output_limits`: how the host bounds a plain-text `llm_output`.
+#[derive(Deserialize)]
+struct OutputLimitsSpec {
+    trailer: Option<String>,
+    preview: Option<String>,
+    #[serde(default)]
+    lines_clipped: bool,
+    max_lines: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+impl OutputLimitsSpec {
+    fn resolve(
+        self,
+        reply: &ReplyFields,
+        mut limits: OutputLimits,
+    ) -> Result<OutputLimitOptions, String> {
+        if reply.llm_output.is_none() {
+            return Err(OUTPUT_LIMITS_TEXT_ERR.to_owned());
         }
-    };
-    let media_type = entry
-        .get::<String>("media_type")
-        .map_err(|_| "tool image is missing 'media_type'".to_owned())?;
-    let media_type = ImageMediaType::from_mime(&media_type).ok_or_else(|| {
-        let supported: Vec<&str> = ImageMediaType::ALL.iter().map(|m| m.mime()).collect();
-        format!(
-            "unsupported tool image media_type '{media_type}' ({})",
-            supported.join(", ")
-        )
-    })?;
-    let data = entry
-        .get::<String>("data")
-        .map_err(|_| "tool image is missing base64 'data'".to_owned())?;
-    // Bad base64 would land in history and fail every later request;
-    // validate once at the boundary.
-    if data.is_empty() {
-        return Err("tool image 'data' is empty".to_owned());
-    }
-    BASE64
-        .decode(data.as_bytes())
-        .map_err(|e| format!("tool image 'data' is not valid base64: {e}"))?;
-    Ok(Some(ImageSource::new(media_type, Arc::from(data))))
-}
-
-pub(super) fn extract_instructions(t: &mlua::Table) -> Option<Vec<InstructionBlock>> {
-    let Ok(LuaValue::Table(arr)) = t.get::<LuaValue>("instructions") else {
-        return None;
-    };
-    let mut blocks = Vec::new();
-    for pair in arr.sequence_values::<LuaValue>() {
-        let Ok(LuaValue::Table(entry)) = pair else {
-            continue;
-        };
-        let Ok(path) = entry.get::<String>("path") else {
-            continue;
-        };
-        let Ok(content) = entry.get::<String>("content") else {
-            continue;
-        };
-        blocks.push(InstructionBlock { path, content });
-    }
-    if blocks.is_empty() {
-        None
-    } else {
-        Some(blocks)
-    }
-}
-
-pub(super) fn extract_tool_output(t: &Table) -> mlua::Result<Option<String>> {
-    match t.get::<LuaValue>("llm_output")? {
-        LuaValue::Nil => Ok(None),
-        LuaValue::String(output) => output.to_str().map(|output| Some(output.to_owned())),
-        _ => Err(mlua::Error::runtime("tool output must be a string")),
-    }
-}
-
-pub(crate) fn coerce_tool_result(result: &LuaValue) -> ToolCallResult {
-    match result {
-        LuaValue::String(s) => s.to_str().map(|s| s.to_owned()).map_err(|e| e.to_string()),
-        LuaValue::Table(t) => match extract_tool_output(t) {
-            Ok(Some(output))
-                if matches!(t.get::<LuaValue>("is_error"), Ok(LuaValue::Boolean(true))) =>
-            {
-                Err(output)
+        let sidecars = [
+            ("image", reply.image.is_some()),
+            ("diff_path", reply.diff_path.is_some()),
+            ("diff_before", reply.diff_before.is_some()),
+            ("diff_after", reply.diff_after.is_some()),
+            ("state", reply.state.is_some()),
+            ("instructions", reply.instructions.is_some()),
+        ];
+        if let Some((field, _)) = sidecars.iter().find(|(_, present)| *present) {
+            return Err(format!("cannot be combined with {field}"));
+        }
+        if reply
+            .format
+            .as_deref()
+            .is_some_and(|format| format != LUA_FORMAT_PLAIN)
+        {
+            return Err(OUTPUT_LIMITS_FORMAT_ERR.to_owned());
+        }
+        let shape = match self.preview.as_deref() {
+            None | Some(OUTPUT_PREVIEW_HEAD) => PreviewShape::Head,
+            Some(OUTPUT_PREVIEW_HEAD_TAIL) => PreviewShape::HeadTail,
+            Some(other) => {
+                return Err(format!(
+                    "preview must be \"{OUTPUT_PREVIEW_HEAD}\" or \"{OUTPUT_PREVIEW_HEAD_TAIL}\", got \"{other}\""
+                ));
             }
-            Ok(Some(output)) => Ok(output),
-            Ok(None) | Err(_) => Err(TOOL_HANDLER_RETURN_ERR.to_string()),
-        },
-        _ => Err(TOOL_HANDLER_RETURN_ERR.to_string()),
+        };
+        if let Some(max_lines) = self.max_lines {
+            limits.max_lines = max_lines;
+        }
+        if let Some(max_bytes) = self.max_bytes {
+            limits.max_bytes = max_bytes;
+        }
+        Ok(OutputLimitOptions {
+            deadline: None,
+            trailer: self.trailer,
+            shape,
+            lines_clipped: self.lines_clipped,
+            limits,
+        })
     }
 }

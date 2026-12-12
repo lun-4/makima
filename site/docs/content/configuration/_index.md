@@ -160,6 +160,7 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `compaction_strategy` | String | `summary` | - | Compaction strategy new agents use, by its `makima.compaction` name: `summary`, `instruct`, `auto` or a plugin's. A child inherits its parent's choice and a resumed agent keeps its saved one |
+| `identity_name` | String | `makima` | - | Name the agent gives itself in the default identity prompt (a plugin's identity slot replaces that text whole). The default assistant label shows it lowercased |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Windows shell for the bash tool: auto (Git Bash from GIT_INSTALL_ROOT, else cmd), cmd, or powershell; Unix ignores it |
@@ -246,7 +247,7 @@ makima.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `auto_mode` | boolean | `false` | - | Classify every bash command before executing it (accept/deny with reason). |
-| `auto_model` | string | - | - | Model spec for the bash auto-mode classifier. Unset: inherits the current session model. |
+| `auto_model` | string | - | - | Model for the bash auto-mode classifier, as `provider/model-id`. Unset: inherits the current session model. |
 | `auto_timeout_secs` | integer | `30` | 5 | Stop the auto-mode classifier after this many seconds and fall back to normal permission handling. |
 | `background_on_timeout` | boolean | `false` | - | Move a command that hits its timeout to the background instead of killing it. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool's model output. |

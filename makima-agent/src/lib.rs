@@ -9,6 +9,7 @@ pub mod journal;
 pub mod login;
 pub mod manager;
 pub mod mcp;
+pub mod message_labels;
 pub mod paths;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
 pub use mcp::protocol::PromptRole;

@@ -15,7 +15,7 @@ use super::hooks::run_pre_tool_call_hook;
 use super::modules::install_compiler;
 use super::plugins::{PluginMap, PluginOwner, ToolKeys};
 use super::request::Request;
-use super::restore::extract_restore_reply;
+use super::restore::RestoreReply;
 use super::task::{
     CommandTaskInvocation, DelegatedTool, KillReason, SPAWN_QUEUE_NOT_INIT, TaskCell, TaskHandle,
     TaskScope, active_task, active_task_id, current_managed_turn, dispatch_host_autocmd,
@@ -54,7 +54,7 @@ use makima_commands::{
 };
 use makima_config::Shell;
 use makima_domain::LockExt;
-use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 use test_case::test_case;
 
 static EMPTY_BUNDLE: Dir<'static> = Dir::new("", &[]);
+const LINKED_AGENT: &str = "agent-linked";
 
 /// A call the bridge sent because the agent had a hook is rejected, and
 /// its tool never runs, when the hook was cleared before the runtime
@@ -791,8 +792,9 @@ fn lifecycle_events_from_distinct_providers_do_not_coalesce(
     assert!(!lifecycle_superseded(&this, &pending));
 }
 
-#[test]
-fn from_lua_value_table_with_body_and_header() {
+#[test_case(Some(LINKED_AGENT) ; "linked")]
+#[test_case(None ; "unlinked")]
+fn from_lua_value_table_with_body_and_header(agent: Option<&str>) {
     let lua = test_lua();
     let body_handle = lua.create_userdata(make_buf_handle("body line")).unwrap();
     let hdr_handle = lua.create_userdata(make_buf_handle("hdr line")).unwrap();
@@ -800,10 +802,12 @@ fn from_lua_value_table_with_body_and_header() {
     t.set("llm_output", "text").unwrap();
     t.set("body", body_handle).unwrap();
     t.set("header", hdr_handle).unwrap();
+    t.set("agent", agent).unwrap();
     let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert_eq!(reply.result, Ok("text".to_string()));
     assert_eq!(reply.snapshot.unwrap().first_line_text(), "body line");
     assert_eq!(reply.header.unwrap().first_line_text(), "hdr line");
+    assert_eq!(reply.agent.as_deref(), agent);
 }
 
 #[test]
@@ -985,23 +989,26 @@ fn extract_restore_reply_userdata_returns_body_only() {
     let handle = make_buf_handle("restored line");
     let ud = lua.create_userdata(handle).unwrap();
     let val = LuaValue::UserData(ud);
-    let reply = extract_restore_reply(&val).expect("should extract from userdata");
+    let reply = RestoreReply::from_lua(val, &lua).expect("should extract from userdata");
     assert_eq!(reply.body.unwrap().first_line_text(), "restored line");
     assert!(reply.header.is_none());
 }
 
-#[test]
-fn extract_restore_reply_table_with_body_and_header() {
+#[test_case(Some(LINKED_AGENT) ; "linked")]
+#[test_case(None ; "unlinked")]
+fn extract_restore_reply_table_with_body_and_header(agent: Option<&str>) {
     let lua = test_lua();
     let body = lua.create_userdata(make_buf_handle("body")).unwrap();
     let header = lua.create_userdata(make_buf_handle("header")).unwrap();
     let t = lua.create_table().unwrap();
     t.set("body", body).unwrap();
     t.set("header", header).unwrap();
+    t.set("agent", agent).unwrap();
     let val = LuaValue::Table(t);
-    let reply = extract_restore_reply(&val).unwrap();
+    let reply = RestoreReply::from_lua(val, &lua).unwrap();
     assert_eq!(reply.body.unwrap().first_line_text(), "body");
     assert_eq!(reply.header.unwrap().first_line_text(), "header");
+    assert_eq!(reply.agent.as_deref(), agent);
 }
 
 fn enqueue_test_lua() -> Lua {

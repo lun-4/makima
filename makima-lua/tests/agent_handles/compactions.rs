@@ -516,7 +516,7 @@ fn assert_request_inputs(invocation: &CompactionInvocation, request: &CapturedRe
     let inputs = invocation.request_inputs().unwrap();
     assert_eq!(inputs.system, request.system);
     assert_eq!(inputs.schemas, request.tools);
-    assert_eq!(inputs.model.spec(), request.model);
+    assert_eq!(inputs.model.id.to_string(), request.model);
     assert_eq!(inputs.options, request.options);
 }
 
@@ -1430,19 +1430,20 @@ fn bundled_summary_runs_with_standard_options_and_keeps_a_truncated_reply() {
                         {{ role = "assistant", content = {{ {{ type = "text", text = "{FIRST_REPLY}" }} }} }},
                     }},
                 }}))
-                assert(child:set_model(ctx, {{ spec = "{FAST_MODEL}", thinking = "low", fast = true }}))
+                assert(child:set_model(ctx, {{ {fast_model}, thinking = "low", fast = true }}))
                 local done = assert(assert(child:compact(ctx)):wait(ctx))
                 assert(done.status == "completed", tostring(done.error))
                 local history = assert(child:history(ctx))
                 assert(#history == 2 and history[2].content[1].text == "{SUMMARY_TEXT}", makima.json.encode(history))
                 assert(child:close(ctx))
-                "#
+                "#,
+                fast_model = support::lua_model(FAST_MODEL)
             ),
         );
         let summary = fixture.request().await;
         assert!(summary.system.starts_with(SUMMARY_SYSTEM_PREFIX));
         assert_eq!(summary.model, FAST_MODEL);
-        assert_eq!(summary.options, RequestOptions::default());
+        assert_eq!(summary.options, ModelSettings::default());
         let mut truncated = support::canned_reply(SUMMARY_TEXT);
         truncated.stop_reason = Some(StopReason::MaxTokens);
         summary.reply.send(truncated).unwrap();

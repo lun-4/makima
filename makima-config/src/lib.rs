@@ -58,6 +58,7 @@ pub const DEFAULT_MAX_ACTIVE_AGENTS: usize = 64;
 pub const DEFAULT_MAX_RETAINED_AGENTS: usize = 1024;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_COMPACTION_STRATEGY: &str = "summary";
+pub const DEFAULT_IDENTITY_NAME: &str = "makima";
 const DISABLE_AUTOCOMPACT_ENV: &str = "MAKIMA_DISABLE_AUTOCOMPACT";
 /// What one turn asks to generate. A number of makima's own choosing rather than
 /// "whatever the window can spare", because the latter ties the output cap to a
@@ -108,6 +109,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "memory",
     "mode_plan_override",
     "model",
+    "model_labels",
     "options",
     "perf",
     "plan_submit_tool",
@@ -725,6 +727,7 @@ pub struct AgentFileConfig {
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub compaction_strategy: Option<String>,
+    pub identity_name: Option<String>,
     pub stale_read_check: Option<bool>,
     pub rtk: Option<bool>,
     pub shell: Option<Shell>,
@@ -749,6 +752,7 @@ impl AgentFileConfig {
             compaction_instructions,
             post_compaction_instructions,
             compaction_strategy,
+            identity_name,
             stale_read_check,
             rtk,
             shell
@@ -1189,6 +1193,14 @@ pub struct AgentConfig {
     pub compaction_strategy: String,
 
     #[config(
+        ty = "String",
+        default = "DEFAULT_IDENTITY_NAME.to_owned()",
+        default_doc = "makima",
+        desc = "Name the agent gives itself in the default identity prompt (a plugin's identity slot replaces that text whole). The default assistant label shows it lowercased"
+    )]
+    pub identity_name: String,
+
+    #[config(
         default = true,
         desc = "Require re-reading a file that changed on disk before editing it"
     )]
@@ -1257,6 +1269,9 @@ impl AgentConfig {
             compaction_strategy: file
                 .compaction_strategy
                 .unwrap_or_else(|| DEFAULT_COMPACTION_STRATEGY.to_owned()),
+            identity_name: file
+                .identity_name
+                .unwrap_or_else(|| DEFAULT_IDENTITY_NAME.to_owned()),
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),

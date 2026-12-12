@@ -12,13 +12,14 @@ use std::time::Duration;
 use async_lock::{RwLock, RwLockReadGuardArc, RwLockWriteGuardArc};
 use event_listener::{Event, EventListener};
 use imbl::{OrdMap, OrdSet};
-use makima_domain::StoredTokenUsage;
 use makima_domain::add_cost;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::{generate_title, normalize_title};
+use makima_domain::{ModelId, StoredTokenUsage};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::now_epoch;
+use makima_storage::session_state::StoredOptions;
 use makima_storage::session_state::{
     ParentLink, SessionStateReducer, SessionStateView, StateChange, StateFoldError,
     StoredAgentConfig, StoredAgentRecord, StoredDelivery, StoredDeliveryOp, StoredPayload,
@@ -204,7 +205,7 @@ pub struct JournalCommit {
 pub struct SessionUsage {
     pub tokens: TokenUsage,
     pub cost: Option<f64>,
-    pub by_model: HashMap<String, StoredTokenUsage>,
+    pub by_model: HashMap<ModelId, StoredTokenUsage>,
 }
 
 impl SessionUsage {
@@ -237,7 +238,7 @@ pub struct SessionJournalSnapshot {
     pub posts: Arc<Vec<StoredPost>>,
     title: Option<Arc<str>>,
     cwd: Arc<str>,
-    model: Arc<str>,
+    model: Option<ModelId>,
     parent: Option<ParentLink>,
     root: Option<AgentId>,
     rootless_history: Option<HistorySnapshot>,
@@ -266,8 +267,8 @@ impl SessionJournalSnapshot {
         &self.cwd
     }
 
-    pub fn model(&self) -> &str {
-        &self.model
+    pub fn model(&self) -> Option<&ModelId> {
+        self.model.as_ref()
     }
 
     pub fn parent(&self) -> Option<&ParentLink> {
@@ -310,7 +311,7 @@ impl SessionJournalSnapshot {
         self.updated_at = session.updated_at;
         self.title = (!session.title_is_default()).then(|| Arc::from(session.title.as_str()));
         self.cwd = Arc::from(session.cwd.as_str());
-        self.model = Arc::from(session.model.as_str());
+        self.model = Some(session.model.clone());
         self.parent = session.parent().cloned();
         self.root = session.root_agent_id();
         self.rootless_history = self.root.is_none().then(|| session.history_snapshot());
@@ -336,13 +337,13 @@ impl SessionJournalSnapshot {
             })
         {
             self.cwd = Arc::from(config.cwd.as_str());
-            self.model = Arc::from(config.model.as_str());
+            self.model = Some(config.model.clone());
         }
     }
 
     fn set_root_header(&mut self, config: &StoredAgentConfig) {
         self.cwd = Arc::from(config.cwd.as_str());
-        self.model = Arc::from(config.model.as_str());
+        self.model = Some(config.model.clone());
     }
 
     fn reduced(&self) -> Result<SessionStateReducer, StateFoldError> {
@@ -426,7 +427,7 @@ impl SessionJournalSnapshot {
             posts: Arc::default(),
             title: None,
             cwd: Arc::default(),
-            model: Arc::default(),
+            model: None,
             parent: None,
             root: None,
             rootless_history: None,
@@ -1237,14 +1238,14 @@ impl SessionJournal {
         self.lock().ready.usage.cost
     }
 
-    pub(crate) fn record_usage(&self, model: &str, tokens: TokenUsage, cost: Option<f64>) {
+    pub(crate) fn record_usage(&self, model: &ModelId, tokens: TokenUsage, cost: Option<f64>) {
         let mut state = self.lock();
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
         let usage = Arc::make_mut(&mut snapshot.usage);
         usage.tokens += tokens;
         add_cost(&mut usage.cost, cost);
-        *usage.by_model.entry(model.to_owned()).or_default() += tokens.billed(cost);
+        *usage.by_model.entry(model.clone()).or_default() += tokens.billed(cost);
         if self.persistent {
             let record = SessionRecord::Usage {
                 token_usage: usage.tokens,
@@ -2096,7 +2097,7 @@ impl SessionJournal {
         incarnation: JournalIncarnation,
         generation: u64,
         config: StoredAgentConfig,
-        options: Option<BTreeMap<String, String>>,
+        options: Option<StoredOptions>,
         context_updates: Vec<ContextUpdate>,
     ) -> Result<u64, JournalError> {
         self.record_config_bound(
@@ -2115,7 +2116,7 @@ impl SessionJournal {
         agent: AgentId,
         generation: u64,
         mut config: StoredAgentConfig,
-        options: Option<BTreeMap<String, String>>,
+        options: Option<StoredOptions>,
         context_updates: Vec<ContextUpdate>,
     ) -> Result<u64, JournalError> {
         self.commit_with(|snapshot| {
@@ -2850,7 +2851,7 @@ impl SessionJournal {
         entry.snapshot.context_events = Arc::clone(&state.ready.context_events);
         entry.snapshot.title = state.ready.title.clone();
         entry.snapshot.cwd = Arc::clone(&state.ready.cwd);
-        entry.snapshot.model = Arc::clone(&state.ready.model);
+        entry.snapshot.model = state.ready.model.clone();
         entry.snapshot.root = state.ready.root;
         entry.snapshot.usage = Arc::clone(&state.ready.usage);
         entry.snapshot.tool_outputs = Arc::clone(&state.ready.tool_outputs);

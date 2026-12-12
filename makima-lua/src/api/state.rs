@@ -12,14 +12,22 @@ use makima_agent::{
         StateSlotSpec,
     },
 };
-use mlua::{Function, Lua, MultiValue, Table, UserData, UserDataMethods, UserDataRef, Value};
+use mlua::{
+    FromLua, Function, IntoLua, Lua, MultiValue, Table, UserData, UserDataMethods, UserDataRef,
+    Value,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::api::agent::LuaAgent;
 use crate::api::registry::PluginRegistry;
 use crate::{
     api::util::{
         convert::{state_value_from_lua, state_value_to_lua},
         ctx::LuaCtx,
+        lua_serde::{
+            error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+        },
         pair::{Pair, err_pair, pair},
     },
     runtime::{deny_delegated_registration, require_plugin_load},
@@ -28,17 +36,75 @@ use crate::{
 const MAX_LUA_REVISION: f64 = 9_007_199_254_740_991.0;
 const CALLBACK_WRAPPER: &str =
     "local callback, event = ...; return function(ctx) return callback(ctx, event) end";
+const SPEC_TYPE: &str = "state slot spec";
+const MIGRATE_KEY: &str = "migrate";
+const CALLBACK_KEYS: [&str; 1] = [MIGRATE_KEY];
+const AGENT_KEY: &str = "agent";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    Agent,
-    Session,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateSlotFields {
+    scope: StateScope,
+    version: u32,
+}
+
+/// `makima.state.register` spec; `migrate` is a function, read by hand.
+struct StateSlotOpts {
+    scope: StateScope,
+    version: u32,
+    migrate: Option<Function>,
+}
+
+impl FromLua for StateSlotOpts {
+    fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
+        let Value::Table(spec) = &value else {
+            return Err(table_expected(&value, SPEC_TYPE));
+        };
+        let migrate = spec.get(MIGRATE_KEY)?;
+        reject_unknown_callbacks(spec.pairs(), &CALLBACK_KEYS)?;
+        let fields: StateSlotFields = from_lua_data(value)?;
+        if fields.version == 0 {
+            return Err(mlua::Error::runtime("state slot version must be positive"));
+        }
+        Ok(Self {
+            scope: fields.scope,
+            version: fields.version,
+            migrate,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct MutateOpts {
+    expect: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct StateChangeFields {
+    revision: u64,
+    reason: StateChangeReason,
+}
+
+/// The event an `on_change` callback receives; `agent` is a handle, set by hand.
+struct StateChange {
+    fields: StateChangeFields,
+    agent: Option<LuaAgent>,
+}
+
+impl IntoLua for StateChange {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+        let value = to_lua(lua, &self.fields)?;
+        if let Value::Table(event) = &value {
+            event.set(AGENT_KEY, self.agent)?;
+        }
+        Ok(value)
+    }
 }
 
 struct Definition {
     plugin: Arc<str>,
     key: String,
-    scope: Scope,
+    scope: StateScope,
     version: u32,
     migrate: Option<Function>,
     callbacks: Mutex<Vec<Function>>,
@@ -90,7 +156,7 @@ pub(crate) fn create_state_table(
     table.set("null", Value::NULL)?;
     table.set(
         "register",
-        lua.create_function(move |lua, (name, spec): (String, Table)| {
+        lua.create_function(move |lua, (name, spec): (String, StateSlotOpts)| {
             deny_delegated_registration(lua)?;
             require_plugin_load(lua, &plugin, "makima.state.register")?;
             if name.is_empty() || name.contains('/') {
@@ -104,28 +170,12 @@ pub(crate) fn create_state_table(
                     "state slot plan/state is reserved for the host",
                 ));
             }
-            for key in spec.clone().pairs::<String, Value>() {
-                if !matches!(key?.0.as_str(), "scope" | "version" | "migrate") {
-                    return Err(mlua::Error::runtime(
-                        "unknown state slot registration field",
-                    ));
-                }
-            }
-            let scope = match spec.get::<String>("scope")?.as_str() {
-                "agent" => Scope::Agent,
-                "session" => Scope::Session,
-                _ => return Err(mlua::Error::runtime("state scope must be agent or session")),
-            };
-            let version = spec.get::<u32>("version")?;
-            if version == 0 {
-                return Err(mlua::Error::runtime("state slot version must be positive"));
-            }
             let definition = Arc::new(Definition {
                 plugin: plugin.clone(),
                 key: key.clone(),
-                scope,
-                version,
-                migrate: spec.get("migrate")?,
+                scope: spec.scope,
+                version: spec.version,
+                migrate: spec.migrate,
                 callbacks: Mutex::default(),
             });
             let mut definitions = pending.0.lock_unpoisoned();
@@ -147,10 +197,7 @@ fn host_slot(
         .journal()
         .register_state(StateSlotSpec {
             key: definition.key.clone(),
-            scope: match definition.scope {
-                Scope::Agent => StateScope::Agent,
-                Scope::Session => StateScope::Session,
-            },
+            scope: definition.scope,
             version: definition.version,
         })
         .map_err(|error| error.to_string())
@@ -232,14 +279,12 @@ fn value_result(
     }
 }
 
-fn expected_revision(opts: Option<Table>) -> Result<Option<StateRevision>, String> {
+fn expected_revision(opts: Option<Value>) -> Result<Option<StateRevision>, String> {
     let Some(opts) = opts else {
         return Ok(None);
     };
-    let value = opts
-        .raw_get::<Option<f64>>("expect")
-        .map_err(|error| error.to_string())?;
-    value
+    let MutateOpts { expect } = from_lua(opts).map_err(|error| error_text(&error))?;
+    expect
         .map(|value| {
             if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_LUA_REVISION
             {
@@ -256,7 +301,7 @@ fn mutate(
     this: &LuaStateSlot,
     ctx: &LuaCtx,
     value: Option<Value>,
-    opts: Option<Table>,
+    opts: Option<Value>,
 ) -> Result<u64, String> {
     validate_slot(lua, this)?;
     ctx.validate_state_write(lua)?;
@@ -292,13 +337,13 @@ impl UserData for LuaStateSlot {
         });
         methods.add_method(
             "set",
-            |lua, this, (ctx, value, opts): (UserDataRef<LuaCtx>, Value, Option<Table>)| {
+            |lua, this, (ctx, value, opts): (UserDataRef<LuaCtx>, Value, Option<Value>)| {
                 Ok(pair(mutate(lua, this, &ctx, Some(value), opts)))
             },
         );
         methods.add_method(
             "delete",
-            |lua, this, (ctx, opts): (UserDataRef<LuaCtx>, Option<Table>)| {
+            |lua, this, (ctx, opts): (UserDataRef<LuaCtx>, Option<Value>)| {
                 Ok(pair(mutate(lua, this, &ctx, None, opts)))
             },
         );
@@ -439,18 +484,13 @@ pub(crate) fn dispatch(lua: &Lua, target: AgentRef, event: StateChangeEvent) -> 
         .map_err(mlua::Error::runtime)?;
     let callbacks = definition.callbacks.lock_unpoisoned().clone();
     for callback in callbacks {
-        let data = lua.create_table()?;
-        if let Some(agent) = &event_agent {
-            data.set("agent", agent.clone())?;
-        }
-        data.set("revision", event.revision.0)?;
-        data.set(
-            "reason",
-            match event.reason {
-                StateChangeReason::Commit => "commit",
-                StateChangeReason::Resume => "resume",
+        let data = StateChange {
+            fields: StateChangeFields {
+                revision: event.revision.0,
+                reason: event.reason,
             },
-        )?;
+            agent: event_agent.clone(),
+        };
         let work = lua
             .load(CALLBACK_WRAPPER)
             .set_name("=state_on_change")
@@ -478,7 +518,7 @@ pub(crate) fn retained(
         .and_then(|store| store.0.get(key).cloned());
     let result = (|| {
         let definition = definition.ok_or("state_slot_unavailable")?;
-        if definition.scope != Scope::Agent {
+        if definition.scope != StateScope::Agent {
             return Err("state slot is not agent-scoped".into());
         }
         read_value(lua, ctx, &definition, &access)
@@ -517,8 +557,26 @@ mod tests {
     use super::observe;
     use crate::runtime::RequestTx;
     use makima_agent::{AgentId, AgentLimits, AgentManagerHandle};
-    use mlua::Lua;
+    use mlua::{FromLua, Lua, Value};
     use std::sync::Arc;
+
+    use super::StateSlotOpts;
+
+    const MISSPELLED_CALLBACK_ERR: &str = "unknown field `migrat`, callbacks are `migrate`";
+
+    #[test]
+    fn misspelled_migrate_callback_is_rejected() {
+        let lua = Lua::new();
+        let spec: Value = lua
+            .load("return { scope = 'agent', version = 1, migrat = function() end }")
+            .eval()
+            .unwrap();
+        let error = StateSlotOpts::from_lua(spec, &lua).err().unwrap();
+        assert!(
+            error.to_string().contains(MISSPELLED_CALLBACK_ERR),
+            "{error}"
+        );
+    }
 
     #[test]
     fn state_observer_does_not_keep_manager_or_journal_alive() {

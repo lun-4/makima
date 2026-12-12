@@ -1,9 +1,9 @@
 use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
-use makima_domain::StoredThinking;
 use makima_domain::id::MakimaId;
 use makima_domain::title::normalize_title;
+use makima_domain::{ModelId, StoredThinking};
 use makima_storage::{session_lock, sessions::SessionRecord};
 
 use crate::permissions::{PermissionManager, PermissionSnapshot};
@@ -35,9 +35,9 @@ pub struct ResetSeed {
 }
 
 impl ResetSeed {
-    pub fn new(model_spec: &str, cwd: &Path) -> Self {
+    pub fn new(model: ModelId, cwd: &Path) -> Self {
         Self {
-            session: StoredSession::new(model_spec, &cwd.to_string_lossy()),
+            session: StoredSession::new(model, &cwd.to_string_lossy()),
             config: None,
         }
     }
@@ -49,7 +49,7 @@ impl ResetSeed {
         let config = root
             .effective_config()?
             .ok_or_else(|| ManagerError::NonLiveAgent(root.id()))?;
-        let mut seed = Self::new(&config.model.spec(), config.context.cwd());
+        let mut seed = Self::new(config.model.id.clone(), config.context.cwd());
         seed.config = Some((config, permissions.snapshot()));
         Ok(seed)
     }
@@ -118,7 +118,7 @@ mod tests {
     const SPEC: &str = "anthropic/claude-opus-5";
 
     fn model(fast: FastSupport) -> Model {
-        let mut model = Model::from_spec(SPEC).unwrap();
+        let mut model = Model::from_id(ModelId::parse(SPEC).unwrap());
         model.fast_support = Some(fast);
         model
     }
@@ -131,7 +131,7 @@ mod tests {
             workflow: false,
             thinking: Default::default(),
         };
-        let mut seed = ResetSeed::new(SPEC, Path::new("."));
+        let mut seed = ResetSeed::new(ModelId::parse(SPEC).unwrap(), Path::new("."));
         seed.config = Some((
             Arc::new(EffectiveAgentConfig::new(settings, AgentMode::Build)),
             PermissionSnapshot::default(),

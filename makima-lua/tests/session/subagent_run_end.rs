@@ -26,7 +26,7 @@ use makima_lua::orchestration::{OrchestrationServices, TrustedTarget};
 use makima_lua::test_support::run_command;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, Invocation, Message, Model, ProviderEvent, RequestDelivery, RequestOptions, Role,
+    AgentError, Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery, Role,
     StreamResponse,
 };
 use serde_json::{Value, json};
@@ -219,7 +219,7 @@ impl Provider for GatedProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -264,7 +264,7 @@ impl Provider for CancelThenRecoverProvider {
         _system: &'a str,
         _tools: &'a Value,
         event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -295,7 +295,7 @@ impl Provider for FailOnceProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -320,7 +320,7 @@ impl Provider for PendingProvider {
         _system: &'a str,
         _tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
-        _opts: RequestOptions,
+        _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,

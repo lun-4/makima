@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use makima_agent::{AgentId, AgentRef, SharedBuf};
-use makima_commands::{CommandArguments, PositionalArgument};
+use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
+use serde::Serialize;
 use strum::{EnumString, VariantNames};
 
 use crate::api::util::convert::json_to_lua;
@@ -15,7 +16,39 @@ use crate::api::util::pair::{Pair, try_pair};
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+/// A typed command argument value as Lua sees it: one value, or a list for a
+/// variadic argument.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ArgumentValues {
+    One(ArgumentScalar),
+    Many(Vec<ArgumentScalar>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ArgumentScalar {
+    Text(String),
+    Integer(i64),
+    Model(ModelQuery),
+}
+
+impl From<&ArgumentValue> for ArgumentScalar {
+    fn from(value: &ArgumentValue) -> Self {
+        match value {
+            ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
+                Self::Text(value.as_ref().to_owned())
+            }
+            ArgumentValue::Integer(value) => Self::Integer(*value),
+            ArgumentValue::Model(query) => Self::Model(query.clone()),
+            ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
+                Self::Text(value.to_string_lossy().into_owned())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StatusEntry {
     pub text: String,
     pub style: String,
@@ -611,6 +644,8 @@ pub enum UiAction {
         scroll_top: u16,
     },
     Builtin(BuiltinAction),
+    /// A plugin set or withdrew this label's policy: cached labels are stale.
+    MessageLabelChanged(crate::api::ui::label::MessageLabel),
 }
 
 /// Hand an action to the UI event loop. A full or closed channel means the

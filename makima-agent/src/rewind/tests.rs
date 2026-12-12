@@ -12,6 +12,7 @@ use crate::{
     tools::NullProvider,
 };
 use futures_lite::future::poll_once;
+use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{ContentBlock, Message, Model, Role, TokenUsage};
 use makima_storage::{
@@ -54,7 +55,7 @@ const CHECKPOINT: &str = "the checkpoint";
 fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new("test", "/");
+        let session = StoredSession::new(ModelId::new("test", "test"), "/");
         initialize_session_log(directory.path(), &session).unwrap();
         let path = directory.path().join(format!("{}.jsonl", session.id));
         let (entered, writing) = flume::bounded(1);
@@ -193,7 +194,7 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
 fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new("test", "/");
+        let session = StoredSession::new(ModelId::new("test", "test"), "/");
         let path = directory.path().join(format!("{}.jsonl", session.id));
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
@@ -320,7 +321,7 @@ fn durable_fork_restores_history_and_input(torn_tail: bool, redo: bool) {
 fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
-        let session = StoredSession::new(TEST_MODEL, ".");
+        let session = StoredSession::new(ModelId::parse(TEST_MODEL).unwrap(), ".");
         let writer = SessionWriter::open_session(directory.path(), &session).unwrap();
         let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let journal = manager.journal();
@@ -336,7 +337,7 @@ fn fork_note_lists_only_graph_descendants(rewind_child: bool) {
         let config = EffectiveAgentConfig::new(
             RunSettings {
                 provider: Arc::new(NullProvider),
-                model: Model::from_spec(TEST_MODEL).unwrap(),
+                model: Model::from_id(ModelId::parse(TEST_MODEL).unwrap()),
                 fast: false,
                 workflow: false,
                 thinking: Default::default(),
@@ -430,7 +431,7 @@ async fn fixture(
     parent: Option<ParentLink>,
 ) -> (AgentManagerHandle, crate::AgentRef, StoredSession) {
     let root_id = AgentId::generate();
-    let mut session = StoredSession::new("test", "/");
+    let mut session = StoredSession::new(ModelId::new("test", "test"), "/");
     session.set_parent(parent);
     session.bind_root_id(root_id).unwrap();
     let journal = Arc::new(

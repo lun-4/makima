@@ -5,16 +5,18 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::AddAssign;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use jiff::Timestamp;
-use makima_domain::StoredTokenUsage;
+use makima_domain::{
+    Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::model_tiers::ModelTiers;
 use crate::pricing::PricingSchedule;
+use crate::types::ThinkingConfigExt;
 
 const PER_MILLION: f64 = 1_000_000.0;
 const FAST_PENDING: &str = "pending";
@@ -22,8 +24,6 @@ pub const UNKNOWN_CONTEXT_WINDOW: u32 = 128_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
-    #[error("model must be in 'provider/model' format")]
-    InvalidFormat,
     #[error("unsupported provider '{0}'")]
     UnsupportedProvider(String),
     #[error("invalid model tier '{0}' (expected: strong, medium, weak)")]
@@ -31,7 +31,7 @@ pub enum ModelError {
     #[error("no allowed model for {0}/{1}")]
     NoAllowedModel(String, ModelTier),
     #[error("model '{0}' is not allowed by provider model policy")]
-    NotAllowed(String),
+    NotAllowed(ModelId),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,8 +195,9 @@ impl FromStr for ModelTier {
 }
 
 /// `Required` marks APIs that reject requests with thinking disabled;
-/// [`crate::RequestOptions::clamped`] raises `Off` to minimal effort for them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`Model::clamp`] raises `Off` to minimal effort for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThinkingSupport {
     No,
     Yes,
@@ -263,20 +264,28 @@ impl From<bool> for FastSupport {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A concrete model. Return-only: [`ModelId`] is the type that parses, so
+/// nothing rebuilds a model from untrusted input.
+#[derive(Debug, Clone, Serialize)]
 pub struct Model {
-    pub id: String,
-    pub provider: Arc<str>,
+    #[serde(flatten)]
+    pub id: ModelId,
     pub tier: ModelTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_examples: Option<bool>,
     /// `None` when the descriptor does not say, which only rules thinking out
     /// for a request; a saved level waits for discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_support: Option<ThinkingSupport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_support: Option<FastSupport>,
     pub pricing: ModelPricing,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pricing_schedule: Option<PricingSchedule>,
     /// What the model declares it can generate, `None` when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     pub context_window: u32,
     /// Offered at no charge, as the provider's descriptor says.
@@ -288,11 +297,10 @@ impl Model {
     /// {tiers} give it. A capability the descriptor leaves out reads as
     /// unsupported.
     pub fn from_info(provider: &str, info: &ModelInfo, tiers: &ModelTiers) -> Self {
-        let spec = format!("{provider}/{}", info.id);
+        let id = ModelId::new(provider, info.id.as_str());
         Self {
-            id: info.id.clone(),
-            provider: Arc::from(provider),
-            tier: tiers.tier_for(&spec, info.tier),
+            tier: tiers.tier_for(&id, info.tier),
+            id,
             tool_examples: info.supports_tool_examples,
             thinking_support: ThinkingSupport::from_flags(
                 info.supports_thinking,
@@ -337,8 +345,32 @@ impl Model {
         self.fast_support == Some(FastSupport::Pending)
     }
 
-    pub fn spec(&self) -> String {
-        format!("{}/{}", self.provider, self.id)
+    /// Reconciles settings with what the model supports. Called once before
+    /// every request so UI state, restored sessions, and subagent flags all go
+    /// through the same gate. Thinking clamps both ways: down to `Off` when
+    /// unsupported, up to minimal effort when required.
+    pub fn clamp(&self, settings: ModelSettings) -> ModelSettings {
+        ModelSettings {
+            thinking: if self.supports_thinking() != Some(true) {
+                ThinkingConfig::Off
+            } else if self.requires_thinking() && !settings.thinking.enabled() {
+                ThinkingConfig::Effort(Effort::Minimal)
+            } else {
+                settings.thinking
+            },
+            fast: settings.fast && self.supports_fast(),
+        }
+    }
+
+    /// The complete selection a request to this model makes under {settings}.
+    pub fn select(&self, settings: ModelSettings) -> ModelSelection {
+        ModelSelection::new(self.id.clone(), self.clamp(settings))
+    }
+
+    /// The same selection, carrying the whole model.
+    pub fn resolve(self, settings: ModelSettings) -> ModelResolved {
+        let settings = self.clamp(settings);
+        ModelSelection::new(self, settings)
     }
 
     /// What the provider charges right now, so it is only ever correct for a
@@ -365,31 +397,59 @@ impl Model {
         (!self.pricing.is_zero()).then(|| usage.cost(&self.pricing, fast && self.supports_fast()))
     }
 
-    pub fn parse_spec(spec: &str) -> Result<(&str, &str), ModelError> {
-        let (slug, model_id) = spec.split_once('/').ok_or(ModelError::InvalidFormat)?;
-        if slug.is_empty() || model_id.is_empty() {
-            return Err(ModelError::InvalidFormat);
-        }
-        Ok((slug, model_id))
-    }
-
     /// A model that supports thinking, vision, fast mode and tool examples,
     /// for tests that need one without a registry. Production code resolves
     /// through `ProviderRegistry`.
     #[cfg(debug_assertions)]
-    pub fn from_spec(spec: &str) -> Result<Self, ModelError> {
-        let (provider, model_id) = Self::parse_spec(spec)?;
-        Ok(Self::from_info(
-            provider,
+    pub fn from_id(id: ModelId) -> Self {
+        Self::from_info(
+            &id.provider,
             &ModelInfo {
                 supports_thinking: Some(true),
                 supports_vision: Some(true),
                 supports_fast: Some(FastSupport::Supported),
                 supports_tool_examples: Some(true),
-                ..ModelInfo::id_only(model_id.to_string())
+                ..ModelInfo::id_only(id.id.to_string())
             },
             &ModelTiers::default(),
-        ))
+        )
+    }
+}
+
+/// A selection whose address resolved to the whole [`Model`].
+pub type ModelResolved = ModelSelection<Model>;
+
+/// The model an agent uses: resolved when the registry knows the address,
+/// plain when it does not, such as a session naming a provider that is no
+/// longer loaded. Both carry `provider`, `id`, `thinking` and `fast`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum ModelReport {
+    Resolved(ModelResolved),
+    Unresolved(ModelSelection),
+}
+
+impl From<&Model> for ModelSelection {
+    fn from(model: &Model) -> Self {
+        model.select(ModelSettings::default())
+    }
+}
+
+impl From<Model> for ModelSelection {
+    fn from(model: Model) -> Self {
+        Self::from(&model)
+    }
+}
+
+impl From<Model> for ModelResolved {
+    fn from(model: Model) -> Self {
+        model.resolve(ModelSettings::default())
+    }
+}
+
+impl From<Model> for ModelId {
+    fn from(model: Model) -> Self {
+        model.id
     }
 }
 
@@ -570,17 +630,6 @@ mod tests {
         assert_eq!(usage.format_sum_cost(None), usage.format(None));
     }
 
-    #[test_case("no-slash-here", ModelError::InvalidFormat ; "invalid_format")]
-    #[test_case("/gpt-4", ModelError::InvalidFormat ; "missing_provider")]
-    #[test_case("foobar/", ModelError::InvalidFormat ; "missing_model")]
-    fn from_spec_errors(spec: &str, expected: ModelError) {
-        let err = Model::from_spec(spec).unwrap_err();
-        assert_eq!(
-            std::mem::discriminant(&err),
-            std::mem::discriminant(&expected)
-        );
-    }
-
     #[test]
     fn total_input_includes_cached_tokens() {
         let usage = TokenUsage {
@@ -654,13 +703,15 @@ mod tests {
         assert_eq!(usage.cost(&pricing, true), usage.cost(&pricing, false));
     }
 
-    #[test_case("p/nvidia/openai/gpt-oss-120b", "nvidia/openai/gpt-oss-120b" ; "four_levels")]
-    #[test_case("p/opencode/big-pickle", "opencode/big-pickle" ; "three_levels")]
-    fn from_spec_keeps_nested_model_ids(spec: &str, expected_id: &str) {
-        let model = Model::from_spec(spec).unwrap();
-        assert_eq!(model.provider, Arc::<str>::from("p"));
-        assert_eq!(model.id, expected_id);
-        assert_eq!(model.spec(), spec);
+    #[test]
+    fn serializes_flat_with_capabilities() {
+        let model = Model::from_id(ModelId::new("p", "nested/id"));
+        let value = serde_json::to_value(&model).unwrap();
+        assert_eq!(value["provider"], "p");
+        assert_eq!(value["id"], "nested/id");
+        assert_eq!(value["thinking_support"], "yes");
+        assert_eq!(value["fast_support"], true);
+        assert!(value.get("max_output_tokens").is_none());
     }
 
     #[test_case(ModelTier::Strong, ModelTier::Weak, ModelTier::Weak ; "strong_child_capped_to_weak_parent")]
@@ -767,7 +818,7 @@ mod tests {
                 input: SCHEDULED_INPUT_RATE,
                 ..ModelPricing::ZERO
             },
-            ..Model::from_spec("p/m").unwrap()
+            ..Model::from_id(ModelId::new("p", "m"))
         };
         assert_eq!(
             model.list_cost(&COUNTERS, true),
@@ -848,7 +899,7 @@ mod tests {
 
     #[test]
     fn thinking_support_is_unknown_until_the_descriptor_answers() {
-        let mut model = Model::from_spec("anthropic/claude-opus-5").unwrap();
+        let mut model = Model::from_id(ModelId::new("anthropic", "claude-opus-5"));
         assert_eq!(model.supports_thinking(), Some(true));
         model.thinking_support = None;
         assert_eq!(model.supports_thinking(), None);

@@ -14,7 +14,7 @@ use makima_agent::session::{PrepareOptions, ResetSeed};
 use makima_domain::id::MakimaId;
 use makima_lua::{SessionRequest, UiReply};
 use makima_providers::provider::Provider;
-use makima_providers::{ConversationEnd, PreparedProvider};
+use makima_providers::{ConversationEnd, ModelId, PreparedProvider};
 use makima_storage::session_lock::{self};
 use serde_json::json;
 use tracing::warn;
@@ -62,7 +62,7 @@ pub(super) fn new_session_from_slot(
 ) -> (AppSession, PreparedProvider) {
     let current = slot.load();
     (
-        AppSession::new(&current.model.spec(), cwd),
+        AppSession::new(current.model.id.clone(), cwd),
         PreparedProvider {
             model: current.model.clone(),
             provider: Arc::clone(&current.provider) as Arc<dyn Provider>,
@@ -116,14 +116,14 @@ impl EventLoop<'_> {
             let (session, provider) = new_session_from_slot(slot, cwd);
             (session, Some(provider))
         };
-        match self.ctx.saved_model().map(|model| model.spec()) {
+        match self.ctx.saved_model().map(|model| model.id) {
             None => from_slot(self.focused_model_slot()),
-            Some(spec) => iter::once(self.focused_model_slot())
+            Some(model) => iter::once(self.focused_model_slot())
                 .chain(self.sessions.iter().map(|rt| &rt.model_slot))
                 .chain(iter::once(&self.ctx.model_slot))
-                .find(|slot| slot.load().model.spec() == spec)
+                .find(|slot| slot.load().model.id == model)
                 .map_or_else(
-                    || (AppSession::new(&spec, cwd), None),
+                    || (AppSession::new(model.clone(), cwd), None),
                     |slot| from_slot(slot),
                 ),
         }
@@ -132,11 +132,11 @@ impl EventLoop<'_> {
     /// Prepares the provider of a blank tab's model off the loop, which keeps
     /// rendering and taking input meanwhile, then opens the tab.
     pub(super) fn prepare_new_tab(&self, session: AppSession, tab: NewTab) {
-        let spec = Arc::<str>::from(session.model.as_str());
+        let model = session.model.clone();
         let prepare = Arc::clone(&self.ctx.prepare_provider);
         let internal_tx = self.internal_tx.clone();
         smol::spawn(async move {
-            let result = prepare(spec).await;
+            let result = prepare(model).await;
             let _ = internal_tx.send(InternalEvent::NewTabPrepared {
                 session: Box::new(session),
                 tab,
@@ -150,7 +150,7 @@ impl EventLoop<'_> {
     /// prepared off the loop.
     pub(super) fn open_new_tab(&mut self, tab: NewTab) {
         let (session, provider) = self.blank_seed();
-        if provider.is_none() && session.model != self.ctx.model_slot.load().model.spec() {
+        if provider.is_none() && session.model != self.ctx.model_slot.load().model.id {
             return self.prepare_new_tab(session, tab);
         }
         match self.ctx.spawn_runtime(session, provider) {
@@ -178,13 +178,13 @@ impl EventLoop<'_> {
         let (session, provider, warning) = match result {
             Ok(provider) => (session, Some(provider), None),
             Err(error) => {
-                let startup = self.ctx.model_slot.load().model.spec();
+                let startup = self.ctx.model_slot.load().model.id.clone();
                 let warning = format!(
                     "failed to prepare {}: {error}; using {startup}",
                     session.model
                 );
                 (
-                    AppSession::new(&startup, &self.ctx.workspace_cwd),
+                    AppSession::new(startup, &self.ctx.workspace_cwd),
                     None,
                     Some(warning),
                 )
@@ -262,17 +262,15 @@ impl EventLoop<'_> {
             Ok(selection) => selection,
             Err(error) => return self.report_placement(target, Err(error.to_string())),
         };
-        if selected.spec() == startup.spec() {
+        if selected.id == startup.id {
             let result = self.place_runtime(&target, session, None);
             return self.report_placement(target, result);
         }
-        let spec = Arc::<str>::from(selected.spec());
+        let model = selected.id;
         let prepare = Arc::clone(&self.ctx.prepare_provider);
         let internal_tx = self.internal_tx.clone();
         smol::spawn(async move {
-            let result = prepare(Arc::clone(&spec))
-                .await
-                .map_err(|error| (spec, error));
+            let result = prepare(model.clone()).await.map_err(|error| (model, error));
             let _ = internal_tx.send(InternalEvent::RuntimePrepared {
                 target,
                 session: Box::new(session),
@@ -286,18 +284,18 @@ impl EventLoop<'_> {
         &mut self,
         target: RuntimeTarget,
         session: AppSession,
-        result: Result<PreparedProvider, (Arc<str>, ConfigChangeError)>,
+        result: Result<PreparedProvider, (ModelId, ConfigChangeError)>,
     ) {
         let result = match result {
             Ok(provider) => self.place_runtime(&target, session, Some(provider)),
-            Err((spec, error)) => {
+            Err((model, error)) => {
                 // The checkpoint may have changed since prefetch. Reuse the error
                 // only if shared preparation selects the same model under its lease.
                 let mut ctx = self.ctx.clone();
                 let prepare = Arc::clone(&ctx.prepare_provider);
                 let failure = Mutex::new(Some(error));
                 ctx.prepare_provider = Arc::new(move |selected| {
-                    if selected == spec
+                    if selected == model
                         && let Some(error) = failure.lock_unpoisoned().take()
                     {
                         return Box::pin(async move { Err(error) });
@@ -384,8 +382,8 @@ impl EventLoop<'_> {
                 SubmitOutcome::Queued => {}
                 SubmitOutcome::Rejected(error) => return Err(error),
             }
-            let spec = self.sessions[idx].app.root_config().model.spec();
-            self.sessions[idx].app.record_recent_model(&spec);
+            let model = self.sessions[idx].app.root_config().model.id.clone();
+            self.sessions[idx].app.record_recent_model(&model);
         }
         if let Some(journal) = reset_journal {
             journal.invalidate_state_access();
@@ -576,7 +574,7 @@ impl EventLoop<'_> {
         if matches!(kind, SessionReplacementKind::Reset { .. })
             && let Some(saved) = self.ctx.saved_model()
         {
-            session.model = saved.spec();
+            session.model = saved.id;
         }
         if let Err(error) = ensure_replacement_lock_available(&self.sessions[idx], session.id) {
             self.sessions[idx].app.flash(error.into());

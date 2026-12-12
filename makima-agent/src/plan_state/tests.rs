@@ -9,7 +9,7 @@ use crate::{
 #[cfg(windows)]
 use crate::{journal::SessionJournalSnapshot, test_util::test_symlink};
 use makima_domain::id::AgentId;
-use makima_domain::{ModelSelection, ThinkingConfig};
+use makima_domain::{ModelId, ModelSelectionPatch, ModelSettingsPatch, ThinkingConfig};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::session_state::StoredAgentConfig;
 use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, StoredAgentRecord};
@@ -25,6 +25,9 @@ use std::path::Path;
 use std::{collections::BTreeMap, fs, sync::Arc};
 use test_case::test_case;
 
+#[cfg(windows)]
+const WINDOWS_TEST_MODEL: &str = "test/model";
+
 const APPROVED_CONTENT: &str = "# Approved\nPreserve these exact bytes.\n";
 const MUTATED_CONTENT: &str = "disk changed after approval";
 
@@ -35,13 +38,13 @@ fn approved_plan_snapshot(path: &Path) -> (SessionJournalSnapshot, AgentId) {
     let mode = crate::AgentMode::Plan(path.to_path_buf());
     let config = StoredAgentConfig {
         cwd: path.parent().unwrap().display().to_string(),
-        model: "test-model".into(),
+        model: ModelId::parse(WINDOWS_TEST_MODEL).unwrap(),
         thinking: None,
         fast: false,
         workflow: false,
         compaction: None,
         mode: registry.current(&mode).stored_snapshot(&mode),
-        options: BTreeMap::new(),
+        options: Default::default(),
     };
     let entry = PlanEntry {
         path: path.to_path_buf(),
@@ -52,7 +55,8 @@ fn approved_plan_snapshot(path: &Path) -> (SessionJournalSnapshot, AgentId) {
         }),
         staged_model: None,
     };
-    let mut session = Session::<Message, TokenUsage, ToolOutput>::new("test-model", &config.cwd);
+    let mut session =
+        Session::<Message, TokenUsage, ToolOutput>::new(config.model.clone(), &config.cwd);
     session.bind_root_id(agent).unwrap();
     session.push_state(makima_storage::session_state::StoredStateRecord {
         seq: 1,
@@ -336,13 +340,13 @@ fn disk_resume_resolves_agent_cwd_and_never_admits_missing_written_plan(
     let registry = crate::ModeRegistry::builtin();
     let stored = StoredAgentConfig {
         cwd: cwd.display().to_string(),
-        model: "test-model".into(),
+        model: ModelId::new("test", "model"),
         thinking: None,
         fast: false,
         workflow: false,
         compaction: None,
         mode: registry.current(&mode).stored_snapshot(&mode),
-        options: BTreeMap::new(),
+        options: Default::default(),
     };
     let entry = PlanEntry {
         path: relative.into(),
@@ -353,7 +357,8 @@ fn disk_resume_resolves_agent_cwd_and_never_admits_missing_written_plan(
         }),
         staged_model: None,
     };
-    let mut session = Session::<Message, TokenUsage, ToolOutput>::new("test-model", &stored.cwd);
+    let mut session =
+        Session::<Message, TokenUsage, ToolOutput>::new(ModelId::new("test", "model"), &stored.cwd);
     session.bind_root_id(root).unwrap();
     if child {
         session.push_agent_revision(
@@ -506,10 +511,12 @@ fn root_and_child_stages_roundtrip_independently() {
                 path: "root.md".into(),
                 written: true,
                 approved: None,
-                staged_model: Some(ModelSelection {
-                    spec: Some("provider/root".into()),
-                    thinking: Some(ThinkingConfig::Off),
-                    fast: Some(false),
+                staged_model: Some(ModelSelectionPatch {
+                    model: ModelId::new("provider", "root").into(),
+                    settings: ModelSettingsPatch {
+                        thinking: Some(ThinkingConfig::Off),
+                        fast: Some(false),
+                    },
                 }),
             },
         ),
@@ -519,10 +526,12 @@ fn root_and_child_stages_roundtrip_independently() {
                 path: "child.md".into(),
                 written: false,
                 approved: None,
-                staged_model: Some(ModelSelection {
-                    spec: None,
-                    thinking: None,
-                    fast: Some(true),
+                staged_model: Some(ModelSelectionPatch {
+                    settings: ModelSettingsPatch {
+                        thinking: None,
+                        fast: Some(true),
+                    },
+                    ..Default::default()
                 }),
             },
         ),

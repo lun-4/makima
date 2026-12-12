@@ -12,6 +12,7 @@ use crate::{
     session::writer::SessionWriter,
     state::StateError,
 };
+use makima_domain::ModelId;
 use makima_domain::PostLevel;
 use makima_storage::session_state::{StateChange, StoredAgentLifecycle, StoredAgentRecord};
 use makima_storage::test_util::test_record;
@@ -498,7 +499,7 @@ fn reload_context_recovers_complete_context_at_each_durable_prefix() {
     const MODEL: &str = "test/model";
     const CWD: &str = "/tmp";
     let directory = tempfile::tempdir().unwrap();
-    let mut session = StoredSession::new(MODEL, CWD);
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
     let writer = SessionWriter::open_session(directory.path(), &session).unwrap();

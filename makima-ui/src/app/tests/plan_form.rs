@@ -321,8 +321,8 @@ fn plan_picker_cancel_retains_staged_options(undiscovered: bool, cancel: KeyEven
     assert_eq!(model_persistence(&app), persisted);
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
     assert_eq!(
-        app.model_picker.highlighted_spec(),
-        Some(staged.spec.as_deref().unwrap_or(&original.spec))
+        app.model_picker.highlighted_model(),
+        Some(&staged.model_id().unwrap_or_else(|| original.model.clone()))
     );
     assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
     assert_eq!(app.plan_form.implementation_selection(), &staged);
@@ -502,8 +502,8 @@ fn ordinary_model_picker_keeps_owner_after_focus_change() {
                 && selection == &model_selection(None, Some(ThinkingConfig::Off), Some(false))
     ));
     assert_eq!(
-        app.root_config().model_selection().spec.as_ref(),
-        PLAN_OPTIONS_MODEL
+        app.root_config().model_selection().model,
+        model_id(PLAN_OPTIONS_MODEL)
     );
 }
 
@@ -563,10 +563,10 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     let models = install_model_slot(&mut app);
     const MODEL: &str = "ollama/glm-5";
-    models.store(Some(Arc::new(vec![MODEL.into()])));
+    models.store(Some(Arc::new(vec![model_id(MODEL)])));
     set_root_mode(&mut app, Mode::Plan);
     ready_root_plan(&mut app, "test-plan.md");
-    let original = app.root_config().model.spec();
+    let original = app.root_config().model.id.clone();
     let persisted_model = makima_storage::model::read_model(&app.storage);
     let recents = makima_storage::model::read_recents(&app.storage);
     let prefs = serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage)).unwrap();
@@ -590,7 +590,7 @@ fn plan_model_picker_stages_without_switching(row: bool) {
         app.plan_form.implementation_selection(),
         &model_selection(Some(MODEL), None, None)
     );
-    assert_eq!(app.root_config().model.spec(), original);
+    assert_eq!(app.root_config().model.id, original);
     assert_eq!(
         makima_storage::model::read_model(&app.storage),
         persisted_model
@@ -633,7 +633,10 @@ fn plan_model_chip_stages_without_switching(child: bool) {
         PLAN_OPTIONS_OTHER
     };
     app.route_paste(selected.split_once('/').unwrap().1);
-    assert_eq!(app.model_picker.highlighted_spec(), Some(selected));
+    assert_eq!(
+        app.model_picker.highlighted_model(),
+        Some(&model_id(selected))
+    );
     assert!(click_target(&mut app, ClickTarget::KeyHint(key(KeyCode::Enter))).is_empty());
     assert_eq!(
         app.plan_form.implementation_selection(),
@@ -656,7 +659,7 @@ fn plan_model_chip_stages_without_switching(child: bool) {
 #[test]
 fn open_session_model_picker_keeps_keys_when_plan_form_appears() {
     let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(vec![LATE_MODEL_SPEC.into()])));
+    models.store(Some(Arc::new(vec![model_id(LATE_MODEL_SPEC)])));
     set_root_mode(&mut app, Mode::Plan);
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
     let path = app.state.plan.path().unwrap().display().to_string();
@@ -687,14 +690,14 @@ fn open_session_model_picker_keeps_keys_when_plan_form_appears() {
 fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
     const MODEL: &str = "zai/glm-5";
     let (_tmp, mut app, _target) = model_options_app(false, true);
-    assert_ne!(app.root_config().model.spec(), MODEL);
+    assert_ne!(app.root_config().model.id, model_id(MODEL));
     let models = install_model_slot(&mut app);
-    models.store(Some(Arc::new(vec![MODEL.into()])));
+    models.store(Some(Arc::new(vec![model_id(MODEL)])));
     set_root_mode(&mut app, Mode::Plan);
     ready_root_plan(&mut app, "test-plan.md");
     app.update(Msg::Key(kb::MODEL_PICKER.to_key_event()));
     app.route_paste(MODEL.split_once('/').unwrap().1);
-    assert_eq!(app.model_picker.highlighted_spec(), Some(MODEL));
+    assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
     let (_btw_tx, btw_rx) = flume::bounded(1);
     let (event_tx, event_rx) = flume::bounded::<makima_lua::WinEvent>(8);
     let (_cmd_tx, cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
@@ -784,11 +787,8 @@ fn plan_mode_exit_clears_staging_and_picker(mode: &str) {
 fn model_picker_without_target_initializes_from_root(plan: bool) {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     let models = install_model_slot(&mut app);
-    let root_model = app.root_config().model.spec();
-    models.store(Some(Arc::new(vec![
-        MODEL_SPEC_GLM4.into(),
-        root_model.clone(),
-    ])));
+    let root_model = app.root_config().model.id.clone();
+    models.store(Some(Arc::new(vec![model_id(MODEL_SPEC_GLM4), root_model])));
     app.open_model_picker(if plan {
         ModelPickerPurpose::PlanImplementation
     } else {
@@ -805,12 +805,12 @@ fn model_picker_without_target_initializes_from_root(plan: bool) {
 fn normal_model_picker_still_requests_model_change() {
     const MODEL: &str = "zai/glm-5";
     let (_tmp, mut app, _target) = model_options_app(false, false);
-    assert_ne!(app.root_config().model.spec(), MODEL);
+    assert_ne!(app.root_config().model.id, model_id(MODEL));
     let models = install_model_slot(&mut app);
-    models.store(Some(Arc::new(vec![MODEL.into()])));
+    models.store(Some(Arc::new(vec![model_id(MODEL)])));
     app.run_builtin(BuiltinAction::ModelPicker);
     app.route_paste(MODEL.split_once('/').unwrap().1);
-    assert_eq!(app.model_picker.highlighted_spec(), Some(MODEL));
+    assert_eq!(app.model_picker.highlighted_model(), Some(&model_id(MODEL)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(matches!(
         actions.as_slice(),
@@ -909,7 +909,7 @@ fn image_path_paste_follows_plan_ownership(approval_pending: bool) {
 fn staged_model_matching_session_model_approves_without_override() {
     let mut app = plan_app();
     app.stage_plan_selection(model_selection(Some(LATE_MODEL_SPEC), None, None));
-    commit_root_model(&app, Model::from_spec(LATE_MODEL_SPEC).unwrap());
+    commit_root_model(&app, Model::from_id(model_id(LATE_MODEL_SPEC)));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
@@ -1269,7 +1269,7 @@ fn model_switch_updates_active_run_status() {
     let expected_context_window = crate::components::TEST_CONTEXT_WINDOW;
     app.update(agent_msg_with_run_id(
         AgentEvent::ModelSwitched {
-            spec: SWITCHED_MODEL_SPEC.into(),
+            model: model_id(SWITCHED_MODEL_SPEC),
             context_window: expected_context_window,
         },
         app.run_id,
@@ -1942,6 +1942,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
 #[test_case(true, true ; "both_busy")]
 fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
     const ROOT_ERROR: &str = "root-only error";
+    const CHILD_MODEL: &str = "child-model";
     let mut app = with_subagent(
         if root_busy {
             streaming_app()
@@ -1955,8 +1956,8 @@ fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: b
     } else {
         Status::error(ROOT_ERROR.into())
     };
-    app.run_model = Some("old-root-model".into());
-    app.chats[1].model_id = Some("child-model".into());
+    app.run_model = Some(ModelId::new(TEST_MODEL_PROVIDER, "old-root-model"));
+    app.chats[1].model_id = Some(ModelId::new(TEST_MODEL_PROVIDER, CHILD_MODEL));
     if !child_busy {
         app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
     }
@@ -1967,7 +1968,7 @@ fn focused_status_render_does_not_leak_root_state(root_busy: bool, child_busy: b
     let child = rendered_rows(&mut app, 160, 30).pop().unwrap();
     assert!(!child.contains(ROOT_ERROR));
     assert!(!child.contains("[switch queued]"));
-    assert!(child.contains("child-model"));
+    assert!(child.contains(CHILD_MODEL));
     assert_eq!(app.focused_streaming(), child_busy);
 }
 
@@ -2144,7 +2145,7 @@ fn reset_session_requests_replacement_without_mutating_the_current_session() {
 #[test]
 fn load_session_requests_replacement_without_leaking_live_history() {
     let (_tmp, dir, _writer, mut app) = tempdir_app();
-    let mut stored = AppSession::new("test-model", "/tmp/test");
+    let mut stored = AppSession::new(test_model().id, "/tmp/test");
     stored.push_message(Message::user(STORED_SESSION_TEXT.into()));
     stored.save(&dir).unwrap();
 

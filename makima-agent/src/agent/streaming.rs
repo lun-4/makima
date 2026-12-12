@@ -9,7 +9,7 @@ use makima_providers::provider::Provider;
 use makima_providers::retry::RetryState;
 use makima_providers::{
     ContentBlock, ConversationEnd, ConversationLink, Invocation, InvocationPurpose, Message, Model,
-    ProviderEvent, RequestDeliveryTracker, RequestOptions, Role, StreamResponse,
+    ModelSettings, ProviderEvent, RequestDeliveryTracker, Role, StreamResponse,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -238,12 +238,12 @@ pub(crate) async fn stream_with_retry<'a>(
     tools: impl FnOnce() -> &'a Value + Send,
     event_tx: &EventSender,
     cancel: &CancelToken,
-    opts: RequestOptions,
+    opts: ModelSettings,
     session_id: Option<&SessionRef>,
     retry_policy: RetryPolicy,
     delivery: &RequestDeliveryTracker,
 ) -> Result<StreamResponse, StreamError> {
-    let opts = opts.clamped(model);
+    let opts = model.clamp(opts);
     let messages = provider_messages(model, messages, conversation.previous.as_mut()).await;
     let messages = &*messages;
     if cancel.is_cancelled() {
@@ -343,6 +343,7 @@ pub(crate) async fn stream_with_retry<'a>(
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use makima_providers::{RequestDelivery, RetryKind, Role};
     use serde_json::json;
     use test_case::test_case;
@@ -495,7 +496,7 @@ mod tests {
             _: &'a str,
             _: &'a Value,
             events: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -549,7 +550,7 @@ mod tests {
                 .send(AgentEvent::TextDelta { text: PRIOR.into() })
                 .unwrap();
             let policy = instant_retry();
-            let model = Model::from_spec("ollama/qwen3").unwrap();
+            let model = Model::from_id(ModelId::new("ollama", "qwen3"));
             for _ in 0..2 {
                 let empty_tools = &json!([]);
                 stream_with_retry(
@@ -561,7 +562,7 @@ mod tests {
                     || empty_tools,
                     &sender,
                     &CancelToken::none(),
-                    RequestOptions::default(),
+                    ModelSettings::default(),
                     None,
                     policy,
                     &RequestDeliveryTracker::new(),
@@ -586,7 +587,7 @@ mod tests {
             let provider = CapturedProvider::default();
             let (tx, _rx) = flume::unbounded();
             let sender = EventSender::new(tx);
-            let model = Model::from_spec("ollama/qwen3").unwrap();
+            let model = Model::from_id(ModelId::new("ollama", "qwen3"));
             for _ in 0..2 {
                 let empty_tools = &json!([]);
                 stream_with_retry(
@@ -598,7 +599,7 @@ mod tests {
                     || empty_tools,
                     &sender,
                     &CancelToken::none(),
-                    RequestOptions::default(),
+                    ModelSettings::default(),
                     None,
                     instant_retry(),
                     &RequestDeliveryTracker::new(),
@@ -651,7 +652,7 @@ mod tests {
             _: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -689,7 +690,7 @@ mod tests {
 
     async fn send_pooled(server: &PooledServer) -> Result<StreamResponse, StreamError> {
         let (tx, _rx) = flume::unbounded();
-        let model = Model::from_spec("ollama/qwen3").unwrap();
+        let model = Model::from_id(ModelId::new("ollama", "qwen3"));
         let empty_tools = &json!([]);
         stream_with_retry(
             server,
@@ -700,7 +701,7 @@ mod tests {
             || empty_tools,
             &EventSender::new(tx),
             &CancelToken::none(),
-            RequestOptions::default(),
+            ModelSettings::default(),
             None,
             no_budget(),
             &RequestDeliveryTracker::new(),
@@ -760,7 +761,7 @@ mod tests {
             _: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             delivery: RequestDelivery,
@@ -802,13 +803,13 @@ mod tests {
             let _ = stream_with_retry(
                 &provider,
                 test_conversation(),
-                &Model::from_spec("ollama/qwen3").unwrap(),
+                &Model::from_id(ModelId::new("ollama", "qwen3")),
                 &[Message::user("hi".into())],
                 "",
                 || empty_tools,
                 &EventSender::new(tx),
                 &CancelToken::none(),
-                RequestOptions::default(),
+                ModelSettings::default(),
                 None,
                 instant_retry(),
                 &tracker,

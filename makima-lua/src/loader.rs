@@ -14,11 +14,13 @@ use makima_config::{Config, GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use makima_domain::Timeouts;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
+use serde_json::json;
 
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
+use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, StatusContentReader, UiAction};
@@ -41,6 +43,7 @@ use std::sync::Mutex;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const PLUGIN_INIT: &str = "init.lua";
+const PLUGINS_LOADED_EVENT: &str = "PluginsLoaded";
 pub(crate) const GLOBAL_INIT_OWNER: &str = "makima_init.global";
 const PROJECT_INIT_OWNER: &str = "makima_init.project";
 const PERMISSION_NAME_WARNING: &str = "inherits makima's permission rules for the builtin \
@@ -327,6 +330,10 @@ impl PluginHost {
 
     pub fn load_builtins(&mut self, config: &PluginsConfig) -> Result<(), PluginError> {
         let result = self.send_builtin_loads(config);
+        if result.is_ok() {
+            self.event_handle()
+                .fire_autocmd(PLUGINS_LOADED_EVENT, json!({ "plugins": config.names }));
+        }
         // Armed even when a load failed, so a caller that only warns about the
         // error is not left interpreting for the rest of the session.
         let _ = self.inner.lanes.tx.send(Request::WarmJit);
@@ -878,6 +885,25 @@ impl EventHandle {
     /// Fires the lifecycle autocmds of every agent in {manager}'s graph.
     pub fn observe_agents(&self, manager: &AgentManagerHandle) {
         self.post(Request::ObserveAgents(manager.clone()));
+    }
+
+    /// Asks {label}'s policy for the label of {ctx} without waiting for the
+    /// Lua host. The reply is `None` when the default label applies.
+    pub fn request_message_label(
+        &self,
+        label: MessageLabel,
+        ctx: MessageLabelContext,
+    ) -> Option<flume::Receiver<Option<String>>> {
+        let (reply, receiver) = flume::bounded(1);
+        self.lanes
+            .tx
+            .send(Request::MessageLabel {
+                label,
+                ctx: Box::new(ctx),
+                reply,
+            })
+            .ok()
+            .map(|()| receiver)
     }
 
     /// Queues one `splash.render` frame without waiting for the Lua host.

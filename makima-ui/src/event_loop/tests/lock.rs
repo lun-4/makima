@@ -1,11 +1,13 @@
 use super::*;
+use crate::model_id;
 
 #[test]
 fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
     with_event_loop(|event_loop| {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
         event_loop.ctx.prepare_provider = prepare;
-        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+        DefaultsStore::shared(&event_loop.ctx.storage)
+            .record(Some(&model_id(PREPARED_MODEL)), None);
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
             SessionRequest::New {
@@ -25,8 +27,8 @@ fn a_blank_tab_prepares_its_saved_model_without_blocking_the_loop() {
         assert_eq!(event_loop.sessions.len(), 2);
         assert_eq!(event_loop.focused, 1);
         assert_eq!(
-            event_loop.sessions[1].app.root_config().model.spec(),
-            PREPARED_MODEL
+            event_loop.sessions[1].app.root_config().model.id,
+            model_id(PREPARED_MODEL)
         );
     });
 }
@@ -36,7 +38,8 @@ fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
     with_event_loop(|event_loop| {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
         event_loop.ctx.prepare_provider = prepare;
-        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+        DefaultsStore::shared(&event_loop.ctx.storage)
+            .record(Some(&model_id(PREPARED_MODEL)), None);
         let deleted = event_loop.sessions[0].id();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
@@ -56,8 +59,8 @@ fn deleting_the_last_tab_prepares_its_replacement_without_blocking_the_loop() {
         assert_eq!(event_loop.sessions.len(), 1);
         assert_ne!(event_loop.sessions[0].id(), deleted);
         assert_eq!(
-            event_loop.sessions[0].app.root_config().model.spec(),
-            PREPARED_MODEL
+            event_loop.sessions[0].app.root_config().model.id,
+            model_id(PREPARED_MODEL)
         );
     });
 }
@@ -113,7 +116,7 @@ fn prepared_replacement_cannot_reset_lock_lost_or_save() {
     std::fs::write(&path, format!("{} replacement", std::process::id())).unwrap();
     runtime.lock_lost = true;
     session.truncate_messages(1);
-    session.model = runtime.app.root_config().model.spec();
+    session.model = runtime.app.root_config().model.id.clone();
     let error = harness
         .ctx()
         .prepare_replacement_runtime(session, None, &runtime)

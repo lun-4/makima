@@ -142,6 +142,21 @@ impl StreamingContent {
         self.typewriter.is_animating()
     }
 
+    pub fn prefix(&self) -> &Arc<str> {
+        &self.prefix
+    }
+
+    /// True when the prefix changed, which drops the rendered lines.
+    pub fn set_prefix(&mut self, prefix: Arc<str>) -> bool {
+        if self.prefix == prefix {
+            return false;
+        }
+        self.prefix = prefix;
+        self.cache.invalidate();
+        self.tail = None;
+        true
+    }
+
     pub fn set_style(
         &mut self,
         prefix: impl Into<Arc<str>>,

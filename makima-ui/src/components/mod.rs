@@ -41,8 +41,10 @@ use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::{
     AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
 };
+use makima_domain::id::MakimaId;
 use makima_lua::orchestration::PinnedCommandTarget;
-use makima_providers::{ImageSource, ModelTier};
+use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use self::input::Submission;
@@ -51,6 +53,8 @@ pub(crate) use list_view::{ModalScroll, apply_scroll_delta};
 pub(crate) use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(crate) const CHEVRON: &str = "❯ ";
+/// Marks a row that opens an agent's chat: any row of a post, a tool's header.
+pub(crate) const AGENT_LINK: Modifier = Modifier::UNDERLINED;
 
 pub(crate) fn chevron_span() -> Span<'static> {
     Span::styled(CHEVRON, crate::theme::current().tool_dim)
@@ -138,16 +142,16 @@ pub enum Action {
     BeginRewind,
     CommitRewind(usize),
     ReplaceSession(Box<SessionReplacementRequest>),
-    ChangeModel(String),
+    ChangeModel(ModelId),
     SelectPinnedModel {
         target: Box<PinnedCommandTarget>,
-        selection: makima_commands::ModelSelection,
+        selection: ModelSelectionPatch,
     },
-    SelectModel(makima_commands::ModelSelection),
+    SelectModel(ModelSelectionPatch),
     ChangeMode(String),
     ApprovePlan {
         clear_context: bool,
-        selection: makima_commands::ModelSelection,
+        selection: ModelSelectionPatch,
         parallel: bool,
         path: PathBuf,
     },
@@ -164,8 +168,8 @@ pub enum Action {
     RefreshProvider {
         slug: String,
     },
-    AssignTier(String, ModelTier),
-    UnassignTier(String, ModelTier),
+    AssignTier(ModelId, ModelTier),
+    UnassignTier(ModelId, ModelTier),
     RefreshModels,
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
@@ -239,6 +243,19 @@ pub enum ToolStatus {
     Error,
 }
 
+/// Where an assistant or thinking message finds the generation its label
+/// comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LabelOrigin {
+    /// Not looked at yet: a reply that streamed in takes the live generation.
+    #[default]
+    Unset,
+    /// The history message it renders.
+    Message(MakimaId),
+    /// Fixed when it streamed in; `None` keeps the default label.
+    Generation(Option<u64>),
+}
+
 #[derive(Debug, Clone)]
 pub struct DisplayMessage {
     pub role: DisplayRole,
@@ -253,7 +270,7 @@ pub struct DisplayMessage {
     pub result_agent: Option<AgentId>,
     pub result_preview: Option<String>,
     pub result_expanded: bool,
-    pub post_agent: Option<AgentId>,
+    pub agent_link: Option<AgentId>,
     pub timestamp: Option<String>,
     pub turn_usage: Option<String>,
     pub truncated_lines: usize,
@@ -261,6 +278,9 @@ pub struct DisplayMessage {
     pub render_header: Option<BufferSnapshot>,
     pub snapshot_theme_gen: u64,
     pub thinking_collapsed: bool,
+    pub label_origin: LabelOrigin,
+    /// The resolved label prefix; the role's default until it is resolved.
+    pub label: Option<Arc<str>>,
 }
 
 impl DisplayMessage {
@@ -278,7 +298,7 @@ impl DisplayMessage {
             result_agent: None,
             result_preview: None,
             result_expanded: false,
-            post_agent: None,
+            agent_link: None,
             timestamp: None,
             turn_usage: None,
             truncated_lines: 0,
@@ -286,6 +306,8 @@ impl DisplayMessage {
             render_header: None,
             snapshot_theme_gen: 0,
             thinking_collapsed: false,
+            label_origin: LabelOrigin::Unset,
+            label: None,
         }
     }
 
@@ -315,7 +337,7 @@ impl DisplayMessage {
             result_agent: None,
             result_preview: None,
             result_expanded: false,
-            post_agent: None,
+            agent_link: None,
             timestamp: None,
             turn_usage: None,
             truncated_lines: 0,
@@ -323,6 +345,8 @@ impl DisplayMessage {
             render_header: None,
             snapshot_theme_gen: 0,
             thinking_collapsed: false,
+            label_origin: LabelOrigin::Unset,
+            label: None,
         }
     }
 
@@ -383,8 +407,7 @@ pub(crate) fn test_pricing() -> ModelPricing {
 #[cfg(test)]
 pub(crate) fn test_model() -> makima_providers::Model {
     makima_providers::Model {
-        id: "test-model".into(),
-        provider: std::sync::Arc::<str>::from(TEST_MODEL_PROVIDER),
+        id: makima_providers::ModelId::new(TEST_MODEL_PROVIDER, "test-model"),
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),

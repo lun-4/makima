@@ -13,17 +13,18 @@ use futures_lite::future;
 use makima_domain::LockExt;
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{
-    Lua, Result as LuaResult, String as LuaString, Table, UserDataFields, UserDataRef,
-    Value as LuaValue,
+    Lua, Result as LuaResult, String as LuaString, UserDataFields, UserDataRef, Value as LuaValue,
 };
+use serde::Deserialize;
 use smol::Timer;
 
 use crate::api::env::resolved_shell;
 use crate::api::r#fn::{
-    CheckedOutReceiver, JobCallbacks, JobCommand, JobEvent, JobSpawn, env_option,
-    kill_process_group, parse_owner,
+    CheckedOutReceiver, JobCallbacks, JobCommand, JobEvent, JobSpawn, JobStartFields,
+    kill_process_group,
 };
-use crate::api::util::convert::{bytes_arg, opt_bool};
+use crate::api::util::convert::bytes_arg;
+use crate::api::util::lua_serde::from_lua_serde;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{active_task_id, with_jobs};
@@ -104,6 +105,16 @@ impl Drop for LuaProcess {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct SpawnOpts {
+    #[serde(flatten)]
+    fields: JobStartFields,
+    #[serde(default)]
+    clear_env: bool,
+}
+
+from_lua_serde!(SpawnOpts);
+
 /// Start {argv} with piped stdin and stdout. `argv[1]` is the program, found
 /// on `PATH` (the child's `PATH` when {opts} sets one), and no shell is
 /// involved. Read its output with `:read_line()` and talk to it with
@@ -129,23 +140,17 @@ fn spawn(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
     argv: Vec<String>,
-    opts: Option<Table>,
+    opts: Option<SpawnOpts>,
 ) -> LuaResult<Pair<LuaProcess>> {
     if argv.is_empty() {
         return Err(mlua::Error::runtime("process.spawn: empty argv"));
     }
-    let owner = parse_owner(lua, &plugin, opts.as_ref(), "process.spawn")?;
+    let SpawnOpts { fields, clear_env } = opts.unwrap_or_default();
+    let owner = fields.owner.resolve(lua, &plugin, "process.spawn")?;
     let spawn = JobSpawn {
-        cwd: opts
-            .as_ref()
-            .map(|opts| opts.get("cwd"))
-            .transpose()?
-            .flatten(),
-        env: opts.as_ref().map(env_option).unwrap_or_default(),
-        clear_env: opts
-            .as_ref()
-            .and_then(|opts| opt_bool(opts, "clear_env"))
-            .unwrap_or(false),
+        cwd: fields.cwd,
+        env: fields.env.unwrap_or_default(),
+        clear_env,
         pipe_stdin: true,
     };
     let shell = resolved_shell(lua);

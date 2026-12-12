@@ -8,9 +8,11 @@ use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::{table_expected, to_lua};
 use makima_agent::BufferSnapshot;
 use makima_agent::cancel::CancelToken;
-use mlua::{Function, Lua, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, Value as LuaValue};
+use serde::Serialize;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,6 +23,10 @@ use std::time::{Duration, Instant};
 const RESTORE_SPAWN_ROUNDS: usize = 8;
 /// Keeps a buggy plugin's restore task from freezing the lua loop.
 const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
+const BODY_KEY: &str = "body";
+const HEADER_KEY: &str = "header";
+const AGENT_KEY: &str = "agent";
+const RESTORE_REPLY_TYPE: &str = "restore reply";
 
 pub struct RestoreItem {
     pub tool: Arc<str>,
@@ -49,6 +55,40 @@ pub(crate) struct ClickFallback {
 pub(crate) struct RestoreReply {
     pub body: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
+    pub agent: Option<String>,
+}
+
+/// A restore fn returns its body buf, or `{ body = buf, header = buf, agent = id }`.
+impl FromLua for RestoreReply {
+    fn from_lua(value: LuaValue, _: &Lua) -> mlua::Result<Self> {
+        let snapshot = |value: LuaValue| {
+            let ud = value.as_userdata()?;
+            let handle = ud.borrow::<BufHandle>().ok()?;
+            Some(handle.buf.take())
+        };
+        match value {
+            LuaValue::UserData(ud) => {
+                let handle = ud.borrow::<BufHandle>()?;
+                Ok(Self {
+                    body: Some(handle.buf.take()),
+                    header: None,
+                    agent: None,
+                })
+            }
+            LuaValue::Table(reply) => Ok(Self {
+                body: reply.get(BODY_KEY).ok().and_then(snapshot),
+                header: reply.get(HEADER_KEY).ok().and_then(snapshot),
+                agent: reply.get(AGENT_KEY)?,
+            }),
+            other => Err(table_expected(&other, RESTORE_REPLY_TYPE)),
+        }
+    }
+}
+
+/// The click a restore replays on the tool's root buf.
+#[derive(Serialize)]
+struct ReplayedClick {
+    row: usize,
 }
 
 /// The UI restores tool bodies from these events; a send can only fail when
@@ -92,6 +132,7 @@ impl RestoreReply {
                     id: tool_use_id.to_owned(),
                     snapshot,
                     theme_gen,
+                    agent: self.agent,
                 },
             );
         }
@@ -184,7 +225,7 @@ pub(super) async fn restore_item(
         .ok()?;
     run_inline_tasks(lua, &scope).await;
 
-    if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
+    if let Some(buf) = crate::api::ui::buf::buf_from_reply(lua, &ret) {
         lock_cell(scope.handle()).root_buf = Some(buf);
     }
 
@@ -193,10 +234,7 @@ pub(super) async fn restore_item(
         && let Some(func) = crate::api::ui::buf::click_fn(&root)
     {
         for &row in &item.clicks {
-            let data = match lua.create_table().and_then(|data| {
-                data.set("row", row)?;
-                Ok(data)
-            }) {
+            let data = match to_lua(lua, &ReplayedClick { row }) {
                 Ok(data) => data,
                 Err(e) => {
                     tracing::warn!(tool = &*item.tool, error = %e, "click replay data failed");
@@ -213,7 +251,7 @@ pub(super) async fn restore_item(
 
     drop(scope);
 
-    let mut reply = extract_restore_reply(&ret)?;
+    let mut reply = RestoreReply::from_lua(ret, lua).ok()?;
     if reply.header.is_none() {
         reply.header = Some(
             compute_header(lua, plugins, &plugin_name, &item.tool, item.input)
@@ -296,28 +334,4 @@ pub(super) fn spawn_restore(
         }
     })
     .detach();
-}
-
-pub(super) fn extract_restore_reply(ret: &LuaValue) -> Option<RestoreReply> {
-    let (body, header) = match ret {
-        LuaValue::UserData(ud) => {
-            let h = ud.borrow::<BufHandle>().ok()?;
-            (Some(h.buf.take()), None)
-        }
-        LuaValue::Table(t) => {
-            let body = t.get::<LuaValue>("body").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            let header = t.get::<LuaValue>("header").ok().and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some(h.buf.take())
-            });
-            (body, header)
-        }
-        _ => return None,
-    };
-    Some(RestoreReply { body, header })
 }

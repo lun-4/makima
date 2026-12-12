@@ -1,5 +1,7 @@
 use super::*;
 use crate::BUNDLE;
+use makima_agent::SnapshotLine;
+use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
 use test_case::test_case;
 
 #[test]
@@ -57,7 +59,7 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
     render_app(&mut app, 100, 40);
     let area = app.msg_area();
     let row = (area.y..area.bottom())
-        .find(|&row| app.chats[0].post_agent_at(row, area).is_some())
+        .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
         .expect("linked post is visible");
     let column = area.x;
     app.update(mouse_event(
@@ -88,6 +90,80 @@ fn linked_post_opens_its_agent(restored: bool, missing: bool, drag: bool, shared
             Some(SelectionState::PendingCopy { .. })
         ));
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HeaderClick {
+    Header,
+    MissingTarget,
+    Body,
+}
+
+#[test_case(HeaderClick::Header, false ; "live_header_opens_chat")]
+#[test_case(HeaderClick::Header, true ; "restored_header_opens_chat")]
+#[test_case(HeaderClick::MissingTarget, false ; "missing_target_flashes")]
+#[test_case(HeaderClick::Body, false ; "body_click_keeps_chat")]
+fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
+    const TOOL_ID: &str = "linked_tool";
+    const HEADER_TEXT: &str = "reviewer";
+    const BODY_LINES: [&str; 2] = ["first body line", "second body line"];
+    let mut app = streaming_app();
+    let info = subagent_info(TASK_ID, HEADER_TEXT);
+    app.resolve_or_create_chat(&info);
+    let target = match click {
+        HeaderClick::MissingTarget => AgentId::generate(),
+        HeaderClick::Header | HeaderClick::Body => info.agent_id,
+    };
+    app.update(agent_msg(tool_start(TOOL_ID, TASK_SPAWN_TOOL_NAME)));
+    let body = BufferSnapshot::from_arc(Arc::new(
+        BODY_LINES
+            .iter()
+            .map(|line| SnapshotLine::plain((*line).into()))
+            .collect(),
+    ));
+    for event in [
+        AgentEvent::ToolSnapshot {
+            id: TOOL_ID.into(),
+            snapshot: body,
+            theme_gen: None,
+        },
+        AgentEvent::ToolHeaderSnapshot {
+            id: TOOL_ID.into(),
+            snapshot: BufferSnapshot::plain_text(HEADER_TEXT.into()),
+            theme_gen: None,
+            agent: Some(target.to_string()),
+        },
+    ] {
+        app.update(if restored {
+            agent_msg_with_run_id(event, RESTORE_PRESENTATION)
+        } else {
+            agent_msg(event)
+        });
+    }
+    render_app(&mut app, 100, 40);
+    let area = app.msg_area();
+    let header_row = (area.y..area.bottom())
+        .find(|&row| app.chats[0].agent_link_at(row, area).is_some())
+        .expect("linked tool header is visible");
+    assert_eq!(app.chats[0].agent_link_at(header_row, area), Some(target));
+    let row = match click {
+        HeaderClick::Body => header_row + 1,
+        HeaderClick::Header | HeaderClick::MissingTarget => header_row,
+    };
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, area.x, row));
+    }
+    assert_eq!(
+        app.active_chat,
+        usize::from(matches!(click, HeaderClick::Header))
+    );
+    assert_eq!(
+        app.status_bar.flash_text() == Some(FLASH_NO_AGENT_CHAT),
+        matches!(click, HeaderClick::MissingTarget)
+    );
 }
 
 #[test]
@@ -223,7 +299,11 @@ fn turn_complete_tracks_cost_and_context_per_chat() {
         output: 50,
         ..Default::default()
     };
-    app.update(agent_msg(turn_complete(main_usage, "test", MAIN_COST)));
+    app.update(agent_msg(turn_complete(
+        main_usage,
+        ModelId::new(TEST_MODEL_PROVIDER, "test"),
+        MAIN_COST,
+    )));
 
     let sub_usage = TokenUsage {
         input: 200,
@@ -231,7 +311,11 @@ fn turn_complete_tracks_cost_and_context_per_chat() {
         ..Default::default()
     };
     app.update(subagent_msg(
-        turn_complete(sub_usage, "test", SUB_COST),
+        turn_complete(
+            sub_usage,
+            ModelId::new(TEST_MODEL_PROVIDER, "test"),
+            SUB_COST,
+        ),
         TASK_ID,
         None,
     ));
@@ -255,7 +339,11 @@ fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
         ..SUB_TOKENS
     };
     app.update(subagent_msg(
-        turn_complete(last, "child-model", SUB_COST),
+        turn_complete(
+            last,
+            ModelId::new(TEST_MODEL_PROVIDER, "child-model"),
+            SUB_COST,
+        ),
         TASK_ID,
         Some(SUBAGENT_NAME),
     ));
@@ -274,7 +362,7 @@ fn parent_turn_flush_stamps_the_last_unstamped_tool(subagent_ran: bool) {
     let mut app = streaming_app();
     app.update(agent_msg(turn_complete(
         MAIN_TOKENS,
-        "main-model",
+        ModelId::new(TEST_MODEL_PROVIDER, "main-model"),
         MAIN_COST,
     )));
     app.update(agent_msg(tool_start(TASK_ID, TASK_SPAWN_TOOL_NAME)));
@@ -870,14 +958,14 @@ fn parent_error_preserves_running_and_completed_children() {
         AgentEvent::TextDelta { text: "one".into() },
         "task1",
         "first",
-        "model-a",
+        ModelId::new(TEST_MODEL_PROVIDER, "model-a"),
     ));
     finish_subagent(&mut app, "task1", false);
     app.update(subagent_msg_with_model(
         AgentEvent::TextDelta { text: "two".into() },
         "task2",
         "second",
-        "model-b",
+        ModelId::new(TEST_MODEL_PROVIDER, "model-b"),
     ));
     app.update(subagent_msg_with_model(
         AgentEvent::TextDelta {
@@ -885,7 +973,7 @@ fn parent_error_preserves_running_and_completed_children() {
         },
         "task3",
         "third",
-        "model-c",
+        ModelId::new(TEST_MODEL_PROVIDER, "model-c"),
     ));
     finish_subagent(&mut app, "task3", false);
     open_tasks_picker(&mut app);
@@ -913,7 +1001,10 @@ fn parent_error_preserves_running_and_completed_children() {
     {
         let chat_index = index + 1;
         assert_eq!(app.chat_index.get(id), Some(&chat_index));
-        assert_eq!(app.chats[chat_index].model_id.as_deref(), Some(model));
+        assert_eq!(
+            app.chats[chat_index].model_id,
+            Some(ModelId::new(TEST_MODEL_PROVIDER, model))
+        );
         assert_eq!(app.chats[chat_index].is_finished(), finished);
     }
 }
@@ -1342,7 +1433,7 @@ fn turn_complete_after_subagent_closed_only_updates_chat_cost() {
         identity: Some(work_identity(1)),
     })));
     app.update(Msg::Agent(Box::new(Envelope {
-        event: turn_complete(usage, MODEL, Some(COST)),
+        event: turn_complete(usage, ModelId::new(TEST_MODEL_PROVIDER, MODEL), Some(COST)),
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));
@@ -1375,7 +1466,7 @@ fn turn_complete_after_root_cancel_preserves_child() {
     app.handle_cancel();
     assert!(app.agent_chat_index.contains_key(&agent_id));
     app.update(Msg::Agent(Box::new(Envelope {
-        event: turn_complete(usage, MODEL, Some(COST)),
+        event: turn_complete(usage, ModelId::new(TEST_MODEL_PROVIDER, MODEL), Some(COST)),
         subagent: Some(info),
         identity: Some(work_identity(1)),
     })));

@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use event_listener::Event;
 use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
-use makima_domain::Post;
 use makima_domain::add_cost;
 pub use makima_domain::id::{AgentId, TurnId};
+use makima_domain::{ModelId, Post};
 use makima_providers::{
     AgentError, ContentBlock, ImageSource, Message, RetryKind, Role, StopReason, TokenUsage,
 };
@@ -871,7 +871,7 @@ pub enum AgentEvent {
     /// the spec now in use, so a frontend showing the run's model can stop
     /// reporting the one it started on.
     ModelSwitched {
-        spec: String,
+        model: ModelId,
         context_window: u32,
     },
     /// The sole terminal event for an accepted agent turn.
@@ -955,6 +955,9 @@ pub enum AgentEvent {
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
+        /// Durable id of the agent the header links to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     LiveToolBuf {
         id: String,
@@ -1180,7 +1183,7 @@ pub struct InlineStyle {
 pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
-    pub model: String,
+    pub model: ModelId,
     #[serde(skip)]
     pub cost: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1293,12 +1296,12 @@ pub struct SubagentInfo {
     #[serde(rename = "parent_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(rename = "parent_model", skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
     /// What the subagent actually runs with, already reconciled against its
     /// model. `None` means unknown (a restore predating it), which reads as
     /// the parent's settings.
     #[serde(skip)]
-    pub opts: Option<makima_providers::RequestOptions>,
+    pub opts: Option<makima_providers::ModelSettings>,
     /// Cancel currently executing and queued work without closing the session.
     #[serde(skip)]
     pub cancel: Option<SubagentCancel>,

@@ -6,7 +6,7 @@ local eq = th.eq
 local same = th.same
 
 local CTX = { name = "compaction ctx" }
-local MODEL = { spec = "test/model", thinking = "high", fast = true }
+local MODEL = { provider = "test", id = "model", thinking = "high", fast = true, context_window = 1000 }
 local INSTRUCTIONS = "keep the decisions"
 local SUMMARY = "the summary"
 local OVERFLOW = "prompt is too long"
@@ -165,7 +165,7 @@ case("summary_sends_stripped_history_without_tools", function()
   same(spawned.tools, {})
   eq(spawned.mcp, false)
   eq(spawned.temporary, true)
-  same(spawned.model, { spec = MODEL.spec, thinking = "off", fast = false })
+  same(spawned.model, { provider = MODEL.provider, id = MODEL.id, thinking = "off", fast = false })
   eq(
     texts(spawned.messages),
     "user[text:look,text:[image]] "

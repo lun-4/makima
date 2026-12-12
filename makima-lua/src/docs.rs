@@ -65,7 +65,7 @@ const CONTEXT_DOCS: ModuleDoc = ModuleDoc {
             args: "",
             desc: "Read the executing turn's admitted selection. This can differ from Agent:config(ctx).model, which reads committed configuration. Trusted command/event contexts without an executing turn return an unsupported-capability error.",
             params: &[],
-            returns: "(table?, string?) Complete normalized selection {spec, thinking, fast}; thinking is a setting string or budget integer. Disabled values are off and false.",
+            returns: "(table?, string?) The reported selection: the model as makima.model.info describes it plus thinking and fast; thinking is a setting string or budget integer. Disabled values are off and false.",
             example: "",
             guard: None,
         },

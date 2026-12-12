@@ -6,6 +6,7 @@ use super::{HookRun, LiveCtx, LoadResult, PreToolHookRun};
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::tool::ToolCallReply;
+use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::picker::PickerEvent;
 use crate::coalesced_latest::{CoalescedLatest, CoalescedWork};
@@ -222,6 +223,12 @@ pub(crate) enum Request {
     PickerEvent {
         id: u64,
         ev: PickerEvent,
+    },
+    /// One label policy call; replies `None` for the default label.
+    MessageLabel {
+        label: MessageLabel,
+        ctx: Box<MessageLabelContext>,
+        reply: flume::Sender<Option<String>>,
     },
     Describe {
         plugin: Arc<str>,

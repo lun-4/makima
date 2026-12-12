@@ -1,6 +1,9 @@
 use super::*;
+use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_providers::PreparedProvider;
 use test_case::test_case;
+
+use crate::model_id;
 
 #[test_case(false; "session_picker")]
 #[test_case(true; "back_to_planning")]
@@ -8,8 +11,8 @@ fn in_tui_switch_rejects_a_session_from_another_workspace(planning: bool) {
     with_event_loop(|event_loop| {
         let current = event_loop.sessions[0].id();
         let other = tempfile::tempdir().unwrap();
-        let model = event_loop.ctx.model_slot.load().model.spec();
-        let mut session = AppSession::new(&model, &other.path().to_string_lossy());
+        let model = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model, &other.path().to_string_lossy());
         session.save(&event_loop.ctx.storage).unwrap();
         let expected = session_lock::ResumeBlock::OtherCwd(session.cwd.clone()).to_string();
 
@@ -100,7 +103,7 @@ fn session_set_title_persists_without_checkpoint(live: bool) {
             event_loop.sessions[event_loop.focused].id()
         } else {
             let mut session = AppSession::new(
-                &event_loop.ctx.model_slot.load().model.spec(),
+                event_loop.ctx.model_slot.load().model.id.clone(),
                 &event_loop.ctx.workspace_cwd,
             );
             session.save(storage).unwrap();
@@ -139,7 +142,7 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
     const REPLACEMENT_PID: &str = "4294967295";
     with_event_loop(|event_loop| {
         let mut session = AppSession::new(
-            &event_loop.ctx.model_slot.load().model.spec(),
+            event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
         );
         let id = session.id;
@@ -229,7 +232,7 @@ fn deleting_the_focused_session_leaves_a_live_session(next: bool) {
         let original = event_loop.sessions[0].id();
         if next {
             let mut session = AppSession::new(
-                &event_loop.ctx.model_slot.load().model.spec(),
+                event_loop.ctx.model_slot.load().model.id.clone(),
                 &event_loop.ctx.workspace_cwd,
             );
             session.save(&event_loop.ctx.storage).unwrap();
@@ -302,7 +305,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-            _opts: makima_providers::RequestOptions,
+            _opts: makima_providers::ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -321,7 +324,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
 
     with_event_loop(|event_loop| {
         let mut session = AppSession::new(
-            &event_loop.ctx.model_slot.load().model.spec(),
+            event_loop.ctx.model_slot.load().model.id.clone(),
             &event_loop.ctx.workspace_cwd,
         );
         let id = session.id;
@@ -433,7 +436,7 @@ fn new_session_inherits_focused_model_and_provider() {
     const FOCUSED_MODEL: &str = "openai/gpt-5";
 
     let harness = RuntimeHarness::new();
-    let focused_model = Model::from_spec(FOCUSED_MODEL).unwrap();
+    let focused_model = Model::from_id(model_id(FOCUSED_MODEL));
     let (focused_slot, _) = ProviderSlot::new(focused_model, Arc::new(FocusedProvider));
 
     let (session, provider) = new_session_from_slot(&focused_slot, "/tmp");
@@ -444,10 +447,10 @@ fn new_session_inherits_focused_model_and_provider() {
         .unwrap();
 
     let runtime_slot = runtime.model_slot.load();
-    assert_eq!(runtime_slot.model.spec(), FOCUSED_MODEL);
+    assert_eq!(runtime_slot.model.id, model_id(FOCUSED_MODEL));
     assert_eq!(
-        runtime.coordinator.read().model().unwrap().as_ref(),
-        FOCUSED_MODEL
+        runtime.coordinator.read().model(),
+        Some(model_id(FOCUSED_MODEL))
     );
     drop(runtime_slot);
     release_runtime(runtime);
@@ -456,7 +459,7 @@ fn new_session_inherits_focused_model_and_provider() {
 #[test_case("/model anthropic/claude-opus-4-6 thinking=high fast=false"; "trailing_options")]
 #[test_case("/model anthropic/claude-opus-4-6{thinking=high,fast=false}"; "embedded_options")]
 fn live_session_requests_remain_independent_during_changes_and_restore(command: &str) {
-    use makima_providers::{RequestOptions, Role, StopReason, StreamResponse};
+    use makima_providers::{ModelSettings, Role, StopReason, StreamResponse};
 
     const FIRST: &str = "anthropic/claude-opus-4-6";
     const SECOND: &str = "openai/gpt-5";
@@ -466,7 +469,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
 
     struct RecordingProvider {
         name: &'static str,
-        requests: flume::Sender<(&'static str, String, RequestOptions)>,
+        requests: flume::Sender<(&'static str, ModelId, ModelSettings)>,
         release: flume::Receiver<()>,
     }
 
@@ -478,7 +481,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-            opts: RequestOptions,
+            opts: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -487,7 +490,9 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
             Result<StreamResponse, makima_providers::AgentError>,
         > {
             Box::pin(async move {
-                self.requests.send((self.name, model.spec(), opts)).unwrap();
+                self.requests
+                    .send((self.name, model.id.clone(), opts))
+                    .unwrap();
                 self.release.recv_async().await.unwrap();
                 Ok(StreamResponse {
                     message: Message {
@@ -504,8 +509,8 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         }
     }
 
-    fn model(spec: &str) -> Model {
-        let mut model = Model::from_spec(spec).unwrap();
+    fn model(id: ModelId) -> Model {
+        let mut model = Model::from_id(id);
         model.fast_support = Some(FastSupport::Supported);
         model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
         model
@@ -521,7 +526,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         for spec in [FIRST, SECOND] {
             let (release, gate) = flume::unbounded();
             releases.push(release);
-            let mut session = AppSession::new(spec, &event_loop.ctx.workspace_cwd);
+            let mut session = AppSession::new(model_id(spec), &event_loop.ctx.workspace_cwd);
             session.meta.thinking = Some(DomainThinkingConfig::Off.into());
             session.meta.fast = spec == FIRST;
             let runtime = event_loop
@@ -529,7 +534,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
                 .spawn_runtime_with_provider(
                     session,
                     Some(PreparedProvider {
-                        model: model(spec),
+                        model: model(model_id(spec)),
                         provider: Arc::new(RecordingProvider {
                             name: spec,
                             requests: requests_tx.clone(),
@@ -544,42 +549,41 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         let first = first.0.actor(first.1).unwrap();
         let original = first.effective_config().unwrap();
         let expected = |spec: &str, fast| {
-            RequestOptions {
+            model(model_id(spec)).clamp(ModelSettings {
                 thinking: DomainThinkingConfig::Off,
                 fast,
-            }
-            .clamped(&model(spec))
+            })
         };
         let changed = |fast| {
-            RequestOptions {
+            model(model_id(FIRST)).clamp(ModelSettings {
                 thinking: DomainThinkingConfig::Effort(makima_providers::Effort::High),
                 fast,
-            }
-            .clamped(&model(FIRST))
+            })
         };
         assert_ne!(changed(false), expected(FIRST, false));
         send(event_loop, 1);
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            (FIRST, FIRST.into(), expected(FIRST, true))
+            (FIRST, model_id(FIRST), expected(FIRST, true))
         );
         send(event_loop, 2);
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            (SECOND, SECOND.into(), expected(SECOND, false))
+            (SECOND, model_id(SECOND), expected(SECOND, false))
         );
 
         let (changed_release, changed_gate) = flume::unbounded();
         let (restored_release, restored_gate) = flume::unbounded();
         event_loop.ctx.prepare_provider = sync_preparer(move |requested| {
-            let spec = requested.spec();
-            let (name, release) = match spec.as_str() {
-                FIRST => ("changed", changed_gate.clone()),
-                THIRD => ("restored", restored_gate.clone()),
-                _ => panic!("unexpected provider preparation: {spec}"),
+            let (name, release) = if requested.id == model_id(FIRST) {
+                ("changed", changed_gate.clone())
+            } else if requested.id == model_id(THIRD) {
+                ("restored", restored_gate.clone())
+            } else {
+                panic!("unexpected provider preparation: {}", requested.id)
             };
             Ok(PreparedProvider {
-                model: model(&spec),
+                model: model(requested.id),
                 provider: Arc::new(RecordingProvider {
                     name,
                     requests: requests_tx.clone(),
@@ -609,7 +613,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         send(event_loop, 2);
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            ("changed", FIRST.into(), changed(false))
+            ("changed", model_id(FIRST), changed(false))
         );
 
         event_loop.set_focused(2);
@@ -636,7 +640,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         send(event_loop, 2);
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            ("changed", FIRST.into(), changed(true))
+            ("changed", model_id(FIRST), changed(true))
         );
 
         let saved = Some(StoredThinking::Effort {
@@ -648,7 +652,7 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
                 .thinking,
             saved
         );
-        let mut stored = AppSession::new(THIRD, &event_loop.ctx.workspace_cwd);
+        let mut stored = AppSession::new(model_id(THIRD), &event_loop.ctx.workspace_cwd);
         stored.push_message(Message::user(PROMPT.into()));
         stored.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
@@ -664,28 +668,29 @@ fn live_session_requests_remain_independent_during_changes_and_restore(command: 
         let restored_index = event_loop.position(stored.id).unwrap();
         assert_eq!(event_loop.focused, restored_index);
         assert_eq!(event_loop.sessions.len(), 4);
-        assert_eq!(event_loop.sessions[2].app.state.projection.model(), FIRST);
+        assert_eq!(
+            event_loop.sessions[2].app.state.projection.model(),
+            Some(&model_id(FIRST))
+        );
         send(event_loop, restored_index);
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            ("restored", THIRD.into(), changed(false))
+            ("restored", model_id(THIRD), changed(false))
         );
         assert!(Arc::ptr_eq(&original, &first.effective_config().unwrap()));
         assert_eq!(
-            event_loop.sessions[1]
-                .coordinator
-                .read()
-                .model()
-                .unwrap()
-                .as_ref(),
-            FIRST
+            event_loop.sessions[1].coordinator.read().model(),
+            Some(model_id(FIRST))
         );
-        assert_eq!(event_loop.sessions[1].model_slot.load().model.spec(), FIRST);
+        assert_eq!(
+            event_loop.sessions[1].model_slot.load().model.id,
+            model_id(FIRST)
+        );
         releases[0].send(()).unwrap();
         send(event_loop, 1);
         assert_eq!(
             requests_rx.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap(),
-            (FIRST, FIRST.into(), expected(FIRST, true))
+            (FIRST, model_id(FIRST), expected(FIRST, true))
         );
         releases[0].send(()).unwrap();
         changed_release.send(()).unwrap();
@@ -710,7 +715,7 @@ fn only_a_resumed_session_saves_its_opening_config_as_the_defaults() {
         let high = StoredThinking::Effort {
             level: Effort::High,
         };
-        let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         stored.meta.thinking = Some(high);
         stored.bind_root_id(AgentId::generate()).unwrap();
         stored
@@ -733,12 +738,12 @@ fn only_a_resumed_session_saves_its_opening_config_as_the_defaults() {
         assert_eq!(
             store.current(),
             SavedDefaults {
-                model: Some(PREPARED_MODEL.into()),
+                model: Some(model_id(PREPARED_MODEL)),
                 thinking: Some(high),
             }
         );
         store.persist().unwrap();
-        assert_eq!(read_model(&storage).as_deref(), Some(PREPARED_MODEL));
+        assert_eq!(read_model(&storage), Some(model_id(PREPARED_MODEL)));
         assert_eq!(read_prefs(&storage).default_thinking, Some(high));
     });
 }
@@ -753,7 +758,7 @@ fn bringing_back_a_session_this_process_opened_saves_nothing() {
                 provider: Arc::new(StubProvider),
             })
         });
-        let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         stored.bind_root_id(AgentId::generate()).unwrap();
         stored
             .resolve_legacy_mode(
@@ -775,14 +780,14 @@ fn bringing_back_a_session_this_process_opened_saves_nothing() {
         };
         focus(event_loop);
         let store = DefaultsStore::shared(&storage);
-        assert_eq!(store.current().model.as_deref(), Some(PREPARED_MODEL));
+        assert_eq!(store.current().model, Some(model_id(PREPARED_MODEL)));
 
         let elsewhere = SavedDefaults {
-            model: Some(OTHER_SAVED_MODEL.into()),
+            model: Some(model_id(OTHER_SAVED_MODEL)),
             thinking: Some(StoredThinking::Off),
         };
         store
-            .save(elsewhere.model.as_deref(), elsewhere.thinking)
+            .save(elsewhere.model.as_ref(), elsewhere.thinking)
             .unwrap();
         let (session, provider) = event_loop.blank_seed();
         let spare = event_loop
@@ -803,8 +808,9 @@ fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
     const REVOKED: &str = "credentials revoked";
     with_event_loop(|event_loop| {
         event_loop.ctx.prepare_provider = sync_preparer(|_| Err(REVOKED.into()));
-        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
-        let startup = event_loop.ctx.model_slot.load().model.spec();
+        DefaultsStore::shared(&event_loop.ctx.storage)
+            .record(Some(&model_id(PREPARED_MODEL)), None);
+        let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
             SessionRequest::New {
@@ -816,10 +822,7 @@ fn a_blank_tab_whose_saved_provider_fails_opens_on_the_startup_model() {
         pump_until(event_loop, |_| !reply_rx.is_empty());
         reply_rx.try_recv().unwrap().unwrap();
         assert_eq!(event_loop.sessions.len(), 2);
-        assert_eq!(
-            event_loop.sessions[1].app.root_config().model.spec(),
-            startup
-        );
+        assert_eq!(event_loop.sessions[1].app.root_config().model.id, startup);
     });
 }
 
@@ -828,7 +831,8 @@ fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
     with_event_loop(|event_loop| {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
         event_loop.ctx.prepare_provider = prepare;
-        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), None);
+        DefaultsStore::shared(&event_loop.ctx.storage)
+            .record(Some(&model_id(PREPARED_MODEL)), None);
         let deleted = event_loop.sessions[0].id();
         let (reply_tx, reply_rx) = flume::bounded(1);
         event_loop.handle_session_request(
@@ -838,11 +842,11 @@ fn a_tab_opened_meanwhile_spares_the_deleted_last_tab_a_replacement() {
             reply_tx,
         );
         started.recv_timeout(RUNTIME_SHUTDOWN_TIMEOUT).unwrap();
-        let startup = event_loop.ctx.model_slot.load().model.spec();
+        let startup = event_loop.ctx.model_slot.load().model.id.clone();
         let other = event_loop
             .ctx
             .spawn_runtime_with_provider(
-                AppSession::new(&startup, &event_loop.ctx.workspace_cwd),
+                AppSession::new(startup, &event_loop.ctx.workspace_cwd),
                 None,
             )
             .unwrap();
@@ -862,7 +866,7 @@ fn a_failed_publication_does_not_make_the_retry_a_reopen() {
     const FAILURE: &str = "publication failed";
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
-        let mut stored = AppSession::new(PREPARED_MODEL, &event_loop.ctx.workspace_cwd);
+        let mut stored = AppSession::new(model_id(PREPARED_MODEL), &event_loop.ctx.workspace_cwd);
         stored.bind_root_id(AgentId::generate()).unwrap();
         stored
             .resolve_legacy_mode(
@@ -885,7 +889,7 @@ fn a_failed_publication_does_not_make_the_retry_a_reopen() {
             .unwrap();
         assert!(ctx.opened_sessions.contains(stored.id));
         let store = DefaultsStore::shared(&storage);
-        assert_eq!(store.current().model.as_deref(), Some(PREPARED_MODEL));
+        assert_eq!(store.current().model, Some(model_id(PREPARED_MODEL)));
         drop(runtime);
     });
 }
@@ -905,12 +909,13 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
         let high = StoredThinking::Effort {
             level: Effort::High,
         };
-        DefaultsStore::shared(&event_loop.ctx.storage).record(Some(PREPARED_MODEL), Some(high));
+        DefaultsStore::shared(&event_loop.ctx.storage)
+            .record(Some(&model_id(PREPARED_MODEL)), Some(high));
         let ended_id = event_loop.sessions[0].id();
-        let carried = event_loop.sessions[0].app.root_config().model.spec();
-        assert_ne!(carried, PREPARED_MODEL);
+        let carried = event_loop.sessions[0].app.root_config().model.id.clone();
+        assert_ne!(carried, model_id(PREPARED_MODEL));
         let request = SessionReplacementRequest {
-            session: AppSession::new(&carried, &event_loop.ctx.workspace_cwd),
+            session: AppSession::new(carried, &event_loop.ctx.workspace_cwd),
             kind: SessionReplacementKind::Reset { ended_id },
             provider: None,
         };
@@ -919,7 +924,7 @@ fn new_command_starts_on_the_saved_defaults(explicit_model: bool) {
             event_loop.sessions[0].id() != ended_id
         });
         let config = event_loop.sessions[0].app.root_config();
-        assert_eq!(config.model.spec(), PREPARED_MODEL);
+        assert_eq!(config.model.id, model_id(PREPARED_MODEL));
         assert_eq!(StoredThinking::from(config.thinking), high);
     });
 }
@@ -948,16 +953,18 @@ fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
             reply_rx.try_recv().unwrap().unwrap();
             event_loop.sessions.len() - 1
         }
-        let startup = event_loop.sessions[0].model_slot.load().model.spec();
+        let startup = event_loop.sessions[0].model_slot.load().model.id.clone();
         let switched = new_tab(event_loop);
         let high = DomainThinkingConfig::Effort(Effort::High);
         smol::block_on(
             event_loop.sessions[switched]
                 .coordinator
-                .set_model(ModelSelection {
-                    spec: Some(Arc::from(PREPARED_MODEL)),
-                    thinking: Some(high),
-                    ..Default::default()
+                .set_model(ModelSelectionPatch {
+                    model: model_id(PREPARED_MODEL).into(),
+                    settings: ModelSettingsPatch {
+                        thinking: Some(high),
+                        ..Default::default()
+                    },
                 }),
         )
         .unwrap();
@@ -970,12 +977,9 @@ fn new_tab_starts_on_the_saved_defaults_not_the_focused_model() {
             .effective_config()
             .unwrap()
             .unwrap();
-        assert_eq!(config.model.spec(), PREPARED_MODEL);
+        assert_eq!(config.model.id, model_id(PREPARED_MODEL));
         assert_eq!(config.thinking, high);
-        assert_eq!(
-            event_loop.sessions[0].model_slot.load().model.spec(),
-            startup
-        );
+        assert_eq!(event_loop.sessions[0].model_slot.load().model.id, startup);
     });
 }
 
@@ -986,7 +990,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
 
     with_event_loop(|event_loop| {
         let current_id = event_loop.sessions[0].id();
-        let session = AppSession::new(MODEL, &event_loop.ctx.workspace_cwd);
+        let session = AppSession::new(model_id(MODEL), &event_loop.ctx.workspace_cwd);
         let loaded_id = session.id;
         let (reply_tx, reply_rx) = flume::bounded(1);
         let target = RuntimeTarget::Replace {
@@ -996,7 +1000,7 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
         };
         event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
         let provider = PreparedProvider {
-            model: Model::from_spec(MODEL).unwrap(),
+            model: Model::from_id(model_id(MODEL)),
             provider: Arc::new(StubProvider),
         };
 

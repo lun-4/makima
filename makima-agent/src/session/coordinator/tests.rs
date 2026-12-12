@@ -12,7 +12,7 @@ use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
 use crate::{AgentInput, AgentMode, ModeRegistry, RunSettings, TurnContext};
-use makima_domain::StoredThinking;
+use makima_domain::{ModelSelectionPatch, ModelSettingsPatch, StoredThinking};
 use makima_providers::Effort;
 use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
@@ -41,7 +41,7 @@ const RELOAD_INSTRUCTIONS: &str = "Use the reloaded root instructions.";
 /// has every one, the fast-tier target lacks fast mode, the rest lack
 /// thinking and fast mode.
 fn test_model(spec: &str) -> Model {
-    let mut model = Model::from_spec(spec).unwrap();
+    let mut model = Model::from_id(ModelId::parse(spec).unwrap());
     if spec != CAPABLE_MODEL {
         model.fast_support = Some(FastSupport::Unsupported);
     }
@@ -240,14 +240,14 @@ fn params(
         session_id: id,
         catalog: SessionOptionCatalog::default(),
         definitions: builtin_option_definitions(
-            OLD,
-            [Arc::from(OLD), Arc::from(NEW)],
+            &ModelId::parse(OLD).unwrap(),
+            [ModelId::parse(OLD).unwrap(), ModelId::parse(NEW).unwrap()],
             false,
             false,
             false,
             ThinkingConfig::Off,
         ),
-        persisted_options: BTreeMap::new(),
+        persisted_options: StoredOptions::default(),
         model_policy: Arc::new(ModelPolicy::default()),
         checkpoint,
         mailbox: SessionMailbox::new(id),
@@ -293,11 +293,15 @@ fn bind_config(
                 Box::pin(async move {
                     Ok(PreparedProvider {
                         provider: Arc::new(NullProvider),
-                        model: test_model(&spec),
+                        model: test_model(&spec.to_string()),
                     })
                 })
             }),
-            Arc::new(move |commit| installed.lock_unpoisoned().push(commit.config.model.spec())),
+            Arc::new(move |commit| {
+                installed
+                    .lock_unpoisoned()
+                    .push(commit.config.model.id.to_string())
+            }),
         )
         .unwrap();
     agent
@@ -431,8 +435,8 @@ fn option_and_catalog_commits_record_complete_values_and_deduplicate_metadata() 
             })
             .unwrap();
         assert_eq!(latest.options, coordinator.read().options().config_values());
-        assert_eq!(latest.options[OPTION], "b");
-        assert!(!latest.options.contains_key(YOLO_OPTION_ID));
+        assert_eq!(latest.options.values[OPTION], "b");
+        assert!(!latest.options.values.contains_key(YOLO_OPTION_ID));
         assert!(before.state.iter().any(|record| record.agent.is_none()
             && matches!(
                 &record.change,
@@ -441,7 +445,7 @@ fn option_and_catalog_commits_record_complete_values_and_deduplicate_metadata() 
                     ..
                 }
             )));
-        assert_eq!(latest.model, OLD);
+        assert_eq!(latest.model, ModelId::parse(OLD).unwrap());
         assert_eq!(latest.cwd, "/project");
         coordinator.set_option(OPTION, "b").await.unwrap();
         definition.owner = SessionOptionOwner::Plugin {
@@ -462,8 +466,8 @@ fn option_and_catalog_commits_record_complete_values_and_deduplicate_metadata() 
         let StateChange::Config(config) = &after.state.iter().next_back().unwrap().change else {
             panic!("expected configuration record");
         };
-        assert!(!config.options.contains_key(OPTION));
-        assert!(!config.options.contains_key(YOLO_OPTION_ID));
+        assert!(!config.options.values.contains_key(OPTION));
+        assert!(!config.options.values.contains_key(YOLO_OPTION_ID));
         assert!(coordinator.read().options().enabled(YOLO_OPTION_ID));
         coordinator.close().await.unwrap();
     });
@@ -499,7 +503,7 @@ fn yolo_publication_pins_committed_policy_without_waiting_for_unresolved_operati
                 panic!("expected configuration record");
             };
             assert!(config.workflow);
-            assert!(!config.options.contains_key(YOLO_OPTION_ID));
+            assert!(!config.options.values.contains_key(YOLO_OPTION_ID));
             assert!(coordinator.read().options().enabled(YOLO_OPTION_ID));
             coordinator.close().await.unwrap();
         },
@@ -562,7 +566,7 @@ fn options_publication_blocks_later_direct_policy_commit_until_install() {
             panic!("expected configuration record");
         };
         assert!(config.workflow);
-        assert_eq!(config.options[OPTION], "b");
+        assert_eq!(config.options.values[OPTION], "b");
         coordinator.close().await.unwrap();
     });
 }
@@ -647,8 +651,11 @@ fn plugin_replacement_rejects_reserved_options_without_partial_commit() {
             .unwrap()
             .reserve_prepared_operation(None)
             .unwrap();
-        let mut mutation = Box::pin(second.set_model(ModelSelection {
-            fast: Some(false),
+        let mut mutation = Box::pin(second.set_model(ModelSelectionPatch {
+            settings: ModelSettingsPatch {
+                fast: Some(false),
+                ..Default::default()
+            },
             ..Default::default()
         }));
         assert!(
@@ -704,8 +711,11 @@ fn plugin_replacement_rejects_reserved_options_without_partial_commit() {
                 ));
             }
             assert!(
-                futures_lite::future::poll_once(first.set_model(ModelSelection {
-                    fast: Some(false),
+                futures_lite::future::poll_once(first.set_model(ModelSelectionPatch {
+                    settings: ModelSettingsPatch {
+                        fast: Some(false),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }))
                 .await
@@ -1035,7 +1045,7 @@ fn catalog_installs_in_all_journals_even_when_a_receipt_fails(independent: bool)
             assert_eq!(first.state, second.state);
             assert_eq!(first.seq, second.seq);
             for id in [root.id(), child.id()] {
-                assert!(first.state.iter().any(|record| record.agent == Some(id) && matches!(&record.change, StateChange::Config(config) if config.options.get("test.choice").is_some_and(|value| value == "a"))));
+                assert!(first.state.iter().any(|record| record.agent == Some(id) && matches!(&record.change, StateChange::Config(config) if config.options.values.get("test.choice").is_some_and(|value| value == "a"))));
             }
         }
         *fail.lock_unpoisoned() = true;
@@ -1061,7 +1071,7 @@ fn catalog_installs_in_all_journals_even_when_a_receipt_fails(independent: bool)
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(config.options["test.choice"], "b");
+            assert_eq!(config.options.values["test.choice"], "b");
             assert_eq!(coordinator.read().options().values()["test.choice"], "b");
             drop(coordinator.read.options.try_reserve(None).unwrap());
             coordinator.close().await.unwrap();
@@ -1283,23 +1293,43 @@ fn model_settings_commit_atomically_with_one_checkpoint(fail: bool) {
         let before_journal = journal.snapshot().state;
         let before = coordinator.read().options();
         let result = coordinator
-            .set_model(ModelSelection {
-                spec: Some(Arc::from(NEW)),
-                fast: Some(false),
-                thinking: Some(ThinkingConfig::Off),
+            .set_model(ModelSelectionPatch {
+                model: ModelId::parse(NEW).unwrap().into(),
+                settings: ModelSettingsPatch {
+                    fast: Some(false),
+                    thinking: Some(ThinkingConfig::Off),
+                },
             })
             .await;
         if fail {
             assert!(result.is_err());
             assert_eq!(coordinator.read().options(), before);
-            assert_eq!(agent.effective_config().unwrap().unwrap().model.spec(), OLD);
+            assert_eq!(
+                agent
+                    .effective_config()
+                    .unwrap()
+                    .unwrap()
+                    .model
+                    .id
+                    .to_string(),
+                OLD
+            );
             assert!(installed.lock_unpoisoned().is_empty());
             assert!(saved.lock_unpoisoned().is_empty());
             assert_eq!(journal.snapshot().state, before_journal);
         } else {
             let options = result.unwrap();
-            assert_eq!(coordinator.read().model().unwrap().as_ref(), NEW);
-            assert_eq!(agent.effective_config().unwrap().unwrap().model.spec(), NEW);
+            assert_eq!(coordinator.read().model().unwrap().to_string(), NEW);
+            assert_eq!(
+                agent
+                    .effective_config()
+                    .unwrap()
+                    .unwrap()
+                    .model
+                    .id
+                    .to_string(),
+                NEW
+            );
             assert_eq!(installed.lock_unpoisoned().as_slice(), &[NEW]);
             let saved = saved.lock_unpoisoned();
             assert_eq!(saved.len(), 1);
@@ -1317,7 +1347,7 @@ fn model_settings_commit_atomically_with_one_checkpoint(fail: bool) {
             else {
                 panic!("expected configuration record");
             };
-            assert_eq!(config.model, NEW);
+            assert_eq!(config.model, ModelId::parse(NEW).unwrap());
             assert_eq!(config.cwd, "/project");
             assert_eq!(config.options, options.config_values());
         }
@@ -1400,10 +1430,7 @@ fn model_checkpoint_observes_authorized_publication_claim(claimed: bool) {
             async move {
                 coordinator
                     .set_model_with_claim(
-                        ModelSelection {
-                            spec: Some(Arc::from(NEW)),
-                            ..Default::default()
-                        },
+                        ModelSelectionPatch::from(ModelId::parse(NEW).unwrap()),
                         CheckpointPublication::default(),
                         claim,
                     )
@@ -1411,7 +1438,16 @@ fn model_checkpoint_observes_authorized_publication_claim(claimed: bool) {
             }
         });
         reached_rx.recv_async().await.unwrap();
-        assert_eq!(agent.effective_config().unwrap().unwrap().model.spec(), OLD);
+        assert_eq!(
+            agent
+                .effective_config()
+                .unwrap()
+                .unwrap()
+                .model
+                .id
+                .to_string(),
+            OLD
+        );
         assert_eq!(
             agent
                 .manager()
@@ -1420,7 +1456,7 @@ fn model_checkpoint_observes_authorized_publication_claim(claimed: bool) {
                 .state
                 .iter()
                 .any(|record| {
-                    matches!(&record.change, StateChange::Config(config) if config.model == NEW)
+                    matches!(&record.change, StateChange::Config(config) if config.model == ModelId::parse(NEW).unwrap())
                 }),
             claimed
         );
@@ -1428,11 +1464,17 @@ fn model_checkpoint_observes_authorized_publication_claim(claimed: bool) {
         release_tx.send_async(()).await.unwrap();
         assert_eq!(operation.await.is_ok(), claimed);
         assert_eq!(
-            agent.effective_config().unwrap().unwrap().model.spec(),
+            agent
+                .effective_config()
+                .unwrap()
+                .unwrap()
+                .model
+                .id
+                .to_string(),
             if claimed { NEW } else { OLD }
         );
         assert_eq!(
-            coordinator.read().model().unwrap().as_ref(),
+            coordinator.read().model().unwrap().to_string(),
             if claimed { NEW } else { OLD }
         );
         if claimed {
@@ -1441,7 +1483,17 @@ fn model_checkpoint_observes_authorized_publication_claim(claimed: bool) {
             let saved = saved.lock_unpoisoned();
             assert_eq!(saved.len(), 1);
             assert_eq!(saved[0].options, options);
-            assert_eq!(saved[0].config.as_ref().unwrap().config.model.spec(), NEW);
+            assert_eq!(
+                saved[0]
+                    .config
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .model
+                    .id
+                    .to_string(),
+                NEW
+            );
             assert_eq!(installed.lock_unpoisoned().as_slice(), &[NEW]);
         } else {
             assert_eq!(coordinator.read().options(), before);
@@ -1510,7 +1562,7 @@ fn revoked_model_preparation_does_not_install_or_checkpoint() {
                 release_rx.recv_async().await.unwrap();
                 Ok(PreparedProvider {
                     provider: Arc::new(NullProvider),
-                    model: test_model(&spec),
+                    model: test_model(&spec.to_string()),
                 })
             })
         });
@@ -1521,10 +1573,7 @@ fn revoked_model_preparation_does_not_install_or_checkpoint() {
             async move {
                 coordinator
                     .set_model_with_claim(
-                        ModelSelection {
-                            spec: Some(Arc::from(NEW)),
-                            ..Default::default()
-                        },
+                        ModelSelectionPatch::from(ModelId::parse(NEW).unwrap()),
                         publication,
                         publication_claim(),
                     )
@@ -1541,7 +1590,16 @@ fn revoked_model_preparation_does_not_install_or_checkpoint() {
         release_tx.send_async(()).await.unwrap();
         assert!(operation.await.is_err());
         assert_eq!(coordinator.read().options(), before);
-        assert_eq!(agent.effective_config().unwrap().unwrap().model.spec(), OLD);
+        assert_eq!(
+            agent
+                .effective_config()
+                .unwrap()
+                .unwrap()
+                .model
+                .id
+                .to_string(),
+            OLD
+        );
         assert!(saved.lock_unpoisoned().is_empty());
         assert!(installed.lock_unpoisoned().is_empty());
         coordinator
@@ -2192,12 +2250,12 @@ fn fast_toggle_cancels_pending_wish_at_the_durable_commit_boundary(fail: bool) {
             ))
             .unwrap();
             let mut config = (*projection_config(false)).clone();
-            config.settings.model = Model::from_spec(MODEL).unwrap();
+            config.settings.model = Model::from_id(ModelId::parse(MODEL).unwrap());
             config.settings.model.fast_support = Some(FastSupport::Pending);
             let agent = bind_config(&coordinator, config, Arc::default());
             let journal = agent.manager().journal();
             let mut options = coordinator.read().options().config_values();
-            options.insert(FAST_PENDING_MODEL_OPTION_ID.into(), MODEL.into());
+            options.pending_fast_model = Some(ModelId::parse(MODEL).unwrap());
             journal
                 .record_config(
                     agent.id(),
@@ -2217,29 +2275,13 @@ fn fast_toggle_cancels_pending_wish_at_the_durable_commit_boundary(fail: bool) {
             });
             waiting.recv_async().await.unwrap();
             assert!(!agent.effective_config().unwrap().unwrap().fast);
-            assert_eq!(
-                coordinator
-                    .read()
-                    .options()
-                    .values()
-                    .get(FAST_PENDING_MODEL_OPTION_ID)
-                    .map(String::as_str),
-                None
-            );
+            assert_eq!(coordinator.read().options().pending_fast_model(), None);
             assert!(journal.snapshot().revision > 0);
             release.send_async(()).await.unwrap();
             let result = toggle.await;
             if fail {
                 assert!(result.is_err());
-                assert_eq!(
-                    coordinator
-                        .read()
-                        .options()
-                        .values()
-                        .get(FAST_PENDING_MODEL_OPTION_ID)
-                        .map(String::as_str),
-                    None
-                );
+                assert_eq!(coordinator.read().options().pending_fast_model(), None);
                 assert_eq!(
                     journal.snapshot().state.iter().len(),
                     before.iter().len() + 1
@@ -2249,7 +2291,7 @@ fn fast_toggle_cancels_pending_wish_at_the_durable_commit_boundary(fail: bool) {
             } else {
                 let (enabled, snapshot) = result.unwrap();
                 assert!(!enabled);
-                assert!(!snapshot.values().contains_key(FAST_PENDING_MODEL_OPTION_ID));
+                assert!(snapshot.pending_fast_model().is_none());
                 assert!(!agent.effective_config().unwrap().unwrap().fast);
                 let after = journal.snapshot();
                 assert_eq!(after.state.iter().len(), before.iter().len() + 1);
@@ -2258,12 +2300,12 @@ fn fast_toggle_cancels_pending_wish_at_the_durable_commit_boundary(fail: bool) {
                     panic!("expected configuration record")
                 };
                 assert!(!config.fast);
-                assert!(!config.options.contains_key(FAST_PENDING_MODEL_OPTION_ID));
+                assert!(config.options.pending_fast_model.is_none());
                 assert!(
-                    !saved.lock_unpoisoned()[0]
+                    saved.lock_unpoisoned()[0]
                         .options
-                        .values()
-                        .contains_key(FAST_PENDING_MODEL_OPTION_ID)
+                        .pending_fast_model()
+                        .is_none()
                 );
             }
             coordinator.close().await.unwrap();
@@ -2288,17 +2330,14 @@ fn explicit_fast_off_consumes_pending_intent_only_after_successful_publication(f
                 saved: Arc::clone(&saved),
             }),
         );
-        parameters.persisted_options.insert(
-            crate::session::options::FAST_PENDING_MODEL_OPTION_ID.into(),
-            MODEL.into(),
-        );
+        parameters.persisted_options.pending_fast_model = Some(ModelId::parse(MODEL).unwrap());
         let coordinator = SessionCoordinatorHandle::register(parameters).unwrap();
         let mut config = (*projection_config(false)).clone();
-        config.settings.model = Model::from_spec(MODEL).unwrap();
+        config.settings.model = Model::from_id(ModelId::parse(MODEL).unwrap());
         config.settings.model.fast_support = Some(FastSupport::Pending);
         let agent = bind_config(&coordinator, config, Arc::default());
         let journal = agent.manager().journal();
-        let options = coordinator.read.options.snapshot().values();
+        let options = coordinator.read.options.snapshot().config_values();
         let initial =
             stored_agent_config(&agent.effective_config().unwrap().unwrap(), options.clone())
                 .unwrap();
@@ -2310,40 +2349,26 @@ fn explicit_fast_off_consumes_pending_intent_only_after_successful_publication(f
         if fail {
             assert!(result.is_err());
             assert_eq!(
-                coordinator
-                    .read()
-                    .options()
-                    .values()
-                    .get(FAST_PENDING_MODEL_OPTION_ID)
-                    .map(String::as_str),
-                Some(MODEL)
+                coordinator.read().options().pending_fast_model(),
+                Some(&ModelId::parse(MODEL).unwrap())
             );
             assert_eq!(journal.snapshot().state, before.state);
             assert!(saved.lock_unpoisoned().is_empty());
         } else {
-            assert!(
-                !result
-                    .unwrap()
-                    .values()
-                    .contains_key(FAST_PENDING_MODEL_OPTION_ID)
-            );
+            assert!(result.unwrap().pending_fast_model().is_none());
             let snapshot = journal.snapshot();
             let StateChange::Config(config) = &snapshot.state.iter().next_back().unwrap().change
             else {
                 panic!("expected configuration record")
             };
             assert!(!config.fast);
-            assert!(
-                !config
-                    .options
-                    .contains_key(crate::session::options::FAST_PENDING_MODEL_OPTION_ID)
-            );
+            assert!(config.options.pending_fast_model.is_none());
             assert_eq!(snapshot.state.iter().len(), before.state.iter().len() + 1);
             assert!(
-                !saved.lock_unpoisoned()[0]
+                saved.lock_unpoisoned()[0]
                     .options
-                    .values()
-                    .contains_key(FAST_PENDING_MODEL_OPTION_ID)
+                    .pending_fast_model()
+                    .is_none()
             );
         }
         coordinator.close().await.unwrap();
@@ -2740,8 +2765,8 @@ fn explicit_yolo_matching_invocation_seed_survives_restart(seed: bool) {
             }),
         );
         parameters.definitions = builtin_option_definitions(
-            OLD,
-            [Arc::from(OLD)],
+            &ModelId::parse(OLD).unwrap(),
+            [ModelId::parse(OLD).unwrap()],
             seed,
             false,
             false,
@@ -2907,10 +2932,7 @@ fn committed_projection_preserves_yolo_plugin_values_and_catalog() {
         coordinator.set_option("test.choice", "b").await.unwrap();
         let before = coordinator.read().options();
         let after = coordinator
-            .set_model(ModelSelection {
-                spec: Some(Arc::from(NEW)),
-                ..Default::default()
-            })
+            .set_model(ModelSelectionPatch::from(ModelId::parse(NEW).unwrap()))
             .await
             .unwrap();
         for id in [YOLO_OPTION_ID, "test.choice"] {
@@ -3007,8 +3029,8 @@ fn model_change_clamps_unsupported_settings(
     smol::block_on(async {
         let mut params = params(MakimaId::generate(), writer(false));
         params.definitions = builtin_option_definitions(
-            CAPABLE_MODEL,
-            [Arc::from(CAPABLE_MODEL)],
+            &ModelId::parse(CAPABLE_MODEL).unwrap(),
+            [ModelId::parse(CAPABLE_MODEL).unwrap()],
             false,
             true,
             false,
@@ -3023,10 +3045,7 @@ fn model_change_clamps_unsupported_settings(
         let before = coordinator.read().options();
         let after = if structured {
             coordinator
-                .set_model(ModelSelection {
-                    spec: Some(target.into()),
-                    ..Default::default()
-                })
+                .set_model(ModelSelectionPatch::from(ModelId::parse(target).unwrap()))
                 .await
         } else {
             coordinator.set_option(MODEL_OPTION_ID, target).await
@@ -3059,8 +3078,8 @@ fn model_change_clamps_unsupported_settings(
 #[test_case(MODEL_OPTION_ID, CURRENT_MODEL, true; "current_model_missing_from_discovery")]
 fn builtin_definitions_accept_values(id: &str, value: &str, accepted: bool) {
     let definitions = builtin_option_definitions(
-        CURRENT_MODEL,
-        [Arc::from(DISCOVERED_MODEL)],
+        &ModelId::parse(CURRENT_MODEL).unwrap(),
+        [ModelId::parse(DISCOVERED_MODEL).unwrap()],
         false,
         false,
         false,
@@ -3081,7 +3100,7 @@ fn model_settings_reject_unsupported_values(id: &str, value: &str) {
         let before = coordinator.read().options();
         assert!(coordinator.set_option(id, value).await.is_err());
         assert_eq!(coordinator.read().options(), before);
-        assert_eq!(coordinator.read().model().unwrap().as_ref(), OLD);
+        assert_eq!(coordinator.read().model().unwrap().to_string(), OLD);
         drop(
             coordinator
                 .reserve_transaction(CheckpointPublication::default())
@@ -3106,14 +3125,12 @@ fn queued_model_changes_wait_for_the_holder_and_apply_in_order(idle_guard: bool)
                 .reserve_transaction(CheckpointPublication::default())
                 .unwrap()
         });
-        let mut first = Box::pin(coordinator.set_model(ModelSelection {
-            spec: Some(Arc::from(NEW)),
-            ..Default::default()
-        }));
-        let mut second = Box::pin(coordinator.set_model(ModelSelection {
-            spec: Some(Arc::from(OLD)),
-            ..Default::default()
-        }));
+        let mut first = Box::pin(
+            coordinator.set_model(ModelSelectionPatch::from(ModelId::parse(NEW).unwrap())),
+        );
+        let mut second = Box::pin(
+            coordinator.set_model(ModelSelectionPatch::from(ModelId::parse(OLD).unwrap())),
+        );
         assert!(futures_lite::future::poll_once(&mut first).await.is_none());
         assert!(futures_lite::future::poll_once(&mut second).await.is_none());
         drop((guard, lease));
@@ -3121,7 +3138,7 @@ fn queued_model_changes_wait_for_the_holder_and_apply_in_order(idle_guard: bool)
         first.unwrap();
         second.unwrap();
         assert_eq!(installed.lock_unpoisoned().as_slice(), &[NEW, OLD]);
-        assert_eq!(coordinator.read().model().unwrap().as_ref(), OLD);
+        assert_eq!(coordinator.read().model().unwrap().to_string(), OLD);
         coordinator.close().await.unwrap();
     });
 }
@@ -3147,10 +3164,9 @@ fn queued_toggles_apply_to_the_state_they_land_on(id: &str) {
         let agent = bind(&coordinator, Arc::new(Mutex::new(Vec::new())));
         let initial = option_value(&coordinator, id);
         let guard = agent.actor().unwrap().prepare_idle().unwrap();
-        let mut model = Box::pin(coordinator.set_model(ModelSelection {
-            spec: Some(Arc::from(NEW)),
-            ..Default::default()
-        }));
+        let mut model = Box::pin(
+            coordinator.set_model(ModelSelectionPatch::from(ModelId::parse(NEW).unwrap())),
+        );
         let mut first = Box::pin(coordinator.toggle_boolean_option(id));
         let mut second = Box::pin(coordinator.toggle_boolean_option(id));
         assert!(futures_lite::future::poll_once(&mut model).await.is_none());
@@ -3177,10 +3193,9 @@ fn fenced_set_that_waits_applies_after_the_holder_commits() {
         let agent = bind(&coordinator, Arc::new(Mutex::new(Vec::new())));
         let guard = agent.actor().unwrap().prepare_idle().unwrap();
         let version = coordinator.read().options().version;
-        let mut model = Box::pin(coordinator.set_model(ModelSelection {
-            spec: Some(Arc::from(NEW)),
-            ..Default::default()
-        }));
+        let mut model = Box::pin(
+            coordinator.set_model(ModelSelectionPatch::from(ModelId::parse(NEW).unwrap())),
+        );
         let mut set = Box::pin(coordinator.set_option_if_version(
             WORKFLOW_OPTION_ID,
             ENABLED_VALUE,
@@ -3209,10 +3224,9 @@ fn queued_model_change_fails_when_the_target_closes() {
         let installed = Arc::new(Mutex::new(Vec::new()));
         let agent = bind(&coordinator, Arc::clone(&installed));
         let _guard = agent.actor().unwrap().prepare_idle().unwrap();
-        let mut change = Box::pin(coordinator.set_model(ModelSelection {
-            spec: Some(Arc::from(NEW)),
-            ..Default::default()
-        }));
+        let mut change = Box::pin(
+            coordinator.set_model(ModelSelectionPatch::from(ModelId::parse(NEW).unwrap())),
+        );
         assert!(futures_lite::future::poll_once(&mut change).await.is_none());
         agent.close_subtree().unwrap();
         assert!(change.await.is_err());
@@ -3230,8 +3244,9 @@ fn discovered_models_wait_for_a_held_change_instead_of_being_dropped() {
         let lease = coordinator
             .reserve_transaction(CheckpointPublication::default())
             .unwrap();
-        let mut update =
-            Box::pin(coordinator.update_model_values(vec![Arc::from(DISCOVERED_MODEL)]));
+        let mut update = Box::pin(
+            coordinator.update_model_values(vec![ModelId::parse(DISCOVERED_MODEL).unwrap()]),
+        );
         assert!(futures_lite::future::poll_once(&mut update).await.is_none());
         drop(lease);
         let snapshot = update.await.unwrap();
@@ -3253,7 +3268,7 @@ fn model_discovery_checkpoint_failure_preserves_definition() {
         let before = coordinator.read().options();
         assert!(
             coordinator
-                .update_model_values(vec![Arc::from("ollama/discovered")])
+                .update_model_values(vec![ModelId::new("ollama", "discovered")])
                 .await
                 .is_err()
         );
@@ -3267,8 +3282,8 @@ fn model_discovery_checkpoint_failure_preserves_definition() {
 fn followed_root(storage: &StateDir, save_opening: bool) -> (SessionCoordinatorHandle, AgentRef) {
     let mut params = params(MakimaId::generate(), writer(false));
     params.definitions = builtin_option_definitions(
-        CAPABLE_MODEL,
-        [Arc::from(CAPABLE_MODEL)],
+        &ModelId::parse(CAPABLE_MODEL).unwrap(),
+        [ModelId::parse(CAPABLE_MODEL).unwrap()],
         false,
         false,
         false,
@@ -3322,7 +3337,7 @@ fn root_config_changes_save_the_new_session_defaults(resumed: bool) {
         let store = DefaultsStore::shared(&storage);
         let (coordinator, _root) = followed_root(&storage, resumed);
         let opening = SavedDefaults {
-            model: Some(CAPABLE_MODEL.into()),
+            model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
             thinking: Some(StoredThinking::Off),
         };
         assert_eq!(
@@ -3342,13 +3357,15 @@ fn root_config_changes_save_the_new_session_defaults(resumed: bool) {
         });
         assert_eq!(saved_prefs(&storage).default_thinking, high);
         coordinator
-            .set_model(ModelSelection {
-                spec: Some(Arc::from(FAST_TIER_TARGET)),
-                ..Default::default()
-            })
+            .set_model(ModelSelectionPatch::from(
+                ModelId::parse(FAST_TIER_TARGET).unwrap(),
+            ))
             .await
             .unwrap();
-        assert_eq!(store.current().model.as_deref(), Some(FAST_TIER_TARGET));
+        assert_eq!(
+            store.current().model,
+            Some(ModelId::parse(FAST_TIER_TARGET).unwrap())
+        );
         smol::unblock({
             let store = Arc::clone(&store);
             move || store.persist()
@@ -3379,7 +3396,7 @@ fn provider_swap_with_the_same_values_saves_nothing() {
         assert_eq!(
             store.current(),
             SavedDefaults {
-                model: Some(CAPABLE_MODEL.into()),
+                model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
                 thinking: Some(high.into()),
             }
         );
@@ -3401,7 +3418,7 @@ fn a_retired_root_cannot_overwrite_the_next_roots_defaults() {
         older.retire();
         commit_root(&older_root, FAST_TIER_TARGET, None).await;
         let opening = SavedDefaults {
-            model: Some(CAPABLE_MODEL.into()),
+            model: Some(ModelId::parse(CAPABLE_MODEL).unwrap()),
             thinking: Some(StoredThinking::Off),
         };
         assert_eq!(store.current(), opening);

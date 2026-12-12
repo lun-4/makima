@@ -362,7 +362,7 @@ fn agent_api_value_failures_return_err_pairs() {
                 local parts = {{}}
                 parts[1] = pair_err(makima.agent.system_prompt(ctx, {{ prompt_id = "nope" }})) and "prompt_err" or "prompt_ok"
                 parts[2] = pair_err(makima.agent.tools(ctx, {{ audience = "nope" }})) and "tools_err" or "tools_ok"
-                parts[3] = pair_err(makima.agent.resolve_model(ctx, {{ spec = "not-a-spec" }})) and "model_err" or "model_ok"
+                parts[3] = pair_err(makima.agent.resolve_model(ctx, {{ model = "not-a-spec" }})) and "model_err" or "model_ok"
                 return table.concat(parts, " ")
             end
         }})"#
@@ -442,7 +442,7 @@ fn system_prompt_uses_admitted_instructions(
         Some(expected) => {
             let vars = env_vars_for(&ctx.cwd);
             let prompt =
-                makima_agent::prompt::assemble(PromptId::General, &recorded_slots, expected);
+                makima_agent::prompt::assemble(PromptId::General, &recorded_slots, expected, &vars);
             assert_eq!(output, vars.apply(&prompt));
             assert!(!output.contains(DISK));
             assert!(!output.contains(LIVE_SLOT));
@@ -454,7 +454,7 @@ fn system_prompt_uses_admitted_instructions(
 /// `spec` must win over `tier` when both are given, proving the task plugin's
 /// `model` field (forwarded as `spec`) takes precedence over `model_tier`.
 #[test]
-fn resolve_model_spec_takes_precedence_over_tier() {
+fn resolve_model_model_takes_precedence_over_tier() {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
@@ -466,10 +466,10 @@ fn resolve_model_spec_takes_precedence_over_tier() {
             handler = function(input, ctx)
                 local m, err = makima.agent.resolve_model(ctx, {{
                     tier = "weak",
-                    spec = "anthropic/claude-opus-4-8",
+                    model = {{ provider = "anthropic", id = "claude-opus-4-8" }},
                 }})
                 if err then return "err:" .. err end
-                return m.spec
+                return m.provider .. "/" .. m.id
             end
         }})"#
     );
@@ -477,7 +477,7 @@ fn resolve_model_spec_takes_precedence_over_tier() {
     let out = exec_tool(&reg, "spec_precedence_probe", serde_json::json!({})).unwrap();
     assert_eq!(
         out, "anthropic/claude-opus-4-8",
-        "spec must override tier when both are set"
+        "model must override tier when both are set"
     );
 }
 

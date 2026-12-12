@@ -14,7 +14,7 @@ use thiserror::Error;
 use crate::actor::ActorError;
 use crate::cancel::CancelToken;
 use crate::prompt::ResolvedSlots;
-use crate::template::env_vars_for;
+use crate::template::{IDENTITY_NAME_VAR, env_vars_for};
 use crate::{AgentMode, AgentRef, HistorySnapshot, ManagerError, ModeDef, ModeRegistry};
 
 use super::request_inputs::RequestInputs;
@@ -68,6 +68,7 @@ impl IsolatedPrompt {
     pub(crate) fn system(
         &self,
         cwd: &Path,
+        identity_name: &str,
         mode: &AgentMode,
         definition: Option<&ModeDef>,
         instructions: &Instructions,
@@ -75,7 +76,7 @@ impl IsolatedPrompt {
     ) -> String {
         self.compose(|| {
             build_system_prompt_with_def(
-                &env_vars_for(cwd),
+                &env_vars_for(cwd).with_custom(IDENTITY_NAME_VAR, identity_name),
                 definition.unwrap_or(&self.modes.current(mode)),
                 mode,
                 &instructions.text,
@@ -278,7 +279,7 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
                 &inputs.system,
                 &inputs.schemas,
                 &provider_tx,
-                inputs.options.clamped(&inputs.model),
+                inputs.model.clamp(inputs.options),
                 session_id.as_ref(),
                 &invocation,
                 delivery.attempt(invocation.attempt),
@@ -319,11 +320,12 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use std::sync::Mutex;
 
     use makima_providers::provider::{BoxFuture, Provider};
     use makima_providers::{
-        ConversationRelation, Effort, Model, ProviderEvent, RequestDelivery, RequestOptions,
+        ConversationRelation, Effort, Model, ModelSettings, ProviderEvent, RequestDelivery,
         StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
     };
     use serde_json::{Value, json};
@@ -339,7 +341,7 @@ mod tests {
     const TOOL: &str = "probe";
     const ANSWER: &str = "answer";
     const PREAMBLE: &str = "Let me check the file first.";
-    const OPTIONS: RequestOptions = RequestOptions {
+    const OPTIONS: ModelSettings = ModelSettings {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
     };
@@ -400,7 +402,7 @@ mod tests {
             system: &'a str,
             tools: &'a Value,
             events: &'a flume::Sender<ProviderEvent>,
-            opts: RequestOptions,
+            opts: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             invocation: &'a Invocation,
             delivery: RequestDelivery,
@@ -411,7 +413,7 @@ mod tests {
                 messages: messages.to_vec(),
                 tools: tools.clone(),
                 system: system.to_owned(),
-                model: model.spec(),
+                model: model.id.to_string(),
                 options: opts,
                 invocation: invocation.clone(),
             });
@@ -461,7 +463,7 @@ mod tests {
     /// The agent asks for thinking on a model without it, so the request
     /// must clamp it off like the agent's own requests.
     fn agent_inputs(provider: Arc<dyn Provider>) -> Arc<RequestInputs> {
-        let mut model = Model::from_spec(MODEL_SPEC).unwrap();
+        let mut model = Model::from_id(ModelId::parse(MODEL_SPEC).unwrap());
         model.thinking_support = Some(ThinkingSupport::No);
         Arc::new(RequestInputs::new(
             SYSTEM.into(),
@@ -641,7 +643,7 @@ mod tests {
             };
             assert_eq!(sent.system, inputs.system);
             assert_eq!(sent.tools, inputs.schemas);
-            assert_eq!(sent.model, inputs.model.spec());
+            assert_eq!(sent.model, inputs.model.id.to_string());
             assert_eq!(sent.options.thinking, ThinkingConfig::Off);
             assert!(sent.messages.starts_with(&original));
             assert_eq!(sent.messages.len(), original.len() + 1);

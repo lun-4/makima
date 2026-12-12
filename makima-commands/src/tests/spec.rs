@@ -15,12 +15,16 @@ const UNKNOWN_OPTION_KEY: &str = "unknown";
 fn model_selection_braces_and_trailing_options_agree(input: &str) {
     assert_eq!(
         parse_model_selection(input).unwrap(),
-        ModelSelection {
-            spec: Some(Arc::from("openai/gpt-5")),
-            thinking: Some(makima_domain::ThinkingConfig::Effort(
-                makima_domain::Effort::High
-            )),
-            fast: Some(false),
+        ModelQuery {
+            model: Some(ModelName::Id(makima_domain::ModelId::new(
+                "openai", "gpt-5"
+            ))),
+            settings: makima_domain::ModelSettingsPatch {
+                thinking: Some(makima_domain::ThinkingConfig::Effort(
+                    makima_domain::Effort::High
+                )),
+                fast: Some(false),
+            },
         }
     );
 }
@@ -63,9 +67,15 @@ fn unknown_option() -> String {
 #[test_case("\"openai/gpt-5\"", "openai/gpt-5"; "double_quoted_spec")]
 fn fully_quoted_model_token_preserves_literal(input: &str, expected: &str) {
     let selection = parse_model_selection(input).unwrap();
-    assert_eq!(selection.spec.as_deref(), Some(expected));
-    assert_eq!(selection.thinking, None);
-    assert_eq!(selection.fast, None);
+    assert_eq!(selection.model, Some(ModelName::parse(expected).unwrap()));
+    assert!(selection.settings.is_empty());
+}
+
+#[test_case("opus", serde_json::json!({"query": "opus"}); "query")]
+#[test_case("openai/gpt-5 fast=true", serde_json::json!({"provider": "openai", "id": "gpt-5", "fast": true}); "exact")]
+fn model_query_serializes_flat(input: &str, expected: serde_json::Value) {
+    let query = parse_model_selection(input).unwrap();
+    assert_eq!(serde_json::to_value(query).unwrap(), expected);
 }
 
 #[test]

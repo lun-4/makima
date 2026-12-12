@@ -1,7 +1,7 @@
 use crate::sessions::StoredRule;
 use imbl::{OrdMap, OrdSet};
 use makima_domain::id::{AgentId, MakimaId, TurnId};
-use makima_domain::{ModelSelection, StoredThinking, StoredTokenUsage};
+use makima_domain::{ModelId, ModelSelectionPatch, StoredThinking, StoredTokenUsage};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
@@ -47,6 +47,10 @@ pub enum StateChange {
         promoted: Option<MakimaId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preambles: Vec<MakimaId>,
+        /// The last history message before the turn's input, so a message can
+        /// be traced back to the turn that produced it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_message: Option<MakimaId>,
     },
     JoinedInput {
         turn: TurnId,
@@ -108,14 +112,25 @@ fn plugin_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Val
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAgentConfig {
     pub cwd: String,
-    pub model: String,
+    pub model: ModelId,
     pub thinking: Option<StoredThinking>,
     pub fast: bool,
     pub workflow: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<String>,
     pub mode: StoredModeSnapshot,
-    pub options: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub options: StoredOptions,
+}
+
+/// Session option values, and the model fast mode waits on: the user asked
+/// for fast while that model's support was still unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOptions {
+    #[serde(rename = "options")]
+    pub values: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fast_model: Option<ModelId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +170,7 @@ pub struct StoredAgentRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredAgentSpec {
-    pub model: ModelSelection,
+    pub model: ModelSelectionPatch,
     pub system: String,
     /// `system` is the whole system prompt rather than an addition to the
     /// mode prompt.
@@ -714,6 +729,7 @@ impl SessionStateReducer {
                 input,
                 promoted,
                 preambles,
+                ..
             } => {
                 if !preambles.is_empty() {
                     Arc::make_mut(&mut scope.preambles).retain(|(id, _)| !preambles.contains(id));
@@ -949,7 +965,7 @@ mod tests {
 
     const SLOT: &str = "test.slot";
     fn config() -> Value {
-        json!({"cwd":"/saved", "model":"test/model", "thinking":{"kind":"off"},
+        json!({"cwd":"/saved", "model":{"provider":"test", "id":"model"}, "thinking":{"kind":"off"},
             "fast":true, "workflow":false, "options":{"key":"value"},
             "mode":{"id":"custom", "label":"Custom", "system_prompt":"saved prompt",
                 "restrict_write_to":"plan.md", "tools":[]}})
@@ -1026,6 +1042,29 @@ mod tests {
         let scope = &restored.scopes[&Some(agent)];
         assert!(scope.turn_inputs.is_empty());
         assert_eq!(scope.admitted.contains_key(&turn), !terminal);
+    }
+
+    #[test_case(Some(MakimaId::generate()) ; "anchored")]
+    #[test_case(None ; "unanchored")]
+    fn turn_input_anchor_round_trips_and_stays_off_the_wire_when_absent(
+        after_message: Option<MakimaId>,
+    ) {
+        let change = StateChange::TurnInput {
+            turn: TurnId::generate(),
+            input: None,
+            promoted: None,
+            preambles: Vec::new(),
+            after_message,
+        };
+        let encoded = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            encoded.get("after_message").is_some(),
+            after_message.is_some()
+        );
+        assert_eq!(
+            serde_json::from_value::<StateChange>(encoded).unwrap(),
+            change
+        );
     }
 
     #[test_case(false, Some("keep the API notes"); "pending_with_instructions")]

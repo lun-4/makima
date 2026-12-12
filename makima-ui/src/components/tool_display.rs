@@ -1,17 +1,17 @@
 use super::keybindings::key;
-use super::{DisplayMessage, ToolStatus};
+use super::{AGENT_LINK, DisplayMessage, ToolStatus};
 
 use super::code_view;
 use crate::animation::{spinner_frame, spinner_str};
 use crate::theme;
 use code_view::RenderLimits;
 use code_view::SectionFlags;
+use makima_config::DEFAULT_IDENTITY_NAME;
 use makima_config::{ClockFormat, ToolOutputLines};
-use makima_storage::paths::APP_NAME;
 
 use std::borrow::Cow;
 use std::fmt::Write;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use unicode_width::UnicodeWidthStr;
@@ -46,9 +46,30 @@ const INSTRUCTIONS_TOOL: &str = "load";
 const UNNAMED_TOOL: &str = "?";
 const THINKING_EXPAND_HINT: &str = " (click to expand)";
 
-static ASSISTANT_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(format!("{APP_NAME}> ")));
+const THINKING_LABEL: &str = "thinking";
+const LABEL_SEPARATOR: &str = "> ";
+
+static ASSISTANT_PREFIX: OnceLock<Arc<str>> = OnceLock::new();
 static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("you> "));
-static THINKING_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("thinking> "));
+static THINKING_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| label_prefix(THINKING_LABEL));
+
+pub fn label_prefix(label: &str) -> Arc<str> {
+    Arc::from(format!("{label}{LABEL_SEPARATOR}"))
+}
+
+/// The assistant label when no plugin policy answers: the configured
+/// `identity_name`, lowercased. Static per process, so the first call wins.
+pub fn init_assistant_label(identity_name: &str) {
+    let _ = ASSISTANT_PREFIX.set(label_prefix(&identity_name.to_lowercase()));
+}
+
+pub fn assistant_prefix() -> Arc<str> {
+    Arc::clone(ASSISTANT_PREFIX.get_or_init(|| label_prefix(DEFAULT_IDENTITY_NAME)))
+}
+
+pub fn thinking_prefix() -> Arc<str> {
+    Arc::clone(&THINKING_PREFIX)
+}
 
 pub struct RoleStyle {
     pub prefix: Arc<str>,
@@ -60,7 +81,7 @@ pub struct RoleStyle {
 
 pub fn assistant_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&ASSISTANT_PREFIX),
+        prefix: assistant_prefix(),
         text_style: theme::current().assistant,
         prefix_style: theme::current().assistant_prefix,
         use_markdown: true,
@@ -80,7 +101,7 @@ pub fn user_style() -> RoleStyle {
 
 pub fn thinking_style() -> RoleStyle {
     RoleStyle {
-        prefix: Arc::clone(&THINKING_PREFIX),
+        prefix: thinking_prefix(),
         text_style: theme::current().thinking,
         prefix_style: theme::current().thinking,
         use_markdown: true,
@@ -88,10 +109,10 @@ pub fn thinking_style() -> RoleStyle {
     }
 }
 
-pub fn thinking_indicator(line_count: usize) -> Vec<Line<'static>> {
+pub fn thinking_indicator(prefix: &str, line_count: usize) -> Vec<Line<'static>> {
     let theme = theme::current();
     vec![Line::from(vec![
-        Span::styled(format!("{}... ", *THINKING_PREFIX), theme.thinking),
+        Span::styled(format!("{prefix}... "), theme.thinking),
         Span::styled(format!("({line_count} lines) "), theme.tool_dim),
         Span::styled(THINKING_EXPAND_HINT, theme.thinking),
     ])]
@@ -370,11 +391,13 @@ impl ToolLineBuilder {
         header: &str,
         annotation: Option<&str>,
         render_header: Option<&BufferSnapshot>,
+        linked: bool,
     ) {
         let mut spans = vec![Span::styled(
             format!("{tool_name}> "),
             theme::current().tool_prefix,
         )];
+        let header_start = spans.len();
         if let Some(snapshot) = render_header {
             if let Some(first_line) = snapshot.lines.first() {
                 let line_idx = self.lines.len();
@@ -391,6 +414,11 @@ impl ToolLineBuilder {
             }
         } else {
             spans.push(Span::styled(header.to_owned(), theme::current().tool));
+        }
+        if linked {
+            for span in &mut spans[header_start..] {
+                span.style = span.style.add_modifier(AGENT_LINK);
+            }
         }
         if let Some(ann) = annotation {
             spans.push(Span::styled(
@@ -648,6 +676,7 @@ pub fn build_tool_lines(
         header,
         msg.annotation.as_deref(),
         msg.render_header.as_ref(),
+        msg.agent_link.is_some(),
     );
     b.prepend_indicator(rctx.started_at);
     let has_snapshot = msg.render_snapshot.is_some();
@@ -801,7 +830,13 @@ pub fn build_instructions_lines(
         code_view::instruction_limit(expanded),
         Indicator::Success,
     );
-    b.push_header(INSTRUCTIONS_TOOL, header, annotation.as_deref(), None);
+    b.push_header(
+        INSTRUCTIONS_TOOL,
+        header,
+        annotation.as_deref(),
+        None,
+        false,
+    );
     b.prepend_indicator(Instant::now());
 
     let start = b.lines.len();

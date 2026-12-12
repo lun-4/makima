@@ -373,7 +373,7 @@ impl App {
         self.status = Status::Streaming;
         // The turn runs on whatever the model is now; a change after this
         // point lands on the next turn.
-        self.run_model = Some(self.root_config().model.spec());
+        self.run_model = Some(self.root_config().model.id.clone());
         self.run_context_window = Some(self.root_config().model.context_window);
     }
 }

@@ -20,8 +20,8 @@ use makima_lua::test_support::spawn_host;
 use makima_providers::login::{AuthState, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
-    AgentError, Invocation, InvocationPurpose, Message, ModelTiers, ProviderRegistry,
-    RequestDelivery, RequestOptions, RetryKind,
+    AgentError, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
+    ProviderRegistry, RequestDelivery, RetryKind,
 };
 use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, save_credentials};
@@ -238,7 +238,7 @@ fn drive_login_through_lua_provider() {
         LoginOutcome {
             provider: PROVIDER.into(),
             display_name: DISPLAY_NAME.into(),
-            model: Some(format!("{PROVIDER}/{RETURNED_MODEL}")),
+            model: Some(ModelId::new(PROVIDER, RETURNED_MODEL)),
         }
     );
     assert_eq!(asked.len(), 3);
@@ -351,7 +351,12 @@ fn malformed_provider_section_is_skipped_without_aborting_bundled_plugin() {
         .collect();
     assert!(!ids.contains(&MALFORMED_PROVIDER));
     assert!(ids.contains(&VALID_CUSTOM_PROVIDER));
-    assert!(fixture.registry.model(VALID_CUSTOM_MODEL).is_ok());
+    assert!(
+        fixture
+            .registry
+            .model(&ModelId::parse(VALID_CUSTOM_MODEL).unwrap())
+            .is_ok()
+    );
 }
 
 #[test]
@@ -388,7 +393,10 @@ fn bundled_stream_errors_carry_a_retry_class() {
     // reads the environment. A shared-process runner (`cargo test`) would race.
     unsafe { std::env::set_var(LOCAL_HOST_ENV, host) };
     let fixture = Fixture::with_plugin(BUNDLED_PLUGIN, BUNDLED_SOURCE);
-    let model = fixture.registry.model(LOCAL_MODEL).unwrap();
+    let model = fixture
+        .registry
+        .model(&ModelId::parse(LOCAL_MODEL).unwrap())
+        .unwrap();
     let prepared = smol::block_on(bounded(fixture.registry.prepare(model))).unwrap();
     let (events, _events_rx) = flume::unbounded();
     let invocation = Invocation {
@@ -406,7 +414,7 @@ fn bundled_stream_errors_carry_a_retry_class() {
         "",
         &json!([]),
         &events,
-        RequestOptions::default(),
+        ModelSettings::default(),
         None,
         &invocation,
         RequestDelivery::untracked(),
@@ -432,7 +440,7 @@ fn bundled_provider_logs_in_with_its_plan() {
         LoginOutcome {
             provider: PLAN_PROVIDER.into(),
             display_name: PLAN_PROVIDER_NAME.into(),
-            model: Some(PLAN_MODEL.into()),
+            model: Some(ModelId::parse(PLAN_MODEL).unwrap()),
         }
     );
     let asks: Vec<_> = asked.drain().collect();

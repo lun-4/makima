@@ -11,7 +11,7 @@ use makima_domain::{Effort as StoredEffort, StoredThinking};
 use makima_providers::model::Model;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    Effort, Invocation, Message, ProviderEvent, RequestDelivery, RequestOptions, StopReason,
+    Effort, Invocation, Message, ModelSettings, ProviderEvent, RequestDelivery, StopReason,
     StreamResponse, TokenUsage,
 };
 use test_case::test_case;
@@ -25,6 +25,7 @@ use makima_providers::PreparedProvider;
 use crate::AppSession;
 use crate::command_runtime::{CLOSED_TARGET_ERR, CommandEvent};
 use crate::event_loop::{EventLoop, SESSION_OP_TIMEOUT};
+use crate::model_id;
 
 const RESTORED_CHAT: &str = "restored task";
 const PROMPT: &str = "session prompt";
@@ -245,7 +246,7 @@ fn live_slash_controls_commit_on_the_admitted_actor(command: &str) {
 
 #[test_case(HostContextRequest::WorkingDirectory; "directory")]
 #[test_case(HostContextRequest::FastModeSupported; "fast")]
-#[test_case(HostContextRequest::ModelSpecs; "models")]
+#[test_case(HostContextRequest::Models; "models")]
 fn restored_context_queries_reject_missing_admission(request: HostContextRequest) {
     with_event_loop(|event_loop| {
         select_restored_chat(event_loop);
@@ -533,8 +534,8 @@ fn model_argument_resolves_against_the_catalog(
 ) {
     let (_, providers) = super::discovery_providers();
     with_event_loop_providers(providers, |event_loop| {
-        event_loop.ctx.catalog.specs().store(Some(Arc::new(
-            catalog.iter().map(|spec| spec.to_string()).collect(),
+        event_loop.ctx.catalog.models().store(Some(Arc::new(
+            catalog.iter().map(|model| model_id(model)).collect(),
         )));
         event_loop.sync_orchestration();
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
@@ -542,10 +543,10 @@ fn model_argument_resolves_against_the_catalog(
         let commits = actor.subscribe_config_commits();
         let outcome = dispatch_slash(event_loop, &format!("/model {argument}"));
         match expected {
-            Ok(spec) => {
+            Ok(model) => {
                 assert!(matches!(outcome, CommandOutcome::Completed), "{outcome:?}");
                 let commit = commits.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
-                assert_eq!(commit.config.model.spec(), spec);
+                assert_eq!(commit.config.model.id, model_id(model));
             }
             Err(message) => {
                 let CommandOutcome::Failed(error) = outcome else {
@@ -562,7 +563,7 @@ const PLAN_HEADING: &str = "# Plan Mode";
 const PLAN_COMMAND_PLUGIN: &str = "plan_mode_command";
 
 /// Records the system prompt and options of every request, then ends the turn.
-struct RecordingProvider(flume::Sender<(String, RequestOptions)>);
+struct RecordingProvider(flume::Sender<(String, ModelSettings)>);
 
 impl Provider for RecordingProvider {
     fn stream_message<'a>(
@@ -572,7 +573,7 @@ impl Provider for RecordingProvider {
         system: &'a str,
         _: &'a serde_json::Value,
         _: &'a flume::Sender<ProviderEvent>,
-        options: RequestOptions,
+        options: ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -588,7 +589,7 @@ impl Provider for RecordingProvider {
     }
 }
 
-fn recording_provider() -> (Arc<dyn Provider>, flume::Receiver<(String, RequestOptions)>) {
+fn recording_provider() -> (Arc<dyn Provider>, flume::Receiver<(String, ModelSettings)>) {
     let (requests, recorded) = flume::unbounded();
     (Arc::new(RecordingProvider(requests)), recorded)
 }
@@ -605,11 +606,11 @@ fn blank_session_sends_always_thinking_to_the_provider() {
             ..SessionDefaults::default()
         };
         let (provider, requests) = recording_provider();
-        let model = Model::from_spec(THINKING_MODEL).unwrap();
+        let model = Model::from_id(model_id(THINKING_MODEL));
         let runtime = event_loop
             .ctx
             .spawn_runtime_with_provider(
-                AppSession::new(THINKING_MODEL, &event_loop.ctx.workspace_cwd),
+                AppSession::new(model_id(THINKING_MODEL), &event_loop.ctx.workspace_cwd),
                 Some(PreparedProvider {
                     model: model.clone(),
                     provider,
@@ -621,11 +622,10 @@ fn blank_session_sends_always_thinking_to_the_provider() {
         let (_, options) = requests.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
         assert_eq!(
             options,
-            RequestOptions {
+            model.clamp(ModelSettings {
                 thinking: ThinkingConfig::Effort(Effort::High),
                 fast: false,
-            }
-            .clamped(&model)
+            })
         );
         pump_until(event_loop, |event_loop| {
             let (manager, root) = event_loop.sessions[index].handles.manager_and_root();

@@ -904,8 +904,8 @@ fn at_a_prefix_in_plan_mode_hides_general() {
 fn at_m_prefix_lists_models() {
     let (_tmp, mut app, backend) = completion_app();
     app.available_models.store(Some(Arc::new(vec![
-        "ollama/glm-5".into(),
-        "anthropic/claude".into(),
+        model_id("ollama/glm-5"),
+        model_id("anthropic/claude"),
     ])));
     seed_models(&backend, &["ollama/glm-5", "anthropic/claude"]);
     for c in "@m:".chars() {
@@ -946,7 +946,7 @@ fn mixed_list_includes_skills_subagents_and_models() {
     seed_skill(&backend, "review");
     seed_subagents(&backend, "build");
     app.available_models
-        .store(Some(Arc::new(vec!["ollama/glm-5".into()])));
+        .store(Some(Arc::new(vec![model_id("ollama/glm-5")])));
     seed_models(&backend, &["ollama/glm-5"]);
     app.update(Msg::Key(key(KeyCode::Char('@'))));
     let deadline = Instant::now() + SETTLE_TIMEOUT;
