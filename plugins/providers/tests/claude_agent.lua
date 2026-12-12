@@ -1038,12 +1038,16 @@ t.case("discovery_lists_each_model_once_with_its_context_window", function()
 end)
 
 t.case("auth_status_follows_the_login", function()
-  with_fakes({ fake_claude({}), fake_claude({}, { account = {} }) }, function()
-    t.same(
-      claude_agent.provider().auth_status(t.provider_ctx({}), {}),
-      { state = "configured", detail = ACCOUNT.email }
-    )
-    t.eq(claude_agent.provider().auth_status(t.provider_ctx({}), {}).state, "missing")
+  local failed = fake_claude({}, { fail_initialize = true })
+  local missing = fake_claude({}, { account = {} })
+  with_fakes({ failed, missing, fake_claude({}) }, function()
+    local spec = claude_agent.provider()
+    local ctx = t.provider_ctx({})
+    t.eq(spec.auth_status(ctx, {}).state, "failed")
+    t.eq(spec.auth_status(ctx, {}).state, "missing")
+    assert(spec.auth[1].login(ctx, { run = delivered }, {}))
+    t.same(spec.auth_status(ctx, {}), { state = "configured", detail = ACCOUNT.email })
+    t.eq(spec.auth_status(ctx, {}).state, "configured")
   end)
 end)
 

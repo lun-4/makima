@@ -115,16 +115,18 @@ function M.parse_usage(plan)
   return { plan = plan.plan, limits = limits }
 end
 
--- {load} with its answer kept for {ttl} seconds, failures included.
 local function cached(ttl, load)
-  local entry
+  local value, expires
   return function()
     local now = makima.time.now().secs
-    if not entry or now >= entry.expires then
-      local value, err = load()
-      entry = { value = value, err = err, expires = now + ttl }
+    if value and now < expires then
+      return value
     end
-    return entry.value, entry.err
+    local result, err = load()
+    if result then
+      value, expires = result, now + ttl
+    end
+    return result, err
   end
 end
 
@@ -209,7 +211,9 @@ function M.provider(cache)
       }),
       status = cached(M.PROBE_TTL_SECS, function()
         return probe(command(config), function(_, init)
-          return { version = init.claude_code_version, account = init.account or {} }
+          if conversations.logged_in(init.account) then
+            return init.account
+          end
         end)
       end),
       models = cached(M.PROBE_TTL_SECS, function()
@@ -229,13 +233,13 @@ function M.provider(cache)
   end
 
   function spec.auth_status(_, config)
-    local status, err = shared(config).status()
-    if not status then
+    local account, err = shared(config).status()
+    if err then
       return { state = "failed", detail = err }
-    elseif not conversations.logged_in(status.account) then
+    elseif not account then
       return { state = "missing", detail = conversations.NOT_LOGGED_IN }
     end
-    return { state = "configured", detail = status.account.email or status.account.subscriptionType }
+    return { state = "configured", detail = account.email or account.subscriptionType }
   end
 
   function spec.discover(_, config)
