@@ -31,7 +31,7 @@ use super::worker::{SpawnConfig, spawn, splash_frame};
 use super::*;
 use crate::agent_errors::AgentApiError;
 use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
-use crate::api::r#fn::JobOwner;
+use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::util::command::CommandHandlerMap;
@@ -843,11 +843,8 @@ fn task_scope_clears_only_its_jobs_on_drop() {
             .start(
                 task_owner.clone(),
                 "exit 0",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
             .unwrap();
@@ -855,11 +852,8 @@ fn task_scope_clears_only_its_jobs_on_drop() {
             .start(
                 plugin_owner.clone(),
                 "exit 0",
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
             .unwrap();
@@ -2034,11 +2028,8 @@ fn drive_dispatch_with(
             store.start(
                 owner,
                 DISPATCH_TEST_JOB,
-                None,
-                None,
-                None,
-                None,
-                None,
+                JobSpawn::default(),
+                JobCallbacks::default(),
                 Shell::default(),
             )
         })

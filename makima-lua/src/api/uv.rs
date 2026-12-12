@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Result as LuaResult};
 
@@ -38,6 +40,22 @@ fn os_getenv(_lua: &Lua, name: String) -> LuaResult<Option<String>> {
     Ok(std::env::var(&name).ok())
 }
 
+/// Every environment variable of the makima process, keyed by name. Like
+/// `vim.uv.os_environ`. Variables whose name or value is not valid UTF-8
+/// are left out.
+///
+/// @return (table) `{ NAME = "value" }` for each variable.
+/// @example
+/// for name, value in pairs(makima.uv.os_environ()) do
+///   print(name .. "=" .. value)
+/// end
+#[lua_fn(guard = Env)]
+fn os_environ(_lua: &Lua) -> LuaResult<HashMap<String, String>> {
+    Ok(std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect())
+}
+
 lua_table! {
     /// System and environment utilities, modelled after `vim.uv`.
     ///
@@ -48,6 +66,6 @@ lua_table! {
     /// local home = makima.uv.os_homedir()
     /// ```
     "makima.uv" => pub(crate) fn create_uv_table(perms: &PluginPermissions), DOCS [
-        cwd(perms), os_homedir(perms), os_getenv(perms),
+        cwd(perms), os_homedir(perms), os_getenv(perms), os_environ(perms),
     ]
 }

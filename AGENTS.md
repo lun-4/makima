@@ -61,7 +61,6 @@ Rust workspace, key crates in root dir:
 - makima-plugins: embeds ./plugins (minus `tests/` dirs and READMEs) as `PLUGINS`. Only the binaries (`makima`, `makima-docgen`) depend on it, and other crates only as a dev-dependency, so a plugin edit recompiles just this crate and the binaries; `src/architecture_tests.rs` keeps makima-lua off it
 - makima-match: shared fuzzy matching (nucleo): `fuzzy_match`/`fuzzy_resolve` used by command-argument resolution and the `makima.match` Lua API
 - makima-acp: ACP ndjson stdio server
-- claude-agent-bridge: TypeScript bridge that serves the `claude-agent` provider through the Claude Agent SDK over a Unix socket (`just bridge-check`)
 
 Invariant: no `Drop` reachable from Lua touches the VM. Luau can free a coroutine, userdata, or closure capture inside a GC sweep, where any `Lua` call aborts the process: a silent SIGSEGV on macOS. Such types hold no `Lua`; they park work in a Lua-free queue (`JobStore`'s released receivers, `DepthGuard`'s `Arc<Mutex>`) and the next safe point applies it. Run Lua callbacks through `Function::call_async`, never `Thread::into_async` (clippy enforces it): an abandoned coroutine future would otherwise be dropped by the collector.
 

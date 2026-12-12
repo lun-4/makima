@@ -31,6 +31,7 @@ pub(crate) struct Conversation {
     pub purpose: InvocationPurpose,
     pub agent_id: Option<Arc<str>>,
     pub previous: Option<ConversationLink>,
+    pub cwd: Option<Arc<str>>,
 }
 
 impl Conversation {
@@ -42,6 +43,7 @@ impl Conversation {
             purpose: self.purpose,
             agent_id: self.agent_id,
             previous: self.previous,
+            cwd: self.cwd,
         }
     }
 }
@@ -459,6 +461,7 @@ mod tests {
             purpose: InvocationPurpose::Agent,
             agent_id: None,
             previous: None,
+            cwd: None,
         }
     }
 

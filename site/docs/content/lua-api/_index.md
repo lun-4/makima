@@ -119,6 +119,8 @@ The rules:
 | [`makima.model`](#makima-model) | Model catalog reads that address no agent. |
 | [`makima.net`](#makima-net) | HTTP clients: a guarded `request` for web content and a raw, streaming |
 | [`makima.net.Response`](#makima-net-Response) | A streaming HTTP response from `makima.net.send`. |
+| [`makima.process`](#makima-process) | Child processes a plugin talks to over stdin and stdout, such as a |
+| [`makima.process.Process`](#makima-process-Process) | A child process from `makima.process.spawn`. |
 | [`makima.session`](#makima-session) | Host session primitives. |
 | [`makima.credentials`](#makima-credentials) | Credential stores for plugins. |
 | [`makima.credentials.Store`](#makima-credentials-Store) | A credentials file: a provider's (its ctx's `credentials`) or a |
@@ -1304,7 +1306,8 @@ number, or a function read at prepare and after each `reload_auth` or
 (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 `tools`, `thinking`, `fast`, `session_id` and `invocation`
 (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-`previous`). `purpose` is `compaction` for the requests of the temporary
+`previous`, `cwd`). `cwd` is the agent's working directory, absent for an
+isolated turn. `purpose` is `compaction` for the requests of the temporary
 agents a compaction strategy runs, `isolated` for an isolated turn and
 `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
@@ -5169,6 +5172,170 @@ res:close()
 ```
 
 
+## makima.process {#makima-process}
+
+Child processes a plugin talks to over stdin and stdout, such as a
+language server or another agent. For a command whose output you only
+collect, `makima.fn.jobstart` is simpler.
+
+```lua
+local proc = assert(makima.process.spawn({ "cat" }))
+proc:write("ping\n")
+assert(proc:read_line() == "ping")
+```
+
+---
+
+### `makima.process.spawn()` {#makima-process-spawn}
+
+```lua
+makima.process.spawn({argv}, {opts?})
+```
+
+Start {argv} with piped stdin and stdout. `argv[1]` is the program, found
+on `PATH` (the child's `PATH` when {opts} sets one), and no shell is
+involved. Read its output with `:read_line()` and talk to it with
+`:write()`.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{argv}` (`string[]`) Program and arguments.
+- `{opts?}` (`table?`) Optional settings:
+  - `cwd` (`string?`) working directory (tilde is expanded).
+  - `env` (`table?`) environment variables to set, `{ VAR = "value" }`.
+  - `clear_env` (`boolean?`) start from an empty environment, so the child
+    sees only `env`. Defaults to false, inheriting makima's environment.
+  - `owner` (`string?`) lifetime. `"task"` (default) kills the process when
+    the current call ends. `"plugin"` keeps it alive across calls until
+    the plugin unloads or reloads.
+
+**Returns:** ([`makima.process.Process?`](#makima-process-Process), `string?`) The process, or nil and an error when it could not start.
+
+**Example:**
+
+```lua
+local proc, err = makima.process.spawn({ "cat" }, { owner = "plugin" })
+assert(proc, err)
+proc:write("hello\n")
+print(proc:read_line()) -- hello
+```
+
+
+## makima.process.Process {#makima-process-Process}
+
+A child process from `makima.process.spawn`.
+
+`pid` is its process id. `exit_code` is nil until `:read_line()` has
+seen it exit. Dropping the handle kills the process.
+
+---
+
+### `Process:write()` {#Process-write}
+
+```lua
+Process:write({data})
+```
+
+Queue {data} for the process's stdin. Writes go out in order on their own
+thread, so this never waits for the process to read. A failed write shows
+up as the error of the next call.
+
+**Parameters:**
+
+- `{data}` (`string`) Bytes to write; add the newline yourself.
+
+**Returns:** (`boolean?`, `string?`) true, or nil and an error after `:close_stdin()` or a failed write.
+
+**Example:**
+
+```lua
+proc:write(makima.json.encode(message) .. "\n")
+```
+
+---
+
+### `Process:close_stdin()` {#Process-close_stdin}
+
+```lua
+Process:close_stdin()
+```
+
+Close the process's stdin once every queued write has gone out, so it
+reads end of file. Safe to call more than once.
+
+**Example:**
+
+```lua
+proc:close_stdin()
+```
+
+---
+
+### `Process:read_line()` {#Process-read_line}
+
+```lua
+Process:read_line({timeout?})
+```
+
+Wait for the next line of stdout, without its line ending. Returns nil
+once the process has exited and every line was read; `exit_code` then
+holds its code. Lines it writes to stderr are kept for `:stderr()`.
+
+**Parameters:**
+
+- `{timeout?}` (`number?`) Seconds to wait before giving up. Waits forever when omitted.
+
+**Returns:** (`string?`, `string?`) The line, nil after exit, or nil and an error on timeout.
+
+**Example:**
+
+```lua
+while true do
+  local line, err = proc:read_line()
+  if not line then break end
+  handle(makima.json.decode(line))
+end
+```
+
+---
+
+### `Process:stderr()` {#Process-stderr}
+
+```lua
+Process:stderr()
+```
+
+The last lines the process wrote to stderr, joined by newlines. Use it
+to explain why a process failed.
+
+**Returns:** (`string`) Up to 50 recent stderr lines.
+
+**Example:**
+
+```lua
+if not proc:read_line() then error(proc:stderr()) end
+```
+
+---
+
+### `Process:kill()` {#Process-kill}
+
+```lua
+Process:kill()
+```
+
+Kill the process and its children (SIGKILL on Unix). `:read_line()` then
+returns what was left and nil. Safe to call after it has exited.
+
+**Example:**
+
+```lua
+proc:kill()
+```
+
+
 ## makima.session {#makima-session}
 
 Host session primitives. The interactive UI can run several sessions
@@ -8501,6 +8668,30 @@ Requires the `env` [plugin permission](#plugin-permissions).
 
 ```lua
 local editor = makima.uv.os_getenv("EDITOR") or "vi"
+```
+
+---
+
+### `makima.uv.os_environ()` {#makima-uv-os_environ}
+
+```lua
+makima.uv.os_environ()
+```
+
+Every environment variable of the makima process, keyed by name. Like
+`vim.uv.os_environ`. Variables whose name or value is not valid UTF-8
+are left out.
+
+Requires the `env` [plugin permission](#plugin-permissions).
+
+**Returns:** (`table`) `{ NAME = "value" }` for each variable.
+
+**Example:**
+
+```lua
+for name, value in pairs(makima.uv.os_environ()) do
+  print(name .. "=" .. value)
+end
 ```
 
 

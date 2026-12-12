@@ -3064,6 +3064,28 @@ fn cancelled_turn_ends_its_conversation_and_the_next_turn_starts_another(deliver
     });
 }
 
+#[test]
+fn a_request_carries_the_admitted_working_directory() {
+    smol::block_on(async {
+        let conversations = Arc::new(Mutex::new(Vec::new()));
+        let mut history = History::new(Vec::new());
+        let probe = Arc::new(ConversationProbe {
+            cancel_first: Mutex::new(None),
+            deliver_before_cancel: false,
+            conversations: Arc::clone(&conversations),
+            ended: flume::unbounded().0,
+        });
+        let (mut agent, _events) = make_agent(probe, &mut history);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let conversations = conversations.lock().unwrap();
+        let [(invocation, _)] = &conversations[..] else {
+            panic!("expected one request, got {}", conversations.len());
+        };
+        assert_eq!(invocation.cwd.as_deref(), Some(TEST_CWD));
+    });
+}
+
 #[test_case(false, false, None ; "undelivered_first_request_stays_unsent")]
 #[test_case(false, true, Some(1) ; "delivered_failure_records_the_request")]
 #[test_case(true, false, Some(1) ; "undelivered_later_request_keeps_the_last_sent")]

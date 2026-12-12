@@ -266,6 +266,7 @@ async fn run_script(prepared: &PreparedProvider, script: &str) -> String {
         purpose: InvocationPurpose::Agent,
         agent_id: None,
         previous: None,
+        cwd: None,
     };
     let response = prepared
         .provider

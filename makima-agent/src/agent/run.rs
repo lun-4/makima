@@ -945,6 +945,7 @@ impl<'h> Agent<'h> {
                     },
                     agent_id: Some(self.agent_id.to_string().into()),
                     previous: self.history.conversation().previous.clone(),
+                    cwd: self.admitted_cwd().map(|cwd| cwd.to_string_lossy().into()),
                 },
                 &self.model,
                 &messages,
@@ -1247,15 +1248,17 @@ impl<'h> Agent<'h> {
     /// The working directory comes only from the turn's admission: a turn the
     /// actor never admitted has no directory to run tools in.
     pub fn tool_context(&self) -> Result<ToolContext, AgentError> {
-        let cwd = self
-            .admission
+        let cwd = self.admitted_cwd().ok_or_else(|| AgentError::Config {
+            message: NO_ADMITTED_CWD_ERR.into(),
+        })?;
+        Ok(self.tool_context_at(cwd))
+    }
+
+    fn admitted_cwd(&self) -> Option<PathBuf> {
+        self.admission
             .as_ref()
             .and_then(|admission| admission.prompt_inputs.as_ref())
             .map(|inputs| inputs.cwd.clone())
-            .ok_or_else(|| AgentError::Config {
-                message: NO_ADMITTED_CWD_ERR.into(),
-            })?;
-        Ok(self.tool_context_at(cwd))
     }
 
     pub fn tool_context_at(&self, cwd: PathBuf) -> ToolContext {

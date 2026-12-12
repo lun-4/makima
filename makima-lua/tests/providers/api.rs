@@ -36,6 +36,7 @@ const CONVERSATION: &str = "conv-1";
 const OPERATION: &str = "op-1";
 const AGENT: &str = "agent-1";
 const PREVIOUS: &str = "conv-0";
+const CWD: &str = "/work/project";
 const SHARED: usize = 12;
 const ATTEMPT: u32 = 2;
 const USER_TEXT: &str = "hello";
@@ -150,7 +151,7 @@ const ECHO_INSTANCE: &str = r#"
                 request.system, request.messages[1].content[1].text,
                 inv.conversation_id, inv.operation_id, tostring(inv.attempt),
                 inv.purpose, inv.agent_id, inv.previous.id, inv.previous.relation,
-                tostring(inv.previous.shared), tostring(inv.previous.cancelled),
+                tostring(inv.previous.shared), tostring(inv.previous.cancelled), inv.cwd,
                 tostring(request.fast),
                 tostring(request.session_id), tostring(type(ctx.send)),
             }, "|")
@@ -197,6 +198,7 @@ fn invocation() -> Invocation {
             shared: SHARED,
             cancelled: true,
         }),
+        cwd: Some(CWD.into()),
     }
 }
 
@@ -463,6 +465,7 @@ fn stream_delivers_events_response_and_request_fields() {
         "continues",
         &SHARED.to_string(),
         "true",
+        CWD,
         "false",
         "nil",
         "function",
