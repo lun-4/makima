@@ -33,6 +33,7 @@ M.CONTINUE_TEXT = "Continue."
 M.INTERRUPTED_RESULTS =
   "An interruption cut these tool calls off for you, but Makima had already run them. Their results:"
 
+local SWEEP_SECS = 10
 local NULL = makima.state.null
 local RETRY_NONE = "none"
 local NEXT = "next"
@@ -386,7 +387,7 @@ end
 
 -- Stops idle processes, repairs steps abandoned with nobody coming back, and
 -- drops conversations whose grace has run out. It never waits on a process.
-function Conversations:sweep(except)
+function Conversations:sweep()
   local now = self.now()
   local ids = {}
   for id in pairs(self.active) do
@@ -394,7 +395,7 @@ function Conversations:sweep(except)
   end
   for _, id in ipairs(ids) do
     local conversation = self.active[id]
-    if id ~= except and not held(conversation) then
+    if conversation and not held(conversation) then
       local idle = now - conversation.last_used
       if conversation.grace_until and now >= conversation.grace_until then
         self:discard(conversation)
@@ -586,6 +587,15 @@ function Conversations:step(request, emit, deliver)
   if not deliver() then
     return nil, failure(M.CANCELLED)
   end
+  if not self.timer then
+    self.timer = assert(makima.timer.set(SWEEP_SECS, function(timer)
+      self:sweep()
+      if not next(self.active) then
+        makima.timer.del(timer)
+        self.timer = nil
+      end
+    end))
+  end
   local owner = { alive = deliver }
   local invocation = request.invocation
   local id = invocation.conversation_id
@@ -597,13 +607,13 @@ function Conversations:step(request, emit, deliver)
     conversation.owner = owner
   else
     conversation = { id = id, persist = invocation.purpose == AGENT, record = fresh_record(), owner = owner }
+    conversation.last_used = self.now()
     self.active[id] = conversation
     self:adopt(conversation, request, owner)
   end
   self:recover(conversation)
   conversation.grace_until = nil
   conversation.last_used = self.now()
-  self:sweep(id)
   local result, err = self:run(conversation, request, emit)
   conversation.last_used = self.now()
   if conversation.owner == owner then

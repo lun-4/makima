@@ -353,6 +353,15 @@ local function has_arg(fake, arg)
   return false
 end
 
+local tick
+makima.timer.set = function(_, callback)
+  tick = callback
+  return 1
+end
+makima.timer.del = function()
+  tick = nil
+end
+
 local function new_conversations(records, clock)
   return conversations.new({
     records = records or conversations.memory_records(),
@@ -781,25 +790,51 @@ t.case("closing_a_conversation_stops_its_process_and_forgets_it", function()
   end)
 end)
 
-t.case("idle_processes_stop_when_another_conversation_steps", function()
+t.case("idle_and_waiting_processes_expire_without_another_step", function()
   local clock = { now = 0 }
   local idle = fake_claude({
     function(f)
       f:text_reply("m1", "hi")
     end,
   })
-  local busy = fake_claude({
+  local waiting = fake_claude({
     function(f)
-      f:text_reply("m2", "hi")
+      f:tool_reply("m2", { "toolu_1" })
     end,
   })
-  with_fakes({ idle, busy }, function()
+  with_fakes({ idle, waiting }, function()
     local convs = new_conversations(nil, clock)
     assert(convs:step(request("c1", { user("hi") }), t.recorder(), delivered))
+    assert(convs:step(request("c2", { user("read") }), t.recorder(), delivered))
     clock.now = conversations.LIMITS.idle_secs
-    assert(convs:step(request("c2", { user("hi") }), t.recorder(), delivered))
+    tick()
     t.eq(idle.killed, true)
-    t.eq(busy.killed, false)
+    t.eq(waiting.killed, false)
+    clock.now = conversations.LIMITS.orphan_secs
+    tick()
+    t.eq(waiting.killed, true)
+  end)
+end)
+
+t.case("the_last_cancelled_conversation_expires_without_another_step", function()
+  local clock = { now = 0 }
+  local records = conversations.memory_records()
+  local fake = fake_claude({
+    function(f)
+      f:text_reply("m1", "hi")
+    end,
+  })
+  with_fakes({ fake }, function()
+    local convs = new_conversations(records, clock)
+    assert(convs:step(request("c1", { user("hi") }), t.recorder(), delivered))
+    convs:finish("c1", "cancelled")
+    clock.now = conversations.LIMITS.grace_secs - 1
+    tick()
+    t.eq(records.saved.c1.session, SESSION)
+    clock.now = conversations.LIMITS.grace_secs
+    tick()
+    t.eq(records.saved.c1, nil)
+    t.eq(tick, nil)
   end)
 end)
 
@@ -838,20 +873,15 @@ end)
 t.case("an_abandoned_step_nobody_returns_to_is_stopped_by_the_sweep", function()
   local clock = { now = 0 }
   local abandoned = fake_claude({ partial_turn })
-  local other = fake_claude({
-    function(f)
-      f:text_reply("m2", "hi")
-    end,
-  })
   local records = conversations.memory_records()
-  with_fakes({ abandoned, other }, function()
+  with_fakes({ abandoned }, function()
     local convs = new_conversations(records, clock)
     local call = droppable_call()
     pcall(function()
       convs:step(request("c1", { user("one") }), call.drop, call.deliver)
     end)
     clock.now = conversations.LIMITS.idle_secs
-    assert(convs:step(request("c2", { user("hi") }), t.recorder(), delivered))
+    tick()
     t.eq(abandoned.killed, true)
     t.eq(records.saved.c1.in_flight, nil)
     t.eq(records.saved.c1.interrupted ~= nil, true)
