@@ -956,7 +956,7 @@ impl CommandPalette {
             range.0..range.1,
             argument_quote_style(input, range),
         );
-        let text = self.replace_argument(input, &edit.text);
+        let mut text = self.replace_argument(input, &edit.text);
         if !self.notify_lifecycle(PaletteLifecycle::Accept) {
             return CommandAction::Consumed;
         }
@@ -964,14 +964,20 @@ impl CommandPalette {
             .typed_argument_owned
             .then(|| self.argument_command(input).map(|(command, _)| command))
             .flatten();
+        let mut cursor = edit.cursor;
+        if tab
+            && cursor == text.len()
+            && self.argument_kind != Some(ArgumentKind::Model)
+            && let Some(request) = self.argument_publication.key()
+            && let Some(command) = &typed_command
+            && let Some(schema) = command.spec().arguments.positional()
+            && request.argument_index + 1 < schema.len()
+        {
+            text.push(' ');
+            cursor += 1;
+        }
         self.reset_argument_state();
         if tab {
-            let in_braces = input[..range.0].trim_end().ends_with(['{', ',']);
-            let (text, cursor) = if in_braces {
-                (text, edit.cursor)
-            } else {
-                self.space_for_next_argument(text, edit.cursor)
-            };
             self.accepted_argument_input = Some((text.clone(), range.0));
             self.accepted_argument_command = typed_command;
             return CommandAction::Complete { text, cursor };
@@ -991,16 +997,6 @@ impl CommandPalette {
                 cursor: edit.cursor,
             }
         }
-    }
-
-    /// Follows an argument accepted at the end of the input with a space when
-    /// the command expects more, so the next argument completes straight away.
-    fn space_for_next_argument(&self, mut text: String, cursor: usize) -> (String, usize) {
-        if cursor == text.len() && self.argument_ghost(&text).is_some() {
-            text.push(' ');
-            return (text, cursor + 1);
-        }
-        (text, cursor)
     }
 
     fn advance_argument(
@@ -3150,10 +3146,11 @@ mod tests {
         );
     }
 
-    #[test_case("/pickmodel openai/gpt-5{thi", "/pickmodel openai/gpt-5{thinking=high"; "variadic_first")]
-    #[test_case("/picktyped a b openai/gpt-5{thi", "/picktyped a b openai/gpt-5{thinking=high"; "index2")]
-    #[test_case("/picktyped x hello{world openai/gpt", "/picktyped x hello{world openai/gpt-5 "; "earlier_brace_ignored")]
-    fn model_kind_brace_completion_inserts_option_only(input: &str, expected: &str) {
+    #[test_case("/pickmodel"; "variadic_first")]
+    #[test_case("/picktyped a b"; "trailing_model")]
+    #[test_case("/picktyped x hello{world"; "earlier_brace_ignored")]
+    #[test_case("/review"; "before_notes")]
+    fn tab_completed_model_accepts_brace_options(prefix: &str) {
         use crate::components::arg_completion::ModelArgSource;
         use arc_swap::ArcSwapOption;
 
@@ -3183,44 +3180,44 @@ mod tests {
             PositionalArgument::required("model", ArgumentKind::Model),
         ]));
         reg_typed.argument_completions = vec![None, None, None];
-        producer.replace(vec![reg_first, reg_typed]).unwrap();
+        let mut review = registration("/review", "Review");
+        review.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("model", ArgumentKind::Model),
+            PositionalArgument::optional("notes", ArgumentKind::String),
+        ]));
+        review.argument_completions = vec![None, None];
+        producer
+            .replace(vec![reg_first, reg_typed, review])
+            .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
         let defaults = CompletionProviders::default().with(
             CompletionKind::Model,
             Arc::clone(&source) as Arc<dyn makima_commands::CommandCompletion>,
         );
         let mut palette = CommandPalette::with_defaults(registry, target, defaults, Arc::from(""));
-        palette.sync_arguments(input, input.len(), "insert");
-        settle_arguments(&mut palette);
-        let items = palette.argument_match_items();
-        let wanted = expected
-            .trim_end()
-            .rsplit([' ', '{'])
-            .next()
-            .unwrap_or(expected);
-        let item = items
-            .iter()
-            .find(|item| {
-                item.insertion.as_ref() == "thinking=high"
-                    || item.insertion.as_ref() == wanted
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "thinking=high not offered for {input:?}: items={items:?} kind={:?} range={:?} pending={}",
-                    palette.argument_kind,
-                    palette.argument_range,
-                    palette.pending_arguments.is_some()
-                )
-            });
-        palette.select_for_test(item);
-        let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
-        let CommandAction::Complete { text, cursor } = action else {
-            panic!("expected argument completion");
+        let mut complete = |input: &str, selection: &str| {
+            palette.sync_arguments(input, input.len(), "insert");
+            settle_arguments(&mut palette);
+            let items = palette.argument_match_items();
+            let item = items
+                .iter()
+                .find(|item| item.insertion.as_ref() == selection)
+                .unwrap_or_else(|| panic!("{selection} not offered for {input:?}: {items:?}"));
+            palette.select_for_test(item);
+            let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
+            let CommandAction::Complete { text, cursor } = action else {
+                panic!("expected argument completion");
+            };
+            assert_eq!(cursor, text.len());
+            text
         };
-        assert_eq!(text, expected);
-        assert_eq!(cursor, expected.len());
+        let model = complete(&format!("{prefix} openai/gpt"), "openai/gpt-5");
+        let option = complete(&format!("{model}{{thi"), "thinking=high");
+        assert_eq!(option, format!("{prefix} openai/gpt-5{{thinking=high"));
     }
 
+    #[test_case("/model openai/gpt", None, "openai/gpt-5", "/model openai/gpt-5"; "model_name")]
+    #[test_case("/model openai/gpt-5 thi", None, "thinking=high", "/model openai/gpt-5 thinking=high"; "bare_option")]
     #[test_case("/model openai/gpt-5{thi", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "open_brace")]
     #[test_case("/model openai/gpt-5{", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "empty_open_brace")]
     #[test_case("/model openai/gpt-5{fast=false,", None, "thinking=high", "/model openai/gpt-5{fast=false,thinking=high"; "empty_comma")]
