@@ -181,19 +181,51 @@ pub struct ModelQuery {
     pub settings: ModelSettingsPatch,
 }
 
-impl ModelQuery {
+/// Selections in the order they were written. A model starts a new selection
+/// unless the current one has none yet; options attach to the current one.
+#[derive(Default)]
+struct ModelSelections(Vec<ModelQuery>);
+
+impl ModelSelections {
     fn set_model(&mut self, text: &str) -> Result<(), ModelSelectionError> {
-        if self.model.is_some() {
-            return Err(ModelSelectionError::MultipleModels);
+        let model = ModelName::parse(text)?;
+        match self.0.last_mut() {
+            Some(current) if current.model.is_none() => current.model = Some(model),
+            _ => self.0.push(ModelQuery {
+                model: Some(model),
+                settings: ModelSettingsPatch::default(),
+            }),
         }
-        self.model = Some(ModelName::parse(text)?);
         Ok(())
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<(), ModelSelectionError> {
+        if self.0.is_empty() {
+            self.0.push(ModelQuery::default());
+        }
+        self.0
+            .last_mut()
+            .expect("pushed above")
+            .settings
+            .set_option(key, value)
     }
 }
 
+/// Parses text naming at most one model and its settings.
 pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::CommandError> {
+    let mut selections = parse_model_selections(arguments)?;
+    if selections.len() > 1 {
+        return Err(crate::CommandError::Producer(Arc::from(
+            ModelSelectionError::MultipleModels.to_string(),
+        )));
+    }
+    Ok(selections.pop().unwrap_or_default())
+}
+
+/// Parses text naming any number of models, each followed by its settings.
+pub fn parse_model_selections(arguments: &str) -> Result<Vec<ModelQuery>, crate::CommandError> {
     let invalid = |message: String| crate::CommandError::Producer(Arc::from(message));
-    let mut selection = ModelQuery::default();
+    let mut selection = ModelSelections::default();
     // Quotes and escapes make a token literal; option values may still be quoted.
     let tokens = crate::lex_strict(arguments).map_err(|error| invalid(error.to_string()))?;
     let mut tokens = tokens.into_iter();
@@ -260,7 +292,6 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::Comma
                     return Err(invalid(MODEL_OPTION_KEY_VALUE.into()));
                 };
                 selection
-                    .settings
                     .set_option(key, value)
                     .map_err(|error| invalid(error.to_string()))?;
             }
@@ -268,7 +299,6 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::Comma
             return Err(invalid(MALFORMED_MODEL_OPTIONS.into()));
         } else if let Some((key, value)) = token.value.split_once('=') {
             selection
-                .settings
                 .set_option(key, value)
                 .map_err(|error| invalid(error.to_string()))?;
         } else {
@@ -277,7 +307,7 @@ pub fn parse_model_selection(arguments: &str) -> Result<ModelQuery, crate::Comma
                 .map_err(|error| invalid(error.to_string()))?;
         }
     }
-    Ok(selection)
+    Ok(selection.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,7 +343,6 @@ pub struct BuiltinDefinition {
     pub description: &'static str,
     pub arguments: StaticCommandArguments,
     pub argument_completions: &'static [Option<StaticArgumentCompletion>],
-    pub argument_hint: Option<&'static str>,
     pub required_capabilities: TargetCapabilities,
 }
 
@@ -339,7 +368,7 @@ const RELOAD_CONTEXT: TargetCapabilities =
     TargetCapabilities::from_capability(TargetCapability::ReloadContext);
 
 macro_rules! builtin {
-    ($id:ident, $name:expr, $aliases:expr, $description:expr, typed $arguments:expr, $completions:expr, $hint:expr, $caps:expr $(,)?) => {
+    ($id:ident, $name:expr, $aliases:expr, $description:expr, typed $arguments:expr, $completions:expr, $caps:expr $(,)?) => {
         BuiltinDefinition {
             id: BuiltinId::$id,
             name: $name,
@@ -347,11 +376,10 @@ macro_rules! builtin {
             description: $description,
             arguments: StaticCommandArguments::Positional($arguments),
             argument_completions: $completions,
-            argument_hint: $hint,
             required_capabilities: $caps,
         }
     };
-    ($id:ident, $name:expr, $aliases:expr, $description:expr, raw $required:expr, $hint:expr, $caps:expr $(,)?) => {
+    ($id:ident, $name:expr, $aliases:expr, $description:expr, raw $required:expr, $raw_name:expr, $caps:expr $(,)?) => {
         BuiltinDefinition {
             id: BuiltinId::$id,
             name: $name,
@@ -359,9 +387,9 @@ macro_rules! builtin {
             description: $description,
             arguments: StaticCommandArguments::Raw {
                 required: $required,
+                name: Some($raw_name),
             },
             argument_completions: &[],
-            argument_hint: $hint,
             required_capabilities: $caps,
         }
     };
@@ -373,12 +401,10 @@ const CD_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument {
     optional: true,
     variadic: false,
 }];
-const MODEL_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument {
-    name: "model",
-    kind: StaticArgumentKind::String,
-    optional: true,
-    variadic: true,
-}];
+const MODEL_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument::optional(
+    "model",
+    StaticArgumentKind::Model,
+)];
 const THEME_ARGUMENTS: &[StaticPositionalArgument] = &[StaticPositionalArgument {
     name: "theme",
     kind: StaticArgumentKind::String,
@@ -404,7 +430,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Browse and search tasks",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -413,7 +438,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         &[],
         "Summarize and compact conversation history",
         raw false,
-        Some("<instructions>"),
+        "instructions",
         COMPACTION,
     ),
     builtin!(
@@ -423,7 +448,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Start a new session",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         SESSION_REPLACEMENT,
     ),
     builtin!(
@@ -433,7 +457,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Show keybindings",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -443,7 +466,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Remove items from queue",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -453,7 +475,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Switch model",
         typed MODEL_ARGUMENTS,
         MODEL_COMPLETIONS,
-        Some("[spec] [thinking=value] [fast=true|false]"),
         MODEL,
     ),
     builtin!(
@@ -463,7 +484,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Switch color theme",
         typed THEME_ARGUMENTS,
         THEME_COMPLETIONS,
-        Some("<theme>"),
         INTERACTIVE,
     ),
     builtin!(
@@ -473,7 +493,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Configure MCP servers",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -483,7 +502,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Authenticate with an LLM provider",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         INTERACTIVE,
     ),
     builtin!(
@@ -493,7 +511,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Change working directory. Quote paths containing spaces.",
         typed CD_ARGUMENTS,
         CD_COMPLETIONS,
-        None,
         CWD,
     ),
     builtin!(
@@ -502,7 +519,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         &[],
         "Ask a quick question (tools are never run, no history pollution)",
         raw true,
-        Some("<question>"),
+        "question",
         AGENT,
     ),
     builtin!(
@@ -512,7 +529,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Toggle YOLO mode (skip all permission prompts)",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         PERMISSIONS,
     ),
     builtin!(
@@ -522,7 +538,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Toggle fast mode on models that offer it",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         CONFIG,
     ),
     builtin!(
@@ -532,7 +547,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Toggle workflow mode (task tools callable inside code_execution)",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         CONFIG,
     ),
     builtin!(
@@ -542,7 +556,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Exit the application",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         LIFECYCLE,
     ),
     builtin!(
@@ -552,7 +565,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Reload plugins and config",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         RELOAD,
     ),
     builtin!(
@@ -562,7 +574,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Reload the session's recorded context from any agent",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         RELOAD_CONTEXT,
     ),
     builtin!(
@@ -572,7 +583,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         "Trust this folder and load its shared project config",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
-        None,
         RELOAD,
     ),
 ];
@@ -598,7 +608,10 @@ impl CommandSpec {
 impl BuiltinDefinition {
     pub fn spec(&self) -> CommandSpec {
         let arguments = match self.arguments {
-            StaticCommandArguments::Raw { required } => CommandArguments::Raw { required },
+            StaticCommandArguments::Raw { required, name } => CommandArguments::Raw {
+                required,
+                name: name.map(Arc::from),
+            },
             StaticCommandArguments::Positional(arguments) => {
                 let mut arguments: Vec<crate::arguments::PositionalArgument> =
                     arguments.iter().copied().map(Into::into).collect();
@@ -616,7 +629,7 @@ impl BuiltinDefinition {
             arguments,
             docs: CommandDocs {
                 summary: Arc::from(self.description),
-                argument_hint: self.argument_hint.map(Arc::from),
+                argument_hint: None,
             },
             required_capabilities: self.required_capabilities,
         }

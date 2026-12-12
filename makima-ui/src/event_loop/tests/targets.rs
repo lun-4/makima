@@ -1432,7 +1432,7 @@ fn queued_command_admission_keeps_agent_after_ui_selection_changes() {
             spec: makima_commands::CommandSpec {
                 name: Arc::from("/admission-race"),
                 aliases: Arc::from([]),
-                arguments: makima_commands::CommandArguments::Raw { required: false },
+                arguments: makima_commands::CommandArguments::raw(false),
                 docs: makima_commands::CommandDocs {
                     summary: Arc::from("Admission race probe"),
                     argument_hint: None,

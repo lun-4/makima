@@ -2029,7 +2029,7 @@ fn registration(name: &str, outcome: CommandOutcome) -> makima_commands::Registr
         spec: makima_commands::CommandSpec {
             name: Arc::from(name),
             aliases: Arc::from([]),
-            arguments: makima_commands::CommandArguments::Raw { required: false },
+            arguments: makima_commands::CommandArguments::raw(false),
             docs: makima_commands::CommandDocs {
                 summary: Arc::from(format!("{name} description")),
                 argument_hint: Some(Arc::from("<arg>")),

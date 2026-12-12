@@ -544,23 +544,24 @@ browsing memory files or toggling settings.
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
   - `tui_only` (`boolean`) Required. If true, the command is available only in the interactive TUI.
-  - `argument_hint` (`string`) Optional. Short hint describing the command arguments.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
     `type` of `string`, `integer`, `enum`, `file`,
     `directory`, or `model`. Enum descriptors also require a
     non-empty `choices` array of distinct strings.
-    A `model` token is `provider/model-id` text with
-    optional `key=value` options (trailing tokens on a
-    variadic argument, or the brace form
-    `provider/model-id{key=value,...}`). The handler
-    receives each token parsed in `opts.values`: a
-    selection table `{provider, id, thinking, fast}`
-    with absent fields nil, or `{query, thinking, fast}`
-    when the text has no `/` and names no exact model.
-    `fargs` keeps the raw text. Trailing options complete only on a
-    variadic model argument; the brace form completes
-    in any position.
+    A `model` value is a selection:
+    `provider/model-id` text (or a fuzzy query with no
+    `/`), then its `key=value` options, either as the
+    following tokens or in the brace form
+    `provider/model-id{key=value,...}`. A model argument
+    takes the option tokens after its model; as the last
+    argument it takes every token left. A variadic model
+    argument holds one selection per model, so
+    `a/x b/y thinking=high` is two selections. The handler
+    receives each selection in `opts.values`: a table
+    `{provider, id, thinking, fast}` with absent fields
+    nil, or `{query, thinking, fast}` when the text names
+    no exact model. `fargs` keeps the raw tokens.
     `optional` and `variadic` are false by default.
     A required scalar consumes exactly one value. An
     optional scalar consumes zero or one value. A
@@ -586,6 +587,13 @@ browsing memory files or toggling settings.
   - `arguments` (`table`) Use `{ raw = true }` for an unparsed argument
     remainder. Add `required = true` to reject empty
     input. Raw handlers receive `opts.args` only.
+    A `name` describes the text in the usage hint,
+    and a named raw argument may take a `completion`
+    provider table, as a typed descriptor does. It has
+    no defaults beneath it, so its `mode` can only be
+    `"replace"`. Its callback receives the remainder
+    as `args`, the word at the cursor as `arg`, and
+    that word's position as `index`.
   - `handler` (`function`) Required. Called as `handler(opts, ctx)` after the
     command arguments pass validation. `ctx` is a trusted
     invocation-scoped LuaCtx, or nil if the host has no
@@ -600,7 +608,7 @@ browsing memory files or toggling settings.
     keeps inner whitespace and source quotes. For typed
     commands, `opts.fargs` is the decoded token array
     and `opts.values` is a name-keyed table. String,
-    enum, file, directory, and model values are strings.
+    enum, file, and directory values are strings.
     Integer values are Lua integers. A missing optional
     scalar is `nil`. A missing optional variadic is an
     empty array. A variadic value is always an array.
@@ -623,8 +631,7 @@ browsing memory files or toggling settings.
     Frontends that supply no model default (headless,
     ACP) offer no model completions. Provider callbacks receive the
     typed argument name, type, parsed preceding values,
-    and the command completion context. Raw commands do
-    not have argument completion providers.
+    and the command completion context.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 

@@ -1252,7 +1252,6 @@ mod tests {
                         .create_registry_value(lua.create_function(|_, ()| Ok(())).unwrap())
                         .unwrap(),
                     description: Arc::from("deploy"),
-                    argument_hint: None,
                     arguments: CommandArguments::Positional(Arc::from([
                         PositionalArgument::required("environment", ArgumentKind::String),
                     ])),

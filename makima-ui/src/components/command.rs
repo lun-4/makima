@@ -6,9 +6,9 @@ use makima_commands::{
     ArgumentKind, CommandArguments, CommandId, CommandRegistry, CompletionCandidate,
     CompletionInput, CompletionItem, CompletionItemNavigation, CompletionPolicy,
     CompletionProviders, CompletionResult, CompletionSession, CompletionSnapshot,
-    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, PositionalArgument,
-    QuoteStyle, RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, classify_input,
-    encode_completion_value, lex_strict, lex_tolerant,
+    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, PositionalArgument, QuoteStyle,
+    RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, argument_for_token,
+    classify_input, encode_completion_value, lex_strict, lex_tolerant,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
 use nucleo::pattern::{CaseMatching, Normalization};
@@ -445,16 +445,34 @@ impl CommandPalette {
         }
         let schema = command.spec().arguments.positional()?;
         let (start, end, _, index) = typed_argument_at_cursor(input, cursor, schema)?;
-        let kind = schema
-            .get(index)
-            .or_else(|| schema.last().filter(|argument| argument.variadic))?
-            .kind
-            .clone();
+        let kind = schema[index].kind.clone();
         if !matches!(kind, ArgumentKind::File | ArgumentKind::Directory) {
             return None;
         }
         let query_end = cursor.clamp(start, end);
         Some((kind, (start, end), input[start..query_end].to_owned()))
+    }
+
+    /// The hint for the arguments `input` has not reached, to show after the
+    /// cursor; it starts with a space when the input does not end with one.
+    pub(crate) fn argument_ghost(&self, input: &str) -> Option<String> {
+        let SlashClass::Command(command_input) = classify_input(input) else {
+            return None;
+        };
+        let name = command_input.split_whitespace().next()?;
+        let command = self.registry.resolve_for(&self.target, name).ok()?;
+        let spec = command.spec();
+        let args = command_args(input);
+        let hint = if args.trim().is_empty() {
+            spec.argument_hint()
+        } else {
+            spec.arguments.pending_hint(args)
+        }?;
+        Some(if input.ends_with(char::is_whitespace) {
+            hint.to_string()
+        } else {
+            format!(" {hint}")
+        })
     }
 
     fn argument_command(&self, input: &str) -> Option<(ResolvedCommand, bool)> {
@@ -683,18 +701,10 @@ impl CommandPalette {
         };
         let arguments = command_args(input);
         let arguments_start = input.len() - arguments.len();
-        let is_model = command.spec().name.as_ref() == MODEL_COMMAND_NAME
-            || (typed
-                && command
-                    .spec()
-                    .arguments
-                    .positional()
-                    .and_then(|schema| {
-                        schema
-                            .get(index)
-                            .or_else(|| schema.last().filter(|argument| argument.variadic))
-                    })
-                    .is_some_and(|argument| argument.kind == ArgumentKind::Model));
+        let schema = typed
+            .then(|| command.spec().arguments.positional())
+            .flatten()
+            .unwrap_or_default();
         let completion_input = CompletionInput {
             arguments: Arc::from(arguments),
             argument: Arc::from(argument.as_str()),
@@ -702,7 +712,7 @@ impl CommandPalette {
             argument_range: Some(start - arguments_start..end - arguments_start),
             mode: Arc::from(mode),
         }
-        .normalized(is_model, cursor - arguments_start);
+        .normalized(schema, cursor - arguments_start);
         let Some(range) = completion_input.argument_range.as_ref() else {
             self.cancel_arguments();
             return abandoned;
@@ -715,11 +725,7 @@ impl CommandPalette {
         let descriptor = typed
             .then(|| command.spec().arguments.positional())
             .flatten()
-            .and_then(|schema| {
-                schema
-                    .get(index)
-                    .or_else(|| schema.last().filter(|argument| argument.variadic))
-            });
+            .and_then(|schema| schema.get(index));
         self.argument_kind = descriptor.map(|argument| argument.kind.clone());
         if descriptor.is_some_and(|argument| argument.completion == CompletionPolicy::Disabled) {
             self.notify_lifecycle(PaletteLifecycle::Cancel);
@@ -956,7 +962,7 @@ impl CommandPalette {
             range.0..range.1,
             argument_quote_style(input, range),
         );
-        let text = self.replace_argument(input, &edit.text);
+        let mut text = self.replace_argument(input, &edit.text);
         if !self.notify_lifecycle(PaletteLifecycle::Accept) {
             return CommandAction::Consumed;
         }
@@ -964,14 +970,23 @@ impl CommandPalette {
             .typed_argument_owned
             .then(|| self.argument_command(input).map(|(command, _)| command))
             .flatten();
+        let mut cursor = edit.cursor;
+        if tab
+            && cursor == text.len()
+            && self.argument_kind != Some(ArgumentKind::Model)
+            && let Some(request) = self.argument_publication.key()
+            && let Some(command) = &typed_command
+            && let Some(schema) = command.spec().arguments.positional()
+            && request.argument_index + 1 < schema.len()
+        {
+            text.push(' ');
+            cursor += 1;
+        }
         self.reset_argument_state();
         if tab {
             self.accepted_argument_input = Some((text.clone(), range.0));
             self.accepted_argument_command = typed_command;
-            return CommandAction::Complete {
-                text,
-                cursor: edit.cursor,
-            };
+            return CommandAction::Complete { text, cursor };
         }
         let exact = input.get(range.0..range.1) == Some(edit.text.as_ref());
         if exact && let Some(command) = typed_command {
@@ -1854,13 +1869,7 @@ fn typed_argument_at_cursor(
             || input[args_start + start..args_start + prefix_end].to_owned(),
             |token| token.value.to_string(),
         );
-    let index = if index < schema.len() {
-        index
-    } else if schema.last().is_some_and(|argument| argument.variadic) {
-        schema.len() - 1
-    } else {
-        return None;
-    };
+    let (index, _) = argument_for_token(schema, &args[..line_end], index)?;
     Some((
         args_start + start,
         args_start + end,
@@ -2040,7 +2049,7 @@ mod tests {
             spec: CommandSpec {
                 name: Arc::from(name),
                 aliases: Arc::from([]),
-                arguments: CommandArguments::Raw { required: false },
+                arguments: CommandArguments::raw(false),
                 docs: CommandDocs {
                     summary: Arc::from(summary),
                     argument_hint: None,
@@ -2050,6 +2059,60 @@ mod tests {
             behavior: Arc::new(Noop),
             argument_completions: Vec::new(),
         }
+    }
+
+    #[test_case("/ship pro", "/ship prod " ; "followed_by_region")]
+    #[test_case("/ship prod e", "/ship prod eu" ; "last_argument")]
+    fn tab_completion_spaces_to_the_next_argument(input: &str, expected: &str) {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        let choices =
+            |values: &[&str]| ArgumentKind::Enum(values.iter().copied().map(Arc::from).collect());
+        let mut ship = registration("/ship", "Ship");
+        ship.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("env", choices(&["prod", "staging"])),
+            PositionalArgument::required("region", choices(&["eu", "us"])),
+        ]));
+        ship.argument_completions = vec![None, None];
+        producer.replace(vec![ship]).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let mut palette = CommandPalette::new(registry, target);
+        palette.sync_arguments(input, input.len(), "insert");
+        settle_arguments(&mut palette);
+        let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
+        let CommandAction::Complete { text, cursor } = action else {
+            panic!("expected argument completion");
+        };
+        assert_eq!(text, expected);
+        assert_eq!(cursor, expected.len());
+    }
+
+    #[test_case("/deploy", Some(" <target> [model] [thinking=value] [fast=true|false]") ; "name_only")]
+    #[test_case("/deploy prod ", Some("[model] [thinking=value] [fast=true|false]") ; "after_first")]
+    #[test_case("/deploy prod a/x thinking=high", Some(" [fast=true|false]") ; "inside_model_options")]
+    #[test_case("/deploy prod a/x thinking=high fast=true ", None ; "complete")]
+    #[test_case("/project:read", Some(" <file>") ; "markdown_hint")]
+    #[test_case("/project:read main.rs", None ; "markdown_argument_started")]
+    #[test_case("/prompt  ", Some("<topic> [style]") ; "mcp_hint")]
+    #[test_case("/prompt rust ", None ; "mcp_arguments_started")]
+    #[test_case("/unknown ", None ; "unknown_command")]
+    fn argument_ghost_shows_what_is_left(input: &str, expected: Option<&str>) {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        let mut deploy = registration("/deploy", "Deploy");
+        deploy.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("target", ArgumentKind::String),
+            PositionalArgument::optional("model", ArgumentKind::Model),
+        ]));
+        deploy.argument_completions = vec![None, None];
+        let mut read = registration("/project:read", "Read");
+        read.spec.docs.argument_hint = Some(Arc::from("<file>"));
+        let mut prompt = registration("/prompt", "Prompt");
+        prompt.spec.docs.argument_hint = Some(Arc::from("<topic> [style]"));
+        producer.replace(vec![deploy, read, prompt]).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let palette = CommandPalette::new(registry, target);
+        assert_eq!(palette.argument_ghost(input).as_deref(), expected);
     }
 
     type GatedPalette = (
@@ -3097,10 +3160,11 @@ mod tests {
         );
     }
 
-    #[test_case("/pickmodel openai/gpt-5{thi", "/pickmodel openai/gpt-5{thinking=high"; "variadic_first")]
-    #[test_case("/picktyped a b openai/gpt-5{thi", "/picktyped a b openai/gpt-5{thinking=high"; "index2")]
-    #[test_case("/picktyped x hello{world openai/gpt", "/picktyped x hello{world openai/gpt-5"; "earlier_brace_ignored")]
-    fn model_kind_brace_completion_inserts_option_only(input: &str, expected: &str) {
+    #[test_case("/pickmodel"; "variadic_first")]
+    #[test_case("/picktyped a b"; "trailing_model")]
+    #[test_case("/picktyped x hello{world"; "earlier_brace_ignored")]
+    #[test_case("/review"; "before_notes")]
+    fn tab_completed_model_accepts_brace_options(prefix: &str) {
         use crate::components::arg_completion::ModelArgSource;
         use arc_swap::ArcSwapOption;
 
@@ -3130,45 +3194,44 @@ mod tests {
             PositionalArgument::required("model", ArgumentKind::Model),
         ]));
         reg_typed.argument_completions = vec![None, None, None];
-        producer.replace(vec![reg_first, reg_typed]).unwrap();
+        let mut review = registration("/review", "Review");
+        review.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("model", ArgumentKind::Model),
+            PositionalArgument::optional("notes", ArgumentKind::String),
+        ]));
+        review.argument_completions = vec![None, None];
+        producer
+            .replace(vec![reg_first, reg_typed, review])
+            .unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
         let defaults = CompletionProviders::default().with(
             CompletionKind::Model,
             Arc::clone(&source) as Arc<dyn makima_commands::CommandCompletion>,
         );
         let mut palette = CommandPalette::with_defaults(registry, target, defaults, Arc::from(""));
-        palette.sync_arguments(input, input.len(), "insert");
-        settle_arguments(&mut palette);
-        let items = palette.argument_match_items();
-        let wanted = expected.rsplit([' ', '{']).next().unwrap_or(expected);
-        let item = items
-            .iter()
-            .find(|item| {
-                item.insertion.as_ref() == "thinking=high"
-                    || item.insertion.as_ref() == wanted
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "thinking=high not offered for {input:?}: items={items:?} kind={:?} range={:?} pending={}",
-                    palette.argument_kind,
-                    palette.argument_range,
-                    palette.pending_arguments.is_some()
-                )
-            });
-        palette.select_for_test(item);
-        let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
-        let CommandAction::Complete { text, cursor } = action else {
-            panic!("expected argument completion");
+        let mut complete = |input: &str, selection: &str| {
+            palette.sync_arguments(input, input.len(), "insert");
+            settle_arguments(&mut palette);
+            let items = palette.argument_match_items();
+            let item = items
+                .iter()
+                .find(|item| item.insertion.as_ref() == selection)
+                .unwrap_or_else(|| panic!("{selection} not offered for {input:?}: {items:?}"));
+            palette.select_for_test(item);
+            let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
+            let CommandAction::Complete { text, cursor } = action else {
+                panic!("expected argument completion");
+            };
+            assert_eq!(cursor, text.len());
+            text
         };
-        assert_eq!(text, expected);
-        let inserted = if expected.contains("thinking=high") {
-            "thinking=high"
-        } else {
-            expected.rsplit(' ').next().unwrap()
-        };
-        assert_eq!(cursor, expected.rfind(inserted).unwrap() + inserted.len());
+        let model = complete(&format!("{prefix} openai/gpt"), "openai/gpt-5");
+        let option = complete(&format!("{model}{{thi"), "thinking=high");
+        assert_eq!(option, format!("{prefix} openai/gpt-5{{thinking=high"));
     }
 
+    #[test_case("/model openai/gpt", None, "openai/gpt-5", "/model openai/gpt-5"; "model_name")]
+    #[test_case("/model openai/gpt-5 thi", None, "thinking=high", "/model openai/gpt-5 thinking=high"; "bare_option")]
     #[test_case("/model openai/gpt-5{thi", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "open_brace")]
     #[test_case("/model openai/gpt-5{", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "empty_open_brace")]
     #[test_case("/model openai/gpt-5{fast=false,", None, "thinking=high", "/model openai/gpt-5{fast=false,thinking=high"; "empty_comma")]
@@ -3189,9 +3252,8 @@ mod tests {
         let registry = CommandRegistry::new();
         let producer = registry.create_producer(ProducerPrecedence::Plugin);
         let mut registration = registration("/model", "Select model");
-        let mut argument = PositionalArgument::optional("model", ArgumentKind::String)
+        let argument = PositionalArgument::optional("model", ArgumentKind::Model)
             .with_completion(CompletionPolicy::Replace);
-        argument.variadic = true;
         registration.spec.arguments = CommandArguments::Positional(Arc::from([argument]));
         registration.argument_completions = vec![Some(Arc::new(ModelArgSource::new(
             Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(

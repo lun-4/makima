@@ -618,3 +618,71 @@ fn accepting_completion_is_terminal_and_fires_once() {
         [CompletionLifecycleEvent::Accept(item)] if item.insertion.as_ref() == "candidate"
     ));
 }
+
+#[test_case(Some("objective"), true ; "named")]
+#[test_case(None, false ; "unnamed")]
+fn raw_argument_takes_one_completion_provider_with_a_name(name: Option<&str>, accepted: bool) {
+    let registry = CommandRegistry::new();
+    let producer = registry.create_producer(ProducerPrecedence::Application);
+    let mut registration = registration_with(
+        "/goal",
+        &[],
+        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+        TargetCapabilities::NONE,
+    );
+    registration.spec.arguments = CommandArguments::Raw {
+        required: false,
+        name: name.map(Arc::from),
+    };
+    registration.argument_completions = vec![Some(Arc::new(StaticCompletion("pause")))];
+    let replaced = producer.replace(vec![registration]);
+    assert_eq!(replaced.is_ok(), accepted, "{replaced:?}");
+    if !accepted {
+        return;
+    }
+    let target = registry.bind_target(TargetCapabilities::NONE, Arc::new(Host));
+    let command = registry.resolve_for(&target, "/goal").unwrap();
+    let session = registry.open_completion(command, target.id()).unwrap();
+    let CompletionResult::Items(items) = futures_lite::future::block_on(session.complete(
+        Arc::from("pa"),
+        Arc::from("pa"),
+        0,
+        Arc::from("insert"),
+    )) else {
+        panic!("expected completion items");
+    };
+    assert_eq!(
+        items
+            .iter()
+            .map(|candidate| candidate.item().insertion.as_ref())
+            .collect::<Vec<_>>(),
+        ["pause"]
+    );
+}
+
+#[test_case("a/x thinking=high hel{lo thi", None ; "brace_in_earlier_string")]
+#[test_case("a/x thinking=high note b/y{fast=true, thi", Some("thi") ; "brace_after_multi_token_argument")]
+#[test_case("a/x note b/y{thinking=high,", Some("") ; "empty_option_after_comma")]
+#[test_case("a/x note \"b/y{thi", None ; "quoted_brace")]
+fn model_brace_follows_argument_ownership(arguments: &str, option: Option<&str>) {
+    let schema = [
+        PositionalArgument::required("base", ArgumentKind::Model),
+        PositionalArgument::required("note", ArgumentKind::String),
+        PositionalArgument::optional("model", ArgumentKind::Model),
+    ];
+    let start = arguments
+        .rfind(char::is_whitespace)
+        .map_or(0, |index| index + 1);
+    let input = CompletionInput {
+        arguments: Arc::from(arguments),
+        argument: Arc::from(&arguments[start..]),
+        argument_index: 2,
+        argument_range: Some(start..arguments.len()),
+        mode: Arc::from("insert"),
+    };
+    let normalized = input.clone().normalized(&schema, arguments.len());
+    match option {
+        Some(option) => assert_eq!(normalized.argument.as_ref(), option),
+        None => assert_eq!(normalized, input),
+    }
+}

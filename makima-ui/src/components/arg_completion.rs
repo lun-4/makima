@@ -220,80 +220,49 @@ impl CommandCompletion for ModelArgSource {
                 .cloned()
                 .collect()
         });
-        let is_builtin_model =
-            context.canonical_name.as_ref() == makima_commands::MODEL_COMMAND_NAME;
-        let preceding_values: Vec<&ArgumentValue> = context
-            .preceding_arguments
-            .iter()
-            .filter(|argument| {
-                is_builtin_model
-                    || context
-                        .argument_name
-                        .as_deref()
-                        .is_some_and(|name| argument.name.as_ref() == name)
-            })
+        let own_argument = context.preceding_arguments.iter().find(|argument| {
+            context
+                .argument_name
+                .as_deref()
+                .is_some_and(|name| argument.name.as_ref() == name)
+        });
+        let lists_models = own_argument.is_some_and(|argument| argument.variadic);
+        let current_query: Option<&ModelQuery> = own_argument
+            .into_iter()
             .flat_map(|argument| argument.values.iter())
-            .collect();
-        let preceding: Vec<&str> = preceding_values
-            .iter()
-            .filter_map(|value| match value {
-                ArgumentValue::String(value) => Some(value.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let queries: Vec<&ModelQuery> = preceding_values
-            .iter()
-            .filter_map(|value| match value {
+            .rev()
+            .find_map(|value| match value {
                 ArgumentValue::Model(query) => Some(query),
                 _ => None,
-            })
-            .collect();
+            });
         let range = context.argument_range.as_ref();
-        let open_brace = range.and_then(|range| {
-            let token_start = makima_commands::lex_tolerant(&context.arguments[..range.start])
-                .ok()
-                .and_then(|tokens| {
-                    tokens
-                        .get(context.argument_index)
-                        .map(|token| token.range.start)
-                })
-                .unwrap_or(range.start);
-            context.arguments[token_start..range.start]
-                .rfind('{')
-                .map(|open| token_start + open)
-                .filter(|open| !context.arguments[*open..range.start].contains('}'))
-        });
-        let named_text = match open_brace {
-            Some(open) => {
-                let head = &context.arguments[..open];
-                head.rsplit(char::is_whitespace)
-                    .next()
-                    .map(|token| token.trim_matches('"'))
-            }
-            None => preceding.iter().copied().find(|value| !value.contains('=')),
-        }
-        .filter(|argument| !argument.is_empty());
+        let open_brace = context.model_brace;
+        let named_text = open_brace
+            .and_then(|open| context.arguments[..open].rsplit(char::is_whitespace).next())
+            .filter(|argument| !argument.is_empty());
         let named_model = named_text
             .map(|query| ModelName::Query {
                 query: Arc::from(query),
             })
-            .or_else(|| queries.iter().find_map(|query| query.model.clone()));
-        let mut items: Vec<CompletionItem> =
-            if named_model.is_some() || open_brace.is_some() || context.argument.contains('=') {
-                Vec::new()
-            } else {
-                allowed
-                    .iter()
-                    .map(|model| {
-                        let text: Arc<str> = Arc::from(model.to_string());
-                        CompletionItem {
-                            label: Arc::clone(&text),
-                            insertion: text,
-                            description: None,
-                        }
-                    })
-                    .collect()
-            };
+            .or_else(|| current_query.and_then(|query| query.model.clone()));
+        let mut items: Vec<CompletionItem> = if (named_model.is_some() && !lists_models)
+            || open_brace.is_some()
+            || context.argument.contains('=')
+        {
+            Vec::new()
+        } else {
+            allowed
+                .iter()
+                .map(|model| {
+                    let text: Arc<str> = Arc::from(model.to_string());
+                    CompletionItem {
+                        label: Arc::clone(&text),
+                        insertion: text,
+                        description: None,
+                    }
+                })
+                .collect()
+        };
         let embedded_options = open_brace.map(|open| {
             let end = context.arguments[open..]
                 .find('}')
@@ -305,12 +274,7 @@ impl CommandCompletion for ModelArgSource {
             .filter(|option| {
                 let prefix = format!("{}=", option.key());
                 let duplicate = embedded_options.map_or_else(
-                    || {
-                        preceding.iter().any(|value| value.starts_with(&prefix))
-                            || queries
-                                .iter()
-                                .any(|query| option.get(&query.settings).is_some())
-                    },
+                    || current_query.is_some_and(|query| option.get(&query.settings).is_some()),
                     |(start, end)| {
                         context.arguments[start..end]
                             .split(',')
@@ -611,19 +575,18 @@ mod tests {
         target.id()
     }
 
-    #[test_case("", "", 0, true, true, true ; "empty")]
-    #[test_case("openai/gpt-5 ", "", 1, false, true, true ; "spec")]
-    #[test_case(r#""openai/gpt-5" "#, "", 1, false, true, true ; "quoted_spec")]
-    #[test_case("fast=false ", "", 1, true, true, false ; "fast_selected")]
-    #[test_case("thinking=high fast=true ", "", 2, true, false, false ; "options_selected")]
-    #[test_case("thinking=", "thinking=", 0, false, true, false ; "thinking_value")]
-    #[test_case("fast=", "fast=", 0, false, false, true ; "fast_value")]
-    #[test_case("zai/glm-5 ", "", 1, false, true, false ; "named_model_lacks_fast")]
-    #[test_case("glm ", "", 1, false, true, false ; "fuzzy_named_model_lacks_fast")]
+    #[test_case("", "", true, true, true ; "empty")]
+    #[test_case("openai/gpt-5 ", "", false, true, true ; "spec")]
+    #[test_case(r#""openai/gpt-5" "#, "", false, true, true ; "quoted_spec")]
+    #[test_case("fast=false ", "", true, true, false ; "fast_selected")]
+    #[test_case("thinking=high fast=true ", "", true, false, false ; "options_selected")]
+    #[test_case("thinking=", "thinking=", false, true, false ; "thinking_value")]
+    #[test_case("fast=", "fast=", false, false, true ; "fast_value")]
+    #[test_case("zai/glm-5 ", "", false, true, false ; "named_model_lacks_fast")]
+    #[test_case("glm ", "", false, true, false ; "fuzzy_named_model_lacks_fast")]
     fn model_completion_offers_only_remaining_selection_fields(
         input: &str,
         argument: &str,
-        index: usize,
         model: bool,
         thinking: bool,
         fast: bool,
@@ -659,7 +622,7 @@ mod tests {
         let CompletionResult::Items(items) = smol::block_on(session.complete(
             Arc::from(input),
             Arc::from(argument),
-            index,
+            0,
             Arc::from("insert"),
         )) else {
             panic!("expected model completions");
@@ -776,6 +739,54 @@ mod tests {
         insertions
     }
 
+    fn pickmodel_session(variadic: bool) -> makima_commands::CompletionSession {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Application);
+        let target = registry.bind_target(TargetCapabilities::ALL, Arc::new(NoBehavior));
+        let source = model_source_with_pinned_target(&registry, target.id());
+        let mut model_arg = PositionalArgument::optional("model", ArgumentKind::Model);
+        model_arg.variadic = variadic;
+        producer
+            .replace(vec![Registration {
+                spec: CommandSpec {
+                    name: Arc::from("/pickmodel"),
+                    aliases: Vec::new().into(),
+                    arguments: CommandArguments::Positional(Arc::from([model_arg])),
+                    docs: CommandDocs {
+                        summary: Arc::from("pick a model"),
+                        argument_hint: None,
+                    },
+                    required_capabilities: TargetCapabilities::default(),
+                },
+                behavior: Arc::new(NoBehavior),
+                argument_completions: vec![None],
+            }])
+            .unwrap();
+        let command = registry.resolve_for(&target, "/pickmodel").unwrap();
+        let defaults = CompletionProviders::default().with(
+            CompletionKind::Model,
+            source as Arc<dyn makima_commands::CommandCompletion>,
+        );
+        registry
+            .open_completion_with_defaults(command, target.id(), defaults, Arc::from(""))
+            .unwrap()
+    }
+
+    #[test]
+    fn model_list_offers_next_model_and_current_selection_options() {
+        let session = pickmodel_session(true);
+        let items = complete_insertions(&session, "openai/gpt-5{fast=true} zai/glm-5 ", "", 0);
+        assert!(items.iter().any(|item| item == "openai/gpt-5"), "{items:?}");
+        assert!(
+            items.iter().any(|item| item.starts_with("thinking=")),
+            "{items:?}"
+        );
+        assert!(
+            !items.iter().any(|item| item.starts_with("fast=")),
+            "{items:?}"
+        );
+    }
+
     #[test]
     fn model_kind_completion_matches_model_builtin() {
         // (a) builtin /model via its CompletionKey path
@@ -799,47 +810,18 @@ mod tests {
             .open_completion(command_a, target_a.id())
             .unwrap();
 
-        // (b) application command with a Model-kind variadic arg + kind default
-        let registry_b = CommandRegistry::new();
-        let producer_b = registry_b.create_producer(ProducerPrecedence::Application);
-        let target_b = registry_b.bind_target(TargetCapabilities::ALL, Arc::new(NoBehavior));
-        let source_b = model_source_with_pinned_target(&registry_b, target_b.id());
-        let mut model_arg = PositionalArgument::optional("model", ArgumentKind::Model);
-        model_arg.variadic = true;
-        producer_b
-            .replace(vec![Registration {
-                spec: CommandSpec {
-                    name: Arc::from("/pickmodel"),
-                    aliases: Vec::new().into(),
-                    arguments: CommandArguments::Positional(Arc::from([model_arg])),
-                    docs: CommandDocs {
-                        summary: Arc::from("pick a model"),
-                        argument_hint: None,
-                    },
-                    required_capabilities: TargetCapabilities::default(),
-                },
-                behavior: Arc::new(NoBehavior),
-                argument_completions: vec![None],
-            }])
-            .unwrap();
-        let command_b = registry_b.resolve_for(&target_b, "/pickmodel").unwrap();
-        let defaults_b = CompletionProviders::default().with(
-            CompletionKind::Model,
-            source_b as Arc<dyn makima_commands::CommandCompletion>,
-        );
-        let session_b = registry_b
-            .open_completion_with_defaults(command_b, target_b.id(), defaults_b, Arc::from(""))
-            .unwrap();
+        // (b) application command with a Model-kind arg + kind default
+        let session_b = pickmodel_session(false);
 
-        for (arguments, argument, index) in [
-            ("", "", 0usize),
-            ("openai/gpt-5 ", "", 1),
-            ("zai/glm-5 ", "", 1),
-            ("openai/gpt-5 thinking=", "thinking=", 1),
-            ("openai/gpt-5 fast=true ", "", 2),
+        for (arguments, argument) in [
+            ("", ""),
+            ("openai/gpt-5 ", ""),
+            ("zai/glm-5 ", ""),
+            ("openai/gpt-5 thinking=", "thinking="),
+            ("openai/gpt-5 fast=true ", ""),
         ] {
-            let a = complete_insertions(&session_a, arguments, argument, index);
-            let b = complete_insertions(&session_b, arguments, argument, index);
+            let a = complete_insertions(&session_a, arguments, argument, 0);
+            let b = complete_insertions(&session_b, arguments, argument, 0);
             assert_eq!(a, b, "builtin vs kind-default mismatch for {arguments:?}");
             assert!(
                 !b.iter().any(|item| item == "disallowed/model"),
@@ -847,7 +829,7 @@ mod tests {
             );
         }
         // Named thinking-only model must not offer fast presets.
-        let named = complete_insertions(&session_b, "zai/glm-5 ", "", 1);
+        let named = complete_insertions(&session_b, "zai/glm-5 ", "", 0);
         assert!(
             !named.iter().any(|item| item.starts_with("fast=")),
             "{named:?}"

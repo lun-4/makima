@@ -40,16 +40,11 @@ fn argument_mode(arguments: &CommandArguments) -> &'static str {
     match arguments {
         CommandArguments::Positional(arguments) if arguments.is_empty() => "none",
         CommandArguments::Positional(_) => "typed",
-        CommandArguments::Raw { required: true } => "raw (required)",
-        CommandArguments::Raw { required: false } => "raw (optional)",
+        CommandArguments::Raw { required: true, .. } => "raw (required)",
+        CommandArguments::Raw {
+            required: false, ..
+        } => "raw (optional)",
     }
-}
-
-fn argument_hint(arguments: &CommandArguments, explicit_hint: Option<&str>) -> String {
-    explicit_hint
-        .map(str::to_owned)
-        .or_else(|| arguments.usage_hint().map(|hint| hint.to_string()))
-        .unwrap_or_default()
 }
 
 fn frontends(required: TargetCapabilities) -> &'static str {
@@ -65,7 +60,6 @@ fn write_row(
     name: &str,
     description: &str,
     arguments: &CommandArguments,
-    explicit_hint: Option<&str>,
     required: TargetCapabilities,
 ) {
     doc_line!(
@@ -74,7 +68,7 @@ fn write_row(
         markdown_cell(name),
         markdown_cell(description),
         argument_mode(arguments),
-        markdown_cell(&argument_hint(arguments, explicit_hint)),
+        markdown_cell(arguments.usage_hint().as_deref().unwrap_or_default()),
         frontends(required),
     );
 }
@@ -85,7 +79,6 @@ fn write_plugin_row(out: &mut String, command: &lua_util::LuaPluginCommand) {
         &command.name,
         &command.description,
         &command.arguments,
-        command.argument_hint.as_deref(),
         if command.tui_only {
             TargetCapabilities::from_capability(makima_commands::TargetCapability::InteractiveUi)
         } else {
@@ -133,7 +126,6 @@ pub fn generate() -> color_eyre::Result<String> {
             cmd.name,
             cmd.description,
             &spec.arguments,
-            spec.docs.argument_hint.as_deref(),
             cmd.required_capabilities,
         );
         for alias in cmd.aliases {
@@ -142,7 +134,6 @@ pub fn generate() -> color_eyre::Result<String> {
                 alias,
                 &format!("Alias for `{}`", cmd.name),
                 &spec.arguments,
-                spec.docs.argument_hint.as_deref(),
                 cmd.required_capabilities,
             );
         }
@@ -242,11 +233,11 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "- **`/model <spec>`**: a full `provider/id` spec is used as-is, even if it is not in the discovered list. A fragment is fuzzy-matched against the discovered specs, and a unique match switches to it. Zero or multiple matches flash a note and keep the current model."
+        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches flash a note and keep the current model."
     );
     doc_line!(
         out,
-        "- **`/model [spec] [thinking=value] [fast=true|false]`**: options change the thinking level and fast mode together with the spec, as one change to the selected agent. Options without a spec keep the current model, so `/model thinking=high` only changes thinking. The same options also fit in braces after the spec, as in `/model openai/gpt-5{{thinking=high,fast=true}}`; braces are understood by `/model` only. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports."
+        "- **`/model [model] [thinking=value] [fast=true|false]`**: the selected agent applies the model, thinking level and fast mode in one change. Omitting the model keeps the current one, so `/model thinking=high` only changes thinking. Any `model` argument accepts options in braces immediately after the model name, as in `/model openai/gpt-5{{thinking=high,fast=true}}`. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports."
     );
     doc_line!(
         out,
@@ -380,19 +371,18 @@ mod tests {
     use super::generate;
 
     #[test]
-    fn plugin_row_preserves_explicit_argument_hint() {
+    fn plugin_row_renders_raw_argument_name() {
         let command = crate::lua_util::LuaPluginCommand {
             name: "/custom".into(),
             description: "Custom".into(),
-            argument_hint: Some("<title>".into()),
-            arguments: CommandArguments::Raw { required: false },
+            arguments: CommandArguments::named_raw(true, "title"),
             tui_only: false,
         };
         let mut generated = String::new();
         super::write_plugin_row(&mut generated, &command);
         assert_eq!(
             generated,
-            "| `/custom` | Custom | raw (optional) | <title> | all |\n"
+            "| `/custom` | Custom | raw (required) | <title> | all |\n"
         );
     }
 
@@ -403,8 +393,7 @@ mod tests {
             &mut generated,
             "name|value",
             "line 1\nline 2",
-            &CommandArguments::Raw { required: true },
-            None,
+            &CommandArguments::raw(true),
             TargetCapabilities::NONE,
         );
         assert_eq!(
