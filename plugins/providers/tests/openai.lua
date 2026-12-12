@@ -143,6 +143,7 @@ t.case("plan_window_matches_plan_models", function()
   for id, expected in pairs({
     ["gpt-5.6-luna"] = 372000,
     ["gpt-5.6-sol"] = 372000,
+    ["gpt-6.3-astra"] = 500000,
     ["gpt-6.2-astra"] = 272000,
     ["gpt-6.2-sol"] = 500000,
     ["gpt-6.2-sol-codex"] = 500000,
