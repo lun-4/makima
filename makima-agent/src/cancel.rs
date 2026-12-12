@@ -17,6 +17,8 @@ use crate::actor::{ActorError, TurnTicket};
 use crate::manager::{AgentManagerHandle, ManagerError};
 use crate::types::{AgentId, TurnCancellationReason};
 
+const RACE_CANCELLED: &str = "cancelled";
+
 pub enum CancelScope {
     Turn(TurnTicket),
     Subtree(AgentId),
@@ -367,6 +369,11 @@ impl CancelToken {
         self.0.cancelled()
     }
 
+    #[cfg(test)]
+    pub(crate) fn publication_gate_held(&self) -> bool {
+        self.0.publication_gate.try_lock().is_err()
+    }
+
     pub fn with_effect<T>(tokens: &[&Self], effect: impl FnOnce() -> T) -> Option<T> {
         let mut gates = tokens
             .iter()
@@ -386,11 +393,11 @@ impl CancelToken {
 
     pub async fn race<T>(&self, future: impl Future<Output = T>) -> Result<T, String> {
         if self.is_cancelled() {
-            return Err("cancelled".into());
+            return Err(RACE_CANCELLED.into());
         }
         futures_lite::future::race(async { Ok(future.await) }, async {
             self.cancelled().await;
-            Err("cancelled".into())
+            Err(RACE_CANCELLED.into())
         })
         .await
     }
@@ -589,16 +596,59 @@ impl<K: Eq + std::hash::Hash> CancelMap<K> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn trigger_wakes_token() {
+    const RACE_VALUE: u32 = 42;
+
+    enum CancelAt {
+        Never,
+        Before,
+        During,
+    }
+
+    #[test_case(false; "cancel")]
+    #[test_case(true; "drop")]
+    fn trigger_wakes_token(drop_trigger: bool) {
         smol::block_on(async {
             let (trigger, token) = CancelToken::new();
             assert!(!token.is_cancelled());
-            trigger.cancel();
+            if drop_trigger {
+                drop(trigger);
+            } else {
+                trigger.cancel();
+            }
             token.cancelled().await;
             assert!(token.is_cancelled());
+        });
+    }
+
+    #[test_case(CancelAt::Never, Ok(RACE_VALUE); "not_cancelled_returns_value")]
+    #[test_case(CancelAt::Before, Err(RACE_CANCELLED.to_owned()); "already_cancelled")]
+    #[test_case(CancelAt::During, Err(RACE_CANCELLED.to_owned()); "cancelled_concurrently")]
+    fn race_outcome(cancel_at: CancelAt, expected: Result<u32, String>) {
+        smol::block_on(async {
+            let (trigger, token) = CancelToken::new();
+            let completes = matches!(cancel_at, CancelAt::Never);
+            let _kept = match cancel_at {
+                CancelAt::Never => Some(trigger),
+                CancelAt::Before => {
+                    trigger.cancel();
+                    None
+                }
+                CancelAt::During => {
+                    smol::spawn(async move { trigger.cancel() }).detach();
+                    None
+                }
+            };
+            let future = async move {
+                if !completes {
+                    std::future::pending::<()>().await;
+                }
+                RACE_VALUE
+            };
+            assert_eq!(token.race(future).await, expected);
         });
     }
 
@@ -614,8 +664,8 @@ mod tests {
         assert!(!publication.try_publish());
     }
 
-    #[test_case::test_case(false; "cancel_before_claim")]
-    #[test_case::test_case(true; "cancel_after_claim")]
+    #[test_case(false; "cancel_before_claim")]
+    #[test_case(true; "cancel_after_claim")]
     fn publication_registration_orders_cancellation(claim_first: bool) {
         let (trigger, token) = CancelToken::new();
         let publication = CheckpointPublication::default();
@@ -653,64 +703,6 @@ mod tests {
             assert!(child_token.is_cancelled());
             assert!(!parent_token.is_cancelled());
         });
-    }
-
-    #[test]
-    fn drop_trigger_also_cancels() {
-        smol::block_on(async {
-            let (trigger, token) = CancelToken::new();
-            drop(trigger);
-            token.cancelled().await;
-            assert!(token.is_cancelled());
-        });
-    }
-
-    #[test]
-    fn race_returns_value_when_not_cancelled() {
-        smol::block_on(async {
-            let (_trigger, token) = CancelToken::new();
-            let result = token.race(async { 42 }).await;
-            assert_eq!(result.unwrap(), 42);
-        });
-    }
-
-    #[test]
-    fn race_returns_error_when_already_cancelled() {
-        smol::block_on(async {
-            let (trigger, token) = CancelToken::new();
-            trigger.cancel();
-            let result = token.race(std::future::pending::<()>()).await;
-            assert!(result.unwrap_err().contains("cancelled"));
-        });
-    }
-
-    #[test]
-    fn race_interrupted_by_concurrent_cancel() {
-        smol::block_on(async {
-            let (trigger, token) = CancelToken::new();
-            smol::spawn(async move { trigger.cancel() }).detach();
-            let result = token.race(std::future::pending::<()>()).await;
-            assert!(result.is_err());
-        });
-    }
-
-    #[test]
-    fn cancel_map_insert_and_cancel() {
-        let map = CancelMap::new();
-        let (trigger, token) = CancelToken::new();
-        map.insert("t1".to_owned(), trigger);
-        assert!(!token.is_cancelled());
-        map.cancel_or_precancel("t1".to_owned());
-        assert!(token.is_cancelled());
-    }
-
-    #[test]
-    fn cancel_map_cancel_before_insert() {
-        let map = CancelMap::new();
-        map.cancel_or_precancel("t1".to_owned());
-        let (trigger, token) = CancelToken::new();
-        map.insert("t1".to_owned(), trigger);
-        assert!(token.is_cancelled());
     }
 
     #[test]
@@ -844,39 +836,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cancel_map_insert_into_cancelled_returns_retirement_slot() {
-        let map = CancelMap::new();
-        map.cancel_or_precancel("x".to_owned());
-        let (trigger, token) = CancelToken::new();
-        let slot = map.insert("x".to_owned(), trigger);
-        assert!(token.is_cancelled());
-        map.retire(&"x".to_owned(), slot);
-        assert!(!map.has_key(&"x".to_owned()));
-    }
-
-    #[test]
-    fn reasoned_token_first_reason_wins() {
-        smol::block_on(async {
-            let (closed_trigger, closed_token) = ReasonedCancelToken::new();
-            let (user_trigger, user_token) = ReasonedCancelToken::new();
-            closed_trigger.cancel(TurnCancellationReason::Closed);
-            user_trigger.cancel(TurnCancellationReason::User);
-            assert_eq!(
-                closed_token.cancelled().await,
-                TurnCancellationReason::Closed
-            );
-            assert_eq!(user_token.cancelled().await, TurnCancellationReason::User);
-        });
-    }
-
-    #[test]
-    fn reasoned_token_second_fire_keeps_first_reason() {
-        let (closed_trigger, token) = ReasonedCancelToken::new();
-        let (user_trigger, _) = ReasonedCancelToken::new();
-        closed_trigger.cancel(TurnCancellationReason::Closed);
-        user_trigger.cancel(TurnCancellationReason::User);
-        assert_eq!(token.reason(), Some(TurnCancellationReason::Closed));
+    #[test_case(TurnCancellationReason::Closed, TurnCancellationReason::User; "closed_then_user")]
+    #[test_case(TurnCancellationReason::User, TurnCancellationReason::Closed; "user_then_closed")]
+    fn reasoned_token_first_reason_wins(
+        first: TurnCancellationReason,
+        second: TurnCancellationReason,
+    ) {
+        let (first_trigger, token) = ReasonedCancelToken::new();
+        let second_trigger = first_trigger.clone();
+        first_trigger.cancel(first);
+        second_trigger.cancel(second);
+        assert_eq!(token.reason(), Some(first));
+        assert_eq!(smol::block_on(token.cancelled()), first);
     }
 
     #[test]
@@ -891,9 +862,7 @@ mod tests {
     fn reasoned_token_race_returns_reason_when_cancelled() {
         smol::block_on(async {
             let (trigger, token) = ReasonedCancelToken::new();
-            let (user_trigger, _) = ReasonedCancelToken::new();
             trigger.cancel(TurnCancellationReason::Shutdown);
-            user_trigger.cancel(TurnCancellationReason::User);
             let result = token.race(std::future::pending::<()>()).await;
             assert_eq!(result.unwrap_err(), TurnCancellationReason::Shutdown);
         });

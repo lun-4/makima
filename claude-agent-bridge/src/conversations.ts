@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk"
+import { logged, withTimeout } from "./async.ts"
 import { catchUp, continuation, StepTranslator } from "./convert.ts"
 import type { ClaudeBlock, Continuation } from "./convert.ts"
 import { effort, launchKey, sessionOptions } from "./options.ts"
 import type { Environment } from "./options.ts"
-import { BridgeError, configError, conflict, failure } from "./protocol.ts"
+import { configError, conflict, failure } from "./protocol.ts"
 import type { EndReason, Event, Message, StepRequest, StepResult } from "./protocol.ts"
 import { forkPoint, freshRecord, hasReply, replyHash } from "./records.ts"
 import type { Boundary, Record, Records } from "./records.ts"
@@ -19,7 +20,6 @@ export interface Limits {
   // How long a cancelled or rewound conversation waits for a successor.
   readonly graceMs: number
   readonly readyMs: number
-  readonly maxProcesses: number
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -27,7 +27,6 @@ export const DEFAULT_LIMITS: Limits = {
   orphanMs: 60 * 60_000,
   graceMs: 10 * 60_000,
   readyMs: 30_000,
-  maxProcesses: 8,
 }
 
 const MAX_OPERATIONS = 10_000
@@ -72,14 +71,6 @@ export function isLoggedIn(probe: Probe): boolean {
 
 function launchHash(request: StepRequest): string {
   return createHash("sha256").update(launchKey(request)).digest("hex")
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms)
-  })
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 // The messages after {record.seen} that Claude has not seen. After an
@@ -286,7 +277,7 @@ export class Conversations {
       this.noteSession(conversation, translator)
       record.interrupted = { tools: [] }
       if (opened.session.running) {
-        await opened.session.interrupt().catch(() => {})
+        await opened.session.interrupt().catch(logged("interrupt claude"))
         opened.pending.clear()
       }
       throw error
@@ -299,7 +290,7 @@ export class Conversations {
         record.interrupted = { tools: record.waiting ?? [] }
         record.waiting = undefined
         if (opened.session.running) {
-          await opened.session.interrupt().catch(() => {})
+          await opened.session.interrupt().catch(logged("interrupt claude"))
           opened.pending.clear()
         }
         await this.save(conversation)
@@ -340,7 +331,6 @@ export class Conversations {
     if (current && (current.session.ended || current.launch !== launch)) await this.stopLive(conversation)
     let live = conversation.live
     if (!live) {
-      await this.makeRoom()
       const pending = new PendingTools()
       const options = sessionOptions(this.environment, request, conversation.record, pending, conversation.persist)
       live = { session: this.start(options), pending, launch, model: request.model.id, effort: effort(request) }
@@ -371,17 +361,6 @@ export class Conversations {
       live.effort = wanted
     }
     return live
-  }
-
-  // Stops the least recently used process that has nothing running.
-  private async makeRoom(): Promise<void> {
-    const running = [...this.active.values()].filter((conversation) => conversation.live)
-    if (running.length < this.limits.maxProcesses) return
-    const idle = running
-      .filter((conversation) => !conversation.step && !conversation.record.waiting)
-      .sort((a, b) => a.lastUsed - b.lastUsed)[0]
-    if (!idle) throw new BridgeError({ message: `all ${this.limits.maxProcesses} Claude Code processes are busy`, retry: "none" }, 503)
-    await this.stopLive(idle)
   }
 
   // Interrupts a running turn, including one waiting for tool results.

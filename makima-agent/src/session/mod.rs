@@ -1,27 +1,32 @@
+use makima_providers::PreparedProvider;
 use std::{path::Path, sync::Arc};
 
-use makima_storage::{
-    id::MakimaId,
-    session_lock,
-    sessions::{SessionRecord, StoredThinking, normalize_title},
-};
+use makima_domain::id::MakimaId;
+use makima_domain::title::normalize_title;
+use makima_domain::{ModelId, StoredThinking};
+use makima_storage::{session_lock, sessions::SessionRecord};
 
-use crate::actor::PreparedModel;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session_writer::{SessionWriter, StoredSession};
+use crate::session::writer::{SessionWriter, StoredSession};
 use crate::{AgentRef, EffectiveAgentConfig, ManagerError};
 
 mod answers;
+pub mod checkpoint;
+pub mod coordinator;
+pub mod defaults;
 mod events;
 mod open;
+pub mod options;
+pub mod recovery;
+pub mod writer;
 
-pub use crate::session_recovery::{OpenSessionError, SessionSource};
 pub use answers::{AnswerError, AnswerKey, AnswerRouter, PendingAnswer};
 pub use events::{SessionEvent, SessionEventPump, SessionSubscription};
 pub use open::{
     Durability, FrontendObserver, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
     SessionHandle, SessionPersistence, SessionReuse, open, prepare,
 };
+pub use recovery::{OpenSessionError, SessionSource};
 
 /// A fresh session and optional runtime configuration carried over on reset.
 pub struct ResetSeed {
@@ -30,9 +35,9 @@ pub struct ResetSeed {
 }
 
 impl ResetSeed {
-    pub fn new(model_spec: &str, cwd: &Path) -> Self {
+    pub fn new(model: ModelId, cwd: &Path) -> Self {
         Self {
-            session: StoredSession::new(model_spec, &cwd.to_string_lossy()),
+            session: StoredSession::new(model, &cwd.to_string_lossy()),
             config: None,
         }
     }
@@ -44,7 +49,7 @@ impl ResetSeed {
         let config = root
             .effective_config()?
             .ok_or_else(|| ManagerError::NonLiveAgent(root.id()))?;
-        let mut seed = Self::new(&config.model.spec(), config.context.cwd());
+        let mut seed = Self::new(config.model.id.clone(), config.context.cwd());
         seed.config = Some((config, permissions.snapshot()));
         Ok(seed)
     }
@@ -54,7 +59,7 @@ impl ResetSeed {
     /// starts with thinking off, and one without fast support with fast off.
     pub fn with_defaults(
         mut self,
-        model: Option<PreparedModel>,
+        model: Option<PreparedProvider>,
         thinking: Option<StoredThinking>,
     ) -> Self {
         if let Some((config, _)) = &mut self.config {
@@ -113,7 +118,7 @@ mod tests {
     const SPEC: &str = "anthropic/claude-opus-5";
 
     fn model(fast: FastSupport) -> Model {
-        let mut model = Model::from_spec(SPEC).unwrap();
+        let mut model = Model::from_id(ModelId::parse(SPEC).unwrap());
         model.fast_support = Some(fast);
         model
     }
@@ -126,7 +131,7 @@ mod tests {
             workflow: false,
             thinking: Default::default(),
         };
-        let mut seed = ResetSeed::new(SPEC, Path::new("."));
+        let mut seed = ResetSeed::new(ModelId::parse(SPEC).unwrap(), Path::new("."));
         seed.config = Some((
             Arc::new(EffectiveAgentConfig::new(settings, AgentMode::Build)),
             PermissionSnapshot::default(),
@@ -140,7 +145,7 @@ mod tests {
         target: FastSupport,
         expected: bool,
     ) {
-        let prepared = PreparedModel {
+        let prepared = PreparedProvider {
             model: model(target),
             provider: unconfigured(),
         };

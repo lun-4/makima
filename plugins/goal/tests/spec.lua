@@ -1,3 +1,4 @@
+local reducer = require("goal_reducer")
 local command, tool
 local register_command, register_tool = makima.api.register_command, makima.api.register_tool
 makima.api.register_command = function(spec)

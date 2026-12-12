@@ -1,3 +1,14 @@
+/// `writeln!` into a `String`, which cannot fail.
+macro_rules! doc_line {
+    ($out:expr) => {
+        $out.push('\n')
+    };
+    ($out:expr, $($arg:tt)*) => {{
+        $out.push_str(&format!($($arg)*));
+        $out.push('\n');
+    }};
+}
+
 mod gen_commands;
 mod gen_config;
 mod gen_folder_trust;
@@ -14,6 +25,9 @@ use std::process::ExitCode;
 use std::thread;
 
 use color_eyre::eyre::{Context, Result, eyre};
+use makima_lua::Bundle;
+
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const CONTENT_DIR: &str = "site/docs/content";
 
@@ -116,9 +130,9 @@ where
 }
 
 fn main() -> ExitCode {
-    let _ = color_eyre::install();
     let check = std::env::args().any(|argument| argument == "--check");
-    match run_generation(check, &PAGES, check_file, write_file) {
+    match color_eyre::install().and_then(|()| run_generation(check, &PAGES, check_file, write_file))
+    {
         Ok(status) => status,
         Err(error) => {
             eprintln!("{error:?}");
@@ -135,7 +149,7 @@ mod tests {
 
     use color_eyre::eyre::{Result, eyre};
 
-    use super::{Page, run_generation};
+    use super::{PAGES, Page, check_file, run_generation, write_file};
 
     const GENERATION_ERROR: &str = "generation failed";
 
@@ -178,6 +192,16 @@ mod tests {
                 self.writes.load(Ordering::Relaxed),
             )
         }
+    }
+
+    #[test]
+    fn committed_docs_match_sources() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let check = |path: &Path, content: &str| check_file(&workspace.join(path), content);
+        assert_eq!(
+            run_generation(true, &PAGES, check, write_file).expect("generated docs check"),
+            ExitCode::SUCCESS
+        );
     }
 
     #[test]

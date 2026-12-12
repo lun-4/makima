@@ -7,6 +7,7 @@ local clock = require("providers.clock")
 local eventstream = require("providers.bedrock_eventstream")
 local http = require("providers.http")
 local sigv4 = require("providers.sigv4")
+local util = require("providers.util")
 
 local M = {}
 
@@ -27,16 +28,8 @@ local MILLIS = 1000
 local SECONDS_PER_DAY = 86400
 local STATUS_DETAIL = "via Bedrock"
 
-local function env(name)
-  return makima.uv.os_getenv(name)
-end
-
-local function trim(text)
-  return text:match("^%s*(.-)%s*$")
-end
-
 function M.enabled()
-  return env("CLAUDE_CODE_USE_BEDROCK") == ENABLED
+  return util.env("CLAUDE_CODE_USE_BEDROCK") == ENABLED
 end
 
 -- The keys of {profile} in an `~/.aws/credentials` file, or nil.
@@ -44,13 +37,13 @@ function M.parse_credentials_file(content, profile)
   local section = "[" .. profile .. "]"
   local inside, found = false, {}
   for line in content:gmatch("[^\n]+") do
-    line = trim(line)
+    line = util.trim(line)
     if line:sub(1, 1) == "[" then
       inside = line == section
     elseif inside then
       local key, value = line:match("^([^=]*)=(.*)$")
       if key then
-        found[trim(key)] = trim(value)
+        found[util.trim(key)] = util.trim(value)
       end
     end
   end
@@ -85,8 +78,8 @@ end
 
 -- The token file rotates, so it is read on every fetch.
 local function container_credentials(ctx, url)
-  local token = env("AWS_CONTAINER_AUTHORIZATION_TOKEN")
-  local token_file = env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+  local token = util.env("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+  local token_file = util.env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
   if token_file then
     local content, err = makima.fs.read(token_file)
     if not content then
@@ -96,7 +89,7 @@ local function container_credentials(ctx, url)
   end
   local response, err = ctx.send({
     url = url,
-    headers = token and { Authorization = trim(token) } or {},
+    headers = token and { Authorization = util.trim(token) } or {},
     connect_timeout = CONTAINER_TIMEOUT_SECS,
     low_speed_timeout = CONTAINER_TIMEOUT_SECS,
     idle_timeout = CONTAINER_TIMEOUT_SECS,
@@ -122,24 +115,24 @@ end
 -- instead of calling it. Returns `{ region, method, bearer?, access_key?,
 -- secret_key?, session_token?, expires_at? }` or nil plus an error.
 function M.resolve(ctx, offline)
-  local region = env("AWS_REGION")
+  local region = util.env("AWS_REGION")
   if not region then
     return nil, http.config_error(M.MISSING_REGION)
   end
   local credentials, err
-  local bearer = env("AWS_BEARER_TOKEN_BEDROCK")
-  local access_key, secret_key = env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")
-  local container = env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+  local bearer = util.env("AWS_BEARER_TOKEN_BEDROCK")
+  local access_key, secret_key = util.env("AWS_ACCESS_KEY_ID"), util.env("AWS_SECRET_ACCESS_KEY")
+  local container = util.env("AWS_CONTAINER_CREDENTIALS_FULL_URI")
   if bearer then
     credentials = { method = "bearer", bearer = bearer }
-  elseif env("CLAUDE_CODE_SKIP_BEDROCK_AUTH") == ENABLED then
+  elseif util.env("CLAUDE_CODE_SKIP_BEDROCK_AUTH") == ENABLED then
     credentials = { method = "gateway" }
   elseif access_key and secret_key then
     credentials = {
       method = "env",
       access_key = access_key,
       secret_key = secret_key,
-      session_token = env("AWS_SESSION_TOKEN"),
+      session_token = util.env("AWS_SESSION_TOKEN"),
     }
   elseif container and offline then
     credentials = { method = "container" }
@@ -150,9 +143,9 @@ function M.resolve(ctx, offline)
     end
     credentials.method = "container"
   else
-    local home = env("HOME")
+    local home = util.env("HOME")
     local content = home and makima.fs.read(home .. CREDENTIALS_FILE)
-    credentials = content and M.parse_credentials_file(content, env("AWS_PROFILE") or DEFAULT_PROFILE)
+    credentials = content and M.parse_credentials_file(content, util.env("AWS_PROFILE") or DEFAULT_PROFILE)
     if not credentials then
       return nil, http.config_error(M.NO_CREDENTIALS)
     end
@@ -183,7 +176,7 @@ end
 -- id sent, and `ANTHROPIC_BEDROCK_BASE_URL` the regional endpoint. Fast mode
 -- exists only on the direct API, so `speed` is never sent.
 function M.build_request(request, region)
-  local model_id, long_context = anthropic.strip_long_context(env("ANTHROPIC_MODEL") or request.model.id)
+  local model_id, long_context = anthropic.strip_long_context(util.env("ANTHROPIC_MODEL") or request.model.id)
   local body = anthropic.build_body(request)
   body.anthropic_version = API_VERSION
   local betas = {}
@@ -196,7 +189,8 @@ function M.build_request(request, region)
   if #betas > 0 then
     body.anthropic_beta = betas
   end
-  local base = env("ANTHROPIC_BEDROCK_BASE_URL") or string.format("https://bedrock-runtime.%s.amazonaws.com", region)
+  local base = util.env("ANTHROPIC_BEDROCK_BASE_URL")
+    or string.format("https://bedrock-runtime.%s.amazonaws.com", region)
   return base .. "/model/" .. http.urlencode(model_id) .. "/invoke-with-response-stream", body
 end
 

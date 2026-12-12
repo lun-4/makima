@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use event_listener::Event;
 
-use crate::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 const PENDING: u8 = 0;
 const CANCELLED: u8 = 1;

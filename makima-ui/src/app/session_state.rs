@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use makima_agent::ModeId;
-use makima_agent::actor::EffectiveAgentConfig;
 #[cfg(test)]
-use makima_agent::actor::{AgentContextSnapshot, PreparedModel};
+use makima_agent::actor::AgentContextSnapshot;
+use makima_agent::actor::EffectiveAgentConfig;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::plan_state;
 #[cfg(test)]
 use makima_agent::{AgentMode, ModeRegistry, RunSettings, SessionDefaults};
 #[cfg(test)]
-use makima_agent::{modes, session_defaults};
+use makima_agent::{modes, session::defaults as session_defaults};
 #[cfg(test)]
 use makima_providers::Model;
+#[cfg(test)]
+use makima_providers::PreparedProvider;
 #[cfg(test)]
 use makima_providers::provider::Provider;
 #[cfg(test)]
@@ -34,13 +36,13 @@ use super::mode::{Mode, PlanState};
 /// another's fast flag.
 pub(crate) enum ConfigSource {
     Actor(Arc<makima_agent::EffectiveAgentConfig>),
-    Chat(makima_providers::RequestOptions),
+    Chat(makima_providers::ModelSettings),
 }
 
 impl ConfigSource {
-    pub(crate) fn options(&self) -> makima_providers::RequestOptions {
+    pub(crate) fn options(&self) -> makima_providers::ModelSettings {
         match self {
-            Self::Actor(config) => makima_providers::RequestOptions {
+            Self::Actor(config) => makima_providers::ModelSettings {
                 thinking: config.thinking,
                 fast: config.fast,
             },
@@ -157,10 +159,10 @@ impl SessionState {
         };
         if let Some(config) = stored {
             let mut selected = config.clone();
-            selected.model = model.spec();
+            selected.model = model.id.clone();
             return EffectiveAgentConfig::from_stored(
                 &selected,
-                PreparedModel {
+                PreparedProvider {
                     provider,
                     model: model.clone(),
                 },
@@ -235,13 +237,13 @@ mod tests {
     use super::*;
     use crate::components::test_model;
     use makima_agent::ModeDef;
-    use makima_agent::session_options::FAST_PENDING_MODEL_OPTION_ID;
+    use makima_domain::id::AgentId;
+    use makima_domain::{Effort, StoredThinking};
     use makima_providers::ThinkingConfig;
     use makima_providers::model::FastSupport;
-    use makima_storage::id::AgentId;
     use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
     use makima_storage::session_state::{StateChange, StoredStateRecord};
-    use makima_storage::sessions::{Effort, Prefs, StoredThinking, write_prefs};
+    use makima_storage::sessions::{Prefs, write_prefs};
     use test_case::test_case;
 
     fn resumed(session: AppSession) -> SessionState {
@@ -249,7 +251,7 @@ mod tests {
     }
 
     fn make_plan_session(mode: Option<StoredMode>, plan_path: Option<String>) -> AppSession {
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         session.meta.mode = mode;
         if let Some(path) = plan_path {
             let root = AgentId::generate();
@@ -283,7 +285,7 @@ mod tests {
     #[test_case(FastSupport::Supported, true ; "supported_restores_fast")]
     #[test_case(FastSupport::Unsupported, false ; "unsupported_disables_fast")]
     fn resume_fast_support(support: FastSupport, expected_fast: bool) {
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         session.meta.fast = true;
         let mut model = test_model();
         model.fast_support = Some(support);
@@ -307,10 +309,11 @@ mod tests {
         let cwd = std::env::temp_dir().join("durable-cwd");
         StoredAgentConfig {
             cwd: cwd.to_string_lossy().into_owned(),
-            model: model.spec(),
+            model: model.id.clone(),
             thinking: Some(StoredThinking::Off),
             fast: false,
             workflow: false,
+            compaction: None,
             mode: ModeDef::default_for(makima_agent::ModeId::Build)
                 .stored_snapshot(&AgentMode::Build),
             options: Default::default(),
@@ -326,7 +329,7 @@ mod tests {
         let mut model = test_model();
         model.fast_support = Some(FastSupport::Supported);
         model.thinking_support = Some(makima_providers::ThinkingSupport::Yes);
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         let mut stored = stored_config(&model);
         stored.fast = enabled;
         stored.workflow = enabled;
@@ -384,7 +387,7 @@ mod tests {
     fn durable_mode_controls_fallback_warnings(invalid_plan: bool) {
         const MISSING_SLOT_WARNING: &str = "Could not restore the saved mode: Cannot restore plan file: Active Plan configuration has no plan slot entry. Resumed in read-only mode; waiting for user input.";
         let model = test_model();
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         let mut stored = stored_config(&model);
         if invalid_plan {
             stored.mode.id = ModeId::Plan.key().into();
@@ -422,7 +425,7 @@ mod tests {
     fn removed_legacy_mode_restores_without_tools() {
         let directory = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(directory.path().to_path_buf());
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         session.meta.mode = Some(StoredMode::Custom("removed_mode".into()));
         let (state, config) = restore(session, &storage);
         assert!(modes::is_read_only_fallback(&config.mode));
@@ -436,7 +439,7 @@ mod tests {
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let model = test_model();
         let path = directory.path().join("missing-written.md");
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         let mut stored = stored_config(&model);
         let mode = AgentMode::Plan(path.clone());
         stored.mode = ModeRegistry::builtin()
@@ -482,14 +485,12 @@ mod tests {
     #[test]
     fn model_projection_preserves_durable_fast_intent() {
         let model = test_model();
-        let mut session = AppSession::new("test-model", "/tmp");
+        let mut session = AppSession::new(test_model().id, "/tmp");
         let mut stored = stored_config(&model);
-        stored
-            .options
-            .insert(FAST_PENDING_MODEL_OPTION_ID.into(), model.spec());
+        stored.options.pending_fast_model = Some(model.id.clone());
         session.resolve_legacy_config(stored.clone()).unwrap();
         let state = resumed(session);
-        assert_eq!(state.projection.model(), model.spec());
+        assert_eq!(state.projection.model(), Some(&model.id));
         let view = state.projection.fold().unwrap();
         assert_eq!(
             view.scopes[&state.projection.root_agent_id()]
@@ -538,7 +539,7 @@ mod tests {
         .unwrap();
         let mut model = test_model();
         model.thinking_support = None;
-        let mut state = resumed(AppSession::new("test-model", "/tmp"));
+        let mut state = resumed(AppSession::new(test_model().id, "/tmp"));
         let config = state
             .starting_config(
                 makima_agent::tools::cli_tool_ctx(std::env::temp_dir()).provider,

@@ -1,5 +1,3 @@
-use std::io;
-use std::process::Command;
 use std::time::Duration;
 
 use isahc::config::Configurable;
@@ -8,7 +6,7 @@ use crate::paths::APP_NAME;
 use isahc::{AsyncReadResponseExt, ReadResponseExt, Request};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const RELEASES_URL: &str = "https://api.github.com/repos/lun-4/makima/releases/latest";
+pub const RELEASES_URL: &str = "https://api.github.com/repos/lun-4/makima/releases/latest";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,8 +45,8 @@ fn client() -> Result<isahc::HttpClient, VersionError> {
         .build()?)
 }
 
-fn request() -> Result<isahc::Request<()>, VersionError> {
-    Ok(Request::get(RELEASES_URL)
+fn request(url: &str) -> Result<isahc::Request<()>, VersionError> {
+    Ok(Request::get(url)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", APP_NAME)
         .body(())?)
@@ -63,41 +61,20 @@ fn parse_tag(bytes: &[u8]) -> Result<String, VersionError> {
     Ok(tag.strip_prefix('v').unwrap_or(tag).to_owned())
 }
 
-/// Fallback for TLS-inspecting proxies (e.g. Cloudflare WARP): system `curl`
-/// trusts the OS certificate store, which our statically linked OpenSSL
-/// cannot read. Callers keep their original error when this also fails,
-/// since the TLS error is the useful one to show.
-pub fn curl_fetch(url: &str) -> io::Result<Vec<u8>> {
-    let max_time = CONNECT_TIMEOUT + REQUEST_TIMEOUT;
-    let out = Command::new("curl")
-        .args(["-fsSL", "-A", APP_NAME, "--max-time"])
-        .arg(max_time.as_secs().to_string())
-        .arg(url)
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(format!(
-            "curl failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(out.stdout)
-}
-
 pub fn fetch_latest() -> Result<String, VersionError> {
-    let bytes = fetch_bytes().or_else(|e| curl_fetch(RELEASES_URL).map_err(|_| e))?;
-    parse_tag(&bytes)
+    parse_tag(&fetch_bytes()?)
 }
 
 fn fetch_bytes() -> Result<Vec<u8>, VersionError> {
-    let mut resp = client()?.send(request()?)?;
+    let mut resp = client()?.send(request(RELEASES_URL)?)?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }
     Ok(resp.bytes()?)
 }
 
-pub async fn fetch_latest_async() -> Result<String, VersionError> {
-    let mut resp = client()?.send_async(request()?).await?;
+pub async fn fetch_latest_async(url: &str) -> Result<String, VersionError> {
+    let mut resp = client()?.send_async(request(url)?).await?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }

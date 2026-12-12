@@ -11,7 +11,8 @@ use grep_searcher::{Sink, SinkContext, SinkFinish, SinkMatch};
 use ignore::WalkState;
 use tracing::debug;
 
-use super::{mtime, resolve_search_path, truncate_line, walk_builder};
+use super::truncate_line;
+use crate::paths::{mtime, resolve_search_path, walk_builder};
 
 pub(super) const INVALID_REGEX: &str = "invalid regex pattern";
 const MULTILINE_HEAP_LIMIT: usize = 64 * 1024 * 1024;
@@ -45,10 +46,14 @@ impl GrepParams {
     }
 }
 
-/// Core grep logic. Blocking — caller must run on a thread pool.
+/// Core grep logic. Blocking — caller must run on a thread pool. A relative
+/// `params.path` resolves against {cwd}.
 /// Returns `(base_path, entries)` where entries have paths relative to base.
-pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), String> {
-    let search_path = resolve_search_path(params.path.as_deref())?;
+pub fn grep_search(
+    params: GrepParams,
+    cwd: &Path,
+) -> Result<(PathBuf, Vec<GrepFileEntry>), String> {
+    let search_path = resolve_search_path(params.path.as_deref(), cwd)?;
     let is_multiline = needs_multiline(&params.pattern);
     debug!(
         pattern = %params.pattern,
@@ -228,11 +233,16 @@ impl Sink for GrepSink<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use test_case::test_case;
 
     use super::*;
 
-    const TEST_LINE: &[u8] = "match é tail\r\n".as_bytes();
+    const SAMPLE_FILE: &str = "sample.txt";
+    const SAMPLE_TEXT: &str = "match é tail\r\nlatch é tail\r\n";
+    const MATCH_PATTERN: &str = "^match";
+    const TRUNCATED: &str = "[line truncated, +13 bytes]";
 
     #[test_case("foo",       false ; "simple_pattern")]
     #[test_case("foo\\nbar", true  ; "literal_newline")]
@@ -242,22 +252,23 @@ mod tests {
         assert_eq!(needs_multiline(pattern), expected);
     }
 
-    #[test_case(0, "match é tail" ; "zero_is_unlimited")]
-    #[test_case(10, "[line truncated, +13 bytes]" ; "bounded_cuts_with_marker")]
-    fn sink_line_byte_limit(max_line_bytes: usize, expected: &str) {
-        let mut groups = Vec::new();
-        let mut sink = GrepSink {
-            groups: &mut groups,
-            current_group: Vec::new(),
+    #[test_case(0, ["match é tail", "latch é tail"] ; "zero_is_unlimited")]
+    #[test_case(10, [TRUNCATED, TRUNCATED] ; "bounded_cuts_with_marker")]
+    fn match_and_context_lines_respect_byte_limit(max_line_bytes: usize, expected: [&str; 2]) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(SAMPLE_FILE), SAMPLE_TEXT).unwrap();
+        let params = GrepParams {
+            context_after: 1,
             max_line_bytes,
-            has_context: true,
+            ..GrepParams::new(MATCH_PATTERN.into())
         };
-        sink.push_line(TEST_LINE, 2, true);
-        sink.push_line(TEST_LINE, 3, false);
-        sink.flush();
-
-        let lines = &groups[0].lines;
-        assert_eq!(lines[0].text, expected);
-        assert_eq!(lines[1].text, expected);
+        let (_, entries) = grep_search(params, dir.path()).unwrap();
+        let texts: Vec<&str> = entries
+            .iter()
+            .flat_map(|entry| &entry.groups)
+            .flat_map(|group| &group.lines)
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(texts, expected);
     }
 }

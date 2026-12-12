@@ -63,11 +63,6 @@ fn fetch_script() -> Result<String, UpdateError> {
             url: INSTALL_SCRIPT_URL,
             source,
         })
-        .or_else(|e| {
-            version::curl_fetch(INSTALL_SCRIPT_URL)
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .map_err(|_| e)
-        })
 }
 
 fn backup_binary(exe_path: &Path, storage: &StateDir) -> Result<PathBuf, UpdateError> {

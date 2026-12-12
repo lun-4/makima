@@ -1,6 +1,17 @@
+use makima_providers::ModelId;
 use thiserror::Error;
 
 use crate::{ActorError, AgentId, TurnId};
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("tool attachments require a live TUI root")]
+pub(crate) struct ToolRootUnavailable;
+
+impl From<ToolRootUnavailable> for String {
+    fn from(error: ToolRootUnavailable) -> Self {
+        error.to_string()
+    }
+}
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum WakeError {
@@ -25,7 +36,7 @@ pub enum ReactivationError {
     #[error("provider_unavailable: {provider}: {reason}")]
     ProviderUnavailable { provider: String, reason: String },
     #[error("model_unavailable: {model}: {reason}")]
-    ModelUnavailable { model: String, reason: String },
+    ModelUnavailable { model: ModelId, reason: String },
     #[error("tool_unavailable: {tool}")]
     ToolUnavailable { tool: String },
     #[error("mcp_unavailable: {server}")]
@@ -66,6 +77,8 @@ pub enum ManagerError {
     ActiveAgentLimit { max: usize },
     #[error("retention_limit: agent graph has the configured maximum of {max} retained identities")]
     RetentionLimit { max: usize },
+    #[error("temporary_limit: agent graph has the configured maximum of {max} temporary agents")]
+    TemporaryLimit { max: usize },
     #[error("retired: agent {0} is retired")]
     Retired(AgentId),
     #[error("agent {0} has a newer incarnation")]

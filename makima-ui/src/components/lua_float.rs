@@ -1284,158 +1284,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_rect_percent() {
-        let area = Rect::new(0, 0, 200, 100);
+    #[test_case(Rect::new(0, 0, 200, 100), Dimension::Percent(50), Dimension::Percent(40), None, None, Anchor::NW => Rect::new(50, 30, 100, 40) ; "percent_centered")]
+    #[test_case(Rect::new(0, 0, 80, 40), Dimension::Abs(20), Dimension::Abs(10), Some(5), Some(10), Anchor::NW => Rect::new(10, 5, 20, 10) ; "absolute_positioned")]
+    #[test_case(Rect::new(0, 0, 100, 50), Dimension::Abs(20), Dimension::Abs(10), Some(0), Some(0), Anchor::SE => Rect::new(80, 40, 20, 10) ; "anchor_se")]
+    #[test_case(Rect::new(0, 0, 100, 50), Dimension::Abs(20), Dimension::Abs(10), Some(5), Some(0), Anchor::NE => Rect::new(80, 5, 20, 10) ; "anchor_ne")]
+    #[test_case(Rect::new(0, 0, 100, 50), Dimension::Abs(20), Dimension::Abs(10), Some(0), Some(5), Anchor::SW => Rect::new(5, 40, 20, 10) ; "anchor_sw")]
+    #[test_case(Rect::new(0, 0, 100, 50), Dimension::Abs(20), Dimension::Abs(10), Some(-5), Some(-10), Anchor::SE => Rect::new(70, 35, 20, 10) ; "negative_offset")]
+    #[test_case(Rect::new(0, 0, 100, 50), Dimension::Abs(20), Dimension::Abs(10), None, Some(10), Anchor::NW => Rect::new(10, 0, 20, 10) ; "col_only_defaults_row_zero")]
+    #[test_case(Rect::new(0, 0, 30, 20), Dimension::Abs(50), Dimension::Abs(50), None, None, Anchor::NW => Rect::new(0, 0, 30, 20) ; "clamps_to_area")]
+    #[test_case(Rect::new(10, 5, 80, 40), Dimension::Abs(20), Dimension::Abs(10), None, None, Anchor::NW => Rect::new(40, 20, 20, 10) ; "nonzero_area_origin")]
+    #[test_case(Rect::new(0, 0, 0, 0), Dimension::Abs(20), Dimension::Abs(10), None, None, Anchor::NW => Rect::new(0, 0, 0, 0) ; "zero_size_area")]
+    fn resolve_rect_places_float(
+        area: Rect,
+        width: Dimension,
+        height: Dimension,
+        row: Option<i16>,
+        col: Option<i16>,
+        anchor: Anchor,
+    ) -> Rect {
         let config = FloatConfig {
-            width: Dimension::Percent(50),
-            height: Dimension::Percent(40),
+            width,
+            height,
+            row,
+            col,
+            anchor,
             ..FloatConfig::default()
         };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.width, 100);
-        assert_eq!(r.height, 40);
-        assert_eq!(r.x, 50);
-        assert_eq!(r.y, 30);
-    }
-
-    #[test]
-    fn resolve_rect_absolute_positioned() {
-        let area = Rect::new(0, 0, 80, 40);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(5),
-            col: Some(10),
-            anchor: Anchor::NW,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 10);
-        assert_eq!(r.y, 5);
-        assert_eq!(r.width, 20);
-        assert_eq!(r.height, 10);
-    }
-
-    #[test]
-    fn resolve_rect_anchor_se() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(0),
-            col: Some(0),
-            anchor: Anchor::SE,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 80);
-        assert_eq!(r.y, 40);
-    }
-
-    #[test]
-    fn resolve_rect_clamps_to_area() {
-        let area = Rect::new(0, 0, 30, 20);
-        let config = FloatConfig {
-            width: Dimension::Abs(50),
-            height: Dimension::Abs(50),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.width, 30);
-        assert_eq!(r.height, 20);
-    }
-
-    #[test]
-    fn resolve_rect_anchor_ne() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(5),
-            col: Some(0),
-            anchor: Anchor::NE,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 80);
-        assert_eq!(r.y, 5);
-    }
-
-    #[test]
-    fn resolve_rect_anchor_sw() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(0),
-            col: Some(5),
-            anchor: Anchor::SW,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 5);
-        assert_eq!(r.y, 40);
-    }
-
-    #[test]
-    fn resolve_rect_negative_offset() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: Some(-5),
-            col: Some(-10),
-            anchor: Anchor::SE,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 70);
-        assert_eq!(r.y, 35);
-    }
-
-    #[test]
-    fn resolve_rect_nonzero_area_origin() {
-        let area = Rect::new(10, 5, 80, 40);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 40);
-        assert_eq!(r.y, 20);
-        assert!(r.x >= area.x && r.x + r.width <= area.x + area.width);
-        assert!(r.y >= area.y && r.y + r.height <= area.y + area.height);
-    }
-
-    #[test]
-    fn resolve_rect_zero_size_area() {
-        let area = Rect::new(0, 0, 0, 0);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.width, 0);
-        assert_eq!(r.height, 0);
-    }
-
-    #[test]
-    fn resolve_rect_col_only_defaults_row_zero() {
-        let area = Rect::new(0, 0, 100, 50);
-        let config = FloatConfig {
-            width: Dimension::Abs(20),
-            height: Dimension::Abs(10),
-            row: None,
-            col: Some(10),
-            anchor: Anchor::NW,
-            ..FloatConfig::default()
-        };
-        let r = resolve_rect(&config, area, NO_STACK_OFFSET);
-        assert_eq!(r.x, 10);
-        assert_eq!(r.y, 0, "only col is set, so row falls back to 0");
+        resolve_rect(&config, area, NO_STACK_OFFSET)
     }
 
     const STACK_AREA: Rect = Rect::new(0, 0, 100, 50);
@@ -1731,42 +1606,13 @@ mod tests {
         assert_eq!(mgr.windows[0].cursor, 0, "{}", EXPECT_CURSOR);
     }
 
-    #[test]
-    fn union_rect_identity_with_zero() {
-        let a = Rect::new(10, 20, 30, 40);
-        let zero = Rect::new(0, 0, 0, 0);
-        assert_eq!(union_rect(zero, a), a);
-        assert_eq!(union_rect(a, zero), a);
-    }
-
-    #[test]
-    fn union_rect_overlapping() {
-        let a = Rect::new(10, 10, 20, 20);
-        let b = Rect::new(20, 20, 20, 20);
-        let r = union_rect(a, b);
-        assert_eq!(r.x, 10);
-        assert_eq!(r.y, 10);
-        assert_eq!(r.width, 30);
-        assert_eq!(r.height, 30);
-    }
-
-    #[test]
-    fn union_rect_disjoint() {
-        let a = Rect::new(0, 0, 5, 5);
-        let b = Rect::new(50, 50, 10, 10);
-        let r = union_rect(a, b);
-        assert_eq!(r.x, 0);
-        assert_eq!(r.y, 0);
-        assert_eq!(r.width, 60);
-        assert_eq!(r.height, 60);
-    }
-
-    #[test]
-    fn union_rect_contained() {
-        let outer = Rect::new(0, 0, 100, 100);
-        let inner = Rect::new(10, 10, 20, 20);
-        let r = union_rect(outer, inner);
-        assert_eq!(r, outer);
+    #[test_case(Rect::new(0, 0, 0, 0), Rect::new(10, 20, 30, 40) => Rect::new(10, 20, 30, 40) ; "zero_left_is_identity")]
+    #[test_case(Rect::new(10, 20, 30, 40), Rect::new(0, 0, 0, 0) => Rect::new(10, 20, 30, 40) ; "zero_right_is_identity")]
+    #[test_case(Rect::new(10, 10, 20, 20), Rect::new(20, 20, 20, 20) => Rect::new(10, 10, 30, 30) ; "overlapping")]
+    #[test_case(Rect::new(0, 0, 5, 5), Rect::new(50, 50, 10, 10) => Rect::new(0, 0, 60, 60) ; "disjoint")]
+    #[test_case(Rect::new(0, 0, 100, 100), Rect::new(10, 10, 20, 20) => Rect::new(0, 0, 100, 100) ; "contained")]
+    fn union_rect_bounds_both(a: Rect, b: Rect) -> Rect {
+        union_rect(a, b)
     }
 
     #[test]

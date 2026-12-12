@@ -20,7 +20,6 @@ local function selector(events, target)
     flash = makima.ui.flash,
     register_command = makima.api.register_command,
     keymap = makima.keymap.set,
-    info = makima.model.info,
     levels = makima.model.thinking_levels,
     default = makima.session.set_default_thinking,
     confirm = makima.session.confirm_default_thinking,
@@ -32,9 +31,6 @@ local function selector(events, target)
     command = spec.handler
   end
   makima.keymap.set = function() end
-  makima.model.info = function()
-    return { supports_thinking = true }
-  end
   makima.model.thinking_levels = function()
     return { "off", "low", "high" }
   end
@@ -43,14 +39,14 @@ local function selector(events, target)
   end
   makima.session.set_default_thinking = function()
     replayed = true
-    return { mode = "replayed" }
+    return { thinking = "replayed" }
   end
-  makima.session.confirm_default_thinking = function(level)
+  makima.session.confirm_default_thinking = function(settings)
     if target.save_err then
       return nil, target.save_err
     end
-    saved = level
-    return { mode = level }
+    saved = settings.thinking
+    return { thinking = saved }
   end
   makima.agent.root = function()
     return {
@@ -86,7 +82,7 @@ local function selector(events, target)
       return target.child and CHILD_ID or ROOT_ID
     end,
     config = function()
-      return { model = { spec = "fixture", thinking = "low" } }
+      return { model = { provider = "fixture", id = "model", thinking = "low", thinking_support = "yes" } }
     end,
     set_model = function(_, _, patch)
       committed = patch.thinking
@@ -103,7 +99,7 @@ local function selector(events, target)
   end)
   makima.ui.buf, makima.ui.open_win, makima.ui.flash = originals.buf, originals.open_win, originals.flash
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
-  makima.model.info, makima.model.thinking_levels = originals.info, originals.levels
+  makima.model.thinking_levels = originals.levels
   makima.session.set_default_thinking = originals.default
   makima.session.confirm_default_thinking = originals.confirm
   makima.session.saves_defaults = originals.saves
@@ -137,10 +133,11 @@ case("a_save_that_landed_but_could_not_be_verified_does_not_promise_a_retry", fu
 end)
 
 case("a_child_level_is_applied_but_never_saved", function()
-  local committed, saved, _, flashed = selector(CLICK_HIGH, { child = true })
+  local committed, saved, _, flashed, _, log = selector(CLICK_HIGH, { child = true })
   eq(committed, "high")
   eq(saved, nil)
   eq(flashed, "Thinking: high")
+  eq(table.concat(log, "|"), "Thinking: high")
 end)
 
 case("a_failed_save_is_reported_not_claimed", function()
@@ -152,11 +149,6 @@ end)
 case("print_reports_only_the_applied_level", function()
   local _, saved, _, flashed, _, log = selector(CLICK_HIGH, { save_err = PRINT_SAVES_NOTHING })
   eq(saved, nil)
-  eq(table.concat(log, "|"), "Thinking: high")
-end)
-
-case("a_child_never_announces_a_save", function()
-  local _, _, _, _, _, log = selector(CLICK_HIGH, { child = true })
   eq(table.concat(log, "|"), "Thinking: high")
 end)
 

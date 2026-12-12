@@ -5,12 +5,12 @@ use std::path::{Component, Path};
 #[cfg(windows)]
 mod windows;
 
-pub(crate) struct Root {
-    #[cfg(unix)]
-    inner: unix::Root,
-    #[cfg(windows)]
-    inner: windows::Root,
-}
+#[cfg(unix)]
+use unix::Root as PlatformRoot;
+#[cfg(windows)]
+use windows::Root as PlatformRoot;
+
+pub(crate) struct Root(PlatformRoot);
 
 /// Removes an offload directory beneath a captured root handle without following descendant links.
 /// The root is trusted; the relative path must be nonempty and contain only normal components.
@@ -26,67 +26,22 @@ pub fn remove_offload_dir_from(root: &File, relative: &Path) -> io::Result<()> {
 
 impl Root {
     fn from_file(root: &File) -> io::Result<Self> {
-        #[cfg(unix)]
-        let inner = unix::Root::from_file(root)?;
-        #[cfg(windows)]
-        let inner = windows::Root::from_file(root)?;
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = root;
-            Ok(Self {})
-        }
-        #[cfg(any(unix, windows))]
-        {
-            Ok(Self { inner })
-        }
+        PlatformRoot::from_file(root).map(Self)
     }
 
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        #[cfg(unix)]
-        let inner = unix::Root::open(path)?;
-        #[cfg(windows)]
-        let inner = windows::Root::open(path)?;
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = path;
-            Ok(Self {})
-        }
-        #[cfg(any(unix, windows))]
-        {
-            Ok(Self { inner })
-        }
+        PlatformRoot::open(path).map(Self)
     }
 
     pub(crate) fn directory(&self, relative: &Path) -> io::Result<Self> {
         validate_relative(relative)?;
-        #[cfg(unix)]
-        let inner = self.inner.directory(relative)?;
-        #[cfg(windows)]
-        let inner = self.inner.directory(relative)?;
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = relative;
-            Ok(Self {})
-        }
-        #[cfg(any(unix, windows))]
-        {
-            Ok(Self { inner })
-        }
+        self.0.directory(relative).map(Self)
     }
 
     pub(crate) fn remove(&self, relative: &Path) -> io::Result<()> {
         validate_relative(relative)?;
-        #[cfg(unix)]
-        let result = self.inner.remove(relative);
-        #[cfg(windows)]
-        let result = self.inner.remove(relative);
-        #[cfg(not(any(unix, windows)))]
-        let result = Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "anchored offload cleanup is unavailable on this platform",
-        ));
-        match result {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        match self.0.remove(relative) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             result => result,
         }
     }

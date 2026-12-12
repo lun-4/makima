@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,9 +9,9 @@ use toml_edit::DocumentMut;
 
 use super::error::McpError;
 use crate::tools::is_builtin_tool;
+use makima_config::locations::{MCP_FILE, existing_global_file};
 use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 
-const MCP_CONFIG_FILE: &str = "mcp.toml";
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
 
@@ -368,7 +369,7 @@ fn merge_config(merged: &mut McpConfig, errors: &mut McpConfigErrors, path: &Pat
 pub fn load_config(cwd: &Path, project_config: ProjectConfig) -> (McpConfig, McpConfigErrors) {
     load_config_inner(
         cwd,
-        makima_storage::paths::find_config_path(MCP_CONFIG_FILE).as_deref(),
+        existing_global_file(MCP_FILE).as_deref(),
         project_config,
     )
 }
@@ -395,7 +396,16 @@ pub fn persist_enabled(
     server_name: &str,
     enabled: bool,
 ) -> Result<(), McpError> {
-    let content = fs::read_to_string(config_path).unwrap_or_default();
+    let content = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(McpError::Config(format!(
+                "cannot read {}: {error}",
+                config_path.display()
+            )));
+        }
+    };
     let mut doc: DocumentMut = content
         .parse()
         .map_err(|e| McpError::Config(format!("failed to parse {}: {e}", config_path.display())))?;
@@ -463,6 +473,15 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const UNSET_HEADER_VAR: &str = "MAKIMA_TEST_MCP_UNSET_84421";
+    const EMPTY_HEADER_VAR: &str = "MAKIMA_TEST_MCP_EMPTY_84421";
+    const OAUTH_URL: &str = "https://mcp.acme.example.com/mcp";
+    const OAUTH_CLIENT: &str = "acme-client";
+    const VALID_SERVER: &str = "valid";
+    const READ_ERROR: &str = "read_error";
+    const PARSE_ERROR: &str = "parse_error";
+    const LOADED: &str = "loaded";
+
     fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
         RawServerConfig {
             enabled: true,
@@ -497,36 +516,20 @@ mod tests {
         assert!(err.to_string().contains(expected_msg), "got: {err}");
     }
 
-    #[test]
-    fn header_with_unset_var_fails_the_server_with_the_var_name() {
-        let config: McpConfig = toml::from_str(
-            r#"
-[mcp.remote]
-url = "https://mcp.example.com/mcp"
-headers = { Authorization = "Bearer ${MAKIMA_TEST_MCP_UNSET_84421}" }
-"#,
-        )
+    #[test_case(UNSET_HEADER_VAR, None ; "unset")]
+    #[test_case(EMPTY_HEADER_VAR, Some("") ; "empty")]
+    fn header_with_missing_var_fails_the_server_with_its_name(var: &str, value: Option<&str>) {
+        if let Some(value) = value {
+            unsafe { std::env::set_var(var, value) };
+        }
+        let config: McpConfig = toml::from_str(&format!(
+            "[mcp.remote]\nurl = \"https://mcp.example.com/mcp\"\nheaders = {{ Authorization = \"Bearer ${{{var}}}\" }}\n"
+        ))
         .unwrap();
         let err = parse_server("remote".into(), config.mcp["remote"].clone()).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("MAKIMA_TEST_MCP_UNSET_84421"), "got: {msg}");
+        assert!(msg.contains(var), "got: {msg}");
         assert!(msg.contains("Authorization"), "got: {msg}");
-    }
-
-    #[test]
-    fn header_with_empty_var_fails_the_server_like_unset() {
-        unsafe { std::env::set_var("MAKIMA_TEST_MCP_EMPTY_84421", "") };
-        let config: McpConfig = toml::from_str(
-            r#"
-[mcp.remote]
-url = "https://mcp.example.com/mcp"
-headers = { Authorization = "Bearer ${MAKIMA_TEST_MCP_EMPTY_84421}" }
-"#,
-        )
-        .unwrap();
-        let err = parse_server("remote".into(), config.mcp["remote"].clone()).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("MAKIMA_TEST_MCP_EMPTY_84421"), "got: {msg}");
     }
 
     #[test]
@@ -636,44 +639,28 @@ headers = { Authorization = "Bearer tok123" }
         }
     }
 
-    #[test]
-    fn oauth_client_config_deserializes() {
-        let toml_str = r#"
-[mcp.acme]
-url = "https://mcp.acme.example.com/mcp"
-oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3118, callback_path = "/callback" }
-"#;
-        let config: McpConfig = toml::from_str(toml_str).unwrap();
-        let parsed = parse_server("acme".into(), config.mcp["acme"].clone()).unwrap();
-        match parsed.transport {
-            Transport::Http { url, oauth, .. } => {
-                assert_eq!(url, "https://mcp.acme.example.com/mcp");
-                let oauth = oauth.unwrap();
-                assert_eq!(oauth.client_id, "acme-client");
-                assert_eq!(oauth.client_secret.as_deref(), Some("s3cret"));
-                assert_eq!(oauth.callback_port, Some(3118));
-                assert_eq!(oauth.callback_path.as_deref(), Some("/callback"));
-            }
-            _ => panic!("expected Http"),
-        }
-    }
-
-    #[test]
-    fn oauth_client_secret_and_port_optional() {
-        let config: McpConfig = toml::from_str(
-            "[mcp.acme]\nurl = \"https://mcp.acme.example.com/mcp\"\noauth = { client_id = \"acme-client\" }\n",
-        )
+    #[test_case(r#", client_secret = "s3cret", callback_port = 3118, callback_path = "/callback""#, Some("s3cret"), Some(3118), Some("/callback") ; "all_fields")]
+    #[test_case("", None, None, None ; "secret_port_and_path_optional")]
+    fn oauth_client_config_parses(
+        extra_fields: &str,
+        secret: Option<&str>,
+        port: Option<u16>,
+        path: Option<&str>,
+    ) {
+        let config: McpConfig = toml::from_str(&format!(
+            "[mcp.acme]\nurl = \"{OAUTH_URL}\"\noauth = {{ client_id = \"{OAUTH_CLIENT}\"{extra_fields} }}\n"
+        ))
         .unwrap();
         let parsed = parse_server("acme".into(), config.mcp["acme"].clone()).unwrap();
-        match parsed.transport {
-            Transport::Http { oauth, .. } => {
-                let oauth = oauth.unwrap();
-                assert_eq!(oauth.client_secret, None);
-                assert_eq!(oauth.callback_port, None);
-                assert_eq!(oauth.callback_path, None);
-            }
-            _ => panic!("expected Http"),
-        }
+        let Transport::Http { url, oauth, .. } = parsed.transport else {
+            panic!("expected Http");
+        };
+        assert_eq!(url, OAUTH_URL);
+        let oauth = oauth.unwrap();
+        assert_eq!(oauth.client_id, OAUTH_CLIENT);
+        assert_eq!(oauth.client_secret.as_deref(), secret);
+        assert_eq!(oauth.callback_port, port);
+        assert_eq!(oauth.callback_path.as_deref(), path);
     }
 
     #[test]
@@ -692,7 +679,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
         let global_dir = dir.path().join("global");
         fs::create_dir_all(&global_dir).unwrap();
         fs::write(
-            global_dir.join("mcp.toml"),
+            global_dir.join(MCP_FILE),
             r#"[mcp.srv]
 command = ["global"]
 timeout = 5000
@@ -702,10 +689,10 @@ timeout = 5000
 
         let project_dir = dir.path().join("project");
         fs::create_dir_all(&project_dir).unwrap();
-        let project_makima_dir = project_dir.join(".makima");
+        let project_makima_dir = project_dir.join(makima_config::PROJECT_DIR);
         fs::create_dir_all(&project_makima_dir).unwrap();
         fs::write(
-            project_makima_dir.join("mcp.toml"),
+            project_makima_dir.join(MCP_FILE),
             r#"[mcp.srv]
 command = ["project"]
 "#,
@@ -714,7 +701,7 @@ command = ["project"]
 
         let (global_only, errors) = load_config_inner(
             &project_dir,
-            Some(&global_dir.join(MCP_CONFIG_FILE)),
+            Some(&global_dir.join(MCP_FILE)),
             ProjectConfig::discover(&project_dir),
         );
         assert!(errors.is_empty());
@@ -726,7 +713,7 @@ command = ["project"]
 
         let (merged, errors) = load_config_inner(
             &project_dir,
-            Some(&global_dir.join(MCP_CONFIG_FILE)),
+            Some(&global_dir.join(MCP_FILE)),
             ProjectConfig::for_project(&project_dir),
         );
         assert!(errors.is_empty());
@@ -816,40 +803,21 @@ enabled = true
         assert_eq!(merged.origins["srv"], project, "later config must win");
     }
 
-    #[test]
-    fn read_config_directory_path_returns_read_error() {
+    #[test_case(None => READ_ERROR ; "directory_path")]
+    #[test_case(Some("this is not valid toml {{") => PARSE_ERROR ; "invalid_toml")]
+    #[test_case(Some("[mcp.valid]\ncommand = [\"echo\", \"hello\"]\n") => LOADED ; "valid_toml")]
+    fn read_config_outcome(contents: Option<&str>) -> &'static str {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mcp.toml");
-        fs::create_dir(&path).unwrap();
-        assert!(matches!(
-            read_config(&path),
-            Err(McpConfigError::Read { .. })
-        ));
-    }
-
-    #[test]
-    fn read_config_invalid_toml_returns_parse_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mcp.toml");
-        fs::write(&path, "this is not valid toml {{").unwrap();
-        assert!(matches!(
-            read_config(&path),
-            Err(McpConfigError::Parse { .. })
-        ));
-    }
-
-    #[test]
-    fn read_config_valid_toml_returns_ok() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mcp.toml");
-        fs::write(
-            &path,
-            r#"[mcp.valid]
-command = ["echo", "hello"]
-"#,
-        )
-        .unwrap();
-        let cfg = read_config(&path).unwrap().unwrap();
-        assert!(cfg.mcp.contains_key("valid"));
+        let path = dir.path().join(MCP_FILE);
+        match contents {
+            Some(contents) => fs::write(&path, contents).unwrap(),
+            None => fs::create_dir(&path).unwrap(),
+        }
+        match read_config(&path) {
+            Err(McpConfigError::Read { .. }) => READ_ERROR,
+            Err(McpConfigError::Parse { .. }) => PARSE_ERROR,
+            Ok(Some(config)) if config.mcp.contains_key(VALID_SERVER) => LOADED,
+            Ok(_) => panic!("valid config did not load its server"),
+        }
     }
 }

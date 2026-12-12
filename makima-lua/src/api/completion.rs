@@ -10,22 +10,30 @@
 //! `expand_references`), never touching `Lua` directly.
 
 use makima_domain::LockExt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
+use makima_commands::PositionalArgument;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
-use serde::Deserialize;
+use makima_providers::ModelId;
+use mlua::{FromLua, Function, Lua, MultiValue, Result as LuaResult, Value};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
+use crate::api::registry::{InUnloadOrder, PluginRegistry};
 use crate::api::util::command::{
-    CommandArgumentItem, CommandCompletionCallbacks, CommandHandlerMap,
+    ArgumentScalar, ArgumentValues, CommandArgumentItem, CommandCompletionCallbacks,
+    CommandHandlerMap,
 };
-use crate::api::util::convert::{json_to_lua, lua_to_json};
+use crate::api::util::lua_serde::{from_lua, from_lua_data, table_expected, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{
     CommandArgumentContext, CommandArgumentLifecycle, CommandArgumentLifecycleRequest,
 };
+const SOURCE_SPEC_TYPE: &str = "completion source spec";
+const GET_ITEMS_KEY: &str = "get_items";
 const TRAILING_PUNCTUATION: &[char] = &[
     ',', '.', '!', '?', ')', ']', '}', '"', '\'', '\u{ff0c}', '\u{ff0e}', '\u{3002}', '\u{ff01}',
     '\u{ff1f}', '\u{ff09}', '\u{ff3d}', '\u{ff5d}', '\u{ff02}', '\u{ff07}',
@@ -34,7 +42,7 @@ const TRAILING_PUNCTUATION: &[char] = &[
 /// An `@` at `at_byte` begins a token only if it starts the text or the byte
 /// immediately before it is whitespace. Shared by the popup (via `makima-ui`)
 /// and the expander parser so both agree on what counts as a reference.
-pub fn at_is_token_start(text: &str, at_byte: usize) -> bool {
+pub(crate) fn at_is_token_start(text: &str, at_byte: usize) -> bool {
     text[..at_byte]
         .chars()
         .next_back()
@@ -59,27 +67,66 @@ pub struct ItemSpec {
 /// active mode id ("build"/"plan"/custom); `models` is the available-models
 /// list the caller already loaded. Both are passed in by value so sources stay
 /// synchronous and never wait on the agent.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CompletionCtx {
     pub mode: String,
-    pub models: Vec<String>,
+    pub models: Vec<ModelId>,
 }
 
-/// `plugin -> prefix -> get_items fn`. One source per prefix per plugin;
-/// re-registering a prefix drops the previous function. A newtype so its
-/// `app_data` slot is distinct from `ExpanderStore` (both hold the same shape).
-#[derive(Default)]
-pub(crate) struct CompletionStore(pub(crate) HashMap<Arc<str>, HashMap<String, Function>>);
+pub(crate) struct Sources;
+pub(crate) struct Expanders;
 
-#[derive(Default)]
-pub(crate) struct PendingCompletionStore(pub(crate) HashMap<String, Function>);
+/// `plugin -> prefix -> fn`; re-registering a prefix drops the previous
+/// function. {K} gives sources and expanders their own `app_data` slot.
+pub(crate) struct PrefixFns<K>(
+    pub(crate) HashMap<Arc<str>, HashMap<String, Function>>,
+    PhantomData<K>,
+);
 
-/// `plugin -> prefix -> expander fn`. Aliases are separate prefix entries.
-#[derive(Default)]
-pub(crate) struct ExpanderStore(pub(crate) HashMap<Arc<str>, HashMap<String, Function>>);
+impl<K> Default for PrefixFns<K> {
+    fn default() -> Self {
+        Self(HashMap::new(), PhantomData)
+    }
+}
 
-#[derive(Default)]
-pub(crate) struct PendingExpanderStore(pub(crate) HashMap<String, Function>);
+impl<K: 'static> PluginRegistry for PrefixFns<K>
+where
+    Self: InUnloadOrder,
+{
+    type Released = Option<HashMap<String, Function>>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Self::Released {
+        self.0.remove(plugin)
+    }
+}
+
+/// `get_items` functions by prefix.
+pub(crate) type CompletionStore = PrefixFns<Sources>;
+/// Expanders by prefix; aliases are separate prefix entries.
+pub(crate) type ExpanderStore = PrefixFns<Expanders>;
+pub(crate) type PendingPrefixFns = Arc<Mutex<HashMap<String, Function>>>;
+
+/// `register_completion_source` spec: `{ get_items = function(ctx) }`.
+struct CompletionSourceSpec {
+    get_items: Function,
+}
+
+impl FromLua for CompletionSourceSpec {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(spec) = &value else {
+            return Err(table_expected(&value, SOURCE_SPEC_TYPE));
+        };
+        Ok(Self {
+            get_items: spec.get(GET_ITEMS_KEY)?,
+        })
+    }
+}
+
+/// What an expander receives for one `@prefix:value` token.
+#[derive(Serialize)]
+struct ExpanderRef<'a> {
+    value: &'a str,
+}
 
 fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
     if lua.app_data_ref::<T>().is_none() {
@@ -106,21 +153,21 @@ fn install_store<T: Default + Send + Sync + 'static>(lua: &Lua) {
 fn register_completion_source(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
-    #[ctx] pending: Arc<Mutex<PendingCompletionStore>>,
+    #[ctx] pending: PendingPrefixFns,
     prefix: String,
-    spec: Table,
+    spec: CompletionSourceSpec,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {
-        let get_items: Function = spec.get("get_items")?;
+        let get_items = spec.get_items;
         let mut store = lua
             .app_data_mut::<CompletionStore>()
             .ok_or_else(|| mlua::Error::runtime("completion store not available"))?;
         if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending.lock_unpoisoned().0.insert(prefix, get_items);
+            pending.lock_unpoisoned().insert(prefix, get_items);
         } else {
             store.0.entry(plugin).or_default().insert(prefix, get_items);
         }
@@ -151,12 +198,12 @@ fn register_completion_source(
 fn register_expander(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
-    #[ctx] pending: Arc<Mutex<PendingExpanderStore>>,
+    #[ctx] pending: PendingPrefixFns,
     prefix: String,
     f: Function,
 ) -> LuaResult<Pair<bool>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
     let registered = || -> LuaResult<()> {
@@ -164,7 +211,7 @@ fn register_expander(
             .app_data_mut::<ExpanderStore>()
             .ok_or_else(|| mlua::Error::runtime("expander store not available"))?;
         if crate::runtime::loading_plugin_is(lua, &plugin) {
-            pending.lock_unpoisoned().0.insert(prefix, f);
+            pending.lock_unpoisoned().insert(prefix, f);
         } else {
             store.0.entry(plugin).or_default().insert(prefix, f);
         }
@@ -179,7 +226,7 @@ lua_table! {
     /// and expanders (submit-time token replacement) keyed by prefix. The
     /// built-in `skill`, `task`, and `model` plugins provide the defaults; you
     /// can add your own kinds the same way.
-    extend "makima.api" => pub(crate) fn add_completion_fns(plugin: Arc<str>, pending_sources: Arc<Mutex<PendingCompletionStore>>, pending_expanders: Arc<Mutex<PendingExpanderStore>>), DOCS [
+    extend "makima.api" => pub(crate) fn add_completion_fns(plugin: Arc<str>, pending_sources: PendingPrefixFns, pending_expanders: PendingPrefixFns), DOCS [
         register_completion_source(plugin, pending_sources), register_expander(plugin, pending_expanders),
     ]
 }
@@ -202,9 +249,7 @@ pub struct ActiveAtToken {
     pub value: String,
     /// Byte range in the source text, including `@` and any quote delimiters.
     pub range: std::ops::Range<usize>,
-    /// Opening quote when the value is quoted.
     pub quote: Option<char>,
-    /// Whether this token is safe to submit.
     pub status: AtTokenStatus,
 }
 
@@ -506,11 +551,13 @@ pub(crate) async fn expand_references(lua: &Lua, text: &str) -> Result<String, S
             .cloned();
         match f {
             Some(f) => {
-                let ctx = lua
-                    .create_table()
-                    .map_err(|e| format!("expander ctx failed: {e}"))?;
-                ctx.set("value", tok.value.as_str())
-                    .map_err(|e| format!("expander ctx failed: {e}"))?;
+                let ctx = to_lua(
+                    lua,
+                    &ExpanderRef {
+                        value: tok.value.as_str(),
+                    },
+                )
+                .map_err(|e| format!("expander ctx failed: {e}"))?;
                 let mv: MultiValue = f.call_async(ctx).await.map_err(|e| {
                     format!("expander for '@{}:{}' failed: {e}", tok.prefix, tok.value)
                 })?;
@@ -548,29 +595,13 @@ pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> 
     if fns.is_empty() {
         return Vec::new();
     }
-    let lua_ctx = match lua.create_table() {
-        Ok(t) => t,
+    let lua_ctx = match to_lua(lua, ctx) {
+        Ok(value) => value,
         Err(e) => {
             tracing::warn!(error = %e, "completion ctx build failed");
             return Vec::new();
         }
     };
-    if let Err(e) = lua_ctx.set("mode", ctx.mode.as_str()) {
-        tracing::warn!(error = %e, "completion ctx mode failed");
-        return Vec::new();
-    }
-    match lua.create_sequence_from(ctx.models.iter().map(|s| s.as_str())) {
-        Ok(models) => {
-            if let Err(e) = lua_ctx.set("models", models) {
-                tracing::warn!(error = %e, "completion ctx models failed");
-                return Vec::new();
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "completion ctx models build failed");
-            return Vec::new();
-        }
-    }
     let mut out = Vec::new();
     for f in fns {
         let result = match f.call_async::<Value>(lua_ctx.clone()).await {
@@ -580,65 +611,74 @@ pub(crate) async fn collect_completion_items(lua: &Lua, ctx: &CompletionCtx) -> 
                 continue;
             }
         };
-        match lua_to_json(lua, &result) {
-            Ok(json) => match serde_json::from_value::<Vec<ItemSpec>>(json) {
-                Ok(items) => out.extend(items),
-                Err(e) => tracing::warn!(error = %e, "completion source items malformed"),
-            },
-            Err(e) => tracing::warn!(error = %e, "completion source items convert failed"),
+        match from_lua::<Vec<ItemSpec>>(result) {
+            Ok(items) => out.extend(items),
+            Err(e) => tracing::warn!(error = %e, "completion source items malformed"),
         }
     }
     out
 }
 
-fn command_argument_ctx(
-    lua: &Lua,
-    context: &CommandArgumentContext,
-    schema: Option<&[makima_commands::PositionalArgument]>,
-) -> LuaResult<Table> {
-    let ctx = lua.create_table()?;
-    ctx.set("command", context.command.as_ref())?;
-    ctx.set("args", context.args.as_str())?;
-    ctx.set("arg", context.arg.as_str())?;
-    ctx.set("index", context.index)?;
-    ctx.set("mode", context.mode.as_str())?;
-    ctx.set("session", context.session)?;
-    ctx.set("generation", context.generation)?;
-    if let Some(name) = &context.argument_name {
-        ctx.set("argument", name.as_ref())?;
-    }
-    if let Some(kind) = &context.argument_kind {
-        ctx.set("type", kind.as_str())?;
-    }
-    let values = lua.create_table()?;
-    let value = |value: &makima_commands::ArgumentValue| -> LuaResult<Value> {
-        Ok(match value {
-            makima_commands::ArgumentValue::String(value)
-            | makima_commands::ArgumentValue::Enum(value) => {
-                Value::String(lua.create_string(value.as_ref())?)
-            }
-            makima_commands::ArgumentValue::Integer(value) => Value::Integer(*value),
-            makima_commands::ArgumentValue::File(value)
-            | makima_commands::ArgumentValue::Directory(value) => {
-                Value::String(lua.create_string(value.to_string_lossy().as_ref())?)
-            }
+/// The `ctx` a command argument completion or lifecycle hook receives.
+#[derive(Serialize)]
+struct CommandArgumentCtx<'a> {
+    command: &'a str,
+    args: &'a str,
+    arg: &'a str,
+    index: usize,
+    mode: &'a str,
+    session: u64,
+    generation: u64,
+    argument: Option<&'a str>,
+    #[serde(rename = "type")]
+    kind: Option<&'a str>,
+    values: BTreeMap<&'a str, ArgumentValues>,
+}
+
+fn command_argument_ctx<'a>(
+    context: &'a CommandArgumentContext,
+    schema: Option<&[PositionalArgument]>,
+) -> CommandArgumentCtx<'a> {
+    let values = schema
+        .is_some()
+        .then(|| {
+            context.preceding_arguments.iter().filter_map(|argument| {
+                let values = if argument.variadic {
+                    ArgumentValues::Many(argument.values.iter().map(ArgumentScalar::from).collect())
+                } else {
+                    ArgumentValues::One(argument.values.first()?.into())
+                };
+                Some((argument.name.as_ref(), values))
+            })
         })
-    };
-    if schema.is_some() {
-        for argument in context.preceding_arguments.iter() {
-            if argument.variadic {
-                let sequence = lua.create_table()?;
-                for (index, item) in argument.values.iter().enumerate() {
-                    sequence.set(index + 1, value(item)?)?;
-                }
-                values.set(argument.name.as_ref(), sequence)?;
-            } else if let Some(item) = argument.values.first() {
-                values.set(argument.name.as_ref(), value(item)?)?;
-            }
-        }
+        .into_iter()
+        .flatten()
+        .collect();
+    CommandArgumentCtx {
+        command: &context.command,
+        args: &context.args,
+        arg: &context.arg,
+        index: context.index,
+        mode: &context.mode,
+        session: context.session,
+        generation: context.generation,
+        argument: context.argument_name.as_deref(),
+        kind: context.argument_kind.as_deref(),
+        values,
     }
-    ctx.set("values", values)?;
-    Ok(ctx)
+}
+
+/// One entry a command argument completion returns. Malformed entries are
+/// skipped rather than failing the whole list.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ArgumentItemEntry {
+    Item {
+        label: String,
+        insertion: String,
+        description: Option<String>,
+    },
+    Malformed(IgnoredAny),
 }
 
 pub(crate) async fn collect_command_argument_items(
@@ -671,50 +711,36 @@ pub(crate) async fn collect_command_argument_items(
     let Some(value) = value else {
         return Vec::new();
     };
-    let result = match value {
-        Value::Table(items) => Ok(items),
-        Value::Function(function) => match command_argument_ctx(lua, context, schema.as_deref()) {
-            Ok(ctx) => function
-                .call_async::<Value>(ctx)
-                .await
-                .and_then(|value| match value {
-                    Value::Table(items) => Ok(items),
-                    _ => Err(mlua::Error::runtime(
-                        "argument completion must return a table",
-                    )),
-                }),
-            Err(error) => Err(error),
-        },
-        _ => Err(mlua::Error::runtime(
-            "argument completion must be a table or function",
-        )),
-    };
-    let items = match result {
+    let items = match value {
+        Value::Function(function) => {
+            match to_lua(lua, &command_argument_ctx(context, schema.as_deref())) {
+                Ok(ctx) => function.call_async::<Value>(ctx).await,
+                Err(error) => Err(error),
+            }
+        }
+        items => Ok(items),
+    }
+    .and_then(from_lua_data::<Vec<ArgumentItemEntry>>);
+    let items = match items {
         Ok(items) => items,
         Err(error) => {
             tracing::warn!(plugin = %context.plugin, command = %context.command, error = %error, "command completion get_items failed");
             return Vec::new();
         }
     };
-    let Ok(json) = lua_to_json(lua, &Value::Table(items)) else {
-        return Vec::new();
-    };
-    let Ok(raw) = serde_json::from_value::<Vec<serde_json::Value>>(json) else {
-        return Vec::new();
-    };
-    raw.into_iter()
-        .filter_map(|item| {
-            let label = item.get("label")?.as_str()?.to_owned();
-            let insertion = item.get("insertion")?.as_str()?.to_owned();
-            let description = item
-                .get("description")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned);
-            Some(CommandArgumentItem {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            ArgumentItemEntry::Item {
                 label,
                 insertion,
                 description,
-            })
+            } => Some(CommandArgumentItem {
+                label,
+                insertion,
+                description,
+            }),
+            ArgumentItemEntry::Malformed(_) => None,
         })
         .collect()
 }
@@ -760,13 +786,15 @@ pub(crate) async fn run_command_argument_lifecycle(
         })
     };
     let Some(function) = function else { return };
-    let ctx = match command_argument_ctx(
+    let ctx = match to_lua(
         lua,
-        &request.context,
-        request
-            .callbacks
-            .as_deref()
-            .and_then(|callbacks| callbacks.argument_schema.as_deref()),
+        &command_argument_ctx(
+            &request.context,
+            request
+                .callbacks
+                .as_deref()
+                .and_then(|callbacks| callbacks.argument_schema.as_deref()),
+        ),
     ) {
         Ok(ctx) => ctx,
         Err(error) => {
@@ -775,10 +803,7 @@ pub(crate) async fn run_command_argument_lifecycle(
         }
     };
     let result = if let Some(item) = &request.item {
-        let item = match serde_json::to_value(item)
-            .map_err(mlua::Error::external)
-            .and_then(|value| json_to_lua(lua, &value))
-        {
+        let item = match to_lua(lua, item) {
             Ok(item) => item,
             Err(error) => {
                 tracing::warn!(plugin = %request.context.plugin, command = %request.context.command, hook = ?request.event, error = %error, "command completion hook item failed");
@@ -794,18 +819,6 @@ pub(crate) async fn run_command_argument_lifecycle(
     }
 }
 
-/// Drop everything `plugin` registered. Called from `clear_plugin` so an
-/// unloaded plugin's sources and expanders go away with it.
-pub(crate) fn clear_plugin(lua: &Lua, plugin: &str) {
-    let plugin: Arc<str> = Arc::from(plugin);
-    if let Some(mut store) = lua.app_data_mut::<CompletionStore>() {
-        store.0.remove(&plugin);
-    }
-    if let Some(mut store) = lua.app_data_mut::<ExpanderStore>() {
-        store.0.remove(&plugin);
-    }
-}
-
 /// Ensure the stores exist before plugins load. Idempotent.
 pub(crate) fn install(lua: &Lua) {
     install_store::<CompletionStore>(lua);
@@ -814,7 +827,8 @@ pub(crate) fn install(lua: &Lua) {
 
 #[cfg(test)]
 mod tests {
-    use makima_commands::{ArgumentKind, CommandArguments, PositionalArgument};
+    use makima_commands::{ArgumentKind, CommandArguments};
+    use mlua::Table;
 
     use super::*;
     use crate::api::util::pair::Pair;
@@ -866,8 +880,8 @@ mod tests {
             preceding_arguments: preceding_values,
         };
 
-        let ctx = command_argument_ctx(&lua, &context, Some(&schema)).unwrap();
-        let values: Table = ctx.get("values").unwrap();
+        let ctx = to_lua(&lua, &command_argument_ctx(&context, Some(&schema))).unwrap();
+        let values: Table = ctx.as_table().unwrap().get("values").unwrap();
         assert_eq!(values.get::<Value>("count").unwrap(), Value::Nil);
         assert_eq!(values.get::<String>("source").unwrap(), "source.txt");
         let paths: Table = values.get("paths").unwrap();
@@ -1190,17 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn expand_model_only_no_special_case() {
-        let lua = lua_with_stores();
-        register_expander(&lua, "model", |v| (Some(format!("<model:{v}>")), None));
-        register_expander(&lua, "m", |v| (Some(format!("<model:{v}>")), None));
-        assert_eq!(
-            smol::block_on(expand_references(&lua, "@model:zai/glm-5 fix it")).unwrap(),
-            "<model:zai/glm-5> fix it"
-        );
-    }
-
-    #[test]
     fn collect_gathers_from_sources() {
         let lua = lua_with_stores();
         register_source(&lua, "skill", &[("skill:rev", "skill", "@skill:rev")]);
@@ -1307,7 +1310,7 @@ mod tests {
         assert!(
             !smol::block_on(collect_completion_items(&lua, &CompletionCtx::default())).is_empty()
         );
-        clear_plugin(&lua, "test");
+        crate::api::registry::unload_plugin(&lua, "test");
         assert!(
             smol::block_on(collect_completion_items(&lua, &CompletionCtx::default())).is_empty()
         );

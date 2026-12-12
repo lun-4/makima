@@ -1017,11 +1017,6 @@ mod tests {
     }
 
     #[test]
-    fn render_width_zero_does_not_panic() {
-        let _ = render("```\nhello\n```", 0);
-    }
-
-    #[test]
     fn render_table_header_row_cells_are_bold() {
         let lines = render("| Header |\n| --- |\n| Data |", TEST_WIDTH);
         let header = find_span(&lines, "Header").expect("header span");

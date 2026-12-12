@@ -84,7 +84,7 @@ local function set_thinking(ctx, agent, mode)
   if makima.session.saves_defaults() then
     makima.ui.flash(applied .. " (saving default…)")
   end
-  local _, default_err = makima.session.confirm_default_thinking(committed.thinking)
+  local _, default_err = makima.session.confirm_default_thinking(committed)
   if not default_err then
     makima.ui.flash(applied .. " (default for new sessions)")
   elseif default_err == PRINT_SAVES_NOTHING then
@@ -103,11 +103,8 @@ local function open_selector(ctx)
   if not agent then
     fail(err)
   end
-  local info, info_err = makima.model.info(selection.spec)
-  if not info then
-    fail(info_err)
-  end
-  if not info.supports_thinking then
+  local support = selection.thinking_support
+  if support == nil or support == "no" then
     fail("requires a model that supports it")
   end
 

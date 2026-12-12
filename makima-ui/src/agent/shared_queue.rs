@@ -3,6 +3,7 @@
 //! `push` translates a TUI [`QueueItem`] into an acknowledged ordinary
 //! submission; reads project the actor's own queue. There is no second deque.
 
+use makima_agent::SubmissionPresentation;
 use std::sync::Arc;
 
 use makima_agent::actor::{
@@ -11,6 +12,11 @@ use makima_agent::actor::{
 };
 use makima_agent::{AgentInput, EffectiveAgentConfig, ImageSource};
 use tracing::warn;
+
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::pending_texts;
 
 pub(crate) struct QueuedMessage {
     pub(crate) text: String,
@@ -48,17 +54,6 @@ pub(crate) fn visible_pending(actor: &AgentActorHandle) -> Vec<PendingQueueEntry
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn pending_texts(entries: Vec<PendingQueueEntry>) -> Vec<String> {
-    entries
-        .into_iter()
-        .filter_map(|entry| match entry {
-            PendingQueueEntry::Message(entry) => Some(entry.text),
-            PendingQueueEntry::Compact { .. } => None,
-        })
-        .collect()
-}
-
 impl QueueSender {
     /// The presentation the app should treat as current; the actor owns the
     /// counter.
@@ -72,13 +67,6 @@ impl QueueSender {
 
     pub(crate) fn reserve_run_id(&self, displayed: u64) -> u64 {
         self.actor.reserve_presentation(displayed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push(&self, entry: QueueItem) {
-        if let Err(error) = self.try_push(entry) {
-            warn!(error = %error, "agent queue push failed");
-        }
     }
 
     pub(crate) fn push_mailbox(&self, entry: QueueItem) {
@@ -105,17 +93,15 @@ impl QueueSender {
                     origin,
                     ..Default::default()
                 },
-                already_displayed: displayed.is_some(),
-                displayed_presentation: displayed,
+                presentation: SubmissionPresentation {
+                    id: displayed,
+                    already_displayed: displayed.is_some(),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )?;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn actor(&self) -> &AgentActorHandle {
-        &self.actor
     }
 
     pub(crate) fn effective_config(&self) -> Option<Arc<EffectiveAgentConfig>> {
@@ -124,16 +110,5 @@ impl QueueSender {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.actor.pending_queue().is_empty()
-    }
-
-    /// Clears what the user queued while keeping child-result deliveries.
-    #[cfg(test)]
-    pub(crate) fn clear_user_work(&self) {
-        let _ = self.actor.clear_user_work();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn text_messages(&self) -> Vec<String> {
-        pending_texts(visible_pending(&self.actor))
     }
 }

@@ -1,3 +1,4 @@
+local anthropic = require("providers.anthropic")
 local claude_agent = require("providers.claude_agent")
 local t = require("makima.test_helpers")
 
@@ -70,7 +71,7 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
     {
       id = "claude-opus-5-5",
       tier = "strong",
-      context_window = claude_agent.DEFAULT_CONTEXT,
+      context_window = anthropic.CONTEXT_WINDOW,
       supports_thinking = true,
       supports_vision = true,
     }
@@ -80,7 +81,7 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
   t.eq(older.tier, nil)
   t.eq(claude_agent.describe({ value = "sonnet" }).id, "sonnet")
   local long = claude_agent.describe({ value = "sonnet[1m]", resolved_model = "claude-sonnet-5-5[1m]" })
-  t.eq(long.context_window, claude_agent.LONG_CONTEXT)
+  t.eq(long.context_window, anthropic.LONG_CONTEXT_WINDOW)
   t.eq(long.tier, nil)
   t.eq(claude_agent.describe({ value = "haiku", supports_adaptive_thinking = false }).supports_thinking, false)
   t.eq(claude_agent.describe({ value = "opus", context_window = 1000000 }).context_window, 1000000)
@@ -132,11 +133,13 @@ t.case("a_retired_call_sends_no_step", function()
   t.eq(#ctx.requests, 0)
 end)
 
-t.case("a_stream_without_a_result_is_not_retried", function()
+t.case("a_stream_without_a_result_is_retried", function()
   local _, _, err = stream({ t.response({ frame("event", { type = "text_delta", text = "x" }) }) })
-  t.eq(err.retry, "none")
+  t.eq(err.retry, "connect")
+  t.has(err.message, "without a result")
   local _, _, read_err = stream({ t.response({}, { read_error = "idle timeout waiting for response body" }) })
-  t.eq(read_err.retry, "none")
+  t.eq(read_err.retry, "connect")
+  t.has(read_err.message, "idle timeout")
 end)
 
 t.case("a_finished_call_stops_reading", function()
@@ -157,6 +160,19 @@ t.case("a_bridge_that_is_not_running_is_a_config_error", function()
   t.has(err.message, SOCKET)
   local _, other = instance.stream(failing_ctx("connection reset"), REQUEST, t.recorder())
   t.eq(other, "connection reset")
+end)
+
+t.case("a_retry_waits_for_the_bridge_to_restart", function()
+  local ctx = failing_ctx(CONNECT_FAILED)
+  local instance = assert(spec.prepare(ctx, { id = "sonnet" }, CONFIG))
+  local retry = {
+    model = REQUEST.model,
+    messages = REQUEST.messages,
+    invocation = { conversation_id = "c1", operation_id = "o1", attempt = 1, purpose = "agent" },
+  }
+  local _, err = instance.stream(ctx, retry, t.recorder())
+  t.eq(err.retry, "connect")
+  t.has(err.message, SOCKET)
 end)
 
 t.case("auth_status_follows_the_bridge", function()

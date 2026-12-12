@@ -10,6 +10,7 @@ use makima_lua::StatusEntry;
 
 use crate::animation::spinner_frame;
 use crate::click::{ClickTarget, HitTarget};
+use crate::components::truncate;
 use crate::theme;
 
 use makima_providers::format_tokens;
@@ -20,7 +21,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use tracing::info;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::repaint::{Cadence, Dirty};
 
@@ -495,7 +496,7 @@ fn status_content_spans(
                 return (spans, clicks);
             }
             remaining -= separator;
-            let clipped = truncate_head(&entry.text, remaining);
+            let clipped = truncate::head(&entry.text, remaining);
             let width = clipped.width();
             if width == 0 {
                 continue;
@@ -508,7 +509,7 @@ fn status_content_spans(
                 clicks.push((spans.len(), id));
             }
             spans.push(Span::styled(
-                clipped.into_owned(),
+                clipped.to_owned(),
                 theme::style_by_name(&entry.style),
             ));
             has_content = true;
@@ -518,48 +519,12 @@ fn status_content_spans(
     (spans, clicks)
 }
 
-fn truncate_head(s: &str, max_width: usize) -> Cow<'_, str> {
-    if s.width() <= max_width {
-        return Cow::Borrowed(s);
-    }
-    let mut width = 0;
-    let end = s
-        .char_indices()
-        .take_while(|(_, ch)| {
-            let next = width + ch.width().unwrap_or(0);
-            if next > max_width {
-                false
-            } else {
-                width = next;
-                true
-            }
-        })
-        .map(|(index, ch)| index + ch.len_utf8())
-        .last()
-        .unwrap_or(0);
-    Cow::Owned(s[..end].to_owned())
-}
-
 /// Marks a model change adopted but not yet reached by the run, which picks
 /// one up at its next request rather than mid-flight.
 const MODEL_SWITCH_QUEUED: &str = "[switch queued]";
 
 pub(crate) fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
-    if s.width() <= max_width {
-        return Cow::Borrowed(s);
-    }
-    let budget = max_width.saturating_sub(TRUNCATE_PREFIX.width());
-    let mut used = 0;
-    let mut start = s.len();
-    for (i, c) in s.char_indices().rev() {
-        let w = c.width().unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        start = i;
-    }
-    Cow::Owned(format!("{TRUNCATE_PREFIX}{}", &s[start..]))
+    truncate::ellipsize_start(s, max_width, TRUNCATE_PREFIX)
 }
 
 fn collapse_home(path: &str) -> String {
@@ -638,6 +603,7 @@ mod tests {
 
     use super::*;
     use crate::repaint::expect::QUIET;
+    use ratatui::buffer::Buffer;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -646,6 +612,7 @@ mod tests {
     const STALE_BRANCH: &str = "/nowhere:gone";
     const BAR_WIDTH: u16 = 120;
     const MODEL_ID: &str = "test-model";
+    const MODE_LABEL: &str = "build";
     const CONTEXT_SIZE: u32 = 12_000;
     const CHAT_COST: f64 = 0.25;
     const CHAT_COST_TEXT: &str = "$0.250";
@@ -668,16 +635,21 @@ mod tests {
         width: u16,
         model_switch_queued: bool,
     ) -> String {
-        let bar = StatusBar::new(FLASH_TTL, test_cwd());
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-        let status = Status::Idle;
         let ctx = StatusBarContext {
-            status: &status,
-            mode_label: Cow::Borrowed("build"),
+            model_switch_queued,
+            status_content,
+            ..context(&Status::Idle)
+        };
+        draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, width).0
+    }
+
+    fn context(status: &Status) -> StatusBarContext<'_> {
+        StatusBarContext {
+            status,
+            mode_label: Cow::Borrowed(MODE_LABEL),
             mode_style: Style::default(),
             model_id: MODEL_ID,
-            model_switch_queued,
+            model_switch_queued: false,
             stats: UsageStats {
                 global_cost: None,
                 context_size: CONTEXT_SIZE,
@@ -693,18 +665,29 @@ mod tests {
             yolo: false,
             restricted: false,
             restoring: false,
-            status_content,
+            status_content: None,
             displayed_agent: None,
             suppress_status_content: false,
             hover: None,
             thinking_supported: false,
-        };
+        }
+    }
+
+    fn draw(
+        bar: &StatusBar,
+        ctx: &StatusBarContext,
+        width: u16,
+    ) -> (String, Buffer, Vec<HitTarget>) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
+        let mut hits = Vec::new();
         terminal
             .draw(|f| {
-                bar.view(f, f.area(), &ctx);
+                hits = bar.view(f, f.area(), ctx);
             })
             .unwrap();
-        crate::components::buffer_text(terminal.backend().buffer())
+        let buffer = terminal.backend().buffer().clone();
+        (crate::components::buffer_text(&buffer), buffer, hits)
     }
 
     #[test]
@@ -734,18 +717,12 @@ mod tests {
     /// change and that request the bar has to say the switch is pending: the
     /// new name alone would claim a switch that has not happened, and the old
     /// name alone looks like the change was ignored.
-    #[test]
-    fn status_bar_marks_a_queued_model_switch() {
-        let text = render_context_with(None, 120, true);
+    #[test_case(true ; "queued_switch_is_marked")]
+    #[test_case(false ; "no_queued_switch_shows_only_the_model")]
+    fn status_bar_marks_a_queued_model_switch(queued: bool) {
+        let text = render_context_with(None, 120, queued);
         assert!(text.contains(MODEL_ID), "the running model stays: {text}");
-        assert!(text.contains(MODEL_SWITCH_QUEUED), "{text}");
-    }
-
-    #[test]
-    fn status_bar_without_a_queued_switch_shows_only_the_model() {
-        let text = render_context_with(None, 120, false);
-        assert!(text.contains(MODEL_ID), "{text}");
-        assert!(!text.contains(MODEL_SWITCH_QUEUED), "{text}");
+        assert_eq!(text.contains(MODEL_SWITCH_QUEUED), queued, "{text}");
     }
 
     #[test]
@@ -828,42 +805,11 @@ mod tests {
     }
 
     fn render(global_cost: Option<f64>, show_global: bool) -> String {
-        let bar = StatusBar::new(FLASH_TTL, test_cwd());
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(BAR_WIDTH, 1)).unwrap();
-        let ctx = StatusBarContext {
-            status: &Status::Idle,
-            mode_label: "build".into(),
-            mode_style: Style::new(),
-            model_id: MODEL_ID,
-            model_switch_queued: false,
-            stats: UsageStats {
-                global_cost,
-                context_size: CONTEXT_SIZE,
-                cost: Some(CHAT_COST),
-                context_window: crate::components::TEST_CONTEXT_WINDOW,
-                show_global,
-            },
-            auto_scroll: true,
-            retry_info: None,
-            thinking_label: None,
-            fast: false,
-            workflow: false,
-            yolo: false,
-            restricted: false,
-            restoring: false,
-            status_content: None,
-            displayed_agent: None,
-            suppress_status_content: false,
-            hover: None,
-            thinking_supported: false,
-        };
-        terminal
-            .draw(|f| {
-                bar.view(f, f.area(), &ctx);
-            })
-            .unwrap();
-        crate::components::buffer_text(terminal.backend().buffer())
+        let status = Status::Idle;
+        let mut ctx = context(&status);
+        ctx.stats.global_cost = global_cost;
+        ctx.stats.show_global = show_global;
+        draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH).0
     }
 
     /// A restricted folder says so for the whole session: the startup card is
@@ -872,42 +818,12 @@ mod tests {
     #[test_case(true  => true  ; "a_restricted_folder_says_so")]
     #[test_case(false => false ; "a_trusted_folder_stays_quiet")]
     fn the_bar_advertises_restricted(restricted: bool) -> bool {
-        let bar = StatusBar::new(FLASH_TTL, test_cwd());
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(BAR_WIDTH, 1)).unwrap();
         let ctx = StatusBarContext {
-            status: &Status::Idle,
-            mode_label: Cow::Borrowed("NORMAL"),
-            mode_style: Style::default(),
-            model_id: MODEL_ID,
-            model_switch_queued: false,
-            stats: UsageStats {
-                global_cost: None,
-                context_size: CONTEXT_SIZE,
-                cost: Some(CHAT_COST),
-                context_window: crate::components::TEST_CONTEXT_WINDOW,
-                show_global: false,
-            },
-            auto_scroll: true,
-            retry_info: None,
-            thinking_label: None,
-            fast: false,
-            workflow: false,
-            yolo: false,
             restricted,
-            restoring: false,
-            status_content: None,
-            displayed_agent: None,
-            suppress_status_content: false,
-            hover: None,
-            thinking_supported: false,
+            ..context(&Status::Idle)
         };
-        terminal
-            .draw(|f| {
-                bar.view(f, f.area(), &ctx);
-            })
-            .unwrap();
-        crate::components::buffer_text(terminal.backend().buffer())
+        draw(&StatusBar::new(FLASH_TTL, test_cwd()), &ctx, BAR_WIDTH)
+            .0
             .contains(RESTRICTED_LABEL.trim())
     }
 
@@ -920,48 +836,18 @@ mod tests {
     fn permission_chip_is_visible_and_clickable(yolo: bool, error: bool, width: u16, hover: bool) {
         let mut bar = StatusBar::new(FLASH_TTL, test_cwd());
         bar.flash(FLASH_MSG.into());
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
         let status = if error {
             Status::error(FLASH_MSG.into())
         } else {
             Status::Idle
         };
         let ctx = StatusBarContext {
-            status: &status,
             mode_label: Cow::Borrowed("NORMAL"),
-            mode_style: Style::default(),
-            model_id: MODEL_ID,
-            model_switch_queued: false,
-            stats: UsageStats {
-                global_cost: None,
-                context_size: CONTEXT_SIZE,
-                cost: Some(CHAT_COST),
-                context_window: crate::components::TEST_CONTEXT_WINDOW,
-                show_global: false,
-            },
-            auto_scroll: true,
-            retry_info: None,
-            thinking_label: None,
-            fast: false,
-            workflow: false,
             yolo,
-            restricted: false,
-            restoring: false,
-            status_content: None,
-            displayed_agent: None,
-            suppress_status_content: false,
             hover: hover.then_some(ClickTarget::PermissionChip),
-            thinking_supported: false,
+            ..context(&status)
         };
-        let mut hits = Vec::new();
-        terminal
-            .draw(|f| {
-                hits = bar.view(f, f.area(), &ctx);
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let text = crate::components::buffer_text(buffer);
+        let (text, buffer, hits) = draw(&bar, &ctx, width);
         let (label, other) = if yolo {
             (YOLO_LABEL, NORMAL_LABEL)
         } else {
@@ -1176,68 +1062,9 @@ mod tests {
         assert!(bar.writer_warning.is_none());
     }
 
-    #[test]
-    fn clear_flash_removes_flash() {
-        let mut bar = StatusBar::new(Duration::from_secs(999), test_cwd());
-        bar.flash("Copied".into());
-        bar.clear_flash();
-        assert!(bar.flash.is_none());
-    }
-
     #[test_case("task1", " [↳ task1]"            ; "named_subagent")]
     #[test_case("",       " [↳ ]"                ; "empty_name")]
     fn subagent_label_cases(name: &str, expected: &str) {
         assert_eq!(subagent_label(name), expected);
-    }
-
-    #[test]
-    fn status_bar_no_longer_renders_chat_badge() {
-        // The active-chat badge moved to the persistent top bar; the bottom
-        // status bar must not duplicate it.
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        let mut term = Terminal::new(TestBackend::new(120, 1)).unwrap();
-        let bar = StatusBar::new(Duration::from_secs(999), test_cwd());
-        let status = Status::Idle;
-        let ctx = StatusBarContext {
-            status: &status,
-            mode_label: Cow::Borrowed("NORMAL"),
-            mode_style: Style::default(),
-            model_id: "model",
-            model_switch_queued: false,
-            stats: UsageStats {
-                global_cost: None,
-                context_size: 0,
-                cost: None,
-                context_window: 0,
-                show_global: false,
-            },
-            auto_scroll: false,
-            retry_info: None,
-            thinking_label: None,
-            fast: false,
-            workflow: false,
-            yolo: false,
-            restricted: false,
-            restoring: false,
-            status_content: None,
-            displayed_agent: None,
-            suppress_status_content: false,
-            hover: None,
-            thinking_supported: false,
-        };
-        term.draw(|frame| {
-            bar.view(frame, frame.area(), &ctx);
-        })
-        .unwrap();
-        let text: String = term
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
-        assert!(!text.contains('↳'), "no subagent badge: {text}");
-        assert!(!text.contains("[task1]"), "no chat badge: {text}");
     }
 }

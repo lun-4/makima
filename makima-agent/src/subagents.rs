@@ -1,7 +1,7 @@
 use crate::{ActorStatus, AgentId, AgentManagerHandle, GraphLifecycle};
 use std::fmt::Write;
 
-const NO_SUBAGENTS: &str = "No subagents.";
+pub(crate) const NO_SUBAGENTS: &str = "No subagents.";
 
 pub(crate) fn format_subagents(manager: &AgentManagerHandle, parent: AgentId) -> String {
     let mut output = String::new();

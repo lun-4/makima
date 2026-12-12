@@ -9,7 +9,7 @@
 //! own pending re-reads the files when another process changed them.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,9 +21,11 @@ use makima_domain::LockExt;
 use thiserror::Error;
 use tracing::warn;
 
+use crate::lock::{Lock, LockError};
 use crate::model::{MODEL_FILE, persist_model, read_model};
-use crate::sessions::{PREFS_FILE, Prefs, StoredThinking, read_prefs, write_prefs};
+use crate::sessions::{PREFS_FILE, Prefs, read_prefs, write_prefs};
 use crate::{StateDir, StorageError};
+use makima_domain::{ModelId, StoredThinking};
 
 const LOCK_FILE: &str = "defaults.lock";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -57,7 +59,7 @@ pub enum ConfirmError {
 
 /// What asking for the cross-process lock came to.
 enum LockOutcome {
-    Acquired(File),
+    Acquired(Lock),
     /// Another process held it for the whole wait.
     Busy,
     /// The filesystem does not do advisory locks, so the pair is written
@@ -68,33 +70,8 @@ enum LockOutcome {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedDefaults {
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
     pub thinking: Option<StoredThinking>,
-}
-
-/// Whether `code` is what a lock attempt fails with on a filesystem that
-/// cannot lock at all.
-#[cfg(unix)]
-fn lacks_locking(code: i32) -> bool {
-    use rustix::io::Errno;
-    [Errno::NOLCK, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
-        .iter()
-        .any(|errno| errno.raw_os_error() == code)
-}
-
-#[cfg(not(unix))]
-fn lacks_locking(_code: i32) -> bool {
-    false
-}
-
-/// What one attempt to take the lock came to.
-enum Attempt {
-    Acquired,
-    /// Another holder has it.
-    Wait,
-    Interrupted,
-    Unsupported,
-    Failed(io::Error),
 }
 
 pub struct DefaultsStore {
@@ -183,51 +160,17 @@ impl DefaultsStore {
     /// read-modify-write of it, so no process sees or leaves half of
     /// another's save. Waits up to `wait` for another holder.
     fn acquire(dir: &StateDir, wait: Duration) -> LockOutcome {
-        let file = match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.path().join(LOCK_FILE))
-        {
-            Ok(file) => file,
-            Err(error) => return LockOutcome::Error(error),
-        };
-        let deadline = Instant::now() + wait;
-        loop {
-            match Self::settle(file.try_lock()) {
-                Attempt::Acquired => return LockOutcome::Acquired(file),
-                Attempt::Unsupported => return LockOutcome::Unsupported,
-                Attempt::Failed(error) => return LockOutcome::Error(error),
-                Attempt::Interrupted => {}
-                Attempt::Wait if Instant::now() < deadline => sleep(LOCK_POLL),
-                Attempt::Wait => return LockOutcome::Busy,
-            }
-        }
-    }
-
-    /// Classifies one attempt. Only an error that says the filesystem cannot
-    /// lock allows writing without the lock; any other is an operational
-    /// failure, and an interruption is simply tried again.
-    fn settle(attempt: Result<(), TryLockError>) -> Attempt {
-        match attempt {
-            Ok(()) => Attempt::Acquired,
-            Err(TryLockError::WouldBlock) => Attempt::Wait,
-            Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Interrupted => {
-                Attempt::Interrupted
-            }
-            Err(TryLockError::Error(error))
-                if error.kind() == io::ErrorKind::Unsupported
-                    || error.raw_os_error().is_some_and(lacks_locking) =>
-            {
-                Attempt::Unsupported
-            }
-            Err(TryLockError::Error(error)) => Attempt::Failed(error),
+        match Lock::acquire_within(&dir.path().join(LOCK_FILE), wait, LOCK_POLL) {
+            Ok(lock) => LockOutcome::Acquired(lock),
+            Err(LockError::Held { .. }) => LockOutcome::Busy,
+            Err(LockError::Unsupported { .. }) => LockOutcome::Unsupported,
+            Err(LockError::Io { source, .. }) => LockOutcome::Error(source),
         }
     }
 
     /// The error a lock that was not acquired answers with; `None` when the
     /// caller may go on, holding the lock or on a filesystem without any.
-    fn denied(&self, outcome: LockOutcome) -> Result<Option<File>, StorageError> {
+    fn denied(&self, outcome: LockOutcome) -> Result<Option<Lock>, StorageError> {
         match outcome {
             LockOutcome::Acquired(file) => Ok(Some(file)),
             LockOutcome::Unsupported => Ok(None),
@@ -289,7 +232,7 @@ impl DefaultsStore {
     /// and returns whether a write is due. A value equal to the cached one
     /// still counts: the files may have changed since, and the writer checks
     /// them.
-    pub fn record(&self, model: Option<&str>, thinking: Option<StoredThinking>) -> bool {
+    pub fn record(&self, model: Option<&ModelId>, thinking: Option<StoredThinking>) -> bool {
         self.record_while(|| true, model, thinking)
     }
 
@@ -300,7 +243,7 @@ impl DefaultsStore {
     pub fn record_while(
         &self,
         current: impl FnOnce() -> bool,
-        model: Option<&str>,
+        model: Option<&ModelId>,
         thinking: Option<StoredThinking>,
     ) -> bool {
         self.record_at(None, current, model, thinking)
@@ -350,7 +293,7 @@ impl DefaultsStore {
         &self,
         sequence: u64,
         current: impl FnOnce() -> bool,
-        model: Option<&str>,
+        model: Option<&ModelId>,
         thinking: Option<StoredThinking>,
     ) -> bool {
         self.record_at(Some(sequence), current, model, thinking)
@@ -360,7 +303,7 @@ impl DefaultsStore {
         &self,
         sequence: Option<u64>,
         current: impl FnOnce() -> bool,
-        model: Option<&str>,
+        model: Option<&ModelId>,
         thinking: Option<StoredThinking>,
     ) -> bool {
         if model.is_none() && thinking.is_none() {
@@ -378,9 +321,9 @@ impl DefaultsStore {
         }
         if let Some(spec) = model {
             recorded.newest_model = recorded.newest_model.max(sequence.unwrap_or_default());
-            recorded.unsaved.model = Some(spec.to_owned());
+            recorded.unsaved.model = Some(spec.clone());
             recorded.seeded.model = None;
-            recorded.values.model = Some(spec.to_owned());
+            recorded.values.model = Some(spec.clone());
         }
         if thinking.is_some() {
             recorded.newest_thinking = recorded.newest_thinking.max(sequence.unwrap_or_default());
@@ -395,7 +338,7 @@ impl DefaultsStore {
     /// Records and writes at once, for a caller that reports the outcome.
     pub fn save(
         &self,
-        model: Option<&str>,
+        model: Option<&ModelId>,
         thinking: Option<StoredThinking>,
     ) -> Result<(), StorageError> {
         self.record(model, thinking);
@@ -585,7 +528,7 @@ impl DefaultsStore {
     }
 
     fn write(&self, on_disk: &SavedDefaults, target: &SavedDefaults) -> Result<(), StorageError> {
-        if let Some(spec) = target.model.as_deref()
+        if let Some(spec) = &target.model
             && on_disk.model != target.model
         {
             persist_model(&self.dir, spec)?;
@@ -707,14 +650,19 @@ fn flush(stores: &[Arc<DefaultsStore>]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::Effort;
+    use makima_domain::Effort;
     use std::fs;
     use std::thread;
     use tempfile::TempDir;
     use test_case::test_case;
 
-    const FIRST: &str = "anthropic/claude-sonnet-4";
-    const SECOND: &str = "openai/gpt-5.4-nano";
+    fn first_model() -> ModelId {
+        ModelId::new("anthropic", "claude-sonnet-4")
+    }
+
+    fn second_model() -> ModelId {
+        ModelId::new("openai", "gpt-5.4-nano")
+    }
     const HIGH: StoredThinking = StoredThinking::Effort {
         level: Effort::High,
     };
@@ -731,7 +679,7 @@ mod tests {
 
     const LOW: StoredThinking = StoredThinking::Effort { level: Effort::Low };
 
-    fn external_write(directory: &TempDir, model: &str, thinking: StoredThinking) {
+    fn external_write(directory: &TempDir, model: &ModelId, thinking: StoredThinking) {
         let dir = StateDir::from_path(directory.path().to_path_buf());
         persist_model(&dir, model).unwrap();
         write_prefs(
@@ -743,9 +691,9 @@ mod tests {
         .unwrap();
     }
 
-    fn pair(model: &str, thinking: StoredThinking) -> SavedDefaults {
+    fn pair(model: &ModelId, thinking: StoredThinking) -> SavedDefaults {
         SavedDefaults {
-            model: Some(model.into()),
+            model: Some(model.clone()),
             thinking: Some(thinking),
         }
     }
@@ -753,31 +701,31 @@ mod tests {
     #[test]
     fn a_save_equal_to_the_stale_cache_still_reaches_the_files() {
         let (directory, store) = store();
-        store.save(Some(FIRST), Some(HIGH)).unwrap();
-        external_write(&directory, FIRST, LOW);
+        store.save(Some(&first_model()), Some(HIGH)).unwrap();
+        external_write(&directory, &first_model(), LOW);
         store.save(None, Some(HIGH)).unwrap();
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
-        assert_eq!(store.current(), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
+        assert_eq!(store.current(), pair(&first_model(), HIGH));
     }
 
     #[test]
     fn a_partial_save_keeps_the_value_another_process_wrote() {
         let (directory, store) = store();
-        store.save(Some(FIRST), Some(LOW)).unwrap();
-        external_write(&directory, SECOND, LOW);
+        store.save(Some(&first_model()), Some(LOW)).unwrap();
+        external_write(&directory, &second_model(), LOW);
         store.save(None, Some(HIGH)).unwrap();
-        assert_eq!(on_disk(&directory), pair(SECOND, HIGH));
-        assert_eq!(store.current(), pair(SECOND, HIGH));
+        assert_eq!(on_disk(&directory), pair(&second_model(), HIGH));
+        assert_eq!(store.current(), pair(&second_model(), HIGH));
     }
 
     #[test]
     fn a_saved_pair_replaces_the_pair_another_process_wrote() {
         let (directory, store) = store();
-        store.save(Some(FIRST), Some(LOW)).unwrap();
-        store.record(Some(FIRST), Some(HIGH));
-        external_write(&directory, SECOND, LOW);
+        store.save(Some(&first_model()), Some(LOW)).unwrap();
+        store.record(Some(&first_model()), Some(HIGH));
+        external_write(&directory, &second_model(), LOW);
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
     }
 
     #[test]
@@ -785,26 +733,26 @@ mod tests {
         let (directory, store) = store();
         store.record(None, Some(HIGH));
         store.confirm_thinking(HIGH).unwrap();
-        external_write(&directory, FIRST, LOW);
+        external_write(&directory, &first_model(), LOW);
         assert!(matches!(
             store.confirm_thinking(HIGH),
             Err(ConfirmError::Superseded)
         ));
-        assert_eq!(on_disk(&directory), pair(FIRST, LOW));
+        assert_eq!(on_disk(&directory), pair(&first_model(), LOW));
     }
 
     #[test]
     fn a_write_in_flight_never_lands_an_older_value_last() {
         let (directory, store) = store();
-        store.record(Some(FIRST), Some(StoredThinking::Off));
+        store.record(Some(&first_model()), Some(StoredThinking::Off));
         let in_flight = store.writer.lock_unpoisoned();
         let older = thread::spawn({
             let store = Arc::clone(&store);
             move || store.persist()
         });
-        store.record(Some(SECOND), Some(HIGH));
+        store.record(Some(&second_model()), Some(HIGH));
         let newer = SavedDefaults {
-            model: Some(SECOND.into()),
+            model: Some(second_model()),
             thinking: Some(HIGH),
         };
         assert_eq!(store.current(), newer);
@@ -817,9 +765,9 @@ mod tests {
     #[test]
     fn the_same_dir_shares_one_store() {
         let (directory, store) = store();
-        store.record(Some(FIRST), None);
+        store.record(Some(&first_model()), None);
         let again = DefaultsStore::shared(&StateDir::from_path(directory.path().to_path_buf()));
-        assert_eq!(again.current().model.as_deref(), Some(FIRST));
+        assert_eq!(again.current().model, Some(first_model()));
     }
 
     #[test]
@@ -829,11 +777,11 @@ mod tests {
         store.report_failures_to(move |message| failures.send(message.to_owned()).is_ok());
         let blocked = directory.path().join(MODEL_FILE);
         fs::create_dir(&blocked).unwrap();
-        assert!(store.save(Some(FIRST), None).is_err());
+        assert!(store.save(Some(&first_model()), None).is_err());
         assert!(received.try_recv().unwrap().starts_with(NOT_SAVED_PREFIX));
         fs::remove_dir(&blocked).unwrap();
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory).model.as_deref(), Some(FIRST));
+        assert_eq!(on_disk(&directory).model, Some(first_model()));
     }
 
     #[test]
@@ -841,7 +789,7 @@ mod tests {
         let (directory, store) = store();
         assert_eq!(store.current(), SavedDefaults::default());
         let dir = StateDir::from_path(directory.path().to_path_buf());
-        persist_model(&dir, SECOND).unwrap();
+        persist_model(&dir, &second_model()).unwrap();
         write_prefs(
             &dir,
             &Prefs {
@@ -850,7 +798,7 @@ mod tests {
         )
         .unwrap();
         let external = SavedDefaults {
-            model: Some(SECOND.into()),
+            model: Some(second_model()),
             thinking: Some(HIGH),
         };
         assert_eq!(store.current(), external);
@@ -863,13 +811,17 @@ mod tests {
         let (directory, store) = store();
         let blocked = directory.path().join(MODEL_FILE);
         fs::create_dir(&blocked).unwrap();
-        assert!(store.save(Some(FIRST), None).is_err());
+        assert!(store.save(Some(&first_model()), None).is_err());
         fs::remove_dir(&blocked).unwrap();
-        persist_model(&StateDir::from_path(directory.path().to_path_buf()), SECOND).unwrap();
-        assert_eq!(store.current().model.as_deref(), Some(FIRST));
+        persist_model(
+            &StateDir::from_path(directory.path().to_path_buf()),
+            &second_model(),
+        )
+        .unwrap();
+        assert_eq!(store.current().model, Some(first_model()));
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory).model.as_deref(), Some(FIRST));
-        assert_eq!(store.current().model.as_deref(), Some(FIRST));
+        assert_eq!(on_disk(&directory).model, Some(first_model()));
+        assert_eq!(store.current().model, Some(first_model()));
     }
 
     fn other_process(directory: &TempDir) -> DefaultsStore {
@@ -887,16 +839,16 @@ mod tests {
             thread::scope(|scope| {
                 scope.spawn(|| {
                     barrier.wait();
-                    first.save(Some(FIRST), Some(HIGH)).unwrap();
+                    first.save(Some(&first_model()), Some(HIGH)).unwrap();
                 });
                 scope.spawn(|| {
                     barrier.wait();
-                    second.save(Some(SECOND), Some(LOW)).unwrap();
+                    second.save(Some(&second_model()), Some(LOW)).unwrap();
                 });
             });
             let saved = on_disk(&directory);
             assert!(
-                saved == pair(FIRST, HIGH) || saved == pair(SECOND, LOW),
+                saved == pair(&first_model(), HIGH) || saved == pair(&second_model(), LOW),
                 "mixed pair {saved:?}"
             );
         }
@@ -907,9 +859,9 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let first = other_process(&directory);
         let second = other_process(&directory);
-        first.save(Some(FIRST), Some(HIGH)).unwrap();
-        second.save(Some(SECOND), Some(LOW)).unwrap();
-        assert_eq!(first.current(), pair(SECOND, LOW));
+        first.save(Some(&first_model()), Some(HIGH)).unwrap();
+        second.save(Some(&second_model()), Some(LOW)).unwrap();
+        assert_eq!(first.current(), pair(&second_model(), LOW));
     }
 
     #[test]
@@ -956,7 +908,7 @@ mod tests {
                         release.recv().unwrap();
                         was_published
                     },
-                    Some(FIRST),
+                    Some(&first_model()),
                     Some(HIGH),
                 );
             });
@@ -965,13 +917,13 @@ mod tests {
             scope.spawn(|| {
                 store.record_while(
                     || !published.load(std::sync::atomic::Ordering::SeqCst),
-                    Some(SECOND),
+                    Some(&second_model()),
                     Some(LOW),
                 );
             });
             release_tx.send(()).unwrap();
         });
-        assert_eq!(store.current(), pair(SECOND, LOW));
+        assert_eq!(store.current(), pair(&second_model(), LOW));
     }
 
     fn impatient(directory: &TempDir) -> DefaultsStore {
@@ -991,7 +943,7 @@ mod tests {
     fn a_busy_lock_leaves_the_files_alone_and_the_values_pending() {
         let directory = TempDir::new().unwrap();
         let store = impatient(&directory);
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         let held = hold_lock(&directory);
         assert!(matches!(held, LockOutcome::Acquired(_)));
         assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
@@ -1000,10 +952,10 @@ mod tests {
             Err(ConfirmError::Pending)
         ));
         assert_eq!(on_disk(&directory), SavedDefaults::default());
-        assert_eq!(store.current(), pair(FIRST, HIGH));
+        assert_eq!(store.current(), pair(&first_model(), HIGH));
         drop(held);
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
     }
 
     #[test]
@@ -1015,13 +967,13 @@ mod tests {
         let blocked = directory.path().join(LOCK_FILE);
         fs::remove_file(&blocked).unwrap();
         fs::create_dir(&blocked).unwrap();
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         assert!(matches!(store.persist(), Err(StorageError::Io(_))));
         assert!(received.try_recv().unwrap().starts_with(NOT_SAVED_PREFIX));
         assert_eq!(on_disk(&directory), SavedDefaults::default());
         fs::remove_dir(&blocked).unwrap();
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
     }
 
     #[test]
@@ -1031,43 +983,12 @@ mod tests {
         assert!(matches!(store.denied(LockOutcome::Unsupported), Ok(None)));
     }
 
-    #[cfg(unix)]
-    #[test_case(rustix::io::Errno::NOLCK.raw_os_error(), "unsupported" ; "no_locks_available")]
-    #[test_case(rustix::io::Errno::NOSYS.raw_os_error(), "unsupported" ; "no_flock_syscall")]
-    #[test_case(rustix::io::Errno::OPNOTSUPP.raw_os_error(), "unsupported" ; "operation_not_supported")]
-    #[test_case(rustix::io::Errno::IO.raw_os_error(), "failed" ; "input_output_error")]
-    #[test_case(rustix::io::Errno::INTR.raw_os_error(), "interrupted" ; "interrupted_call")]
-    fn only_a_lack_of_locking_allows_writing_without_the_lock(code: i32, expected: &str) {
-        let attempt =
-            DefaultsStore::settle(Err(TryLockError::Error(io::Error::from_raw_os_error(code))));
-        let name = match attempt {
-            Attempt::Unsupported => "unsupported",
-            Attempt::Failed(_) => "failed",
-            Attempt::Interrupted => "interrupted",
-            Attempt::Acquired | Attempt::Wait => "other",
-        };
-        assert_eq!(name, expected);
-    }
-
-    #[test]
-    fn contention_waits_and_the_unsupported_kind_is_unsupported() {
-        assert!(matches!(
-            DefaultsStore::settle(Err(TryLockError::WouldBlock)),
-            Attempt::Wait
-        ));
-        let unsupported = io::Error::from(io::ErrorKind::Unsupported);
-        assert!(matches!(
-            DefaultsStore::settle(Err(TryLockError::Error(unsupported))),
-            Attempt::Unsupported
-        ));
-    }
-
     #[test]
     fn a_loading_store_never_serves_half_of_a_pair() {
         let directory = TempDir::new().unwrap();
         let dir = StateDir::from_path(directory.path().to_path_buf());
         let held = hold_lock(&directory);
-        persist_model(&dir, SECOND).unwrap();
+        persist_model(&dir, &second_model()).unwrap();
         let loading = other_process(&directory);
         assert_eq!(loading.current(), SavedDefaults::default());
         write_prefs(
@@ -1078,14 +999,14 @@ mod tests {
         )
         .unwrap();
         drop(held);
-        assert_eq!(loading.current(), pair(SECOND, LOW));
+        assert_eq!(loading.current(), pair(&second_model(), LOW));
     }
 
     #[test]
     fn a_save_that_landed_but_could_not_be_verified_is_not_pending() {
         let directory = TempDir::new().unwrap();
         let store = impatient(&directory);
-        store.save(Some(FIRST), Some(HIGH)).unwrap();
+        store.save(Some(&first_model()), Some(HIGH)).unwrap();
         let held = hold_lock(&directory);
         assert!(matches!(
             store.confirm_thinking(HIGH),
@@ -1101,7 +1022,7 @@ mod tests {
         let mut store = other_process(&directory);
         store.lock_wait = RETRY_WAIT;
         let store = Arc::new(store);
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         let _writer = store.writer.lock_unpoisoned();
         let unsaved = flush(&[Arc::clone(&store)]);
         assert_eq!(unsaved.len(), 1);
@@ -1134,12 +1055,12 @@ mod tests {
     fn current_does_not_wait_for_a_held_lock() {
         let directory = TempDir::new().unwrap();
         let store = other_process(&directory);
-        store.save(Some(FIRST), Some(HIGH)).unwrap();
-        external_write(&directory, SECOND, LOW);
+        store.save(Some(&first_model()), Some(HIGH)).unwrap();
+        external_write(&directory, &second_model(), LOW);
         let held = hold_lock(&directory);
-        assert_eq!(store.current(), pair(FIRST, HIGH));
+        assert_eq!(store.current(), pair(&first_model(), HIGH));
         drop(held);
-        assert_eq!(store.current(), pair(SECOND, LOW));
+        assert_eq!(store.current(), pair(&second_model(), LOW));
     }
 
     #[test]
@@ -1148,7 +1069,7 @@ mod tests {
         let store = impatient(&directory);
         let (failures, received) = flume::unbounded();
         store.report_failures_to(move |message| failures.send(message.to_owned()).is_ok());
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         let held = hold_lock(&directory);
         assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
         assert!(received.try_recv().is_err());
@@ -1159,7 +1080,7 @@ mod tests {
     fn the_exit_flush_waits_for_a_lock_released_within_the_wait() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(other_process(&directory));
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         let held = hold_lock(&directory);
         let (started_tx, started) = flume::bounded(1);
         let flushing = thread::spawn({
@@ -1172,14 +1093,14 @@ mod tests {
         started.recv().unwrap();
         drop(held);
         assert!(flushing.join().unwrap().is_empty());
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
     }
 
     #[test]
     fn the_exit_flush_names_a_save_the_lock_prevented() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(impatient(&directory));
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         let held = hold_lock(&directory);
         let unsaved = flush(&[store]);
         assert_eq!(unsaved.len(), 1);
@@ -1203,13 +1124,13 @@ mod tests {
     fn a_save_the_lock_kept_busy_is_retried_until_it_lands() {
         let directory = TempDir::new().unwrap();
         let store = shared_with_wait(&directory, RETRY_WAIT);
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         let held = hold_lock(&directory);
         assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
         assert_eq!(on_disk(&directory), SavedDefaults::default());
         drop(held);
         let deadline = Instant::now() + RETRY_DEADLINE;
-        while on_disk(&directory) != pair(FIRST, HIGH) {
+        while on_disk(&directory) != pair(&first_model(), HIGH) {
             assert!(Instant::now() < deadline, "the retry never wrote");
             thread::yield_now();
         }
@@ -1219,7 +1140,7 @@ mod tests {
     fn a_lock_that_just_stayed_busy_is_not_waited_on_again() {
         let directory = TempDir::new().unwrap();
         let store = shared_with_wait(&directory, Duration::from_secs(60));
-        store.record(Some(FIRST), Some(HIGH));
+        store.record(Some(&first_model()), Some(HIGH));
         *store.busy_since.lock_unpoisoned() = Some(Instant::now());
         let held = hold_lock(&directory);
         assert!(matches!(store.persist(), Err(StorageError::LockBusy(_))));
@@ -1240,10 +1161,13 @@ mod tests {
         let model_change = store.next_sequence();
         let thinking_change = store.next_sequence();
         assert!(store.record_ordered(thinking_change, || true, None, Some(HIGH)));
-        assert!(store.record_ordered(model_change, || true, Some(FIRST), None));
+        assert!(store.record_ordered(model_change, || true, Some(&first_model()), None));
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
-        assert_eq!(other_process(&directory).current(), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
+        assert_eq!(
+            other_process(&directory).current(),
+            pair(&first_model(), HIGH)
+        );
     }
 
     #[test]
@@ -1251,20 +1175,20 @@ mod tests {
         let (_directory, store) = store();
         let older = store.next_sequence();
         let newer = store.next_sequence();
-        assert!(store.record_ordered(newer, || true, Some(SECOND), None));
-        assert!(!store.record_ordered(older, || true, Some(FIRST), None));
-        assert_eq!(store.current().model.as_deref(), Some(SECOND));
+        assert!(store.record_ordered(newer, || true, Some(&second_model()), None));
+        assert!(!store.record_ordered(older, || true, Some(&first_model()), None));
+        assert_eq!(store.current().model, Some(second_model()));
     }
 
     #[test]
     fn a_seeded_field_is_replaced_by_any_later_choice_of_it() {
         let (_directory, store) = store();
         let choice = store.next_sequence();
-        let running = pair(SECOND, LOW);
+        let running = pair(&second_model(), LOW);
         assert!(store.seed(|| true, &running));
-        assert!(store.record_ordered(choice, || true, Some(FIRST), None));
+        assert!(store.record_ordered(choice, || true, Some(&first_model()), None));
         assert!(!store.seed(|| true, &running));
-        assert_eq!(store.current(), pair(FIRST, LOW));
+        assert_eq!(store.current(), pair(&first_model(), LOW));
     }
 
     #[test]
@@ -1272,23 +1196,26 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let first = other_process(&directory);
         let second = other_process(&directory);
-        second.save(Some(SECOND), None).unwrap();
-        assert!(first.seed(|| true, &pair(FIRST, LOW)));
+        second.save(Some(&second_model()), None).unwrap();
+        assert!(first.seed(|| true, &pair(&first_model(), LOW)));
         let sequence = first.next_sequence();
         assert!(first.record_ordered(sequence, || true, None, Some(HIGH)));
         first.persist().unwrap();
-        assert_eq!(on_disk(&directory), pair(SECOND, HIGH));
-        assert_eq!(other_process(&directory).current(), pair(SECOND, HIGH));
-        assert_eq!(first.current(), pair(SECOND, HIGH));
+        assert_eq!(on_disk(&directory), pair(&second_model(), HIGH));
+        assert_eq!(
+            other_process(&directory).current(),
+            pair(&second_model(), HIGH)
+        );
+        assert_eq!(first.current(), pair(&second_model(), HIGH));
     }
 
     #[test]
     fn a_seed_fills_the_field_a_first_save_leaves_empty() {
         let (directory, store) = store();
-        assert!(store.seed(|| true, &pair(FIRST, LOW)));
+        assert!(store.seed(|| true, &pair(&first_model(), LOW)));
         let sequence = store.next_sequence();
         assert!(store.record_ordered(sequence, || true, None, Some(HIGH)));
         store.persist().unwrap();
-        assert_eq!(on_disk(&directory), pair(FIRST, HIGH));
+        assert_eq!(on_disk(&directory), pair(&first_model(), HIGH));
     }
 }

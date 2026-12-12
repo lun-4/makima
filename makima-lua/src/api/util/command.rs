@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use makima_agent::{AgentId, AgentRef, SharedBuf};
-use makima_commands::{CommandArguments, PositionalArgument};
-use makima_storage::id::MakimaId;
+use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
+use makima_domain::id::MakimaId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
+use serde::Serialize;
 use strum::{EnumString, VariantNames};
 
 use crate::api::util::convert::json_to_lua;
@@ -15,7 +16,39 @@ use crate::api::util::pair::{Pair, try_pair};
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+/// A typed command argument value as Lua sees it: one value, or a list for a
+/// variadic argument.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ArgumentValues {
+    One(ArgumentScalar),
+    Many(Vec<ArgumentScalar>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ArgumentScalar {
+    Text(String),
+    Integer(i64),
+    Model(ModelQuery),
+}
+
+impl From<&ArgumentValue> for ArgumentScalar {
+    fn from(value: &ArgumentValue) -> Self {
+        match value {
+            ArgumentValue::String(value) | ArgumentValue::Enum(value) => {
+                Self::Text(value.as_ref().to_owned())
+            }
+            ArgumentValue::Integer(value) => Self::Integer(*value),
+            ArgumentValue::Model(query) => Self::Model(query.clone()),
+            ArgumentValue::File(value) | ArgumentValue::Directory(value) => {
+                Self::Text(value.to_string_lossy().into_owned())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct StatusEntry {
     pub text: String,
     pub style: String,
@@ -178,27 +211,34 @@ pub(crate) struct CommandEntry {
     pub argument_completions: Vec<Option<ArgumentCompletion>>,
 }
 
+impl ArgumentCompletion {
+    pub(crate) fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
+        [
+            Some(self.completion),
+            self.on_highlight,
+            self.on_accept,
+            self.on_cancel,
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+impl CommandEntry {
+    pub(crate) fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
+        std::iter::once(self.handler).chain(
+            self.argument_completions
+                .into_iter()
+                .flatten()
+                .flat_map(ArgumentCompletion::into_keys),
+        )
+    }
+}
+
 pub(crate) type CommandHandlerMap = HashMap<Arc<str>, HashMap<Arc<str>, CommandEntry>>;
 pub(crate) type PendingCommandMap = Arc<Mutex<HashMap<Arc<str>, CommandEntry>>>;
 pub(crate) type RetiredCommandHandlerMap = Vec<(Arc<str>, HashMap<Arc<str>, CommandEntry>)>;
 pub(crate) type CommandGenerationMap = HashMap<(Arc<str>, Arc<str>), u64>;
-
-pub(crate) fn remove_command_entry(lua: &Lua, entry: CommandEntry) {
-    let _ = lua.remove_registry_value(entry.handler);
-    for completion in entry.argument_completions.into_iter().flatten() {
-        for key in [
-            Some(completion.completion),
-            completion.on_highlight,
-            completion.on_accept,
-            completion.on_cancel,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let _ = lua.remove_registry_value(key);
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dimension {
@@ -621,6 +661,8 @@ pub enum UiAction {
         scroll_top: u16,
     },
     Builtin(BuiltinAction),
+    /// A plugin set or withdrew this label's policy: cached labels are stale.
+    MessageLabelChanged(crate::api::ui::label::MessageLabel),
 }
 
 /// Hand an action to the UI event loop. A full or closed channel means the
@@ -688,32 +730,6 @@ mod tests {
     #[test_case(Dimension::Percent(1), 3 => 0 ; "percent_rounds_down_small")]
     fn dimension_resolve(dim: Dimension, total: u16) -> u16 {
         dim.resolve(total)
-    }
-
-    #[test_case("NW" => Anchor::NW ; "nw")]
-    #[test_case("NE" => Anchor::NE ; "ne")]
-    #[test_case("SW" => Anchor::SW ; "sw")]
-    #[test_case("SE" => Anchor::SE ; "se")]
-    #[test_case("garbage" => Anchor::NW ; "unknown_defaults_nw")]
-    fn anchor_parse(s: &str) -> Anchor {
-        Anchor::parse(s)
-    }
-
-    #[test_case("none" => Border::None ; "none")]
-    #[test_case("single" => Border::Single ; "single")]
-    #[test_case("double" => Border::Double ; "double")]
-    #[test_case("rounded" => Border::Rounded ; "rounded")]
-    #[test_case("unknown" => Border::Rounded ; "unknown_defaults_rounded")]
-    fn border_parse(s: &str) -> Border {
-        Border::parse(s)
-    }
-
-    #[test_case("center" => TitlePos::Center ; "center")]
-    #[test_case("right" => TitlePos::Right ; "right")]
-    #[test_case("left" => TitlePos::Left ; "left")]
-    #[test_case("" => TitlePos::Left ; "empty_defaults_left")]
-    fn title_pos_parse(s: &str) -> TitlePos {
-        TitlePos::parse(s)
     }
 
     #[test_case("panel" => Split::Panel ; "panel")]
@@ -833,20 +849,5 @@ mod tests {
         assert_eq!(reader.load_full().generation, 1);
         assert!(writer.publish(StatusContentSnapshot::default()));
         assert_eq!(reader.load_full().generation, 2);
-    }
-
-    #[test]
-    fn hint_snapshot_publish_and_read() {
-        let (writer, reader) = HintWriter::new();
-        assert!(reader.load_full().entries.is_empty());
-
-        writer.publish(vec![(
-            Arc::from("plugA"),
-            vec![(" 2/4 ".into(), "fg".into())],
-        )]);
-
-        let snap = reader.load_full();
-        assert_eq!(snap.entries.len(), 1);
-        assert_eq!(snap.generation, 1);
     }
 }

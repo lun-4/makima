@@ -70,10 +70,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    env:
-      # The runner ships libssl-dev, so skip the two minute vendored OpenSSL
-      # build on a cache miss. Windows has none and keeps vendoring.
-      OPENSSL_NO_VENDOR: 1
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -89,8 +85,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    env:
-      OPENSSL_NO_VENDOR: 1
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -155,7 +149,7 @@ jobs:
             Remove-Item -LiteralPath $root -Recurse -Force
           }
       # One build for every test binary; the subset lives in .config/nextest.toml.
-      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui --lib --test plugin_host
+      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui --lib --test integration
       - run: just lint
       - run: just build
 
@@ -175,7 +169,7 @@ jobs:
       - run: brew install ripgrep
       - run: just lint
       # The release workflow runs the full suite on macOS.
-      - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-match -p makima-lua -p makima-ui --lib --test plugin_host
+      - run: cargo nextest run --profile ci-macos -p makima-agent -p makima-storage -p makima-match -p makima-lua -p makima-ui --lib --test integration
 
   ci-pass:
     name: CI
@@ -183,5 +177,13 @@ jobs:
     needs: [fmt, fmt-lua, lint, test, machete, windows, macos]
     runs-on: ubuntu-latest
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+      # A cancelled macOS job means GitHub found no runner, not that a test failed.
+      - if: >-
+          contains(needs.*.result, 'failure') ||
+          needs.fmt.result == 'cancelled' ||
+          needs.fmt-lua.result == 'cancelled' ||
+          needs.lint.result == 'cancelled' ||
+          needs.test.result == 'cancelled' ||
+          needs.machete.result == 'cancelled' ||
+          needs.windows.result == 'cancelled'
         run: exit 1

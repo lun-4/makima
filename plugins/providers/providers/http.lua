@@ -2,6 +2,7 @@
 -- error responses and buffered bodies.
 
 local codec = require("providers.codec")
+local util = require("providers.util")
 
 local M = {}
 
@@ -11,15 +12,10 @@ local ERROR_BODY_TRUNCATED = "\n[response body truncated]"
 local RETRY_AFTER_HEADER = "retry-after"
 local CONTENT_TYPE = "Content-Type"
 local JSON_TYPE = "application/json"
--- How `makima.net.send` reports a connection never made and a stalled read.
-local CONNECT_FAILED = "could not connect"
-local IDLE_TIMEOUT = "idle timeout"
+local CONTRACT = makima.api.provider_contract()
+local RETRY = CONTRACT.retry
 
-M.CONFIG_KIND = "config"
-
-local function trim(text)
-  return text:match("^%s*(.-)%s*$")
-end
+M.CONFIG_KIND = CONTRACT.config_kind
 
 -- A failure the host does not retry, for missing keys, settings or
 -- credentials that only the user can fix.
@@ -50,12 +46,12 @@ function M.classify(err)
     classified.retry = codec.status_retry(err.status)
   else
     local message = err.message or ""
-    if message:find(CONNECT_FAILED, 1, true) then
-      classified.retry = "connect"
-    elseif message:find(IDLE_TIMEOUT, 1, true) then
-      classified.retry = "timeout"
+    if message:find(CONTRACT.send_errors.connect, 1, true) then
+      classified.retry = RETRY.connect
+    elseif message:find(CONTRACT.send_errors.idle_timeout, 1, true) then
+      classified.retry = RETRY.timeout
     else
-      classified.retry = "transient"
+      classified.retry = RETRY.transient
     end
   end
   return classified
@@ -78,7 +74,7 @@ end
 local function env_keys(env_var)
   local keys = {}
   for part in (makima.uv.os_getenv(env_var) or ""):gmatch("[^,]+") do
-    local key = trim(part)
+    local key = util.trim(part)
     if key ~= "" then
       keys[#keys + 1] = key
     end
@@ -244,7 +240,7 @@ function M.error(response)
   if truncated then
     message = message:sub(1, MAX_ERROR_BYTES - #ERROR_BODY_TRUNCATED) .. ERROR_BODY_TRUNCATED
   end
-  if trim(message) == "" then
+  if util.trim(message) == "" then
     message = "HTTP " .. response.status
   end
   return codec.api_error(response.status, message, M.retry_after(response))

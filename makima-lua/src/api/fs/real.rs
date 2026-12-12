@@ -5,7 +5,8 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use makima_agent::GrepFileEntry;
-use makima_agent::tools::grep::GrepParams;
+use makima_agent::paths::{mtime, resolve_search_path, walk_builder_opts};
+use makima_agent::tools::grep::{GrepParams, grep_search};
 
 use crate::runtime::MutationGuard;
 
@@ -17,6 +18,11 @@ use super::{
 /// Production backend: the exact semantics `makima.fs` always had — symlinks,
 /// gitignore, permissions, real mtimes.
 pub struct RealFs;
+
+/// `makima.fs` resolves relative paths against the directory makima runs in.
+fn process_cwd() -> Result<PathBuf, FsError> {
+    std::env::current_dir().map_err(|error| FsError::Message(format!("cwd error: {error}")))
+}
 
 pub(crate) async fn mutate<T: Send + 'static>(
     operation: impl FnOnce() -> std::io::Result<T> + Send + 'static,
@@ -156,14 +162,13 @@ impl FsBackend for RealFs {
     ) -> BoxFuture<'_, Result<Vec<String>, FsError>> {
         Box::pin(async move {
             smol::unblock(move || {
-                let root = makima_agent::tools::resolve_search_path(path.as_deref())
+                let root = resolve_search_path(path.as_deref(), &process_cwd()?)
                     .map_err(FsError::Message)?;
                 let pattern_refs: Vec<&str> = patterns.iter().map(|s| s.as_str()).collect();
 
-                let walker =
-                    makima_agent::tools::walk_builder_opts(&root, &pattern_refs, gitignore)
-                        .map_err(FsError::Message)?
-                        .build();
+                let walker = walk_builder_opts(&root, &pattern_refs, gitignore)
+                    .map_err(FsError::Message)?
+                    .build();
 
                 let iter = walker
                     .flatten()
@@ -173,7 +178,7 @@ impl FsBackend for RealFs {
                     let mut entries: Vec<_> = iter
                         .filter_map(|e| {
                             let p = e.into_path();
-                            let mt = makima_agent::tools::mtime(&p);
+                            let mt = mtime(&p);
                             p.to_str().map(|s| (mt, s.to_owned()))
                         })
                         .collect();
@@ -203,10 +208,8 @@ impl FsBackend for RealFs {
         params: GrepParams,
     ) -> BoxFuture<'_, Result<(PathBuf, Vec<GrepFileEntry>), FsError>> {
         Box::pin(async move {
-            smol::unblock(move || {
-                makima_agent::tools::grep::grep_search(params).map_err(FsError::Message)
-            })
-            .await
+            smol::unblock(move || grep_search(params, &process_cwd()?).map_err(FsError::Message))
+                .await
         })
     }
 }

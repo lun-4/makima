@@ -6,6 +6,8 @@ use std::{
 
 use thiserror::Error;
 
+use crate::spec::{ModelQuery, parse_model_selection};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticArgumentKind {
     String,
@@ -51,6 +53,7 @@ pub enum ArgumentKind {
     },
     File,
     Directory,
+    Model,
 }
 
 impl From<StaticArgumentKind> for ArgumentKind {
@@ -111,6 +114,7 @@ impl ArgumentKind {
             Self::Enum(_) | Self::EnumWithDefault { .. } => "enum",
             Self::File => "file",
             Self::Directory => "directory",
+            Self::Model => "model",
         }
     }
 }
@@ -257,6 +261,7 @@ pub struct ParsedToken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgumentValue {
     String(Arc<str>),
+    Model(ModelQuery),
     Integer(i64),
     Enum(Arc<str>),
     File(PathBuf),
@@ -268,7 +273,7 @@ impl ArgumentValue {
         match self {
             Self::String(value) | Self::Enum(value) => Some(value),
             Self::File(value) | Self::Directory(value) => value.to_str(),
-            Self::Integer(_) => None,
+            Self::Integer(_) | Self::Model(_) => None,
         }
     }
 }
@@ -620,6 +625,9 @@ fn parse_value(
     let value = token.value.as_ref();
     let result = match &argument.kind {
         ArgumentKind::String => Ok(ArgumentValue::String(Arc::clone(&token.value))),
+        ArgumentKind::Model => parse_model_selection(&token.value)
+            .map(ArgumentValue::Model)
+            .map_err(|error| Arc::from(error.to_string())),
         ArgumentKind::Integer => value
             .parse::<i64>()
             .ok()
@@ -752,6 +760,8 @@ pub fn resolve_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::ModelName;
+    use makima_domain::{Effort, ModelId, ModelSettingsPatch, ThinkingConfig};
 
     #[test]
     fn lexer_decodes_quotes_and_fragments() {
@@ -844,6 +854,40 @@ mod tests {
             parsed.get("directory"),
             Some(&ArgumentValue::Directory(PathBuf::from("target")))
         );
+    }
+
+    #[test]
+    fn model_argument_kind_parses_each_token_as_a_selection() {
+        let mut model = PositionalArgument::optional("model", ArgumentKind::Model);
+        model.variadic = true;
+        let schema: Arc<[PositionalArgument]> = Arc::from([model]);
+        assert_eq!(ArgumentKind::Model.type_name(), "model");
+        let high = ModelSettingsPatch {
+            thinking: Some(ThinkingConfig::Effort(Effort::High)),
+            fast: None,
+        };
+        let gpt = || Some(ModelName::Id(ModelId::new("openai", "gpt-5")));
+        for (input, expected) in [
+            ("openai/gpt-5", vec![(gpt(), ModelSettingsPatch::default())]),
+            (
+                "openai/gpt-5 thinking=high",
+                vec![(gpt(), ModelSettingsPatch::default()), (None, high)],
+            ),
+            ("openai/gpt-5{thinking=high}", vec![(gpt(), high)]),
+        ] {
+            let parsed = parse_positional(input, schema.clone()).unwrap();
+            let values: Vec<_> = parsed
+                .variadic("model")
+                .unwrap()
+                .iter()
+                .map(|value| match value {
+                    ArgumentValue::Model(query) => (query.model.clone(), query.settings),
+                    _ => panic!("model argument must parse as model values"),
+                })
+                .collect();
+            assert_eq!(values, expected);
+        }
+        assert!(parse_positional("/no-provider", schema).is_err());
     }
 
     #[test]

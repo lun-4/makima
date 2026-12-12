@@ -152,8 +152,8 @@ mod tests {
     use super::*;
     use crate::components::key;
     use crate::components::keybindings::key as kb;
+    use crate::theme::InMemoryThemesProvider;
     use crate::theme::Theme;
-    use crate::theme::{InMemoryThemesProvider, theme_test_guard};
     use crossterm::event::KeyCode;
     use std::sync::Mutex;
     use test_case::test_case;
@@ -233,25 +233,36 @@ mod tests {
         assert_eq!(provider.persisted_name(), Some(selected));
     }
 
+    fn open_and_move_down(provider: &Arc<InMemoryThemesProvider>) -> (ThemePicker, String) {
+        let mut picker = ThemePicker::new(provider.clone());
+        picker.open();
+        let original = provider.current_theme_name();
+        picker.handle_key(key(KeyCode::Down));
+        assert_ne!(provider.current_theme_name(), original);
+        (picker, original)
+    }
+
     #[test]
-    fn enter_closes() {
-        let _guard = theme_test_guard();
-        let mut p = ThemePicker::new(Arc::new(InMemoryThemesProvider::bundled()));
-        p.open();
-        let action = p.handle_key(key(KeyCode::Enter));
+    fn enter_persists_selection_and_closes() {
+        let provider = Arc::new(InMemoryThemesProvider::bundled());
+        let (mut picker, _) = open_and_move_down(&provider);
+        let previewed = provider.current_theme_name();
+        let action = picker.handle_key(key(KeyCode::Enter));
         assert!(matches!(action, ThemePickerAction::Closed));
-        assert!(!p.is_open());
+        assert!(!picker.is_open());
+        assert_eq!(provider.current_name(), Some(previewed.clone()));
+        assert_eq!(provider.persisted_name(), Some(previewed));
     }
 
     #[test_case(key(KeyCode::Esc) ; "escape_restores_and_closes")]
     #[test_case(kb::QUIT.to_key_event() ; "ctrl_c_restores_and_closes")]
-    fn cancel_restores(cancel_key: crossterm::event::KeyEvent) {
-        let _guard = theme_test_guard();
-        let mut p = ThemePicker::new(Arc::new(InMemoryThemesProvider::bundled()));
-        p.open();
-        p.handle_key(key(KeyCode::Down));
-        let action = p.handle_key(cancel_key);
+    fn cancel_restores(cancel_key: KeyEvent) {
+        let provider = Arc::new(InMemoryThemesProvider::bundled());
+        let (mut picker, original) = open_and_move_down(&provider);
+        let action = picker.handle_key(cancel_key);
         assert!(matches!(action, ThemePickerAction::Closed));
-        assert!(!p.is_open());
+        assert!(!picker.is_open());
+        assert_eq!(provider.current_theme_name(), original);
+        assert_eq!(provider.persisted_name(), None);
     }
 }

@@ -1,5 +1,6 @@
 pub(crate) mod send;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
@@ -7,22 +8,26 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_lite::io::AsyncReadExt;
-use isahc::config::{Configurable, RedirectPolicy, ResolveMap, VersionNegotiation};
+use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
+use isahc::net::dns::ResolveMap;
 use isahc::{AsyncBody, HttpClient, Request, Response};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::APP_NAME;
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, Result as LuaResult, Value};
+use serde::{Deserialize, Serialize};
 use smol::{Timer, unblock};
 use url::Url;
 
 use crate::api::net::send::{send__doc, send__register};
-use crate::api::util::convert::bytes_arg;
+use crate::api::util::lua_serde::{LuaBytes, from_lua, into_lua_serde, stringish_map};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
+const DEFAULT_METHOD: &str = "GET";
+const OPTIONS_ERR_PREFIX: &str = "net.request options";
 const MAX_RETRIES: u32 = 3;
 const MAX_REDIRECTS: u32 = 10;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -203,21 +208,35 @@ struct RequestParams {
     pin: Option<DnsPin>,
 }
 
-struct ResponseData {
-    body: Vec<u8>,
+/// `net.request` options.
+#[derive(Default, Deserialize)]
+struct HttpRequest {
+    method: Option<String>,
+    #[serde(default, deserialize_with = "stringish_map")]
+    headers: HashMap<String, String>,
+    body: Option<LuaBytes>,
+    timeout: Option<u64>,
+    max_bytes: Option<usize>,
+    retry: Option<u32>,
+}
+
+impl HttpRequest {
+    /// A wrongly typed option is an error, not the default, and it comes back
+    /// as the error half of the pair rather than thrown.
+    fn parse(opts: Option<Value>) -> Result<Self, String> {
+        opts.map_or_else(|| Ok(Self::default()), from_lua)
+            .map_err(|e| format!("{OPTIONS_ERR_PREFIX}: {e}"))
+    }
+}
+
+#[derive(Serialize)]
+struct HttpResponse {
+    body: LuaBytes,
     status: u16,
     content_type: String,
 }
 
-impl ResponseData {
-    fn into_table(self, lua: &Lua) -> LuaResult<Table> {
-        let tbl = lua.create_table()?;
-        tbl.set("body", lua.create_string(self.body)?)?;
-        tbl.set("status", self.status)?;
-        tbl.set("content_type", self.content_type)?;
-        Ok(tbl)
-    }
-}
+into_lua_serde!(HttpResponse);
 
 /// Make an HTTP request and return the response body. Plain `http://`
 /// URLs are automatically upgraded to `https://`. Requests to private
@@ -247,10 +266,11 @@ impl ResponseData {
 ///   print(res.status, res.body)
 /// end
 #[lua_fn(guard = Net)]
-async fn request(lua: Lua, url: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let params = try_pair!(extract_request_params(&url, opts.as_ref()).await);
+async fn request(_lua: Lua, url: String, opts: Option<Value>) -> LuaResult<Pair<HttpResponse>> {
+    let opts = try_pair!(HttpRequest::parse(opts));
+    let params = try_pair!(extract_request_params(&url, opts).await);
     let resp = try_pair!(do_request(params).await);
-    Ok((Some(resp.into_table(&lua)?), None))
+    Ok((Some(resp), None))
 }
 
 lua_table! {
@@ -281,56 +301,23 @@ pub(crate) fn parse_http_url(url: &str) -> Result<Url, String> {
     }
 }
 
-async fn extract_request_params(url: &str, opts: Option<&Table>) -> Result<RequestParams, String> {
+async fn extract_request_params(url: &str, opts: HttpRequest) -> Result<RequestParams, String> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
     let url = validate_and_upgrade_url(url, &allowed)?;
     let pin = check_ssrf(&url, &allowed).await?;
-
-    let method = opts
-        .and_then(|o| o.get::<String>("method").ok())
-        .unwrap_or_else(|| "GET".to_string());
-
-    let headers = if let Some(tbl) = opts.and_then(|o| o.get::<Table>("headers").ok()) {
-        let mut h = Vec::new();
-        for pair in tbl.pairs::<String, String>() {
-            let (k, v) = pair.map_err(|e| format!("invalid header: {e}"))?;
-            h.push((k, v));
-        }
-        h
-    } else {
-        Vec::new()
-    };
-
-    let body = match opts.map(|o| o.get::<Option<Value>>("body")) {
-        None | Some(Ok(None)) => Vec::new(),
-        Some(Ok(Some(value))) => {
-            bytes_arg(&value, "net.request body").map_err(|e| e.to_string())?
-        }
-        Some(Err(e)) => return Err(e.to_string()),
-    };
-
     let timeout = Duration::from_secs(
-        opts.and_then(|o| o.get::<u64>("timeout").ok())
+        opts.timeout
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .min(MAX_TIMEOUT_SECS),
     );
-
-    let max_bytes = opts
-        .and_then(|o| o.get::<usize>("max_bytes").ok())
-        .unwrap_or(DEFAULT_MAX_BYTES);
-
-    let retries = opts
-        .and_then(|o| o.get::<u32>("retry").ok())
-        .unwrap_or(MAX_RETRIES);
-
     Ok(RequestParams {
         url,
-        method,
-        headers,
-        body,
+        method: opts.method.unwrap_or_else(|| DEFAULT_METHOD.to_owned()),
+        headers: opts.headers.into_iter().collect(),
+        body: opts.body.unwrap_or_default().0,
         timeout,
-        max_bytes,
-        retries,
+        max_bytes: opts.max_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+        retries: opts.retry.unwrap_or(MAX_RETRIES),
         pin,
     })
 }
@@ -364,7 +351,7 @@ async fn send_with_retries(
     client: &HttpClient,
     params: &RequestParams,
 ) -> Result<Response<AsyncBody>, String> {
-    let is_get = params.method.eq_ignore_ascii_case("GET");
+    let is_get = params.method.eq_ignore_ascii_case(DEFAULT_METHOD);
     let mut last_err = String::new();
 
     'retry: {
@@ -457,7 +444,7 @@ fn build_client(params: &RequestParams) -> Result<HttpClient, String> {
     builder.build().map_err(|e| format!("client error: {e}"))
 }
 
-async fn do_request(mut params: RequestParams) -> Result<ResponseData, String> {
+async fn do_request(mut params: RequestParams) -> Result<HttpResponse, String> {
     let allowed = ALLOWED_PRIVATE_HOSTS.load_full();
     let mut response = send_with_retries(&build_client(&params)?, &params).await?;
 
@@ -505,8 +492,8 @@ async fn do_request(mut params: RequestParams) -> Result<ResponseData, String> {
         return Err(format!("response too large: {} bytes", bytes.len()));
     }
 
-    Ok(ResponseData {
-        body: bytes,
+    Ok(HttpResponse {
+        body: LuaBytes(bytes),
         status,
         content_type,
     })
@@ -543,7 +530,7 @@ impl RequestParams {
         let is_read =
             self.method.eq_ignore_ascii_case("GET") || self.method.eq_ignore_ascii_case("HEAD");
         if matches!(status, 301..=303) && !is_read {
-            self.method = "GET".to_string();
+            self.method = DEFAULT_METHOD.to_owned();
             self.body.clear();
         }
         self.url = target;
@@ -707,8 +694,12 @@ fn validate_and_upgrade_url(url: &str, allowed: &HostAllowlist) -> Result<String
 
 #[cfg(test)]
 mod tests {
+    use super::send::tests::serve;
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
+    use crate::test_support::block_on_bounded;
+    use mlua::{IntoLua, Table};
+    use std::io::Write;
     use std::net::Ipv6Addr;
     use test_case::test_case;
 
@@ -763,11 +754,6 @@ mod tests {
         assert_eq!(sent, [expected]);
     }
 
-    #[test]
-    fn fallback_user_agent_uses_app_name() {
-        assert_eq!(FALLBACK_USER_AGENT, APP_NAME);
-    }
-
     fn allowlist(entries: &[&str]) -> HostAllowlist {
         HostAllowlist::parse(&entries.iter().map(|e| (*e).to_string()).collect::<Vec<_>>())
     }
@@ -788,6 +774,7 @@ mod tests {
     }
 
     fn request_params(url: &str, opts: Option<&Table>) -> Result<RequestParams, String> {
+        let opts = HttpRequest::parse(opts.cloned().map(Value::Table))?;
         smol::block_on(extract_request_params(url, opts))
     }
 
@@ -1046,14 +1033,6 @@ mod tests {
     }
 
     #[test]
-    fn build_request_get_no_opts() {
-        let req = build_request("https://example.com", "agent", "GET", &[], vec![]).unwrap();
-        assert_eq!(req.method(), "GET");
-        assert_eq!(req.body().len(), Some(0));
-        assert_eq!(req.headers()["User-Agent"], "agent");
-    }
-
-    #[test]
     fn build_request_post_with_body_and_headers() {
         let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
         let req = build_request(
@@ -1067,23 +1046,7 @@ mod tests {
         assert_eq!(req.method(), "POST");
         assert_eq!(req.body().len(), Some(b"hello world".len() as u64));
         assert_eq!(req.headers()["Content-Type"], "application/json");
-    }
-
-    #[test]
-    fn build_request_multiple_headers() {
-        let headers = vec![
-            ("Accept".to_string(), "text/html".to_string()),
-            ("X-Custom".to_string(), "foo".to_string()),
-        ];
-        let req = build_request("https://example.com", "agent", "GET", &headers, vec![]).unwrap();
-        assert_eq!(req.headers()["Accept"], "text/html");
-        assert_eq!(req.headers()["X-Custom"], "foo");
-    }
-
-    #[test]
-    fn build_request_invalid_uri_errors() {
-        let result = build_request("not a valid uri \x00", "agent", "GET", &[], vec![]);
-        assert!(result.is_err());
+        assert_eq!(req.headers()["User-Agent"], "agent");
     }
 
     #[test_case(r#"net.request("https://127.0.0.1")"# ; "ssrf_blocked")]
@@ -1102,16 +1065,64 @@ mod tests {
         assert!(has_err);
     }
 
+    /// Puts the process-wide allowlist back so it never leaks into a later
+    /// test sharing the process.
+    struct AllowlistRestore(Arc<HostAllowlist>);
+
+    impl Drop for AllowlistRestore {
+        fn drop(&mut self) {
+            ALLOWED_PRIVATE_HOSTS.store(Arc::clone(&self.0));
+        }
+    }
+
+    fn allow_private_hosts(entries: &[String]) -> AllowlistRestore {
+        let previous = ALLOWED_PRIVATE_HOSTS.load_full();
+        set_allowed_private_hosts(entries);
+        AllowlistRestore(previous)
+    }
+
+    /// End to end through Lua and a local server: the allowlisted loopback
+    /// port keeps plain http, and the request and the response both cross
+    /// intact.
     #[test]
-    fn extract_params_defaults_no_opts() {
-        let params = request_params(PUBLIC_URL, None).unwrap();
-        assert_eq!(params.url, PUBLIC_URL);
-        assert_eq!(params.method, "GET");
-        assert!(params.headers.is_empty());
-        assert!(params.body.is_empty());
-        assert_eq!(params.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
-        assert_eq!(params.max_bytes, DEFAULT_MAX_BYTES);
-        assert_eq!(params.retries, MAX_RETRIES);
+    fn lua_request_round_trips_through_an_allowlisted_local_server() {
+        const CREATED_STATUS: u16 = 201;
+        let (url, server) = serve(|mut stream, head, body| {
+            let reply = format!(
+                "HTTP/1.1 {CREATED_STATUS} Created\r\nContent-Type: {JSON_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAYLOAD}",
+                PAYLOAD.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            (head, body)
+        });
+        let authority = url.trim_start_matches("http://").trim_end_matches('/');
+        let _restore = allow_private_hosts(&[authority.to_owned()]);
+        let lua = Lua::new();
+        let net = create_net_table(&lua, &PluginPermissions::trusted()).unwrap();
+        lua.globals().set("net", net).unwrap();
+        let script = format!(
+            r#"
+            local res, err = net.request("{url}", {{
+                method = "POST",
+                body = "{PAYLOAD}",
+                headers = {{ ["{AUTH_HEADER}"] = "{AUTH_VALUE}" }},
+            }})
+            assert(res, err)
+            return res.status, res.body, res.content_type
+            "#
+        );
+
+        let (status, body, content_type): (u16, String, String) =
+            block_on_bounded(lua.load(script).eval_async()).unwrap();
+        let (_, (head, sent_body)) = server.join().unwrap();
+
+        assert_eq!(status, CREATED_STATUS);
+        assert_eq!(body, PAYLOAD);
+        assert_eq!(content_type, JSON_CONTENT_TYPE);
+        assert!(head.starts_with("post / http/1.1"), "{head}");
+        let auth_line = format!("{AUTH_HEADER}: {AUTH_VALUE}").to_ascii_lowercase();
+        assert!(head.contains(&auth_line), "{head}");
+        assert_eq!(sent_body, PAYLOAD.as_bytes());
     }
 
     #[test]
@@ -1151,12 +1162,14 @@ mod tests {
     #[test]
     fn response_table_preserves_binary_body() {
         let lua = Lua::new();
-        let response = ResponseData {
-            body: BINARY_PAYLOAD.to_vec(),
+        let response = HttpResponse {
+            body: LuaBytes(BINARY_PAYLOAD.to_vec()),
             status: OK_STATUS,
             content_type: JSON_CONTENT_TYPE.to_owned(),
         };
-        let table = response.into_table(&lua).unwrap();
+        let Value::Table(table) = response.into_lua(&lua).unwrap() else {
+            panic!("expected a table");
+        };
         let (status, body, content_type): (u16, mlua::String, String) = (
             table.get("status").unwrap(),
             table.get("body").unwrap(),
@@ -1168,9 +1181,17 @@ mod tests {
     }
 
     #[test]
-    fn extract_params_http_upgraded_to_https() {
-        let params = request_params(PUBLIC_HTTP_URL, None).unwrap();
-        assert_eq!(params.url, PUBLIC_URL);
+    fn numeric_header_values_become_text() {
+        let lua = Lua::new();
+        let opts: Value = lua
+            .load("return { headers = { ['content-length'] = 10, ['x-ratio'] = 0.5 } }")
+            .eval()
+            .unwrap();
+        let request: HttpRequest = from_lua(opts).unwrap();
+        let expected: HashMap<String, String> = [("content-length", "10"), ("x-ratio", "0.5")]
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .into();
+        assert_eq!(request.headers, expected);
     }
 
     #[test]

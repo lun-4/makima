@@ -4,6 +4,7 @@
 
 use makima_domain::LockExt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -12,24 +13,27 @@ use flume::Sender;
 use futures::future::LocalBoxFuture;
 use makima_agent::cancel::CancelToken;
 use makima_config::providers::{self, ProvidersConfig};
+use makima_domain::Timeouts;
+use makima_domain::id::SessionRef;
 use makima_providers::login::{AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, PreparedProvider,
-    ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage, RegisteredProvider,
-    RequestDelivery, RequestDeliveryMarker, RequestOptions, RetryKind, StopReason, StreamResponse,
-    Timeouts, TokenUsage,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
+    PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage,
+    RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind, StopReason,
+    StreamResponse, ThinkingConfig, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use mlua::{
-    AnyUserData, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, RegistryKey,
-    SerializeOptions, Table, Value as LuaValue,
+    AnyUserData, FromLua, Function, IntoLuaMulti, Lua, MultiValue, RegistryKey, Value as LuaValue,
 };
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
+use crate::api::env::host_providers_file;
 use crate::api::provider::{ProviderSpec, ProviderStore};
+use crate::api::util::lua_serde::{error_text, from_lua, from_lua_data, table_expected, to_lua};
 use crate::api::util::memory::unlimited;
 use crate::ctx::{Ctx, PluginCtx};
 use crate::login_ui::LoginUi;
@@ -38,16 +42,25 @@ use crate::runtime::{Request, strip_traceback};
 pub(crate) const HOST_STOPPED: &str = "plugin host stopped";
 const NO_STREAM: &str = "provider instance has no stream function";
 const DELIVERY_MARKER_FIELD: &str = "request_delivery_marker";
-const DELIVERY_MARKER_AUTO: &str = "auto";
-const DELIVERY_MARKER_MANUAL: &str = "manual";
+pub(crate) const DELIVERY_MARKER_AUTO: &str = "auto";
+pub(crate) const DELIVERY_MARKER_MANUAL: &str = "manual";
 const DEFAULT_KEY_COUNT: usize = 1;
 const LOGIN_INCOMPLETE: &str = "login did not complete";
-const CONFIG_KIND: &str = "config";
-const RETRY_RATE_LIMIT: &str = "rate_limit";
-const RETRY_TRANSIENT: &str = "transient";
-const RETRY_CONNECT: &str = "connect";
-const RETRY_TIMEOUT: &str = "timeout";
-const RETRY_NONE: &str = "none";
+/// The `kind` of an error only the user can fix, which the host never retries.
+pub(crate) const CONFIG_KIND: &str = "config";
+/// The names an error's `retry` field may take, and the budget each selects.
+pub(crate) const RETRY_CLASSES: [(&str, Option<RetryKind>); 5] = [
+    ("rate_limit", Some(RetryKind::RateLimit)),
+    ("transient", Some(RetryKind::Transient)),
+    ("connect", Some(RetryKind::Connect)),
+    ("timeout", Some(RetryKind::Timeout)),
+    ("none", None),
+];
+const STATUS_INVALID: &str = "provider error status must be an integer from 0 through 65535";
+const INSTANCE_TYPE: &str = "provider instance";
+const KEY_COUNT_FIELD: &str = "key_count";
+const RETRY_AFTER_INVALID: &str =
+    "provider error retry_after must be a non-negative number of seconds";
 pub(crate) type ProviderJob = Box<dyn FnOnce(Lua) -> LocalBoxFuture<'static, ()> + Send>;
 /// The outer error is raised Lua; the inner one is what the provider returned.
 type JobResult<T> = mlua::Result<Result<T, AgentError>>;
@@ -56,15 +69,16 @@ pub(crate) fn build_registry(
     lua: &Lua,
     requests: &Sender<Request>,
     timeouts: Timeouts,
+    tiers: ModelTiers,
 ) -> ProviderRegistry {
-    let configs = Arc::new(ProviderConfigs::default());
+    let configs = Arc::new(ProviderConfigs::new(host_providers_file(lua)));
     let providers = lua
         .app_data_ref::<ProviderStore>()
         .map(|store| {
             store
                 .specs()
                 .iter()
-                .filter_map(|spec| match registered(lua, requests, spec, timeouts, &configs) {
+                .filter_map(|spec| match registered(lua, requests, spec, timeouts, &configs, &tiers) {
                     Ok(provider) => Some(provider),
                     Err(error) => {
                         warn!(provider = %spec.id, plugin = %spec.plugin, %error, "provider left out of registry");
@@ -74,7 +88,7 @@ pub(crate) fn build_registry(
                 .collect()
         })
         .unwrap_or_default();
-    ProviderRegistry::new(providers)
+    ProviderRegistry::new(providers, tiers)
 }
 
 fn registered(
@@ -83,6 +97,7 @@ fn registered(
     spec: &ProviderSpec,
     timeouts: Timeouts,
     configs: &Arc<ProviderConfigs>,
+    tiers: &ModelTiers,
 ) -> mlua::Result<RegisteredProvider> {
     let callbacks = Callbacks {
         id: Arc::clone(&spec.id),
@@ -112,6 +127,7 @@ fn registered(
         backend: Arc::new(LuaBackend {
             requests: requests.clone(),
             callbacks: Arc::new(callbacks),
+            tiers: tiers.clone(),
         }),
     })
 }
@@ -165,44 +181,52 @@ fn returned(values: MultiValue) -> Result<MultiValue, AgentError> {
 }
 
 fn returned_error(error: &LuaValue) -> AgentError {
-    let fields = match error {
-        LuaValue::Table(fields) => fields,
-        LuaValue::String(message) => return transport_error(message.to_string_lossy(), None),
-        other => return transport_error(other.type_name().to_owned(), None),
+    match error {
+        error if error.is_table() => table_error(error).unwrap_or_else(|malformed| malformed),
+        LuaValue::String(message) => transport_error(message.to_string_lossy(), None),
+        other => transport_error(other.type_name().to_owned(), None),
+    }
+}
+
+/// The error table a provider returns. A field of the wrong type is a
+/// provider bug; it fails as a config error naming the field rather than
+/// reading as absent.
+#[derive(Deserialize)]
+struct ProviderErrorFields {
+    #[serde(default)]
+    message: String,
+    kind: Option<String>,
+    retry: Option<String>,
+    status: Option<i64>,
+    retry_after: Option<f64>,
+    #[serde(default)]
+    overflow: bool,
+}
+
+fn table_error(fields: &LuaValue) -> Result<AgentError, AgentError> {
+    let fields: ProviderErrorFields = from_lua_data(fields.clone())
+        .map_err(|error| config_error(format!("provider error: {}", error_text(&error))))?;
+    let message = fields.message;
+    if fields.kind.as_deref() == Some(CONFIG_KIND) {
+        return Ok(config_error(message));
+    }
+    let retry = fields.retry.and_then(|class| retry_class(&class, &message));
+    let Some(status) = fields.status else {
+        return Ok(transport_error(message, retry));
     };
-    let message = fields
-        .get::<Option<String>>("message")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let kind = fields.get::<Option<String>>("kind").ok().flatten();
-    if kind.as_deref() == Some(CONFIG_KIND) {
-        return config_error(message);
-    }
-    let retry = fields
-        .get::<Option<String>>("retry")
-        .ok()
-        .flatten()
-        .and_then(|class| retry_class(&class, &message));
-    match fields.get::<LuaValue>("status").unwrap_or(LuaValue::Nil) {
-        LuaValue::Integer(status) if u16::try_from(status).is_ok() => AgentError::Api {
-            status: status as u16,
-            message,
-            retry_after: fields
-                .get::<Option<f64>>("retry_after")
-                .ok()
-                .flatten()
-                .and_then(|secs| Duration::try_from_secs_f64(secs).ok()),
-            overflow: fields
-                .get::<Option<bool>>("overflow")
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            retry,
-        },
-        LuaValue::Nil => transport_error(message, retry),
-        _ => config_error("provider error status must be an integer from 0 through 65535"),
-    }
+    let status = u16::try_from(status).map_err(|_| config_error(STATUS_INVALID))?;
+    Ok(AgentError::Api {
+        status,
+        message,
+        retry_after: fields
+            .retry_after
+            .map(|secs| {
+                Duration::try_from_secs_f64(secs).map_err(|_| config_error(RETRY_AFTER_INVALID))
+            })
+            .transpose()?,
+        overflow: fields.overflow,
+        retry,
+    })
 }
 
 fn transport_error(message: String, retry: Option<RetryKind>) -> AgentError {
@@ -212,15 +236,11 @@ fn transport_error(message: String, retry: Option<RetryKind>) -> AgentError {
 /// The budget an error's `retry` names. `none` and an unknown name are not
 /// retried; the unknown one is a provider bug worth a log line.
 fn retry_class(class: &str, message: &str) -> Option<RetryKind> {
-    match class {
-        RETRY_RATE_LIMIT => Some(RetryKind::RateLimit),
-        RETRY_TRANSIENT => Some(RetryKind::Transient),
-        RETRY_CONNECT => Some(RetryKind::Connect),
-        RETRY_TIMEOUT => Some(RetryKind::Timeout),
-        RETRY_NONE => None,
-        unknown => {
+    match RETRY_CLASSES.iter().find(|(name, _)| *name == class) {
+        Some((_, kind)) => *kind,
+        None => {
             warn!(
-                retry = unknown,
+                retry = class,
                 error = message,
                 "unknown retry class, not retrying"
             );
@@ -252,10 +272,6 @@ async fn call_with_ctx<T>(
         Ok(values) => decode(lua, Some(first(values))),
         Err(error) => Ok(Err(error)),
     }
-}
-
-pub(crate) fn serialize_options() -> SerializeOptions {
-    SerializeOptions::new().serialize_none_to_null(false)
 }
 
 struct Callbacks {
@@ -299,6 +315,7 @@ impl Callbacks {
 struct LuaBackend {
     requests: Sender<Request>,
     callbacks: Arc<Callbacks>,
+    tiers: ModelTiers,
 }
 
 impl LuaBackend {
@@ -334,6 +351,7 @@ impl ProviderBackend for LuaBackend {
     ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
         let requests = self.requests.clone();
         let callbacks = Arc::clone(&self.callbacks);
+        let tiers = self.tiers.clone();
         Box::pin(async move {
             let job_callbacks = Arc::clone(&callbacks);
             let config = callbacks.config();
@@ -349,13 +367,13 @@ impl ProviderBackend for LuaBackend {
             })
             .await?;
             let model = match adjusted {
-                Some(info) if info.id != model.id => {
+                Some(info) if *info.id != *model.id.id => {
                     return Err(config_error(format!(
                         "prepare returned model {:?} for {:?}",
-                        info.id, model.id
+                        info.id, model.id.id
                     )));
                 }
-                Some(info) => Model::from_info(&model.provider, &info),
+                Some(info) => Model::from_info(&model.id.provider, &info, &tiers),
                 None => model,
             };
             Ok(PreparedProvider {
@@ -382,11 +400,8 @@ impl ProviderBackend for LuaBackend {
             backend
                 .call_callback(
                     |callbacks| callbacks.discover.as_ref(),
-                    move |lua| {
-                        (lua.to_value_with(&config, serialize_options())?, refresh)
-                            .into_lua_multi(lua)
-                    },
-                    |lua, models| Ok(Ok(lua.from_value(models.unwrap_or(LuaValue::Nil))?)),
+                    move |lua| (to_lua(lua, &config)?, refresh).into_lua_multi(lua),
+                    |_, models| Ok(Ok(from_lua(models.unwrap_or(LuaValue::Nil))?)),
                 )
                 .await
         }))
@@ -410,7 +425,7 @@ impl ProviderBackend for LuaBackend {
                 Some(login)
             },
             move |lua| {
-                let config = lua.to_value_with(&config, serialize_options())?;
+                let config = to_lua(lua, &config)?;
                 (login_ui, config).into_lua_multi(lua)
             },
             |_, result| {
@@ -419,8 +434,10 @@ impl ProviderBackend for LuaBackend {
                     Some(LuaValue::Nil | LuaValue::Boolean(false)) => {
                         Err(config_error(LOGIN_INCOMPLETE))
                     }
-                    Some(LuaValue::Table(result)) => Ok(result.get("model")?),
-                    Some(_) => Ok(None),
+                    Some(result) => Ok(match from_lua_data(result)? {
+                        LoginReturn::Result(result) => result.model,
+                        LoginReturn::Other(_) => None,
+                    }),
                 })
             },
         );
@@ -442,7 +459,7 @@ impl ProviderBackend for LuaBackend {
         Some(self.call_callback(
             |callbacks| callbacks.auth_status.as_ref(),
             move |lua| config_arg(lua, &config),
-            |lua, status| Ok(Ok(lua.from_value(status.unwrap_or(LuaValue::Nil))?)),
+            |_, status| Ok(Ok(from_lua(status.unwrap_or(LuaValue::Nil))?)),
         ))
     }
 
@@ -461,19 +478,28 @@ type ConfigStamp = Option<(SystemTime, u64)>;
 /// `providers.toml` as of its last change, shared by a registry's providers
 /// so a discovery round across all of them parses it once. A login or a hand
 /// edit changes the file, and the next read sees it.
-#[derive(Default)]
-pub(crate) struct ProviderConfigs(Mutex<Option<(ConfigStamp, Arc<ProvidersConfig>)>>);
+pub(crate) struct ProviderConfigs {
+    path: PathBuf,
+    cached: Mutex<Option<(ConfigStamp, Arc<ProvidersConfig>)>>,
+}
 
 impl ProviderConfigs {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cached: Mutex::default(),
+        }
+    }
+
     fn current(&self) -> Arc<ProvidersConfig> {
-        let stamp = providers::file_stamp();
-        let mut cached = self.0.lock_unpoisoned();
+        let stamp = providers::file_stamp(&self.path);
+        let mut cached = self.cached.lock_unpoisoned();
         if let Some((cached_stamp, config)) = &*cached
             && *cached_stamp == stamp
         {
             return Arc::clone(config);
         }
-        let config = Arc::new(ProvidersConfig::load_or_default());
+        let config = Arc::new(ProvidersConfig::load_or_default_from(&self.path));
         *cached = Some((stamp, Arc::clone(&config)));
         config
     }
@@ -486,8 +512,7 @@ impl ProviderConfigs {
 }
 
 fn config_arg(lua: &Lua, config: &Value) -> mlua::Result<MultiValue> {
-    lua.to_value_with(config, serialize_options())?
-        .into_lua_multi(lua)
+    to_lua(lua, config)?.into_lua_multi(lua)
 }
 
 async fn prepare_instance(
@@ -500,25 +525,26 @@ async fn prepare_instance(
     let values = prepare
         .call_async::<MultiValue>((
             callbacks.ctx(lua)?,
-            lua.to_value_with(info, serialize_options())?,
-            lua.to_value_with(config, serialize_options())?,
+            to_lua(lua, info)?,
+            to_lua(lua, config)?,
         ))
         .await?;
     let mut values = match returned(values) {
         Ok(values) => values.into_iter(),
         Err(error) => return Ok(Err(error)),
     };
-    let Some(LuaValue::Table(instance)) = values.next() else {
+    let Some(instance) = values.next().filter(LuaValue::is_table) else {
         return Ok(Err(config_error("prepare must return an instance table")));
     };
-    if instance.get::<Option<Function>>("stream")?.is_none() {
+    let parsed = ProviderInstance::from_lua(instance.clone(), lua)?;
+    if parsed.method(InstanceMethod::Stream).is_none() {
         return Ok(Err(config_error(NO_STREAM)));
     }
     let adjusted = match values.next() {
         None | Some(LuaValue::Nil) => None,
-        Some(model) => Some(lua.from_value(model)?),
+        Some(model) => Some(from_lua(model)?),
     };
-    let delivery_marker = match instance.get::<LuaValue>(DELIVERY_MARKER_FIELD)? {
+    let delivery_marker = match parsed.delivery_marker {
         LuaValue::Nil => RequestDeliveryMarker::Auto,
         LuaValue::String(value) if value == DELIVERY_MARKER_AUTO => RequestDeliveryMarker::Auto,
         LuaValue::String(value) if value == DELIVERY_MARKER_MANUAL => RequestDeliveryMarker::Manual,
@@ -529,7 +555,7 @@ async fn prepare_instance(
             ))));
         }
     };
-    let key_count = instance_key_count(lua, callbacks, &instance).await?;
+    let key_count = instance_key_count(lua, callbacks, parsed.key_count).await?;
     Ok(Ok(PreparedInstance {
         instance: lua.create_registry_value(instance)?,
         adjusted,
@@ -545,21 +571,88 @@ struct PreparedInstance {
     delivery_marker: RequestDeliveryMarker,
 }
 
-async fn instance_key_count(
-    lua: &Lua,
-    callbacks: &Callbacks,
-    instance: &Table,
-) -> mlua::Result<usize> {
-    match instance.get::<LuaValue>("key_count")? {
-        LuaValue::Nil => Ok(DEFAULT_KEY_COUNT),
-        LuaValue::Function(key_count) => key_count.call_async(callbacks.ctx(lua)?).await,
-        key_count => lua.from_value(key_count),
+/// The instance functions the host calls by name.
+#[derive(Clone, Copy)]
+enum InstanceMethod {
+    Stream,
+    FetchUsage,
+    RefreshAuth,
+    ReloadAuth,
+    RotateKey,
+    EndConversation,
+}
+
+impl InstanceMethod {
+    const ALL: [Self; 6] = [
+        Self::Stream,
+        Self::FetchUsage,
+        Self::RefreshAuth,
+        Self::ReloadAuth,
+        Self::RotateKey,
+        Self::EndConversation,
+    ];
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::FetchUsage => "fetch_usage",
+            Self::RefreshAuth => "refresh_auth",
+            Self::ReloadAuth => "reload_auth",
+            Self::RotateKey => "rotate_key",
+            Self::EndConversation => "end_conversation",
+        }
     }
 }
 
+/// A prepared provider instance: a Lua object whose functions the host
+/// calls. It is read again at every call, so a provider may swap them.
+struct ProviderInstance {
+    methods: [Option<Function>; InstanceMethod::ALL.len()],
+    key_count: LuaValue,
+    delivery_marker: LuaValue,
+}
+
+impl FromLua for ProviderInstance {
+    fn from_lua(value: LuaValue, _: &Lua) -> mlua::Result<Self> {
+        let LuaValue::Table(instance) = &value else {
+            return Err(table_expected(&value, INSTANCE_TYPE));
+        };
+        let mut methods = [const { None }; InstanceMethod::ALL.len()];
+        for method in InstanceMethod::ALL {
+            methods[method as usize] = instance.get(method.key())?;
+        }
+        Ok(Self {
+            methods,
+            key_count: instance.get(KEY_COUNT_FIELD)?,
+            delivery_marker: instance.get(DELIVERY_MARKER_FIELD)?,
+        })
+    }
+}
+
+impl ProviderInstance {
+    fn method(&self, method: InstanceMethod) -> Option<Function> {
+        self.methods[method as usize].clone()
+    }
+}
+
+/// `key_count` is a number, or a function read at prepare and after each
+/// auth reload or refresh.
+async fn instance_key_count(
+    lua: &Lua,
+    callbacks: &Callbacks,
+    key_count: LuaValue,
+) -> mlua::Result<usize> {
+    match key_count {
+        LuaValue::Nil => Ok(DEFAULT_KEY_COUNT),
+        LuaValue::Function(key_count) => key_count.call_async(callbacks.ctx(lua)?).await,
+        key_count => from_lua(key_count),
+    }
+}
+
+/// The model as its own provider addresses it: the provider is implied.
 #[derive(Serialize)]
 struct RequestModel {
-    id: String,
+    id: Arc<str>,
     max_output_tokens: Option<u32>,
     context_window: u32,
 }
@@ -570,10 +663,24 @@ struct StreamRequest {
     system: String,
     messages: Vec<Message>,
     tools: Value,
-    #[serde(flatten)]
-    options: RequestOptions,
+    thinking: ThinkingConfig,
+    fast: bool,
     session_id: Option<SessionRef>,
     invocation: Invocation,
+}
+
+/// What a login callback returns: a table that may name the model id to
+/// default to, or any other truthy value.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LoginReturn {
+    Result(LoginResult),
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct LoginResult {
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -644,18 +751,18 @@ impl LuaProvider {
     /// result, or `None` when the instance has no such function.
     fn call<T: Send + 'static>(
         &self,
-        name: &'static str,
+        method: InstanceMethod,
         args: impl FnOnce(&Lua) -> mlua::Result<MultiValue> + Send + 'static,
         decode: impl FnOnce(&Lua, Option<LuaValue>) -> JobResult<T> + Send + 'static,
     ) -> impl Future<Output = Result<T, AgentError>> + Send + 'static {
-        self.call_extending_ctx(name, |_| Ok(None), args, decode)
+        self.call_extending_ctx(method, |_| Ok(None), args, decode)
     }
 
     /// `call`, with {extend} returning the `mark_request_delivery` only this
     /// call's ctx offers.
     fn call_extending_ctx<T: Send + 'static>(
         &self,
-        name: &'static str,
+        method: InstanceMethod,
         extend: impl FnOnce(&Lua) -> mlua::Result<Option<Function>> + Send + 'static,
         args: impl FnOnce(&Lua) -> mlua::Result<MultiValue> + Send + 'static,
         decode: impl FnOnce(&Lua, Option<LuaValue>) -> JobResult<T> + Send + 'static,
@@ -666,8 +773,8 @@ impl LuaProvider {
         async move {
             invoke(&requests, move |lua| {
                 Box::pin(async move {
-                    let instance: Table = lua.registry_value(&instance)?;
-                    let function = instance.get::<Option<Function>>(name)?;
+                    let instance: ProviderInstance = lua.registry_value(&instance)?;
+                    let function = instance.method(method);
                     let ctx = callbacks.call_ctx(&lua, extend(&lua)?)?;
                     call_with_ctx(&lua, ctx, function, args, decode).await
                 })
@@ -678,15 +785,17 @@ impl LuaProvider {
 
     /// Calls auth function {name}, then rereads the key count it may have
     /// changed.
-    fn call_auth(&self, name: &'static str) -> BoxFuture<'_, Result<(), AgentError>> {
+    fn call_auth(&self, method: InstanceMethod) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
-            self.call(name, no_args, |_, _| Ok(Ok(()))).await?;
+            self.call(method, no_args, |_, _| Ok(Ok(()))).await?;
             let callbacks = Arc::clone(&self.callbacks);
             let instance = Arc::clone(&self.instance);
             let key_count = invoke(&self.requests, move |lua| {
                 Box::pin(async move {
-                    let instance: Table = lua.registry_value(&instance)?;
-                    Ok(Ok(instance_key_count(&lua, &callbacks, &instance).await?))
+                    let instance: ProviderInstance = lua.registry_value(&instance)?;
+                    Ok(Ok(
+                        instance_key_count(&lua, &callbacks, instance.key_count).await?
+                    ))
                 })
             })
             .await?;
@@ -708,21 +817,22 @@ impl Provider for LuaProvider {
         system: &'a str,
         tools: &'a Value,
         event_tx: &'a Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         let request = StreamRequest {
             model: RequestModel {
-                id: model.id.clone(),
+                id: Arc::clone(&model.id.id),
                 max_output_tokens: model.max_output_tokens,
                 context_window: model.context_window,
             },
             system: system.to_owned(),
             messages: messages.to_vec(),
             tools: tools.clone(),
-            options: opts,
+            thinking: opts.thinking,
+            fast: opts.fast,
             session_id: session_id.cloned(),
             invocation: invocation.clone(),
         };
@@ -738,23 +848,23 @@ impl Provider for LuaProvider {
         let conversation_id = Arc::clone(&invocation.conversation_id);
         let operation_id = Arc::clone(&invocation.operation_id);
         let call = self.call_extending_ctx(
-            "stream",
+            InstanceMethod::Stream,
             move |lua| {
                 lua.create_function(move |_, ()| Ok(marker.mark_delivery()))
                     .map(Some)
             },
             move |lua| {
-                let emit = lua.create_function(move |lua, event: LuaValue| {
-                    Ok(emitter.send(lua.from_value(event)?))
+                let emit = lua.create_function(move |_, event: LuaValue| {
+                    Ok(emitter.send(from_lua(event)?))
                 })?;
-                let request = unlimited(lua, || lua.to_value_with(&request, serialize_options()))?;
+                let request = unlimited(lua, || to_lua(lua, &request))?;
                 (request, emit).into_lua_multi(lua)
             },
-            move |lua, result| {
+            move |_, result| {
                 let Some(result) = result else {
                     return Ok(Err(config_error(NO_STREAM)));
                 };
-                let result: StreamResult = lua.from_value(result)?;
+                let result: StreamResult = from_lua(result)?;
                 if manual && !delivery.is_delivered() {
                     warn!(
                         provider = %provider_id,
@@ -777,18 +887,22 @@ impl Provider for LuaProvider {
     }
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
-        Box::pin(self.call("fetch_usage", no_args, |lua, usage| match usage {
-            None | Some(LuaValue::Nil) => Ok(Ok(None)),
-            Some(usage) => Ok(Ok(Some(lua.from_value(usage)?))),
-        }))
+        Box::pin(self.call(
+            InstanceMethod::FetchUsage,
+            no_args,
+            |_, usage| match usage {
+                None | Some(LuaValue::Nil) => Ok(Ok(None)),
+                Some(usage) => Ok(Ok(Some(from_lua(usage)?))),
+            },
+        ))
     }
 
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        self.call_auth("refresh_auth")
+        self.call_auth(InstanceMethod::RefreshAuth)
     }
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        self.call_auth("reload_auth")
+        self.call_auth(InstanceMethod::ReloadAuth)
     }
 
     fn key_count(&self) -> usize {
@@ -796,7 +910,7 @@ impl Provider for LuaProvider {
     }
 
     fn rotate_key(&self) -> BoxFuture<'_, bool> {
-        let call = self.call("rotate_key", no_args, |_, rotated| {
+        let call = self.call(InstanceMethod::RotateKey, no_args, |_, rotated| {
             Ok(Ok(matches!(rotated, Some(LuaValue::Boolean(true)))))
         });
         Box::pin(async move {
@@ -815,7 +929,7 @@ impl Provider for LuaProvider {
         let conversation_id = conversation_id.to_owned();
         let args_id = conversation_id.clone();
         let call = self.call(
-            "end_conversation",
+            InstanceMethod::EndConversation,
             move |lua| (args_id, reason.to_string()).into_lua_multi(lua),
             |_, _| Ok(Ok(())),
         );
@@ -836,20 +950,20 @@ mod tests {
 
     use super::*;
 
+    const PROVIDERS_FILE: &str = "providers.toml";
     const PROVIDER: &str = "local";
     const FIRST_URL: &str = "http://first.test";
     const EDITED_URL: &str = "http://edited.example.test";
 
     fn write_section(dir: &TempDir, base_url: &str) {
         let file = format!("[{PROVIDER}]\nbase_url = \"{base_url}\"\n");
-        fs::write(dir.path().join("providers.toml"), file).unwrap();
+        fs::write(dir.path().join(PROVIDERS_FILE), file).unwrap();
     }
 
     #[test]
     fn provider_configs_parse_again_only_when_the_file_changes() {
         let dir = TempDir::new().unwrap();
-        makima_storage::paths::init_at(dir.path().to_path_buf()).unwrap();
-        let configs = ProviderConfigs::default();
+        let configs = ProviderConfigs::new(dir.path().join(PROVIDERS_FILE));
         assert_eq!(configs.section(PROVIDER), json!({}));
 
         write_section(&dir, FIRST_URL);

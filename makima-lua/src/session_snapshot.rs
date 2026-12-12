@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use makima_agent::{AgentEvent, AgentRef, Envelope, SharedMessages};
+use makima_domain::id::MakimaId;
+use makima_domain::{ModelId, StoredTokenUsage};
 use makima_providers::{ContentBlock, Message, MessageKind, Role, TokenUsage};
-use makima_storage::id::MakimaId;
-use makima_storage::sessions::StoredTokenUsage;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -40,12 +40,12 @@ pub struct SessionSnapshot {
 }
 
 /// The `usage` of a session snapshot: `{total, models}`, models sorted by
-/// total tokens descending, then spec. Costs are what each turn billed, `None`
+/// total tokens descending, then provider and id. Costs are what each turn billed, `None`
 /// when unpriced.
 pub fn session_usage(
     total: &TokenUsage,
     cost: Option<f64>,
-    models: &HashMap<String, StoredTokenUsage>,
+    models: &HashMap<ModelId, StoredTokenUsage>,
 ) -> Value {
     let mut models: Vec<_> = models.iter().collect();
     models.sort_by(|(a_model, a_usage), (b_model, b_usage)| {
@@ -58,7 +58,8 @@ pub fn session_usage(
         .into_iter()
         .map(|(model, usage)| {
             json!({
-                "model": model,
+                "provider": model.provider,
+                "id": model.id,
                 "input": usage.input,
                 "output": usage.output,
                 "cache_creation": usage.cache_creation,
@@ -212,13 +213,14 @@ pub(crate) fn not_live(id: MakimaId) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::EventHandleTestExt;
     use makima_agent::{AgentId, DoneReason, TurnCompleteEvent, TurnId, TurnOutcome};
     use makima_providers::Message;
 
     use test_case::test_case;
 
     use super::{AgentEvent, Envelope, EventHandle, HeadlessObserver, MakimaId, Ordering};
-    use super::{HashMap, StoredTokenUsage, TokenUsage, json, session_usage};
+    use super::{HashMap, ModelId, StoredTokenUsage, TokenUsage, json, session_usage};
 
     #[test_case((); "consecutive_turns")]
     fn status_tracks_turn_boundaries(_: ()) {
@@ -235,7 +237,7 @@ mod tests {
             observe(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
                 message: Message::user("go".into()),
                 usage: TokenUsage::default(),
-                model: String::new(),
+                model: ModelId::new("", ""),
                 cost: None,
                 context_size: None,
                 context_window: 0,
@@ -262,7 +264,7 @@ mod tests {
         };
         let usage_by_model = HashMap::from([
             (
-                "z/model".to_owned(),
+                ModelId::new("z", "model"),
                 StoredTokenUsage {
                     input: 5,
                     output: 5,
@@ -272,7 +274,7 @@ mod tests {
                 },
             ),
             (
-                "b/model".to_owned(),
+                ModelId::new("b", "model"),
                 StoredTokenUsage {
                     input: 14,
                     output: 1,
@@ -282,7 +284,7 @@ mod tests {
                 },
             ),
             (
-                "a/model".to_owned(),
+                ModelId::new("a", "model"),
                 StoredTokenUsage {
                     input: 10,
                     output: 0,
@@ -305,7 +307,8 @@ mod tests {
                 },
                 "models": [
                     {
-                        "model": "b/model",
+                        "provider": "b",
+                        "id": "model",
                         "input": 14,
                         "output": 1,
                         "cache_creation": 2,
@@ -313,7 +316,8 @@ mod tests {
                         "cost": 0.25,
                     },
                     {
-                        "model": "a/model",
+                        "provider": "a",
+                        "id": "model",
                         "input": 10,
                         "output": 0,
                         "cache_creation": 0,
@@ -321,7 +325,8 @@ mod tests {
                         "cost": 0.5,
                     },
                     {
-                        "model": "z/model",
+                        "provider": "z",
+                        "id": "model",
                         "input": 5,
                         "output": 5,
                         "cache_creation": 0,

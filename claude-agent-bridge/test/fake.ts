@@ -140,7 +140,7 @@ export class FakeSession implements Session {
   }
 }
 
-export const FAST_LIMITS: Limits = { idleMs: 60_000, orphanMs: 60_000, graceMs: 60_000, readyMs: 1_000, maxProcesses: 2 }
+export const FAST_LIMITS: Limits = { idleMs: 60_000, orphanMs: 60_000, graceMs: 60_000, readyMs: 1_000 }
 
 // A registry whose sessions play {scripts} in start order.
 export function harness(scripts: SDKMessage[][][] = [], probe: Probe = LOGGED_IN, limits: Limits = FAST_LIMITS) {

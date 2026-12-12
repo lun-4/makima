@@ -1,9 +1,18 @@
+use crate::BUNDLE;
+use makima_agent::SubmissionPresentation;
+use makima_agent::SubmitWhen;
+use makima_lua::test_support::PluginHostTestExt;
 use std::any::Any;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::actor::{ActorBackend, ActorEvent, AgentContextSnapshot, DeliveryStatus};
+use makima_agent::agent::compaction::{
+    CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
+    DEFAULT_REPLACE_REASON,
+};
 use makima_agent::context::{CONTEXT_CHANGED_NOTICE, root_context};
 use makima_agent::headless::{FrontendProfile, HeadlessBackend, HeadlessBackendOptions};
 use makima_agent::journal::SessionJournal;
@@ -14,16 +23,17 @@ use makima_agent::tools::{
 };
 use makima_agent::{
     AgentConfig, AgentEvent, AgentId, AgentInput, AgentManagerHandle, AgentMode, AgentParams,
-    AgentRef, CancelToken, EffectiveAgentConfig, Envelope, ModeRegistry, RunSettings, ToolOutput,
-    ToolOutputLines, TurnAdmissionOptions, TurnCancellationReason, TurnId, TurnOutcome,
+    AgentRef, CancelToken, CompactionStatus, EffectiveAgentConfig, Envelope, ModeRegistry,
+    RunSettings, ToolOutput, ToolOutputLines, TurnAdmissionOptions, TurnCancellationReason, TurnId,
+    TurnOutcome,
 };
-use makima_config::{ModelPolicy, PermissionsConfig, ProjectConfig};
+use makima_config::{PermissionsConfig, ProjectConfig};
+use makima_domain::id::SessionRef;
 use makima_lua::orchestration::TrustedTarget;
 use makima_lua::test_support::run_command;
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, RequestDelivery, Role, TokenUsage,
 };
-use makima_storage::id::SessionRef;
 use makima_storage::sessions::Session;
 use test_case::test_case;
 
@@ -38,6 +48,16 @@ const TOOL_BATCH_CALL_ID: &str = "tool-batch-call";
 const TOOL_BATCH_TOOL: &str = "absent_tool";
 const EXPLICIT_RESPONSE: &str = "visible explicit response";
 
+/// {future}, or a panic with `context()` once `TEST_TIMEOUT` passes: a guard
+/// against hangs, never a wait.
+async fn within<T>(future: impl Future<Output = T>, context: impl FnOnce() -> String) -> T {
+    futures_lite::future::or(future, async move {
+        smol::Timer::after(TEST_TIMEOUT).await;
+        panic!("{}", context());
+    })
+    .await
+}
+
 /// Waits for the actor's own settlement publication and asserts it names
 /// the presentation that settled last. Settlement is the actor's, never
 /// re-derived from a frontend mirror.
@@ -49,7 +69,7 @@ async fn await_settlement(
     let observed = Arc::clone(&seen);
     // Earlier settlements stay published, so skip past them rather than
     // assuming the next idle belongs to the work under test.
-    futures_lite::future::or(
+    within(
         async {
             loop {
                 let event = events.recv_async().await.unwrap();
@@ -63,12 +83,11 @@ async fn await_settlement(
                 }
             }
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!(
+        || {
+            format!(
                 "waiting for settlement of presentation {presentation}; saw {:?}",
                 seen.lock().unwrap()
-            );
+            )
         },
     )
     .await
@@ -126,8 +145,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     None,
                     String::new(),
                     TurnAdmissionOptions {
-                        already_displayed: true,
-                        displayed_presentation: Some(RUN_ID - 1),
+                        presentation: SubmissionPresentation {
+                            id: Some(RUN_ID - 1),
+                            already_displayed: true,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                 )
@@ -151,10 +173,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     make_input("folded user input"),
                     None,
                     String::new(),
-                    TurnAdmissionOptions {
-                        already_displayed: false,
-                        ..Default::default()
-                    },
+                    TurnAdmissionOptions::default(),
                 )
                 .unwrap();
             assert_eq!(
@@ -185,11 +204,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
             events.drain().for_each(drop);
         }
         let ticket = actor
-            .admit_turn_with_options(
+            .submit(
                 input,
                 None,
                 String::new(),
                 TurnAdmissionOptions {
+                    when: SubmitWhen::Queue,
                     provenance: makima_agent::actor::TurnProvenance {
                         origin: makima_agent::actor::TurnOrigin::Plugin,
                         ..Default::default()
@@ -213,7 +233,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
             (
                 Some(
                     actor
-                        .admit_turn(make_input("successor"), None, String::new())
+                        .submit(
+                            make_input("successor"),
+                            None,
+                            String::new(),
+                            SubmitWhen::Queue.into(),
+                        )
                         .unwrap(),
                 ),
                 RUN_ID + 1,
@@ -225,13 +250,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         let mut explicit_presentation = None;
         let mut visible = Vec::new();
         loop {
-            let envelope = futures_lite::future::or(events.recv_async(), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!(
+            let envelope = within(events.recv_async(), || {
+                format!(
                     "waiting for explicit streaming: actor={:?}, outcome={:?}, events={visible:?}",
                     actor.snapshot(),
                     ticket.peek()
-                );
+                )
             })
             .await
             .unwrap();
@@ -269,13 +293,12 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         } else {
             release.send(()).unwrap();
         }
-        let outcome = futures_lite::future::or(ticket.wait(), async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!(
+        let outcome = within(ticket.wait(), || {
+            format!(
                 "waiting for explicit settlement: actor={:?}, events={:?}",
                 actor.snapshot(),
                 events.drain().collect::<Vec<_>>()
-            );
+            )
         })
         .await;
         assert_eq!(
@@ -291,12 +314,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         let mut terminal = false;
         let mut successor_bubbles = Vec::new();
         loop {
-            let envelope = futures_lite::future::or(events.recv_async(), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!(
+            let envelope = within(events.recv_async(), || {
+                format!(
                     "waiting for successor streaming: actor={:?}",
                     actor.snapshot()
-                );
+                )
             })
             .await
             .unwrap();
@@ -350,12 +372,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                 // release before it can produce an outcome.
                 release.send(()).unwrap();
                 Some(
-                    futures_lite::future::or(successor.wait(), async {
-                        smol::Timer::after(TEST_TIMEOUT).await;
-                        panic!(
+                    within(successor.wait(), || {
+                        format!(
                             "waiting for successor settlement: actor={:?}",
                             actor.snapshot()
-                        );
+                        )
                     })
                     .await,
                 )
@@ -382,7 +403,7 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
         // the ticket the actor settles.
         // The app is only idle once every admitted turn has settled, so
         // keep folding the stream until it stops streaming.
-        futures_lite::future::or(
+        within(
             async {
                 while app.status == crate::components::Status::Streaming {
                     let Ok(envelope) = events.recv_async().await else {
@@ -391,12 +412,11 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                     app.update(crate::app::Msg::Agent(Box::new(envelope)));
                 }
             },
-            async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!(
+            || {
+                format!(
                     "app never left the streaming state: actor={:?}",
                     actor.snapshot()
-                );
+                )
             },
         )
         .await;
@@ -421,7 +441,7 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
     const FIRST_RUN: u64 = 7;
     const SHARED_CORRELATION: &str = "plugin-shared-correlation";
 
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let (backend, events) = BackendFixture::new();
             let make_input = || AgentInput::new("explicit root".into(), Vec::new());
@@ -461,7 +481,9 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
             actor.observe_presentation(FIRST_RUN - 1);
             let queue = crate::agent::shared_queue::actor_queue(Arc::new(actor.clone()));
             let mut app = crate::app::tests::actor_presentation_app(root.clone(), FIRST_RUN - 1);
-            let first = actor.admit_turn(make_input(), None, String::new()).unwrap();
+            let first = actor
+                .submit(make_input(), None, String::new(), SubmitWhen::Queue.into())
+                .unwrap();
             loop {
                 let envelope = events.recv_async().await.unwrap();
                 assert_eq!(envelope.presentation(), Some(FIRST_RUN));
@@ -482,7 +504,12 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 (
                     Some(
                         actor
-                            .admit_turn(make_input(), None, SHARED_CORRELATION.into())
+                            .submit(
+                                make_input(),
+                                None,
+                                SHARED_CORRELATION.into(),
+                                SubmitWhen::Queue.into(),
+                            )
                             .unwrap(),
                     ),
                     FIRST_RUN + 1,
@@ -532,13 +559,11 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                 crossterm::event::KeyCode::Char('c'),
                 crossterm::event::KeyModifiers::CONTROL,
             )));
-            let [crate::components::Action::CancelAgent { turn_id, run_id }] = actions.as_slice()
-            else {
-                panic!("UI cancel did not dispatch cancellation");
-            };
-            assert_eq!(*turn_id, Some(second.turn_id()));
-            assert_eq!(*run_id, FIRST_RUN);
-            let cancelled_turn_id = turn_id.unwrap();
+            assert!(
+                matches!(actions.as_slice(), [crate::components::Action::CancelAgent]),
+                "UI cancel did not dispatch cancellation"
+            );
+            let cancelled_turn_id = second.turn_id();
             // Cancellation fences every presentation at or below the id the
             // actor held when it cut, so the app never lands behind it.
             assert!(
@@ -568,7 +593,12 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
             } else {
                 Some(
                     actor
-                        .admit_turn(make_input(), None, SHARED_CORRELATION.into())
+                        .submit(
+                            make_input(),
+                            None,
+                            SHARED_CORRELATION.into(),
+                            SubmitWhen::Queue.into(),
+                        )
                         .unwrap(),
                 )
             };
@@ -601,17 +631,14 @@ fn ui_cancel_targets_buffered_active_root_without_cancelling_future_turn(deferre
                     .is_empty()
             );
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("buffered-root cancellation regression timed out");
-        },
+        || "buffered-root cancellation regression timed out".into(),
     ));
 }
 
 #[test_case(false; "root")]
 #[test_case(true; "child")]
 fn ordinary_submission_paths_have_runtime_parity(child: bool) {
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             const INITIAL: &str = "initial user instruction";
             const FOLLOWUPS: [&str; 2] =
@@ -781,10 +808,7 @@ fn ordinary_submission_paths_have_runtime_parity(child: bool) {
                     .is_empty()
             );
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("production queue folding timed out");
-        },
+        || "production queue folding timed out".into(),
     ));
 }
 
@@ -842,7 +866,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
     const INITIAL: &str = "request before steering";
     const STEERING: &str = "accepted but omitted steering";
     const FAILURE: &str = "gated provider failure";
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let (mut backend, events) = BackendFixture::new();
             backend.params.config.max_turns = budget.then_some(1);
@@ -894,10 +918,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
             assert_eq!(outcomes, [outcome]);
             assert!(manager.shutdown(TEST_TIMEOUT).await.timed_out.is_empty());
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("accepted steering failure did not settle");
-        },
+        || "accepted steering failure did not settle".into(),
     ));
 
     struct FailingQueueProvider {
@@ -913,7 +934,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
             _: &'a str,
             _: &'a serde_json::Value,
             _: &'a flume::Sender<makima_providers::ProviderEvent>,
-            _: makima_providers::RequestOptions,
+            _: makima_providers::ModelSettings,
             _: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -948,7 +969,7 @@ fn shared_instruction_failure_and_budget_outcomes(child: bool, budget: bool) {
 #[test_case(false; "main_does_not_join")]
 #[test_case(true; "nonmain_joins")]
 fn completion_policy_main_vs_nonmain(child: bool) {
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let manager = makima_agent::AgentManagerHandle::new(makima_agent::AgentLimits {
                 max_concurrent_agent_turns: 1,
@@ -1031,10 +1052,7 @@ fn completion_policy_main_vs_nonmain(child: bool) {
             assert!(manager.shutdown(TEST_TIMEOUT).await.timed_out.is_empty());
             assert!(requests.try_recv().is_err());
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("main/non-main completion policy did not settle");
-        },
+        || "main/non-main completion policy did not settle".into(),
     ));
 }
 
@@ -1051,7 +1069,7 @@ impl makima_providers::provider::Provider for QueueProvider {
         _: &'a str,
         _: &'a serde_json::Value,
         _: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _: makima_providers::RequestOptions,
+        _: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1112,7 +1130,7 @@ fn ui_submission_fires_one_turn_start() {
         let lifecycle = actor.subscribe_events();
         let manager = root.manager();
         let mut app = crate::app::tests::actor_presentation_app(root, 0);
-        let host = makima_lua::PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let host = makima_lua::PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
         host.load_source(
             "turn_start_count",
             r#"
@@ -1132,9 +1150,8 @@ fn ui_submission_fires_one_turn_start() {
         assert!(actions.is_empty());
         let submitted_run = app.run_id;
         loop {
-            let envelope = futures_lite::future::or(events.recv_async(), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("waiting for immediate response");
+            let envelope = within(events.recv_async(), || {
+                "waiting for immediate response".into()
             })
             .await
             .unwrap();
@@ -1148,7 +1165,7 @@ fn ui_submission_fires_one_turn_start() {
         release.send(()).unwrap();
         // Settlement is the actor's own publication: wait for its End
         // rather than racing a non-blocking drain.
-        futures_lite::future::or(
+        within(
             async {
                 loop {
                     match lifecycle.recv_async().await {
@@ -1158,10 +1175,7 @@ fn ui_submission_fires_one_turn_start() {
                     }
                 }
             },
-            async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("waiting for actor settlement: actor={:?}", actor.snapshot());
-            },
+            || format!("waiting for actor settlement: actor={:?}", actor.snapshot()),
         )
         .await;
         for envelope in events.drain() {
@@ -1207,7 +1221,7 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
         const MCP_DENIED: &str = "MCP denied";
         let expected = if enabled { MCP_EXECUTED } else { MCP_DENIED };
         let (mut backend, _events) = BackendFixture::new();
-        let host = makima_lua::PluginHost::new(Arc::clone(ToolRegistry::global_arc())).unwrap();
+        let host = makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
         backend.options.prompt_slots = host.event_handle().prompt_slot_source();
         backend.params.modes = host.event_handle().mode_registry();
         backend.params.permissions.set_yolo(true);
@@ -1299,12 +1313,10 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
             makima_commands::TargetCapabilities::ALL,
             Arc::new(McpCommandHost(pinned)),
         );
-        let outcome =
-            futures_lite::future::or(commands.dispatch_input(&target, COMMAND.into()), async {
-                smol::Timer::after(TEST_TIMEOUT).await;
-                panic!("command-origin MCP spawn timed out");
-            })
-            .await;
+        let outcome = within(commands.dispatch_input(&target, COMMAND.into()), || {
+            "command-origin MCP spawn timed out".into()
+        })
+        .await;
         assert!(
             matches!(
                 outcome,
@@ -1314,9 +1326,8 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
             ),
             "{outcome:?}"
         );
-        let action = futures_lite::future::or(actions.recv_async(), async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("command-origin MCP handler did not finish");
+        let action = within(actions.recv_async(), || {
+            "command-origin MCP handler did not finish".into()
         })
         .await
         .unwrap();
@@ -1324,6 +1335,126 @@ fn command_spawn_uses_production_mcp_template(enabled: bool, restricted: bool, p
             panic!("unexpected command-origin MCP action");
         };
         assert_eq!(text, expected);
+        root.actor().unwrap().close();
+        assert!(
+            manager
+                .shutdown(SHUTDOWN_TIMEOUT)
+                .await
+                .timed_out
+                .is_empty()
+        );
+    });
+}
+
+/// A standalone `/compact` that fails on a Lua child reaches the TUI through
+/// the child's own event stream and shows why in the child's chat.
+#[test]
+fn lua_child_standalone_compaction_failure_reaches_its_chat() {
+    smol::block_on(async {
+        const COMMAND: &str = "/ui-failing-child";
+        const STRATEGY: &str = "ui_failing";
+        const STRATEGY_ERROR: &str = "ui strategy gave up";
+        const RUN_ID: u64 = 1;
+        let (mut backend, events) = BackendFixture::new();
+        let host = makima_lua::PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
+        backend.options.prompt_slots = host.event_handle().prompt_slot_source();
+        backend.params.modes = host.event_handle().mode_registry();
+        let mut config = stub_policy();
+        config.settings.provider = Arc::new(CommandMcpProvider);
+        let config = config
+            .with_mode_def(ModeRegistry::builtin().get(&makima_agent::ModeId::Build))
+            .with_context(AgentContextSnapshot::new(PathBuf::from(TEST_CWD)));
+        let manager = makima_agent::AgentManagerHandle::new(Default::default()).unwrap();
+        let root_id = AgentId::generate();
+        let backend = backend.build(root_id);
+        let template = backend.template(&config);
+        let root = manager
+            .create_root_with_id_and_config(root_id, Some(config), Vec::new(), None, |_| {
+                Ok::<Box<dyn ActorBackend>, String>(Box::new(backend))
+            })
+            .await
+            .unwrap();
+        let orchestration = Arc::new(makima_lua::orchestration::AgentOrchestration::new(
+            Arc::new(arc_swap::ArcSwapOption::empty()),
+        ));
+        orchestration.register_root(
+            TrustedTarget {
+                target: root.clone(),
+                template,
+            },
+            None,
+        );
+        let pinned = TrustedTarget {
+            target: root.clone(),
+            template: makima_lua::orchestration::OrchestrationServices::template(
+                &*orchestration,
+                &root,
+            )
+            .unwrap(),
+        };
+        orchestration.select(Some(root.clone()));
+        host.event_handle()
+            .install_orchestration_services(orchestration);
+        host.load_source(
+            "ui_failing_child",
+            &format!(
+                r#"
+            makima.compaction.register("{STRATEGY}", function() error("{STRATEGY_ERROR}", 0) end)
+            makima.api.register_command({{
+                name = "{COMMAND}", tui_only = false,
+                handler = function(_, ctx)
+                    local child = assert(makima.agent.spawn(ctx, {{
+                        inherit_provider = true, tools = {{}}, compaction = "{STRATEGY}",
+                        messages = {{
+                            {{ role = "user", content = {{ {{ type = "text", text = "question" }} }} }},
+                            {{ role = "assistant", content = {{ {{ type = "text", text = "answer" }} }} }},
+                        }},
+                    }}))
+                    assert(assert(child:send(ctx, "first turn", {{ when = "idle" }})):wait(ctx))
+                    makima.ui.flash(child:id())
+                end,
+            }})
+        "#,
+            ),
+        )
+        .unwrap();
+        let actions = host.ui_action_rx();
+        let commands = host.command_registry();
+        let target = commands.bind_target(
+            makima_commands::TargetCapabilities::ALL,
+            Arc::new(McpCommandHost(pinned)),
+        );
+        within(
+            async {
+                commands.dispatch_input(&target, COMMAND.into()).await;
+                let Ok(makima_lua::UiAction::Flash(child)) = actions.recv_async().await else {
+                    panic!("the command did not report its child");
+                };
+                let child = manager.actor(child.parse().unwrap()).unwrap();
+                let mut app = crate::app::tests::actor_presentation_app(root.clone(), RUN_ID);
+                let run_id = child.reserve_presentation(child.presentation_id());
+                child.push_compact(run_id, None).unwrap();
+                loop {
+                    let envelope = events.recv_async().await.unwrap();
+                    let settled = envelope.subagent.is_some()
+                        && matches!(envelope.event, AgentEvent::CompactionDone { .. });
+                    app.update(crate::app::Msg::Agent(Box::new(envelope)));
+                    if settled {
+                        break;
+                    }
+                }
+                assert!(
+                    app.chats.iter().skip(1).any(|chat| {
+                        let text = chat.last_message_text();
+                        text.starts_with(crate::app::COMPACTION_FAILED)
+                            && text.contains(STRATEGY_ERROR)
+                    }),
+                    "no child chat shows the failure"
+                );
+            },
+            || "the child's compaction failure did not reach the TUI".into(),
+        )
+        .await;
         root.actor().unwrap().close();
         assert!(
             manager
@@ -1362,7 +1493,7 @@ impl makima_providers::provider::Provider for CommandMcpProvider {
         _: &'a str,
         _: &'a serde_json::Value,
         events: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _: makima_providers::RequestOptions,
+        _: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1415,7 +1546,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
     smol::block_on(async {
         const RUN_ID: u64 = 7;
         const CHILD_INPUT: &str = "child work";
-        futures_lite::future::or(async {
+        within(async {
             let (backend, events) = BackendFixture::new();
             let input = AgentInput::new("hello".into(), Vec::new());
             let (release, released) = flume::unbounded();
@@ -1440,7 +1571,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             let mut app =
                 crate::app::tests::actor_presentation_app(root.clone(), RUN_ID - 1);
             let actor_events = actor.subscribe_events();
-            let parent = active.then(|| actor.admit_turn(input, None, String::new()).unwrap());
+            let parent = active.then(|| actor.submit(input, None, String::new(), SubmitWhen::Queue.into()).unwrap());
             if active {
                 request_rx.recv_async().await.unwrap();
                 loop {
@@ -1463,7 +1594,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             ).await.unwrap();
             let child_actor = child.actor().unwrap();
             child_actor.configure_parent_delivery(true).unwrap();
-            let child_ticket = child_actor.admit_turn(child_input, None, String::new()).unwrap();
+            let child_ticket = child_actor.submit(child_input, None, String::new(), SubmitWhen::Queue.into()).unwrap();
             let outcome = child_ticket.wait().await;
             assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
             if active { release.send(()).unwrap(); }
@@ -1509,10 +1640,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
             }
             assert_eq!(consumed, 1);
             manager.shutdown(TEST_TIMEOUT).await;
-        }, async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("child completion did not reach the production TUI path");
-        }).await;
+        }, || "child completion did not reach the production TUI path".into()).await;
     });
 }
 
@@ -1520,7 +1648,7 @@ fn child_completion_reaches_production_tui_presentation(active: bool) {
 #[test_case(true; "child")]
 fn shared_consumption_wrapper_and_request_order(child: bool) {
     smol::block_on(async {
-        futures_lite::future::or(async {
+        within(async {
             let (backend, _events) = BackendFixture::new();
             let input = AgentInput::new("hello".into(), Vec::new());
             let (release, released) = flume::unbounded();
@@ -1555,7 +1683,7 @@ fn shared_consumption_wrapper_and_request_order(child: bool) {
             ).await.unwrap();
             let child_actor = child.actor().unwrap();
             child_actor.configure_parent_delivery(true).unwrap();
-            let child_ticket = child_actor.admit_turn(child_input, None, String::new()).unwrap();
+            let child_ticket = child_actor.submit(child_input, None, String::new(), SubmitWhen::Queue.into()).unwrap();
             let outcome = child_ticket.wait().await;
             assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
             let mut seen = Vec::new();
@@ -1608,10 +1736,7 @@ fn shared_consumption_wrapper_and_request_order(child: bool) {
                 _ => None,
             }).collect();
             assert_eq!(executed, [parent.turn_id()]);
-        }, async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("child completion did not reach the parent's follow-up request");
-        }).await;
+        }, || "child completion did not reach the parent's follow-up request".into()).await;
     });
 }
 
@@ -1628,7 +1753,7 @@ impl makima_providers::provider::Provider for ToolBatchProvider {
         _: &'a str,
         _: &'a serde_json::Value,
         _: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _: makima_providers::RequestOptions,
+        _: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1689,7 +1814,7 @@ impl makima_providers::provider::Provider for CompletionProvider {
         system: &'a str,
         tools: &'a serde_json::Value,
         events: &'a flume::Sender<makima_providers::ProviderEvent>,
-        options: makima_providers::RequestOptions,
+        options: makima_providers::ModelSettings,
         session: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -1716,7 +1841,7 @@ impl makima_providers::provider::Provider for ExplicitProvider {
         _: &'a str,
         _: &'a serde_json::Value,
         events: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _: makima_providers::RequestOptions,
+        _: makima_providers::ModelSettings,
         _: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -1746,17 +1871,63 @@ impl makima_providers::provider::Provider for ExplicitProvider {
     }
 }
 
+/// Holds the compaction until released, then replaces the history with
+/// [`COMPACTED_HISTORY`] and its [`COMPACTION_SUMMARY`].
+struct GatedStrategy {
+    entered: flume::Sender<()>,
+    release: flume::Receiver<()>,
+}
+
+const COMPACTED_HISTORY: &str = "compacted history";
+const COMPACTION_SUMMARY: &str = "summary of the compacted history";
+
+impl CompactionStrategy for GatedStrategy {
+    fn run<'a>(
+        &'a self,
+        call: CompactionCall,
+    ) -> makima_agent::tools::registry::BoxFuture<'a, Result<CompactionReplacement, CompactionError>>
+    {
+        Box::pin(async move {
+            self.entered.send_async(()).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            call.invocation.record(CompactionReplacement {
+                messages: vec![
+                    Message::user(COMPACTED_HISTORY.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: COMPACTION_SUMMARY.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                reason: DEFAULT_REPLACE_REASON.into(),
+                continue_message: ContinueMessage::Default,
+            })?;
+            call.invocation.take_replacement()
+        })
+    }
+}
+
 #[test_case(false; "success")]
 #[test_case(true; "cancelled")]
-fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
+fn idle_compaction_adopts_presentation_and_settles(cancel: bool) {
     smol::block_on(async {
         const PREVIOUS_PRESENTATION: u64 = 7;
+        const ORIGINAL: &str = "summarize this conversation";
+        const ANSWER: &str = "answer before compaction";
         let (mut backend, events) = BackendFixture::new();
-        backend.params.model_policy = Arc::new(ModelPolicy::new(&[], &["*".into()]).unwrap());
+        let (entered, entering) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
+        let registry = Arc::new(ToolRegistry::new());
+        registry.set_compaction_strategy(GatedStrategy {
+            entered,
+            release: released,
+        });
+        backend.params.registry = registry;
         let config = EffectiveAgentConfig::new(
             RunSettings {
-                provider: Arc::new(ExplicitProvider { release: released }),
+                provider: Arc::new(StubProvider),
                 model: crate::components::test_model(),
                 fast: false,
                 workflow: false,
@@ -1768,7 +1939,16 @@ fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
         let root = manager
             .create_root_with_config(
                 Some(config),
-                vec![Message::user("summarize this conversation".into())],
+                vec![
+                    Message::user(ORIGINAL.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: ANSWER.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ],
                 None,
                 |agent_id| Ok::<Box<dyn ActorBackend>, String>(Box::new(backend.build(agent_id))),
             )
@@ -1779,46 +1959,60 @@ fn idle_compaction_adopts_presentation_and_displays_progress(cancel: bool) {
         let actor_events = actor.subscribe_events();
         let mut app =
             crate::app::tests::actor_presentation_app(root.clone(), PREVIOUS_PRESENTATION);
-        actor.push_compact(PREVIOUS_PRESENTATION, None).unwrap();
+        app.status = crate::components::Status::Streaming;
+        let handle = actor.push_compact(PREVIOUS_PRESENTATION, None).unwrap();
         let presentation = PREVIOUS_PRESENTATION + 1;
-        loop {
-            let envelope = events.recv_timeout(TEST_TIMEOUT).unwrap();
-            assert_eq!(envelope.presentation(), Some(presentation));
-            let streamed = matches!(envelope.event, AgentEvent::TextDelta { .. });
-            app.update(crate::app::Msg::Agent(Box::new(envelope)));
-            assert_eq!(app.run_id, presentation);
-            assert_eq!(app.status, crate::components::Status::Streaming);
-            if streamed {
-                assert!(!app.main_chat().streaming_text_is_empty());
-                break;
-            }
-        }
+        entering.recv_async().await.unwrap();
         if cancel {
             actor.cancel_existing();
         } else {
             release.send(()).unwrap();
         }
-        loop {
+        let status = loop {
             let envelope = events.recv_timeout(TEST_TIMEOUT).unwrap();
-            let finished = matches!(
-                envelope.event,
-                AgentEvent::ControlComplete { .. } | AgentEvent::ControlError { .. }
-            );
+            assert_eq!(envelope.presentation(), Some(presentation));
+            let settled = match &envelope.event {
+                AgentEvent::CompactionDone { status, .. } => Some(*status),
+                _ => None,
+            };
             app.update(crate::app::Msg::Agent(Box::new(envelope)));
-            if finished {
-                break;
+            assert_eq!(app.run_id, presentation);
+            if let Some(status) = settled {
+                break status;
             }
-        }
-        if cancel {
-            assert!(matches!(
-                app.status,
-                crate::components::Status::Error { .. }
-            ));
+        };
+        assert_eq!(app.status, crate::components::Status::Idle);
+        let (expected, history) = if cancel {
+            (
+                CompactionStatus::Cancelled,
+                vec![Some(ORIGINAL), Some(ANSWER)],
+            )
         } else {
-            assert_eq!(app.status, crate::components::Status::Idle);
-            crate::app::tests::assert_actor_response(&mut app, EXPLICIT_RESPONSE);
-        }
+            (
+                CompactionStatus::Completed,
+                vec![Some(COMPACTED_HISTORY), Some(COMPACTION_SUMMARY)],
+            )
+        };
+        assert_eq!(status, expected);
+        let row = app.main_chat().last_message_text();
+        let header = if cancel {
+            crate::chat::COMPACTION_CANCELLED
+        } else {
+            crate::chat::COMPACTED_TEXT
+        };
+        assert!(row.starts_with(header), "{row}");
+        assert_eq!(row.contains(COMPACTION_SUMMARY), !cancel, "{row}");
+        assert_eq!(handle.wait().await.status(), expected);
+        assert_eq!(
+            actor
+                .committed_history()
+                .iter()
+                .map(|message| message.first_text_content())
+                .collect::<Vec<_>>(),
+            history
+        );
         await_settlement(&actor_events, presentation).await;
+        assert!(events.try_recv().is_err());
         assert!(
             manager
                 .shutdown(SHUTDOWN_TIMEOUT)
@@ -1838,7 +2032,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
     const RECORDED: &str = "recorded TUI project instructions";
     const CHANGED: &str = "changed TUI project instructions";
 
-    smol::block_on(futures_lite::future::or(
+    smol::block_on(within(
         async {
             let directory = tempfile::tempdir().unwrap();
             let instruction_path = directory.path().join(INSTRUCTION_FILE);
@@ -1869,7 +2063,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     let generation = manager.generation();
                     let history = actor.committed_history();
                     let mut session = Session::<Message, TokenUsage, ToolOutput>::new(
-                        &config.model.spec(),
+                        config.model.id.clone(),
                         &directory.path().to_string_lossy(),
                     );
                     session.bind_root_id(root_id).unwrap();
@@ -1930,10 +2124,11 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     }
                 }
                 let ticket = actor
-                    .admit_turn(
+                    .submit(
                         AgentInput::new(format!("context turn {turn}"), Vec::new()),
                         None,
                         String::new(),
+                        SubmitWhen::Queue.into(),
                     )
                     .unwrap();
                 let system = requests.recv_async().await.unwrap();
@@ -1980,10 +2175,7 @@ fn managed_tui_turns_keep_recorded_instructions_and_notice_once(remove: bool, re
                     .is_empty()
             );
         },
-        async {
-            smol::Timer::after(TEST_TIMEOUT).await;
-            panic!("managed TUI context regression timed out");
-        },
+        || "managed TUI context regression timed out".into(),
     ));
 }
 
@@ -2000,7 +2192,7 @@ impl makima_providers::provider::Provider for ContextProvider {
         system: &'a str,
         tools: &'a serde_json::Value,
         events: &'a flume::Sender<makima_providers::ProviderEvent>,
-        options: makima_providers::RequestOptions,
+        options: makima_providers::ModelSettings,
         session: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -2038,7 +2230,7 @@ impl makima_providers::provider::Provider for StubProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
+        _opts: makima_providers::ModelSettings,
         _session_id: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -2083,7 +2275,7 @@ impl BackendFixture {
             root_context: None,
             modes: Arc::new(ModeRegistry::builtin()),
             subagent_cancels: Arc::default(),
-            registry: Arc::clone(ToolRegistry::global_arc()),
+            registry: Arc::clone(ToolRegistry::global()),
             audience: ToolAudience::MAIN,
             question_mode: QuestionMode::Tui,
             interactive_reauth: true,

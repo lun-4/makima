@@ -4,57 +4,75 @@
 use makima_lua_macro::{lua_fn, lua_table};
 use std::sync::Arc;
 
-use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
-use mlua::{Lua, Result as LuaResult, Table};
+use makima_providers::{ModelId, ProviderRegistry, ThinkingConfig};
+use mlua::{Lua, Result as LuaResult, Value};
 
-use crate::api::util::pair::{Pair, err_pair};
+use crate::api::util::lua_serde::to_lua;
+use crate::api::util::pair::{Pair, err_pair, pair};
+use crate::api::util::selection::model_id_from_lua;
 
 const REGISTRY_UNAVAILABLE: &str = "provider registry unavailable";
 
-/// Describes a model by spec without addressing any agent. Unknown specs
-/// return an error.
+/// Describes a model without addressing any agent. Unknown providers return
+/// an error.
 ///
-/// @param spec string Model spec, e.g. `"anthropic/claude-sonnet-4-20250514"`.
-/// @return (table|nil, string|nil) `{spec, provider, id, tier, supports_thinking,
-///   supports_fast, context_window, max_output_tokens, pricing}`, or nil and an
-///   error. `max_output_tokens` is nil when unknown. `pricing` is
-///   `{input, output, cache_write, cache_read}` in USD per million tokens.
+/// @param model table|string The model's `{provider, id}`, or any table that
+///   carries them (a model or a selection); or its `"provider/model-id"` text.
+/// @return (table|nil, string|nil) The model: `{provider, id, tier,
+///   thinking_support, vision, fast_support, tool_examples, pricing,
+///   pricing_schedule, context_window, max_output_tokens, free}`, or nil and
+///   an error. `thinking_support` is `"no"`, `"yes"` or `"required"`;
+///   `fast_support` is a boolean or `"pending"`. Fields the provider leaves
+///   unknown are nil. `pricing` is `{input, output, cache_write, cache_read,
+///   fast}` in USD per million tokens.
 /// @example
-/// local info = assert(makima.model.info("anthropic/claude-sonnet-4-20250514"))
+/// local info = assert(makima.model.info({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
 #[lua_fn]
-fn info(lua: &Lua, spec: String) -> LuaResult<Pair<Table>> {
+fn info(lua: &Lua, model: Value) -> LuaResult<Pair<Value>> {
     let Some(providers) = lua.app_data_ref::<Arc<ProviderRegistry>>() else {
         return Ok(err_pair(REGISTRY_UNAVAILABLE));
     };
-    let model = match providers.model(&spec) {
+    let model = match model_id_from_lua(model) {
         Ok(model) => model,
-        Err(error) => return Ok(err_pair(error.to_string())),
+        Err(error) => return Ok(err_pair(error)),
     };
-    Ok((Some(model_table(lua, &model)?), None))
+    match providers.model(&model) {
+        Ok(model) => Ok((Some(to_lua(lua, &model)?), None)),
+        Err(error) => Ok(err_pair(error.to_string())),
+    }
 }
 
-/// The one Lua shape of a model, shared by `makima.model.info` and
-/// `makima.agent.resolve_model`.
-pub(crate) fn model_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
-    let table = lua.create_table()?;
-    table.set("spec", model.spec())?;
-    table.set("provider", model.provider.to_string())?;
-    table.set("id", model.id.clone())?;
-    table.set("tier", model.tier.to_string())?;
-    table.set(
-        "supports_thinking",
-        model.supports_thinking().unwrap_or(false),
-    )?;
-    table.set("supports_fast", model.supports_fast())?;
-    table.set("context_window", model.context_window)?;
-    table.set("max_output_tokens", model.max_output_tokens)?;
-    let pricing = lua.create_table()?;
-    pricing.set("input", model.pricing.input)?;
-    pricing.set("output", model.pricing.output)?;
-    pricing.set("cache_write", model.pricing.cache_write)?;
-    pricing.set("cache_read", model.pricing.cache_read)?;
-    table.set("pricing", pricing)?;
-    Ok(table)
+/// Formats a model as its canonical `"provider/model-id"` text, the form used
+/// for display and config. Inverse of `makima.model.parse`.
+///
+/// @param model table|string The model's `{provider, id}`, or any table that
+///   carries them (a model, a selection or a report; other keys are ignored);
+///   or its `"provider/model-id"` text.
+/// @return (string|nil, string|nil) The text, or nil and an error when the
+///   model is malformed.
+/// @example
+/// local text = assert(makima.model.format({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+#[lua_fn]
+fn format(_lua: &Lua, model: Value) -> LuaResult<Pair<String>> {
+    Ok(pair(
+        model_id_from_lua(model).map(|model| model.to_string()),
+    ))
+}
+
+/// Reads the canonical `"provider/model-id"` text, splitting on the first
+/// `/` so the id may contain more. Inverse of `makima.model.format`.
+///
+/// @param text string The model text.
+/// @return (table|nil, string|nil) `{provider, id}`, or nil and an error when
+///   the text has no `/` or an empty half.
+/// @example
+/// local model = assert(makima.model.parse("synthetic/hf:zai-org/GLM-4.7-Flash"))
+#[lua_fn]
+fn parse(lua: &Lua, text: String) -> LuaResult<Pair<Value>> {
+    match ModelId::parse(&text) {
+        Ok(model) => Ok((Some(to_lua(lua, &model)?), None)),
+        Err(error) => Ok(err_pair(error)),
+    }
 }
 
 /// Lists the thinking levels a selection accepts, from `off` to `max`. A
@@ -64,29 +82,45 @@ pub(crate) fn model_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
 /// @example
 /// local levels = makima.model.thinking_levels()
 #[lua_fn]
-fn thinking_levels(lua: &Lua) -> LuaResult<Table> {
-    lua.create_sequence_from(ThinkingConfig::options().iter().copied())
+fn thinking_levels(_lua: &Lua) -> LuaResult<Vec<&'static str>> {
+    Ok(ThinkingConfig::options().to_vec())
 }
 
 lua_table! {
     /// Model catalog reads that address no agent. `Agent:config`,
     /// `Agent:set_model` and `Agent:available_models` act on an agent.
     "makima.model" => pub(crate) fn create_model_table(),
-    DOCS [info, thinking_levels]
+    DOCS [info, format, parse, thinking_levels]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::util::convert::lua_to_json;
+    use crate::api::util::selection::MODEL_ARG_ERR;
     use makima_providers::test_util::offline_registry;
-    use makima_providers::{FastSupport, ModelInfo, ModelPricing};
-    use mlua::Value;
+    use makima_providers::{FastSupport, ModelId, ModelIdError, ModelInfo, ModelPricing};
+    use mlua::Table;
+    use test_case::test_case;
 
-    const SPEC: &str = "priced/model";
+    const PROVIDER: &str = "priced";
+    const MODEL: &str = "model";
     const CONTEXT_WINDOW: u32 = 42_000;
     const INPUT_RATE: f64 = 5.0;
     const CACHE_READ_RATE: f64 = 0.5;
+    const NESTED_ID: &str = "hf:zai-org/GLM-4.7-Flash";
+    const NESTED_PROVIDER: &str = "synthetic";
+
+    fn model_table(lua: &Lua) -> Table {
+        let model = create_model_table(lua).unwrap();
+        lua.globals().set("model", &model).unwrap();
+        model
+    }
+
+    fn eval_pair(lua: &Lua, chunk: &str) -> (Value, Option<String>) {
+        model_table(lua);
+        smol::block_on(lua.load(chunk).eval_async()).unwrap()
+    }
 
     #[test]
     fn info_without_registry_reports_it_unavailable() {
@@ -95,8 +129,10 @@ mod tests {
             .set("model", create_model_table(&lua).unwrap())
             .unwrap();
         let (info, err): (Value, Option<String>) = smol::block_on(
-            lua.load(format!("return model.info({SPEC:?})"))
-                .eval_async(),
+            lua.load(format!(
+                "return model.info({{ provider = {PROVIDER:?}, id = {MODEL:?} }})"
+            ))
+            .eval_async(),
         )
         .unwrap();
         assert!(info.is_nil());
@@ -106,9 +142,8 @@ mod tests {
     #[test]
     fn info_describes_the_model_registry_entry() {
         let lua = Lua::new();
-        let (provider, id) = Model::parse_spec(SPEC).unwrap();
         let registry = offline_registry(vec![(
-            provider,
+            PROVIDER,
             vec![ModelInfo {
                 context_window: Some(CONTEXT_WINDOW),
                 supports_fast: Some(FastSupport::Supported),
@@ -117,24 +152,81 @@ mod tests {
                     cache_read: CACHE_READ_RATE,
                     ..ModelPricing::ZERO
                 }),
-                ..ModelInfo::id_only(id.into())
+                ..ModelInfo::id_only(MODEL.into())
             }],
         )]);
-        let model = registry.model(SPEC).unwrap();
+        let model = registry.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
         lua.set_app_data(Arc::new(registry));
         lua.globals()
             .set("model", create_model_table(&lua).unwrap())
             .unwrap();
         let (info, err): (Value, Option<String>) = smol::block_on(
-            lua.load(format!("return model.info({SPEC:?})"))
-                .eval_async(),
+            lua.load(format!(
+                "local reported = model.info({{ provider = {PROVIDER:?}, id = {MODEL:?} }})\n\
+                 return model.info(reported)"
+            ))
+            .eval_async(),
         )
         .unwrap();
         let info = lua_to_json(&lua, &info).unwrap();
         assert_eq!(err, None);
-        assert_eq!(info["supports_fast"], model.supports_fast());
         assert_eq!(info["context_window"], model.context_window);
         assert_eq!(info["pricing"]["input"], model.pricing.input);
         assert_eq!(info["pricing"]["cache_read"], model.pricing.cache_read);
+        assert_eq!(info["provider"], PROVIDER);
+        assert_eq!(info["id"], MODEL);
+        assert_eq!(info["fast_support"], true);
+        assert!(info.get("max_output_tokens").is_none());
+    }
+
+    #[test_case("{ provider = \"priced\", id = \"model\" }", "priced/model"; "plain_table")]
+    #[test_case("{ provider = \"priced\", id = \"model\", tier = \"strong\", vision = true }", "priced/model"; "model_shaped")]
+    #[test_case("{ provider = \"priced\", id = \"model\", thinking = \"high\", fast = true }", "priced/model"; "selection_with_extras")]
+    #[test_case("{ provider = \"synthetic\", id = \"hf:zai-org/GLM-4.7-Flash\" }", "synthetic/hf:zai-org/GLM-4.7-Flash"; "multi_slash_id")]
+    fn format_writes_provider_slash_id(table: &str, expected: &str) {
+        let lua = Lua::new();
+        let (text, err) = eval_pair(&lua, &format!("return model.format({table})"));
+        assert_eq!(err, None);
+        assert_eq!(text.to_string().unwrap(), expected);
+    }
+
+    #[test_case("{ provider = \"priced\" }"; "missing_id")]
+    #[test_case("{ id = \"model\" }"; "missing_provider")]
+    #[test_case("{ provider = 1, id = \"model\" }"; "wrong_type")]
+    #[test_case("{ provider = \"\", id = \"model\" }"; "empty_provider")]
+    #[test_case("42"; "number")]
+    fn format_rejects_malformed_models(input: &str) {
+        let lua = Lua::new();
+        let (text, err) = eval_pair(&lua, &format!("return model.format({input})"));
+        assert!(text.is_nil());
+        assert_eq!(err.as_deref(), Some(MODEL_ARG_ERR));
+    }
+
+    #[test_case(PROVIDER, MODEL; "simple")]
+    #[test_case(NESTED_PROVIDER, NESTED_ID; "multi_slash_id")]
+    fn parse_inverts_format(provider: &str, id: &str) {
+        let lua = Lua::new();
+        let (parsed, err) = eval_pair(
+            &lua,
+            &format!(
+                "local text = model.format({{ provider = {provider:?}, id = {id:?} }})\n\
+                 return model.parse(text)"
+            ),
+        );
+        let parsed = lua_to_json(&lua, &parsed).unwrap();
+        assert_eq!(err, None);
+        assert_eq!(parsed["provider"], provider);
+        assert_eq!(parsed["id"], id);
+    }
+
+    #[test_case("noslash"; "no_slash")]
+    #[test_case("/model"; "empty_provider")]
+    #[test_case("provider/"; "empty_id")]
+    #[test_case(""; "empty_text")]
+    fn parse_rejects_malformed_text(text: &str) {
+        let lua = Lua::new();
+        let (parsed, err) = eval_pair(&lua, &format!("return model.parse({text:?})"));
+        assert!(parsed.is_nil());
+        assert_eq!(err, Some(ModelIdError::InvalidFormat.to_string()));
     }
 }

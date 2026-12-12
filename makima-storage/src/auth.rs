@@ -1,19 +1,18 @@
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread::sleep;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::debug;
 
-use crate::{StateDir, StorageError, atomic_write_permissions};
+use crate::lock::{Lock, LockError};
+use crate::{StateDir, StorageError, atomic_write_owner_only};
 
 const AUTH_DIR: &str = "auth";
 /// The dir under `auth/` that holds plugin stores, apart from provider files.
 pub const PLUGIN_STORES_DIR: &str = "plugins";
-const AUTH_FILE_MODE: u32 = 0o600;
 const REFRESH_BUFFER_SECS: u64 = 60;
 const LOCK_SUFFIX: &str = ".lock";
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -55,34 +54,14 @@ pub struct McpAuthData {
 /// answer by revoking the whole family instead of failing the one call. Waiting
 /// forever would be worse than the race though, since this runs on the ui
 /// thread too, so a lock that does not arrive in time is given up and the
-/// caller carries on as before.
-pub fn lock_exclusive(path: &Path) -> Option<File> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => {
-            fs::create_dir_all(path.parent()?).ok()?;
-            OpenOptions::new()
-                .write(true)
-                .truncate(false)
-                .create(true)
-                .open(path)
-                .ok()?
-        }
-    };
-    let deadline = Instant::now() + LOCK_WAIT;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => sleep(LOCK_POLL),
-            Err(_) => return None,
-        }
-    }
-}
-
-/// Every write replaces the token file, so the lock sits beside it under a name
-/// no loader reads.
-pub fn lock_tokens(dir: &StateDir, name: &str) -> Option<File> {
-    lock_exclusive(&auth_path(dir, &format!("{name}{LOCK_SUFFIX}")))
+/// caller carries on as before. Every write replaces the token file, so the
+/// lock sits beside it under a name no loader reads.
+pub fn lock_tokens(dir: &StateDir, name: &str) -> Result<Lock, LockError> {
+    Lock::acquire_within(
+        &auth_path(dir, &format!("{name}{LOCK_SUFFIX}")),
+        LOCK_WAIT,
+        LOCK_POLL,
+    )
 }
 
 pub fn now_millis() -> u64 {
@@ -107,7 +86,7 @@ fn save_auth(path: &Path, data: &impl Serialize) -> Result<(), StorageError> {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(data)?;
-    atomic_write_permissions(path, json.as_bytes(), AUTH_FILE_MODE)?;
+    atomic_write_owner_only(path, json.as_bytes())?;
     debug!(path = %path.display(), "auth data saved");
     Ok(())
 }
@@ -162,6 +141,8 @@ pub fn delete_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::OWNER_ONLY_MODE;
     use serde_json::json;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -207,7 +188,7 @@ mod tests {
         #[cfg(unix)]
         {
             let metadata = fs::metadata(auth_path(&dir, TEST_PROVIDER)).unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o777, AUTH_FILE_MODE);
+            assert_eq!(metadata.permissions().mode() & 0o777, OWNER_ONLY_MODE);
         }
 
         assert!(delete_credentials(&dir, TEST_PROVIDER).unwrap());

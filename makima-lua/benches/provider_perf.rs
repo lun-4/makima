@@ -13,15 +13,19 @@ use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use makima_agent::tools::ToolRegistry;
-use makima_lua::PluginHost;
+use makima_domain::Timeouts;
+use makima_lua::{Bundle, PluginHost};
 use makima_providers::{
-    ContentBlock, Invocation, InvocationPurpose, Message, PreparedProvider, RequestDelivery,
-    RequestOptions, Role, Timeouts,
+    ContentBlock, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
+    PreparedProvider, RequestDelivery, Role,
 };
 use serde_json::{Value, json};
 
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
+
 const PLUGIN: &str = "bench_provider";
-const SPEC: &str = "bench/bench-1";
+const PROVIDER: &str = "bench";
+const MODEL: &str = "bench-1";
 const HISTORY_LENGTHS: [usize; 3] = [100, 1_000, 5_000];
 /// A tool result of a few kilobytes, the size of a typical file read.
 const TOOL_OUTPUT_BYTES: usize = 4 * 1024;
@@ -55,10 +59,12 @@ const SOURCE: &str = r#"
 "#;
 
 fn prepared() -> (PluginHost, PreparedProvider) {
-    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     host.load_source(PLUGIN, SOURCE).unwrap();
-    let providers = host.provider_registry(Timeouts::default()).unwrap();
-    let model = providers.model(SPEC).unwrap();
+    let providers = host
+        .provider_registry(Timeouts::default(), ModelTiers::default())
+        .unwrap();
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
     let prepared = smol::block_on(providers.prepare(model)).unwrap();
     (host, prepared)
 }
@@ -135,7 +141,7 @@ fn provider_request(c: &mut Criterion) {
                         system,
                         &tools,
                         &events_tx,
-                        RequestOptions::default(),
+                        ModelSettings::default(),
                         None,
                         &invocation,
                         RequestDelivery::untracked(),

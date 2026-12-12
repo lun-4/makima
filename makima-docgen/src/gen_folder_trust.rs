@@ -1,7 +1,5 @@
 //! Ordinary prose, split into pieces around the two parts that are filled in.
 
-use std::fmt::Write;
-
 use makima_config::GatedFile;
 
 const INTRO: &str = r#"+++
@@ -173,7 +171,7 @@ fn gated_table() -> String {
     let mut table =
         String::from("| Gated file | What it can do |\n|------------|----------------|");
     for file in GatedFile::ALL {
-        write!(table, "\n| `{file}` | {} |", file.describes()).unwrap();
+        table.push_str(&format!("\n| `{file}` | {} |", file.describes()));
     }
     table
 }

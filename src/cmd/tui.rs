@@ -1,3 +1,4 @@
+use crate::BUNDLE;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -10,20 +11,23 @@ use color_eyre::eyre::{Context, bail};
 use crossterm::style::Stylize;
 
 use makima_agent::command::{self, CustomCommand};
+use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
-use makima_config::project::{self, ProjectDecision, TrustAnswer, policy_grant};
+use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
+use makima_domain::Timeouts;
+use makima_domain::id::MakimaId;
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_providers::model::{Model, ModelTier};
-use makima_providers::{ProviderRegistry, Timeouts};
+use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
-use makima_storage::id::MakimaId;
 use makima_ui::{AppSession, RunOutcome, StartupSessions};
 
 use super::load_config;
 use crate::cli::Cli;
-use crate::setup;
+use crate::headless::HeadlessParams;
+use crate::{logging, setup};
 
 const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
@@ -112,6 +116,7 @@ fn build_stack(
     cli: &Cli,
     cwd: &Path,
     storage: &StateDir,
+    tiers: &ModelTiers,
     trust: &ProjectDecision,
     fallback: Option<(Config, Model)>,
 ) -> Result<(Stack, Vec<String>)> {
@@ -119,7 +124,8 @@ fn build_stack(
 
     let command_registry = makima_commands::CommandRegistry::new();
     let mut plugin_host = PluginHost::with_command_registry(
-        Arc::clone(ToolRegistry::global_arc()),
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
         command_registry,
         !cli.no_jit,
         if cli.print || cli.is_sdk_mode() {
@@ -150,10 +156,10 @@ fn build_stack(
     let commands = discover_commands(cli.no_commands, cwd, &trust.project_config);
 
     let providers = plugin_host
-        .provider_registry(Timeouts::from(&config.provider))
+        .provider_registry(Timeouts::from(&config.provider), tiers.clone())
         .context("build provider registry")?;
     let model_result =
-        setup::resolve_model(&providers, cli.model.as_deref(), &config.provider, storage);
+        setup::resolve_model(&providers, cli.model.as_ref(), &config.provider, storage);
     let (model, needs_login) = match (model_result, fallback_model) {
         (Ok(m), _) => (m, false),
         (Err(e), Some(last_model)) => {
@@ -165,15 +171,15 @@ fn build_stack(
                 .into_iter()
                 .find_map(|tier| {
                     providers
-                        .spec_for_tier_any(tier)
-                        .filter(|spec| config.provider.model_policy.allows(spec))
-                        .and_then(|spec| providers.model(&spec).ok())
+                        .id_for_tier_any(tier)
+                        .filter(|model| config.provider.model_policy.allows(model))
+                        .and_then(|model| providers.model(&model).ok())
                 })
                 .or_else(|| {
                     providers
-                        .offline_specs(&config.provider.model_policy)
+                        .offline_ids(&config.provider.model_policy)
                         .into_iter()
-                        .find_map(|spec| providers.model(&spec).ok())
+                        .find_map(|model| providers.model(&model).ok())
                 })
                 .ok_or(e)?;
             (placeholder, true)
@@ -278,44 +284,35 @@ fn build_startup_stack(
     cli: &Cli,
     cwd: &Path,
     storage: &StateDir,
+    tiers: &ModelTiers,
     ask_trust: impl FnOnce(&project::TrustQuestion) -> Option<TrustAnswer>,
 ) -> Result<(Stack, ProjectDecision, Vec<String>, Option<String>)> {
     let mut trust = project::resolve(storage, cwd, cli.trust_mode());
     load_env_files(&trust.project_config);
 
-    let (mut stack, mut startup_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
-    let mut notice = None;
-    let answer = trust.state.unanswered().and_then(|question| {
-        policy_grant(question, &stack.config.trust)
-            .map(|pattern| {
-                notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
-                TrustAnswer::Trust
-            })
-            .or_else(|| {
-                stack
-                    .config
-                    .trust
-                    .prompt
-                    .then(|| ask_trust(question))
-                    .flatten()
-            })
-    });
-    match answer {
-        Some(answer) => {
-            let was_trusted = trust.project_config.is_trusted();
-            trust = project::apply_answer(storage, trust, answer);
-            if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
-                drop(stack);
-                ToolRegistry::global().clear_lua();
-                load_env_files(&trust.project_config);
-                let (new_stack, new_warnings) = build_stack(cli, cwd, storage, &trust, None)?;
-                stack = new_stack;
-                startup_warnings = new_warnings;
-            } else {
-                startup_warnings.extend(trust.warning.clone());
-            }
-        }
-        None => startup_warnings.extend(trust.state.restricted_warning()),
+    let (mut stack, mut startup_warnings) = build_stack(cli, cwd, storage, tiers, &trust, None)?;
+    let was_trusted = trust.project_config.is_trusted();
+    let pattern;
+    (trust, pattern) = project::apply_policy(storage, trust, &stack.config.trust);
+    let notice = pattern.map(|pattern| format!("{POLICY_GRANT_NOTICE} {pattern}"));
+    let asked = match (&notice, trust.state.unanswered()) {
+        (None, Some(question)) if stack.config.trust.prompt => ask_trust(question),
+        _ => None,
+    };
+    if let Some(answer) = asked {
+        trust = project::apply_answer(storage, trust, answer);
+    }
+    if notice.is_none() && asked.is_none() {
+        startup_warnings.extend(trust.state.restricted_warning());
+    } else if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
+        drop(stack);
+        ToolRegistry::global().clear_lua();
+        load_env_files(&trust.project_config);
+        let (new_stack, new_warnings) = build_stack(cli, cwd, storage, tiers, &trust, None)?;
+        stack = new_stack;
+        startup_warnings = new_warnings;
+    } else {
+        startup_warnings.extend(trust.warning.clone());
     }
 
     Ok((stack, trust, startup_warnings, notice))
@@ -333,17 +330,16 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         env::set_current_dir(&cwd)
             .with_context(|| format!("enter saved session directory {}", cwd.display()))?;
     }
-    makima_providers::model_registry::load_from_storage(&storage);
+    let tiers = model_tiers::load(&storage);
 
     let mode = cli.trust_mode();
     let can_ask =
         !cli.print && !cli.is_sdk_mode() && io::stdin().is_terminal() && io::stderr().is_terminal();
     let (mut stack, mut trust, mut startup_warnings, mut notice) =
-        build_startup_stack(&cli, &cwd, &storage, |question| {
+        build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
             can_ask.then(|| makima_ui::ask_trust(question))
         })?;
-    setup::init_logging(&stack.config.storage);
-    setup::install_panic_log_hook();
+    logging::init(&stack.config.storage);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
 
     if cli.is_sdk_mode() || cli.print {
@@ -352,9 +348,16 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         }
     }
 
-    if cli.is_sdk_mode() {
+    if cli.is_sdk_mode() || cli.print {
+        let sdk = cli.is_sdk_mode();
+        let initial_prompt = if sdk {
+            None
+        } else {
+            read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?
+        };
         let timeouts = stack.timeouts();
-        crate::sdk_mode::run(crate::sdk_mode::SdkParams {
+        let lua_handle = stack.plugin_host.event_handle().clone();
+        let params = HeadlessParams {
             cli,
             cwd,
             model: stack.model,
@@ -362,7 +365,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             timeouts,
-            prompt_slots: stack.plugin_host.event_handle().prompt_slot_source(),
+            prompt_slots: lua_handle.prompt_slot_source(),
             defaults: stack.config.session_defaults,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
             providers: stack.providers,
@@ -370,49 +373,27 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             project_config: trust.project_config.clone(),
             commands: stack.commands,
             command_registry: stack.plugin_host.command_registry(),
-            session_options: stack.plugin_host.event_handle().session_option_catalog(),
-            lua_handle: stack.plugin_host.event_handle().clone(),
-        })
-        .context("run sdk mode")?;
-        return Ok(());
+            session_options: lua_handle.session_option_catalog(),
+            lua_handle,
+        };
+        return if sdk {
+            crate::sdk_mode::run(params).context("run sdk mode")
+        } else {
+            crate::print::run(params, initial_prompt).context("run print mode")
+        };
     }
     let mut initial_prompt =
         read_initial_prompt(cli.prompt.take(), io::stdin(), !io::stdin().is_terminal())?;
-    if cli.print {
-        let timeouts = stack.timeouts();
-        crate::print::run(
-            cwd,
-            &stack.model,
-            initial_prompt,
-            cli.images,
-            cli.output_format,
-            cli.verbose,
-            stack.config.agent,
-            stack.config.permissions,
-            timeouts,
-            stack.plugin_host.event_handle(),
-            stack.config.session_defaults,
-            Arc::new(stack.config.provider.model_policy.clone()),
-            stack.providers,
-            cli.system_prompt,
-            cli.append_system_prompt,
-            stack.plugin_host.plugin_rules(),
-            &stack.commands,
-            stack.plugin_host.command_registry(),
-            trust.project_config.clone(),
-        )
-        .context("run print mode")?;
-        return Ok(());
-    }
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);
     let mut sessions = StartupSessions::Open(Box::new(
-        resumed.unwrap_or_else(|| AppSession::new(&stack.model.spec(), &cwd_str)),
+        resumed.unwrap_or_else(|| AppSession::new(stack.model.id.clone(), &cwd_str)),
     ));
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
+    let opened_sessions = makima_ui::OpenedSessions::default();
     loop {
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
@@ -450,6 +431,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 append_system_prompt: cli.append_system_prompt.clone(),
                 project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
+                opened_sessions: opened_sessions.clone(),
                 startup_notice: notice.take(),
             },
             initial_prompt.take(),
@@ -506,7 +488,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                     teardown.defer(move || drop(stack));
                 }
                 let (new_stack, new_warnings) =
-                    build_stack(&cli, &cwd, &storage, &trust, Some(last_good))?;
+                    build_stack(&cli, &cwd, &storage, &tiers, &trust, Some(last_good))?;
                 let tab_count = reloaded.len();
                 sessions = StartupSessions::Reload(reloaded);
                 stack = new_stack;
@@ -527,6 +509,8 @@ mod tests {
     use super::*;
     use color_eyre::eyre::eyre;
     use makima_config::RawConfig;
+    use makima_config::locations::PROJECT_DIR;
+    use makima_providers::ModelId;
     use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -613,10 +597,11 @@ mod tests {
     fn stored_config(model: &str, cwd: &str) -> StoredAgentConfig {
         StoredAgentConfig {
             cwd: cwd.into(),
-            model: model.into(),
+            model: ModelId::parse(model).unwrap(),
             thinking: None,
             fast: false,
             workflow: false,
+            compaction: None,
             mode: StoredModeSnapshot {
                 id: "normal".into(),
                 label: "Normal".into(),
@@ -685,7 +670,7 @@ mod tests {
         use tempfile::tempdir;
 
         let dir = tempdir().expect("tempdir");
-        let makima_dir: PathBuf = dir.path().join(".makima");
+        let makima_dir: PathBuf = dir.path().join(PROJECT_DIR);
         fs::create_dir_all(&makima_dir).expect("mkdir .makima");
         fs::write(
             makima_dir.join("init.lua"),
@@ -696,9 +681,13 @@ mod tests {
         let cli = Cli::parse_from(["makima", "--no-plugins"]);
         assert!(cli.no_plugins);
 
-        let mut plugin_host =
-            PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, HostUi::Frontend)
-                .expect("live host boots under --no-plugins");
+        let mut plugin_host = PluginHost::with_jit(
+            BUNDLE,
+            Arc::new(ToolRegistry::new()),
+            true,
+            HostUi::Frontend,
+        )
+        .expect("live host boots under --no-plugins");
 
         let config = load_config(
             &plugin_host,
@@ -773,7 +762,7 @@ mod tests {
                 "makima.setup({ ui = { theme = 'saved-theme' } })",
             ),
         ] {
-            let config_dir = root.join(".makima");
+            let config_dir = root.join(PROJECT_DIR);
             fs::create_dir_all(&config_dir).unwrap();
             fs::write(config_dir.join(GatedFile::InitLua.file_name()), init).unwrap();
             fs::write(
@@ -798,7 +787,10 @@ mod tests {
         if let Some(answer) = answer {
             decide(&saved, answer);
         }
-        let mut session = AppSession::new(HEADER_MODEL, &launch.to_string_lossy());
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &launch.to_string_lossy(),
+        );
         session
             .resolve_legacy_config(stored_config(FOLDED_MODEL, &saved.to_string_lossy()))
             .unwrap();
@@ -808,12 +800,13 @@ mod tests {
         assert_eq!(loaded.unwrap().id, session.id);
         assert_eq!(cwd, saved);
         let mut prompted = false;
-        let (stack, trust, _, _) = build_startup_stack(&cli, &cwd, &storage, |question| {
-            prompted = true;
-            assert_eq!(question.folder.path(), canonicalize_clean(&saved));
-            Some(TrustAnswer::Trust)
-        })
-        .unwrap();
+        let (stack, trust, _, _) =
+            build_startup_stack(&cli, &cwd, &storage, &ModelTiers::default(), |question| {
+                prompted = true;
+                assert_eq!(question.folder.path(), canonicalize_clean(&saved));
+                Some(TrustAnswer::Trust)
+            })
+            .unwrap();
         let trusted = answer != Some(TrustAnswer::Never);
         assert_eq!(prompted, answer.is_none());
         assert_eq!(trust.project_config.is_trusted(), trusted);
@@ -876,7 +869,7 @@ mod tests {
         use tempfile::tempdir;
 
         let dir = tempdir().expect("tempdir");
-        let makima_dir: PathBuf = dir.path().join(".makima");
+        let makima_dir: PathBuf = dir.path().join(PROJECT_DIR);
         fs::create_dir_all(&makima_dir).expect("mkdir .makima");
         fs::write(
             makima_dir.join("init.lua"),
@@ -887,9 +880,13 @@ mod tests {
         let cli = Cli::parse_from(["makima"]);
         assert!(!cli.no_plugins);
 
-        let mut plugin_host =
-            PluginHost::with_jit(Arc::new(ToolRegistry::new()), true, HostUi::Frontend)
-                .expect("live host boots");
+        let mut plugin_host = PluginHost::with_jit(
+            BUNDLE,
+            Arc::new(ToolRegistry::new()),
+            true,
+            HostUi::Frontend,
+        )
+        .expect("live host boots");
 
         match load_config(
             &plugin_host,

@@ -2,10 +2,10 @@
 
 use hmac::{Hmac, Mac};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, Result as LuaResult, String as LuaString, Value as LuaValue};
+use mlua::{Lua, Result as LuaResult, String as LuaString};
 use sha2::{Digest, Sha256};
 
-use crate::api::util::convert::bytes_arg;
+use crate::api::util::lua_serde::LuaBytes;
 
 /// SHA-256 digest of {data}, as 32 raw bytes.
 ///
@@ -14,9 +14,8 @@ use crate::api::util::convert::bytes_arg;
 /// @example
 /// local digest = makima.crypto.sha256("abc")
 #[lua_fn]
-fn sha256(lua: &Lua, data: LuaValue) -> LuaResult<LuaString> {
-    let bytes = bytes_arg(&data, "crypto.sha256")?;
-    lua.create_string(Sha256::digest(bytes))
+fn sha256(lua: &Lua, data: LuaBytes) -> LuaResult<LuaString> {
+    lua.create_string(Sha256::digest(data.0))
 }
 
 /// HMAC-SHA256 of {data} keyed with {key}, as 32 raw bytes.
@@ -27,12 +26,10 @@ fn sha256(lua: &Lua, data: LuaValue) -> LuaResult<LuaString> {
 /// @example
 /// local mac = makima.crypto.hmac_sha256("secret", "message")
 #[lua_fn]
-fn hmac_sha256(lua: &Lua, key: LuaValue, data: LuaValue) -> LuaResult<LuaString> {
-    let key = bytes_arg(&key, "crypto.hmac_sha256 key")?;
-    let data = bytes_arg(&data, "crypto.hmac_sha256 data")?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+fn hmac_sha256(lua: &Lua, key: LuaBytes, data: LuaBytes) -> LuaResult<LuaString> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key.0)
         .map_err(|e| mlua::Error::runtime(format!("crypto.hmac_sha256: {e}")))?;
-    mac.update(&data);
+    mac.update(&data.0);
     lua.create_string(mac.finalize().into_bytes())
 }
 

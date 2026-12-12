@@ -1,5 +1,6 @@
 use std::io;
 use std::iter;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -10,20 +11,20 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Wrap;
 use smol::Task;
-use unicode_width::UnicodeWidthStr;
 
-use makima_config::ModelPolicy;
-use makima_providers::login::{
-    ChoiceOption, InteractionRequest, InteractionService, LoginOutcome, LoginRequest, drive_login,
-};
+use makima_agent::login::{LoginOutcome, LoginRequest, drive_login};
+use makima_config::providers::file_path;
+use makima_domain::ModelPolicy;
+use makima_providers::login::{ChoiceOption, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
-use makima_providers::{AgentError, ProviderRegistry};
+use makima_providers::{AgentError, ModelId, ProviderRegistry};
 use makima_storage::StateDir;
 
 use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem, click_search_buffer};
-use crate::components::modal::Modal;
+use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_view::SearchLine;
+use crate::components::modal::{Modal, ModalSize};
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -114,6 +115,7 @@ pub struct LoginPicker {
     providers: Arc<ProviderRegistry>,
     storage: StateDir,
     model_policy: Arc<ModelPolicy>,
+    providers_file: PathBuf,
     login: Option<LoginTask>,
     /// Notices from the provider's login, shown until the picker closes.
     notes: Vec<String>,
@@ -144,6 +146,7 @@ impl LoginPicker {
             providers,
             storage,
             model_policy,
+            providers_file: file_path(),
             login: None,
             notes: Vec::new(),
             browser: Box::new(open_in_browser),
@@ -158,10 +161,19 @@ impl LoginPicker {
         let providers = Arc::clone(&self.providers);
         let storage = self.storage.clone();
         let model_policy = Arc::clone(&self.model_policy);
+        let providers_file = self.providers_file.clone();
         let request = LoginRequest { provider: None };
         let task = smol::spawn(async move {
             let ui = Arc::new(TuiInteraction(events_tx.clone()));
-            let outcome = drive_login(&providers, ui, &storage, &model_policy, request).await;
+            let outcome = drive_login(
+                &providers,
+                ui,
+                &storage,
+                &providers_file,
+                &model_policy,
+                request,
+            )
+            .await;
             let _ = events_tx.send(LoginEvent::Finished(outcome));
         });
         self.login = Some(LoginTask {
@@ -237,7 +249,7 @@ impl LoginPicker {
                     message: format!("Authenticated: {display_name}"),
                 };
                 Some(match model {
-                    Some(model_spec) => LoginPickerAction::Authenticated { model_spec },
+                    Some(model) => LoginPickerAction::Authenticated { model },
                     None => LoginPickerAction::Configured {
                         slug: provider.to_string(),
                     },
@@ -343,9 +355,7 @@ impl LoginPicker {
         let area = self.input_area;
         match &mut self.step {
             Step::Choice { picker, .. } => picker.click_input(pos),
-            Step::Input { input, .. } => {
-                click_search_buffer(input, area, pos, super::CHEVRON.width() as u16)
-            }
+            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
             _ => false,
         }
     }
@@ -448,8 +458,7 @@ fn placeholder_line(text: &str) -> Line<'static> {
 fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect) {
     let modal = Modal {
         title: TITLE,
-        width_percent: 65,
-        max_height_percent: 45,
+        size: ModalSize::NOTES,
     };
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let (popup, inner) = modal.render(frame, area, height);
@@ -463,41 +472,34 @@ fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rec
 }
 
 fn input_line_with_cursor(input: &TextBuffer, secret: bool) -> Line<'static> {
-    let t = theme::current();
     let value = match secret {
         true => SECRET_MASK.repeat(input.value().chars().count()),
         false => input.value(),
     };
-    let cursor_byte = TextBuffer::char_to_byte(&value, input.x());
-    let (before, rest) = value.split_at(cursor_byte);
-    let mut chars = rest.chars();
-    let cursor_char = chars.next().unwrap_or(' ');
-    let after = chars.as_str();
-    Line::from(vec![
-        super::chevron_span(),
-        Span::raw(before.to_string()),
-        Span::styled(cursor_char.to_string(), t.cursor),
-        Span::raw(after.to_string()),
-    ])
+    SearchLine::chevron().line(&value, input.x())
 }
 
 pub enum LoginPickerAction {
     Consumed,
     Close,
-    Authenticated { model_spec: String },
+    Authenticated { model: ModelId },
     Configured { slug: String },
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::BUNDLE;
+    use makima_lua::test_support::PluginHostTestExt;
     use std::time::Duration;
 
     use crossterm::event::KeyModifiers;
     use makima_agent::tools::ToolRegistry;
+    use makima_config::locations::PROVIDERS_FILE;
     use makima_config::providers::ProvidersConfig;
     use makima_lua::PluginHost;
     use makima_lua::test_support::InMemoryFs;
     use makima_lua::ui_sink::HostUi;
+    use makima_providers::ModelTiers;
     use makima_storage::auth::load_credentials;
     use makima_storage::model::read_model;
     use serde_json::json;
@@ -514,7 +516,7 @@ mod tests {
     const URL_PROMPT: &str = "Host URL";
     const KEY_PROMPT: &str = "API key";
     const KEY: &str = "sk-from-tui";
-    const MODEL_SPEC: &str = "deepseek/fake-2";
+    const MODEL: &str = "fake-2";
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const BOUND: Duration = Duration::from_secs(30);
     const BROWSER_PROVIDER: &str = "browser-login";
@@ -565,7 +567,9 @@ mod tests {
         fn new() -> Self {
             let state = TempDir::new().unwrap();
             makima_storage::paths::init_shared_for_test();
+            let providers_file = state.path().join(PROVIDERS_FILE);
             let host = PluginHost::with_session_provider_preparer(
+                BUNDLE,
                 Arc::new(ToolRegistry::new()),
                 Default::default(),
                 true,
@@ -575,9 +579,10 @@ mod tests {
                 HostUi::Frontend,
             )
             .unwrap();
+            host.set_providers_file_for_test(providers_file.clone());
             host.load_source("fake_plugin", SOURCE).unwrap();
             let registry = host
-                .provider_registry(makima_providers::Timeouts::default())
+                .provider_registry(makima_domain::Timeouts::default(), ModelTiers::default())
                 .unwrap();
             let storage = StateDir::from_path(state.path().to_path_buf());
             let (opened_tx, opened) = flume::unbounded();
@@ -587,6 +592,7 @@ mod tests {
                         let _ = opened_tx.send(url.to_owned());
                         Ok(())
                     }),
+                    providers_file,
                     ..LoginPicker::new(registry, storage.clone(), Arc::new(ModelPolicy::default()))
                 },
                 _host: host,
@@ -699,7 +705,7 @@ mod tests {
         let action = fixture.next_event();
         assert!(matches!(
             action,
-            Some(LoginPickerAction::Authenticated { model_spec }) if model_spec == MODEL_SPEC
+            Some(LoginPickerAction::Authenticated { model }) if model == ModelId::new(PROVIDER, MODEL)
         ));
         assert!(
             matches!(&fixture.picker.step, Step::Done { message } if message.contains(DISPLAY_NAME))
@@ -708,12 +714,15 @@ mod tests {
             load_credentials(&fixture.storage, PROVIDER),
             Some(json!({ "api_key": KEY, "host": ANSWERED_URL }))
         );
-        let section = ProvidersConfig::try_load().unwrap();
+        let section = ProvidersConfig::try_load_from(&fixture.picker.providers_file).unwrap();
         assert_eq!(
             section.get(PROVIDER).unwrap().0["base_url"].as_str(),
             Some(ANSWERED_URL)
         );
-        assert_eq!(read_model(&fixture.storage).as_deref(), Some(MODEL_SPEC));
+        assert_eq!(
+            read_model(&fixture.storage),
+            Some(ModelId::new(PROVIDER, MODEL))
+        );
     }
 
     #[test]

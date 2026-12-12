@@ -27,8 +27,10 @@ impl<'a> Lifted<'a> {
 
 impl Drop for Lifted<'_> {
     fn drop(&mut self) {
-        if let Some(limit) = self.limit {
-            let _ = self.lua.set_memory_limit(limit);
+        if let Some(limit) = self.limit
+            && let Err(error) = self.lua.set_memory_limit(limit)
+        {
+            tracing::warn!(limit, %error, "failed to restore the Lua memory limit");
         }
     }
 }

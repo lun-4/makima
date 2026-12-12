@@ -1,7 +1,7 @@
-use makima_storage::sessions::StoredThinking;
+use makima_domain::StoredThinking;
 
 /// The `always_*` knobs that seed a session's own toggles, combined with the
-/// session and the saved preference by `makima_agent::session_defaults::resolve`.
+/// session and the saved preference by `makima_agent::session::defaults::resolve`.
 ///
 /// One value, so every entry point that starts a session (TUI, `-p`, the SDK,
 /// ACP) takes the whole set at once. A knob that lives here cannot be honoured

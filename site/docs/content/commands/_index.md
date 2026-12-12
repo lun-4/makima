@@ -26,7 +26,7 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | `/mcp` | Configure MCP servers | none |  | TUI only |
 | `/login` | Authenticate with an LLM provider | none |  | TUI only |
 | `/cd` | Change working directory. Quote paths containing spaces. | typed | [path] | all |
-| `/btw` | Ask a quick question (no tools, no history pollution) | raw (required) | <question> | all |
+| `/btw` | Ask a quick question (tools are never run, no history pollution) | raw (required) | <question> | all |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) | none |  | all |
 | `/fast` | Toggle fast mode on models that offer it | none |  | all |
 | `/workflow` | Toggle workflow mode (task tools callable inside code_execution) | none |  | all |
@@ -75,7 +75,7 @@ Cancelling root work, a terminal turn failure or limit, and entering plan mode p
 
 ## Command arguments
 
-Lua commands declare their arguments with `arguments`. Use `arguments = { raw = true }` for an optional unparsed argument string, or add `required = true` to reject empty input. Provide a dense array of typed positional descriptors for decoded values. Each typed argument has a name and one of `string`, `integer`, `enum`, `file`, or `directory` types. Set `optional = true` only after required arguments, and set `variadic = true` only on the final argument.
+Lua commands declare their arguments with `arguments`. Use `arguments = { raw = true }` for an optional unparsed argument string, or add `required = true` to reject empty input. Provide a dense array of typed positional descriptors for decoded values. Each typed argument has a name and one of `string`, `integer`, `enum`, `file`, `directory`, or `model` types. Set `optional = true` only after required arguments, and set `variadic = true` only on the final argument.
 
 Typed command input uses shell-like single or double quotes to keep spaces in one value. Quotes are removed before validation; double-quoted values only escape `\"` and `\\`. Integers are signed decimal values from `-9007199254740991` through `9007199254740991`. Handlers receive the original text in `opts.args`, decoded tokens in `opts.fargs`, and typed values in `opts.values` keyed by argument name.
 
@@ -99,7 +99,7 @@ Sessions run concurrently. `/new` starts a fresh session while the old one keeps
 - **`/workflow`**: let `code_execution` call the task tools (and other workflow-only tools) from inside the Python sandbox. Config: `always_workflow = true`.
 - **Plan / build**: not a slash command. Press `Shift+Tab` in the input to toggle plan mode (plan-file writes only).
 - **`/reload`**: rebuild plugins and config without leaving the app.
-- **`/btw`**: one-shot side question with no tools and no history pollution.
+- **`/btw`**: one-shot side question that never runs tools and leaves no trace in the history.
 - **`/memory`**: open the memory file picker (view / edit / delete). See the `memory` tool under [Tools](/docs/tools/).
 
 ## Custom commands

@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use crate::click::{ClickTarget, ScrollOwner, Surface};
-use crate::clipboard::CopyResult;
 use crate::selection::{self, ContentRegion, EdgeScroll, Selection, SelectionState, SelectionZone};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use makima_agent::AgentId;
@@ -318,7 +317,7 @@ impl App {
                         self.open_agent_chat(id);
                         return (Dirty::YES, vec![]);
                     }
-                    if let Some(id) = self.chats[self.active_chat].post_agent_at(row, area) {
+                    if let Some(id) = self.chats[self.active_chat].agent_link_at(row, area) {
                         self.open_agent_chat(id);
                         return (Dirty::YES, vec![]);
                     } else {
@@ -631,11 +630,7 @@ impl App {
             }
         };
 
-        match self.clipboard.copy_text(&text) {
-            Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.status_bar.flash("Copied selection".into()),
-            Err(e) => self.status_bar.flash(format!("Copy failed: {e}")),
-        }
+        self.copy(&text);
         self.selection_state = None;
     }
 

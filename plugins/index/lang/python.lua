@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local line_start = U.line_start
   local line_end = U.line_end
@@ -25,7 +26,7 @@ return function(U)
   local function extract_import(node, source)
     local text = get_text(node, source)
     local cleaned = text:match("^import (.+)") or text:match("^from (.+)") or text
-    cleaned = cleaned:match("^%s*(.-)%s*$")
+    cleaned = trim(cleaned)
     local base, names = cleaned:match("^(.+) import (.+)$")
     local paths
     if base then
@@ -39,7 +40,7 @@ return function(U)
         for _, p in ipairs(base_parts) do
           path[#path + 1] = p
         end
-        path[#path + 1] = name:match("^%s*(.-)%s*$")
+        path[#path + 1] = trim(name)
         paths[#paths + 1] = path
       end
     else

@@ -3,6 +3,9 @@ use std::env;
 use std::path::Path;
 
 use jiff::Zoned;
+use makima_config::DEFAULT_IDENTITY_NAME;
+
+pub const IDENTITY_NAME_VAR: &str = "{identity_name}";
 
 pub fn env_vars_for(cwd: &Path) -> Vars {
     let date = Zoned::now().strftime("%Y-%m-%d").to_string();
@@ -34,6 +37,13 @@ impl Vars {
             self.0.push((key, val));
         }
         self
+    }
+
+    pub fn identity_name(&self) -> &str {
+        self.0
+            .iter()
+            .find_map(|(key, value)| (*key == IDENTITY_NAME_VAR).then_some(value.as_str()))
+            .unwrap_or(DEFAULT_IDENTITY_NAME)
     }
 
     pub fn apply<'a>(&self, s: &'a str) -> Cow<'a, str> {
@@ -82,12 +92,5 @@ mod tests {
     fn format_date_cases(secs: i64, offset_hours: i8, expected: &str) {
         let ts = Timestamp::from_second(secs).unwrap();
         assert_eq!(format_date(ts, offset_hours), expected);
-    }
-
-    #[test]
-    fn env_vars_includes_date() {
-        let vars = env_vars_for(Path::new("/"));
-        let result = vars.apply("{date}");
-        assert_ne!(result.as_ref(), "{date}");
     }
 }

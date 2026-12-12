@@ -1,5 +1,7 @@
 mod cli;
 mod cmd;
+mod headless;
+mod logging;
 mod print;
 mod project_trust;
 mod sdk_mode;
@@ -41,7 +43,10 @@ mod command_attachments {
 use clap::Parser;
 
 use cli::Cli;
+use makima_lua::Bundle;
 use makima_storage::defaults::flush_all;
+
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 fn main() {
     // First, before anything can ask for a path: until this runs the state,

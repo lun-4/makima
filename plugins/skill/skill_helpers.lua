@@ -1,3 +1,5 @@
+local trim = require("makima.lines").trim
+
 local TRUTHY = { ["true"] = true, ["yes"] = true, ["on"] = true, ["1"] = true }
 
 local M = {}
@@ -12,7 +14,7 @@ function M.parse_frontmatter(content)
     return {}, content
   end
   local yaml_str = rest:sub(1, end_pos)
-  local body = rest:sub(end_pos + 4):match("^%s*(.-)%s*$")
+  local body = trim(rest:sub(end_pos + 4))
   local fm, _ = makima.yaml.decode(yaml_str)
   if not fm then
     fm = {}

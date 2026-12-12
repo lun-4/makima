@@ -103,6 +103,8 @@ italic = { fg = "yellow" }
 bold_italic = { fg = "orange" }
 ```
 
+The input caret uses `cursor` when the terminal has focus and `cursor_unfocused` when focus is lost. `cursor_unfocused` defaults to `cursor`, so themes only need it when the two should differ. Terminals that do not report focus events keep the focused caret. A theme without a `cursor` entry keeps a reversed caret.
+
 Theme files can also carry an optional `[completion]` table that recolors the `@` reference popup per candidate kind. Each key takes the same style definition as other UI styles: `fg` and `bg` (a palette color name or a `#rrggbb` value) plus a `modifiers` array (`"bold"`, `"italic"`, `"underlined"`).
 
 | Key | Meaning | Falls back to |
@@ -150,13 +152,15 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `max_concurrent_agent_turns` | usize | `8` | 1 | Max agent turns running concurrently |
-| `max_agent_depth` | usize | `4` | 1 | Max nesting depth for child agents |
-| `max_children_per_agent` | usize | `16` | 1 | Max direct children with outstanding work |
-| `max_active_agents` | usize | `64` | 1 | Max agents with outstanding work in one outer session |
-| `max_retained_agents` | usize | `1024` | 1 | Max non-retired agent identities in one outer session; imported legacy agents are exempt |
+| `max_agent_depth` | usize | `4` | 1 | Max nesting depth for durable child agents; temporary helpers nest within the live temporary cap instead |
+| `max_children_per_agent` | usize | `16` | 1 | Max direct children with outstanding work; temporary helpers work on their creator's slot |
+| `max_active_agents` | usize | `64` | 1 | Max agents with outstanding work in one outer session, and max live temporary agents; temporary helpers work on their creator's slot |
+| `max_retained_agents` | usize | `1024` | 1 | Max non-retired durable agent identities in one outer session; imported legacy and temporary agents are exempt |
 | `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
+| `compaction_strategy` | String | `summary` | - | Compaction strategy new agents use, by its `makima.compaction` name: `summary`, `instruct`, `auto` or a plugin's. A child inherits its parent's choice and a resumed agent keeps its saved one |
+| `identity_name` | String | `makima` | - | Name the agent gives itself in the default identity prompt (a plugin's identity slot replaces that text whole). The default assistant label shows it lowercased |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
 | `shell` | string | `auto` | - | Windows shell for the bash tool: auto (Git Bash from GIT_INSTALL_ROOT, else cmd), cmd, or powershell; Unix ignores it |
@@ -243,7 +247,7 @@ makima.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `auto_mode` | boolean | `false` | - | Classify every bash command before executing it (accept/deny with reason). |
-| `auto_model` | string | - | - | Model spec for the bash auto-mode classifier. Unset: inherits the current session model. |
+| `auto_model` | string | - | - | Model for the bash auto-mode classifier, as `provider/model-id`. Unset: inherits the current session model. |
 | `auto_timeout_secs` | integer | `30` | 5 | Stop the auto-mode classifier after this many seconds and fall back to normal permission handling. |
 | `background_on_timeout` | boolean | `false` | - | Move a command that hits its timeout to the background instead of killing it. |
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool's model output. |

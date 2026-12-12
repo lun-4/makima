@@ -1,5 +1,5 @@
-//! One place that turns agent events into autocmds. Lifecycle events come
-//! from the graph itself ([`observe`]), tool and compaction events from the
+//! One place that turns agent events into autocmds. Lifecycle and compaction
+//! events come from the graph itself ([`observe`]), tool events from the
 //! envelopes a frontend reads ([`dispatch`]), so a plugin sees the same events
 //! for every agent, children included, whichever way makima was started.
 
@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use makima_agent::{
-    ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef,
-    CompactionStatus, DoneReason, Envelope, TurnId, TurnOutcome,
+    ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef, DoneReason,
+    Envelope, TurnId, TurnOutcome,
 };
 use makima_domain::LockExt;
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ pub const TURN_END_EVENT: &str = "TurnEnd";
 pub const AGENT_IDLE_EVENT: &str = "AgentIdle";
 pub const AGENT_CLOSED_EVENT: &str = "AgentClosed";
 pub const CONFIG_CHANGED_EVENT: &str = "ConfigChanged";
+pub const COMPACTION_STARTED_EVENT: &str = "CompactionStarted";
 pub const COMPACTION_DONE_EVENT: &str = "CompactionDone";
 pub const TOOL_START_EVENT: &str = "ToolStart";
 pub const TOOL_DONE_EVENT: &str = "ToolDone";
@@ -40,7 +41,7 @@ pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
         &envelope.event,
         agent.id(),
         envelope.identity.and_then(|identity| identity.turn_id()),
-        handle.tool_calls(),
+        &handle.tool_calls,
         Instant::now(),
     ) {
         handle.fire_agent_autocmd(event, agent, data);
@@ -192,26 +193,16 @@ fn envelope_autocmd(
             tool_calls.close_agent(agent);
             None
         }
-        AgentEvent::AutoCompacting {
+        AgentEvent::CompactionStarted {
+            strategy,
             context_size,
             context_window,
         } => Some((
-            "AutoCompacting",
-            json!({ "context_size": context_size, "context_window": context_window }),
-        )),
-        AgentEvent::CompactionDone {
-            context_size_before,
-            context_size_after,
-            context_window,
-            summary,
-        } => Some((
-            COMPACTION_DONE_EVENT,
+            COMPACTION_STARTED_EVENT,
             json!({
-                "status": compaction_status(CompactionStatus::Completed),
-                "context_size_before": context_size_before,
-                "context_size_after": context_size_after,
+                "strategy": strategy,
+                "context_size": context_size,
                 "context_window": context_window,
-                "summary": summary,
             }),
         )),
         _ => None,
@@ -260,24 +251,25 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
                 "mode": commit.config.mode.id().key(),
             }),
         )),
-        ActorEvent::CompactionEnd(status) => Some((
+        ActorEvent::CompactionDone {
+            status,
+            context_size,
+            summary,
+            error,
+        } => Some((
             COMPACTION_DONE_EVENT,
-            json!({ "status": compaction_status(status) }),
+            json!({
+                "status": status.as_str(),
+                "context_size": context_size,
+                "summary": summary,
+                "error": error,
+            }),
         )),
         ActorEvent::Close { lifecycle, .. } => Some((
             AGENT_CLOSED_EVENT,
             json!({ "lifecycle": format!("{lifecycle:?}").to_lowercase() }),
         )),
         _ => None,
-    }
-}
-
-/// The status words of `TurnEnd`, so one check reads both events.
-fn compaction_status(status: CompactionStatus) -> &'static str {
-    match status {
-        CompactionStatus::Completed => "completed",
-        CompactionStatus::Failed => "failed",
-        CompactionStatus::Cancelled => "cancelled",
     }
 }
 
@@ -295,7 +287,8 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use makima_agent::{
-        AgentId, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId, TurnProvenance, TurnResult,
+        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
+        TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
     };
     use std::time::Duration;
 
@@ -304,13 +297,149 @@ mod tests {
 
     use super::*;
 
+    const DIAGNOSTIC: &str = "turn diagnostic";
+    const CONTEXT_SIZE: u32 = 1_234;
+
+    fn ended(outcome: TurnOutcome) -> ActorEvent {
+        ActorEvent::End(TurnResult {
+            outcome,
+            text: String::new(),
+            output: Vec::new(),
+            provenance: TurnProvenance::default(),
+            duration_ms: 0,
+        })
+    }
+
+    fn failed(kind: TurnFailureKind) -> TurnOutcome {
+        TurnOutcome::failed(
+            AgentId::generate(),
+            TurnId::generate(),
+            TokenUsage::default(),
+            1,
+            TurnFailure {
+                kind,
+                diagnostic: DIAGNOSTIC.into(),
+                user_message: String::new(),
+                retryable: false,
+            },
+        )
+    }
+
+    fn completed_turn(reason: DoneReason) -> ActorEvent {
+        ended(TurnOutcome::Completed {
+            agent_id: AgentId::generate(),
+            turn_id: TurnId::generate(),
+            usage: TokenUsage {
+                input: 1_000,
+                output: 500,
+                ..Default::default()
+            },
+            cost: Some(0.05),
+            list_cost: Some(0.25),
+            context_size: 12_000,
+            context_window: 200_000,
+            measured_tip: None,
+            num_turns: 4,
+            reason,
+        })
+    }
+
+    #[test_case(failed(TurnFailureKind::ContextOverflow), "context_overflow", Some(DIAGNOSTIC) ; "context_overflow")]
+    #[test_case(failed(TurnFailureKind::Aborted), "aborted", Some(DIAGNOSTIC) ; "aborted")]
+    #[test_case(failed(TurnFailureKind::Provider), "provider", Some(DIAGNOSTIC) ; "provider")]
+    #[test_case(failed(TurnFailureKind::Authentication), "provider", Some(DIAGNOSTIC) ; "authentication")]
+    #[test_case(failed(TurnFailureKind::Timeout), "provider", Some(DIAGNOSTIC) ; "timeout")]
+    #[test_case(failed(TurnFailureKind::Tool), "tool", Some(DIAGNOSTIC) ; "tool")]
+    #[test_case(failed(TurnFailureKind::Compaction), "compaction", Some(DIAGNOSTIC) ; "compaction")]
+    #[test_case(failed(TurnFailureKind::Transport), "internal", Some(DIAGNOSTIC) ; "transport")]
+    #[test_case(failed(TurnFailureKind::InvalidResponse), "internal", Some(DIAGNOSTIC) ; "invalid_response")]
+    #[test_case(failed(TurnFailureKind::Internal), "internal", Some(DIAGNOSTIC) ; "internal")]
+    #[test_case(TurnOutcome::cancelled(AgentId::generate(), TurnId::generate(), TokenUsage::default(), 1, TurnCancellationReason::User), "cancelled", None ; "cancelled")]
+    fn turn_end_error_has_kind(outcome: TurnOutcome, kind: &str, message: Option<&str>) {
+        let (_, data) = actor_autocmd(ended(outcome)).unwrap();
+        assert_eq!(data["error"]["kind"], kind);
+        assert_eq!(data["error"]["message"].as_str(), message);
+    }
+
+    #[test_case(DoneReason::EndTurn, Some("finished") ; "finished")]
+    #[test_case(DoneReason::MaxTokens, Some("max_tokens") ; "max_tokens")]
+    #[test_case(DoneReason::MaxTurns, Some("max_turns") ; "max_turns")]
+    #[test_case(DoneReason::Compact, None ; "manual_compact_is_not_a_turn")]
+    fn done_maps_to_a_turn_end_reason(reason: DoneReason, expected: Option<&str>) {
+        let fired = actor_autocmd(completed_turn(reason));
+        let got = fired
+            .as_ref()
+            .map(|(event, data)| (*event, data["reason"].as_str().unwrap_or_default()));
+        assert_eq!(got, expected.map(|reason| (TURN_END_EVENT, reason)));
+    }
+
+    /// Every compaction, idle or in a turn, reports through CompactionDone,
+    /// failure included.
+    #[test_case(CompactionStatus::Completed, Some(CONTEXT_SIZE), "completed" ; "completed")]
+    #[test_case(CompactionStatus::Failed, None, "failed" ; "failed")]
+    #[test_case(CompactionStatus::Cancelled, None, "cancelled" ; "cancelled")]
+    fn compaction_fires_compaction_done(
+        status: CompactionStatus,
+        context_size: Option<u32>,
+        expected: &str,
+    ) {
+        let (event, data) = actor_autocmd(ActorEvent::CompactionDone {
+            status,
+            context_size,
+            summary: Some(SUMMARY.into()),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(event, COMPACTION_DONE_EVENT);
+        assert_eq!(data["status"], expected);
+        assert_eq!(data["context_size"], json!(context_size));
+        assert_eq!(data["summary"], SUMMARY);
+        assert!(
+            envelope_autocmd(
+                &AgentEvent::CompactionDone {
+                    status,
+                    context_size,
+                    summary: None,
+                    error: None,
+                    cost: None,
+                    reported: false,
+                },
+                AgentId::generate(),
+                None,
+                &ToolCalls::default(),
+                Instant::now()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn compaction_start_fires_compaction_started() {
+        const STRATEGY: &str = "summary";
+        const WINDOW: u32 = 200_000;
+        let (event, data) = envelope_autocmd(
+            &AgentEvent::CompactionStarted {
+                strategy: STRATEGY.into(),
+                context_size: CONTEXT_SIZE,
+                context_window: WINDOW,
+            },
+            AgentId::generate(),
+            None,
+            &ToolCalls::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(event, COMPACTION_STARTED_EVENT);
+        assert_eq!(
+            data,
+            json!({ "strategy": STRATEGY, "context_size": CONTEXT_SIZE, "context_window": WINDOW })
+        );
+    }
+
     const TOOL_ID: &str = "t1";
     const TOOL_NAME: &str = "bash";
     const CALL_DURATION: Duration = Duration::from_millis(1500);
     const LONG_CALL: Duration = Duration::from_secs(7200);
-    const CONTEXT_BEFORE: u32 = 100_000;
-    const CONTEXT_AFTER: u32 = 30_000;
-    const CONTEXT_WINDOW: u32 = 200_000;
     const TOOL_COMMAND: &str = "cargo test";
     const TOOL_OUTPUT: &str = "ok";
     const SUMMARY: &str = "the summary";
@@ -466,27 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn compaction_done_carries_the_summary() {
-        let event = AgentEvent::CompactionDone {
-            context_size_before: CONTEXT_BEFORE,
-            context_size_after: CONTEXT_AFTER,
-            context_window: CONTEXT_WINDOW,
-            summary: SUMMARY.into(),
-        };
-        let (name, data) = envelope_autocmd(
-            &event,
-            AgentId::generate(),
-            None,
-            &ToolCalls::default(),
-            Instant::now(),
-        )
-        .unwrap();
-        assert_eq!(name, COMPACTION_DONE_EVENT);
-        assert_eq!(data["summary"], SUMMARY);
-        assert_eq!(data["context_size_after"], CONTEXT_AFTER);
-    }
-
-    #[test]
     fn turn_start_carries_the_message_that_started_it() {
         let (name, data) = actor_autocmd(ActorEvent::Start {
             agent_id: AgentId::generate(),
@@ -498,53 +606,6 @@ mod tests {
         .unwrap();
         assert_eq!(name, TURN_START_EVENT);
         assert_eq!(data["text"], PROMPT);
-    }
-
-    fn completed_turn(reason: DoneReason) -> ActorEvent {
-        ActorEvent::End(TurnResult {
-            outcome: TurnOutcome::Completed {
-                agent_id: AgentId::generate(),
-                turn_id: TurnId::generate(),
-                usage: TokenUsage {
-                    input: 1_000,
-                    output: 500,
-                    ..Default::default()
-                },
-                cost: Some(0.05),
-                list_cost: Some(0.25),
-                context_size: 12_000,
-                context_window: 200_000,
-                num_turns: 4,
-                reason,
-            },
-            text: String::new(),
-            output: Vec::new(),
-            provenance: TurnProvenance::default(),
-            duration_ms: 0,
-        })
-    }
-
-    #[test_case(DoneReason::EndTurn, Some("finished") ; "finished")]
-    #[test_case(DoneReason::MaxTokens, Some("max_tokens") ; "max_tokens")]
-    #[test_case(DoneReason::MaxTurns, Some("max_turns") ; "max_turns")]
-    #[test_case(DoneReason::Compact, None ; "manual_compact_is_not_a_turn")]
-    fn done_maps_to_a_turn_end_reason(reason: DoneReason, expected: Option<&str>) {
-        let fired = actor_autocmd(completed_turn(reason));
-        let got = fired
-            .as_ref()
-            .map(|(event, data)| (*event, data["reason"].as_str().unwrap_or_default()));
-        assert_eq!(got, expected.map(|reason| (TURN_END_EVENT, reason)));
-    }
-
-    /// An idle `/compact` is no turn, so it reports through CompactionDone,
-    /// failure included, as compaction inside a turn does on success.
-    #[test_case(CompactionStatus::Completed, "completed" ; "completed")]
-    #[test_case(CompactionStatus::Failed, "failed" ; "failed")]
-    #[test_case(CompactionStatus::Cancelled, "cancelled" ; "cancelled")]
-    fn idle_compaction_fires_compaction_done(status: CompactionStatus, expected: &str) {
-        let (event, data) = actor_autocmd(ActorEvent::CompactionEnd(status)).unwrap();
-        assert_eq!(event, COMPACTION_DONE_EVENT);
-        assert_eq!(data["status"], expected);
     }
 
     /// Idle after a config-only commit settles no new work, so only the idle

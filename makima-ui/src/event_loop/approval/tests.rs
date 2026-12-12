@@ -1,3 +1,6 @@
+use crate::BUNDLE;
+use makima_agent::SubmitWhen;
+use makima_lua::test_support::PluginHostTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,27 +10,28 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use makima_agent::actor::{
     ActorEvent, ActorStatus, AgentActorHandle, ConfigChange, ConfigCommit, ConfigPatch,
-    PreparedModel, TranscriptRequest,
+    TranscriptRequest,
 };
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::journal::{JournalChange, JournalCommit};
-use makima_agent::manager::ManagerError;
 use makima_agent::session::SessionEvent;
-use makima_agent::session_options::{FAST_PENDING_MODEL_OPTION_ID, SessionOptionError};
+use makima_agent::session::options::SessionOptionError;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentInput, AgentMode, ModeId};
-use makima_domain::{Effort, ModelSelection, ThinkingConfig as DomainThinkingConfig};
+use makima_domain::id::{AgentId, SessionRef};
+use makima_domain::{
+    Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch,
+    ThinkingConfig as DomainThinkingConfig,
+};
 use makima_lua::PluginHost;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
 use makima_providers::{
-    AgentError, CompleteModelSelection, ContentBlock, Invocation, Message, Model,
-    ModelCapabilities, ProviderEvent, RequestDelivery, RequestOptions, Role, StopReason,
-    StreamResponse, ThinkingSupport, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelCapabilities, ModelSettings,
+    ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingSupport, TokenUsage,
 };
 use makima_storage::defaults::{DefaultsStore, SavedDefaults};
-use makima_storage::id::{AgentId, SessionRef};
 use makima_storage::model::{read_model, read_recents};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_lock;
@@ -35,11 +39,10 @@ use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateR
 use makima_storage::sessions::StoredMode;
 use test_case::test_case;
 
+use super::super::config::{ConfigTarget, reserve_config_change};
+use super::super::lock::{mark_runtime_lock_lost, start_runtime_heartbeat_with};
 use super::super::tests::{pump_until, shutdown_manager, sync_preparer, with_event_loop};
-use super::super::{
-    EventLoop, InternalEvent, LOCK_LOST_MSG, PreparedProvider, reserve_config_change,
-    start_runtime_heartbeat_with,
-};
+use super::super::{EventLoop, InternalEvent, LOCK_LOST_MSG};
 use super::ApprovalStep;
 use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
@@ -47,9 +50,9 @@ use crate::components::keybindings::key;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::{self, Action, DisplayRole, Status};
 use crate::model_capabilities::test_support::seeded;
-use crate::plan_approval::{
-    APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, idle_error_message, read_plan,
-};
+use crate::model_id;
+use crate::plan_approval::{APPROVAL_BUSY, APPROVAL_CHANGED, IMPLEMENT_PARALLEL_HINT, read_plan};
+use makima_providers::PreparedProvider;
 
 mod options;
 mod pending_fast;
@@ -60,6 +63,7 @@ const HISTORY: &str = "existing planning conversation";
 const PLAN: &str = "# Implementation\n\nImplement the regression tests.\n";
 const RESPONSE: &str = "implementation finished";
 const PROVIDER_FAILURE: &str = "approval provider preparation failed";
+const GRAPH_SHUTDOWN_MSG: &str = "Implementation cannot start: agent graph is shutting down.";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const WAIT: Duration = Duration::from_secs(30);
 const CHILD_COMMAND: &str = "/approval-child";
@@ -81,13 +85,15 @@ const CLEAR_AND_IMPLEMENT_ROW: usize = 1;
 const IMPLEMENT_ROW: usize = 2;
 const USE_CURRENT_ROW: usize = 4;
 
-type RecordedRequest = (String, RequestOptions, Vec<Message>, String);
+type RecordedRequest = (ModelId, ModelSettings, Vec<Message>, String);
 
-fn implementation_selection() -> ModelSelection {
-    ModelSelection {
-        spec: Some(TARGET_MODEL.into()),
-        thinking: Some(DomainThinkingConfig::Effort(Effort::High)),
-        fast: Some(false),
+fn implementation_selection() -> ModelSelectionPatch {
+    ModelSelectionPatch {
+        model: model_id(TARGET_MODEL).into(),
+        settings: ModelSettingsPatch {
+            thinking: Some(DomainThinkingConfig::Effort(Effort::High)),
+            fast: Some(false),
+        },
     }
 }
 
@@ -95,15 +101,15 @@ fn saved_defaults(event_loop: &EventLoop<'_>) -> SavedDefaults {
     DefaultsStore::shared(&event_loop.ctx.storage).current()
 }
 
-fn implementation_options() -> RequestOptions {
-    RequestOptions {
+fn implementation_options() -> ModelSettings {
+    ModelSettings {
         thinking: DomainThinkingConfig::Effort(Effort::High),
         fast: false,
     }
 }
 
-fn capable_model(spec: &str) -> Model {
-    let mut model = Model::from_spec(spec).unwrap();
+fn capable_model(id: ModelId) -> Model {
+    let mut model = Model::from_id(id);
     model.thinking_support = Some(ThinkingSupport::Yes);
     model.fast_support = Some(FastSupport::Supported);
     model
@@ -111,31 +117,25 @@ fn capable_model(spec: &str) -> Model {
 
 fn stage_with_picker(event_loop: &mut EventLoop<'_>, index: usize) {
     let app = &mut event_loop.sessions[index].app;
-    let current = CompleteModelSelection::from_model(
-        &capable_model(SOURCE_MODEL),
-        RequestOptions {
-            thinking: DomainThinkingConfig::Off,
-            fast: true,
-        },
-    );
+    let current = capable_model(model_id(SOURCE_MODEL)).select(ModelSettings {
+        thinking: DomainThinkingConfig::Off,
+        fast: true,
+    });
     app.model_picker = ModelPicker::new(
         Arc::clone(&app.available_models),
         Arc::new(offline_ids(&["anthropic", "openai"])),
         seeded(
             &[(
                 TARGET_MODEL,
-                ModelCapabilities::from(&capable_model(TARGET_MODEL)),
+                ModelCapabilities::from(&capable_model(model_id(TARGET_MODEL))),
             )],
             &[],
         ),
     );
     app.model_picker.open(
         current,
-        ModelCapabilities::from(&capable_model(SOURCE_MODEL)),
-        &ModelSelection {
-            spec: Some(TARGET_MODEL.into()),
-            ..Default::default()
-        },
+        ModelCapabilities::from(&capable_model(model_id(SOURCE_MODEL))),
+        &model_id(TARGET_MODEL).into(),
     );
     app.model_picker.handle_key(components::key(KeyCode::Tab));
     app.model_picker.handle_paste("high");
@@ -150,9 +150,9 @@ fn stage_with_picker(event_loop: &mut EventLoop<'_>, index: usize) {
     app.stage_plan_selection(selection);
 }
 
-fn assert_actor_selection(actor: &AgentActorHandle, spec: &str, options: RequestOptions) {
+fn assert_actor_selection(actor: &AgentActorHandle, spec: &str, options: ModelSettings) {
     let config = actor.effective_config().unwrap();
-    assert_eq!(config.model.spec(), spec);
+    assert_eq!(config.model.id, model_id(spec));
     assert_eq!(config.thinking, options.thinking);
     assert_eq!(config.fast, options.fast);
     assert_eq!(config.mode, AgentMode::Build);
@@ -234,14 +234,14 @@ impl Provider for RecordingProvider {
         system: &'a str,
         _tools: &'a serde_json::Value,
         _events: &'a flume::Sender<ProviderEvent>,
-        options: RequestOptions,
+        options: ModelSettings,
         _session: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             self.requests
-                .send((model.spec(), options, messages.to_vec(), system.into()))
+                .send((model.id.clone(), options, messages.to_vec(), system.into()))
                 .unwrap();
             if let Some(release) = &self.release {
                 release.recv_async().await.unwrap();
@@ -276,7 +276,7 @@ impl Provider for ChildProvider {
         system: &'a str,
         _tools: &'a serde_json::Value,
         _events: &'a flume::Sender<ProviderEvent>,
-        _options: RequestOptions,
+        _options: ModelSettings,
         _session: Option<&'a SessionRef>,
         _invocation: &'a Invocation,
         _delivery: RequestDelivery,
@@ -325,7 +325,7 @@ impl Provider for ChildProvider {
 fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<bool>) {
     with_event_loop(|event_loop| {
         let (index, path, requests, host) =
-            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global_arc()));
+            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global()));
         let names = child_names();
         host.load_source(
             &names.plugin,
@@ -404,10 +404,11 @@ fn rejects_active_managed_child_without_cancelling_it(drop_preparation: Option<b
             let frozen = Arc::clone(&source.source.history.messages);
             let calls = provider.root_requests.load(Ordering::SeqCst);
             let ticket = child
-                .admit_turn(
+                .submit(
                     AgentInput::new(CHILD_PROMPT.into(), Vec::new()),
                     None,
                     CHILD_PROMPT.into(),
+                    SubmitWhen::Queue.into(),
                 )
                 .unwrap();
             entry.recv_timeout(WAIT).unwrap();
@@ -511,7 +512,7 @@ fn historical_child_approval_never_falls_back_to_root(clear_context: bool) {
         event_loop.prepare_plan_approval(
             index,
             clear_context,
-            ModelSelection::default(),
+            ModelSelectionPatch::default(),
             false,
             path.clone(),
         );
@@ -595,7 +596,7 @@ fn managed_child_approval(
     const CHECKPOINT_FLASH: &str = "history checkpoint failed: child approval checkpoint failed";
     with_event_loop(|event_loop| {
         let (index, path, requests, host) =
-            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global_arc()));
+            setup_with_registry(event_loop, Arc::clone(ToolRegistry::global()));
         let names = child_names();
         host.load_source(&names.plugin, &child_tool(&names.tool, false))
             .unwrap();
@@ -607,8 +608,12 @@ fn managed_child_approval(
         let root_actor = manager.actor(root).unwrap();
         let mode = AgentMode::Build;
         let target = manager.lookup(root).unwrap();
-        let reservation =
-            reserve_config_change(&target, &event_loop.sessions[index].coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&target),
+            &event_loop.sessions[index].coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(reservation.commit_change(ConfigChange::Mode {
             mode: mode.clone(),
             mode_def: Some(host.event_handle().mode_registry().current(&mode)),
@@ -769,7 +774,7 @@ fn managed_child_approval(
         ) {
             let mode = AgentMode::Plan(path.clone());
             let reservation = reserve_config_change(
-                &manager.lookup(root).unwrap(),
+                ConfigTarget::Live(&manager.lookup(root).unwrap()),
                 &event_loop.sessions[index].coordinator,
                 None,
             )
@@ -876,7 +881,7 @@ fn managed_child_approval(
         if let Some((saved, failure)) = failure {
             let mut selection = implementation_selection();
             if matches!(failure, ChildApprovalFailure::Stale) {
-                selection.fast = Some(true);
+                selection.settings.fast = Some(true);
                 event_loop.sessions[index]
                     .app
                     .stage_plan_selection(selection.clone());
@@ -995,7 +1000,7 @@ fn managed_child_approval(
                 .as_mut()
                 .unwrap()
                 .committing = true;
-            super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+            mark_runtime_lock_lost(&mut event_loop.sessions[index]);
             assert!(publication.is_cancelled());
             let result = smol::block_on(prepared.idle.commit_prepared_transaction_held(
                 prepared.operation,
@@ -1027,7 +1032,7 @@ fn managed_child_approval(
             checkpoint_entry.recv_timeout(WAIT).unwrap();
             if escape || lose_lock {
                 if lose_lock {
-                    super::super::mark_runtime_lock_lost(&mut event_loop.sessions[index]);
+                    mark_runtime_lock_lost(&mut event_loop.sessions[index]);
                 } else {
                     event_loop.sessions[index].end_plan_approval();
                 }
@@ -1169,7 +1174,7 @@ fn managed_child_approval(
             );
             pump_until(event_loop, |_| !requests.is_empty());
             let (model, options, messages, _) = requests.recv_timeout(WAIT).unwrap();
-            assert_eq!(model, TARGET_MODEL);
+            assert_eq!(model, model_id(TARGET_MODEL));
             assert_eq!(options, implementation_options());
             assert_eq!(
                 messages
@@ -1184,7 +1189,7 @@ fn managed_child_approval(
             assert_eq!(restored.agents()[&child_id].transcript_key, child_key);
             let view = restored.latest_state().unwrap();
             let config = view.scopes[&Some(child_id)].config.as_ref().unwrap();
-            assert_eq!(config.model, TARGET_MODEL);
+            assert_eq!(config.model, model_id(TARGET_MODEL));
             assert_eq!(config.thinking, Some(options.thinking.into()));
             assert_eq!(config.fast, options.fast);
             assert_eq!(config.mode.id, ModeId::Build.key());
@@ -1196,7 +1201,7 @@ fn managed_child_approval(
                     .app
                     .plan_form
                     .implementation_selection(),
-                &ModelSelection::default()
+                &ModelSelectionPatch::default()
             );
         }
         assert!(Arc::ptr_eq(
@@ -1221,6 +1226,7 @@ fn setup_with_registry(
     registry: Arc<ToolRegistry>,
 ) -> (usize, PathBuf, flume::Receiver<RecordedRequest>, PluginHost) {
     let host = PluginHost::with_command_registry(
+        BUNDLE,
         registry,
         event_loop.ctx.command_runtime.registry.clone(),
         false,
@@ -1234,7 +1240,7 @@ fn setup_with_registry(
     let path = PathBuf::from(&event_loop.ctx.workspace_cwd).join(PLAN_FILE);
     fs::write(&path, PLAN).unwrap();
     let (requests, receiver) = flume::unbounded();
-    let mut session = AppSession::new(SOURCE_MODEL, &event_loop.ctx.workspace_cwd);
+    let mut session = AppSession::new(model_id(SOURCE_MODEL), &event_loop.ctx.workspace_cwd);
     session.meta.mode = Some(StoredMode::Plan);
     let root = AgentId::generate();
     session.bind_root_id(root).unwrap();
@@ -1277,7 +1283,7 @@ fn setup_with_registry(
         .spawn_runtime_with_provider(
             session,
             Some(PreparedProvider {
-                model: capable_model(SOURCE_MODEL),
+                model: capable_model(model_id(SOURCE_MODEL)),
                 provider: Arc::new(RecordingProvider {
                     requests: requests.clone(),
                     release: None,
@@ -1291,8 +1297,8 @@ fn setup_with_registry(
         .app
         .stage_plan_selection(implementation_selection());
     event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-        Ok(PreparedModel {
-            model: capable_model(&model.spec()),
+        Ok(PreparedProvider {
+            model: capable_model(model.id),
             provider: Arc::new(RecordingProvider {
                 requests: requests.clone(),
                 release: None,
@@ -1361,13 +1367,11 @@ fn root_stored_config(event_loop: &EventLoop<'_>, index: usize) -> StoredAgentCo
         .unwrap()
 }
 
-fn seed_pending_fast(event_loop: &EventLoop<'_>, index: usize) -> String {
+fn seed_pending_fast(event_loop: &EventLoop<'_>, index: usize) -> ModelId {
     let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
     let mut config = root_stored_config(event_loop, index);
     let model = config.model.clone();
-    config
-        .options
-        .insert(FAST_PENDING_MODEL_OPTION_ID.into(), model.clone());
+    config.options.pending_fast_model = Some(model.clone());
     manager
         .journal()
         .commit(JournalCommit {
@@ -1387,12 +1391,12 @@ fn seed_pending_fast(event_loop: &EventLoop<'_>, index: usize) -> String {
     model
 }
 
-fn assert_pending_fast(event_loop: &EventLoop<'_>, index: usize, model: Option<&str>) {
+fn assert_pending_fast(event_loop: &EventLoop<'_>, index: usize, model: Option<&ModelId>) {
     assert_eq!(
         root_stored_config(event_loop, index)
             .options
-            .get(FAST_PENDING_MODEL_OPTION_ID)
-            .map(String::as_str),
+            .pending_fast_model
+            .as_ref(),
         model
     );
 }
@@ -1406,8 +1410,8 @@ fn apply_patch(actor: &AgentActorHandle, patch: ConfigPatch) -> ConfigCommit {
 
 fn model_patch(spec: &str, provider: Arc<dyn Provider>) -> ConfigPatch {
     ConfigPatch {
-        model: Some(PreparedModel {
-            model: Model::from_spec(spec).unwrap(),
+        model: Some(PreparedProvider {
+            model: Model::from_id(model_id(spec)),
             provider,
         }),
         ..Default::default()
@@ -1472,11 +1476,11 @@ fn assert_preserved_selection(
     path: &Path,
     run_id: u64,
     flash: Option<&str>,
-    selection: &ModelSelection,
+    selection: &ModelSelectionPatch,
 ) {
     let app = &event_loop.sessions[index].app;
     assert_eq!(app.status_bar.flash_text(), flash);
-    assert_eq!(app.root_config().model.spec(), SOURCE_MODEL);
+    assert_eq!(app.root_config().model.id, model_id(SOURCE_MODEL));
     assert_eq!(app.root_mode(), Mode::Plan);
     assert_eq!(app.state.plan.path(), Some(path));
     assert_eq!(app.plan_form.implementation_selection(), selection);
@@ -1541,8 +1545,8 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         assert_eq!(read_recents(&event_loop.ctx.storage), recents);
         assert_eq!(saved_defaults(event_loop), saved);
         assert_eq!(
-            event_loop.sessions[index].app.root_config().model.spec(),
-            SOURCE_MODEL
+            event_loop.sessions[index].app.root_config().model.id,
+            model_id(SOURCE_MODEL)
         );
         assert!(observed(event_loop, &host, index, START_COMMAND_PREFIX).is_empty());
         event_loop.handle_internal(ready);
@@ -1559,7 +1563,7 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
                     Some(makima_agent::TurnOutcome::Completed { .. })
                 )
                 && actor.effective_config().is_some_and(|config| {
-                    config.mode == AgentMode::Build && config.model.spec() == TARGET_MODEL
+                    config.mode == AgentMode::Build && config.model.id == model_id(TARGET_MODEL)
                 })
                 && !requests.is_empty()
         });
@@ -1574,13 +1578,11 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
             manager.actor(root).unwrap().presentation_id()
         );
         assert_eq!(
-            read_recents(&event_loop.ctx.storage)
-                .first()
-                .map(String::as_str),
-            Some(TARGET_MODEL)
+            read_recents(&event_loop.ctx.storage).first(),
+            Some(&model_id(TARGET_MODEL))
         );
         let saved = saved_defaults(event_loop);
-        assert_eq!(saved.model.as_deref(), Some(TARGET_MODEL));
+        assert_eq!(saved.model, Some(model_id(TARGET_MODEL)));
         assert_eq!(
             saved.thinking.map(DomainThinkingConfig::from),
             Some(implementation_options().thinking)
@@ -1589,11 +1591,11 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
             .persist()
             .unwrap();
         assert_eq!(
-            read_model(&event_loop.ctx.storage).as_deref(),
-            Some(TARGET_MODEL)
+            read_model(&event_loop.ctx.storage),
+            Some(model_id(TARGET_MODEL))
         );
         let (model, options, messages, _) = requests.recv_timeout(WAIT).unwrap();
-        assert_eq!(model, TARGET_MODEL);
+        assert_eq!(model, model_id(TARGET_MODEL));
         assert_eq!(options, implementation_options());
         assert_actor_selection(
             &manager.actor(root).unwrap(),
@@ -1638,10 +1640,10 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
             );
         }
         assert_eq!(runtime.app.root_mode(), Mode::Build);
-        assert_eq!(runtime.app.root_config().model.spec(), TARGET_MODEL);
+        assert_eq!(runtime.app.root_config().model.id, model_id(TARGET_MODEL));
         assert_eq!(
             runtime.app.plan_form.implementation_selection(),
-            &ModelSelection::default()
+            &ModelSelectionPatch::default()
         );
         let (manager, root) = runtime.handles.manager_and_root();
         assert_eq!(
@@ -1658,7 +1660,7 @@ fn dispatch_uses_selected_provider_and_persists_completion(fresh: bool, prior_co
         let restored = AppSession::load(id, &event_loop.ctx.storage).unwrap();
         let view = restored.latest_state().unwrap();
         let config = view.scopes[&Some(root)].config.as_ref().unwrap();
-        assert_eq!(config.model, TARGET_MODEL);
+        assert_eq!(config.model, model_id(TARGET_MODEL));
         assert_eq!(config.mode.id, ModeId::Build.key());
         assert_eq!(config.thinking, Some(options.thinking.into()));
         assert_eq!(config.fast, options.fast);
@@ -1760,7 +1762,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
                 && !requests.is_empty()
         });
         let runtime = &event_loop.sessions[index];
-        assert!(!Arc::ptr_eq(&identity, &runtime.handles.identity()));
+        assert_ne!(identity, runtime.handles.identity());
         assert!(!Arc::ptr_eq(&permissions, &runtime.app.permissions));
         assert_ne!(runtime.app.command_target.id(), command_target);
         assert_eq!(runtime.app.root_mode(), Mode::Build);
@@ -1780,7 +1782,7 @@ fn clear_context_links_new_runtime_and_preserves_planning_session() {
         );
         let view = parent.latest_state().unwrap();
         let stored = view.scopes[&Some(root)].config.as_ref().unwrap();
-        assert_eq!(stored.model, config.model.spec());
+        assert_eq!(stored.model, config.model.id);
         assert_eq!(stored.mode.id, ModeId::Plan.key());
         assert_eq!(parent.meta.input_draft.as_deref(), Some(DRAFT));
         let plans = makima_agent::plan_state::plan_entries(&view).unwrap();
@@ -1800,7 +1802,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
         let (record, recorded) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),
@@ -1813,7 +1815,7 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
             event_loop.sessions[index].app.root_mode() == Mode::Build && !recorded.is_empty()
         });
         let (model, _, _, _) = recorded.recv_timeout(WAIT).unwrap();
-        assert_eq!(model, TARGET_MODEL);
+        assert_eq!(model, model_id(TARGET_MODEL));
         let id = event_loop.sessions[index].id();
         let identity = event_loop.sessions[index].handles.identity();
         assert_eq!(id == source_id, !fresh);
@@ -1830,14 +1832,11 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
             Some(makima_agent::TurnOutcome::Cancelled { turn_id, .. }) if turn_id == turn
         ));
         assert_eq!(event_loop.sessions[index].id(), id);
-        assert!(Arc::ptr_eq(
-            &identity,
-            &event_loop.sessions[index].handles.identity()
-        ));
+        assert_eq!(identity, event_loop.sessions[index].handles.identity());
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Build);
         assert_eq!(
-            event_loop.sessions[index].app.root_config().model.spec(),
-            TARGET_MODEL
+            event_loop.sessions[index].app.root_config().model.id,
+            model_id(TARGET_MODEL)
         );
         assert!(!event_loop.sessions[index].app.plan_approval_pending);
         assert!(event_loop.sessions[index].app.state.plan.path().is_none());
@@ -1970,10 +1969,8 @@ fn inflight_heartbeat_does_not_abort(fresh: bool) {
         approve(event_loop, index, fresh);
         let ready = final_ready(event_loop, &requests);
         event_loop.handle_internal(ready);
-        assert!(
-            event_loop.sessions[index].app.plan_approval_pending
-                || event_loop.sessions[index].app.root_mode() == Mode::Build
-        );
+        assert!(event_loop.sessions[index].app.plan_approval_pending);
+        assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Plan);
         release.send(()).unwrap();
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.root_mode() == Mode::Build
@@ -2025,12 +2022,10 @@ fn unavailable_agent_graph_is_not_reported_busy() {
         let (manager, _) = event_loop.sessions[index].handles.manager_and_root();
         shutdown_manager(&manager);
         approve(event_loop, index, false);
-        let expected = idle_error_message(ManagerError::GraphShutdown);
-        assert_ne!(expected, APPROVAL_BUSY);
         assert!(!event_loop.sessions[index].app.plan_approval_pending);
         assert_eq!(
             event_loop.sessions[index].app.status_bar.flash_text(),
-            Some(expected.as_str())
+            Some(GRAPH_SHUTDOWN_MSG)
         );
         assert!(requests.is_empty());
     });
@@ -2053,8 +2048,12 @@ fn clear_uses_actor_source_and_captured_absolute_path() {
         event_loop.sessions[index].app.state.plan = PlanState::Ready(relative.clone());
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
         let mode = AgentMode::Plan(relative);
-        let reservation =
-            reserve_config_change(&manager.lookup(root).unwrap(), &coordinator, None).unwrap();
+        let reservation = reserve_config_change(
+            ConfigTarget::Live(&manager.lookup(root).unwrap()),
+            &coordinator,
+            None,
+        )
+        .unwrap();
         smol::block_on(
             reservation.commit_change(ConfigChange::Mode {
                 mode: mode.clone(),
@@ -2161,7 +2160,7 @@ fn stale_plan_path_rejects_approval() {
             &relative,
             run,
             Some(APPROVAL_CHANGED),
-            &ModelSelection::default(),
+            &ModelSelectionPatch::default(),
         );
         assert_eq!(
             manager
@@ -2228,7 +2227,7 @@ fn cancel_during_provider_preparation_ignores_late_result(clear_context: bool) {
             entered.send(()).unwrap();
             gate.recv().unwrap();
             completed.send(()).unwrap();
-            Ok(PreparedModel {
+            Ok(PreparedProvider {
                 model,
                 provider: Arc::new(RecordingProvider {
                     requests: record.clone(),
@@ -2249,7 +2248,7 @@ fn cancel_during_provider_preparation_ignores_late_result(clear_context: bool) {
         let actor = manager.actor(root).unwrap();
         event_loop.submit_text(index, RESPONSE.into()).unwrap();
         let (model, _, _, _) = requests.recv_timeout(WAIT).unwrap();
-        assert_eq!(model, SOURCE_MODEL);
+        assert_eq!(model, model_id(SOURCE_MODEL));
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[index].app.status == Status::Idle
                 && actor.snapshot().status == ActorStatus::Idle
@@ -2314,8 +2313,8 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         );
         assert_eq!(event_loop.sessions[index].id(), id);
         assert_eq!(
-            event_loop.sessions[index].app.root_config().model.spec(),
-            TARGET_MODEL
+            event_loop.sessions[index].app.root_config().model.id,
+            model_id(TARGET_MODEL)
         );
         assert_eq!(event_loop.sessions[index].app.root_mode(), Mode::Build);
         let restored = AppSession::load(id, &event_loop.ctx.storage).unwrap();
@@ -2323,7 +2322,7 @@ fn typed_draft_append_preserves_committed_selection(fresh: bool) {
         let (_, root) = event_loop.sessions[index].handles.manager_and_root();
         let view = restored.latest_state().unwrap();
         let config = view.scopes[&Some(root)].config.as_ref().unwrap();
-        assert_eq!(config.model, TARGET_MODEL);
+        assert_eq!(config.model, model_id(TARGET_MODEL));
         assert_eq!(config.mode.id, ModeId::Build.key());
         assert_eq!(
             config.thinking,
@@ -2345,7 +2344,7 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
                 .app
                 .plan_form
                 .implementation_selection(),
-            &ModelSelection::default()
+            &ModelSelectionPatch::default()
         );
         let (record, recorded) = flume::unbounded();
         let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
@@ -2398,10 +2397,10 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
                 && !recorded.is_empty()
         });
         let (model, options, _, _) = recorded.recv_timeout(WAIT).unwrap();
-        assert_eq!(model, TARGET_MODEL);
+        assert_eq!(model, model_id(TARGET_MODEL));
         assert_eq!(
             options,
-            RequestOptions {
+            ModelSettings {
                 thinking: DomainThinkingConfig::Off,
                 fast: false
             }
@@ -2409,8 +2408,8 @@ fn without_override_uses_actor_predecessor(fresh: bool) {
         assert!(recorded.is_empty());
         assert!(requests.is_empty());
         assert_eq!(
-            event_loop.sessions[index].app.root_config().model.spec(),
-            TARGET_MODEL
+            event_loop.sessions[index].app.root_config().model.id,
+            model_id(TARGET_MODEL)
         );
     });
 }

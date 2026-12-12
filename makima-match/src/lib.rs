@@ -210,19 +210,12 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<(u32, Vec<u32>)> {
 /// (0 -> `NoMatch`, 1 -> `Unique`, 2+ -> `Ambiguous`). An empty or
 /// whitespace-only query resolves to `NoMatch`.
 pub fn fuzzy_resolve(query: &str, candidates: &[impl AsRef<str>]) -> Resolution {
-    let query = query.trim();
-    if query.is_empty() {
-        return Resolution::NoMatch;
-    }
-    if let Some(index) = candidates
-        .iter()
-        .position(|candidate| candidate.as_ref().eq_ignore_ascii_case(query))
-    {
-        return Resolution::Unique(index);
-    }
-    fuzzy_resolve_by(query, candidates, |query, candidate| {
-        fuzzy_match(query, candidate.as_ref()).is_some()
-    })
+    resolve(
+        query,
+        candidates,
+        |candidate| candidate.as_ref(),
+        |query, candidate| fuzzy_match(query, candidate.as_ref()).is_some(),
+    )
 }
 
 pub struct MatchCandidate<'a> {
@@ -230,30 +223,32 @@ pub struct MatchCandidate<'a> {
     pub fields: Vec<&'a str>,
 }
 
+/// [`fuzzy_resolve`] where the exact match is on `value` and the fuzzy one is
+/// on all of `fields`.
 pub fn fuzzy_resolve_candidates(query: &str, candidates: &[MatchCandidate<'_>]) -> Resolution {
+    resolve(
+        query,
+        candidates,
+        |candidate| candidate.value,
+        |query, candidate| fuzzy_match_fields(query, candidate.fields.iter().copied()),
+    )
+}
+
+fn resolve<T>(
+    query: &str,
+    candidates: &[T],
+    value: impl Fn(&T) -> &str,
+    matches: impl Fn(&str, &T) -> bool,
+) -> Resolution {
     let query = query.trim();
     if query.is_empty() {
         return Resolution::NoMatch;
     }
     if let Some(index) = candidates
         .iter()
-        .position(|candidate| candidate.value.eq_ignore_ascii_case(query))
+        .position(|candidate| value(candidate).eq_ignore_ascii_case(query))
     {
         return Resolution::Unique(index);
-    }
-    fuzzy_resolve_by(query, candidates, |query, candidate| {
-        fuzzy_match_fields(query, candidate.fields.iter().copied())
-    })
-}
-
-fn fuzzy_resolve_by<T>(
-    query: &str,
-    candidates: &[T],
-    matches: impl Fn(&str, &T) -> bool,
-) -> Resolution {
-    let query = query.trim();
-    if query.is_empty() {
-        return Resolution::NoMatch;
     }
     let mut unique: Option<usize> = None;
     for (index, candidate) in candidates.iter().enumerate() {

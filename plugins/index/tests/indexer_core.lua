@@ -1,5 +1,5 @@
 local th = require("makima.test_helpers")
-local helpers = require("tests.helpers")
+local helpers = require("tests.support.helpers")
 local case = th.case
 local idx_with_meta = helpers.idx_with_meta
 
@@ -77,3 +77,5 @@ mod tests {
     assert(found, "section header '" .. hdr .. "' not found in output")
   end
 end)
+
+th.report()

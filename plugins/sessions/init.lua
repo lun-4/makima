@@ -6,6 +6,7 @@
 
 local TextInput = require("makima.text_input")
 local Spans = require("makima.spans")
+local trim = require("makima.lines").trim
 local Helpers = require("sessions_helpers")
 
 local FILTER_PREFIX = "❯ "
@@ -404,7 +405,7 @@ local function stop_rename()
 end
 
 local function commit_rename()
-  local title = board.rename.input:value():match("^%s*(.-)%s*$")
+  local title = trim(board.rename.input:value())
   local id = board.rename.id
   stop_rename()
   if title == "" then
@@ -641,7 +642,7 @@ makima.api.register_command({
   arguments = { raw = true, required = true },
   tui_only = true,
   handler = function(opts, ctx)
-    local title = opts.args:match("^%s*(.-)%s*$")
+    local title = trim(opts.args)
     if title == "" then
       makima.ui.flash(RENAME_USAGE)
       return

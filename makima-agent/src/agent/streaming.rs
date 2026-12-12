@@ -3,20 +3,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use makima_domain::RetryPolicy;
+use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::provider::Provider;
-use makima_providers::retry::{RetryPolicy, RetryState};
+use makima_providers::retry::RetryState;
 use makima_providers::{
     ContentBlock, ConversationEnd, ConversationLink, Invocation, InvocationPurpose, Message, Model,
-    ProviderEvent, RequestDeliveryTracker, RequestOptions, Role, StreamResponse,
+    ModelSettings, ProviderEvent, RequestDeliveryTracker, Role, StreamResponse,
 };
-use makima_storage::id::{MakimaId, SessionRef};
 use serde_json::Value;
 use tracing::warn;
 
 use crate::cancel::CancelToken;
+use crate::tools::canonical_tool_name;
 use crate::{AgentError, AgentEvent, EventSender};
 
-const FUNCTIONS_PREFIX: &str = "functions.";
 const END_CONVERSATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn fresh_id() -> Arc<str> {
@@ -75,13 +76,6 @@ pub fn end_conversation_detached(
         }
     })
     .detach();
-}
-
-/// GPT models sometimes emit `functions.<name>`, a Codex training habit.
-/// Stripped here at the provider boundary so no raw name enters the agent;
-/// the batch plugin mirrors the rule in Lua.
-pub(crate) fn canonical_tool_name(name: &str) -> &str {
-    name.strip_prefix(FUNCTIONS_PREFIX).unwrap_or(name)
 }
 
 fn canonicalize_tool_names(message: &mut Message) {
@@ -159,7 +153,7 @@ fn has_tool_results(message: &Message) -> bool {
             .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
-fn coalesce_tool_results<'a>(
+pub(crate) fn coalesce_tool_results<'a>(
     messages: &'a [Message],
     previous: Option<&mut ConversationLink>,
 ) -> Cow<'a, [Message]> {
@@ -211,6 +205,25 @@ fn coalesce_tool_results<'a>(
     Cow::Owned(request)
 }
 
+/// {messages} as the provider receives them: tool results coalesced and
+/// images adapted to {model}. {previous} learns how many it shares.
+pub(crate) async fn provider_messages<'a>(
+    model: &Model,
+    messages: &'a [Message],
+    previous: Option<&mut ConversationLink>,
+) -> Cow<'a, [Message]> {
+    match coalesce_tool_results(messages, previous) {
+        Cow::Borrowed(messages) => makima_providers::adapt_images_for_model(model, messages).await,
+        Cow::Owned(coalesced) => {
+            let adapted = match makima_providers::adapt_images_for_model(model, &coalesced).await {
+                Cow::Owned(adapted) => Some(adapted),
+                Cow::Borrowed(_) => None,
+            };
+            Cow::Owned(adapted.unwrap_or(coalesced))
+        }
+    }
+}
+
 /// {delivery} learns, while the stream still runs, the first time any
 /// attempt reaches the provider's server.
 #[allow(clippy::too_many_arguments)]
@@ -223,14 +236,13 @@ pub(crate) async fn stream_with_retry<'a>(
     tools: impl FnOnce() -> &'a Value + Send,
     event_tx: &EventSender,
     cancel: &CancelToken,
-    opts: RequestOptions,
+    opts: ModelSettings,
     session_id: Option<&SessionRef>,
     retry_policy: RetryPolicy,
     delivery: &RequestDeliveryTracker,
 ) -> Result<StreamResponse, StreamError> {
-    let opts = opts.clamped(model);
-    let messages = coalesce_tool_results(messages, conversation.previous.as_mut());
-    let messages = makima_providers::adapt_images_for_model(model, &messages).await;
+    let opts = model.clamp(opts);
+    let messages = provider_messages(model, messages, conversation.previous.as_mut()).await;
     let messages = &*messages;
     if cancel.is_cancelled() {
         return Err(StreamError::Cancelled {
@@ -329,6 +341,7 @@ pub(crate) async fn stream_with_retry<'a>(
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use makima_providers::{RequestDelivery, RetryKind, Role};
     use serde_json::json;
     use test_case::test_case;
@@ -383,7 +396,10 @@ mod tests {
         smol::block_on(async {
             const DELTAS: [&str; 3] = ["first", "second", "third"];
             const EXPECTED: &str = "firstsecondthird";
-            let ticket = crate::TurnTicket::new(crate::TurnId::generate(), std::sync::Arc::new(()));
+            let ticket = crate::TurnTicket::new(
+                crate::TurnId::generate(),
+                crate::actor::ActorIdentity::default(),
+            );
             let (event_tx, event_rx) = flume::bounded(1);
             if full {
                 event_tx
@@ -477,7 +493,7 @@ mod tests {
             _: &'a str,
             _: &'a Value,
             events: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -521,14 +537,17 @@ mod tests {
             const PRIOR: &str = "prior message";
             const EXPECTED: &str = "accepted response";
             let provider = CapturedProvider::default();
-            let ticket = crate::TurnTicket::new(crate::TurnId::generate(), std::sync::Arc::new(()));
+            let ticket = crate::TurnTicket::new(
+                crate::TurnId::generate(),
+                crate::actor::ActorIdentity::default(),
+            );
             let (tx, _rx) = flume::unbounded();
             let sender = EventSender::new(tx).with_output(ticket.output());
             sender
                 .send(AgentEvent::TextDelta { text: PRIOR.into() })
                 .unwrap();
             let policy = instant_retry();
-            let model = Model::from_spec("ollama/qwen3").unwrap();
+            let model = Model::from_id(ModelId::new("ollama", "qwen3"));
             for _ in 0..2 {
                 let empty_tools = &json!([]);
                 stream_with_retry(
@@ -540,7 +559,7 @@ mod tests {
                     || empty_tools,
                     &sender,
                     &CancelToken::none(),
-                    RequestOptions::default(),
+                    ModelSettings::default(),
                     None,
                     policy,
                     &RequestDeliveryTracker::new(),
@@ -565,7 +584,7 @@ mod tests {
             let provider = CapturedProvider::default();
             let (tx, _rx) = flume::unbounded();
             let sender = EventSender::new(tx);
-            let model = Model::from_spec("ollama/qwen3").unwrap();
+            let model = Model::from_id(ModelId::new("ollama", "qwen3"));
             for _ in 0..2 {
                 let empty_tools = &json!([]);
                 stream_with_retry(
@@ -577,7 +596,7 @@ mod tests {
                     || empty_tools,
                     &sender,
                     &CancelToken::none(),
-                    RequestOptions::default(),
+                    ModelSettings::default(),
                     None,
                     instant_retry(),
                     &RequestDeliveryTracker::new(),
@@ -630,7 +649,7 @@ mod tests {
             _: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -668,7 +687,7 @@ mod tests {
 
     async fn send_pooled(server: &PooledServer) -> Result<StreamResponse, StreamError> {
         let (tx, _rx) = flume::unbounded();
-        let model = Model::from_spec("ollama/qwen3").unwrap();
+        let model = Model::from_id(ModelId::new("ollama", "qwen3"));
         let empty_tools = &json!([]);
         stream_with_retry(
             server,
@@ -679,7 +698,7 @@ mod tests {
             || empty_tools,
             &EventSender::new(tx),
             &CancelToken::none(),
-            RequestOptions::default(),
+            ModelSettings::default(),
             None,
             no_budget(),
             &RequestDeliveryTracker::new(),
@@ -739,7 +758,7 @@ mod tests {
             _: &'a str,
             _: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
-            _: RequestOptions,
+            _: ModelSettings,
             _: Option<&'a SessionRef>,
             _: &'a Invocation,
             delivery: RequestDelivery,
@@ -781,13 +800,13 @@ mod tests {
             let _ = stream_with_retry(
                 &provider,
                 test_conversation(),
-                &Model::from_spec("ollama/qwen3").unwrap(),
+                &Model::from_id(ModelId::new("ollama", "qwen3")),
                 &[Message::user("hi".into())],
                 "",
                 || empty_tools,
                 &EventSender::new(tx),
                 &CancelToken::none(),
-                RequestOptions::default(),
+                ModelSettings::default(),
                 None,
                 instant_retry(),
                 &tracker,

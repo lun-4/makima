@@ -402,8 +402,14 @@ pub fn map_done_reason(reason: DoneReason) -> StopReason {
 pub fn usage_update(event: &TurnCompleteEvent, cost_total: Option<f64>) -> SessionUpdate {
     let used = event
         .context_size
-        .unwrap_or_else(|| event.usage.context_tokens()) as u64;
-    let mut update = UsageUpdate::new(used, u64::from(event.context_window));
+        .unwrap_or_else(|| event.usage.context_tokens());
+    context_update(used, event.context_window, cost_total)
+}
+
+/// The context gauge at {used} of {window} tokens, with the session's
+/// {cost_total} so far.
+pub fn context_update(used: u32, window: u32, cost_total: Option<f64>) -> SessionUpdate {
+    let mut update = UsageUpdate::new(u64::from(used), u64::from(window));
     if let Some(cost) = cost_total {
         update = update.cost(Cost::new(cost, CURRENCY));
     }
@@ -527,6 +533,7 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 mod tests {
     use std::sync::Arc;
 
+    use makima_domain::ModelId;
     use makima_providers::ImageSource;
     use serde_json::json;
     use test_case::test_case;
@@ -700,24 +707,20 @@ mod tests {
         assert_eq!(json[0]["content"]["data"], "b64data");
     }
 
-    #[test_case("read", ToolKind::Read ; "read")]
-    #[test_case("edit", ToolKind::Edit ; "edit")]
-    #[test_case("delete", ToolKind::Delete ; "delete")]
-    #[test_case("move", ToolKind::Move ; "move_kind")]
-    #[test_case("search", ToolKind::Search ; "search")]
-    #[test_case("execute", ToolKind::Execute ; "execute")]
-    #[test_case("think", ToolKind::Think ; "think")]
-    #[test_case("fetch", ToolKind::Fetch ; "fetch")]
-    #[test_case("switch_mode", ToolKind::SwitchMode ; "switch_mode")]
-    #[test_case("other", ToolKind::Other ; "other")]
-    #[test_case("bogus", ToolKind::Other ; "unknown_maps_to_other")]
-    fn parse_tool_kind_maps_wire_strings(input: &str, expected: ToolKind) {
-        assert_eq!(parse_tool_kind(input), expected);
-    }
-
-    #[test_case("nonexistent_plugin_tool", ToolKind::Other ; "unknown_tool_is_other")]
-    fn tool_kind_from_registry(name: &str, expected: ToolKind) {
-        assert_eq!(tool_kind(name), expected);
+    #[test_case(parse_tool_kind, "read", ToolKind::Read ; "read")]
+    #[test_case(parse_tool_kind, "edit", ToolKind::Edit ; "edit")]
+    #[test_case(parse_tool_kind, "delete", ToolKind::Delete ; "delete")]
+    #[test_case(parse_tool_kind, "move", ToolKind::Move ; "move_kind")]
+    #[test_case(parse_tool_kind, "search", ToolKind::Search ; "search")]
+    #[test_case(parse_tool_kind, "execute", ToolKind::Execute ; "execute")]
+    #[test_case(parse_tool_kind, "think", ToolKind::Think ; "think")]
+    #[test_case(parse_tool_kind, "fetch", ToolKind::Fetch ; "fetch")]
+    #[test_case(parse_tool_kind, "switch_mode", ToolKind::SwitchMode ; "switch_mode")]
+    #[test_case(parse_tool_kind, "other", ToolKind::Other ; "other")]
+    #[test_case(parse_tool_kind, "bogus", ToolKind::Other ; "unknown_maps_to_other")]
+    #[test_case(tool_kind, "nonexistent_plugin_tool", ToolKind::Other ; "unregistered_tool_is_other")]
+    fn tool_kind_maps_names(kind_of: fn(&str) -> ToolKind, input: &str, expected: ToolKind) {
+        assert_eq!(kind_of(input), expected);
     }
 
     fn start_event(tool: &str, raw_input: Option<serde_json::Value>) -> ToolStartEvent {
@@ -917,7 +920,7 @@ mod tests {
                 cache_creation: 0,
                 cache_read: 50_000,
             },
-            model: "test-model".into(),
+            model: ModelId::new("test", "model"),
             cost,
             context_size,
             context_window,

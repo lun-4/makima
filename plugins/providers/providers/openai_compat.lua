@@ -25,6 +25,7 @@
 
 local chat = require("providers.chat_completions")
 local http = require("providers.http")
+local util = require("providers.util")
 
 local M = {}
 
@@ -59,20 +60,16 @@ function M.base_url_env(def)
   return (def.id:upper():gsub("-", "_")) .. BASE_URL_SUFFIX
 end
 
-local function trim(url)
-  return (url:gsub("/+$", ""))
-end
-
 -- `<ID>_BASE_URL`, then `base_url` and the plan's from `providers.toml`,
 -- then the default. Trailing slashes are removed so path joins do not
 -- produce a double slash.
 function M.base_url(def, config)
-  local override = makima.uv.os_getenv(M.base_url_env(def))
-  if override and override ~= "" then
-    return trim(override)
+  local override = util.env(M.base_url_env(def))
+  if override then
+    return util.strip_slash(override)
   end
   local chosen = plan(def, config)
-  return trim(config.base_url or (chosen and chosen.base_url) or def.base_url)
+  return util.strip_slash(config.base_url or (chosen and chosen.base_url) or def.base_url)
 end
 
 -- A JSON number that fits a u32 token count; anything else is unknown.
@@ -293,7 +290,7 @@ local function login(def)
     if not key then
       return nil, err
     end
-    key = key:match("^%s*(.-)%s*$")
+    key = util.trim(key)
     if key ~= "" then
       local _, write_err = ctx.credentials:write({ api_key = key })
       if write_err then

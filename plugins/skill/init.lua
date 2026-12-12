@@ -73,25 +73,10 @@ local opts = makima.api.register_options({
   skill_creator = { default = true, desc = "Offer the builtin skill-creator skill for writing and testing skills." },
 })
 
-local ok, builtin, reference = pcall(function()
-  return require("plugin_dev"), require("plugin_dev_reference")
-end)
-if not ok then
-  makima.log.warn("builtin plugin_dev skill unavailable: " .. tostring(builtin))
-  builtin = nil
-end
-
-local init_ok, init_skill = pcall(require, "init_skill")
-if not init_ok then
-  makima.log.warn("builtin init skill unavailable: " .. tostring(init_skill))
-  init_skill = nil
-end
-
-local creator_ok, skill_creator = pcall(require, "skill_creator")
-if not creator_ok then
-  makima.log.warn("builtin skill_creator skill unavailable: " .. tostring(skill_creator))
-  skill_creator = nil
-end
+local plugin_dev = require("plugin_dev")
+local plugin_dev_reference = require("plugin_dev_reference")
+local init_skill = require("init_skill")
+local skill_creator = require("skill_creator")
 
 local function resolve_builtin_content()
   local state = makima.env.state_dir()
@@ -100,17 +85,17 @@ local function resolve_builtin_content()
     local path = makima.fs.joinpath(dir, REFERENCE_FILE)
     local _, err = makima.fs.mkdir(dir, { parents = true })
     if not err then
-      _, err = makima.fs.atomic_write(path, reference.content)
+      _, err = makima.fs.atomic_write(path, plugin_dev_reference.content)
     end
     if not err then
-      return (builtin.content:gsub(builtin.reference_placeholder, function()
+      return (plugin_dev.content:gsub(plugin_dev.reference_placeholder, function()
         return path
       end))
     end
     makima.log.warn("failed to write lua api reference to " .. path .. ": " .. tostring(err))
   end
-  local content = builtin.content:gsub(builtin.reference_placeholder, REFERENCE_UNAVAILABLE)
-  return content .. "\n---\n\n" .. reference.content
+  local content = plugin_dev.content:gsub(plugin_dev.reference_placeholder, REFERENCE_UNAVAILABLE)
+  return content .. "\n---\n\n" .. plugin_dev_reference.content
 end
 
 local function add_builtin_skill(skills, module, resolve)
@@ -127,13 +112,11 @@ end
 local function discover_skills(cwd)
   local skills = {}
 
-  if builtin and opts.plugin_dev then
-    add_builtin_skill(skills, builtin, resolve_builtin_content)
+  if opts.plugin_dev then
+    add_builtin_skill(skills, plugin_dev, resolve_builtin_content)
   end
-  if init_skill then
-    add_builtin_skill(skills, init_skill)
-  end
-  if skill_creator and opts.skill_creator then
+  add_builtin_skill(skills, init_skill)
+  if opts.skill_creator then
     add_builtin_skill(skills, skill_creator)
   end
 
@@ -177,14 +160,7 @@ end
 -- One body builder for the handler and restore, so both render alike.
 local function build_skill_view(content, location, ctx)
   local buf = makima.ui.buf()
-  local tol = ctx:tool_output_lines()
-  local view = ToolView.new(buf, {
-    max_lines = (tol and tol.other) or 20,
-    keep = "head",
-  })
-  buf:on("click", function()
-    view:toggle()
-  end)
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "other"))
 
   local ext = location:match("%.([^%.]+)$") or "md"
   if not view:set_highlight(content, ext) then
@@ -217,11 +193,7 @@ makima.api.register_tool({
     if st and type(st.content) == "string" and type(st.location) == "string" then
       return build_skill_view(st.content, st.location, ctx)
     end
-    local tol = ctx:tool_output_lines()
-    return ToolView.restore(output, {
-      max_lines = (tol and tol.other) or 20,
-      keep = "head",
-    })
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "other"))
   end,
 
   handler = function(input, ctx)

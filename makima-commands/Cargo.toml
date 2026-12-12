@@ -10,8 +10,10 @@ rust-version.workspace = true
 
 [dependencies]
 makima-domain = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 futures-lite = { workspace = true }
 test-case = { workspace = true }

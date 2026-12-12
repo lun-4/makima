@@ -8,18 +8,12 @@ use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{
     GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
+use makima_lua::test_support::EventHandleTestExt;
 use ratatui::backend::TestBackend;
 use std::collections::HashSet;
 use std::time::Duration;
 use test_case::test_case;
-
-fn test_role_names() -> RoleNames {
-    RoleNames {
-        assistant: Arc::from("assistant> "),
-        user: Arc::from("user> "),
-        thinking: Arc::from("thinking> "),
-    }
-}
+use unicode_width::UnicodeWidthStr;
 
 fn snap_line(text: &str) -> SnapshotLine {
     SnapshotLine {
@@ -303,7 +297,7 @@ fn rebuild(panel: &mut MessagesPanel) {
 
 #[test_case(false ; "plain_post")]
 #[test_case(true ; "linked_post")]
-fn post_agent_target_follows_wrapping_and_scroll(linked: bool) {
+fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     let agent_id = AgentId::generate();
     const POST_TEXT: &str = "reviewer started checking the pending changes";
     const WIDTH: u16 = 16;
@@ -314,7 +308,7 @@ fn post_agent_target_follows_wrapping_and_scroll(linked: bool) {
         DisplayRole::Post(makima_agent::PostLevel::Info),
         POST_TEXT.into(),
     );
-    post.post_agent = linked.then_some(agent_id);
+    post.agent_link = linked.then_some(agent_id);
     panel.push(post);
     render(&mut panel, WIDTH, HEIGHT);
     panel.set_scroll_top(SCROLL_ROW);
@@ -323,14 +317,53 @@ fn post_agent_target_follows_wrapping_and_scroll(linked: bool) {
     let area = Rect::new(0, 0, WIDTH, HEIGHT);
     let expected = linked.then_some(agent_id);
     for row in 0..HEIGHT {
-        assert_eq!(panel.post_agent_at(row, area), expected);
+        assert_eq!(panel.agent_link_at(row, area), expected);
         let cell = &terminal.backend().buffer()[(0, row)];
-        assert_eq!(
-            cell.modifier.contains(ratatui::style::Modifier::UNDERLINED),
-            linked
-        );
+        assert_eq!(cell.modifier.contains(AGENT_LINK), linked);
     }
-    assert_eq!(panel.post_agent_at(HEIGHT, area), None);
+    assert_eq!(panel.agent_link_at(HEIGHT, area), None);
+}
+
+#[test_case(false ; "plain_tool")]
+#[test_case(true ; "linked_tool")]
+fn tool_agent_link_only_on_header_row(linked: bool) {
+    const TOOL_ID: &str = "t1";
+    const WIDTH: u16 = 40;
+    const HEIGHT: u16 = 6;
+    const BODY_ONE: &str = "body one";
+    const BODY_TWO: &str = "body two";
+    let agent_id = AgentId::generate();
+    let link = linked.then_some(agent_id);
+    let mut panel = panel_with_tools(&[(TOOL_ID, TASK_SPAWN_TOOL_NAME)]);
+    panel.tool_snapshot(
+        TOOL_ID,
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line(BODY_ONE), snap_line(BODY_TWO)])),
+        None,
+    );
+    panel.tool_header_snapshot(TOOL_ID, rendered_snapshot(), None, link);
+    let terminal = render(&mut panel, WIDTH, HEIGHT);
+    let area = Rect::new(0, 0, WIDTH, HEIGHT);
+    let buffer = terminal.backend().buffer();
+    let row_of = |text: &str| {
+        (0..HEIGHT)
+            .find(|&row| {
+                (0..WIDTH)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+                    .contains(text)
+            })
+            .expect("row is visible")
+    };
+    let underlined =
+        |row: u16| (0..WIDTH).any(|col| buffer[(col, row)].modifier.contains(AGENT_LINK));
+    let header_row = row_of("rendered");
+    assert_eq!(panel.agent_link_at(header_row, area), link);
+    assert_eq!(underlined(header_row), linked);
+    for body in [BODY_ONE, BODY_TWO] {
+        let body_row = row_of(body);
+        assert_eq!(panel.agent_link_at(body_row, area), None);
+        assert!(!underlined(body_row));
+    }
 }
 
 #[test]
@@ -860,60 +893,19 @@ fn search_text_bash_with_code_input() {
 #[test]
 fn search_text_includes_role_prefix() {
     let md = "# Heading\n\nSome **bold** text";
-    let names = test_role_names();
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_role_names(names.clone());
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, md.into()));
     panel.push(DisplayMessage::new(DisplayRole::Thinking, "hmm".into()));
     rebuild(&mut panel);
     let texts = panel.segment_search_texts();
-    assert_eq!(texts[0], format!("{}hello", names.user));
-    assert_eq!(texts[2], format!("{}{md}", names.assistant));
-    assert_eq!(texts[4], format!("{}hmm", names.thinking));
-}
-
-#[test]
-fn default_assistant_prefix_comes_from_app_name() {
-    assert_eq!(
-        RoleNames::default().assistant.as_ref(),
-        format!("{}> ", makima_storage::paths::APP_NAME)
-    );
-}
-
-#[test]
-fn assistant_prefix_is_configurable() {
-    let mut panel = MessagesPanel::new(
-        UiConfig::default(),
-        EventHandle::disconnected_for_test(),
-        Arc::new(InMemoryThemesProvider::bundled()),
-    );
-    panel.set_role_names(test_role_names());
-    panel.push(DisplayMessage::new(DisplayRole::Assistant, "hello".into()));
-    let terminal = render(&mut panel, 80, 10);
-    assert!(buffer_text(&terminal).contains("assistant> hello"));
-
-    let other = RoleNames {
-        assistant: Arc::from("other> "),
-        ..test_role_names()
-    };
-    panel.set_role_names(other);
-    let terminal = render(&mut panel, 80, 10);
-    assert!(buffer_text(&terminal).contains("other> hello"));
-}
-
-#[test]
-fn thinking_indicator_uses_configured_prefix() {
-    let names = RoleNames {
-        thinking: Arc::from("ponder> "),
-        ..test_role_names()
-    };
-    let lines = thinking_indicator(2, &names);
-    assert!(lines[0].to_string().starts_with("ponder>"));
+    assert_eq!(texts[0], format!("{}hello", user_style().prefix));
+    assert_eq!(texts[2], format!("{}{md}", assistant_style().prefix));
+    assert_eq!(texts[4], format!("{}hmm", thinking_style().prefix));
 }
 
 #[test_case(&["short", &"x".repeat(200)], 80, 4 ; "long_line_wraps")]
@@ -1049,7 +1041,11 @@ fn stream_reset_clears_streaming_and_fails_tools() {
 }
 
 fn assistant_prefix_len() -> u16 {
-    test_role_names().assistant.len() as u16
+    assistant_style().prefix.width() as u16
+}
+
+fn collapsed_thinking_hint() -> String {
+    format!("{}...", thinking_style().prefix)
 }
 
 fn make_sel(area: Rect, anchor: (u32, u16), cursor: (u32, u16)) -> Selection {
@@ -1070,7 +1066,6 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_role_names(test_role_names());
     for &text in texts {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
@@ -1150,7 +1145,6 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.set_role_names(test_role_names());
     for &text in msgs {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
@@ -1295,7 +1289,7 @@ fn child_result_uses_distinct_styles_and_separate_action() {
     let agent = AgentId::generate();
     let text = "x".repeat(crate::chat::COMPLETION_PREVIEW_CHARS + 1);
     let notice = crate::chat::format_child_result_notice("reviewer", &text, &[], Some(agent));
-    let lines = build_message_lines(&notice, 80, &test_role_names());
+    let lines = build_message_lines(&notice, 80);
     let theme = theme::current();
     assert_eq!(lines[0].spans[0].style, theme.accent);
     assert_eq!(lines[2].spans[0].style, theme.assistant);
@@ -2263,7 +2257,7 @@ fn header_snapshot_stamps_gen_on_top_level() {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
-    panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5));
+    panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5), None);
 
     assert_eq!(panel.snapshot_gen_of("t1"), Some(5), "{HEADER_GEN_MSG}");
     let msg = panel.find_tool_msg_mut("t1").unwrap();
@@ -2314,7 +2308,7 @@ fn hide_collapses_streaming_thinking() {
     let terminal = render(&mut panel, 80, 10);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "collapsed view should show hint; got: {text}"
     );
     assert!(
@@ -2380,7 +2374,7 @@ fn hide_keeps_cached_thinking_as_indicator() {
     let terminal = render(&mut panel, 80, 10);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "cached thinking should persist as an indicator, not hide; got: {text}"
     );
     assert!(
@@ -2436,7 +2430,7 @@ fn hide_cached_thinking_persists_as_indicator() {
     let terminal = render(&mut panel, 80, 12);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "cached thinking should persist as an indicator, not hide; got: {text}"
     );
     assert!(text.contains("(7 lines)"), "footer line count; got: {text}");
@@ -2511,7 +2505,7 @@ fn stream_reset_clears_thinking_expand_state() {
     let terminal = render(&mut panel, 80, 10);
     let text = buffer_text(&terminal);
     assert!(
-        text.contains("thinking> ..."),
+        text.contains(&collapsed_thinking_hint()),
         "new stream after reset should collapse again; got: {text}"
     );
     assert!(
@@ -2598,7 +2592,7 @@ fn collapsed_tail_shows_last_rows_live_and_settled() {
         .streaming_thinking
         .set_buffer("first\n\nsecond\n\nthird\n\nfourth\n\nfifth");
     let live = buffer_text(&render(&mut panel, 80, 12));
-    assert!(live.contains("thinking> ..."), "{live}");
+    assert!(live.contains(&collapsed_thinking_hint()), "{live}");
     assert!(live.contains("fifth"), "{live}");
     assert!(!live.contains("first"), "{live}");
     panel.end_thinking_block();
@@ -3055,5 +3049,119 @@ fn theme_switch_repaints_highlighted_code() {
         dracula,
         code_span_styles(&panel, "t1"),
         "a theme switch must re-highlight, not splice old-palette lines back"
+    );
+}
+
+const WIDE_ASSISTANT_LABEL: &str = "モデル";
+const RELABELLED: &str = "next";
+const LABELLED_MODEL: &str = "m-ü";
+const LABELLED_TEXT: &str = "Hello world";
+const UNLABELLED_TEXT: &str = "summary";
+const LONG_THINKING: &str = "one\ntwo\nthree\nfour\nfive";
+
+fn labelled(role: DisplayRole, text: &str, generation: Option<u64>) -> DisplayMessage {
+    DisplayMessage {
+        label_origin: LabelOrigin::Generation(generation),
+        ..DisplayMessage::new(role, text.into())
+    }
+}
+
+fn line_text(panel: &MessagesPanel, row: u32) -> String {
+    let area = Rect::new(0, 0, 80, 24);
+    panel.extract_selection_text(&make_sel(area, (row, 0), (row, 79)), area)
+}
+
+/// Labels a policy returns replace the defaults once the host replies, a
+/// message of no turn keeps the default, and selection columns follow the
+/// label's display width. A new registration drops the cached answer.
+#[test]
+fn plugin_labels_render_and_select_by_display_width() {
+    use makima_agent::journal::{JournalChange, JournalCommit, SessionJournal};
+    use makima_agent::tools::ToolRegistry;
+    use makima_agent::{AgentMode, ModeDef, ModeId};
+    use makima_domain::ModelId;
+    use makima_lua::test_support::HANG_GUARD;
+    use makima_storage::session_state::{StateChange, StoredAgentConfig};
+
+    let host = makima_lua::PluginHost::new(crate::BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(
+        "labels",
+        &format!(
+            r#"makima.ui.set_assistant_label(function() return "{WIDE_ASSISTANT_LABEL}" end)
+            makima.ui.set_thinking_label(function(_, m) return m.model.id .. "[thinking]" end)"#
+        ),
+    )
+    .unwrap();
+    let agent = AgentId::generate();
+    let journal = SessionJournal::default();
+    journal
+        .commit(JournalCommit {
+            changes: vec![JournalChange {
+                agent: Some(agent),
+                generation: 1,
+                change: StateChange::Config(StoredAgentConfig {
+                    cwd: String::new(),
+                    model: ModelId::new("p", LABELLED_MODEL),
+                    thinking: None,
+                    fast: false,
+                    workflow: false,
+                    compaction: None,
+                    mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
+                    options: Default::default(),
+                }),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut labels = MessageLabels::new(host.event_handle());
+    labels.observe(&Arc::new(journal.snapshot()));
+    let mut panel = MessagesPanel::new(
+        UiConfig::default(),
+        host.event_handle(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, Some(1)));
+    panel.push(labelled(DisplayRole::Thinking, LONG_THINKING, Some(1)));
+    panel.push(labelled(DisplayRole::Assistant, UNLABELLED_TEXT, None));
+    let settle = |panel: &mut MessagesPanel, labels: &mut MessageLabels| {
+        let _ = panel.sync_labels(agent, labels);
+        labels.await_replies(HANG_GUARD);
+        assert!(labels.poll());
+        assert_eq!(panel.sync_labels(agent, labels), Dirty::YES);
+        render(panel, 80, 24);
+    };
+    render(&mut panel, 80, 24);
+    settle(&mut panel, &mut labels);
+
+    let heights = panel.segment_heights().to_vec();
+    let thinking_row = heights[0] + heights[1];
+    let summary_row = thinking_row + heights[2] + heights[3];
+    assert_eq!(
+        line_text(&panel, 0),
+        format!("{WIDE_ASSISTANT_LABEL}> {LABELLED_TEXT}")
+    );
+    assert!(
+        line_text(&panel, u32::from(thinking_row))
+            .starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
+    );
+    assert_eq!(
+        line_text(&panel, u32::from(summary_row)),
+        format!("{}{UNLABELLED_TEXT}", assistant_style().prefix)
+    );
+    let area = Rect::new(0, 0, 80, 24);
+    let world = (format!("{WIDE_ASSISTANT_LABEL}> ").width() + "Hello ".len()) as u16;
+    let sel = make_sel(area, (0, world), (0, world + 4));
+    assert_eq!(panel.extract_selection_text(&sel, area), "world");
+
+    host.load_source(
+        "relabel",
+        &format!(r#"makima.ui.set_assistant_label(function() return "{RELABELLED}" end)"#),
+    )
+    .unwrap();
+    labels.invalidate(MessageLabel::Assistant);
+    settle(&mut panel, &mut labels);
+    assert_eq!(
+        line_text(&panel, 0),
+        format!("{RELABELLED}> {LABELLED_TEXT}")
     );
 }

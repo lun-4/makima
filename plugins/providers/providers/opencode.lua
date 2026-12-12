@@ -8,6 +8,7 @@ local catalog = require("providers.catalog")
 local clock = require("providers.clock")
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -37,8 +38,8 @@ M.GO = { id = "opencode-go", display_name = "Opencode Go", usage = true, notes =
 local FALLBACK_ENTRY = { env = { "OPENCODE_API_KEY" } }
 local USAGE_PATH = "/usage"
 local LANES = {
-  { "rolling", { Hours = 5 } },
-  { "weekly", { Weekly = {} } },
+  { "rolling", usage.hours(5) },
+  { "weekly", usage.weekly() },
   { "monthly", "Monthly" },
 }
 

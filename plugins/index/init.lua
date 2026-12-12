@@ -87,25 +87,18 @@ local function apply_highlights(view, hl_entries, ext)
   for _, e in ipairs(hl_entries) do
     texts[#texts + 1] = e.text
   end
-  local highlighted = makima.ui.highlight(table.concat(texts, "\n"), ext, { independent = true })
-  if not highlighted then
-    return
-  end
-  for i, e in ipairs(hl_entries) do
-    local hl_spans = highlighted[i]
-    if hl_spans then
-      local new_line = {}
-      for _, span in ipairs(hl_spans) do
-        new_line[#new_line + 1] = span
-      end
-      if e.range then
-        new_line[#new_line + 1] = { " " }
-        new_line[#new_line + 1] = { e.range, "line_nr" }
-      end
-      view:update_line(e.idx, new_line)
+  view:highlight(table.concat(texts, "\n"), ext, function(i, spans)
+    local e = hl_entries[i]
+    if not e then
+      return nil
     end
-  end
-  view:flush()
+    local new_line = { table.unpack(spans) }
+    if e.range then
+      new_line[#new_line + 1] = { " " }
+      new_line[#new_line + 1] = { e.range, "line_nr" }
+    end
+    return e.idx, new_line
+  end, { independent = true })
 end
 
 local function render_header(path, line_count)
@@ -119,15 +112,8 @@ local function render_header(path, line_count)
 end
 
 local function render_index(skeleton, path, ctx, ext, line_meta)
-  local tol = ctx:tool_output_lines()
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, {
-    max_lines = (tol and tol.index) or 5,
-    keep = "head",
-  })
-  buf:on("click", function()
-    view:toggle()
-  end)
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "index"))
   local hl_entries = render_skeleton(view, skeleton, line_meta)
   view:finish()
 

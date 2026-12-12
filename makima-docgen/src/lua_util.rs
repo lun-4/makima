@@ -399,6 +399,7 @@ fn parse_argument(node: Node<'_>, source: &str) -> Result<PositionalArgument> {
         "integer" if choices.is_none() => ArgumentKind::Integer,
         "file" if choices.is_none() => ArgumentKind::File,
         "directory" if choices.is_none() => ArgumentKind::Directory,
+        "model" if choices.is_none() => ArgumentKind::Model,
         "enum" => ArgumentKind::Enum(
             choices
                 .ok_or_else(|| {
@@ -413,7 +414,7 @@ fn parse_argument(node: Node<'_>, source: &str) -> Result<PositionalArgument> {
             return Err(node_error(
                 node,
                 source,
-                "registration argument `type` must be string, integer, enum, file, or directory",
+                "registration argument `type` must be string, integer, enum, file, directory, or model",
             ));
         }
     };
@@ -784,7 +785,7 @@ mod tests {
     use tempfile::tempdir;
     use test_case::test_case;
 
-    use makima_commands::CommandArguments;
+    use makima_commands::{ArgumentKind, CommandArguments};
 
     use super::{decode_string, load_plugin_commands, parse_lua_commands};
 
@@ -932,6 +933,39 @@ mod tests {
         );
         let error = parse_lua_commands(&source).expect_err("unknown field");
         assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    #[test]
+    fn model_argument_kind_extraction() {
+        let source = r#"makima.api.register_command({
+            name = "/typed",
+            description = "Typed",
+            tui_only = false,
+            arguments = {
+                { name = "model", type = "model", variadic = true },
+            },
+        })"#;
+        let commands = parse_lua_commands(source).expect("commands");
+        assert!(matches!(
+            &commands[0].arguments,
+            CommandArguments::Positional(arguments)
+                if arguments.len() == 1
+                    && arguments[0].kind == ArgumentKind::Model
+                    && arguments[0].variadic
+        ));
+        let bad = r#"makima.api.register_command({
+            name = "/typed",
+            description = "Typed",
+            tui_only = false,
+            arguments = { { name = "value", type = "bogus" } },
+        })"#;
+        let error = parse_lua_commands(bad).expect_err("unknown type");
+        assert!(
+            error
+                .to_string()
+                .contains("registration argument `type` must be string, integer, enum, file, directory, or model"),
+            "{error}"
+        );
     }
 
     #[test]

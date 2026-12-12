@@ -5,19 +5,18 @@
 use std::sync::Arc;
 
 use makima_agent::SessionMailbox;
+use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
-use makima_providers::{Message, parse_thinking};
+use makima_providers::{Message, ModelSettingsPatch, ThinkingConfig};
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::id::MakimaId;
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, Result as LuaResult, Value};
+use serde::Deserialize;
 
-use crate::agent_errors::{
-    DELEGATED_FOREIGN_SESSION, DELEGATED_HOST_MUTATION, DELEGATED_SESSION_LIFECYCLE,
-    SESSION_REQUIRED_ERR,
-};
+use crate::agent_errors::AgentApiError;
 use crate::api::env::host_state_dir;
 use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::json_to_lua;
+use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::session_snapshot::messages_json;
 
@@ -44,6 +43,7 @@ pub(crate) struct NoPreferences;
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
 const NO_PREFERENCES_ERR: &str = "print saves no preferences";
+const MISSING_THINKING: &str = "settings must name a thinking setting";
 
 async fn roundtrip(
     lua: Lua,
@@ -58,17 +58,44 @@ async fn roundtrip(
     .await
 }
 
-/// The `session` id {opts} must name; the inner error is a missing or
-/// malformed id.
-fn required_session(opts: Option<&Table>) -> LuaResult<Result<MakimaId, String>> {
-    let Some(raw) = opts
-        .map(|opts| opts.get::<Option<String>>("session"))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok(Err(SESSION_REQUIRED_ERR.to_owned()));
-    };
-    Ok(raw.parse::<MakimaId>().map_err(|error| error.to_string()))
+#[derive(Deserialize)]
+struct ReadOpts {
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MessagesOpts {
+    session: Option<String>,
+    last: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct NewSessionOpts {
+    prompt: Option<String>,
+    #[serde(default)]
+    focus: bool,
+}
+
+#[derive(Deserialize)]
+struct NotifyOpts {
+    session: Option<String>,
+    #[serde(default)]
+    wake: bool,
+}
+
+#[derive(Deserialize)]
+struct SetTitleOpts {
+    id: String,
+    title: String,
+}
+
+from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts);
+
+/// The session id an options table must name: missing or malformed is an error.
+fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
+    raw.ok_or_else(|| AgentApiError::SessionRequired.message().to_owned())?
+        .parse::<MakimaId>()
+        .map_err(|error| error.to_string())
 }
 
 /// Lists sessions stored for the current project. Answered from a
@@ -126,7 +153,7 @@ async fn focus(
     id: String,
 ) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_SESSION_LIFECYCLE));
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
     roundtrip(lua, tx, SessionRequest::Focus { id }).await
 }
@@ -145,7 +172,7 @@ async fn delete(
     id: String,
 ) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_SESSION_LIFECYCLE));
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
     roundtrip(lua, tx, SessionRequest::Delete { id }).await
 }
@@ -168,7 +195,7 @@ async fn delete(
 ///
 /// `usage` includes subagent spend. Costs are the values recorded when each
 /// turn was billed and stay nil when unpriced. `models` is sorted by total
-/// tokens, descending, then spec. Model, mode and options are on the agent:
+/// tokens, descending, then provider and id. Model, mode and options are on the agent:
 /// `Agent:config(ctx)`; per-turn context size and list price are on the
 /// `TurnEnd` autocmd.
 ///
@@ -181,9 +208,9 @@ async fn delete(
 async fn read(
     lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Table,
+    opts: ReadOpts,
 ) -> LuaResult<Pair<Value>> {
-    let id = try_pair!(required_session(Some(&opts))?);
+    let id = try_pair!(required_session(opts.session));
     if let Some(session) = lua.app_data_ref::<HeadlessSession>() {
         return match (session.snapshot)(id) {
             Ok(value) => Ok((Some(json_to_lua(&lua, &value)?), None)),
@@ -232,10 +259,10 @@ async fn read(
 async fn messages(
     lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Table,
+    opts: MessagesOpts,
 ) -> LuaResult<Pair<Value>> {
-    let id = try_pair!(required_session(Some(&opts))?);
-    let last = opts.get::<Option<usize>>("last")?;
+    let id = try_pair!(required_session(opts.session));
+    let last = opts.last;
     if let Some(session) = lua.app_data_ref::<HeadlessSession>() {
         return match (session.messages)(id) {
             Ok(history) => Ok((
@@ -263,15 +290,15 @@ async fn messages(
 async fn new(
     lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Option<Table>,
+    opts: Option<Value>,
 ) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_SESSION_LIFECYCLE));
+        return Ok(err_pair(AgentApiError::DelegatedSessionLifecycle));
     }
-    let (prompt, focus) = match opts {
-        Some(opts) => (opts.get("prompt")?, opts.get("focus").unwrap_or(false)),
-        None => (None, false),
-    };
+    let (prompt, focus) = opts
+        .map(from_lua::<NewSessionOpts>)
+        .transpose()?
+        .map_or((None, false), |opts| (opts.prompt, opts.focus));
     roundtrip(lua, tx, SessionRequest::New { prompt, focus }).await
 }
 
@@ -286,19 +313,13 @@ async fn new(
 /// @example
 /// makima.session.notify("[monitor] deploy failed", { session = id, wake = true })
 #[lua_fn]
-fn notify(_lua: &Lua, text: String, opts: Table) -> LuaResult<Pair<bool>> {
+fn notify(_lua: &Lua, text: String, opts: Value) -> LuaResult<Pair<bool>> {
     if text.trim().is_empty() {
         return Ok(err_pair(BLANK_NOTIFY_ERR));
     }
-    let Some(raw_id) = opts.get::<Option<String>>("session")? else {
-        return Ok(err_pair(SESSION_REQUIRED_ERR));
-    };
-    let session_id: MakimaId = match raw_id.parse() {
-        Ok(id) => id,
-        Err(error) => return Ok(err_pair(error)),
-    };
-    let wake = opts.get("wake").unwrap_or(false);
-    if let Err(error) = SessionMailbox::notify(session_id, text, wake) {
+    let opts: NotifyOpts = from_lua(opts)?;
+    let session_id = try_pair!(required_session(opts.session));
+    if let Err(error) = SessionMailbox::notify(session_id, text, opts.wake) {
         return Ok(err_pair(error));
     }
     Ok((Some(true), None))
@@ -315,76 +336,84 @@ fn notify(_lua: &Lua, text: String, opts: Table) -> LuaResult<Pair<bool>> {
 async fn set_title(
     lua: Lua,
     #[ctx] tx: Option<flume::Sender<UiAction>>,
-    opts: Table,
+    opts: SetTitleOpts,
 ) -> LuaResult<Pair<Value>> {
-    let id: String = opts.get("id")?;
+    let SetTitleOpts { id, title } = opts;
     let parsed = try_pair!(id.parse::<MakimaId>());
     if let Some(denial) = delegated_tool_denial(&lua, parsed) {
         return Ok(err_pair(denial));
     }
-    let req = SessionRequest::SetTitle {
-        id,
-        title: opts.get("title")?,
-    };
+    let req = SessionRequest::SetTitle { id, title };
     roundtrip(lua, tx, req).await
 }
 
 /// Persists the default thinking setting for new sessions without changing
 /// any live session. Every frontend starts a blank session on it, ahead of
-/// `always_thinking`. `mode` is a thinking setting as `Agent:set_model`
-/// accepts it. It returns once the value is on disk, with the write error
+/// `always_thinking`. `settings.thinking` is a thinking setting as
+/// `Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 /// when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 /// leaves the saved default alone.
 ///
-/// @param mode string The thinking setting.
-/// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
+/// @param settings table Model settings `{thinking}`; a selection or a reported model passes too.
+/// @return (table|nil, string|nil) `{thinking}` with the normalized setting, or nil and an error.
 /// @example
-/// makima.session.set_default_thinking("medium")
+/// makima.session.set_default_thinking({ thinking = "medium" })
 #[lua_fn]
-async fn set_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+async fn set_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
     if lua.app_data_ref::<NoPreferences>().is_some() {
         return Ok(err_pair(NO_PREFERENCES_ERR));
     }
-    let thinking = try_pair!(parse_thinking(mode.trim()));
+    let thinking = try_pair!(thinking_setting(settings));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
     try_pair!(smol::unblock(move || store.save_thinking(thinking.into())).await);
-    let reply = lua.create_table()?;
-    reply.set("mode", thinking.to_string())?;
-    Ok((Some(reply), None))
+    Ok((Some(settings_value(&lua, thinking)?), None))
+}
+
+fn thinking_setting(settings: Value) -> Result<ThinkingConfig, String> {
+    from_lua::<ModelSettingsPatch>(settings)
+        .map_err(|error| error_text(&error))?
+        .thinking
+        .ok_or_else(|| MISSING_THINKING.to_owned())
+}
+
+fn settings_value(lua: &Lua, thinking: ThinkingConfig) -> LuaResult<Value> {
+    let settings = ModelSettingsPatch {
+        thinking: Some(thinking),
+        fast: None,
+    };
+    to_lua(lua, &settings)
 }
 
 /// Waits for the default thinking recorded so far to be written and answers
-/// whether the files hold `mode`. Setting the main agent's thinking with
+/// whether the files hold `settings.thinking`. Setting the main agent's thinking with
 /// `Agent:set_model` records it as the default; this reports that save's
 /// outcome without recording again, so it cannot overwrite a newer choice
 /// another agent or process made since. It errors when that choice replaced
-/// `mode`, or when the write failed. Print saves nothing, so there it returns an error.
+/// that setting, or when the write failed. Print saves nothing, so there it returns an error.
 ///
-/// @param mode string The thinking setting that was just applied.
-/// @return (table|nil, string|nil) `{mode}` with the normalized setting, or nil and an error.
+/// @param settings table Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
+/// @return (table|nil, string|nil) `{thinking}` with the normalized setting, or nil and an error.
 /// @example
-/// local _, err = makima.session.confirm_default_thinking("medium")
+/// local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
 #[lua_fn]
-async fn confirm_default_thinking(lua: Lua, mode: String) -> LuaResult<Pair<Table>> {
+async fn confirm_default_thinking(lua: Lua, settings: Value) -> LuaResult<Pair<Value>> {
     if crate::runtime::in_delegated_tool(&lua) {
-        return Ok(err_pair(DELEGATED_HOST_MUTATION));
+        return Ok(err_pair(AgentApiError::DelegatedHostMutation));
     }
     try_pair!(crate::runtime::validate_plugin_effect(&lua));
     if lua.app_data_ref::<NoPreferences>().is_some() {
         return Ok(err_pair(NO_PREFERENCES_ERR));
     }
-    let thinking = try_pair!(parse_thinking(mode.trim()));
+    let thinking = try_pair!(thinking_setting(settings));
     let state_dir = try_pair!(host_state_dir(&lua));
     let store = DefaultsStore::shared(&state_dir);
     try_pair!(smol::unblock(move || store.confirm_thinking(thinking.into())).await);
-    let reply = lua.create_table()?;
-    reply.set("mode", thinking.to_string())?;
-    Ok((Some(reply), None))
+    Ok((Some(settings_value(&lua, thinking)?), None))
 }
 
 /// Whether this frontend saves preferences. Print does not, so a caller can
@@ -401,7 +430,7 @@ fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
 /// Delegated tools may change only the session their turn belongs to.
 fn delegated_tool_denial(lua: &Lua, session: MakimaId) -> Option<&'static str> {
     let tool = crate::runtime::delegated_tool(lua)?;
-    (tool.session != Some(session)).then_some(DELEGATED_FOREIGN_SESSION)
+    (tool.session != Some(session)).then_some(AgentApiError::DelegatedForeignSession.message())
 }
 
 lua_table! {
@@ -425,25 +454,26 @@ mod tests {
     use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
     use std::fs;
-    use std::sync::Arc;
-
-    use makima_providers::{ContentBlock, ImageMediaType, ImageSource, Role};
 
     use crate::session_snapshot::not_live;
+    use makima_providers::{ContentBlock, ImageMediaType, ImageSource, Role};
 
-    use makima_agent::session_coordinator::{
+    use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
         builtin_option_definitions,
     };
+    use makima_providers::parse_thinking;
     use makima_storage::StateDir;
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
     use makima_storage::defaults::SUPERSEDED;
     use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
-    use mlua::Value;
+    use mlua::{Table, Value};
     use serde_json::json;
     use test_case::test_case;
 
     const PREFS_FILE: &str = "prefs.json";
+    const WRONG_TYPE_ERR: &str = "invalid type: string, expected table";
+    const INVALID_ID_ERR: &str = "invalid base58";
 
     fn lua_with_session(tx: Option<flume::Sender<UiAction>>) -> Lua {
         let lua = Lua::new();
@@ -459,8 +489,8 @@ mod tests {
             session_id: id,
             catalog: Default::default(),
             definitions: builtin_option_definitions(
-                "test/model",
-                [Arc::from("test/model")],
+                &makima_providers::ModelId::new("test", "model"),
+                [makima_providers::ModelId::new("test", "model")],
                 false,
                 false,
                 false,
@@ -485,7 +515,7 @@ mod tests {
         let lua = lua_with_session(None);
         lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
         let (reply, error): (Option<Table>, Option<String>) = smol::block_on(
-            lua.load("return session.set_default_thinking('high')")
+            lua.load("return session.set_default_thinking({ thinking = 'high' })")
                 .eval_async(),
         )
         .unwrap();
@@ -503,7 +533,7 @@ mod tests {
         lua.set_app_data(StateDirOverride(directory.path().to_path_buf()));
         let confirm = |lua: &Lua| -> Option<String> {
             let (_, error): (Option<Table>, Option<String>) = smol::block_on(
-                lua.load("return session.confirm_default_thinking('high')")
+                lua.load("return session.confirm_default_thinking({ thinking = 'high' })")
                     .eval_async(),
             )
             .unwrap();
@@ -559,7 +589,10 @@ mod tests {
         let (value, error): (Value, Option<String>) =
             smol::block_on(lua.load(code).eval_async()).unwrap();
         assert!(value.is_nil());
-        assert_eq!(error.as_deref(), Some(SESSION_REQUIRED_ERR));
+        assert_eq!(
+            error.as_deref(),
+            Some(AgentApiError::SessionRequired.message())
+        );
         assert!(rx.is_empty());
     }
 
@@ -611,7 +644,10 @@ mod tests {
             .load("return session.notify('built', {})")
             .eval()
             .unwrap();
-        assert_eq!(missing.as_deref(), Some(SESSION_REQUIRED_ERR));
+        assert_eq!(
+            missing.as_deref(),
+            Some(AgentApiError::SessionRequired.message())
+        );
 
         let id = MakimaId::generate();
         lua.globals().set("session_id", id.to_string()).unwrap();
@@ -635,7 +671,16 @@ mod tests {
             .load("return session.notify('built', { session = 'invalid' })")
             .eval()
             .unwrap();
-        assert!(invalid.is_some_and(|error| error.contains("invalid base58")));
+        assert!(invalid.is_some_and(|error| error.contains(INVALID_ID_ERR)));
+    }
+
+    #[test]
+    fn set_title_with_wrong_type_throws() {
+        let lua = lua_with_session(None);
+        let result: LuaResult<Value> =
+            smol::block_on(lua.load("return session.set_title('oops')").eval_async());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(WRONG_TYPE_ERR), "{error}");
     }
 
     const OTHER_TEXT: &str = "other";
@@ -813,14 +858,9 @@ mod tests {
         )
         .unwrap();
         assert!(value.is_nil());
-        assert_eq!(error.as_deref(), Some(SESSION_REQUIRED_ERR));
-    }
-
-    #[test]
-    fn set_title_with_wrong_type_throws() {
-        let lua = lua_with_session(None);
-        let result: LuaResult<Value> =
-            smol::block_on(lua.load("return session.set_title('oops')").eval_async());
-        assert!(result.unwrap_err().to_string().contains("table"));
+        assert_eq!(
+            error.as_deref(),
+            Some(AgentApiError::SessionRequired.message())
+        );
     }
 }

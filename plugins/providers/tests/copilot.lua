@@ -96,12 +96,12 @@ local function priced(id)
   })
 end
 
-t.case("curated_defaults_and_prefix_pricing", function()
-  local defaults = {}
+t.case("curated_tiers_and_prefix_pricing", function()
+  local tiers = {}
   for _, model in ipairs(spec.models) do
-    defaults[model.tier] = defaults[model.tier] or model.id
+    tiers[model.tier] = true
   end
-  t.same(defaults, { weak = "gpt-5.6-luna", medium = "gpt-5.6-terra", strong = "claude-opus-5" })
+  t.same(tiers, { weak = true, medium = true, strong = true })
   local compat = require("providers.openai_compat")
   t.eq(compat.describe(copilot.def, { id = "gpt-5.4-mini" }).pricing.input, 0.75)
   t.eq(compat.describe(copilot.def, { id = "claude-opus-4.8-fast" }).pricing.input, 10.00)

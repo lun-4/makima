@@ -1,19 +1,29 @@
-use std::collections::HashMap;
+use std::fmt;
+use std::ops::Not;
 use std::sync::Arc;
 
 use makima_agent::types::InlineStyle;
 use makima_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_lua_macro::{lua_class, lua_fn};
-use mlua::{Function, Lua, Result as LuaResult, Table, Value as LuaValue};
+use mlua::{AnyUserData, FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::blit;
+use crate::api::util::lua_serde::{from_lua_serde, to_lua};
 use crate::runtime::{TaskHandle, lock_cell};
+
+const BODY_KEY: &str = "body";
+const LINE_EXPECTED: &str = "a string or a table of spans";
+const SPAN_EXPECTED: &str = "a span {text, style?}";
+const STYLE_EXPECTED: &str = "nil, a string name, or a table {fg?, bg?, bold?, ...}";
 
 /// `live_buf` tracks the first buffer a handler creates, the one
 /// that gets streamed to the UI during execution.
 pub(crate) struct BufferStore {
-    buffers: HashMap<u32, Arc<SharedBuf>>,
-    next_id: u32,
+    buffers: Vec<Arc<SharedBuf>>,
     live_buf: Option<Arc<SharedBuf>>,
     slots: Vec<HandlerSlot>,
 }
@@ -45,8 +55,7 @@ fn track_slot(lua: &Lua, slot: HandlerSlot) {
 impl BufferStore {
     pub fn new() -> Self {
         Self {
-            buffers: HashMap::new(),
-            next_id: 1,
+            buffers: Vec::new(),
             live_buf: None,
             slots: Vec::new(),
         }
@@ -54,10 +63,8 @@ impl BufferStore {
 
     pub fn create(&mut self) -> BufHandle {
         let buf = Arc::new(SharedBuf::new());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.buffers.insert(id, Arc::clone(&buf));
-        BufHandle { id, buf }
+        self.buffers.push(Arc::clone(&buf));
+        BufHandle { buf }
     }
 
     pub fn create_live(&mut self) -> BufHandle {
@@ -66,23 +73,6 @@ impl BufferStore {
             self.live_buf = Some(Arc::clone(&handle.buf));
         }
         handle
-    }
-
-    #[cfg(test)]
-    pub fn append_line(&mut self, id: u32, line: SnapshotLine) {
-        if let Some(buf) = self.buffers.get(&id) {
-            buf.append(line);
-        }
-    }
-
-    #[cfg(test)]
-    pub fn len(&self, id: u32) -> usize {
-        self.buffers.get(&id).map_or(0, |b| b.len())
-    }
-
-    #[cfg(test)]
-    pub fn take(&mut self, id: u32) -> Option<makima_agent::BufferSnapshot> {
-        self.buffers.remove(&id).map(|b| b.take())
     }
 
     pub fn track(&mut self, slot: HandlerSlot) {
@@ -107,8 +97,6 @@ impl BufferStore {
 /// `on_live_buf`) routes clicks to the one handler the owner registered.
 #[derive(Clone)]
 pub(crate) struct BufHandle {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub id: u32,
     pub buf: Arc<SharedBuf>,
 }
 
@@ -117,7 +105,7 @@ impl BufHandle {
     /// delivered through `on_live_buf`. Clicks still reach the owner's
     /// handler.
     pub(crate) fn foreign(buf: Arc<SharedBuf>) -> Self {
-        Self { id: 0, buf }
+        Self { buf }
     }
 
     pub(crate) fn click_fn(&self) -> Option<Function> {
@@ -136,14 +124,28 @@ pub(crate) fn click_fn(buf: &SharedBuf) -> Option<Function> {
 
 /// The buf a tool reply or restore return uses as its body: the value
 /// itself, or its `body` field.
-pub(crate) fn buf_from_reply(val: &LuaValue) -> Option<Arc<SharedBuf>> {
-    let ud = match val {
-        LuaValue::UserData(ud) => ud.clone(),
-        LuaValue::Table(t) => t.get::<mlua::AnyUserData>("body").ok()?,
-        _ => return None,
-    };
-    let h = ud.borrow::<BufHandle>().ok()?;
-    Some(Arc::clone(&h.buf))
+struct ReplyBuf(Option<Arc<SharedBuf>>);
+
+impl FromLua for ReplyBuf {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let ud = match value {
+            LuaValue::UserData(ud) => ud,
+            LuaValue::Table(reply) => match reply.get::<Option<AnyUserData>>(BODY_KEY) {
+                Ok(Some(ud)) => ud,
+                _ => return Ok(Self(None)),
+            },
+            _ => return Ok(Self(None)),
+        };
+        Ok(Self(
+            ud.borrow::<BufHandle>()
+                .ok()
+                .map(|handle| Arc::clone(&handle.buf)),
+        ))
+    }
+}
+
+pub(crate) fn buf_from_reply(lua: &Lua, val: &LuaValue) -> Option<Arc<SharedBuf>> {
+    ReplyBuf::from_lua(val.clone(), lua).ok()?.0
 }
 
 /// Appends a single line to the end of the buffer. You can pass a
@@ -158,9 +160,8 @@ pub(crate) fn buf_from_reply(val: &LuaValue) -> Option<Arc<SharedBuf>> {
 /// buf:line("plain text")
 /// buf:line({ { "ERROR", { fg = "#ff0000", bold = true } }, { " something broke" } })
 #[lua_fn]
-fn line(_lua: &Lua, this: &BufHandle, line: LuaValue) -> LuaResult<()> {
-    let l = parse_line(&line)?;
-    this.buf.append(l);
+fn line(_lua: &Lua, this: &BufHandle, line: LuaLine) -> LuaResult<()> {
+    this.buf.append(line.0);
     Ok(())
 }
 
@@ -176,14 +177,9 @@ fn line(_lua: &Lua, this: &BufHandle, line: LuaValue) -> LuaResult<()> {
 ///   "third line",
 /// })
 #[lua_fn]
-fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
-    let mut parsed = Vec::with_capacity(lines.raw_len());
-    for i in 1..=lines.raw_len() {
-        let val: LuaValue = lines.raw_get(i)?;
-        parsed.push(parse_line(&val)?);
-    }
-    for l in parsed {
-        this.buf.append(l);
+fn lines(_lua: &Lua, this: &BufHandle, lines: Vec<LuaLine>) -> LuaResult<()> {
+    for LuaLine(line) in lines {
+        this.buf.append(line);
     }
     Ok(())
 }
@@ -197,13 +193,9 @@ fn lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
 /// @example
 /// buf:set_lines({ "new content", "replaces everything" })
 #[lua_fn]
-fn set_lines(_lua: &Lua, this: &BufHandle, lines: Table) -> LuaResult<()> {
-    let mut parsed = Vec::with_capacity(lines.raw_len());
-    for i in 1..=lines.raw_len() {
-        let val: LuaValue = lines.raw_get(i)?;
-        parsed.push(parse_line(&val)?);
-    }
-    this.buf.set_lines(parsed);
+fn set_lines(_lua: &Lua, this: &BufHandle, lines: Vec<LuaLine>) -> LuaResult<()> {
+    this.buf
+        .set_lines(lines.into_iter().map(|LuaLine(line)| line).collect());
     Ok(())
 }
 
@@ -229,13 +221,8 @@ fn len(_lua: &Lua, this: &BufHandle) -> LuaResult<usize> {
 /// local lines = buf:get_lines()
 /// buf:set_lines(lines) -- round-trip
 #[lua_fn]
-fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<Table> {
-    let ls = this.buf.read();
-    let out = lua.create_table_with_capacity(ls.len(), 0)?;
-    for (i, l) in ls.iter().enumerate() {
-        out.raw_set(i + 1, line_to_lua(lua, l)?)?;
-    }
-    Ok(out)
+fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<LuaValue> {
+    lines_to_lua(lua, &this.buf.read())
 }
 
 /// Registers an event handler on the buffer.
@@ -341,29 +328,27 @@ fn blit(
     fb: mlua::Buffer,
     width: u32,
     height: u32,
-    opts: Option<Table>,
+    opts: Option<BlitOpts>,
 ) -> LuaResult<()> {
-    let mut format = blit::DEFAULT_FORMAT.to_owned();
-    let mut cell = blit::DEFAULT_CELL.to_owned();
-    if let Some(opts) = opts {
-        for pair in opts.pairs::<String, String>() {
-            match pair? {
-                (key, val) if key == "format" => format = val,
-                (key, val) if key == "char" => cell = val,
-                (key, _) => {
-                    return Err(mlua::Error::runtime(format!(
-                        "blit: unknown opts key {key:?}"
-                    )));
-                }
-            }
-        }
-    }
-    let fmt = blit::parse_format(&format).map_err(mlua::Error::external)?;
-    let lines = blit::render(&fb.to_vec(), width as usize, height as usize, fmt, &cell)
+    let BlitOpts { format, cell } = opts.unwrap_or_default();
+    let fmt = blit::parse_format(format.as_deref().unwrap_or(blit::DEFAULT_FORMAT))
+        .map_err(mlua::Error::external)?;
+    let cell = cell.as_deref().unwrap_or(blit::DEFAULT_CELL);
+    let lines = blit::render(&fb.to_vec(), width as usize, height as usize, fmt, cell)
         .map_err(mlua::Error::external)?;
     this.buf.set_lines(lines);
     Ok(())
 }
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlitOpts {
+    format: Option<String>,
+    #[serde(rename = "char")]
+    cell: Option<String>,
+}
+
+from_lua_serde!(BlitOpts);
 
 lua_class! {
     /// A content buffer that holds styled lines of text. Create one with
@@ -378,115 +363,196 @@ lua_class! {
     "makima.ui.Buf" => BufHandle, DOCS [line, lines, set_lines, len, get_lines, on, click, blit]
 }
 
-pub(crate) fn parse_line(arg: &LuaValue) -> LuaResult<SnapshotLine> {
-    match arg {
-        LuaValue::String(s) => {
-            let text = s.to_str().map_err(mlua::Error::external)?.to_owned();
-            Ok(SnapshotLine {
-                spans: vec![SnapshotSpan {
-                    text,
-                    style: SpanStyle::Default,
-                }],
-            })
-        }
-        LuaValue::Table(t) => {
-            let mut spans = Vec::new();
-            for i in 1..=t.raw_len() {
-                let entry: LuaValue = t.raw_get(i)?;
-                spans.push(parse_span(&entry)?);
-            }
-            Ok(SnapshotLine { spans })
-        }
-        _ => Err(mlua::Error::runtime(
-            "line argument must be a string or table of spans",
-        )),
+/// A buffer line as Lua writes it: a plain string, or a sequence of
+/// `{text, style?}` spans.
+pub(crate) struct LuaLine(pub(crate) SnapshotLine);
+
+from_lua_serde!(LuaLine);
+
+impl<'de> Deserialize<'de> for LuaLine {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(LineVisitor).map(Self)
     }
 }
 
-fn parse_span(val: &LuaValue) -> LuaResult<SnapshotSpan> {
-    let LuaValue::Table(t) = val else {
-        return Err(mlua::Error::runtime("span must be a table {text, style?}"));
-    };
-    let text_val: LuaValue = t.raw_get(1)?;
-    let text = match &text_val {
-        LuaValue::String(s) => s.to_str().map_err(mlua::Error::external)?.to_owned(),
-        _ => return Err(mlua::Error::runtime("span[1] must be a string")),
-    };
-    let style_val: LuaValue = t.raw_get(2)?;
-    let style = parse_style(&style_val)?;
-    Ok(SnapshotSpan { text, style })
-}
+struct LineVisitor;
 
-fn parse_style(val: &LuaValue) -> LuaResult<SpanStyle> {
-    match val {
-        LuaValue::Nil => Ok(SpanStyle::Default),
-        v if v.is_null() => Ok(SpanStyle::Default),
-        LuaValue::String(s) => {
-            let name = s.to_str().map_err(mlua::Error::external)?.to_owned();
-            Ok(SpanStyle::Named(name))
+impl<'de> Visitor<'de> for LineVisitor {
+    type Value = SnapshotLine;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(LINE_EXPECTED)
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<SnapshotLine, E> {
+        Ok(SnapshotLine::plain(text.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SnapshotLine, A::Error> {
+        let mut spans = Vec::with_capacity(seq.size_hint().unwrap_or_default());
+        while let Some(LuaSpan(span)) = seq.next_element()? {
+            spans.push(span);
         }
-        LuaValue::Table(t) => {
-            let mut inline = InlineStyle::default();
-            if let Ok(LuaValue::String(s)) = t.raw_get::<LuaValue>("fg") {
-                inline.fg = parse_hex_color(&s.to_str().map_err(mlua::Error::external)?);
-            }
-            if let Ok(LuaValue::String(s)) = t.raw_get::<LuaValue>("bg") {
-                inline.bg = parse_hex_color(&s.to_str().map_err(mlua::Error::external)?);
-            }
-            inline.bold = t.raw_get::<bool>("bold").unwrap_or(false);
-            inline.italic = t.raw_get::<bool>("italic").unwrap_or(false);
-            inline.underline = t.raw_get::<bool>("underline").unwrap_or(false);
-            inline.dim = t.raw_get::<bool>("dim").unwrap_or(false);
-            inline.strikethrough = t.raw_get::<bool>("strikethrough").unwrap_or(false);
-            inline.reversed = t.raw_get::<bool>("reversed").unwrap_or(false);
-            Ok(SpanStyle::Inline(inline))
+        Ok(SnapshotLine { spans })
+    }
+
+    /// mlua reads an empty table as a map.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SnapshotLine, A::Error> {
+        if map.next_key::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_type(Unexpected::Map, &self));
         }
-        _ => Err(mlua::Error::runtime(
-            "style must be nil, a string name, or a table {fg?, bg?, bold?, ...}",
-        )),
+        Ok(SnapshotLine { spans: Vec::new() })
     }
 }
 
-pub(crate) fn line_to_lua(lua: &Lua, line: &SnapshotLine) -> LuaResult<Table> {
-    let tbl = lua.create_table_with_capacity(line.spans.len(), 0)?;
-    for (i, span) in line.spans.iter().enumerate() {
-        tbl.raw_set(i + 1, span_to_lua(lua, span)?)?;
+struct LuaSpan(SnapshotSpan);
+
+impl<'de> Deserialize<'de> for LuaSpan {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(SpanVisitor).map(Self)
     }
-    Ok(tbl)
 }
 
-fn span_to_lua(lua: &Lua, span: &SnapshotSpan) -> LuaResult<Table> {
-    let tbl = lua.create_table_with_capacity(2, 0)?;
-    tbl.raw_set(1, span.text.as_str())?;
-    match &span.style {
-        SpanStyle::Default => {}
-        SpanStyle::Named(name) => tbl.raw_set(2, name.as_str())?,
-        SpanStyle::Inline(inline) => tbl.raw_set(2, inline_to_lua(lua, inline)?)?,
+struct SpanVisitor;
+
+impl<'de> Visitor<'de> for SpanVisitor {
+    type Value = SnapshotSpan;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(SPAN_EXPECTED)
     }
-    Ok(tbl)
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SnapshotSpan, A::Error> {
+        let text = seq
+            .next_element()?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        let style = seq
+            .next_element::<Option<LuaStyle>>()?
+            .flatten()
+            .map_or(SpanStyle::Default, |LuaStyle(style)| style);
+        Ok(SnapshotSpan { text, style })
+    }
 }
 
-fn inline_to_lua(lua: &Lua, inline: &InlineStyle) -> LuaResult<Table> {
-    let tbl = lua.create_table()?;
-    if let Some(rgb) = inline.fg {
-        tbl.raw_set("fg", hex_color(rgb))?;
+/// A span style: a theme name, or an inline [`StyleTable`].
+struct LuaStyle(SpanStyle);
+
+impl<'de> Deserialize<'de> for LuaStyle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StyleVisitor).map(Self)
     }
-    if let Some(rgb) = inline.bg {
-        tbl.raw_set("bg", hex_color(rgb))?;
+}
+
+struct StyleVisitor;
+
+impl<'de> Visitor<'de> for StyleVisitor {
+    type Value = SpanStyle;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(STYLE_EXPECTED)
     }
-    for (key, on) in [
-        ("bold", inline.bold),
-        ("italic", inline.italic),
-        ("underline", inline.underline),
-        ("dim", inline.dim),
-        ("strikethrough", inline.strikethrough),
-        ("reversed", inline.reversed),
-    ] {
-        if on {
-            tbl.raw_set(key, true)?;
+
+    fn visit_str<E>(self, name: &str) -> Result<SpanStyle, E> {
+        Ok(SpanStyle::Named(name.to_owned()))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SpanStyle, A::Error> {
+        StyleTable::deserialize(MapAccessDeserializer::new(map))
+            .map(|table| SpanStyle::Inline(table.into()))
+    }
+}
+
+/// `{fg?, bg?, bold?, italic?, underline?, dim?, strikethrough?, reversed?}`
+/// with `"#rrggbb"` colors. A color that is not one is dropped; a flag is
+/// written only when set.
+#[derive(Default, Serialize, Deserialize)]
+struct StyleTable {
+    fg: Option<String>,
+    bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    bold: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    italic: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    underline: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    dim: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    strikethrough: bool,
+    #[serde(default, skip_serializing_if = "Not::not")]
+    reversed: bool,
+}
+
+impl From<StyleTable> for InlineStyle {
+    fn from(table: StyleTable) -> Self {
+        Self {
+            fg: table.fg.as_deref().and_then(parse_hex_color),
+            bg: table.bg.as_deref().and_then(parse_hex_color),
+            bold: table.bold,
+            italic: table.italic,
+            underline: table.underline,
+            dim: table.dim,
+            strikethrough: table.strikethrough,
+            reversed: table.reversed,
         }
     }
-    Ok(tbl)
+}
+
+impl From<&InlineStyle> for StyleTable {
+    fn from(style: &InlineStyle) -> Self {
+        Self {
+            fg: style.fg.map(hex_color),
+            bg: style.bg.map(hex_color),
+            bold: style.bold,
+            italic: style.italic,
+            underline: style.underline,
+            dim: style.dim,
+            strikethrough: style.strikethrough,
+            reversed: style.reversed,
+        }
+    }
+}
+
+/// Lines in the shape [`LuaLine`] reads back: `{ { {text, style?}, ... }, ... }`.
+struct LinesRef<'a>(&'a [SnapshotLine]);
+
+impl Serialize for LinesRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(LineRef))
+    }
+}
+
+struct LineRef<'a>(&'a SnapshotLine);
+
+impl Serialize for LineRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.spans.iter().map(SpanRef))
+    }
+}
+
+struct SpanRef<'a>(&'a SnapshotSpan);
+
+impl Serialize for SpanRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let SnapshotSpan { text, style } = self.0;
+        let styled = !matches!(style, SpanStyle::Default);
+        let mut seq = serializer.serialize_seq(Some(1 + usize::from(styled)))?;
+        seq.serialize_element(text)?;
+        match style {
+            SpanStyle::Default => {}
+            SpanStyle::Named(name) => seq.serialize_element(name)?,
+            SpanStyle::Inline(inline) => seq.serialize_element(&StyleTable::from(inline))?,
+        }
+        seq.end()
+    }
+}
+
+pub(crate) fn line_to_lua(lua: &Lua, line: &SnapshotLine) -> LuaResult<LuaValue> {
+    to_lua(lua, &LineRef(line))
+}
+
+pub(crate) fn lines_to_lua(lua: &Lua, lines: &[SnapshotLine]) -> LuaResult<LuaValue> {
+    to_lua(lua, &LinesRef(lines))
 }
 
 fn hex_color((r, g, b): (u8, u8, u8)) -> String {
@@ -507,59 +573,19 @@ fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::util::lua_serde::from_lua;
     use test_case::test_case;
 
-    #[test]
-    fn take_removes_buffer_from_store() {
-        let mut store = BufferStore::new();
-        let id = store.create().id;
-        store.append_line(
-            id,
-            SnapshotLine {
-                spans: vec![SnapshotSpan {
-                    text: "hello".into(),
-                    style: SpanStyle::Default,
-                }],
-            },
-        );
-        let snap = store.take(id);
-        assert!(snap.is_some());
-        assert_eq!(snap.unwrap().lines.len(), 1);
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
-    fn take_nonexistent_id_returns_none() {
-        let mut store = BufferStore::new();
-        assert!(store.take(999).is_none());
-    }
-
-    #[test]
-    fn append_to_nonexistent_id_is_noop() {
-        let mut store = BufferStore::new();
-        store.append_line(42, SnapshotLine { spans: vec![] });
-        assert_eq!(store.len(42), 0);
-    }
+    const UNKNOWN_FIELD_MSG: &str = "unknown field `fromat`";
 
     #[test]
     fn clear_frees_all_buffers() {
         let mut store = BufferStore::new();
-        let a = store.create().id;
-        let b = store.create().id;
-        store.append_line(a, SnapshotLine { spans: vec![] });
-        store.append_line(b, SnapshotLine { spans: vec![] });
+        let a = store.create();
+        let b = store.create();
         store.clear();
-        assert!(store.take(a).is_none());
-        assert!(store.take(b).is_none());
-    }
-
-    #[test]
-    fn clear_does_not_reset_next_id() {
-        let mut store = BufferStore::new();
-        store.create();
-        store.create();
-        store.clear();
-        assert_eq!(store.create().id, 3);
+        assert_eq!(Arc::strong_count(&a.buf), 1);
+        assert_eq!(Arc::strong_count(&b.buf), 1);
     }
 
     #[test_case("#ff0000", Some((255, 0, 0))   ; "red")]
@@ -582,116 +608,58 @@ mod tests {
         lua
     }
 
-    #[test]
-    fn parse_line_plain_string() {
+    fn eval(lua: &mlua::Lua, source: &str) -> LuaValue {
+        lua.load(format!("return {source}")).eval().unwrap()
+    }
+
+    #[test_case(r#""hello world""#, vec![("hello world", SpanStyle::Default)] ; "plain_string")]
+    #[test_case(r#"{ { "fn ", "keyword" }, { "main()" } }"#, vec![("fn ", SpanStyle::Named("keyword".into())), ("main()", SpanStyle::Default)] ; "styled_spans")]
+    #[test_case("{}", vec![] ; "empty_table")]
+    fn parse_line_cases(source: &str, expected: Vec<(&str, SpanStyle)>) {
         let lua = test_lua();
-        let val = lua.create_string("hello world").unwrap();
-        let line = parse_line(&LuaValue::String(val)).unwrap();
-        assert_eq!(line.spans.len(), 1);
-        assert_eq!(line.spans[0].text, "hello world");
-        assert_eq!(line.spans[0].style, SpanStyle::Default);
+        let LuaLine(line) = from_lua(eval(&lua, source)).unwrap();
+        let spans: Vec<(&str, SpanStyle)> = line
+            .spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style.clone()))
+            .collect();
+        assert_eq!(spans, expected);
     }
 
-    #[test]
-    fn parse_line_rejects_non_string_non_table() {
-        assert!(parse_line(&LuaValue::Integer(42)).is_err());
-    }
-
-    #[test]
-    fn parse_line_styled_spans() {
+    #[test_case("42" ; "line_from_number")]
+    #[test_case("{ true }" ; "span_from_boolean")]
+    #[test_case("{ { 42 } }" ; "span_with_number_text")]
+    fn parse_line_rejects(source: &str) {
         let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        let span1 = lua.create_table().unwrap();
-        span1.raw_set(1, "fn ").unwrap();
-        span1.raw_set(2, "keyword").unwrap();
-        let span2 = lua.create_table().unwrap();
-        span2.raw_set(1, "main()").unwrap();
-        t.raw_set(1, span1).unwrap();
-        t.raw_set(2, span2).unwrap();
-
-        let line = parse_line(&LuaValue::Table(t)).unwrap();
-        assert_eq!(line.spans.len(), 2);
-        assert_eq!(line.spans[0].text, "fn ");
-        assert_eq!(line.spans[0].style, SpanStyle::Named("keyword".into()));
-        assert_eq!(line.spans[1].text, "main()");
-        assert_eq!(line.spans[1].style, SpanStyle::Default);
+        assert!(from_lua::<LuaLine>(eval(&lua, source)).is_err());
     }
 
-    #[test]
-    fn parse_line_empty_table_produces_empty_spans() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        let line = parse_line(&LuaValue::Table(t)).unwrap();
-        assert!(line.spans.is_empty());
-    }
-
-    #[test]
-    fn parse_span_rejects_non_table() {
-        assert!(parse_span(&LuaValue::Boolean(true)).is_err());
-    }
-
-    #[test]
-    fn parse_span_rejects_non_string_text() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        t.raw_set(1, 42).unwrap();
-        assert!(parse_span(&LuaValue::Table(t)).is_err());
-    }
-
-    #[test]
-    fn parse_style_inline_table() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        t.raw_set("fg", "#ff8000").unwrap();
-        t.raw_set("bold", true).unwrap();
-        t.raw_set("dim", true).unwrap();
-        let style = parse_style(&LuaValue::Table(t)).unwrap();
-        match style {
-            SpanStyle::Inline(ref i) => {
-                assert_eq!(i.fg, Some((255, 128, 0)));
-                assert!(i.bold);
-                assert!(i.dim);
-                assert!(!i.italic);
-                assert!(i.bg.is_none());
-            }
-            _ => panic!("expected inline style"),
+    fn bold_dim_style(fg: Option<(u8, u8, u8)>) -> InlineStyle {
+        InlineStyle {
+            fg,
+            bold: true,
+            dim: true,
+            ..InlineStyle::default()
         }
     }
 
-    #[test]
-    fn parse_style_invalid_hex_color_treated_as_none() {
+    #[test_case(r##"{ fg = "#ff8000", bold = true, dim = true }"##, Some(bold_dim_style(Some((255, 128, 0)))) ; "inline_table")]
+    #[test_case(r#"{ fg = "not_a_color" }"#, Some(InlineStyle::default()) ; "invalid_hex_color_is_dropped")]
+    #[test_case("{}", Some(InlineStyle::default()) ; "empty_table")]
+    #[test_case("99", None ; "integer_is_rejected")]
+    fn parse_style_cases(source: &str, expected: Option<InlineStyle>) {
         let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        t.raw_set("fg", "not_a_color").unwrap();
-        let style = parse_style(&LuaValue::Table(t)).unwrap();
-        match style {
-            SpanStyle::Inline(ref i) => assert!(i.fg.is_none()),
-            _ => panic!("expected inline style"),
-        }
-    }
-
-    #[test]
-    fn parse_style_rejects_integer() {
-        assert!(parse_style(&LuaValue::Integer(99)).is_err());
-    }
-
-    #[test]
-    fn parse_style_empty_table_produces_default_inline() {
-        let lua = test_lua();
-        let t = lua.create_table().unwrap();
-        let style = parse_style(&LuaValue::Table(t)).unwrap();
-        assert_eq!(style, SpanStyle::Inline(InlineStyle::default()));
+        let style = from_lua::<LuaStyle>(eval(&lua, source))
+            .ok()
+            .map(|LuaStyle(style)| style);
+        assert_eq!(style, expected.map(SpanStyle::Inline));
     }
 
     #[test]
     fn buf_handle_line_and_len_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -704,8 +672,7 @@ mod tests {
         let len: usize = lua.load("return buf:len()").eval().unwrap();
         assert_eq!(len, 2);
 
-        let store = lua.app_data_ref::<BufferStore>().unwrap();
-        assert_eq!(store.len(id), 2);
+        assert_eq!(buf.len(), 2);
     }
 
     #[test]
@@ -727,12 +694,8 @@ mod tests {
     #[test]
     fn buf_handle_line_with_inline_style_via_lua() {
         let lua = test_lua();
-        let (handle, id) = {
-            let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-            let handle = store.create();
-            let id = handle.id;
-            (handle, id)
-        };
+        let handle = lua.app_data_mut::<BufferStore>().unwrap().create();
+        let buf = Arc::clone(&handle.buf);
 
         let ud = lua.create_userdata(handle).unwrap();
         lua.globals().set("buf", ud).unwrap();
@@ -741,8 +704,7 @@ mod tests {
             .exec()
             .unwrap();
 
-        let mut store = lua.app_data_mut::<BufferStore>().unwrap();
-        let snap = store.take(id).unwrap();
+        let snap = buf.take();
         assert_eq!(snap.lines.len(), 1);
         assert_eq!(snap.lines[0].spans[0].text, "ERROR");
         match &snap.lines[0].spans[0].style {
@@ -755,21 +717,11 @@ mod tests {
     }
 
     #[test]
-    fn create_live_and_take() {
-        let mut store = BufferStore::new();
-        let handle = store.create_live();
-        let id = handle.id;
-        store.append_line(id, SnapshotLine { spans: vec![] });
-        assert!(store.take(id).is_some());
-        assert!(store.take(id).is_none());
-    }
-
-    #[test]
     fn create_live_second_call_does_not_overwrite_first() {
         let mut store = BufferStore::new();
         let handle1 = store.create_live();
         let handle2 = store.create_live();
-        assert_ne!(handle1.id, handle2.id);
+        assert!(!Arc::ptr_eq(&handle1.buf, &handle2.buf));
         handle1.buf.append(SnapshotLine { spans: vec![] });
         let live = store.live_buf().unwrap();
         assert_eq!(live.len(), 1);
@@ -794,7 +746,7 @@ mod tests {
                 style: SpanStyle::Default,
             }],
         });
-        assert_eq!(store.len(handle.id), 1);
+        assert_eq!(handle.buf.len(), 1);
         assert_eq!(store.live_buf().unwrap().len(), 1);
     }
 
@@ -1019,7 +971,7 @@ mod tests {
         assert_eq!(*ud.borrow::<BufHandle>().unwrap().buf.read(), expected);
     }
 
-    #[test_case(r#"buf:blit(buffer.create(3), 1, 1, { fromat = "bgra" })"#, "unknown opts key" ; "opts_key_typo")]
+    #[test_case(r#"buf:blit(buffer.create(3), 1, 1, { fromat = "bgra" })"#, UNKNOWN_FIELD_MSG ; "opts_key_typo")]
     #[test_case(r#"buf:blit(buffer.create(3), 1, 1, { format = "argb" })"#, "unknown format" ; "unknown_format")]
     #[test_case(r#"buf:blit(buffer.create(5), 1, 1)"#, "needs exactly 3" ; "wrong_size")]
     fn blit_throws(code: &str, expected: &str) {

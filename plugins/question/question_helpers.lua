@@ -1,4 +1,5 @@
 local ToolView = require("makima.tool_view")
+local tool_text = require("makima.tool_text")
 
 local MIN_CARD_LINES = 10
 local CARD_WIDTH = 80
@@ -30,20 +31,9 @@ end
 -- a resize. The cap gets a floor, because a card that hides the very picks it
 -- exists to show helps nobody.
 function QuestionHelpers.view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return {
-    width = CARD_WIDTH,
-    max_lines = math.max((tol and tol.other) or 0, MIN_CARD_LINES),
-    keep = "head",
-  }
-end
-
-local function markdown_lines(text, width)
-  local ok, lines = pcall(makima.ui.markdown, text, width)
-  if not ok or type(lines) ~= "table" or #lines == 0 then
-    return { { { text, "" } } }
-  end
-  return lines
+  local opts = ToolView.tool_opts(ctx, "other", { width = CARD_WIDTH })
+  opts.max_lines = math.max(opts.max_lines or 0, MIN_CARD_LINES)
+  return opts
 end
 
 local function prefixed(prefix, style, spans)
@@ -77,7 +67,7 @@ local function card_lines(questions, answers, width, expanded)
   end
 
   for i, q in ipairs(questions) do
-    for j, md_line in ipairs(markdown_lines(q.question, width)) do
+    for j, md_line in ipairs(tool_text.markdown_or_plain(q.question, width)) do
       emit(prefixed(j == 1 and ("Q" .. i .. ". ") or INDENT, "bold", md_line))
     end
 
@@ -98,7 +88,7 @@ local function card_lines(questions, answers, width, expanded)
         end
       end
       if desc and expanded[key] then
-        for _, desc_line in ipairs(markdown_lines(desc, width - #DESC_INDENT)) do
+        for _, desc_line in ipairs(tool_text.markdown_or_plain(desc, width - #DESC_INDENT)) do
           emit(prefixed(DESC_INDENT, "", desc_line))
         end
       end

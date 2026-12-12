@@ -26,7 +26,7 @@ use crate::AppSession;
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ChatEventResult, DONE_TEXT, ERROR_TEXT};
 use crate::click::{ClickTarget, CompletionGrid, HitRegistry, PickerId, ScrollOwner, Surface};
-use crate::clipboard::ClipboardState;
+use crate::clipboard::{ClipboardState, CopyResult};
 use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
 use crate::model_capabilities::ModelCapabilityCache;
 
@@ -47,6 +47,7 @@ use crate::components::lua_float::FloatManager;
 use crate::components::lua_picker::{LuaPicker, LuaPickerAction};
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
+use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
@@ -54,6 +55,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::StatusBar;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
+use crate::components::tool_display;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
@@ -75,9 +77,10 @@ use makima_agent::rewind::RewindGuard;
 use makima_agent::session::{AnswerKey, AnswerRouter};
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
-    AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef, Envelope, GraphLifecycle,
-    ImageMediaType, ImageSource, McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf,
-    SharedMessages, SubagentInfo, ToolDoneEvent, ToolOutput,
+    ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
+    CompactionStatus, Envelope, GraphLifecycle, ImageMediaType, ImageSource, McpConfigErrors,
+    McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
+    ToolOutput,
 };
 use makima_commands::{
     AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
@@ -85,7 +88,9 @@ use makima_commands::{
     classify_input,
 };
 use makima_config::project::{self, GatedFile, TrustQuestion};
-use makima_config::{ModelPolicy, ToolKey, UiConfig};
+use makima_config::{ToolKey, UiConfig};
+use makima_domain::ModelPolicy;
+use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::PinnedCommandTarget;
 use makima_lua::{
@@ -95,8 +100,8 @@ use makima_lua::{
 #[cfg(test)]
 use makima_providers::Model;
 use makima_providers::{
-    ContentBlock, Message, ModelCapabilities, ModelSelection, ProviderRegistry, ThinkingConfig,
-    add_cost, format_tokens,
+    ContentBlock, Message, ModelCapabilities, ModelId, ModelSelectionPatch, ModelSettingsPatch,
+    ProviderRegistry, ThinkingConfig, format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -106,7 +111,7 @@ use crate::theme::ThemesProvider;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
 #[cfg(test)]
-use makima_agent::session_writer::SessionWriter;
+use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::Position;
 
 const SUBAGENT_STREAMING_STATUS: Status = Status::Streaming;
@@ -126,6 +131,8 @@ pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
+pub(crate) const COMPACTION_FAILED: &str = "Compaction failed";
+const FLASH_COPIED: &str = "Copied selection";
 /// Presentation reserved for re-bake replies. They belong to no agent run, so
 /// the staleness filter skips them outright.
 pub(crate) const RESTORE_PRESENTATION: u64 = u64::MAX;
@@ -157,8 +164,8 @@ impl makima_providers::provider::Provider for DetachedProvider {
         _system: &'a str,
         _tools: &'a serde_json::Value,
         _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::RequestOptions,
-        _session_id: Option<&'a makima_storage::id::SessionRef>,
+        _opts: makima_providers::ModelSettings,
+        _session_id: Option<&'a makima_domain::id::SessionRef>,
         _invocation: &'a makima_providers::Invocation,
         _delivery: makima_providers::RequestDelivery,
     ) -> makima_providers::provider::BoxFuture<
@@ -191,6 +198,10 @@ fn command_palette_defaults(runtime: &CommandRuntime) -> makima_commands::Comple
         .with(
             makima_commands::CompletionKind::Directory,
             Arc::clone(&runtime.path_completion) as Arc<dyn makima_commands::CommandCompletion>,
+        )
+        .with(
+            makima_commands::CompletionKind::Model,
+            Arc::clone(&runtime.model_completion) as Arc<dyn makima_commands::CommandCompletion>,
         )
 }
 
@@ -422,7 +433,7 @@ pub struct App {
     /// when it starts, so a model changed part-way through applies to the next
     /// turn; this is what lets the status bar say so instead of showing a name
     /// the running turn is not using.
-    pub(crate) run_model: Option<String>,
+    pub(crate) run_model: Option<ModelId>,
     pub(crate) run_context_window: Option<u32>,
     pub(super) zones: ZoneRegistry,
     pub(super) hits: HitRegistry,
@@ -449,17 +460,18 @@ pub struct App {
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
-    pub(crate) available_models: Arc<ArcSwapOption<Vec<String>>>,
-    model_picker_models: Arc<ArcSwapOption<Vec<String>>>,
+    pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     #[cfg(test)]
     fixture_journal: Option<Arc<SessionJournal>>,
+    pub(crate) message_labels: MessageLabels,
     pub(crate) restore_in_progress: bool,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) coordinator: Option<makima_agent::session_coordinator::SessionCoordinatorHandle>,
+    pub(crate) coordinator: Option<makima_agent::session::coordinator::SessionCoordinatorHandle>,
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) lua_event_handle: EventHandle,
     tool_filter: ToolFilter,
@@ -483,7 +495,7 @@ pub(crate) struct PreparedApp {
 }
 
 impl PreparedApp {
-    pub(crate) fn session_id(&self) -> makima_storage::id::MakimaId {
+    pub(crate) fn session_id(&self) -> makima_domain::id::MakimaId {
         self.app.session_projection().id
     }
 
@@ -538,7 +550,7 @@ impl App {
         agent_config: &AgentConfig,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<String>>>,
+        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -554,6 +566,7 @@ impl App {
         command_runtime: Arc<CommandRuntime>,
         model_capabilities: Arc<ModelCapabilityCache>,
     ) -> color_eyre::Result<PreparedApp> {
+        tool_display::init_assistant_label(&agent_config.identity_name);
         let mut state = SessionState::from_session(&session)?;
         state.adopt(&config);
         let typewriter = ui_config.typewriter_ms_per_char;
@@ -657,6 +670,7 @@ impl App {
             image_paste_rx: vec![],
             #[cfg(test)]
             fixture_journal: None,
+            message_labels: MessageLabels::new(lua_event_handle.clone()),
             restore_in_progress: false,
             shell: shell::ShellState::default(),
             ui_config,
@@ -679,7 +693,7 @@ impl App {
         app.model_picker.set_recents(
             makima_storage::model::read_recents(&app.storage)
                 .into_iter()
-                .filter(|spec| model_policy.allows(spec))
+                .filter(|model| model_policy.allows(model))
                 .collect(),
         );
         Ok(PreparedApp {
@@ -694,7 +708,7 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<String>>>,
+        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -793,14 +807,14 @@ impl App {
             .unwrap_or_else(|| Arc::clone(&self.seed_config))
     }
 
-    pub(super) fn focused_model_spec(&self) -> String {
+    pub(super) fn focused_model(&self) -> ModelId {
         self.focused_config()
-            .map(|config| config.model.spec())
+            .map(|config| config.model.id.clone())
             .unwrap_or_else(|| {
                 self.chats[self.active_chat]
                     .model_id
                     .clone()
-                    .unwrap_or_else(|| self.root_config().model.spec())
+                    .unwrap_or_else(|| self.root_config().model.id.clone())
             })
     }
 
@@ -848,6 +862,7 @@ impl App {
             return matches!(
                 actor.snapshot().status,
                 makima_agent::actor::ActorStatus::Running(_)
+                    | makima_agent::actor::ActorStatus::Compacting(_)
             );
         }
         *self.status_for_chat(self.active_chat) == Status::Streaming
@@ -855,9 +870,21 @@ impl App {
 
     fn focused_can_cancel(&self) -> bool {
         self.focused_streaming()
+            || self.focused_compacting()
             || self
                 .focused_input_target()
                 .is_some_and(|target| target.input_held())
+    }
+
+    fn focused_compacting(&self) -> bool {
+        self.focused_input_target()
+            .and_then(|target| target.actor().ok())
+            .is_some_and(|actor| {
+                matches!(
+                    actor.snapshot().status,
+                    makima_agent::actor::ActorStatus::Compacting(_)
+                )
+            })
     }
 
     fn status_for_chat(&self, chat_idx: usize) -> &Status {
@@ -894,7 +921,7 @@ impl App {
             })
     }
 
-    pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelection) {
+    pub(crate) fn stage_plan_selection(&mut self, selection: ModelSelectionPatch) {
         if let (Some(target), Some(path)) = (self.focused_plan_agent(), self.focused_plan_path())
             && let Err(error) =
                 makima_agent::plan_state::set_staged_model(&target, &path, selection.clone())
@@ -1022,16 +1049,24 @@ impl App {
         self.focused_plan_path().is_some() && self.plan_form.is_visible()
     }
 
-    pub(crate) fn record_recent_model(&mut self, spec: &str) {
-        let recents = makima_storage::model::push_recent(&self.storage, spec)
+    pub(crate) fn record_recent_model(&mut self, model: &ModelId) {
+        let recents = makima_storage::model::push_recent(&self.storage, model)
             .into_iter()
-            .filter(|spec| self.model_policy.allows(spec))
+            .filter(|model| self.model_policy.allows(model))
             .collect();
         self.model_picker.set_recents(recents);
     }
 
     pub(crate) fn flash(&mut self, msg: String) {
         self.status_bar.flash(msg);
+    }
+
+    pub(super) fn copy(&mut self, text: &str) {
+        match self.clipboard.copy_text(text) {
+            Ok(CopyResult::Noop) => {}
+            Ok(CopyResult::Copied) => self.flash(FLASH_COPIED.into()),
+            Err(error) => self.flash(format!("Copy failed: {error}")),
+        }
     }
 
     #[cfg(test)]
@@ -1085,8 +1120,8 @@ impl App {
     fn login_picker_actions(&self, action: LoginPickerAction) -> Vec<Action> {
         match action {
             LoginPickerAction::Consumed | LoginPickerAction::Close => vec![],
-            LoginPickerAction::Authenticated { model_spec } => {
-                vec![Action::ChangeModel(model_spec), Action::RefreshModels]
+            LoginPickerAction::Authenticated { model } => {
+                vec![Action::ChangeModel(model), Action::RefreshModels]
             }
             LoginPickerAction::Configured { slug } => {
                 vec![Action::RefreshProvider { slug }, Action::RefreshModels]
@@ -1577,23 +1612,25 @@ impl App {
                 if self.coordinator.is_none() {
                     self.permissions.set_yolo(enabled);
                     self.apply_toggled_option(
-                        makima_agent::session_options::YOLO_OPTION_ID,
+                        makima_agent::session::options::YOLO_OPTION_ID,
                         enabled,
                     );
                     vec![]
                 } else {
                     vec![Action::SetSessionOption {
-                        id: makima_agent::session_options::YOLO_OPTION_ID,
+                        id: makima_agent::session::options::YOLO_OPTION_ID,
                         enabled,
                     }]
                 }
             }
             MenuAction::Mode(key) => vec![Action::ChangeMode(key)],
             MenuAction::Thinking(thinking) => {
-                vec![Action::SelectModel(makima_commands::ModelSelection {
-                    spec: None,
-                    thinking: Some(thinking),
-                    fast: None,
+                vec![Action::SelectModel(ModelSelectionPatch {
+                    settings: ModelSettingsPatch {
+                        thinking: Some(thinking),
+                        fast: None,
+                    },
+                    ..ModelSelectionPatch::default()
                 })]
             }
         }
@@ -1934,6 +1971,12 @@ impl App {
         if key::QUIT.matches(key) {
             self.close_command_palette();
             self.sync_file_completion();
+            // Copying lets go of the selection, so the next press clears the
+            // input and the one after quits, like it does without a selection.
+            if let Some(text) = self.input_box.take_selected_text() {
+                self.copy(&text);
+                return Some(vec![]);
+            }
             return Some(if self.input_box.is_empty() {
                 if self.focused_can_cancel() {
                     return Some(self.handle_cancel());
@@ -2046,7 +2089,7 @@ impl App {
 
         // plan_form is non-modal: Passthrough falls through to the rest of dispatch
         if self.plan_form_active() {
-            let model = self.focused_model_spec();
+            let model = self.focused_model();
             let before = self.plan_form.implementation_selection().clone();
             self.plan_form.clear_model_if_current(&model);
             let selection = self.plan_form.implementation_selection().clone();
@@ -2120,8 +2163,8 @@ impl App {
         None
     }
 
-    pub(crate) fn project_model_discovery(&mut self, specs: Vec<String>) {
-        self.model_picker_models.store(Some(Arc::new(specs)));
+    pub(crate) fn project_model_discovery(&mut self, models: Vec<ModelId>) {
+        self.model_picker_models.store(Some(Arc::new(models)));
         self.command_palette.refresh_model_arguments();
         self.pending_dirty |= self.model_picker.refresh();
     }
@@ -2144,7 +2187,7 @@ impl App {
         self.model_picker.open(
             config.model_selection(),
             ModelCapabilities::from(&config.model),
-            &ModelSelection::default(),
+            &ModelSelectionPatch::default(),
         );
         Ok(())
     }
@@ -2171,7 +2214,7 @@ impl App {
             ModelPickerPurpose::PlanImplementation => {
                 self.plan_form.implementation_selection().clone()
             }
-            ModelPickerPurpose::Session => ModelSelection::default(),
+            ModelPickerPurpose::Session => ModelSelectionPatch::default(),
         };
         self.model_picker_target = None;
         self.model_picker_purpose = purpose;
@@ -2209,8 +2252,10 @@ impl App {
                     vec![Action::SelectModel(selection)]
                 }
             }
-            ModelPickerAction::AssignTier(spec, tier) => vec![Action::AssignTier(spec, tier)],
-            ModelPickerAction::UnassignTier(spec, tier) => vec![Action::UnassignTier(spec, tier)],
+            ModelPickerAction::AssignTier(model, tier) => vec![Action::AssignTier(model, tier)],
+            ModelPickerAction::UnassignTier(model, tier) => {
+                vec![Action::UnassignTier(model, tier)]
+            }
             ModelPickerAction::Close => {
                 self.close_model_picker();
                 vec![]
@@ -2793,7 +2838,7 @@ impl App {
             return Vec::new();
         };
         let run_id = self.run_id;
-        let (turn_id, fence) = match target.manager().local_cancel(target.id(), run_id) {
+        let (_, fence) = match target.manager().local_cancel(target.id(), run_id) {
             Ok(cut) => cut,
             Err(error) => {
                 self.flash(error.to_string());
@@ -2817,7 +2862,7 @@ impl App {
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         self.status = Status::Idle;
-        vec![Action::CancelAgent { turn_id, run_id }]
+        vec![Action::CancelAgent]
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
@@ -2827,7 +2872,10 @@ impl App {
         if envelope.subagent.is_none()
             && matches!(
                 envelope.event,
-                AgentEvent::QueueItemConsumed { .. } | AgentEvent::ModelSwitched { .. }
+                AgentEvent::QueueItemConsumed { .. }
+                    | AgentEvent::ModelSwitched { .. }
+                    | AgentEvent::CompactionStarted { .. }
+                    | AgentEvent::CompactionDone { .. }
             )
             && presentation > self.run_id
             && self.queue.accepts_actor_presentation(presentation)
@@ -2840,24 +2888,27 @@ impl App {
         // Re-bake replies belong to no run and arrive on the restore channel,
         // so they skip the staleness filter outright.
         if envelope.presentation() == Some(RESTORE_PRESENTATION) {
-            let (id, snapshot, theme_gen, is_header) = match envelope.event {
+            let (id, snapshot, theme_gen, header_agent) = match envelope.event {
                 AgentEvent::ToolSnapshot {
                     id,
                     snapshot,
                     theme_gen,
-                } => (id, snapshot, theme_gen, false),
+                } => (id, snapshot, theme_gen, None),
                 AgentEvent::ToolHeaderSnapshot {
                     id,
                     snapshot,
                     theme_gen,
-                } => (id, snapshot, theme_gen, true),
+                    agent,
+                } => (id, snapshot, theme_gen, Some(agent)),
                 _ => return vec![],
             };
+            let is_header = header_agent.is_some();
             if let Some(chat) = self.chats.iter_mut().find(|chat| chat.has_tool(&id)) {
-                if is_header {
-                    chat.tool_header_snapshot(&id, snapshot, theme_gen);
-                } else {
-                    chat.tool_snapshot(&id, snapshot, theme_gen);
+                match header_agent {
+                    Some(agent) => {
+                        chat.tool_header_snapshot(&id, snapshot, theme_gen, agent.as_deref())
+                    }
+                    None => chat.tool_snapshot(&id, snapshot, theme_gen),
                 }
             } else {
                 tracing::warn!(
@@ -2922,6 +2973,11 @@ impl App {
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
         if envelope.subagent.is_none() && presentation != Some(self.run_id) {
+            // A cancelled run's compaction still spent: only its presentation
+            // is stale, so its cost is counted.
+            if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
+                add_cost(&mut self.chats[0].cost, *cost);
+            }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
             | AgentEvent::ToolHeaderSnapshot { id, .. }
@@ -2941,12 +2997,12 @@ impl App {
         // can stop marking the switch as queued.
         if envelope.subagent.is_none()
             && let AgentEvent::ModelSwitched {
-                spec,
+                model,
                 context_window,
             } = &envelope.event
         {
             self.chats[0].retry_info = None;
-            self.run_model = Some(spec.clone());
+            self.run_model = Some(model.clone());
             self.run_context_window = Some(*context_window);
             return vec![];
         }
@@ -3137,11 +3193,24 @@ impl App {
             }
         }
 
+        if let AgentEvent::CompactionDone {
+            context_size, cost, ..
+        } = &envelope.event
+        {
+            add_cost(&mut self.chats[chat_idx].cost, *cost);
+            if let Some(context_size) = context_size {
+                self.chats[chat_idx].context_size = *context_size;
+            }
+        }
+
         let plan_path = if self.root_mode() == Mode::Plan && !self.plan_submit_active() {
             self.state.plan.path()
         } else {
             None
         };
+        let standalone = envelope
+            .identity
+            .is_some_and(|work| matches!(work.kind, ActorWorkKind::Compact { .. }));
         let result = self.chats[chat_idx].handle_event(envelope.event, plan_path);
 
         if let ChatEventResult::QueueItemConsumed {
@@ -3229,6 +3298,16 @@ impl App {
                 ChatEventResult::ControlComplete => {
                     self.status = Status::Idle;
                 }
+                ChatEventResult::CompactionDone { status, error } if standalone => {
+                    self.status = match status {
+                        CompactionStatus::Failed => Status::error(format!(
+                            "{COMPACTION_FAILED}: {}",
+                            error.unwrap_or_default()
+                        )),
+                        CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
+                    };
+                }
+                ChatEventResult::CompactionDone { .. } => {}
                 ChatEventResult::Continue => {}
             }
         }
@@ -3309,7 +3388,7 @@ impl App {
         let name = name();
         self.chats[0].update_tool_summary(id, &name);
         if let Some(ref model) = subagent.model {
-            self.chats[0].update_tool_model(id, model);
+            self.chats[0].update_tool_model(id, &model.to_string());
         }
         let mut chat = Chat::new(
             name,
@@ -3435,7 +3514,7 @@ impl App {
     /// Without a coordinator there is nothing to await, so it applies at once.
     fn toggle_coordinator_option(&mut self, id: &'static str, current: bool) -> Vec<Action> {
         if self.coordinator.is_none() {
-            if id == makima_agent::session_options::YOLO_OPTION_ID {
+            if id == makima_agent::session::options::YOLO_OPTION_ID {
                 self.permissions.set_yolo(!current);
             }
             self.apply_toggled_option(id, !current);
@@ -3448,7 +3527,7 @@ impl App {
     /// it (or immediately when there is no coordinator); the commit itself
     /// already projected YOLO onto the permissions.
     pub(crate) fn apply_toggled_option(&mut self, id: &str, enabled: bool) {
-        use makima_agent::session_options::YOLO_OPTION_ID;
+        use makima_agent::session::options::YOLO_OPTION_ID;
         let message = match id {
             YOLO_OPTION_ID => {
                 if enabled {
@@ -3480,7 +3559,7 @@ impl App {
                             .collect::<Vec<_>>()
                             .into(),
                     ),
-                    HostContextRequest::ModelSpecs
+                    HostContextRequest::Models
                     | HostContextRequest::WorkingDirectory
                     | HostContextRequest::FastModeSupported => {
                         return Err(CommandError::StaleTarget);
@@ -3516,7 +3595,7 @@ impl App {
                 self.open_model_picker(ModelPickerPurpose::Session);
                 vec![Action::RefreshModels]
             }
-            BuiltinOperation::SetModel { spec } => vec![Action::ChangeModel(spec.to_string())],
+            BuiltinOperation::SetModel { model } => vec![Action::ChangeModel(model)],
             BuiltinOperation::SelectModel(selection) => vec![Action::SelectModel(selection)],
             BuiltinOperation::OpenThemePicker => {
                 self.theme_picker.open();
@@ -3563,7 +3642,7 @@ impl App {
                 vec![Action::Btw(question.to_string(), images)]
             }
             BuiltinOperation::ToggleYolo => self.toggle_coordinator_option(
-                makima_agent::session_options::YOLO_OPTION_ID,
+                makima_agent::session::options::YOLO_OPTION_ID,
                 self.permissions.is_yolo(),
             ),
             BuiltinOperation::Exit => self.quit(),
@@ -3985,10 +4064,6 @@ impl App {
         (snapshot.generation, dirty)
     }
 
-    pub fn tick(&mut self) -> Dirty {
-        self.tick_at(Instant::now())
-    }
-
     pub(crate) fn tick_at(&mut self, now: Instant) -> Dirty {
         // `|` never short-circuits: every poller must run on every tick.
         let mut dirty = std::mem::take(&mut self.pending_dirty)
@@ -4010,6 +4085,7 @@ impl App {
             | self.tick_file_completion()
             | self.command_palette.tick();
         dirty |= self.tick_chats();
+        dirty |= self.sync_message_labels();
         while let Some(shown) = self.chats[0].take_splash_event() {
             // The autocmd is fire-and-forget; repainting is the frame pull's
             // job (which already reports dirty), so the event itself owes none.
@@ -4027,6 +4103,23 @@ impl App {
 
     fn tick_chats(&mut self) -> Dirty {
         Dirty::any(self.chats.iter_mut().map(Chat::tick))
+    }
+
+    fn sync_message_labels(&mut self) -> Dirty {
+        let arrived = self.message_labels.poll();
+        let projection = self.journal().map_or_else(
+            || Arc::clone(&self.state.projection),
+            |journal| journal.projection(),
+        );
+        self.message_labels.observe(&projection);
+        let root = projection.root_agent_id();
+        let labels = &mut self.message_labels;
+        Dirty::from(arrived)
+            | Dirty::any(
+                self.chats
+                    .iter_mut()
+                    .map(|chat| chat.sync_labels(root, labels)),
+            )
     }
 
     fn tick_file_picker(&mut self) -> Dirty {
@@ -4066,6 +4159,7 @@ impl App {
             self.file_completion.cadence(),
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
+            Cadence::when(self.message_labels.is_pending(), Cadence::PENDING),
             // Wake precisely at the 2s idle mark to promote a queued demand.
             Cadence::when(
                 !self.input_queue.is_empty() && !self.any_input_active(),
@@ -4078,12 +4172,6 @@ impl App {
     fn terminalize_turn(&mut self, message: &str) {
         self.chats[0].fail_in_progress_except(message.into(), self.shell.active_ids());
         self.sync_task_picker();
-    }
-
-    pub fn flush_all_chats(&mut self) {
-        for chat in &mut self.chats {
-            chat.flush();
-        }
     }
 
     fn route_paste(&mut self, text: &str) {
@@ -4169,7 +4257,7 @@ impl App {
     fn handle_plan_form_action(&mut self, action: PlanFormAction) -> Vec<Action> {
         match action {
             PlanFormAction::UseCurrentModel => {
-                self.stage_plan_selection(ModelSelection::default());
+                self.stage_plan_selection(ModelSelectionPatch::default());
                 vec![]
             }
             PlanFormAction::OpenModelPicker => {
@@ -4214,7 +4302,7 @@ impl App {
     pub(crate) fn plan_approval_matches(
         &self,
         target: AgentId,
-        selection: &ModelSelection,
+        selection: &ModelSelectionPatch,
         parallel: bool,
     ) -> bool {
         let key = self.plan_form_key(target);

@@ -1,4 +1,5 @@
 use makima_domain::LockExt;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -6,14 +7,18 @@ use makima_config::providers::{ProviderDef, ProvidersConfig};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::login::{AuthMethod, AuthSpec, ConfigField, LoginAlias};
 use makima_providers::{ModelInfo, ProviderDocs};
-use mlua::{DeserializeOptions, Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
-use serde::Deserialize;
+use mlua::{FromLua, Function, Lua, Result as LuaResult, Value};
 use serde::de::{Deserializer, Error, Visitor};
+use serde::{Deserialize, Serialize};
 
+use crate::api::env::host_providers_file;
+use crate::api::registry::PluginRegistry;
+use crate::api::util::lua_serde::{
+    error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::ctx::{Ctx, PluginCtx};
 use crate::plugin_permissions::PluginPermissions;
-use crate::provider::serialize_options;
 use crate::runtime::require_plugin_load;
 
 const ID_PUNCTUATION: &str = "-_.";
@@ -21,6 +26,14 @@ const BAD_ID_ERR: &str =
     "must be non-empty ASCII letters, digits, '-', '_' or '.', and not start with '.'";
 const BAD_ALIAS_ERR: &str = "must be a valid provider id other than the provider's own";
 const BAD_ARGS_ERR: &str = "takes (ctx, spec) or (spec)";
+const SPEC_TYPE: &str = "provider spec";
+const PREPARE_KEY: &str = "prepare";
+const DISCOVER_KEY: &str = "discover";
+const AUTH_KEY: &str = "auth";
+const LOGIN_KEY: &str = "login";
+const AUTH_STATUS_KEY: &str = "auth_status";
+const LOGOUT_KEY: &str = "logout";
+const CALLBACK_KEYS: [&str; 4] = [PREPARE_KEY, DISCOVER_KEY, AUTH_STATUS_KEY, LOGOUT_KEY];
 
 pub(crate) struct ProviderSpec {
     pub(crate) plugin: Arc<str>,
@@ -50,10 +63,6 @@ impl ProviderStore {
         &self.0
     }
 
-    pub(crate) fn clear_plugin(&mut self, plugin: &str) {
-        self.0.retain(|spec| *spec.plugin != *plugin);
-    }
-
     fn foreign_owner(&self, id: &str, plugin: &str) -> Option<Arc<str>> {
         self.0
             .iter()
@@ -62,6 +71,14 @@ impl ProviderStore {
                     && (*spec.id == *id || spec.auth.aliases.iter().any(|alias| alias.id == id))
             })
             .map(|spec| Arc::clone(&spec.plugin))
+    }
+}
+
+impl PluginRegistry for ProviderStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.0.retain(|spec| *spec.plugin != *plugin);
     }
 }
 
@@ -123,6 +140,66 @@ struct SpecFields {
     _auth_status: Callback,
     #[serde(default, rename = "logout")]
     _logout: Callback,
+}
+
+/// A `register_provider` spec. The callbacks are read from the table by hand,
+/// the rest goes through [`SpecFields`].
+struct ProviderSpecArg {
+    fields: SpecFields,
+    prepare: Function,
+    discover: Option<Function>,
+    logins: Vec<Function>,
+    auth_status: Option<Function>,
+    logout: Option<Function>,
+}
+
+/// The `login` of one `auth` entry.
+struct AuthLogin(Option<Function>);
+
+impl FromLua for AuthLogin {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        match &value {
+            Value::Table(method) => method.get(LOGIN_KEY).map(Self),
+            _ => Err(table_expected(&value, AUTH_KEY)),
+        }
+    }
+}
+
+impl FromLua for ProviderSpecArg {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(spec) = &value else {
+            return Err(table_expected(&value, SPEC_TYPE));
+        };
+        reject_unknown_callbacks(spec.pairs(), &CALLBACK_KEYS)
+            .map_err(|error| spec_error(error_text(&error)))?;
+        let fields: SpecFields =
+            from_lua_data(value.clone()).map_err(|error| spec_error(error_text(&error)))?;
+        if !valid_id(&fields.id) {
+            return Err(spec_error(format!("id {:?} {BAD_ID_ERR}", fields.id)));
+        }
+        let prepare = spec
+            .get::<Option<Function>>(PREPARE_KEY)?
+            .ok_or_else(|| spec_error(format!("provider {:?}: prepare is required", fields.id)))?;
+        let logins = spec
+            .get::<Option<Vec<AuthLogin>>>(AUTH_KEY)?
+            .unwrap_or_default()
+            .into_iter()
+            .zip(&fields.auth)
+            .map(|(AuthLogin(login), method)| {
+                login.ok_or_else(|| {
+                    spec_error(format!("auth method {:?}: login is required", method.id))
+                })
+            })
+            .collect::<LuaResult<_>>()?;
+        Ok(Self {
+            prepare,
+            discover: spec.get(DISCOVER_KEY)?,
+            logins,
+            auth_status: spec.get(AUTH_STATUS_KEY)?,
+            logout: spec.get(LOGOUT_KEY)?,
+            fields,
+        })
+    }
 }
 
 /// The id names the provider's credentials file, so it must be a plain file name.
@@ -229,7 +306,9 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 /// `tools`, `thinking`, `fast`, `session_id` and `invocation`
 /// (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-/// `previous`). `previous` is `{ id, relation, shared }` on every request of
+/// `previous`). `purpose` is `compaction` for the requests of the temporary
+/// agents a compaction strategy runs, `isolated` for an isolated turn and
+/// `agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 /// a conversation started from another: `relation` is `continues` (after a
 /// cancel or rewind) or `branches` (a fork, isolated turn or compaction
 /// summary), and the first `shared` messages equal those of the last request
@@ -300,27 +379,24 @@ fn register_provider(
     #[ctx] plugin: Arc<str>,
     #[ctx] root: PluginCtx,
     ctx: Option<Value>,
-    spec: Option<Table>,
+    spec: Option<Value>,
 ) -> LuaResult<()> {
     require_plugin_load(lua, &plugin, "register_provider")?;
     let (ctx, spec) = match (ctx, spec) {
-        (Some(Value::Table(spec)), None) => (root, spec),
-        (Some(Value::UserData(ctx)), Some(spec)) => (ctx.borrow::<Ctx>()?.plugin().clone(), spec),
+        (Some(spec), None) if spec.is_table() => (root, spec),
+        (Some(Value::UserData(ctx)), Some(spec)) if spec.is_table() => {
+            (ctx.borrow::<Ctx>()?.plugin().clone(), spec)
+        }
         _ => return Err(spec_error(BAD_ARGS_ERR)),
     };
-    let fields: SpecFields = lua
-        .from_value_with(
-            Value::Table(spec.clone()),
-            DeserializeOptions::new().deny_unsupported_types(false),
-        )
-        .map_err(spec_error)?;
-    if !valid_id(&fields.id) {
-        return Err(spec_error(format!("id {:?} {BAD_ID_ERR}", fields.id)));
-    }
-    let prepare = spec
-        .get::<Option<Function>>("prepare")?
-        .ok_or_else(|| spec_error(format!("provider {:?}: prepare is required", fields.id)))?;
-    let discover = spec.get::<Option<Function>>("discover")?;
+    let ProviderSpecArg {
+        fields,
+        prepare,
+        discover,
+        logins,
+        auth_status,
+        logout,
+    } = ProviderSpecArg::from_lua(spec, lua)?;
     let auth = AuthSpec {
         methods: fields.auth,
         aliases: fields.aliases,
@@ -336,18 +412,6 @@ fn register_provider(
             return Err(spec_error(format!("alias {:?} is listed twice", alias.id)));
         }
     }
-    let logins = match spec.get::<Option<Table>>("auth")? {
-        Some(methods) => methods
-            .sequence_values::<Table>()
-            .zip(&auth.methods)
-            .map(|(method, fields)| {
-                method?.get::<Option<Function>>("login")?.ok_or_else(|| {
-                    spec_error(format!("auth method {:?}: login is required", fields.id))
-                })
-            })
-            .collect::<LuaResult<_>>()?,
-        None => Vec::new(),
-    };
 
     let mut pending = pending.lock_unpoisoned();
     let owner = lua
@@ -401,8 +465,8 @@ fn register_provider(
         discover,
         auth,
         logins,
-        auth_status: spec.get("auth_status")?,
-        logout: spec.get("logout")?,
+        auth_status,
+        logout,
         docs: fields.docs,
         ctx,
     });
@@ -423,12 +487,12 @@ fn register_provider(
 /// for id, section in pairs(makima.api.provider_config()) do print(id, section.protocol) end
 #[lua_fn(guard = Env)]
 fn provider_config(lua: &Lua, id: Option<String>) -> LuaResult<Value> {
-    let config = ProvidersConfig::load_or_default();
+    let config = ProvidersConfig::load_or_default_from(&host_providers_file(lua));
     match id {
-        Some(id) => config.get(&id).map_or(Ok(Value::Nil), |def| {
-            lua.to_value_with(def, serialize_options())
-        }),
-        None => lua.to_value_with(&config.providers, serialize_options()),
+        Some(id) => config
+            .get(&id)
+            .map_or(Ok(Value::Nil), |def| to_lua(lua, def)),
+        None => to_lua(lua, &config.providers),
     }
 }
 
@@ -441,7 +505,8 @@ fn provider_config(lua: &Lua, id: Option<String>) -> LuaResult<Value> {
 #[lua_fn(guard = Env)]
 fn startup_provider_config(lua: &Lua, #[ctx] plugin: Arc<str>) -> LuaResult<Value> {
     require_plugin_load(lua, &plugin, "startup_provider_config")?;
-    lua.to_value_with(&ProvidersConfig::load().providers, serialize_options())
+    let config = ProvidersConfig::load_from(&host_providers_file(lua));
+    to_lua(lua, &config.providers)
 }
 
 /// Save {section} as provider {id}'s `providers.toml` section, replacing
@@ -458,11 +523,62 @@ fn save_provider_config(lua: &Lua, id: String, section: Value) -> LuaResult<Pair
     if !valid_id(&id) {
         return Ok((None, Some(format!("id {id:?} {BAD_ID_ERR}"))));
     }
-    let def: ProviderDef = try_pair!(lua.from_value(section));
-    let mut config = try_pair!(ProvidersConfig::try_load());
+    let def: ProviderDef = try_pair!(from_lua(section));
+    let path = host_providers_file(lua);
+    let mut config = try_pair!(ProvidersConfig::try_load_from(&path));
     config.upsert(id, def);
-    try_pair!(config.save());
+    try_pair!(config.save_to(&path));
     Ok((Some(true), None))
+}
+
+/// The names the provider host reads in what a provider returns, and the
+/// error texts `makima.net.send` fails with, so providers never spell them
+/// by hand.
+///
+/// @return table `config_kind` (the `kind` of an error only the user can fix),
+/// `retry` (each retry class an error may name, by name), `delivery` (the
+/// `request_delivery_marker` values `auto` and `manual`) and `send_errors`
+/// (`connect`, which starts the error of a connection never made, and
+/// `idle_timeout`, the error of a stalled read).
+/// @example
+/// local contract = makima.api.provider_contract()
+/// return { kind = contract.config_kind, message = "set OPENAI_API_KEY" }
+#[lua_fn]
+fn provider_contract(lua: &Lua) -> LuaResult<Value> {
+    let names = |names: &[&'static str]| names.iter().map(|name| (*name, *name)).collect();
+    let retry: Vec<&'static str> = crate::provider::RETRY_CLASSES
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    to_lua(
+        lua,
+        &ProviderContract {
+            config_kind: crate::provider::CONFIG_KIND,
+            retry: names(&retry),
+            delivery: names(&[
+                crate::provider::DELIVERY_MARKER_AUTO,
+                crate::provider::DELIVERY_MARKER_MANUAL,
+            ]),
+            send_errors: SendErrors {
+                connect: crate::api::net::send::CONNECT_FAILED_ERR,
+                idle_timeout: crate::api::net::send::IDLE_TIMEOUT_ERR,
+            },
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct ProviderContract {
+    config_kind: &'static str,
+    retry: BTreeMap<&'static str, &'static str>,
+    delivery: BTreeMap<&'static str, &'static str>,
+    send_errors: SendErrors,
+}
+
+#[derive(Serialize)]
+struct SendErrors {
+    connect: &'static str,
+    idle_timeout: &'static str,
 }
 
 lua_table! {
@@ -476,5 +592,42 @@ lua_table! {
         provider_config(perms),
         startup_provider_config(perms, plugin),
         save_provider_config(perms),
+        provider_contract,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::{FromLua, Lua, Value};
+
+    use super::ProviderSpecArg;
+
+    const MISSPELLED_CALLBACK_ERR: &str =
+        "unknown field `discovr`, callbacks are `prepare`, `discover`, `auth_status`, `logout`";
+
+    fn decode(lua: &Lua, extra: &str) -> mlua::Result<ProviderSpecArg> {
+        let spec: Value = lua
+            .load(format!(
+                "return {{ id = 'acme', display_name = 'Acme', prepare = function() end, {extra} }}"
+            ))
+            .eval()
+            .unwrap();
+        ProviderSpecArg::from_lua(spec, lua)
+    }
+
+    #[test]
+    fn declared_callbacks_are_accepted() {
+        let lua = Lua::new();
+        assert!(decode(&lua, "discover = function() end").is_ok());
+    }
+
+    #[test]
+    fn misspelled_callback_is_rejected() {
+        let lua = Lua::new();
+        let error = decode(&lua, "discovr = function() end").err().unwrap();
+        assert!(
+            error.to_string().contains(MISSPELLED_CALLBACK_ERR),
+            "{error}"
+        );
+    }
 }

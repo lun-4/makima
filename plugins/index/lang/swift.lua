@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local find_child = U.find_child
   local compact_ws = U.compact_ws
@@ -96,7 +97,7 @@ return function(U)
     for _, child in ipairs(inh:children()) do
       local ckind = child:type()
       if ckind ~= "," and ckind ~= ":" then
-        local t = get_text(child, source):match("^%s*(.-)%s*$")
+        local t = trim(get_text(child, source))
         if #t > 0 then
           parts[#parts + 1] = t
         end
@@ -172,7 +173,7 @@ return function(U)
   local function extract_import(node, source)
     local text = get_text(node, source)
     local cleaned = text:match("^import%s+(.+)") or text
-    cleaned = cleaned:match("^%s*(.-)%s*$")
+    cleaned = trim(cleaned)
     local last = cleaned:match("%S+$") or cleaned
     local parts = {}
     for seg in last:gmatch("[^%.]+") do

@@ -5,7 +5,7 @@ pub(crate) mod query;
 pub(crate) mod tree;
 
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
+use mlua::{AnyUserData, Lua, Result as LuaResult, Table, Value};
 
 use crate::api::util::pair::{Pair, err_pair};
 use crate::language::Language;
@@ -172,7 +172,7 @@ fn node_contains(_lua: &Lua, node: AnyUserData, range: Table) -> LuaResult<bool>
 /// @param opts table? Options (currently unused).
 /// @return (Node|nil) Always nil.
 #[lua_fn]
-fn get_node(_lua: &Lua, opts: Option<Table>) -> LuaResult<Option<LuaNode>> {
+fn get_node(_lua: &Lua, opts: Option<Value>) -> LuaResult<Option<LuaNode>> {
     let _ = opts;
     Ok(None)
 }

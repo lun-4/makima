@@ -114,6 +114,7 @@ pub(crate) struct CommandRuntime {
     event_rx: flume::Receiver<CommandEvent>,
     theme_completion: Arc<ThemeArgSource>,
     pub(crate) path_completion: Arc<PathArgSource>,
+    pub(crate) model_completion: Arc<ModelArgSource>,
     _standard_commands: StandardCommands,
 }
 
@@ -147,7 +148,9 @@ impl CommandRuntime {
             &registry,
             custom_commands,
             StandardCompletions {
-                model: Some(model_completion),
+                model: Some(
+                    Arc::clone(&model_completion) as Arc<dyn makima_commands::CommandCompletion>
+                ),
                 theme: Some(Arc::clone(&theme_completion) as Arc<_>),
             },
         )
@@ -160,6 +163,7 @@ impl CommandRuntime {
                 #[cfg(test)]
                 event_rx: event_rx.clone(),
                 path_completion: Arc::new(PathArgSource::new(makima_storage::paths::home())),
+                model_completion,
                 theme_completion,
                 _standard_commands: standard_commands,
             },
@@ -346,10 +350,10 @@ mod tests {
         TrustedTarget, command,
     };
     use arc_swap::ArcSwapOption;
+    use makima_agent::CompactionOutcome;
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
-        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, ControlWork, TurnContext,
-        WorkKind,
+        ActorBackend, AgentInput, AgentManagerHandle, BackendResult, TurnContext, WorkKind,
     };
     use makima_lua::orchestration;
     use std::{future::Future, pin::Pin, time::Duration};
@@ -373,22 +377,15 @@ mod tests {
             Box::pin(std::future::pending())
         }
 
-        fn run_control<'a>(
-            &'a mut self,
-            _: ActorHistory<'a>,
-            _: TurnContext,
-            _: &'a ControlWork,
-        ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::ControlDone })
-        }
-
         fn run_compact<'a>(
             &'a mut self,
             _: ActorHistory<'a>,
             _: TurnContext,
             _: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-            Box::pin(async { BackendResult::CompactDone })
+            Box::pin(async {
+                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+            })
         }
     }
 

@@ -163,7 +163,7 @@ impl Deadline {
     }
 
     /// Test seam: a pause that started at `now` instead of the real clock.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn pause_at(&self, now: Instant) {
         for state in &self.0 {
             state.lock_unpoisoned().pause(now);
@@ -171,7 +171,7 @@ impl Deadline {
     }
 
     /// Test seam: ends a pause as if at `now`.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn resume_at(&self, now: Instant) {
         for state in &self.0 {
             state.lock_unpoisoned().resume(now);
@@ -179,7 +179,7 @@ impl Deadline {
     }
 
     /// Whether a wait on the user holds every budget of this deadline still.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub fn is_paused(&self) -> bool {
         !self.0.is_empty()
             && self

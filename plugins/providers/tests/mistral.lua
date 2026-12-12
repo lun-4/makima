@@ -2,6 +2,8 @@ local mistral = require("providers.mistral")
 local compat = require("providers.openai_compat")
 local t = require("makima.test_helpers")
 
+local UNCURATED_ID = "mistral-vibe-cli-latest"
+
 local function thinking_block(text)
   return { type = "thinking", thinking = { { type = "text", text = text } } }
 end
@@ -42,12 +44,21 @@ t.case("ministral_never_thinks", function()
 end)
 
 t.case("aliases_share_their_row", function()
-  local alias = compat.describe(mistral.def, { id = "mistral-medium-2604" })
-  t.eq(alias.tier, "strong")
-  t.eq(alias.context_window, 262144)
-  t.eq(alias.supports_vision, true)
-  t.eq(compat.describe(mistral.def, { id = "zai-glm-5-2" }).pricing.cache_read, 0.14)
-  t.eq(compat.describe(mistral.def, { id = "mistral-vibe-cli-latest" }).context_window, 128000)
+  for _, row in ipairs(mistral.def.models) do
+    local base = compat.describe(mistral.def, { id = row.id })
+    for _, alias in ipairs(row.aliases or {}) do
+      local described = compat.describe(mistral.def, { id = alias })
+      t.eq(described.id, alias)
+      described.id = row.id
+      t.same(described, base, alias)
+    end
+  end
+end)
+
+t.case("unknown_ids_take_the_defaults", function()
+  local unknown = compat.describe(mistral.def, { id = UNCURATED_ID })
+  t.eq(unknown.context_window, mistral.def.defaults.context_window)
+  t.eq(unknown.tier, nil)
 end)
 
 t.case("discovery_keeps_chat_models", function()

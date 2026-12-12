@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use makima_agent::agent::LoadedInstructions;
+use makima_agent::agent::compaction::CompactionInvocation;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::state::StateAccess;
@@ -14,23 +15,56 @@ use makima_agent::tools::{
 };
 use makima_agent::{AgentEvent, AgentRef, MovedBy, SessionMailbox};
 use makima_config::{AgentConfig, ToolOutputLines};
+use makima_domain::id::SessionRef;
+use makima_providers::{Model, ModelReport};
 use makima_storage::checkpoint::{CheckpointClaim, CheckpointPublication};
-use makima_storage::id::SessionRef;
-use mlua::{LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods, Value as LuaValue};
+use mlua::{FromLua, LuaSerdeExt, MultiValue, UserData, UserDataMethods, Value as LuaValue};
+use serde::{Deserialize, Serialize};
 
-use crate::agent_errors::INVOCATION_EXPIRED;
+use crate::agent_errors::AgentApiError;
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
+use crate::api::util::lua_serde::{LuaJson, from_lua, into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{active_task, lock_cell};
 
 const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
-const EXPIRE_TIMEOUT: &str = "timeout";
-const EXPIRE_BACKGROUND: &str = "background";
 const NOT_A_MODEL_CALL_MSG: &str =
     "background: only the handler of a model's tool call can move to the background";
 const NO_SESSION_MSG: &str = "background: this call has no live session";
+
+/// `ctx:tool_claim()`: the turn and activation that attributed this call.
+#[derive(Serialize)]
+struct ToolClaimInfo {
+    turn_id: String,
+    activation: String,
+    current: bool,
+}
+
+#[derive(Deserialize)]
+struct DeadlineOpts {
+    #[serde(default)]
+    expire: DeadlineExpiry,
+}
+
+/// What happens when a `ctx:set_deadline` deadline passes: the call times out,
+/// or it moves to the background.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DeadlineExpiry {
+    #[default]
+    Timeout,
+    Background,
+}
+
+#[derive(Serialize)]
+struct InstructionFile {
+    path: String,
+    content: String,
+}
+
+into_lua_serde!(ToolClaimInfo, InstructionFile);
 
 fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
     let shared = buf.borrow::<BufHandle>().map(|h| Arc::clone(&h.buf))?;
@@ -101,6 +135,8 @@ pub(crate) struct LuaCtx {
     pub(crate) cancel: CancelToken,
     tool_output_lines: ToolOutputLines,
     pub(crate) finish_tx: Option<flume::Sender<ToolCallReply>>,
+    /// Set on the ctx a compaction strategy runs with.
+    compaction: Option<Arc<CompactionInvocation>>,
 }
 
 #[derive(Clone)]
@@ -144,7 +180,21 @@ impl LuaCtx {
             cancel: ctx.cancel.clone(),
             tool_output_lines: ctx.tool_output_lines,
             finish_tx: None,
+            compaction: None,
         }
+    }
+
+    /// The delegated ctx a compaction strategy runs with: {ctx} carries the
+    /// compaction's lease, and the ctx reads and records through {invocation}.
+    pub(crate) fn compaction(ctx: &ToolContext, invocation: Arc<CompactionInvocation>) -> Self {
+        Self {
+            compaction: Some(invocation),
+            ..Self::handler(ctx)
+        }
+    }
+
+    pub(crate) fn compaction_invocation(&self) -> Option<&Arc<CompactionInvocation>> {
+        self.compaction.as_ref()
     }
 
     pub(crate) fn bind_origin(&mut self, task: &crate::runtime::TaskHandle) {
@@ -206,6 +256,7 @@ impl LuaCtx {
             cancel: CancelToken::none(),
             tool_output_lines,
             finish_tx: None,
+            compaction: None,
         }
     }
 
@@ -255,6 +306,7 @@ impl LuaCtx {
             cancel,
             tool_output_lines: ToolOutputLines::default(),
             finish_tx: None,
+            compaction: None,
         }
     }
 
@@ -301,11 +353,12 @@ impl LuaCtx {
                     .managed_turn
                     .as_ref()
                     .ok_or("state requires a managed invocation")?;
-                let active = crate::runtime::current_managed_turn(lua).ok_or(INVOCATION_EXPIRED)?;
+                let active = crate::runtime::current_managed_turn(lua)
+                    .ok_or(AgentApiError::InvocationExpired)?;
                 if !current.same_authority(&active)
                     || agent.execution_agent_id != Some(current.agent_id())
                 {
-                    return Err(INVOCATION_EXPIRED.into());
+                    return Err(AgentApiError::InvocationExpired.into());
                 }
                 self.state_access
                     .clone()
@@ -355,15 +408,15 @@ impl LuaCtx {
         let owner = lock_cell(&task)
             .plugin_owner
             .clone()
-            .ok_or(INVOCATION_EXPIRED)?;
+            .ok_or(AgentApiError::InvocationExpired)?;
         owner.claim_effect(|| {
             let cell = lock_cell(&task);
             if !cell.is_live() {
-                return Err(INVOCATION_EXPIRED.into());
+                return Err(AgentApiError::InvocationExpired.into());
             }
             cell.validate_plugin_effect()?;
             makima_agent::cancel::CancelToken::with_effect(&[&cell.cancel, &self.cancel], effect)
-                .ok_or_else(|| INVOCATION_EXPIRED.to_owned())?
+                .ok_or_else(|| AgentApiError::InvocationExpired.message().to_owned())?
         })
     }
 
@@ -406,18 +459,18 @@ impl LuaCtx {
                 &cancel_registration,
             );
             if !request.same_request(publication) {
-                return Err(Arc::from(INVOCATION_EXPIRED));
+                return Err(Arc::from(AgentApiError::InvocationExpired.message()));
             }
             // Writer guard -> plugin gate -> task scope -> cancellation guard -> request CAS.
             let claim = || {
                 let task = task
                     .upgrade()
-                    .ok_or_else(|| Arc::<str>::from(INVOCATION_EXPIRED))?;
+                    .ok_or_else(|| Arc::<str>::from(AgentApiError::InvocationExpired.message()))?;
                 let cell = lock_cell(&task);
                 if !cancel.claim_publication_if(publication, || {
                     cell.is_live() && cell.plugin_origin == plugin_origin
                 }) {
-                    return Err(Arc::from(INVOCATION_EXPIRED));
+                    return Err(Arc::from(AgentApiError::InvocationExpired.message()));
                 }
                 Ok(())
             };
@@ -543,9 +596,8 @@ impl UserData for LuaCtx {
             let Some(agent) = this.agent() else {
                 return Ok(this.cap_err_pair("model"));
             };
-            let selection =
-                makima_providers::CompleteModelSelection::from_model(&agent.model, agent.opts);
-            Ok((Some(lua.to_value(&selection)?), None))
+            let report = ModelReport::Resolved(Model::clone(&agent.model).resolve(agent.opts));
+            Ok((Some(to_lua(lua, &report)?), None))
         });
         methods.add_method("mode", |lua, this, ()| {
             try_pair!(this.validate_origin(lua));
@@ -572,11 +624,14 @@ impl UserData for LuaCtx {
             {
                 return Ok((None, None));
             }
-            let table = lua.create_table()?;
-            table.set("turn_id", claim.turn_id().to_string())?;
-            table.set("activation", claim.activation().to_string())?;
-            table.set("current", claim.is_current(&agent.registry))?;
-            Ok((Some(table), None))
+            Ok((
+                Some(ToolClaimInfo {
+                    turn_id: claim.turn_id().to_string(),
+                    activation: claim.activation().to_string(),
+                    current: claim.is_current(&agent.registry),
+                }),
+                None,
+            ))
         });
         methods.add_method("cancelled", |_, this, ()| Ok(this.cancel.is_cancelled()));
 
@@ -599,14 +654,12 @@ impl UserData for LuaCtx {
         });
 
         methods.add_function("agent", |lua, ctx: mlua::UserDataRef<LuaCtx>| {
-            try_pair!(ctx.validate_origin(lua));
             crate::api::agent::current(lua, ctx)
         });
 
         // The session that called this tool, which under concurrent
-        // sessions is not always the focused one
-        // reports. Nil without an error when the run has no session, as in
-        // the `makima index` one-shot.
+        // sessions is not always the focused one. Nil without an error when
+        // the run has no session, as in the `makima index` one-shot.
         methods.add_method("session_id", |lua, this, ()| {
             let Some(session_id) = this.session_id() else {
                 return Ok(this.cap_err_pair("session_id"));
@@ -643,22 +696,14 @@ impl UserData for LuaCtx {
                 return Ok(this.cap_err_pair("config"));
             };
             try_pair!(this.validate_origin(lua));
-            let config_val = lua.to_value(config)?;
+            let config = serde_json::to_value(config).map_err(mlua::Error::external)?;
             if args.is_empty() {
-                return Ok((Some(config_val), None));
+                return Ok((Some(json_to_lua(lua, &config)?), None));
             }
             let key: String = lua.from_value(args[0].clone())?;
-            let default = args.get(1).cloned().unwrap_or(LuaValue::Nil);
-            let val = match config_val {
-                LuaValue::Table(ref tbl) => {
-                    let val = tbl.raw_get::<LuaValue>(key.as_str())?;
-                    if matches!(val, LuaValue::Nil) {
-                        default
-                    } else {
-                        val
-                    }
-                }
-                _ => default,
+            let val = match config.get(&key).filter(|value| !value.is_null()) {
+                Some(value) => json_to_lua(lua, value)?,
+                None => args.get(1).cloned().unwrap_or(LuaValue::Nil),
             };
             Ok((Some(val), None))
         });
@@ -674,25 +719,15 @@ impl UserData for LuaCtx {
 
         methods.add_method(
             "set_deadline",
-            |lua, this, (secs, opts): (u64, Option<Table>)| {
+            |lua, this, (secs, opts): (u64, Option<LuaValue>)| {
                 if !matches!(this.caps, Caps::Handler { .. }) {
                     return Ok(this.cap_err_pair("set_deadline"));
                 }
                 try_pair!(this.validate_origin(lua));
-                let expire = match opts
-                    .as_ref()
-                    .and_then(|opts| opts.get::<Option<String>>("expire").ok())
-                    .flatten()
-                    .as_deref()
-                {
-                    None | Some(EXPIRE_TIMEOUT) => false,
-                    Some(EXPIRE_BACKGROUND) => true,
-                    Some(other) => {
-                        return Err(mlua::Error::runtime(format!(
-                            "set_deadline: unknown expire {other:?}, expected \"{EXPIRE_TIMEOUT}\" or \"{EXPIRE_BACKGROUND}\""
-                        )));
-                    }
-                };
+                let expire = opts
+                    .map(from_lua::<DeadlineOpts>)
+                    .transpose()?
+                    .is_some_and(|opts| matches!(opts.expire, DeadlineExpiry::Background));
                 let handle = active_task(lua);
                 let mut cell = handle.lock_unpoisoned();
                 if cell.deadline_secs.get().is_some() {
@@ -810,14 +845,11 @@ impl UserData for LuaCtx {
                 })
                 .await;
                 try_pair!(validate_task_origin(&lua, origin.as_ref(), false));
-                let tbl = lua.create_table()?;
-                for (i, (path, content)) in results.into_iter().enumerate() {
-                    let entry = lua.create_table()?;
-                    entry.set("path", path)?;
-                    entry.set("content", content)?;
-                    tbl.set(i + 1, entry)?;
-                }
-                Ok((Some(tbl), None))
+                let files: Vec<_> = results
+                    .into_iter()
+                    .map(|(path, content)| InstructionFile { path, content })
+                    .collect();
+                Ok((Some(files), None))
             },
         );
 
@@ -841,7 +873,7 @@ impl UserData for LuaCtx {
         // Asks the host for structured input (ACP `elicitation/create` form).
         // Only available when the run was spawned with elicitation support;
         // otherwise answers `(nil, err)` so the caller can fail gracefully.
-        methods.add_async_method("ask", |lua, this, questions: mlua::Table| async move {
+        methods.add_async_method("ask", |lua, this, questions: LuaValue| async move {
             let Some(agent) = this.agent().cloned() else {
                 return Ok(this.cap_err_pair("ask"));
             };
@@ -851,11 +883,9 @@ impl UserData for LuaCtx {
             if agent.question_mode != QuestionMode::Elicitation {
                 return Ok((None, Some("no elicitation-capable host".to_string())));
             }
-            let questions_value =
-                match lua.from_value::<serde_json::Value>(LuaValue::Table(questions)) {
-                    Ok(v) => v,
-                    Err(_) => return Ok((None, Some("invalid questions".to_string()))),
-                };
+            let Ok(LuaJson(questions_value)) = LuaJson::from_lua(questions, &lua) else {
+                return Ok((None, Some("invalid questions".to_string())));
+            };
             let Some((answers, agent_id)) = agent.answer_scope() else {
                 return Ok((None, Some("no user response channel".to_string())));
             };
@@ -875,7 +905,7 @@ impl UserData for LuaCtx {
                 Err(_) => return Ok((None, Some("cancelled".to_string()))),
             };
             match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(payload) => Ok((Some(lua.to_value(&payload)?), None)),
+                Ok(payload) => Ok((Some(json_to_lua(&lua, &payload)?), None)),
                 Err(e) => Ok((None, Some(format!("invalid question response: {e}")))),
             }
         });
@@ -892,7 +922,7 @@ impl UserData for LuaCtx {
                 .take()
                 .ok_or_else(|| mlua::Error::runtime("ctx:finish() already called"))?;
 
-            if let Some(buf) = crate::api::ui::buf::buf_from_reply(&val) {
+            if let Some(buf) = crate::api::ui::buf::buf_from_reply(lua, &val) {
                 lock_cell(&active_task(lua)).root_buf = Some(buf);
             }
             let _ = tx.send(reply);
@@ -910,7 +940,7 @@ fn validate_task_origin(
     {
         let cell = lock_cell(origin);
         if !cell.scope_alive || (!cleanup && !cell.is_live()) {
-            return Err(INVOCATION_EXPIRED.into());
+            return Err(AgentApiError::InvocationExpired.into());
         }
         if !cleanup {
             cell.validate_plugin_effect()?;
@@ -959,7 +989,10 @@ mod tests {
         drop(sibling);
         assert!(ctx.validate_origin(&lua).is_ok());
         drop(scope);
-        assert_eq!(ctx.validate_origin(&lua).unwrap_err(), INVOCATION_EXPIRED);
+        assert_eq!(
+            ctx.validate_origin(&lua).unwrap_err(),
+            AgentApiError::InvocationExpired.message()
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1028,7 +1061,7 @@ mod tests {
                         .unwrap()
                         .unwrap_err()
                         .as_ref(),
-                    INVOCATION_EXPIRED
+                    AgentApiError::InvocationExpired.message()
                 );
                 assert!(publication.is_cancelled());
             } else {
@@ -1052,7 +1085,10 @@ mod tests {
         drop(ctx.publication_claim(&lua, &aborted).unwrap());
         let claim = ctx.publication_claim(&lua, &publication).unwrap();
         let other = CheckpointPublication::default();
-        assert_eq!(claim(&other).unwrap_err().as_ref(), INVOCATION_EXPIRED);
+        assert_eq!(
+            claim(&other).unwrap_err().as_ref(),
+            AgentApiError::InvocationExpired.message()
+        );
         assert!(!other.is_cancelled());
         assert!(!publication.is_cancelled());
         if claim_first {
@@ -1066,13 +1102,13 @@ mod tests {
         } else {
             assert_eq!(
                 claim(&publication).unwrap_err().as_ref(),
-                INVOCATION_EXPIRED
+                AgentApiError::InvocationExpired.message()
             );
         }
     }
 
     const FOREIGN_CONTEXT_MSG: &str = "context belongs to another invocation";
-    const EXPIRED_CONTEXT_MSG: &str = INVOCATION_EXPIRED;
+    const EXPIRED_CONTEXT_MSG: &str = AgentApiError::InvocationExpired.message();
     const READ_PATH: &str = "/missing/ctx-lifetime-test";
 
     #[test]

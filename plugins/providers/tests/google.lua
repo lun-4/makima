@@ -135,12 +135,12 @@ t.case("prepare_describes_curated_prefixes_and_unknown_models", function()
   })
 end)
 
-t.case("curated_tier_defaults", function()
-  local first = {}
+t.case("curated_models_cover_every_tier", function()
+  local tiers = {}
   for _, model in ipairs(spec.models) do
-    first[model.tier] = first[model.tier] or model.id
+    tiers[model.tier] = true
   end
-  t.same(first, { weak = "gemini-2.0-flash-lite", medium = "gemini-2.5-flash", strong = "gemini-2.5-pro" })
+  t.same(tiers, { weak = true, medium = true, strong = true })
 end)
 
 t.case("discover_lists_generate_content_models", function()

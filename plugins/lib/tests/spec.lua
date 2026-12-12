@@ -15,14 +15,19 @@ local function eq(actual, expected, msg)
   end
 end
 
--- Mock buf that records set_lines calls
+-- Mock buf that keeps the last rendered lines and the click handler.
 local function mock_buf()
-  local b = { lines = nil, call_count = 0 }
+  local b = { lines = nil }
   function b:set_lines(lines)
     self.lines = lines
-    self.call_count = self.call_count + 1
   end
-  function b:on() end
+  function b:on(event, handler)
+    assert(event == "click")
+    self.on_click = handler
+  end
+  function b:click()
+    self.on_click({ row = 1 })
+  end
   return b
 end
 
@@ -193,15 +198,25 @@ end)
 case("match_compare_rejects_malformed_operands", function()
   local cases = {
     { 1, {}, "match.compare: left" },
-    { {}, {}, "left.ranking" },
-    { { ranking = {} }, {}, "left.ranking.quality_rank" },
-    { { ranking = { quality_rank = 1 } }, {}, "left.ranking.boundary_rank" },
+    { {}, {}, "left: missing field `ranking`" },
+    { { ranking = {} }, {}, "left: ranking: missing field `quality_rank`" },
+    { { ranking = { quality_rank = 1 } }, {}, "left: ranking: missing field `boundary_rank`" },
     {
-      { ranking = { quality_rank = 1, boundary_rank = 0, start_index = 0 } },
+      {
+        ranking = {
+          quality_rank = 1,
+          boundary_rank = 0,
+          start_index = 0,
+          gap_count = 0,
+          span_length = 0,
+          unmatched_suffix = 0,
+          fuzzy_score = 0,
+        },
+      },
       {},
-      "left.ranking.start_index",
+      "left: ranking.start_index",
     },
-    { { score = 1, indices = {} }, {}, "left.ranking" },
+    { { score = 1, indices = {} }, {}, "left: missing field `ranking`" },
   }
   for _, c in ipairs(cases) do
     local ok, err = pcall(makima.match.compare, c[1], c[2])
@@ -255,7 +270,6 @@ case("tool_view_ring_wraparound", function()
   for i = 1, 10 do
     view:append("line" .. i)
   end
-  eq(view.skipped, 7)
   eq(buf.lines[1][1][1], "... (7 lines) (click to expand)")
   eq(buf.lines[2], "line8")
   eq(buf.lines[3], "line9")
@@ -268,9 +282,8 @@ case("tool_view_finish_flushes_head_skipped", function()
   for i = 1, 5 do
     view:append("line" .. i)
   end
-  local count_before = buf.call_count
+  eq(#buf.lines, 2, "the notice waits for finish")
   view:finish()
-  assert(buf.call_count > count_before, "finish should flush when head has skipped lines")
   eq(buf.lines[3][1][1], "... (3 lines) (click to expand)")
 end)
 
@@ -281,7 +294,7 @@ case("tool_view_no_truncation_within_limit", function()
     view:append("line" .. i)
   end
   eq(#buf.lines, 5)
-  eq(view.skipped, 0)
+  eq(buf.lines[5], "line5")
 end)
 
 case("tool_view_toggle_expands_all_lines", function()
@@ -291,7 +304,7 @@ case("tool_view_toggle_expands_all_lines", function()
     view:append("line" .. i)
   end
   eq(#buf.lines, 4) -- 3 visible + hidden notice
-  view:toggle()
+  buf:click()
   eq(#buf.lines, 10) -- 10 data lines
   eq(buf.lines[1], "line1")
   eq(buf.lines[10], "line10")
@@ -303,8 +316,8 @@ case("tool_view_toggle_twice_collapses_back", function()
   for i = 1, 10 do
     view:append("line" .. i)
   end
-  view:toggle()
-  view:toggle()
+  buf:click()
+  buf:click()
   eq(#buf.lines, 4)
   eq(buf.lines[1][1][1], "... (7 lines) (click to expand)")
   eq(buf.lines[2], "line8")
@@ -330,7 +343,6 @@ case("tool_view_expand_cap_overflow_shows_omitted", function()
   for i = 1, cap + 5 do
     view:append("line" .. i)
   end
-  eq(view.all_skipped, 5)
   view:toggle()
   eq(buf.lines[1], "line1")
   eq(buf.lines[cap], "line" .. cap)
@@ -358,12 +370,13 @@ case("tool_view_clear_resets_data_but_keeps_expanded", function()
     view:append("line" .. i)
   end
   view:toggle()
-  eq(view.expanded, true)
   view:clear()
-  eq(#view.all_lines, 0)
-  eq(view.all_skipped, 0)
-  eq(view.ring_count, 0)
-  eq(view.skipped, 0)
+  eq(#buf.lines, 0)
+  for i = 1, 5 do
+    view:append("again" .. i)
+  end
+  eq(#buf.lines, 5, "the view stays expanded")
+  eq(buf.lines[1], "again1")
 end)
 
 case("tool_view_header_preserved_after_toggle", function()
@@ -378,6 +391,25 @@ case("tool_view_header_preserved_after_toggle", function()
   eq(buf.lines[2][1][1], "---")
   eq(buf.lines[3], "line1")
   eq(buf.lines[12], "line10")
+end)
+
+case("tool_view_uncapped_leaves_click_to_its_caller", function()
+  local buf = mock_buf()
+  ToolView.new(buf, { max_lines = math.huge, keep = "head" })
+  eq(buf.on_click, nil)
+end)
+
+case("tool_view_tool_opts_reads_the_tool_line_setting", function()
+  local ctx = {
+    tool_output_lines = function()
+      return { grep = 4 }
+    end,
+  }
+  local opts = ToolView.tool_opts(ctx, "grep", { max_line_bytes = 9 })
+  eq(opts.max_lines, 4)
+  eq(opts.keep, "head")
+  eq(opts.max_line_bytes, 9)
+  eq(ToolView.tool_opts(nil, "grep").max_lines, nil, "no ctx leaves the view default")
 end)
 
 case("tool_view_no_truncate_single_line", function()
@@ -404,7 +436,7 @@ case("tool_view_append_after_toggle_still_works", function()
   end
   view:toggle()
   view:append("line6")
-  eq(view.all_lines[6], "line6")
+  eq(buf.lines[6], "line6")
 end)
 
 case("tool_view_max_line_bytes_truncates_string_line", function()
@@ -509,73 +541,6 @@ case("tool_view_restore_markdown_falls_back_when_rendering_fails", function()
 end)
 
 local TextInput = require("makima.text_input")
-
-case("text_input_insert_and_value", function()
-  local input = TextInput.new()
-  input:handle_key("h")
-  input:handle_key("i")
-  eq(input:value(), "hi")
-  eq(input.col, 2)
-end)
-
-case("text_input_backspace_at_start_noop", function()
-  local input = TextInput.new()
-  input:handle_key("backspace")
-  eq(input:value(), "")
-  eq(input.col, 0)
-end)
-
-case("text_input_backspace_deletes", function()
-  local input = TextInput.new()
-  input:handle_key("a")
-  input:handle_key("b")
-  input:handle_key("c")
-  input:handle_key("backspace")
-  eq(input:value(), "ab")
-  eq(input.col, 2)
-end)
-
-case("text_input_shift_backspace_deletes", function()
-  local input = TextInput.new()
-  input:handle_key("a")
-  input:handle_key("b")
-  input:handle_key("shift+backspace")
-  eq(input:value(), "a")
-  eq(input.col, 1)
-end)
-
-case("text_input_cursor_movement", function()
-  local input = TextInput.new()
-  input:handle_key("a")
-  input:handle_key("b")
-  input:handle_key("c")
-  input:handle_key("left")
-  eq(input.col, 2)
-  input:handle_key("left")
-  eq(input.col, 1)
-  input:handle_key("left")
-  eq(input.col, 0)
-  input:handle_key("left")
-  eq(input.col, 0)
-  input:handle_key("right")
-  eq(input.col, 1)
-  input:handle_key("end")
-  eq(input.col, 3)
-  input:handle_key("home")
-  eq(input.col, 0)
-end)
-
-case("text_input_delete_word", function()
-  local input = TextInput.new()
-  for c in ("hello world"):gmatch(".") do
-    input:handle_key(c)
-  end
-  eq(input:value(), "hello world")
-  input:handle_key("ctrl+w")
-  eq(input:value(), "hello ", "ctrl+w eats the last word in one press")
-  input:handle_key("ctrl+w")
-  eq(input:value(), "", "second ctrl+w eats remaining trailing space and word")
-end)
 
 local R = TextInput.Result
 
@@ -927,15 +892,18 @@ case("text_input_invariants_hold_under_random_sequence", function()
     "alt+f",
   }
   math.randomseed(0xC0FFEE)
-  for _ = 1, 2000 do
-    local k = keys[math.random(#keys)]
-    if k == "é" then
-      input:insert_text("é")
-    else
-      input:handle_key(k)
+  local ok, err = pcall(function()
+    for _ = 1, 2000 do
+      local k = keys[math.random(#keys)]
+      if k == "é" then
+        input:insert_text("é")
+      else
+        input:handle_key(k)
+      end
     end
-  end
+  end)
   TextInput._debug = false
+  assert(ok, err)
 end)
 
 -- Inline parity cases. Each case sets up an initial value/cursor, applies a
@@ -967,6 +935,14 @@ local TRACE_CASES = {
     keys = { "delete" },
     final_value = "abcd",
     final_cur = { 1, 2 },
+  },
+  {
+    name = "shift_backspace_deletes_char",
+    initial = "ab",
+    cur = { 1, 2 },
+    keys = { "shift+backspace" },
+    final_value = "a",
+    final_cur = { 1, 1 },
   },
   {
     name = "backspace_at_line_start_joins",
@@ -1303,7 +1279,7 @@ case("set_highlight_number_width_scales", function()
   local content = table.concat(lines, "\n")
   local ok = view:set_highlight(content, "txt")
   eq(ok, true)
-  eq(view.ring_count, 100)
+  eq(#buf.lines, 100)
   local first_nr = buf.lines[1][1][1]
   local last_nr = buf.lines[100][1][1]
   eq(first_nr, "  1 ", "3-digit width for 100 lines, right-aligned")
@@ -1325,13 +1301,11 @@ case("set_highlight_toggle_keeps_lines_and_collapses_back", function()
   eq(view:set_highlight("a\nb\nc\nd\ne", "txt"), true)
 
   view:toggle()
-  eq(view.expanded, true)
   eq(#buf.lines, 5, "expanded renders every line")
   eq(buf.lines[1][2][1], "a")
   eq(buf.lines[5][2][1], "e")
 
   view:toggle()
-  eq(view.expanded, false)
   eq(buf.lines[3][2][1], "c", "collapsed shows the head window")
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
 end)
@@ -1384,25 +1358,6 @@ case("match_spans_adjacent", function()
   eq(spans[4][2], "match")
 end)
 
-local SPEC_HEADINGS = {
-  "## Goal",
-  "## Implementation Summary",
-  "## Implementation Plan",
-  "## Acceptance Criteria",
-  "## Test Strategy",
-  "## Review Strategy",
-  "## Documentation Strategy",
-  "## Risks, Blockers, and Required Decisions",
-}
-
-case("plan_spec_is_shared_source_with_all_headings", function()
-  local spec = require("makima.plan_spec")
-  assert(type(spec) == "string" and #spec > 0, "makima.plan_spec must be a non-empty string")
-  for _, heading in ipairs(SPEC_HEADINGS) do
-    eq(spec:find(heading, 1, true) ~= nil, true, "plan spec missing heading: " .. heading)
-  end
-end)
-
 local long_lines = require("makima.long_lines")
 local LL_MAX = 10
 local LONG = string.rep("L", 20)
@@ -1416,144 +1371,136 @@ local function marker_err(line_nr)
   return string.format(long_lines.TRUNCATED_MARKER_ADDED.read, line_nr)
 end
 
-case("check_write_keeps_unchanged_long_line", function()
-  eq(long_lines.check_write("a\n" .. LONG .. "\nb", "x\n" .. LONG .. "\ny", LL_MAX), nil)
-end)
+local MARKED = "abc" .. "[line truncated, +42 bytes]"
+local LEGACY_MARKED = "abc[line truncated]"
+local PREVIEW_MARKED = "abc[line cut: first 3 of 900 bytes]"
+local UNICODE_SPACES = " \t" .. utf8.char(0xA0, 0x2003, 0x202F) .. "\t "
+local MARKED_SPACED = MARKED .. UNICODE_SPACES
+local LEGACY_SPACED = LEGACY_MARKED .. UNICODE_SPACES
+local PREVIEW_SPACED = PREVIEW_MARKED .. UNICODE_SPACES
 
-case("check_write_allows_moved_long_line", function()
-  eq(long_lines.check_write(LONG .. "\na\n", "a\n" .. LONG .. "\n", LL_MAX), nil)
-end)
+local function preview_err(line_nr)
+  return string.format(long_lines.TRUNCATED_MARKER_ADDED.preview, line_nr)
+end
 
-case("check_write_rejects_altered_long_line", function()
-  eq(long_lines.check_write("a\n" .. LONG, "a\n" .. LONG:sub(1, 15), LL_MAX), long_line_err(2, 20))
-end)
+local CHECK_WRITE_CASES = {
+  { name = "keeps_unchanged_long_line", before = "a\n" .. LONG .. "\nb", after = "x\n" .. LONG .. "\ny" },
+  { name = "allows_moved_long_line", before = LONG .. "\na\n", after = "a\n" .. LONG .. "\n" },
+  {
+    name = "rejects_altered_long_line",
+    before = "a\n" .. LONG,
+    after = "a\n" .. LONG:sub(1, 15),
+    want = long_line_err(2, 20),
+  },
+  {
+    name = "duplicate_long_line_collapse_rejected",
+    before = LONG .. "\n" .. LONG,
+    after = LONG,
+    want = long_line_err(2, 20),
+  },
+  {
+    name = "stripped_prefix_of_duplicate_rejected",
+    before = LONG .. "\n" .. LONG,
+    after = LONG .. "\n" .. LONG:sub(1, 12),
+    want = long_line_err(2, 20),
+  },
+  { name = "ignores_short_lines", before = "short\nlines", after = "" },
+  { name = "crlf_matches_lf", before = LONG .. "\r\nb\r\n", after = LONG .. "\nb\n" },
+  { name = "multibyte_counts_bytes", before = string.rep("é", 6), after = "", want = long_line_err(1, 12) },
+  { name = "other_long_line_unaffected", before = LONG .. "\n" .. OTHER_LONG, after = OTHER_LONG .. "\n" .. LONG },
+}
 
-case("check_write_duplicate_long_line_collapse_rejected", function()
-  eq(long_lines.check_write(LONG .. "\n" .. LONG, LONG, LL_MAX), long_line_err(2, 20))
-end)
+for _, c in ipairs(CHECK_WRITE_CASES) do
+  case("check_write_" .. c.name, function()
+    eq(long_lines.check_write(c.before, c.after, LL_MAX), c.want)
+  end)
+end
 
-case("check_write_stripped_prefix_of_duplicate_rejected", function()
-  eq(long_lines.check_write(LONG .. "\n" .. LONG, LONG .. "\n" .. LONG:sub(1, 12), LL_MAX), long_line_err(2, 20))
-end)
+local CHECK_REPLACE_LINES_CASES = {
+  { name = "allows_deletion", content = "a\n" .. LONG .. "\nb", first = 2, last = 2, new = "" },
+  {
+    name = "rejects_dropped_long_line",
+    content = "a\n" .. LONG .. "\nb",
+    first = 1,
+    last = 3,
+    new = "a\nb",
+    want = long_line_err(2, 20),
+  },
+  { name = "keeps_long_line", content = "a\n" .. LONG .. "\nb", first = 1, last = 3, new = "A\n" .. LONG .. "\nB" },
+  { name = "only_checks_range", content = LONG .. "\na\nb", first = 2, last = 3, new = "x" },
+  {
+    name = "duplicate_collapse_rejected",
+    content = LONG .. "\n" .. LONG,
+    first = 1,
+    last = 2,
+    new = LONG,
+    want = long_line_err(2, 20),
+  },
+}
 
-case("check_write_ignores_short_lines", function()
-  eq(long_lines.check_write("short\nlines", "", LL_MAX), nil)
-end)
-
-case("check_write_crlf_matches_lf", function()
-  eq(long_lines.check_write(LONG .. "\r\nb\r\n", LONG .. "\nb\n", LL_MAX), nil)
-end)
-
-case("check_write_multibyte_counts_bytes", function()
-  local wide = string.rep("é", 6)
-  eq(long_lines.check_write(wide, "", LL_MAX), long_line_err(1, 12))
-end)
-
-case("check_replace_lines_allows_deletion", function()
-  eq(long_lines.check_replace_lines("a\n" .. LONG .. "\nb", 2, 2, "", LL_MAX), nil)
-end)
-
-case("check_replace_lines_rejects_dropped_long_line", function()
-  eq(long_lines.check_replace_lines("a\n" .. LONG .. "\nb", 1, 3, "a\nb", LL_MAX), long_line_err(2, 20))
-end)
-
-case("check_replace_lines_keeps_long_line", function()
-  eq(long_lines.check_replace_lines("a\n" .. LONG .. "\nb", 1, 3, "A\n" .. LONG .. "\nB", LL_MAX), nil)
-end)
-
-case("check_replace_lines_only_checks_range", function()
-  eq(long_lines.check_replace_lines(LONG .. "\na\nb", 2, 3, "x", LL_MAX), nil)
-end)
-
-case("check_replace_lines_duplicate_collapse_rejected", function()
-  eq(long_lines.check_replace_lines(LONG .. "\n" .. LONG, 1, 2, LONG, LL_MAX), long_line_err(2, 20))
-end)
+for _, c in ipairs(CHECK_REPLACE_LINES_CASES) do
+  case("check_replace_lines_" .. c.name, function()
+    eq(long_lines.check_replace_lines(c.content, c.first, c.last, c.new, LL_MAX), c.want)
+  end)
+end
 
 case("nil_line_limit_skips_long_line_checks", function()
   eq(long_lines.check_write("a\n" .. LONG, "a", nil), nil)
   eq(long_lines.check_replace_lines("a\n" .. LONG .. "\nb", 1, 3, "a\nb", nil), nil)
 end)
 
-local MARKED = "abc" .. "[line truncated, +42 bytes]"
-local LEGACY_MARKED = "abc[line truncated]"
+local CHECK_MARKERS_CASES = {
+  { name = "rejects_added_marker", before = "a", after = "a\n" .. MARKED, want = marker_err(2) },
+  { name = "rejects_added_legacy_marker", before = "", after = LEGACY_MARKED, want = marker_err(1) },
+  { name = "keeps_existing_marker_line", before = MARKED .. "\nold", after = MARKED .. "\nnew" },
+  { name = "duplicate_rejected", before = MARKED, after = MARKED .. "\n" .. MARKED, want = marker_err(2) },
+  {
+    name = "changed_marker_line_rejected",
+    before = MARKED,
+    after = "xyz[line truncated, +42 bytes]",
+    want = marker_err(1),
+  },
+  { name = "removing_marker_allowed", before = MARKED, after = "abc" },
+  { name = "rejects_preview_cut_marker", before = "", after = PREVIEW_MARKED, want = preview_err(1) },
+  { name = "rejects_marker_with_trailing_space", before = "", after = MARKED .. "  ", want = marker_err(1) },
+  { name = "rejects_trailing_nbsp", before = "", after = MARKED .. utf8.char(0xA0), want = marker_err(1) },
+  { name = "rejects_trailing_em_space", before = "", after = MARKED .. utf8.char(0x2003), want = marker_err(1) },
+  { name = "rejects_trailing_narrow_nbsp", before = "", after = MARKED .. utf8.char(0x202F), want = marker_err(1) },
+  { name = "rejects_mixed_unicode_trailing_whitespace", before = "", after = MARKED_SPACED, want = marker_err(1) },
+  { name = "keeps_unicode_suffixed_marker", before = MARKED_SPACED, after = MARKED_SPACED },
+  {
+    name = "keeps_unicode_suffixed_legacy_marker",
+    before = LEGACY_SPACED .. "\nold",
+    after = LEGACY_SPACED .. "\nnew",
+  },
+  {
+    name = "rejects_duplicate_unicode_suffixed_marker",
+    before = MARKED_SPACED,
+    after = MARKED_SPACED .. "\n" .. MARKED_SPACED,
+    want = marker_err(2),
+  },
+  { name = "rejects_unicode_suffixed_legacy_marker", before = "", after = LEGACY_SPACED, want = marker_err(1) },
+  { name = "rejects_unicode_suffixed_preview_marker", before = "", after = PREVIEW_SPACED, want = preview_err(1) },
+  {
+    name = "rejects_duplicate_unicode_suffixed_preview_marker",
+    before = PREVIEW_SPACED,
+    after = PREVIEW_SPACED .. "\n" .. PREVIEW_SPACED,
+    want = preview_err(2),
+  },
+  { name = "ignores_non_numeric_marker", before = "", after = "abc[line truncated, +oops bytes]" .. UNICODE_SPACES },
+  { name = "ignores_ordinary_brackets", before = "", after = "abc[ordinary brackets]" .. UNICODE_SPACES },
+  { name = "ignores_marker_mid_line", before = "", after = "x [line truncated] y" },
+}
 
-case("check_markers_rejects_added_marker", function()
-  eq(long_lines.check_markers("a", "a\n" .. MARKED), marker_err(2))
-end)
-
-case("check_markers_rejects_added_legacy_marker", function()
-  eq(long_lines.check_markers("", LEGACY_MARKED), marker_err(1))
-end)
-
-case("check_markers_keeps_existing_marker_line", function()
-  eq(long_lines.check_markers(MARKED .. "\nold", MARKED .. "\nnew"), nil)
-end)
-
-case("check_markers_duplicate_rejected", function()
-  eq(long_lines.check_markers(MARKED, MARKED .. "\n" .. MARKED), marker_err(2))
-end)
-
-case("check_markers_changed_marker_line_rejected", function()
-  eq(long_lines.check_markers(MARKED, "xyz[line truncated, +42 bytes]"), marker_err(1))
-end)
-
-case("check_markers_removing_marker_allowed", function()
-  eq(long_lines.check_markers(MARKED, "abc"), nil)
-end)
-
-case("check_markers_rejects_preview_cut_marker", function()
-  eq(
-    long_lines.check_markers("", "abc[line cut: first 3 of 900 bytes]"),
-    string.format(long_lines.TRUNCATED_MARKER_ADDED.preview, 1)
-  )
-end)
-
-case("check_markers_rejects_marker_with_trailing_space", function()
-  eq(long_lines.check_markers("", MARKED .. "  "), marker_err(1))
-end)
-
-case("check_markers_rejects_unicode_trailing_whitespace", function()
-  local suffixes = {
-    utf8.char(0xA0),
-    utf8.char(0x2003),
-    utf8.char(0x202F),
-    " \t" .. utf8.char(0xA0, 0x2003, 0x202F) .. "\t ",
-  }
-  for _, suffix in ipairs(suffixes) do
-    eq(long_lines.check_markers("", MARKED .. suffix), marker_err(1))
-  end
-end)
-
-case("check_markers_preserves_unicode_suffixed_literals_and_rejects_duplicates", function()
-  local suffix = " \t" .. utf8.char(0xA0, 0x2003, 0x202F) .. "\t "
-  local legacy = LEGACY_MARKED .. suffix
-  local preview = "abc[line cut: first 3 of 900 bytes]" .. suffix
-  local preview_err = string.format(long_lines.TRUNCATED_MARKER_ADDED.preview, 1)
-  eq(long_lines.check_markers(MARKED .. suffix, MARKED .. suffix), nil)
-  eq(long_lines.check_markers(legacy .. "\nold", legacy .. "\nnew"), nil)
-  eq(long_lines.check_markers(MARKED .. suffix, MARKED .. suffix .. "\n" .. MARKED .. suffix), marker_err(2))
-  eq(long_lines.check_markers("", legacy), marker_err(1))
-  eq(long_lines.check_markers("", preview), preview_err)
-  eq(
-    long_lines.check_markers(preview, preview .. "\n" .. preview),
-    string.format(long_lines.TRUNCATED_MARKER_ADDED.preview, 2)
-  )
-  eq(long_lines.check_markers("", "abc[line truncated, +oops bytes]" .. suffix), nil)
-  eq(long_lines.check_markers("", "abc[ordinary brackets]" .. suffix), nil)
-end)
-
-case("check_markers_ignores_marker_mid_line", function()
-  eq(long_lines.check_markers("", "x [line truncated] y"), nil)
-end)
+for _, c in ipairs(CHECK_MARKERS_CASES) do
+  case("check_markers_" .. c.name, function()
+    eq(long_lines.check_markers(c.before, c.after), c.want)
+  end)
+end
 
 case("check_markers_error_names_category", function()
   local err = long_lines.check_markers("", MARKED)
-  eq(err, marker_err(1))
-  assert(err:find("read or grep output", 1, true), err)
-end)
-
-case("check_write_other_long_line_unaffected", function()
-  eq(long_lines.check_write(LONG .. "\n" .. OTHER_LONG, OTHER_LONG .. "\n" .. LONG, LL_MAX), nil)
+  assert(err and err:find("read or grep output", 1, true), tostring(err))
 end)
 
 case("text_input_click_tracks_display_cells_wrapping_and_utf8_bytes", function()

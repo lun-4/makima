@@ -1,46 +1,49 @@
+use makima_providers::PreparedProvider;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use makima_config::SessionDefaults;
 use makima_domain::LockExt;
+use makima_domain::ModelId;
+use makima_domain::id::SessionRef;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
     CheckpointClaim, CheckpointPublication, CheckpointWriter, ClaimingWriter,
 };
-use makima_storage::id::SessionRef;
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
 use makima_storage::session_state::StateChange;
+use makima_storage::session_state::StoredOptions;
 use makima_storage::sessions::SESSIONS_DIR;
 use smol::Task;
 use tracing::warn;
 
-use crate::actor::{PreparedModel, PreparedTransactionSnapshot};
+use super::defaults;
+use crate::actor::PreparedTransactionSnapshot;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
     self, InteractiveControlSender, InteractiveHandle, InteractiveInputSender, InteractiveParams,
-    McpLifecycle, ProviderPreparation, RootBinding, SessionRunnerSettings,
+    McpLifecycle, ProviderPreparation, RootBinding, SESSION_SHUTDOWN_TIMEOUT,
+    SessionRunnerSettings,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournalSnapshot};
 use crate::mcp::McpHandle;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
-use crate::session_checkpoint::stored_agent_config;
-use crate::session_coordinator::{
+use crate::session::checkpoint::stored_agent_config;
+use crate::session::coordinator::{
     ConfigProjector, ModelPreparer, PreparedSessionCoordinator, SessionCheckpoint,
     SessionCoordinatorHandle, SessionCoordinatorParams, SessionOptionCatalog,
     builtin_option_definitions,
 };
-use crate::session_defaults;
-use crate::session_options::MODEL_OPTION_ID;
-use crate::session_recovery::{
+use crate::session::options::MODEL_OPTION_ID;
+use crate::session::recovery::{
     OpenModel, OpenSessionError, RecoveryCandidate, SessionSource, continuation_notice,
     open_session, resolve_legacy_mode,
 };
-use crate::session_writer::{SessionWriter, StoredSession, WriterStatus};
+use crate::session::writer::{SessionWriter, StoredSession, WriterStatus};
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{FileWriteLocks, ToolContext};
 use crate::{
@@ -69,37 +72,51 @@ pub enum Durability<'a> {
 
 pub type FrontendObserver = Box<dyn FnMut(&Envelope) + Send>;
 
+/// Every method a frontend does not override forwards to the services it
+/// [`extends`](FrontendServices::extends), or does nothing when it extends none.
 pub trait FrontendServices {
+    fn extends(&mut self) -> Option<&mut (dyn FrontendServices + Send)> {
+        None
+    }
+
     fn configure<'a>(
         &'a mut self,
-        _params: &'a mut InteractiveParams,
-        _continuing_root: bool,
+        params: &'a mut InteractiveParams,
+        continuing_root: bool,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        match self.extends() {
+            Some(base) => base.configure(params, continuing_root),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 
     fn root_binding(&mut self) -> Option<RootBinding> {
-        None
+        self.extends()?.root_binding()
     }
 
     fn bind_root<'a>(
         &'a mut self,
-        _session: &'a SessionHandle,
+        session: &'a SessionHandle,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        match self.extends() {
+            Some(base) => base.bind_root(session),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 
-    fn observe(&mut self, _session: &SessionHandle) -> FrontendObserver {
-        Box::new(|_| {})
+    fn observe(&mut self, session: &SessionHandle) -> FrontendObserver {
+        match self.extends() {
+            Some(base) => base.observe(session),
+            None => Box::new(|_| {}),
+        }
     }
 }
 
 pub struct OpenRequest<'a> {
     pub params: InteractiveParams,
     pub durability: Durability<'a>,
-    pub continue_turns: bool,
     pub options: SessionOptionCatalog,
-    pub model_options: Vec<Arc<str>>,
+    pub model_options: Vec<ModelId>,
     pub prepare: ProviderPreparation,
     pub services: &'a mut (dyn FrontendServices + Send),
 }
@@ -236,8 +253,13 @@ impl SessionHandle {
         Ok(())
     }
 
-    pub async fn close(&self, timeout: Duration) -> Result<(), OpenSessionError> {
-        self.manager.suspend(timeout).await;
+    /// The model preparer the session's commands switch models with.
+    pub fn model_preparer(&self) -> ModelPreparer {
+        headless::default_model_preparer(Arc::clone(&self.providers))
+    }
+
+    pub async fn close(&self) -> Result<(), OpenSessionError> {
+        self.manager.suspend(SESSION_SHUTDOWN_TIMEOUT).await;
         self.manager.journal().invalidate_state_access();
         let task = self.task.lock_unpoisoned().take();
         if let Some(task) = task {
@@ -276,7 +298,7 @@ pub struct PrepareOptions {
     pub expected_cwd: Option<String>,
     pub project_config: Option<ConfigProjector>,
     pub offload: Option<Arc<OffloadStore>>,
-    pub startup: Option<PreparedModel>,
+    pub startup: Option<PreparedProvider>,
     /// The frontend already opened this session in this process, so opening
     /// it again switches back to it rather than resuming it, and saves
     /// nothing as the defaults for new sessions.
@@ -295,6 +317,7 @@ pub struct SessionReuse {
 pub struct SessionPersistence(Arc<SessionWriter>);
 
 impl SessionPersistence {
+    #[cfg(debug_assertions)]
     pub fn from_writer(writer: Arc<SessionWriter>) -> Self {
         Self(writer)
     }
@@ -410,7 +433,7 @@ impl PreparedSession {
         }
         if let Some((storage, save_opening)) = preferences {
             let coordinator = session.coordinator.clone();
-            session_defaults::follow_root(
+            defaults::follow_root(
                 &storage,
                 &session.root.actor().map_err(compose)?,
                 move || coordinator.is_published(),
@@ -437,7 +460,6 @@ pub async fn prepare(
     let OpenRequest {
         mut params,
         durability,
-        continue_turns,
         options,
         model_options,
         prepare,
@@ -528,9 +550,9 @@ pub async fn prepare(
             .get(&Some(root))
             .is_some_and(|scope| scope.config.is_some());
         if permission_base.is_some() && !carries_config {
-            let defaults = session_defaults::resolve(
+            let defaults = defaults::resolve(
                 params.defaults,
-                &session_defaults::saved_prefs(storage),
+                &defaults::saved_prefs(storage),
                 &stored.meta,
                 stored.messages().is_empty(),
                 &params.model,
@@ -569,20 +591,23 @@ pub async fn prepare(
                 thinking: config.thinking,
             }
         } else {
-            session_defaults::resolve(
+            defaults::resolve(
                 params.defaults,
-                &session_defaults::saved_prefs(storage),
+                &defaults::saved_prefs(storage),
                 &stored.meta,
                 snapshot.messages.is_empty(),
                 &params.model,
             )
         };
-        persisted_options = config
-            .map(|config| &config.options)
-            .unwrap_or(&stored.meta.session_options)
-            .clone();
+        persisted_options = config.map_or_else(
+            || StoredOptions {
+                values: stored.meta.session_options.clone(),
+                pending_fast_model: None,
+            },
+            |config| config.options.clone(),
+        );
         if !require_matching_cwd && permission_base.is_none() {
-            persisted_options.remove(MODEL_OPTION_ID);
+            persisted_options.values.remove(MODEL_OPTION_ID);
         }
         if let Some(base) = permission_base {
             let mut snapshot = if let Some((config, rules)) = reset_config {
@@ -606,8 +631,7 @@ pub async fn prepare(
             manager.set_cwd(params.initial_wd.clone());
             permissions = Some(manager);
         }
-        let candidate =
-            RecoveryCandidate::prepare_with_continuation(stored.clone(), continue_turns)?;
+        let candidate = RecoveryCandidate::prepare(stored.clone())?;
         let state = candidate.session().latest_state()?;
         continuation_count = state
             .scopes
@@ -667,7 +691,7 @@ pub async fn prepare(
         .map_err(OpenSessionError::Compose)?;
     let model = params.model.clone();
     let model = match (&effective_config, startup) {
-        (Some(config), _) => PreparedModel {
+        (Some(config), _) => PreparedProvider {
             model: config.model.clone(),
             provider: Arc::clone(&config.provider),
         },
@@ -680,8 +704,7 @@ pub async fn prepare(
                 };
                 warnings.push(format!(
                     "failed to restore model {}: {error}; using {}",
-                    model.spec(),
-                    startup.model.spec()
+                    model.id, startup.model.id
                 ));
                 startup
             }
@@ -708,7 +731,7 @@ pub async fn prepare(
     } else {
         None
     };
-    let spec = params.model.spec();
+    let current_model = params.model.id.clone();
     let binding = services.root_binding();
     let interactive = headless::spawn_session_runner(
         params,
@@ -761,7 +784,7 @@ pub async fn prepare(
         session_id: session_id.id(),
         catalog: options,
         definitions: builtin_option_definitions(
-            spec,
+            &current_model,
             model_options,
             if checkpoint.is_some() {
                 permissions.is_yolo()

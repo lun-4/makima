@@ -1,6 +1,6 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
-use crate::components::modal::Modal;
+use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::streaming_content::StreamingContent;
 use crate::theme;
@@ -15,11 +15,11 @@ use crate::repaint::{Cadence, Dirty};
 
 const TITLE: &str = " /btw ";
 const H_PAD: u16 = 2;
-const WIDTH_PERCENT: u16 = 65;
-const MAX_HEIGHT_PERCENT: u16 = 80;
+const SIZE: ModalSize = ModalSize::PICKER;
 
 pub enum BtwEvent {
     TextDelta(String),
+    Discard,
     Done,
     Error(String),
 }
@@ -86,6 +86,7 @@ impl BtwModal {
             dirty = Dirty::YES;
             match event {
                 BtwEvent::TextDelta(text) => self.answer.push(&text),
+                BtwEvent::Discard => self.answer.clear(),
                 BtwEvent::Done => {
                     self.rx = None;
                     break;
@@ -139,9 +140,8 @@ impl BtwModal {
         }
 
         let theme = theme::current();
-        let border_chrome: u16 = 2;
-        let padded_width = (area.width as u32 * WIDTH_PERCENT as u32 / 100)
-            .saturating_sub((border_chrome + H_PAD * 2) as u32) as u16;
+        let padded_width = (area.width as u32 * SIZE.width_percent as u32 / 100)
+            .saturating_sub((CHROME_LINES + H_PAD * 2) as u32) as u16;
 
         let mut lines: Vec<Line> = Vec::new();
         lines.push(Line::from(Span::styled(
@@ -160,10 +160,13 @@ impl BtwModal {
         );
         let modal = Modal {
             title: TITLE,
-            width_percent: WIDTH_PERCENT,
-            max_height_percent: MAX_HEIGHT_PERCENT,
+            size: SIZE,
         };
-        let (popup, inner) = modal.render(frame, area, total.min(area.height.saturating_sub(2)));
+        let (popup, inner) = modal.render(
+            frame,
+            area,
+            total.min(area.height.saturating_sub(CHROME_LINES)),
+        );
         let padded = Rect {
             x: inner.x + H_PAD,
             width: inner.width.saturating_sub(H_PAD * 2),
@@ -261,6 +264,7 @@ mod tests {
         tx.send(BtwEvent::Done).unwrap();
         let _ = m.poll();
         assert!(!m.is_streaming());
+        assert!(tx.is_disconnected());
     }
 
     #[test]
@@ -272,6 +276,17 @@ mod tests {
         let _ = m.poll();
         assert!(m.answer_eq("oops"));
         assert!(!m.is_streaming());
+    }
+
+    #[test]
+    fn poll_discard_drops_the_rejected_attempt() {
+        let mut m = BtwModal::new(0);
+        let tx = open_modal(&mut m, "q");
+        tx.send(BtwEvent::TextDelta("let me check".into())).unwrap();
+        tx.send(BtwEvent::Discard).unwrap();
+        tx.send(BtwEvent::TextDelta("answer".into())).unwrap();
+        let _ = m.poll();
+        assert!(m.answer_eq("answer"));
     }
 
     #[test_case(KeyCode::Esc   ; "esc_closes")]

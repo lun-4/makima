@@ -8,6 +8,13 @@ use crate::retry::RetryKind;
 
 const CONNECT_FAILED_MESSAGE: &str =
     "could not connect, check the server is running and the base URL is correct";
+const RATE_LIMITED_MESSAGE: &str = "rate limited, try again in a moment";
+const OVERLOADED_MESSAGE: &str = "provider is overloaded, try again later";
+pub const AUTH_FAILED_MESSAGE: &str =
+    "authentication failed, run `makima auth login` or check your API key";
+const STREAM_TIMEOUT_MESSAGE: &str = "stream timed out, retrying";
+const RATE_LIMITED_RETRY: &str = "Rate limited";
+const OVERLOADED_RETRY: &str = "Provider is overloaded";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -40,8 +47,12 @@ pub enum AgentError {
     Channel,
     #[error("cancelled")]
     Cancelled,
-    #[error("compaction returned no summary")]
-    EmptySummary,
+    /// The compaction a turn needed failed; the history was kept.
+    #[error("compaction failed: {message}")]
+    Compaction { message: String },
+    /// A pre-tool-call hook stopped the turn.
+    #[error("{reason}")]
+    Aborted { reason: String },
 }
 
 impl AgentError {
@@ -69,7 +80,8 @@ impl AgentError {
             | Self::Json(_)
             | Self::Channel
             | Self::Cancelled
-            | Self::EmptySummary => None,
+            | Self::Compaction { .. }
+            | Self::Aborted { .. } => None,
         }
     }
 
@@ -92,12 +104,10 @@ impl AgentError {
     pub fn user_message(&self) -> String {
         match self {
             Self::Config { message } => message.clone(),
-            Self::Api { status: 429, .. } => "rate limited, try again in a moment".into(),
-            Self::Api { status: 529, .. } => "provider is overloaded, try again later".into(),
+            Self::Api { status: 429, .. } => RATE_LIMITED_MESSAGE.into(),
+            Self::Api { status: 529, .. } => OVERLOADED_MESSAGE.into(),
             Self::Api { status, .. } if *status >= 500 => format!("server error ({status})"),
-            Self::Api { status: 401, .. } => {
-                "authentication failed, run `makima auth login` or check your API key".into()
-            }
+            Self::Api { status: 401, .. } => AUTH_FAILED_MESSAGE.into(),
             Self::Api {
                 status, message, ..
             } => format!("API error ({status}): {message}"),
@@ -108,14 +118,17 @@ impl AgentError {
             Self::Transport {
                 retry: Some(RetryKind::Timeout),
                 ..
-            } => "stream timed out, retrying".into(),
+            } => STREAM_TIMEOUT_MESSAGE.into(),
             Self::Transport { message, .. } => format!("I/O error: {message}"),
             Self::Tool { tool, message } => format!("{tool}: {message}"),
             Self::Io(e) => format!("I/O error: {e}"),
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
-            Self::EmptySummary => "compaction returned no summary, history kept as is".into(),
+            Self::Compaction { message } => {
+                format!("compaction failed, history kept as is: {message}")
+            }
+            Self::Aborted { reason } => reason.clone(),
         }
     }
 
@@ -130,8 +143,8 @@ impl AgentError {
 
     pub fn retry_message(&self) -> String {
         match self {
-            Self::Api { status: 429, .. } => "Rate limited".into(),
-            Self::Api { status: 529, .. } => "Provider is overloaded".into(),
+            Self::Api { status: 429, .. } => RATE_LIMITED_RETRY.into(),
+            Self::Api { status: 529, .. } => OVERLOADED_RETRY.into(),
             Self::Api { status, .. } if *status >= 500 => format!("Server error ({status})"),
             Self::Transport {
                 retry: Some(RetryKind::Timeout),
@@ -146,16 +159,6 @@ impl AgentError {
 impl<T> From<flume::SendError<T>> for AgentError {
     fn from(_: flume::SendError<T>) -> Self {
         Self::Channel
-    }
-}
-
-impl From<makima_storage::StorageError> for AgentError {
-    fn from(e: makima_storage::StorageError) -> Self {
-        match e {
-            makima_storage::StorageError::Io(io) => Self::Io(io),
-            makima_storage::StorageError::Json(j) => Self::Json(j),
-            other => Self::api(0, other.to_string()),
-        }
     }
 }
 
@@ -209,7 +212,7 @@ mod tests {
     }
 
     #[test_case(Some(RetryKind::Connect), CONNECT_FAILED_MESSAGE      ; "connect_names_the_server")]
-    #[test_case(Some(RetryKind::Timeout), "stream timed out, retrying" ; "timeout")]
+    #[test_case(Some(RetryKind::Timeout), STREAM_TIMEOUT_MESSAGE ; "timeout")]
     fn transport_user_message(retry: Option<RetryKind>, expected: &str) {
         assert_eq!(transport(retry).user_message(), expected);
     }
@@ -220,18 +223,18 @@ mod tests {
         assert_eq!(api(status).is_auth_error(), expected);
     }
 
-    #[test_case(429, "Rate limited"        ; "rate_limited")]
-    #[test_case(529, "Provider is overloaded" ; "overloaded")]
+    #[test_case(429, RATE_LIMITED_RETRY ; "rate_limited")]
+    #[test_case(529, OVERLOADED_RETRY   ; "overloaded")]
     #[test_case(500, "Server error (500)"  ; "server_error")]
     fn retry_message_api(status: u16, expected: &str) {
         assert_eq!(api(status).retry_message(), expected);
     }
 
-    #[test_case(429, "rate limited, try again in a moment"                              ; "user_msg_429")]
-    #[test_case(529, "provider is overloaded, try again later"                           ; "user_msg_529")]
-    #[test_case(500, "server error (500)"                                                 ; "user_msg_500")]
-    #[test_case(401, "authentication failed, run `makima auth login` or check your API key" ; "user_msg_401")]
-    #[test_case(400, "API error (400): bad input"                                         ; "user_msg_400")]
+    #[test_case(429, RATE_LIMITED_MESSAGE         ; "user_msg_429")]
+    #[test_case(529, OVERLOADED_MESSAGE           ; "user_msg_529")]
+    #[test_case(500, "server error (500)"         ; "user_msg_500")]
+    #[test_case(401, AUTH_FAILED_MESSAGE          ; "user_msg_401")]
+    #[test_case(400, "API error (400): bad input" ; "user_msg_400")]
     fn user_message_api(status: u16, expected: &str) {
         let err = AgentError::api(status, "bad input");
         assert_eq!(err.user_message(), expected);

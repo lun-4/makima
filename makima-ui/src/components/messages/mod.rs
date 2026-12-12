@@ -1,3 +1,4 @@
+pub(crate) mod labels;
 mod render;
 mod segment;
 mod selection;
@@ -7,15 +8,16 @@ mod tests;
 use self::render::RenderCursor;
 use self::segment::{Segment, SegmentCache};
 
+use self::labels::MessageLabels;
 use super::tool_display::{
-    RenderCtx, RoleNames, RoleStyle, ToolLines, append_annotation, append_background_hint,
-    append_right_info, assistant_style, build_instructions_lines, build_tool_lines, done_style,
-    error_style, format_timestamp_now, instructions_search_text, post_style, search_text_for,
+    RenderCtx, RoleStyle, ToolLines, append_annotation, append_background_hint, append_right_info,
+    assistant_style, build_instructions_lines, build_tool_lines, done_style, error_style,
+    format_timestamp_now, instructions_search_text, post_style, search_text_for,
     thinking_indicator, thinking_style, truncate_to_header, user_style,
 };
 use super::{
-    DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus, apply_scroll_delta,
-    code_view::SectionFlags,
+    AGENT_LINK, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, LabelOrigin, ToolRole, ToolStatus,
+    apply_scroll_delta, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
@@ -25,12 +27,15 @@ use crate::selection::Selection;
 use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme::{self, ThemesProvider};
-use crate::update;
+use crate::update::LatestVersion;
 use makima_config::{ClockFormat, DEFAULT_THINKING_LINES, ToolOutputLines, UiConfig};
+use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 
 use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
@@ -39,7 +44,7 @@ use makima_agent::{
     AgentId, AgentRef, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use makima_lua::{EventHandle, WARM_TOOL_CAP, WinView};
+use makima_lua::{EventHandle, MessageLabel, WARM_TOOL_CAP, WinView};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -52,12 +57,21 @@ use tracing::warn;
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 /// How far outside the drawn range an image keeps its encoded protocol.
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
+/// Names the row of a running compaction: the agent runs it, not a call
+/// Ctrl+B could move to the background.
+pub(crate) const COMPACTION_TOOL: &str = "compact";
 
 #[derive(Clone, Copy)]
 pub struct PromptProgress {
     pub processed: u32,
     pub total: u32,
     pub cache: u32,
+}
+
+/// Which half of a tool row a snapshot replaces; a header carries its link.
+enum SnapshotPart {
+    Body,
+    Header(Option<AgentId>),
 }
 
 struct PendingSplashFrame {
@@ -99,7 +113,6 @@ pub struct MessagesPanel {
     /// warm cache.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
-    role_names: RoleNames,
     lua_event_handle: EventHandle,
     restore_event_tx: Option<EventSender>,
     restore_target: Option<AgentRef>,
@@ -108,6 +121,7 @@ pub struct MessagesPanel {
     thinking_collapsed: bool,
     streaming_thinking_height: u16,
     clock_format: ClockFormat,
+    latest_version: LatestVersion,
     /// Last-seen reported latest version; drives the Lua-side version store and
     /// a one-shot repull when a newer version arrives.
     last_seen_latest: Option<&'static str>,
@@ -131,6 +145,9 @@ pub struct MessagesPanel {
     /// only bumps when colors actually land.
     rebake_requested: HashMap<String, u64>,
     prompt_progress: Option<PromptProgress>,
+    /// The (agent, labels version, message count) the labels were last
+    /// applied for.
+    label_sync: Option<(AgentId, u64, usize)>,
 }
 
 impl MessagesPanel {
@@ -139,9 +156,8 @@ impl MessagesPanel {
         lua_event_handle: EventHandle,
         provider: Arc<dyn ThemesProvider>,
     ) -> Self {
-        let role_names = RoleNames::default();
-        let thinking = thinking_style(&role_names);
-        let assistant = assistant_style(&role_names);
+        let thinking = thinking_style();
+        let assistant = assistant_style();
         let ms = ui_config.typewriter_ms_per_char;
         let theme_generation = provider.generation();
         Self {
@@ -181,7 +197,6 @@ impl MessagesPanel {
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
-            role_names,
             lua_event_handle,
             restore_event_tx: None,
             restore_target: None,
@@ -190,6 +205,7 @@ impl MessagesPanel {
             thinking_collapsed: ui_config.thinking_lines != -1,
             streaming_thinking_height: 0,
             clock_format: ui_config.clock_format,
+            latest_version: LatestVersion::default(),
             last_seen_latest: None,
             force_pull_once: false,
             version_seeded: false,
@@ -200,6 +216,7 @@ impl MessagesPanel {
             last_splash_area: Rect::default(),
             rebake_requested: HashMap::new(),
             prompt_progress: None,
+            label_sync: None,
         }
     }
 
@@ -230,6 +247,69 @@ impl MessagesPanel {
         }
     }
 
+    /// Puts {agent}'s labels on its assistant and thinking messages and on
+    /// the streaming reply, asking {labels} for any it has not cached.
+    pub(crate) fn sync_labels(&mut self, agent: AgentId, labels: &mut MessageLabels) -> Dirty {
+        let state = (agent, labels.version(), self.messages.len());
+        if self.label_sync == Some(state) {
+            return Dirty::NO;
+        }
+        self.label_sync = Some(state);
+        let live = labels.generations().live(agent);
+        let mut dirty = Dirty::from(
+            self.streaming_thinking
+                .set_prefix(labels.prefix(MessageLabel::Thinking, agent, live))
+                | self.streaming_text.set_prefix(labels.prefix(
+                    MessageLabel::Assistant,
+                    agent,
+                    live,
+                )),
+        );
+        let mut changed = Vec::new();
+        for (index, msg) in self.messages.iter_mut().enumerate() {
+            let label = match msg.role {
+                DisplayRole::Assistant if msg.plan_path.is_none() => MessageLabel::Assistant,
+                DisplayRole::Thinking => MessageLabel::Thinking,
+                _ => continue,
+            };
+            let generation = match msg.label_origin {
+                LabelOrigin::Message(id) => labels.generations().generation(agent, id),
+                LabelOrigin::Generation(generation) => generation,
+                LabelOrigin::Unset => {
+                    msg.label_origin = LabelOrigin::Generation(live);
+                    live
+                }
+            };
+            let prefix = labels.prefix(label, agent, generation);
+            let shown = msg
+                .label
+                .replace(Arc::clone(&prefix))
+                .unwrap_or_else(|| labels::default_prefix(label));
+            if shown != prefix {
+                changed.push(index);
+            }
+        }
+        for index in changed {
+            self.refresh_message_segment(index);
+            dirty = Dirty::YES;
+        }
+        dirty
+    }
+
+    fn refresh_message_segment(&mut self, msg_idx: usize) {
+        if matches!(self.messages[msg_idx].role, DisplayRole::Thinking) {
+            return self.rebuild_thinking_segment(msg_idx, self.viewport_width);
+        }
+        if let Some(seg_idx) = self
+            .cache
+            .segments()
+            .iter()
+            .position(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none())
+        {
+            self.reflow_text_segment(seg_idx, self.viewport_width);
+        }
+    }
+
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
         for msg in &mut msgs {
             if matches!(msg.role, DisplayRole::Thinking) {
@@ -246,6 +326,7 @@ impl MessagesPanel {
         self.rebake_requested.clear();
         self.highlight_segment = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
+        self.label_sync = None;
     }
 
     pub fn show_all_thinking(&mut self) {
@@ -422,7 +503,7 @@ impl MessagesPanel {
         snapshot: BufferSnapshot,
         theme_gen: Option<u64>,
     ) {
-        self.store_snapshot(tool_id, snapshot, false, theme_gen);
+        self.store_snapshot(tool_id, snapshot, SnapshotPart::Body, theme_gen);
     }
 
     pub fn tool_header_snapshot(
@@ -430,8 +511,9 @@ impl MessagesPanel {
         tool_id: &str,
         snapshot: BufferSnapshot,
         theme_gen: Option<u64>,
+        link: Option<AgentId>,
     ) {
-        self.store_snapshot(tool_id, snapshot, true, theme_gen);
+        self.store_snapshot(tool_id, snapshot, SnapshotPart::Header(link), theme_gen);
     }
 
     /// A subagent stamps its own cumulative usage on the task header, and that
@@ -493,10 +575,6 @@ impl MessagesPanel {
         self.streaming_text.clear();
         self.thinking_collapsed = self.default_thinking_collapsed;
         self.cancel_in_progress();
-    }
-
-    pub fn fail_in_progress_with_message(&mut self, message: String) {
-        self.fail_in_progress_except(message, &HashSet::new());
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
@@ -647,24 +725,6 @@ impl MessagesPanel {
         self.prompt_progress = None;
     }
 
-    #[allow(dead_code)] // Lua will drive this once the role-prefix API lands.
-    pub fn set_role_names(&mut self, names: RoleNames) {
-        self.role_names = names;
-        let thinking = thinking_style(&self.role_names);
-        let assistant = assistant_style(&self.role_names);
-        self.streaming_thinking.set_style(
-            thinking.prefix,
-            thinking.text_style,
-            thinking.prefix_style,
-        );
-        self.streaming_text.set_style(
-            assistant.prefix,
-            assistant.text_style,
-            assistant.prefix_style,
-        );
-        self.cache.clear();
-    }
-
     pub fn flush(&mut self) {
         self.flush_thinking();
         self.prompt_progress = None;
@@ -707,7 +767,7 @@ impl MessagesPanel {
             && !msg.result_expanded
         {
             msg.result_expanded = true;
-            let lines = build_message_lines(msg, width, &self.role_names);
+            let lines = build_message_lines(msg, width);
             if let Some(seg) = self.cache.get_mut(segment_index) {
                 seg.set_lines(lines);
             }
@@ -762,8 +822,25 @@ impl MessagesPanel {
         (line + 1 == segment.lines().len()).then_some(agent)
     }
 
-    pub fn post_agent_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        self.message_at_row(row, area)?.post_agent
+    /// A post links from any row; a tool links only from its header row, so
+    /// body clicks still expand and collapse it.
+    pub fn agent_link_at(&self, row: u16, area: Rect) -> Option<AgentId> {
+        if row < area.y || row >= area.bottom() {
+            return None;
+        }
+        let doc_row = u32::from(row - area.y) + u32::from(self.scroll_top);
+        let (_, segment, start) = self.cache.segment_at_row(doc_row, self.viewport_width)?;
+        let Some(tool_id) = segment.tool_id.as_deref() else {
+            return self.messages.get(segment.msg_index?)?.agent_link;
+        };
+        let rel = u16::try_from(doc_row - start).ok()?;
+        if segment.source_line_at(rel, self.viewport_width) != Some(0) {
+            return None;
+        }
+        self.messages
+            .iter()
+            .rfind(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))?
+            .agent_link
     }
 
     pub fn handle_click(&mut self, row: u16, area: Rect) -> bool {
@@ -791,7 +868,7 @@ impl MessagesPanel {
                 let old_height = seg.height(width);
                 let expanding = !msg.result_expanded;
                 msg.result_expanded = expanding;
-                let lines = build_message_lines(msg, width, &self.role_names);
+                let lines = build_message_lines(msg, width);
                 let anchor = self.cache.anchor_at(u32::from(self.scroll_top), width);
                 let Some(seg) = self.cache.get_mut(seg_idx) else {
                     return false;
@@ -962,12 +1039,12 @@ impl MessagesPanel {
     /// Poll and request Lua `splash.render` frames without waiting for the host.
     /// A dead renderer returns `None` once and is suppressed until `SplashShown`.
     fn pull_splash_frame(&mut self) -> Dirty {
-        let latest = update::latest_version();
+        let latest = self.latest_version.get();
         let version_changed = !self.version_seeded || latest != self.last_seen_latest;
         if version_changed {
             self.version_seeded = true;
             self.last_seen_latest = latest;
-            self.lua_event_handle.set_version(update::CURRENT, latest);
+            self.lua_event_handle.set_version(version::CURRENT, latest);
             self.force_pull_once = true;
         }
 
@@ -1023,7 +1100,7 @@ impl MessagesPanel {
         self.pending_splash_event.take()
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
         self.idle_splash.frame()
     }
@@ -1033,19 +1110,37 @@ impl MessagesPanel {
         self.idle_splash.set_frame(frame);
     }
 
-    #[doc(hidden)]
-    pub fn splash_pull_suppressed(&self) -> bool {
-        self.splash_pull_suppressed
-    }
-
-    #[doc(hidden)]
-    pub fn splash_shown_flag(&self) -> bool {
-        self.splash_shown
-    }
-
     #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.idle_splash.advance_past_fade();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_splash(&mut self, by: Duration) {
+        self.idle_splash.advance(by);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latest_version(&mut self, latest_version: LatestVersion) {
+        self.latest_version = latest_version;
+    }
+
+    /// Blocks until the outstanding `splash.render` request is answered, and
+    /// keeps the answer queued so the next [`Self::tick`] applies it.
+    #[cfg(test)]
+    pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
+        let Some(pending) = self.pending_splash_frame.as_mut() else {
+            return;
+        };
+        let frame = pending
+            .receiver
+            .recv_timeout(timeout)
+            .expect("splash host answered the pull");
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        reply_tx
+            .send(frame)
+            .expect("the receiver outlives the send");
+        pending.receiver = reply_rx;
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -1108,15 +1203,15 @@ impl MessagesPanel {
 
         if width_changed {
             self.cache.mark_all_width_stale();
-            let thinking = thinking_style(&self.role_names);
-            let assistant = assistant_style(&self.role_names);
+            let thinking = thinking_style();
+            let assistant = assistant_style();
             self.streaming_thinking.set_style(
-                thinking.prefix,
+                Arc::clone(self.streaming_thinking.prefix()),
                 thinking.text_style,
                 thinking.prefix_style,
             );
             self.streaming_text.set_style(
-                assistant.prefix,
+                Arc::clone(self.streaming_text.prefix()),
                 assistant.text_style,
                 assistant.prefix_style,
             );
@@ -1291,6 +1386,7 @@ impl MessagesPanel {
         }
     }
 
+    #[cfg(test)]
     pub fn segment_heights(&self) -> Vec<u16> {
         let width = self.viewport_width;
         self.cache
@@ -1331,7 +1427,7 @@ impl MessagesPanel {
                     None => seg
                         .msg_index
                         .and_then(|i| self.messages.get(i))
-                        .map(|msg| message_search_text(msg, &self.role_names)),
+                        .map(message_search_text),
                 }
                 .unwrap_or_default()
             })
@@ -1371,7 +1467,12 @@ impl MessagesPanel {
             return false;
         };
         if let Some(lines) = buf.read_if_dirty() {
-            self.store_snapshot(id, BufferSnapshot::from_arc(lines), false, None);
+            self.store_snapshot(
+                id,
+                BufferSnapshot::from_arc(lines),
+                SnapshotPart::Body,
+                None,
+            );
         }
         self.watched_bufs.push_back((id.to_owned(), buf));
         if self.watched_bufs.len() > WARM_TOOL_CAP {
@@ -1464,7 +1565,7 @@ impl MessagesPanel {
         &mut self,
         tool_id: &str,
         snapshot: BufferSnapshot,
-        is_header: bool,
+        part: SnapshotPart,
         theme_gen: Option<u64>,
     ) {
         if theme_gen.is_some() {
@@ -1476,12 +1577,15 @@ impl MessagesPanel {
         let Some(applied_gen) = self.resolve_snapshot_gen(tool_id, theme_gen) else {
             return;
         };
+        let is_header = matches!(part, SnapshotPart::Header(_));
         if let Some(msg) = self.find_tool_msg_mut(tool_id) {
-            if is_header {
-                msg.text = snapshot.first_line_text();
-                msg.render_header = Some(snapshot);
-            } else {
-                msg.render_snapshot = Some(snapshot);
+            match part {
+                SnapshotPart::Header(link) => {
+                    msg.text = snapshot.first_line_text();
+                    msg.render_header = Some(snapshot);
+                    msg.agent_link = link;
+                }
+                SnapshotPart::Body => msg.render_snapshot = Some(snapshot),
             }
             msg.snapshot_theme_gen = applied_gen;
             self.rebuild_tool_segment(tool_id);
@@ -1523,7 +1627,12 @@ impl MessagesPanel {
             .collect();
         let dirty = Dirty::from(!updated.is_empty());
         for (tool_id, lines) in updated {
-            self.store_snapshot(&tool_id, BufferSnapshot::from_arc(lines), false, None);
+            self.store_snapshot(
+                &tool_id,
+                BufferSnapshot::from_arc(lines),
+                SnapshotPart::Body,
+                None,
+            );
         }
         dirty
     }
@@ -1539,6 +1648,7 @@ impl MessagesPanel {
         if let DisplayRole::Tool(tool) = &msg.role
             && status == ToolStatus::InProgress
             && !msg.text.is_empty()
+            && &*tool.name != COMPACTION_TOOL
             && !self.backgrounded_tools.contains(&tool.id)
         {
             append_background_hint(&mut tl.lines[0]);
@@ -1576,7 +1686,10 @@ impl MessagesPanel {
         width: u16,
         theme_gen: u64,
     ) -> Vec<Line<'static>> {
-        let mut lines = thinking_indicator(self.streaming_thinking.line_count(), &self.role_names);
+        let mut lines = thinking_indicator(
+            self.streaming_thinking.prefix(),
+            self.streaming_thinking.line_count(),
+        );
         let rows = self.thinking_tail_rows();
         if rows > 0 {
             if let Some(tail) = self.streaming_thinking.render_tail(rows, width, theme_gen) {
@@ -1591,11 +1704,16 @@ impl MessagesPanel {
         lines
     }
 
-    fn build_cached_thinking_indicator(&self, text: &str, width: u16) -> Vec<Line<'static>> {
-        let mut lines = thinking_indicator(logical_line_count(text), &self.role_names);
+    fn build_cached_thinking_indicator(
+        &self,
+        text: &str,
+        prefix: &str,
+        width: u16,
+    ) -> Vec<Line<'static>> {
+        let mut lines = thinking_indicator(prefix, logical_line_count(text));
         let rows = self.thinking_tail_rows();
         if rows > 0 {
-            let style = thinking_style(&self.role_names);
+            let style = thinking_style();
             if let Some(tail) =
                 super::thinking::render_tail(text, rows, width, style.text_style, None)
             {
@@ -1603,7 +1721,7 @@ impl MessagesPanel {
             } else {
                 return text_to_lines(
                     text,
-                    &style.prefix,
+                    prefix,
                     style.text_style,
                     style.prefix_style,
                     width,
@@ -1656,20 +1774,22 @@ impl MessagesPanel {
     }
 
     fn rebuild_thinking_segment(&mut self, msg_idx: usize, width: u16) {
-        let Some((text, collapsed)) = self
-            .messages
-            .get(msg_idx)
-            .map(|m| (m.text.clone(), m.thinking_collapsed))
-        else {
+        let Some((text, collapsed, prefix)) = self.messages.get(msg_idx).map(|m| {
+            (
+                m.text.clone(),
+                m.thinking_collapsed,
+                m.label.clone().unwrap_or_else(|| thinking_style().prefix),
+            )
+        }) else {
             return;
         };
         let lines = if collapsed {
-            self.build_cached_thinking_indicator(&text, width)
+            self.build_cached_thinking_indicator(&text, &prefix, width)
         } else {
-            let style = thinking_style(&self.role_names);
+            let style = thinking_style();
             text_to_lines(
                 &text,
-                style.prefix.as_ref(),
+                &prefix,
                 style.text_style,
                 style.prefix_style,
                 width,
@@ -1780,12 +1900,14 @@ impl MessagesPanel {
             } else {
                 if matches!(&msg.role, DisplayRole::Thinking) && msg.thinking_collapsed {
                     let text = msg.text.clone();
-                    let lines = self.build_cached_thinking_indicator(&text, self.viewport_width);
+                    let prefix = message_prefix(msg, &thinking_style()).to_owned();
+                    let lines =
+                        self.build_cached_thinking_indicator(&text, &prefix, self.viewport_width);
                     self.cache.push_spacer_if_needed();
                     self.cache.push(Segment::with_lines(lines, Some(i)));
                     continue;
                 }
-                let lines = build_message_lines(msg, self.viewport_width, &self.role_names);
+                let lines = build_message_lines(msg, self.viewport_width);
                 self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_lines(lines, Some(i));
                 seg.set_images(message_images(msg));
@@ -1923,7 +2045,7 @@ impl MessagesPanel {
         let Some(msg) = self.messages.get(msg_idx) else {
             return;
         };
-        let lines = build_message_lines(msg, width, &self.role_names);
+        let lines = build_message_lines(msg, width);
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
@@ -1931,11 +2053,11 @@ impl MessagesPanel {
     }
 }
 
-fn message_style(role: &DisplayRole, names: &RoleNames) -> RoleStyle {
+fn message_style(role: &DisplayRole) -> RoleStyle {
     match role {
-        DisplayRole::User => user_style(names),
-        DisplayRole::Assistant => assistant_style(names),
-        DisplayRole::Thinking => thinking_style(names),
+        DisplayRole::User => user_style(),
+        DisplayRole::Assistant => assistant_style(),
+        DisplayRole::Thinking => thinking_style(),
         DisplayRole::Error => error_style(),
         DisplayRole::Done => done_style(),
         DisplayRole::Post(level) => post_style(*level),
@@ -1943,20 +2065,21 @@ fn message_style(role: &DisplayRole, names: &RoleNames) -> RoleStyle {
     }
 }
 
-/// A plan message draws its own rule and path instead of the role prefix.
-fn message_prefix<'a>(msg: &DisplayMessage, style: &'a RoleStyle) -> &'a str {
+/// A plan message draws its own rule and path instead of the role prefix;
+/// a labelled one draws its label.
+fn message_prefix<'a>(msg: &'a DisplayMessage, style: &'a RoleStyle) -> &'a str {
     if msg.plan_path.is_some() {
         ""
     } else {
-        style.prefix.as_ref()
+        msg.label.as_deref().unwrap_or(&style.prefix)
     }
 }
 
 /// Carries the role prefix so a query can hit either the prose or the "you>"
 /// and "thinking>" markers the reader sees. Collapsed thinking needs no case of
 /// its own: its indicator is drawn from the same prefix.
-fn message_search_text(msg: &DisplayMessage, names: &RoleNames) -> String {
-    let style = message_style(&msg.role, names);
+fn message_search_text(msg: &DisplayMessage) -> String {
+    let style = message_style(&msg.role);
     format!("{}{}", message_prefix(msg, &style), msg.text)
 }
 
@@ -2026,8 +2149,8 @@ fn logical_line_count(text: &str) -> usize {
 /// given width. Shared by `rebuild_line_cache` (new messages) and
 /// `reflow_text_segment` (stale-on-resize messages) so both paths produce
 /// identical segments.
-fn build_message_lines(msg: &DisplayMessage, width: u16, names: &RoleNames) -> Vec<Line<'static>> {
-    let style = message_style(&msg.role, names);
+fn build_message_lines(msg: &DisplayMessage, width: u16) -> Vec<Line<'static>> {
+    let style = message_style(&msg.role);
     let prefix = message_prefix(msg, &style);
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
         ""
@@ -2048,9 +2171,9 @@ fn build_message_lines(msg: &DisplayMessage, width: u16, names: &RoleNames) -> V
     } else {
         plain_lines(text, prefix, style.text_style, style.prefix_style)
     };
-    if msg.post_agent.is_some() {
+    if msg.agent_link.is_some() {
         for line in &mut lines {
-            line.style = line.style.add_modifier(Modifier::UNDERLINED);
+            line.style = line.style.add_modifier(AGENT_LINK);
         }
     }
     if let Some(annotation) = &msg.annotation

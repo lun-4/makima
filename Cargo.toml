@@ -10,7 +10,7 @@ homepage = "https://makima.ln4.net"
 readme = "README.md"
 keywords = ["ai", "agent", "cli", "tui", "coding"]
 categories = ["command-line-utilities", "development-tools"]
-rust-version = "1.88"
+rust-version = "1.100"
 
 [[bin]]
 name = "makima"
@@ -26,6 +26,7 @@ makima-commands = { workspace = true }
 makima-providers = { workspace = true }
 makima-storage = { workspace = true }
 makima-lua = { workspace = true }
+makima-plugins = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
 crossterm = { workspace = true }
@@ -45,11 +46,6 @@ event-listener = { workspace = true }
 open = { workspace = true }
 
 [dev-dependencies]
-makima-agent = { workspace = true, features = ["test-util"] }
-makima-providers = { workspace = true, features = ["test-util"] }
-makima-storage = { workspace = true, features = ["test-util"] }
-makima-config = { workspace = true, features = ["test-util"] }
-makima-lua = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
@@ -67,6 +63,7 @@ members = [
   "makima-lua",
   "makima-markdown",
   "makima-match",
+  "makima-plugins",
   "makima-providers",
   "makima-storage",
   "makima-config-macro",
@@ -79,12 +76,12 @@ resolver = "3"
 # When changing the version, also update the "v<version>" cells on row 0 of
 # makima-ui/src/splash_golden.txt (right-aligned, ending at x=78), or
 # splash::tests::test_splash_lua_matches_rust_golden fails.
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-authors = ["Luna <luna@l4.pm", "Tony Solomonik <tony.solomonik@gmail.com>"]
+authors = ["Luna <luna@l4.pm>", "Tony Solomonik <tony.solomonik@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/lun-4/makima"
-rust-version = "1.88"
+rust-version = "1.100"
 
 [workspace.dependencies]
 makima-agent = { path = "makima-agent" }
@@ -102,6 +99,7 @@ makima-lua-macro = { path = "makima-lua-macro" }
 makima-highlight = { path = "makima-highlight" }
 makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
+makima-plugins = { path = "makima-plugins" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 bs58 = "0.5"
@@ -109,7 +107,6 @@ uuid = { version = "1", default-features = false, features = ["std", "v7"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.29", features = ["osc52"] }
 fs2 = "0.4"
-fs4 = "1"
 color-eyre = { version = "0.6", default-features = false, features = ["track-caller"] }
 termini = "1"
 thiserror = "2"
@@ -158,7 +155,7 @@ async-io = "2"
 event-listener = "5"
 futures-lite = "2"
 futures = "0.3"
-isahc = { version = "1.7", default-features = false, features = ["text-decoding", "static-curl", "static-ssl"] }
+isahc = { version = "2", default-features = false, features = ["rustls-tls", "text-decoding"] }
 libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 nucleo = "0.5"
@@ -203,11 +200,12 @@ tree-sitter-css = "0.25"
 tree-sitter-hcl = "1.1"
 tree-sitter-json = "0.24"
 tree-sitter-make = "1.1"
-monty = { git = "https://github.com/pydantic/monty.git", tag = "v0.0.21", package = "monty" }
-monty-types = { git = "https://github.com/pydantic/monty.git", tag = "v0.0.21", package = "monty-types" }
-get-size2 = "=0.10.1"
+monty = "1"
+monty-types = "1"
 notify = { version = "9.0.0-rc.2", default-features = false, features = ["flume", "macos_fsevent"] }
-serde_yaml = "0.9"
+serde-saphyr = { version = "2", default-features = false }
+serde-value = "0.7"
+serde_path_to_error = "0.1"
 shell-words = "1"
 agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_elicitation"] }
 
@@ -218,6 +216,7 @@ wait-timeout = "0.2"
 # The binaries we ship get the full treatment below.
 [profile.release]
 lto = "thin"
+strip = "symbols"
 
 # What the release workflow and `nix build` ship. Packagers building from source
 # should pass `--profile release-lto` to match the released binaries.
@@ -228,15 +227,19 @@ codegen-units = 1
 
 [profile.bench]
 debug = true
+strip = "none"
 
 # Dev rebuilds are linker bound, and debug info is most of what the linker
 # chews through. Our crates keep theirs so a debugger still works, the 600
-# dependencies do not need any.
+# dependencies do not need any. Optimizing the dependencies (C included: Luau,
+# tree-sitter) almost halves the test suite's CPU time; our crates stay at
+# opt-level 0, so incremental rebuilds cost the same.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 # `cc` reads DEBUG from here and passes -g when it is on, which covers the C
-# and C++ we build from source: OpenSSL, curl, Luau and 30 tree-sitter
+# and C++ we build from source: aws-lc, curl, Luau and 30 tree-sitter
 # grammars. Those static archives held the bulk of the bytes.
 [profile.dev.build-override]
 debug = false

@@ -1,9 +1,6 @@
 use std::time::Duration;
 
-use makima_config::{
-    DEFAULT_MAX_RETRIES, DEFAULT_MAX_TIMEOUT_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_MS,
-    ProviderConfig,
-};
+use makima_domain::RetryPolicy;
 use tracing::warn;
 
 /// Ceiling for a server sent `Retry-After`. Generous, because the whole point
@@ -77,42 +74,6 @@ impl Budget {
             Self::Transient | Self::HintedRateLimit => None,
             Self::RateLimit | Self::Connect => Some(policy.max_retries),
             Self::Timeout => Some(policy.max_timeout_retries),
-        }
-    }
-}
-
-/// How patient a run is with a provider that keeps failing. Read from user
-/// config, because a rate limited cloud endpoint and a local llama.cpp want
-/// very different numbers.
-#[derive(Debug, Clone, Copy)]
-pub struct RetryPolicy {
-    pub base_delay: Duration,
-    pub max_delay: Duration,
-    /// Budget for rate limits the server gave no `Retry-After` for, and,
-    /// counted separately, for connections that were never established. `0`
-    /// never retries either.
-    pub max_retries: u32,
-    pub max_timeout_retries: u32,
-}
-
-impl Default for RetryPolicy {
-    fn default() -> Self {
-        Self {
-            base_delay: Duration::from_millis(DEFAULT_RETRY_BASE_MS),
-            max_delay: Duration::from_millis(DEFAULT_RETRY_MAX_MS),
-            max_retries: DEFAULT_MAX_RETRIES,
-            max_timeout_retries: DEFAULT_MAX_TIMEOUT_RETRIES,
-        }
-    }
-}
-
-impl From<&ProviderConfig> for RetryPolicy {
-    fn from(config: &ProviderConfig) -> Self {
-        Self {
-            base_delay: Duration::from_millis(config.retry_base_ms),
-            max_delay: Duration::from_millis(config.retry_max_ms),
-            max_retries: config.max_retries,
-            max_timeout_retries: config.max_timeout_retries,
         }
     }
 }

@@ -1,7 +1,8 @@
 use arc_swap::ArcSwapOption;
+use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::session_coordinator::ConfigMutation;
+use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
     AgentActorHandle, AgentReactivator, AgentRef,
     agent::LoadedInstructions,
@@ -10,9 +11,9 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
-use makima_providers::Message;
+use makima_domain::id::SessionRef;
+use makima_providers::{Message, Model, ModelId};
 use makima_storage::checkpoint::CheckpointPublication;
-use makima_storage::id::SessionRef;
 use makima_storage::sessions::HistorySnapshot;
 use std::sync::{Arc, Mutex};
 
@@ -34,7 +35,7 @@ struct RootTarget {
 struct ChildTarget {
     target: TrustedTarget,
     history_key: String,
-    actor_identity: Arc<()>,
+    actor_identity: ActorIdentity,
 }
 
 #[derive(Default)]
@@ -47,7 +48,7 @@ struct Targets {
 
 pub struct AgentOrchestration {
     targets: Mutex<Targets>,
-    models: Arc<ArcSwapOption<Vec<String>>>,
+    models: Arc<ArcSwapOption<Vec<ModelId>>>,
     completion: Option<TurnCompletion>,
 }
 
@@ -56,7 +57,7 @@ fn same_agent(left: &AgentRef, right: &AgentRef) -> bool {
 }
 
 impl AgentOrchestration {
-    pub fn new(models: Arc<ArcSwapOption<Vec<String>>>) -> Self {
+    pub fn new(models: Arc<ArcSwapOption<Vec<ModelId>>>) -> Self {
         Self {
             targets: Mutex::new(Targets::default()),
             models,
@@ -64,7 +65,7 @@ impl AgentOrchestration {
         }
     }
 
-    pub fn bind_root(models: Arc<ArcSwapOption<Vec<String>>>, root: TrustedTarget) -> Self {
+    pub fn bind_root(models: Arc<ArcSwapOption<Vec<ModelId>>>, root: TrustedTarget) -> Self {
         let target = root.target.clone();
         let services = Self::new(models);
         services.register_root(root, None);
@@ -244,10 +245,9 @@ impl OrchestrationServices for AgentOrchestration {
         Ok(())
     }
 
-    fn unregister_child_target(&self, target: &AgentRef, identity: &Arc<()>) {
+    fn unregister_child_target(&self, target: &AgentRef, identity: &ActorIdentity) {
         self.targets.lock_unpoisoned().children.retain(|entry| {
-            !same_agent(&entry.target.target, target)
-                || !Arc::ptr_eq(&entry.actor_identity, identity)
+            !same_agent(&entry.target.target, target) || entry.actor_identity != *identity
         });
     }
 
@@ -385,7 +385,7 @@ impl OrchestrationServices for AgentOrchestration {
             .ok_or_else(|| NO_COMMAND_RUNNER.into())
     }
 
-    fn available_models(&self, target: &AgentRef) -> Result<Vec<String>, String> {
+    fn available_models(&self, target: &AgentRef) -> Result<Vec<Model>, String> {
         let template = self.template(target)?;
         let models = self
             .models
@@ -393,8 +393,8 @@ impl OrchestrationServices for AgentOrchestration {
             .ok_or("host model catalog is unavailable")?;
         Ok(models
             .iter()
-            .filter(|spec| template.model_policy.allows(spec))
-            .cloned()
+            .filter(|model| template.model_policy.allows(model))
+            .filter_map(|model| template.providers.model(model).ok())
             .collect())
     }
 }

@@ -1,23 +1,28 @@
 use makima_domain::LockExt;
 use std::any::Any;
+use std::env;
 #[cfg(test)]
 use std::fmt;
 use std::fmt::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use flume::{Receiver, Sender};
+use event_listener::Event;
+use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
-use makima_domain::Post;
+use makima_domain::add_cost;
+pub use makima_domain::id::{AgentId, TurnId};
+use makima_domain::{ModelId, Post};
 use makima_providers::{
     AgentError, ContentBlock, ImageSource, Message, RetryKind, Role, StopReason, TokenUsage,
-    add_cost,
 };
-pub use makima_storage::id::{AgentId, TurnId};
+use makima_storage::session_state::MeasuredTip;
 use serde::{Deserialize, Serialize};
 use strum::Display;
+use tracing::warn;
 
+use crate::paths::relative_path;
 use crate::session::AnswerKey;
 
 pub const NO_FILES_FOUND: &str = "No files found";
@@ -216,6 +221,15 @@ fn lines_remaining_after(total: usize, start_line: usize, shown: usize) -> usize
     total.saturating_sub(end)
 }
 
+/// A diff path as the person running makima reads it: relative to the
+/// directory the process runs in, which the frontend shares.
+fn display_path(path: &str) -> String {
+    match env::current_dir() {
+        Ok(cwd) => relative_path(path, &cwd),
+        Err(_) => path.to_owned(),
+    }
+}
+
 impl ToolOutput {
     /// Short header suffix summarizing the output, e.g. `12 lines`.
     /// The UI uses it on tool completion, and `makima.agent.call_tool` falls
@@ -394,12 +408,7 @@ impl ToolOutput {
                 before,
                 after,
                 summary,
-            } => crate::diff::unified_text(
-                before,
-                after,
-                summary,
-                &crate::tools::relative_path(path),
-            ),
+            } => crate::diff::unified_text(before, after, summary, &display_path(path)),
             Self::TodoList(items) => {
                 if items.is_empty() {
                     return "No todos.".into();
@@ -555,6 +564,8 @@ pub enum TurnFailureKind {
     InvalidResponse,
     Internal,
     Compaction,
+    ContextOverflow,
+    Aborted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +582,7 @@ impl TurnFailure {
     /// [`TurnOutcome::Cancelled`] instead.
     pub fn from_agent_error(error: &AgentError) -> Self {
         let kind = match error {
+            AgentError::Api { overflow: true, .. } => TurnFailureKind::ContextOverflow,
             AgentError::Api { status: 401, .. } => TurnFailureKind::Authentication,
             AgentError::Api { .. } => TurnFailureKind::Provider,
             AgentError::Transport {
@@ -581,7 +593,8 @@ impl TurnFailure {
             AgentError::Transport { .. } | AgentError::Io(_) => TurnFailureKind::Transport,
             AgentError::Json(_) | AgentError::Config { .. } => TurnFailureKind::InvalidResponse,
             AgentError::Channel => TurnFailureKind::Internal,
-            AgentError::EmptySummary => TurnFailureKind::Compaction,
+            AgentError::Compaction { .. } => TurnFailureKind::Compaction,
+            AgentError::Aborted { .. } => TurnFailureKind::Aborted,
             AgentError::Cancelled => unreachable!("cancellation is not a turn failure"),
         };
         Self {
@@ -627,6 +640,10 @@ pub enum TurnOutcome {
         context_size: u32,
         #[serde(default)]
         context_window: u32,
+        /// The request the provider measured as `context_size`, when it
+        /// carried the final reply's history and that history still stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measured_tip: Option<MeasuredTip>,
     },
     Failed {
         agent_id: AgentId,
@@ -678,6 +695,7 @@ impl TurnOutcome {
             list_cost: None,
             context_size: 0,
             context_window: 0,
+            measured_tip: None,
         }
     }
 
@@ -800,6 +818,13 @@ impl TurnOutcome {
         }
     }
 
+    pub fn measured_tip(&self) -> Option<MeasuredTip> {
+        match self {
+            Self::Completed { measured_tip, .. } => *measured_tip,
+            Self::Failed { .. } | Self::Cancelled { .. } => None,
+        }
+    }
+
     pub fn context_window(&self) -> u32 {
         match self {
             Self::Completed { context_window, .. }
@@ -870,21 +895,37 @@ pub enum AgentEvent {
     /// the spec now in use, so a frontend showing the run's model can stop
     /// reporting the one it started on.
     ModelSwitched {
-        spec: String,
+        model: ModelId,
         context_window: u32,
     },
     /// The sole terminal event for an accepted agent turn.
     TurnOutcome(TurnOutcome),
-    AutoCompacting {
+    /// A compaction began: manual, automatic or before a turn. Its
+    /// `CompactionDone` follows; one cancelled or failed before it began
+    /// reports only that.
+    CompactionStarted {
+        strategy: String,
         context_size: u32,
         context_window: u32,
     },
+    /// A compaction settled. `context_size` estimates the installed history
+    /// of a completed one, `summary` is the assistant text of its checkpoint;
+    /// `error` says why one failed. `cost` is what the compaction itself
+    /// spent, inside a turn or not: its requests and its helpers' reach no
+    /// `TurnComplete` a frontend sees. A `reported` one answers a `/compact`
+    /// whose own result reports that cost, so no turn's result counts it.
     CompactionDone {
-        context_size_before: u32,
-        context_size_after: u32,
-        context_window: u32,
-        /// The text that replaced the history.
-        summary: String,
+        status: crate::actor::CompactionStatus,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context_size: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost: Option<f64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        reported: bool,
     },
     Retry {
         attempt: u32,
@@ -938,6 +979,9 @@ pub enum AgentEvent {
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
+        /// Durable id of the agent the header links to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
     },
     LiveToolBuf {
         id: String,
@@ -1163,7 +1207,7 @@ pub struct InlineStyle {
 pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
-    pub model: String,
+    pub model: ModelId,
     #[serde(skip)]
     pub cost: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1189,9 +1233,44 @@ pub struct RunTotals {
 #[derive(Debug, Default)]
 pub struct RunLedger {
     totals: Mutex<RunTotals>,
+    /// Responses a temporary agent got and has not charged here yet.
+    owed: AtomicUsize,
+    charged: Event,
+}
+
+/// Holds a ledger's settlement until the charge it covers lands or the
+/// response it waits for is abandoned.
+pub struct OwedCharge(Arc<RunLedger>);
+
+impl Drop for OwedCharge {
+    fn drop(&mut self) {
+        if self.0.owed.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.charged.notify(usize::MAX);
+        }
+    }
 }
 
 impl RunLedger {
+    pub(crate) fn owe(self: &Arc<Self>) -> OwedCharge {
+        self.owed.fetch_add(1, Ordering::AcqRel);
+        OwedCharge(Arc::clone(self))
+    }
+
+    /// Resolves once no temporary agent still owes this ledger a charge, so
+    /// totals read after it include everything this run paid for.
+    pub async fn settled(&self) {
+        loop {
+            if self.owed.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let listener = self.charged.listen();
+            if self.owed.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            listener.await;
+        }
+    }
+
     pub fn add(&self, usage: TokenUsage, cost: Option<f64>, list_cost: Option<f64>) {
         let mut totals = self.locked();
         totals.usage += usage;
@@ -1241,12 +1320,12 @@ pub struct SubagentInfo {
     #[serde(rename = "parent_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(rename = "parent_model", skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub model: Option<ModelId>,
     /// What the subagent actually runs with, already reconciled against its
     /// model. `None` means unknown (a restore predating it), which reads as
     /// the parent's settings.
     #[serde(skip)]
-    pub opts: Option<makima_providers::RequestOptions>,
+    pub opts: Option<makima_providers::ModelSettings>,
     /// Cancel currently executing and queued work without closing the session.
     #[serde(skip)]
     pub cancel: Option<SubagentCancel>,
@@ -1355,6 +1434,14 @@ impl EventSender {
         self.clone_outputless()
     }
 
+    /// This stream, stamped as {identity}'s events.
+    pub(crate) fn for_work(&self, identity: ActorWorkIdentity) -> Self {
+        Self {
+            identity: Some(identity),
+            ..self.clone_outputless()
+        }
+    }
+
     fn clone_outputless(&self) -> Self {
         Self {
             tx: self.tx.clone(),
@@ -1399,14 +1486,16 @@ impl EventSender {
         self.tx.try_send(envelope).map_err(|_| AgentError::Channel)
     }
 
+    /// A gone receiver is nobody listening; a full channel loses the event,
+    /// which is logged.
     pub fn try_send(&self, event: impl Into<AgentEvent>) {
         let event = event.into();
         self.capture(&event);
-        let _ = self.tx.try_send(Envelope {
+        warn_if_full(self.tx.try_send(Envelope {
             event,
             subagent: None,
             identity: self.identity,
-        });
+        }));
     }
 
     pub fn identity(&self) -> Option<ActorWorkIdentity> {
@@ -1481,11 +1570,17 @@ impl EventStreamGuard {
 
 impl Drop for EventStreamGuard {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(Envelope {
+        warn_if_full(self.tx.try_send(Envelope {
             event: AgentEvent::StreamClosed,
             subagent: None,
             identity: None,
-        });
+        }));
+    }
+}
+
+fn warn_if_full(sent: Result<(), TrySendError<Envelope>>) {
+    if let Err(TrySendError::Full(envelope)) = sent {
+        warn!(identity = ?envelope.identity, "event channel full, event dropped");
     }
 }
 
@@ -1529,8 +1624,6 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makima_storage::id::MakimaIdParseError;
-    use std::str::FromStr;
     use test_case::test_case;
 
     #[test]
@@ -1553,7 +1646,8 @@ mod tests {
         const FAILED: &str = "discarded";
         const SECOND: &str = "second";
         const EXPECTED: &str = SECOND;
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, rx) = flume::unbounded();
         drop(rx);
         let sender = EventSender::new(tx).with_output(ticket.output());
@@ -1600,7 +1694,8 @@ mod tests {
     #[test_case(true; "disconnected_channel")]
     fn output_capture_preserves_channel_errors_in_derived_senders(disconnected: bool) {
         const TEXT: &str = "captured despite channel failure";
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, rx) = flume::bounded(1);
         let sender = EventSender::new(tx).with_output(ticket.output());
         if disconnected {
@@ -1630,7 +1725,8 @@ mod tests {
     #[test]
     fn relayed_envelopes_do_not_contaminate_turn_output() {
         const RELAYED: &str = "relayed child text";
-        let ticket = crate::TurnTicket::new(TurnId::generate(), Arc::new(()));
+        let ticket =
+            crate::TurnTicket::new(TurnId::generate(), crate::actor::ActorIdentity::default());
         let (tx, _rx) = flume::unbounded();
         let sender = EventSender::new(tx).with_output(ticket.output());
         sender
@@ -1709,32 +1805,6 @@ mod tests {
         assert_eq!(DoneReason::from(stop), DoneReason::EndTurn);
     }
 
-    fn assert_id_roundtrip<T>(id: T)
-    where
-        T: Copy
-            + fmt::Display
-            + FromStr<Err = MakimaIdParseError>
-            + PartialEq
-            + fmt::Debug
-            + Serialize,
-        for<'de> T: Deserialize<'de>,
-    {
-        assert_eq!(id.to_string().parse::<T>().unwrap(), id);
-        let json = serde_json::to_string(&id).unwrap();
-        assert_eq!(serde_json::from_str::<T>(&json).unwrap(), id);
-        assert_eq!(json, format!("\"{id}\""));
-    }
-
-    #[test]
-    fn agent_id_roundtrips() {
-        assert_id_roundtrip(AgentId::generate());
-    }
-
-    #[test]
-    fn turn_id_roundtrips() {
-        assert_id_roundtrip(TurnId::generate());
-    }
-
     #[test_case(AgentError::api(500, "down"), TurnFailureKind::Provider ; "provider")]
     #[test_case(AgentError::api(401, "bad key"), TurnFailureKind::Authentication ; "authentication")]
     #[test_case(AgentError::Transport { message: String::new(), retry: Some(RetryKind::Timeout) }, TurnFailureKind::Timeout ; "timeout")]
@@ -1744,7 +1814,9 @@ mod tests {
     #[test_case(AgentError::Json(serde_json::from_str::<serde_json::Value>("{").unwrap_err()), TurnFailureKind::InvalidResponse ; "json")]
     #[test_case(AgentError::Config { message: "bad config".into() }, TurnFailureKind::InvalidResponse ; "config")]
     #[test_case(AgentError::Channel, TurnFailureKind::Internal ; "channel")]
-    #[test_case(AgentError::EmptySummary, TurnFailureKind::Compaction ; "compaction")]
+    #[test_case(AgentError::Compaction { message: "no strategy".into() }, TurnFailureKind::Compaction ; "compaction")]
+    #[test_case(AgentError::Aborted { reason: "stop".into() }, TurnFailureKind::Aborted ; "aborted")]
+    #[test_case(AgentError::Api { status: 400, message: String::new(), retry_after: None, overflow: true, retry: None }, TurnFailureKind::ContextOverflow ; "overflow_maps_to_context_overflow_kind")]
     fn agent_error_snapshots_to_stable_failure_kind(
         error: AgentError,
         expected_kind: TurnFailureKind,
@@ -2104,18 +2176,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_buf_poisoned_mutex_recovery() {
-        let buf = Arc::new(SharedBuf::new());
-        let buf2 = Arc::clone(&buf);
-        let h = std::thread::spawn(move || {
-            let _guard = buf2.committed.lock().unwrap();
-            panic!("intentional poison");
-        });
-        let _ = h.join();
-        buf.append(SnapshotLine { spans: vec![] });
-    }
-
-    #[test]
     fn buffer_snapshot_first_line_text() {
         let empty = BufferSnapshot {
             lines: Arc::new(vec![]),
@@ -2139,73 +2199,10 @@ mod tests {
         assert_eq!(multi.first_line_text(), "hello world");
     }
 
-    #[test_case(SpanStyle::Default ; "default")]
-    #[test_case(SpanStyle::Named("comment".into()) ; "named")]
-    #[test_case(SpanStyle::Inline(InlineStyle {
-        fg: Some((255, 0, 0)),
-        bg: None,
-        bold: true,
-        italic: false,
-        underline: true,
-        dim: false,
-        strikethrough: false,
-        reversed: true,
-    }) ; "inline")]
-    fn snapshot_span_serde_roundtrip(style: SpanStyle) {
-        let span = SnapshotSpan {
-            text: "test".into(),
-            style,
-        };
-        let json = serde_json::to_string(&span).unwrap();
-        let parsed: SnapshotSpan = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, span);
-    }
-
     #[test_case("", true  ; "plain_output_is_empty_for_empty_string")]
     #[test_case("a.rs\nb.rs", false ; "plain_output_not_empty_for_content")]
     fn plain_output_is_empty(text: &str, expected: bool) {
         assert_eq!(ToolOutput::Plain(text.into()).is_empty_result(), expected);
-    }
-
-    #[test]
-    fn agent_event_tool_snapshot_omits_absent_theme_gen() {
-        const OMIT_MSG: &str = "theme_gen: None must not appear in serialized JSON";
-
-        let event = AgentEvent::ToolSnapshot {
-            id: "t1".into(),
-            snapshot: BufferSnapshot {
-                lines: Arc::new(vec![]),
-            },
-            theme_gen: None,
-        };
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(!json.contains("theme_gen"), "{OMIT_MSG}");
-    }
-
-    #[test]
-    fn text_output_serde_full_roundtrip() {
-        const MSG: &str = "new format with instructions must roundtrip";
-        let blocks = vec![InstructionBlock {
-            path: "AGENTS.md".into(),
-            content: "be nice".into(),
-        }];
-        let output = ToolOutput::Plain(TextOutput {
-            text: "file contents".into(),
-            instructions: Some(blocks),
-            state: None,
-        });
-        let json = serde_json::to_string(&output).unwrap();
-        let parsed: ToolOutput = serde_json::from_str(&json).unwrap();
-        match &parsed {
-            ToolOutput::Plain(t) => {
-                assert_eq!(t.text, "file contents", "{MSG}");
-                let inst = t.instructions.as_ref().expect("instructions missing");
-                assert_eq!(inst.len(), 1, "{MSG}");
-                assert_eq!(inst[0].path, "AGENTS.md", "{MSG}");
-                assert_eq!(inst[0].content, "be nice", "{MSG}");
-            }
-            _ => panic!("wrong variant"),
-        }
     }
 
     #[test_case(

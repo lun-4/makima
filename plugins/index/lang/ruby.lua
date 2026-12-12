@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local find_child = U.find_child
   local compact_ws = U.compact_ws
@@ -59,7 +60,7 @@ return function(U)
     local super_node = node:field("superclass")[1]
     local text = name
     if super_node then
-      local st = get_text(super_node, source):gsub("^<", ""):match("^%s*(.-)%s*$")
+      local st = trim((get_text(super_node, source):gsub("^<", "")))
       text = name .. " < " .. st
     end
     local body = node:field("body")[1]

@@ -1,8 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use makima_domain::{Effort, ThinkingConfig};
-
 fn source_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut directories = vec![root.to_owned()];
@@ -29,10 +27,6 @@ fn declares(source: &str, type_name: &str) -> bool {
                 }) == type_name
         })
     })
-}
-
-fn identity<T>(value: T) -> T {
-    value
 }
 
 #[test]
@@ -75,12 +69,4 @@ fn thinking_types_have_one_source_of_truth() {
             ),
         ]
     );
-}
-
-#[test]
-fn compatibility_imports_share_the_domain_types() {
-    let config: ThinkingConfig = identity(ThinkingConfig::Off);
-    let effort: Effort = identity(Effort::High);
-    assert_eq!(config, ThinkingConfig::Off);
-    assert_eq!(effort, Effort::High);
 }

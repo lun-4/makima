@@ -3,7 +3,7 @@ import { request as httpRequest } from "node:http"
 import { mkdtemp, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { after, before, mock, test } from "node:test"
+import { after, before, beforeEach, mock, test } from "node:test"
 import type { Server } from "node:http"
 import type { PlanUsage } from "../src/protocol.ts"
 import type { Records } from "../src/records.ts"
@@ -16,8 +16,8 @@ const USAGE_FAILED = "claude did not answer"
 let dir: string
 let server: Server
 let socket: string
-let usageCalls = 0
-let nextUsage: () => Promise<PlanUsage | undefined> = async () => PLAN
+let usageCalls: number
+let nextUsage: () => Promise<PlanUsage | undefined>
 const h = harness([[textTurn("hello")]])
 
 function fetchUsage(): Promise<PlanUsage | undefined> {
@@ -32,6 +32,11 @@ before(async () => {
     socket,
     handler(h.conversations, async () => LOGGED_IN, fetchUsage),
   )
+})
+
+beforeEach(() => {
+  usageCalls = 0
+  nextUsage = async () => PLAN
 })
 
 after(async () => {

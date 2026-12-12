@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local find_child = U.find_child
   local compact_ws = U.compact_ws
@@ -54,8 +55,8 @@ return function(U)
     if not bl then
       return ""
     end
-    local t = get_text(bl, source):match("^%s*(.-)%s*$")
-    t = t:gsub("^:", ""):match("^%s*(.-)%s*$")
+    local t = trim(get_text(bl, source))
+    t = trim((t:gsub("^:", "")))
     return " : " .. t
   end
 

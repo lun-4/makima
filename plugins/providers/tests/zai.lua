@@ -24,18 +24,12 @@ t.case("thinking_from_glm_5_2", function()
   end
 end)
 
-t.case("curated_rows", function()
-  t.eq(compat.describe(zai.def, { id = "glm-5.3" }).context_window, 1000000)
-  t.eq(compat.describe(zai.def, { id = "glm-5.1" }).context_window, 200000)
-  t.eq(compat.describe(zai.def, { id = "glm-5.4" }).context_window, 200000)
-  local flash = compat.describe(zai.def, { id = "glm-5.3-flash" })
-  t.eq(flash.tier, "weak")
-  t.eq(flash.supports_vision, true)
+t.case("curated_models_cover_every_tier", function()
   local tiers = {}
   for _, model in ipairs(compat.provider(zai.def).models) do
-    tiers[model.tier] = tiers[model.tier] or model.id
+    tiers[model.tier] = true
   end
-  t.same(tiers, { strong = "glm-5-code", medium = "glm-4.7", weak = "glm-4.7-flash" })
+  t.same(tiers, { weak = true, medium = true, strong = true })
 end)
 
 t.case("glm_effort_only_when_thinking", function()

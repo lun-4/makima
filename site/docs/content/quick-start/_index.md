@@ -61,7 +61,7 @@ Both install to `%LOCALAPPDATA%\makima` and add it to your user PATH. Override w
 cargo install --locked --git https://github.com/lun-4/makima.git makima
 ```
 
-Add `--tag v0.5.0` to build a release instead of the latest commit.
+Add `--tag v0.6.0` to build a release instead of the latest commit.
 
 ### With Nix
 

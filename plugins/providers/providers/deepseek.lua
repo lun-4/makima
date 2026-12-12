@@ -1,4 +1,5 @@
 local thinking = require("providers.thinking")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -44,7 +45,7 @@ function M.parse_balance(body)
   for _, info in ipairs(infos) do
     local symbol = CURRENCY_SYMBOLS[info.currency] or ""
     limits[#limits + 1] = {
-      kind = "Credits",
+      kind = usage.CREDITS,
       detail = string.format(
         "total: %s%s, topped-up: %s%s, granted: %s%s",
         symbol,

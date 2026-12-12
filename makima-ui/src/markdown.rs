@@ -286,9 +286,11 @@ mod tests {
     use super::*;
     use crate::theme::{InMemoryThemesProvider, ThemesProvider};
     use makima_markdown::render::CODE_BAR;
+    use ratatui::style::Color;
     use test_case::test_case;
 
     const TEST_WIDTH: u16 = 80;
+    const STYLED_THEME: &str = "dracula";
 
     fn text_to_lines(
         text: &str,
@@ -320,14 +322,29 @@ mod tests {
             .unwrap_or_else(|| panic!("span {needle:?} not found in {:?}", lines_text(lines)))
     }
 
-    #[test]
-    fn heading_uses_theme_heading_style() {
+    #[test_case("# hello", "hello", |t| t.heading.fg, Modifier::empty() ; "heading")]
+    #[test_case("**bold**", "bold", |t| t.bold.fg, Modifier::BOLD ; "bold")]
+    #[test_case("*italic*", "italic", |t| t.italic.fg, Modifier::ITALIC ; "italic")]
+    #[test_case("***bold italic***", "bold italic", |t| t.bold.fg, Modifier::BOLD | Modifier::ITALIC ; "bold_italic_keeps_bold_style")]
+    #[test_case("~~struck~~", "struck", |t| t.strikethrough.fg, Modifier::CROSSED_OUT ; "strikethrough")]
+    #[test_case("## ***hi***", "hi", |t| t.heading.fg, Modifier::BOLD | Modifier::ITALIC ; "heading_emphasis_keeps_heading_color")]
+    #[test_case("## foo `bar`", "bar", |t| t.inline_code.fg, Modifier::empty() ; "heading_inline_code_uses_code_color")]
+    #[test_case("**a `code` b**", "code", |t| t.inline_code.fg, Modifier::BOLD ; "inline_code_inside_bold_keeps_bold")]
+    fn inline_span_uses_theme_style(
+        input: &str,
+        needle: &str,
+        expected_fg: fn(&Theme) -> Option<Color>,
+        modifiers: Modifier,
+    ) {
         let _guard = theme::theme_test_guard();
+        InMemoryThemesProvider::bundled()
+            .install(STYLED_THEME)
+            .unwrap();
         let style = Style::default();
-        let lines = text_to_lines("# hello", "", style, style, TEST_WIDTH);
-        assert_eq!(lines.len(), 1);
-        let heading_fg = theme::current().heading.fg;
-        assert_eq!(lines[0].spans[0].style.fg, heading_fg);
+        let lines = text_to_lines(input, "", style, style, TEST_WIDTH);
+        let span = find_span(&lines, needle);
+        assert_eq!(span.style.fg, expected_fg(&theme::current()));
+        assert!(span.style.add_modifier.contains(modifiers));
     }
 
     #[test]
@@ -341,39 +358,6 @@ mod tests {
             .find(|s| s.content.as_ref() == CODE_BAR)
             .expect("code bar span");
         assert_eq!(bar.style, theme::current().code_gutter);
-    }
-
-    #[test]
-    fn bold_uses_theme_bold_fg_and_modifier() {
-        let _guard = theme::theme_test_guard();
-        let style = Style::default();
-        let lines = text_to_lines("**bold**", "", style, style, TEST_WIDTH);
-        let bold = find_span(&lines, "bold");
-        assert_eq!(bold.style.fg, theme::current().bold.fg);
-        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
-    fn heading_emphasis_preserves_heading_color() {
-        let _guard = theme::theme_test_guard();
-        let style = Style::default();
-        let lines = text_to_lines("## ***hi***", "", style, style, TEST_WIDTH);
-        let hi = find_span(&lines, "hi");
-        assert_eq!(hi.style.fg, theme::current().heading.fg);
-        assert!(
-            hi.style
-                .add_modifier
-                .contains(Modifier::BOLD | Modifier::ITALIC)
-        );
-    }
-
-    #[test]
-    fn heading_inline_code_recolors_to_code_fg() {
-        let _guard = theme::theme_test_guard();
-        let style = Style::default();
-        let lines = text_to_lines("## foo `bar`", "", style, style, TEST_WIDTH);
-        let bar = find_span(&lines, "bar");
-        assert_eq!(bar.style.fg, theme::current().inline_code.fg);
     }
 
     #[test]
@@ -469,45 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn strikethrough_uses_theme_strikethrough_style() {
-        let _guard = theme::theme_test_guard();
-        let style = Style::default();
-        let lines = text_to_lines("~~struck~~", "", style, style, TEST_WIDTH);
-        let struck = find_span(&lines, "struck");
-        assert!(struck.style.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(struck.style.fg, theme::current().strikethrough.fg);
-    }
-
-    #[test]
-    fn italic_uses_theme_colour_and_italic_modifier() {
-        let _guard = theme::theme_test_guard();
-        InMemoryThemesProvider::bundled()
-            .install("dracula")
-            .unwrap();
-        let expected = theme::current().italic;
-        let style = Style::default();
-        let lines = text_to_lines("*italic*", "", style, style, TEST_WIDTH);
-        let italic = find_span(&lines, "italic");
-
-        assert_eq!(italic.style.fg, expected.fg);
-        assert!(italic.style.add_modifier.contains(Modifier::ITALIC));
-    }
-
-    #[test]
-    fn bold_italic_preserves_theme_bold_style_and_adds_italic() {
-        let _guard = theme::theme_test_guard();
-        InMemoryThemesProvider::bundled()
-            .install("dracula")
-            .unwrap();
-        let expected = theme::current().bold.add_modifier(Modifier::ITALIC);
-        let style = Style::default();
-        let lines = text_to_lines("***bold italic***", "", style, style, TEST_WIDTH);
-        let bold_italic = find_span(&lines, "bold italic");
-
-        assert_eq!(bold_italic.style, expected);
-    }
-
-    #[test]
     fn table_border_uses_theme_table_border_style() {
         let _guard = theme::theme_test_guard();
         let style = Style::default();
@@ -571,19 +516,6 @@ mod tests {
                 .iter()
                 .map(|s| (&s.content, s.style.fg))
                 .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn inline_code_inside_bold_gets_overlay() {
-        let _guard = theme::theme_test_guard();
-        let style = Style::default();
-        let lines = text_to_lines("**a `code` b**", "", style, style, TEST_WIDTH);
-        let code = find_span(&lines, "code");
-        assert_eq!(code.style.fg, theme::current().inline_code.fg);
-        assert!(
-            code.style.add_modifier.contains(Modifier::BOLD),
-            "inline code inside bold should inherit BOLD modifier"
         );
     }
 }

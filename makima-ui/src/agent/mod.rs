@@ -3,6 +3,7 @@ pub(crate) mod pending;
 mod runtime_tests;
 pub(crate) mod shared_queue;
 
+use makima_providers::PreparedProvider;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,20 +11,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
-use makima_agent::actor::{ActorEvent, PreparedModel};
+use makima_agent::actor::{ActorEvent, ActorIdentity};
+use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::{SessionHandle, SessionSubscription};
-use makima_agent::session_coordinator::ModelPreparer;
 use makima_agent::tools::{ToolContext, offload::OffloadStore};
 use makima_agent::{
     AgentManagerHandle, CancelScope, Envelope, McpCommand, McpHandle, SessionMailbox,
     SharedMessages,
 };
+use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ProviderEvent, ProviderUsage,
-    RequestDelivery, RequestOptions, StreamResponse,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent,
+    ProviderUsage, RequestDelivery, StreamResponse,
 };
-use makima_storage::id::SessionRef;
 use tracing::{info, warn};
 
 use crate::app::App;
@@ -33,21 +34,22 @@ use self::pending::PendingProvider;
 use self::shared_queue::QueueSender;
 pub(crate) use self::shared_queue::QueuedMessage;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderChange {
-    Installed(ProviderIdentity),
-    Auth(ProviderIdentity),
-}
+/// How long agents get to stop when a session closes or the UI exits.
+pub(crate) const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// A slot's provider was installed or re-authenticated; the usage
+/// coordinator reads the new identity from the slot it watches.
+pub(crate) struct ProviderChanged;
 
 pub(crate) struct TrackedProvider {
     inner: Arc<dyn Provider>,
     instance: ProviderInstanceGeneration,
     auth_generation: AtomicU64,
-    change_tx: flume::Sender<ProviderChange>,
+    change_tx: flume::Sender<ProviderChanged>,
 }
 
 impl TrackedProvider {
-    fn wrap(provider: Arc<dyn Provider>, change_tx: &flume::Sender<ProviderChange>) -> Arc<Self> {
+    fn wrap(provider: Arc<dyn Provider>, change_tx: &flume::Sender<ProviderChanged>) -> Arc<Self> {
         let erased: Arc<dyn Any + Send + Sync> = provider.clone();
         Arc::downcast(erased).unwrap_or_else(|_| {
             Arc::new(Self {
@@ -72,21 +74,13 @@ impl TrackedProvider {
     }
 
     fn bump_auth_generation(&self) {
-        let auth = self
-            .auth_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        let _ = self
-            .change_tx
-            .send(ProviderChange::Auth(ProviderIdentity::new(
-                self.instance,
-                ProviderAuthGeneration(auth),
-            )));
+        self.auth_generation.fetch_add(1, Ordering::AcqRel);
+        let _ = self.change_tx.send(ProviderChanged);
     }
 }
 
 impl Provider for TrackedProvider {
-    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedModel, AgentError>>> {
+    fn model_preparation(&self) -> Option<BoxFuture<'_, Result<&PreparedProvider, AgentError>>> {
         self.inner.model_preparation()
     }
 
@@ -97,7 +91,7 @@ impl Provider for TrackedProvider {
         system: &'a str,
         tools: &'a serde_json::Value,
         event_tx: &'a flume::Sender<ProviderEvent>,
-        opts: RequestOptions,
+        opts: ModelSettings,
         session_id: Option<&'a SessionRef>,
         invocation: &'a Invocation,
         delivery: RequestDelivery,
@@ -160,7 +154,7 @@ fn next_provider_instance() -> ProviderInstanceGeneration {
 
 pub(crate) struct ProviderSlot {
     current: ArcSwap<ProviderSnapshot>,
-    change_tx: flume::Sender<ProviderChange>,
+    change_tx: flume::Sender<ProviderChanged>,
 }
 
 impl ProviderSlot {
@@ -169,7 +163,7 @@ impl ProviderSlot {
     pub(crate) fn new(
         model: Model,
         provider: Arc<dyn Provider>,
-    ) -> (Arc<Self>, flume::Receiver<ProviderChange>) {
+    ) -> (Arc<Self>, flume::Receiver<ProviderChanged>) {
         let (change_tx, change_rx) = flume::unbounded();
         (Self::with_change_tx(model, provider, change_tx), change_rx)
     }
@@ -179,7 +173,7 @@ impl ProviderSlot {
     pub(crate) fn with_change_tx(
         model: Model,
         provider: Arc<dyn Provider>,
-        change_tx: flume::Sender<ProviderChange>,
+        change_tx: flume::Sender<ProviderChanged>,
     ) -> Arc<Self> {
         let tracked = TrackedProvider::wrap(provider, &change_tx);
         Arc::new(Self {
@@ -195,21 +189,21 @@ impl ProviderSlot {
         self.current.load()
     }
 
-    pub(crate) fn change_tx(&self) -> flume::Sender<ProviderChange> {
+    pub(crate) fn change_tx(&self) -> flume::Sender<ProviderChanged> {
         self.change_tx.clone()
     }
 
-    pub(crate) fn track_model(&self, mut prepared: PreparedModel) -> PreparedModel {
+    pub(crate) fn track_model(&self, mut prepared: PreparedProvider) -> PreparedProvider {
         prepared.provider = TrackedProvider::wrap(prepared.provider, &self.change_tx);
         prepared
     }
 
     pub(crate) fn track_preparation(self: &Arc<Self>, prepare: ModelPreparer) -> ModelPreparer {
         let slot = Arc::clone(self);
-        Arc::new(move |spec| {
+        Arc::new(move |model| {
             let prepare = Arc::clone(&prepare);
             let slot = Arc::clone(&slot);
-            Box::pin(async move { Ok(slot.track_model(prepare(spec).await?)) })
+            Box::pin(async move { Ok(slot.track_model(prepare(model).await?)) })
         })
     }
 
@@ -234,7 +228,7 @@ impl ProviderSlot {
             model,
             provider: tracked,
         }));
-        let _ = self.change_tx.send(ProviderChange::Installed(identity));
+        let _ = self.change_tx.send(ProviderChanged);
         identity
     }
 }
@@ -282,10 +276,10 @@ impl RuntimeChannels {
     }
 
     pub(crate) fn cancel_root(&self) {
-        let _ = self
-            .session
-            .cancellation
-            .cancel(CancelScope::Subtree(self.session.root().id()));
+        let root = self.session.root().id();
+        if let Err(error) = self.session.cancellation.cancel(CancelScope::Subtree(root)) {
+            warn!(%root, %error, "cancelling the root agent failed");
+        }
     }
 
     #[cfg(test)]
@@ -309,7 +303,7 @@ impl RuntimeChannels {
         (self.session.manager.clone(), self.session.root().id())
     }
 
-    pub(crate) fn identity(&self) -> Arc<()> {
+    pub(crate) fn identity(&self) -> ActorIdentity {
         self.session
             .root()
             .actor()
@@ -360,12 +354,15 @@ impl RuntimeChannels {
 
     pub(crate) fn suspend(self) -> smol::Task<()> {
         smol::spawn(async move {
-            let _ = self.session.manager.suspend(Duration::from_secs(3)).await;
+            let report = self.session.manager.suspend(AGENT_SHUTDOWN_TIMEOUT).await;
+            if !report.timed_out.is_empty() {
+                warn!(
+                    joined = report.joined.len(),
+                    timed_out = ?report.timed_out,
+                    "agents did not suspend in time"
+                );
+            }
         })
-    }
-
-    pub(crate) fn shutdown(self) -> smol::Task<()> {
-        self.suspend()
     }
 }
 
@@ -400,16 +397,15 @@ mod tests {
 
     use makima_providers::provider::BoxFuture;
     use makima_providers::{
-        AgentError, Invocation, ProviderEvent, RequestDelivery, RequestOptions, StreamResponse,
+        AgentError, Invocation, ModelSettings, ProviderEvent, RequestDelivery, StreamResponse,
     };
 
     use super::{
-        Arc, Duration, Provider, ProviderAuthGeneration, ProviderChange, ProviderSlot, SessionRef,
+        Arc, Duration, Provider, ProviderAuthGeneration, ProviderChanged, ProviderSlot, SessionRef,
         join_all,
     };
     use makima_providers::{Message, Model};
 
-    const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
     /// Only guards against hangs; generous so a loaded runner cannot trip it.
     const HANG_GUARD: Duration = Duration::from_secs(30);
@@ -426,7 +422,7 @@ mod tests {
             _system: &'a str,
             _tools: &'a serde_json::Value,
             _event_tx: &'a flume::Sender<ProviderEvent>,
-            _opts: RequestOptions,
+            _opts: ModelSettings,
             _session_id: Option<&'a SessionRef>,
             _invocation: &'a Invocation,
             _delivery: RequestDelivery,
@@ -451,7 +447,7 @@ mod tests {
         }
     }
 
-    fn auth_slot(reload_ok: bool) -> (Arc<ProviderSlot>, flume::Receiver<ProviderChange>) {
+    fn auth_slot(reload_ok: bool) -> (Arc<ProviderSlot>, flume::Receiver<ProviderChanged>) {
         ProviderSlot::new(
             crate::components::test_model(),
             Arc::new(AuthProvider { reload_ok }),
@@ -487,29 +483,20 @@ mod tests {
             "a new provider starts its auth generation over"
         );
         assert_eq!(slot.load().provider.identity(), identity);
-        assert_eq!(
-            change_rx.recv().expect("install notification"),
-            ProviderChange::Installed(identity)
-        );
+        change_rx.recv().expect("install notification");
     }
 
     #[test]
-    fn successful_auth_operations_bump_before_notification() {
+    fn successful_auth_operations_bump_and_notify() {
         let (slot, change_rx) = auth_slot(true);
         let provider = Arc::clone(&slot.load().provider);
 
         smol::block_on(provider.reload_auth()).expect("reload succeeds");
-        assert_eq!(
-            change_rx.recv().expect("reload notification"),
-            ProviderChange::Auth(provider.identity())
-        );
+        change_rx.recv().expect("reload notification");
         assert_eq!(provider.identity().auth, ProviderAuthGeneration(1));
 
         smol::block_on(provider.refresh_auth()).expect("refresh succeeds");
-        assert_eq!(
-            change_rx.recv().expect("refresh notification"),
-            ProviderChange::Auth(provider.identity())
-        );
+        change_rx.recv().expect("refresh notification");
         assert_eq!(provider.identity().auth, ProviderAuthGeneration(2));
     }
 
@@ -546,32 +533,19 @@ mod tests {
 
         let provider = Arc::clone(&session_slot.load().provider);
         smol::block_on(provider.reload_auth()).expect("reload succeeds");
-        assert_eq!(
-            change_rx
-                .recv_timeout(HANG_GUARD)
-                .expect("the re-auth reaches the event loop"),
-            ProviderChange::Auth(provider.identity())
-        );
+        change_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the re-auth reaches the event loop");
+        assert_eq!(provider.identity().auth, ProviderAuthGeneration(1));
 
         let installed = session_slot.install(
             crate::components::test_model(),
             Arc::new(AuthProvider { reload_ok: true }),
         );
-        assert_eq!(
-            change_rx
-                .recv_timeout(HANG_GUARD)
-                .expect("the install reaches the event loop"),
-            ProviderChange::Installed(installed)
-        );
-    }
-
-    #[test]
-    fn join_all_returns_when_all_tasks_complete() {
-        join_all(Vec::new(), LONG_TIMEOUT);
-        join_all(
-            (0..3).map(|_| smol::spawn(async {})).collect(),
-            LONG_TIMEOUT,
-        );
+        change_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the install reaches the event loop");
+        assert_eq!(session_slot.load().provider.identity(), installed);
     }
 
     #[test]

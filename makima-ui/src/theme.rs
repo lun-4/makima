@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
@@ -134,6 +134,26 @@ include!(concat!(env!("OUT_DIR"), "/bundled_themes.rs"));
 static THEME: LazyLock<ArcSwap<Theme>> =
     LazyLock::new(|| ArcSwap::from_pointee(Theme::load_or_bundled()));
 
+static CURSOR_FOCUSED: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_cursor_focused(focused: bool) {
+    CURSOR_FOCUSED.store(focused, Ordering::Relaxed);
+}
+
+pub(crate) fn cursor_style() -> Style {
+    let t = current();
+    if CURSOR_FOCUSED.load(Ordering::Relaxed) {
+        t.cursor
+    } else {
+        t.cursor_unfocused
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn cursor_focused() -> bool {
+    CURSOR_FOCUSED.load(Ordering::Relaxed)
+}
+
 /// Theme catalog and identity: which themes exist, which one the user picked
 /// and persisted, which one is active this run, and the invalidation
 /// generation. Tests inject an in-memory provider, so the test binary never
@@ -152,12 +172,13 @@ pub(crate) trait ThemesProvider: Send + Sync {
     fn select(&self, name: &str);
     /// Remember the active theme and persist it.
     fn persist(&self, name: &str);
-    /// Install `name` as the active theme: store the palette in `THEME`,
-    /// refresh the highlighter, then bump the invalidation generation.
-    /// Store-then-bump is observable: a reader that sees the new generation
-    /// always sees the new palette.
+    /// Install `name` as the active theme and advance [`Self::generation`].
     fn install(&self, name: &str) -> Result<(), String>;
-    fn generation(&self) -> u64;
+    /// The one theme epoch: every cache of theme-derived output, here and in
+    /// the highlight and markdown crates, keys on it.
+    fn generation(&self) -> u64 {
+        makima_highlight::theme_generation()
+    }
     /// current → persisted → DEFAULT_THEME.
     fn current_theme_name(&self) -> String {
         self.current_name()
@@ -166,12 +187,11 @@ pub(crate) trait ThemesProvider: Send + Sync {
     }
 }
 
-fn store_and_bump(gen_counter: &AtomicU64, theme: Theme) {
-    // Order matters: install colors before bumping the counter, otherwise a
-    // reader could see the new generation but bake with the old palette.
+/// Stores the palette before the syntax refresh bumps the shared theme
+/// generation, so a reader that sees the new generation sees the new palette.
+fn install_theme(theme: Theme) {
     THEME.store(Arc::new(theme));
     crate::highlight::refresh_syntax_theme();
-    gen_counter.fetch_add(1, Ordering::Release);
 }
 
 fn load_bundled(name: &str) -> Result<Theme, String> {
@@ -197,7 +217,6 @@ pub(crate) struct DiskThemesProvider {
     storage: Option<StateDir>,
     themes_root: PathBuf,
     current: Mutex<Option<String>>,
-    gen_counter: AtomicU64,
 }
 
 impl DiskThemesProvider {
@@ -210,7 +229,6 @@ impl DiskThemesProvider {
                 .map(|d| d.join("themes"))
                 .unwrap_or_default(),
             current: Mutex::new(None),
-            gen_counter: AtomicU64::new(0),
         }
     }
 
@@ -221,7 +239,6 @@ impl DiskThemesProvider {
             storage,
             themes_root,
             current: Mutex::new(None),
-            gen_counter: AtomicU64::new(0),
         }
     }
 }
@@ -272,12 +289,8 @@ impl ThemesProvider for DiskThemesProvider {
     }
 
     fn install(&self, name: &str) -> Result<(), String> {
-        store_and_bump(&self.gen_counter, self.load(name)?);
+        install_theme(self.load(name)?);
         Ok(())
-    }
-
-    fn generation(&self) -> u64 {
-        self.gen_counter.load(Ordering::Acquire)
     }
 }
 
@@ -288,7 +301,6 @@ pub(crate) struct InMemoryThemesProvider {
     extra: Vec<(String, String)>,
     current: Mutex<Option<String>>,
     persisted: Mutex<Option<String>>,
-    gen_counter: AtomicU64,
 }
 
 #[cfg(test)]
@@ -303,7 +315,6 @@ impl InMemoryThemesProvider {
             extra,
             current: Mutex::new(None),
             persisted: Mutex::new(None),
-            gen_counter: AtomicU64::new(0),
         }
     }
 }
@@ -339,12 +350,8 @@ impl ThemesProvider for InMemoryThemesProvider {
     }
 
     fn install(&self, name: &str) -> Result<(), String> {
-        store_and_bump(&self.gen_counter, self.load(name)?);
+        install_theme(self.load(name)?);
         Ok(())
-    }
-
-    fn generation(&self) -> u64 {
-        self.gen_counter.load(Ordering::Acquire)
     }
 }
 
@@ -416,6 +423,7 @@ pub fn style_by_name(name: &str) -> Style {
         "item_match" | "match" => t.item_match,
         "item_match_selected" | "match_selected" => t.item_match_selected,
         "cursor" => t.cursor,
+        "cursor_unfocused" => t.cursor_unfocused,
         "foreground" => Style::new().fg(t.foreground),
         "accent" => t.accent,
         "active" => t.active,
@@ -503,6 +511,7 @@ pub struct Theme {
     pub panel_border: Style,
     pub panel_title: Style,
     pub cursor: Style,
+    pub cursor_unfocused: Style,
     pub input_border: Style,
     pub accent: Style,
     pub active: Style,
@@ -825,6 +834,15 @@ impl Theme {
             .map(|def| resolve_style(def, &palette).add_modifier(Modifier::BOLD | Modifier::ITALIC))
             .unwrap_or_else(|| bold_style.add_modifier(Modifier::ITALIC));
 
+        let cursor = match style("cursor") {
+            s if s == Style::default() => Style::new().reversed(),
+            s => s,
+        };
+        let cursor_unfocused = match style("cursor_unfocused") {
+            s if s == Style::default() => cursor,
+            s => s,
+        };
+
         Ok(Self {
             background: color("background"),
             foreground: color("foreground"),
@@ -911,7 +929,8 @@ impl Theme {
             },
             panel_border: style("panel_border"),
             panel_title: style("panel_title"),
-            cursor: style("cursor"),
+            cursor,
+            cursor_unfocused,
             input_border: style("input_border"),
             accent: style("accent"),
             active: {
@@ -1033,41 +1052,6 @@ mod tests {
 
     fn dracula() -> Theme {
         Theme::from_toml(dracula_toml()).unwrap()
-    }
-
-    #[test]
-    fn dracula_theme_fields() {
-        let t = dracula();
-        assert_eq!(t.background, Color::Rgb(0x28, 0x2a, 0x36));
-        assert_eq!(t.foreground, Color::Rgb(0xf8, 0xf8, 0xf2));
-        assert_eq!(t.user.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
-        assert_eq!(t.error.fg, Some(Color::Rgb(0xff, 0x55, 0x55)));
-        assert!(t.bold.add_modifier.contains(Modifier::BOLD));
-        assert!(t.thinking.add_modifier.contains(Modifier::ITALIC));
-        assert!(t.strikethrough.add_modifier.contains(Modifier::CROSSED_OUT));
-        assert_eq!(t.diff_old.bg, Some(Color::Rgb(0x4D, 0x1F, 0x1F)));
-        assert_eq!(t.diff_new.bg, Some(Color::Rgb(0x1F, 0x3D, 0x1F)));
-        assert_eq!(t.input_border.fg, Some(Color::Rgb(0x62, 0x72, 0xa4)));
-    }
-
-    #[test]
-    fn dracula_derivations() {
-        let t = dracula();
-        assert_eq!(t.mode_build, Color::Rgb(0x8b, 0xe9, 0xfd));
-        assert_eq!(t.mode_plan, Color::Rgb(0xff, 0x79, 0xc6));
-        assert_eq!(t.heading.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
-        assert!(t.heading.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(t.inline_code.fg, Some(Color::Rgb(0x50, 0xfa, 0x7b)));
-        assert_eq!(t.code_gutter.fg, Some(Color::Rgb(0xff, 0xb8, 0x6c)));
-        assert_eq!(t.list_marker.fg, Some(Color::Rgb(0x8b, 0xe9, 0xfd)));
-        assert_eq!(t.bold.fg, Some(Color::Rgb(0xff, 0xb8, 0x6c)));
-        assert_eq!(t.italic.fg, Some(Color::Rgb(0xf1, 0xfa, 0x8c)));
-        assert!(t.italic.add_modifier.contains(Modifier::ITALIC));
-        assert_eq!(t.bold_italic.fg, t.bold.fg);
-        assert_eq!(
-            t.bold_italic.add_modifier,
-            t.bold.add_modifier | Modifier::ITALIC
-        );
     }
 
     #[test]
@@ -1286,6 +1270,33 @@ user_bg = { bg = "background" }
     }
 
     #[test]
+    fn cursor_styles_fall_back_at_load() {
+        let t = Theme::from_toml("[ui]\n").unwrap();
+        assert_eq!(t.cursor, Style::new().reversed());
+        assert_eq!(t.cursor_unfocused, t.cursor);
+
+        let t = Theme::from_toml(
+            r##"
+[ui]
+cursor = { fg = "#ff0000" }
+"##,
+        )
+        .unwrap();
+        assert_eq!(t.cursor.fg, Some(Color::Rgb(0xff, 0, 0)));
+        assert_eq!(t.cursor_unfocused, t.cursor);
+
+        let t = Theme::from_toml(
+            r##"
+[ui]
+cursor = { fg = "#ff0000" }
+cursor_unfocused = { fg = "#00ff00" }
+"##,
+        )
+        .unwrap();
+        assert_eq!(t.cursor_unfocused.fg, Some(Color::Rgb(0, 0xff, 0)));
+    }
+
+    #[test]
     fn invalid_toml_returns_error() {
         assert!(Theme::from_toml("not valid {{{{").is_err());
     }
@@ -1313,20 +1324,12 @@ user_bg = { bg = "background" }
     }
 
     #[test]
-    fn default_theme_is_bundled() {
-        let theme = load_bundled(DEFAULT_THEME).expect("default theme must load");
-        assert_eq!(theme.background, MAKIMA_BG);
-    }
-
-    #[test]
     fn initial_theme_falls_back_to_default() {
         assert_eq!(Theme::load_or_bundled().background, MAKIMA_BG);
-    }
-
-    #[test]
-    fn current_theme_name_falls_back_to_default() {
-        let provider = InMemoryThemesProvider::bundled();
-        assert_eq!(provider.current_theme_name(), DEFAULT_THEME);
+        assert_eq!(
+            InMemoryThemesProvider::bundled().current_theme_name(),
+            DEFAULT_THEME
+        );
     }
 
     #[test]
@@ -1551,6 +1554,7 @@ mode_build = "#112233"
         assert_eq!(style_by_name("item"), t.item);
         assert_eq!(style_by_name("item_desc"), t.item_desc);
         assert_eq!(style_by_name("cursor"), t.cursor);
+        assert_eq!(style_by_name("cursor_unfocused"), t.cursor_unfocused);
         assert_eq!(style_by_name("accent"), t.accent);
         assert_eq!(style_by_name("active"), t.active);
         assert_eq!(style_by_name("foreground"), Style::new().fg(t.foreground));

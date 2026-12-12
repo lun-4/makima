@@ -1,97 +1,114 @@
-local SKIP_TAGS = { script = true, style = true, noscript = true }
+local th = require("makima.test_helpers")
+local case, eq = th.case, th.eq
 
-local function strip_html(html)
-  local out = {}
-  local in_tag = false
-  local tag_buf = {}
-  local skip_tag = nil
-  local last_was_space = true
+local URL = "https://example.com/page"
+local HTML = "text/html; charset=utf-8"
+local CONNECT_ERR = "could not connect"
+local TEXT_ACCEPT = "text/plain,text/html;q=0.9,*/*;q=0.5"
+local TOOL_CTX = {
+  output_mode = function()
+    return "compact"
+  end,
+  config = function(_, _, default)
+    return default
+  end,
+  tool_output_lines = function()
+    return {}
+  end,
+}
 
-  for i = 1, #html do
-    local ch = html:sub(i, i)
-    if ch == "<" then
-      in_tag = true
-      tag_buf = {}
-    elseif ch == ">" then
-      in_tag = false
-      local tag_str = table.concat(tag_buf):lower()
-      local tag_name = tag_str:match("^%s*(%S+)")
+local webfetch
+local register_tool = makima.api.register_tool
+makima.api.register_tool = function(spec)
+  webfetch = spec
+end
+load_plugin()
+makima.api.register_tool = register_tool
 
-      if skip_tag then
-        if tag_name and tag_name:sub(1, 1) == "/" and tag_name:sub(2) == skip_tag then
-          skip_tag = nil
-        end
-      elseif tag_name and SKIP_TAGS[tag_name] then
-        skip_tag = tag_name
-      end
-
-      if not skip_tag and #out > 0 and not last_was_space then
-        out[#out + 1] = " "
-        last_was_space = true
-      end
-    elseif in_tag then
-      tag_buf[#tag_buf + 1] = ch
-    elseif not skip_tag then
-      if ch:match("%s") then
-        if not last_was_space and #out > 0 then
-          out[#out + 1] = " "
-          last_was_space = true
-        end
-      else
-        out[#out + 1] = ch
-        last_was_space = false
-      end
-    end
+-- Runs the real handler with `makima.net.request` answering {resp, err};
+-- returns its result and the request it sent.
+local function fetch(input, resp, err)
+  local request = makima.net.request
+  local sent
+  makima.net.request = function(url, opts)
+    sent = { url = url, opts = opts }
+    return resp, err
   end
-
-  local result = table.concat(out)
-  return result:match("^%s*(.-)%s*$")
+  local ok, result = pcall(webfetch.handler, input, TOOL_CTX)
+  makima.net.request = request
+  assert(ok, result)
+  return result, sent
 end
 
-local failures = {}
-
-local function case(name, fn)
-  local ok, err = pcall(fn)
-  if not ok then
-    table.insert(failures, name .. ": " .. tostring(err))
-  end
+local function html_page(body)
+  return { status = 200, content_type = HTML, body = body }
 end
 
-local function eq(actual, expected, msg)
-  if actual ~= expected then
-    error((msg or "") .. "\nexpected: " .. tostring(expected) .. "\n  actual: " .. tostring(actual))
-  end
+local STRIP_CASES = {
+  { name = "nested_tags_and_whitespace", html = "<div><p>Hello <b>world</b></p></div>", want = "Hello world" },
+  { name = "collapses_spaces", html = "   <p>  lots   of    spaces  </p>   ", want = "lots of spaces" },
+  { name = "collapses_newlines", html = "<p>line1\n\n\nline2</p>", want = "line1 line2" },
+  { name = "drops_script", html = "before<script>alert('xss')</script>after", want = "before after" },
+  { name = "drops_style", html = "before<style>.a{color:red}</style>after", want = "before after" },
+  { name = "drops_noscript", html = "before<noscript>enable js</noscript>after", want = "before after" },
+  { name = "drops_uppercase_script", html = "a<SCRIPT>evil()</SCRIPT>b", want = "a b" },
+  { name = "ignores_tags_inside_script", html = "a<script>var x = '<div>not real</div>';</script>b", want = "a b" },
+  {
+    name = "keeps_text_around_script",
+    html = "<p>keep</p><script>drop</script><p>also keep</p>",
+    want = "keep also keep",
+  },
+  { name = "separates_cells", html = "<td>cell1</td><td>cell2</td>", want = "cell1 cell2" },
+  { name = "drops_attributes", html = '<a href="http://example.com" class="link">click</a>', want = "click" },
+  { name = "self_closing_tag_separates", html = "before<br/>after", want = "before after" },
+  { name = "empty_tags", html = "<div><span></span></div>", want = "" },
+  { name = "unclosed_tag", html = "hello<div", want = "hello" },
+}
+
+for _, c in ipairs(STRIP_CASES) do
+  case("text_format_strips_html_" .. c.name, function()
+    local result = fetch({ url = URL, format = "text" }, html_page(c.html))
+    eq(result.is_error, nil)
+    eq(result.llm_output, c.want)
+  end)
 end
 
--- ── strip_html ──
-
-case("strip_html_nested_tags_and_whitespace", function()
-  eq(strip_html("<div><p>Hello <b>world</b></p></div>"), "Hello world")
-  eq(strip_html("   <p>  lots   of    spaces  </p>   "), "lots of spaces")
-  eq(strip_html("<p>line1\n\n\nline2</p>"), "line1 line2")
+case("text_format_asks_for_text_at_the_url", function()
+  local _, sent = fetch({ url = URL, format = "text" }, html_page(""))
+  eq(sent.url, URL)
+  eq(sent.opts.headers.Accept, TEXT_ACCEPT)
 end)
 
-case("strip_html_skip_tags", function()
-  eq(strip_html("before<script>alert('xss')</script>after"), "before after")
-  eq(strip_html("before<style>.a{color:red}</style>after"), "before after")
-  eq(strip_html("before<noscript>enable js</noscript>after"), "before after")
-  eq(strip_html("a<SCRIPT>evil()</SCRIPT>b"), "a b")
-  eq(strip_html("a<script>var x = '<div>not real</div>';</script>b"), "a b")
+case("html_format_returns_the_page_as_is", function()
+  local page = "<p>Hello</p>"
+  eq(fetch({ url = URL, format = "html" }, html_page(page)).llm_output, page)
 end)
 
-case("strip_html_mixed_content", function()
-  eq(strip_html("<p>keep</p><script>drop</script><p>also keep</p>"), "keep also keep")
-  eq(strip_html("<td>cell1</td><td>cell2</td>"), "cell1 cell2")
-  eq(strip_html('<a href="http://example.com" class="link">click</a>'), "click")
-  eq(strip_html("before<br/>after"), "before after")
-end)
+local ERROR_CASES = {
+  { name = "missing_url", input = {}, want = "error: url is required" },
+  { name = "unknown_format", input = { url = URL, format = "pdf" }, want = "error: unknown format: pdf" },
+  { name = "error_status", input = { url = URL }, resp = { status = 404, body = "" }, want = "error: HTTP 404" },
+  { name = "failed_request", input = { url = URL }, err = CONNECT_ERR, want = "error: " .. CONNECT_ERR },
+  {
+    name = "image",
+    input = { url = URL },
+    resp = { status = 200, content_type = "image/png", body = "" },
+    want = "error: image content cannot be displayed as text",
+  },
+  {
+    name = "binary",
+    input = { url = URL },
+    resp = { status = 200, content_type = "application/pdf", body = "%PDF\0" },
+    want = "error: binary content (application/pdf) cannot be displayed as text",
+  },
+}
 
-case("strip_html_edge_cases", function()
-  eq(strip_html(""), "")
-  eq(strip_html("<div><span></span></div>"), "")
-  eq(strip_html("hello<div"), "hello")
-end)
-
-if #failures > 0 then
-  error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
+for _, c in ipairs(ERROR_CASES) do
+  case("handler_rejects_" .. c.name, function()
+    local result = fetch(c.input, c.resp, c.err)
+    eq(result.is_error, true)
+    eq(result.llm_output, c.want)
+  end)
 end
+
+th.report()

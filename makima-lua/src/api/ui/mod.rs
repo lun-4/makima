@@ -1,5 +1,6 @@
 use makima_domain::LockExt;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,34 +8,57 @@ use std::time::Duration;
 use humantime::format_duration;
 use jiff::{Timestamp, tz::TimeZone};
 use makima_config::ClockFormat;
+use makima_highlight::StyledSegment;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, RegistryKey, Result as LuaResult, Table, UserDataRef};
+use makima_markdown::render::{Line as MarkdownLine, Span as MarkdownSpan, StyleToken};
+use mlua::{
+    FromLua, Function, Lua, RegistryKey, Result as LuaResult, Table, UserDataRef, Value as LuaValue,
+};
+use serde::de::{self, IgnoredAny, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantNames;
 
-use makima_agent::{AgentId, POST_LEVELS, Post, PostLevel};
+use makima_agent::types::InlineStyle;
+use makima_agent::{AgentId, POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
 
-use crate::agent_errors::{BLANK_POST, UNKNOWN_POST_LEVEL, UNKNOWN_POST_OPTION};
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
+use crate::api::registry::{PluginRegistry, clear_plugin, release_keys};
 use crate::api::util::command::{
-    Anchor, Border, BuiltinAction, Dimension, FloatConfig, HintEntries, HintWriter, Split,
-    StatusContent, StatusContentEntries, StatusContentSnapshot, StatusContentWriter, StatusEntry,
-    TitlePos, UiAction, WinCommand, WinEvent, ui_send,
+    Anchor, Border, BuiltinAction, Dimension, FloatConfig, FloatConfigPatch, HintEntries,
+    HintWriter, Split, StatusContent, StatusContentEntries, StatusContentSnapshot,
+    StatusContentWriter, StatusEntry, TitlePos, UiAction, WinCommand, WinEvent, ui_send,
 };
-use crate::api::util::convert::opt_bool;
 use crate::api::util::ctx::LuaCtx;
+use crate::api::util::lua_serde::{
+    from_lua_data, from_lua_serde, into_lua_serde, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::api::util::picker::{PickerCallbackEntry, PickerCallbacks, PickerResult};
+use crate::api::util::picker::{
+    PickerCallbackEntry, PickerCallbacks, PickerItems, PickerOpts, PickerResult,
+};
 use crate::docs::{FnDoc, ParamDoc};
 pub(crate) mod blit;
 pub(crate) mod buf;
+pub(crate) mod label;
 pub(crate) mod win;
 
 use crate::runtime::{
     current_managed_turn, in_delegated_tool, pinned_target, validate_plugin_effect, with_task_bufs,
 };
+use buf::lines_to_lua;
+use label::{set_assistant_label__doc, set_thinking_label__doc};
 use win::WinHandle;
 
-const POST_OPTIONS: &[&str] = &["agent", "level"];
+const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
+const POST_AGENT_KEY: &str = "agent";
+const POST_OPTS_TYPE: &str = "post options";
+const STATUS_SPAN_TYPE: &str = "status content entry";
+const STATUS_CLICK_SLOT: i64 = 3;
+const STATUS_CLICK_TYPE_ERR: &str = "set_status_content click must be a function or nil";
+const DIMENSION_EXPECTED: &str = "a cell count or a \"N%\" string";
+const PERCENT_SUFFIX: char = '%';
+const DEFAULT_TERMINAL_SIZE: (u16, u16) = (80, 24);
 
 pub(crate) struct StatusContentStore {
     content: BTreeMap<Arc<str>, StatusContent>,
@@ -77,12 +101,6 @@ impl StatusContentStore {
         let len = self.roots.len();
         self.roots.retain(|_, (id, _)| *id != root);
         self.roots.len() != len
-    }
-
-    pub fn clear_plugin(&mut self, plugin: &str) -> bool {
-        let len = self.roots.len();
-        self.roots.retain(|(_, owner), _| owner.as_ref() != plugin);
-        self.content.remove(plugin).is_some() || self.roots.len() != len
     }
 
     pub fn has_plugin_content(&self, plugin: &str) -> bool {
@@ -129,7 +147,7 @@ impl ClickRegions {
             }
         };
         if let Some(old) = self.keys.remove(&id) {
-            let _ = lua.remove_registry_value(old);
+            release_keys(lua, [old]);
         }
         let key = lua.create_registry_value(func)?;
         self.keys.insert(id, key);
@@ -143,21 +161,6 @@ impl ClickRegions {
             lua.remove_registry_value(key)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn remove_plugin(&mut self, lua: &Lua, plugin: &str) {
-        let ids: Vec<u32> = self
-            .ids
-            .iter()
-            .filter(|((owner, _), _)| owner.as_ref() == plugin)
-            .map(|(_, id)| *id)
-            .collect();
-        for id in ids {
-            if let Some(key) = self.keys.remove(&id) {
-                let _ = lua.remove_registry_value(key);
-            }
-        }
-        self.ids.retain(|(owner, _), _| owner.as_ref() != plugin);
     }
 
     pub(crate) fn function(&self, lua: &Lua, id: u32) -> Option<mlua::Function> {
@@ -187,10 +190,6 @@ impl HintStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
-        self.hints.retain(|k, _| k.as_ref() != plugin);
-    }
-
     pub fn snapshot_entries(&self) -> HintEntries {
         self.hints
             .iter()
@@ -199,7 +198,54 @@ impl HintStore {
     }
 }
 
-fn publish_hint_snapshot(lua: &Lua) {
+impl PluginRegistry for StatusContentStore {
+    type Released = bool;
+
+    fn clear_plugin(&mut self, plugin: &str) -> bool {
+        let len = self.roots.len();
+        self.roots.retain(|(_, owner), _| owner.as_ref() != plugin);
+        self.content.remove(plugin).is_some() || self.roots.len() != len
+    }
+
+    fn settle(lua: &Lua, changed: bool) {
+        if changed {
+            publish_status_content_snapshot(lua);
+        }
+    }
+}
+
+impl PluginRegistry for ClickRegions {
+    type Released = Vec<RegistryKey>;
+
+    fn clear_plugin(&mut self, plugin: &str) -> Vec<RegistryKey> {
+        let keys = self
+            .ids
+            .iter()
+            .filter(|((owner, _), _)| owner.as_ref() == plugin)
+            .filter_map(|(_, id)| self.keys.remove(id))
+            .collect();
+        self.ids.retain(|(owner, _), _| owner.as_ref() != plugin);
+        keys
+    }
+
+    fn settle(lua: &Lua, keys: Vec<RegistryKey>) {
+        release_keys(lua, keys);
+    }
+}
+
+impl PluginRegistry for HintStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.hints.retain(|k, _| k.as_ref() != plugin);
+    }
+
+    fn settle(lua: &Lua, (): ()) {
+        publish_hint_snapshot(lua);
+    }
+}
+
+pub(crate) fn publish_hint_snapshot(lua: &Lua) {
     if let Some(store) = lua.app_data_ref::<HintStore>() {
         let entries = store.snapshot_entries();
         if let Some(writer) = lua.app_data_ref::<HintWriter>() {
@@ -216,18 +262,248 @@ pub(crate) fn publish_status_content_snapshot(lua: &Lua) {
     }
 }
 
-pub(crate) fn parse_footer(tbl: &Table) -> LuaResult<Vec<(String, String)>> {
-    let footer_tbl: Table = match tbl.get("footer") {
-        Ok(t) => t,
-        Err(_) => return Ok(Vec::new()),
-    };
-    footer_tbl
-        .sequence_values::<Table>()
-        .map(|entry| {
-            let entry = entry?;
-            Ok((entry.get(1)?, entry.get(2)?))
+/// `makima.ui.open_win` and `win:set_config` options. `open_win` fills an
+/// absent field with its default; `set_config` leaves it unchanged. An
+/// unknown `anchor`, `border`, `title_pos` or `split` name reads as the
+/// default.
+#[derive(Default, Deserialize)]
+pub(crate) struct WinOpts {
+    width: Option<DimensionArg>,
+    height: Option<DimensionArg>,
+    row: Option<i16>,
+    col: Option<i16>,
+    anchor: Option<String>,
+    border: Option<String>,
+    title: Option<String>,
+    title_pos: Option<String>,
+    footer: Option<Vec<(String, String)>>,
+    zindex: Option<u16>,
+    cursor_line: Option<bool>,
+    reserved_bottom: Option<usize>,
+    reserved_top: Option<usize>,
+    split: Option<String>,
+    order: Option<u16>,
+    focus: Option<bool>,
+    visible: Option<bool>,
+    needs_input: Option<bool>,
+    stack: Option<bool>,
+}
+
+from_lua_serde!(WinOpts);
+
+impl WinOpts {
+    fn into_config(self) -> FloatConfig {
+        let defaults = FloatConfig::default();
+        FloatConfig {
+            width: self
+                .width
+                .and_then(|DimensionArg(d)| d)
+                .unwrap_or(defaults.width),
+            height: self
+                .height
+                .and_then(|DimensionArg(d)| d)
+                .unwrap_or(defaults.height),
+            row: self.row,
+            col: self.col,
+            anchor: self
+                .anchor
+                .as_deref()
+                .map(Anchor::parse)
+                .unwrap_or_default(),
+            border: self
+                .border
+                .as_deref()
+                .map(Border::parse)
+                .unwrap_or_default(),
+            title: self.title.unwrap_or_default(),
+            title_pos: self
+                .title_pos
+                .as_deref()
+                .map(TitlePos::parse)
+                .unwrap_or_default(),
+            footer: self.footer.unwrap_or_default(),
+            zindex: self.zindex.unwrap_or(defaults.zindex),
+            cursor_line: self.cursor_line.unwrap_or(defaults.cursor_line),
+            reserved_bottom: self.reserved_bottom.unwrap_or(defaults.reserved_bottom),
+            reserved_top: self.reserved_top.unwrap_or(defaults.reserved_top),
+            split: self.split.as_deref().map(Split::parse).unwrap_or_default(),
+            order: self.order.unwrap_or(defaults.order),
+            visible: self.visible.unwrap_or(defaults.visible),
+            needs_input: self.needs_input.unwrap_or(defaults.needs_input),
+            stack: self.stack.unwrap_or(defaults.stack),
+        }
+    }
+
+    pub(crate) fn into_patch(self) -> FloatConfigPatch {
+        FloatConfigPatch {
+            width: self.width.and_then(|DimensionArg(d)| d),
+            height: self.height.and_then(|DimensionArg(d)| d),
+            anchor: self.anchor.as_deref().map(Anchor::parse),
+            border: self.border.as_deref().map(Border::parse),
+            title: self.title,
+            title_pos: self.title_pos.as_deref().map(TitlePos::parse),
+            footer: self.footer.filter(|footer| !footer.is_empty()),
+            zindex: self.zindex,
+            cursor_line: self.cursor_line,
+            reserved_top: self.reserved_top,
+            split: self.split.as_deref().map(Split::parse),
+            order: self.order,
+            needs_input: self.needs_input,
+            ..FloatConfigPatch::default()
+        }
+    }
+}
+
+/// A window dimension: a cell count, or `"N%"` of the terminal. A string
+/// that is neither reads as absent.
+struct DimensionArg(Option<Dimension>);
+
+impl<'de> Deserialize<'de> for DimensionArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(DimensionVisitor).map(Self)
+    }
+}
+
+struct DimensionVisitor;
+
+impl Visitor<'_> for DimensionVisitor {
+    type Value = Option<Dimension>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(DIMENSION_EXPECTED)
+    }
+
+    fn visit_i64<E: de::Error>(self, cells: i64) -> Result<Self::Value, E> {
+        u16::try_from(cells)
+            .map(|cells| Some(Dimension::Abs(cells)))
+            .map_err(|_| E::invalid_value(Unexpected::Signed(cells), &self))
+    }
+
+    fn visit_u64<E: de::Error>(self, cells: u64) -> Result<Self::Value, E> {
+        u16::try_from(cells)
+            .map(|cells| Some(Dimension::Abs(cells)))
+            .map_err(|_| E::invalid_value(Unexpected::Unsigned(cells), &self))
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(match text.strip_suffix(PERCENT_SUFFIX) {
+            Some(percent) => percent.parse().ok().map(Dimension::Percent),
+            None => text.parse().ok().map(Dimension::Abs),
         })
-        .collect()
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct BufOpts {
+    #[serde(default)]
+    scratch: bool,
+}
+
+from_lua_serde!(BufOpts);
+
+#[derive(Default, Deserialize)]
+struct HighlightOpts {
+    #[serde(default)]
+    independent: bool,
+    #[serde(default)]
+    prefix: String,
+}
+
+from_lua_serde!(HighlightOpts);
+
+#[derive(Serialize)]
+struct TerminalSize {
+    cols: u16,
+    rows: u16,
+}
+
+into_lua_serde!(TerminalSize);
+
+#[derive(Serialize)]
+struct TruncatedText<'a> {
+    head: &'a str,
+    tail: &'a str,
+}
+
+/// `{text, style_name}` pairs for `set_root_status_content`.
+#[derive(Deserialize)]
+struct RootStatusSpans(Vec<(String, String)>);
+
+from_lua_serde!(RootStatusSpans);
+
+/// One `set_status_content` entry: `{text, style_name, on_click?}`.
+struct StatusSpanSpec {
+    text: String,
+    style: String,
+    click: Option<Function>,
+}
+
+/// The data slots of a [`StatusSpanSpec`]; the third, the click callback,
+/// is read by hand.
+#[derive(Deserialize)]
+struct StatusSpanFields(String, String, #[serde(default)] IgnoredAny);
+
+impl FromLua for StatusSpanSpec {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(entry) = &value else {
+            return Err(table_expected(&value, STATUS_SPAN_TYPE));
+        };
+        let click = match entry.get::<LuaValue>(STATUS_CLICK_SLOT)? {
+            LuaValue::Function(click) => Some(click),
+            LuaValue::Nil => None,
+            _ => return Err(mlua::Error::runtime(STATUS_CLICK_TYPE_ERR)),
+        };
+        let StatusSpanFields(text, style, _) = from_lua_data(value)?;
+        Ok(Self { text, style, click })
+    }
+}
+
+/// A `set_status_hint` entry: `{key, label?}`.
+#[derive(Deserialize)]
+struct HintSpan(String, #[serde(default)] String);
+
+from_lua_serde!(HintSpan);
+
+/// `makima.ui.post` options. `post` answers an unknown key or level as
+/// `(nil, err)`, so they are kept here rather than raised.
+struct PostOpts {
+    unknown_key: Option<String>,
+    level: Option<String>,
+    agent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PostOptFields {
+    level: Option<String>,
+}
+
+impl FromLua for PostOpts {
+    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
+        let LuaValue::Table(opts) = &value else {
+            return Err(table_expected(&value, POST_OPTS_TYPE));
+        };
+        for entry in opts.pairs::<LuaValue, LuaValue>() {
+            let (key, _) = entry?;
+            let known =
+                matches!(&key, LuaValue::String(name) if POST_OPTIONS.contains(&&*name.to_str()?));
+            if !known {
+                return Ok(Self {
+                    unknown_key: Some(key.to_string()?),
+                    level: None,
+                    agent: None,
+                });
+            }
+        }
+        let agent = opts
+            .get::<Option<UserDataRef<LuaAgent>>>(POST_AGENT_KEY)?
+            .map(|agent| agent.identity());
+        let PostOptFields { level } = from_lua_data(value)?;
+        Ok(Self {
+            unknown_key: None,
+            level,
+            agent,
+        })
+    }
 }
 
 /// Creates a new buffer for building UI content. The first buffer you
@@ -244,8 +520,8 @@ pub(crate) fn parse_footer(tbl: &Table) -> LuaResult<Vec<(String, String)>> {
 /// local toast = makima.ui.buf({ scratch = true })
 /// toast:line("copied!")
 #[lua_fn]
-fn buf(lua: &Lua, opts: Option<Table>) -> LuaResult<buf::BufHandle> {
-    let scratch = opts.and_then(|t| opt_bool(&t, "scratch")).unwrap_or(false);
+fn buf(lua: &Lua, opts: Option<BufOpts>) -> LuaResult<buf::BufHandle> {
+    let BufOpts { scratch } = opts.unwrap_or_default();
     Ok(with_task_bufs(lua, |store| {
         if scratch {
             store.create()
@@ -317,14 +593,16 @@ fn theme_color(lua: &Lua, name: String) -> LuaResult<mlua::Value> {
 ///   buf:line(spans)
 /// end
 #[lua_fn]
-async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) -> LuaResult<Table> {
-    let independent = opts
-        .as_ref()
-        .and_then(|t| opt_bool(t, "independent"))
-        .unwrap_or(false);
-    let prefix = opts
-        .and_then(|t| t.get::<String>("prefix").ok())
-        .unwrap_or_default();
+async fn highlight(
+    lua: Lua,
+    code: String,
+    lang: String,
+    opts: Option<HighlightOpts>,
+) -> LuaResult<LuaValue> {
+    let HighlightOpts {
+        independent,
+        prefix,
+    } = opts.unwrap_or_default();
     let segments = smol::unblock(move || {
         makima_highlight::pool::run(move || {
             if independent {
@@ -335,7 +613,7 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
         })
     })
     .await;
-    segments_to_lua_lines(&lua, &segments)
+    lines_to_lua(&lua, &highlighted_lines(segments))
 }
 
 /// Renders Markdown into styled lines ready to display in a buffer.
@@ -353,12 +631,12 @@ async fn highlight(lua: Lua, code: String, lang: String, opts: Option<Table>) ->
 ///   buf:line(spans)
 /// end
 #[lua_fn]
-async fn markdown(lua: Lua, text: String, width: u16) -> LuaResult<Table> {
+async fn markdown(lua: Lua, text: String, width: u16) -> LuaResult<LuaValue> {
     let lines = smol::unblock(move || {
         makima_highlight::pool::run(move || makima_markdown::render::render(&text, width))
     })
     .await;
-    markdown_lines_to_lua(&lua, &lines)
+    lines_to_lua(&lua, &markdown_lines(lines))
 }
 
 /// Formats a number of seconds into a short, human-friendly string.
@@ -384,12 +662,9 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
 /// local size = makima.ui.terminal_size()
 /// local half_width = math.floor(size.cols / 2)
 #[lua_fn]
-fn terminal_size(lua: &Lua) -> LuaResult<Table> {
-    let (cols, rows) = tty_size().unwrap_or((80, 24));
-    let tbl = lua.create_table()?;
-    tbl.set("cols", cols)?;
-    tbl.set("rows", rows)?;
-    Ok(tbl)
+fn terminal_size(_lua: &Lua) -> LuaResult<TerminalSize> {
+    let (cols, rows) = tty_size().unwrap_or(DEFAULT_TERMINAL_SIZE);
+    Ok(TerminalSize { cols, rows })
 }
 
 /// `crossterm::terminal::size` runs `tput cols` and `tput lines` when there is
@@ -430,7 +705,7 @@ fn display_width(_lua: &Lua, text: String) -> LuaResult<usize> {
 /// local t = makima.ui.truncate_text("hello world", 5)
 /// -- t.head == "hello", t.tail == " world"
 #[lua_fn]
-fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<Table> {
+fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<LuaValue> {
     use unicode_width::UnicodeWidthChar;
     let mut width = 0;
     let mut idx = 0;
@@ -442,10 +717,13 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<Table> 
         width += w;
         idx = i + c.len_utf8();
     }
-    let tbl = lua.create_table()?;
-    tbl.set("head", &text[..idx])?;
-    tbl.set("tail", &text[idx..])?;
-    Ok(tbl)
+    to_lua(
+        lua,
+        &TruncatedText {
+            head: &text[..idx],
+            tail: &text[idx..],
+        },
+    )
 }
 
 /// Shows a brief message in the status bar. The message disappears
@@ -602,12 +880,15 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
 async fn open_list_picker(
     lua: Lua,
     #[ctx] tx: flume::Sender<UiAction>,
-    items: mlua::Value,
-    opts: Option<Table>,
-) -> LuaResult<Table> {
-    let (items_table, specs) = crate::api::util::picker::decode_picker_items(&items)?;
-    let config = crate::api::util::picker::decode_picker_opts(opts.as_ref())?;
-    let (on_change, on_timeout) = crate::api::util::picker::decode_picker_callbacks(opts.as_ref());
+    items: PickerItems,
+    opts: Option<PickerOpts>,
+) -> LuaResult<PickerResult> {
+    let PickerItems { originals, specs } = items;
+    let PickerOpts {
+        config,
+        on_change,
+        on_timeout,
+    } = opts.unwrap_or_default();
     let id = crate::api::util::picker::alloc_picker_id();
     // The `AppDataRef` guard is `!Send`, so scope it: the call parks on the
     // reply below and only the id must survive into that future.
@@ -618,7 +899,7 @@ async fn open_list_picker(
         store.insert(
             id,
             PickerCallbackEntry {
-                items: items_table,
+                items: originals,
                 on_change,
                 on_timeout,
             },
@@ -637,11 +918,9 @@ async fn open_list_picker(
         if let Some(store) = lua.app_data_ref::<PickerCallbacks>() {
             store.remove(id);
         }
-        let t = lua.create_table()?;
-        t.set("type", "close")?;
-        return Ok(t);
+        return Ok(PickerResult::Close);
     }
-    let result = match reply_rx.recv_async().await {
+    Ok(match reply_rx.recv_async().await {
         Ok(result) => result,
         // The sender was dropped (the UI process is gone) and its `Done`
         // event never arrives, so drain the callback entry here; the
@@ -652,22 +931,7 @@ async fn open_list_picker(
             }
             PickerResult::Close
         }
-    };
-    let t = lua.create_table()?;
-    match result {
-        PickerResult::Choice(idx) => {
-            t.set("type", "choice")?;
-            t.set("index", idx + 1)?;
-        }
-        PickerResult::Delete(idx) => {
-            t.set("type", "delete")?;
-            t.set("index", idx + 1)?;
-        }
-        PickerResult::Close => {
-            t.set("type", "close")?;
-        }
-    }
-    Ok(t)
+    })
 }
 
 /// Opens a floating or split window that displays the contents of {buf}.
@@ -710,52 +974,14 @@ fn open_win(
     _lua: &Lua,
     #[ctx] tx: flume::Sender<UiAction>,
     buf: mlua::AnyUserData,
-    opts: Table,
+    opts: WinOpts,
 ) -> LuaResult<WinHandle> {
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
-    let title: String = opts.get("title").unwrap_or_default();
-    let cursor_line = opt_bool(&opts, "cursor_line").unwrap_or(false);
-    let footer = parse_footer(&opts)?;
-    let reserved_bottom: usize = opts.get("reserved_bottom").unwrap_or(0);
-    let reserved_top: usize = opts.get("reserved_top").unwrap_or(0);
-    let focus = opt_bool(&opts, "focus").unwrap_or(true);
-    let zindex: u16 = opts.get("zindex").unwrap_or(50);
+    let focus = opts.focus.unwrap_or(true);
+    let config = opts.into_config();
+    let visible = config.visible;
 
-    let width = parse_dimension(&opts, "width", Dimension::Percent(60));
-    let height = parse_dimension(&opts, "height", Dimension::Percent(70));
-    let row: Option<i16> = opts.get("row").ok();
-    let col: Option<i16> = opts.get("col").ok();
-    let anchor = parse_anchor(&opts);
-    let border = parse_border(&opts);
-    let title_pos = parse_title_pos(&opts);
-    let split = parse_split(&opts);
-    let order: u16 = opts.get("order").unwrap_or(50);
-    let visible = opt_bool(&opts, "visible").unwrap_or(true);
-    let needs_input = opt_bool(&opts, "needs_input").unwrap_or(false);
-    let stack = opt_bool(&opts, "stack").unwrap_or(false);
-
-    let config = FloatConfig {
-        width,
-        height,
-        row,
-        col,
-        anchor,
-        border,
-        title,
-        title_pos,
-        footer,
-        zindex,
-        cursor_line,
-        reserved_bottom,
-        reserved_top,
-        split,
-        order,
-        visible,
-        needs_input,
-        stack,
-    };
-
-    let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or(DEFAULT_TERMINAL_SIZE);
     let border_chrome = match config.border {
         Border::None => 0,
         _ => 2,
@@ -813,7 +1039,7 @@ pub(crate) const set_status_content__doc: FnDoc = FnDoc {
 fn set_root_status_content(
     lua: &Lua,
     ctx: UserDataRef<LuaCtx>,
-    spans: Table,
+    spans: RootStatusSpans,
 ) -> LuaResult<Pair<bool>> {
     if in_delegated_tool(lua) {
         return Ok(err_pair("root status requires trusted authority"));
@@ -826,18 +1052,16 @@ fn set_root_status_content(
     {
         return Ok(err_pair("root status requires the pinned TUI root"));
     }
-    let mut content = Vec::new();
-    for entry in spans.sequence_values::<Table>() {
-        let entry = entry?;
-        let text: String = entry.get(1)?;
-        if !text.is_empty() {
-            content.push(StatusEntry {
-                text,
-                style: entry.get(2)?,
-                click: None,
-            });
-        }
-    }
+    let content = spans
+        .0
+        .into_iter()
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, style)| StatusEntry {
+            text,
+            style,
+            click: None,
+        })
+        .collect();
     let mut store = try_pair!(
         lua.app_data_mut::<StatusContentStore>()
             .ok_or("status content unavailable")
@@ -909,11 +1133,11 @@ fn post(
     lua: &Lua,
     ctx: UserDataRef<LuaCtx>,
     text: String,
-    opts: Option<Table>,
+    opts: Option<PostOpts>,
 ) -> LuaResult<Pair<bool>> {
     let target = try_pair!(ctx.trusted(lua));
     if text.trim().is_empty() {
-        return Ok(err_pair(BLANK_POST));
+        return Ok(err_pair(AgentApiError::BlankPost));
     }
     let mut post = Post {
         text,
@@ -921,25 +1145,20 @@ fn post(
         agent: None,
     };
     if let Some(opts) = opts {
-        for entry in opts.pairs::<mlua::Value, mlua::Value>() {
-            let (key, _) = entry?;
-            let known = matches!(&key, mlua::Value::String(name) if POST_OPTIONS.contains(&&*name.to_str()?));
-            if !known {
-                return Ok(err_pair(format!(
-                    "{UNKNOWN_POST_OPTION}: {}",
-                    key.to_string()?
-                )));
-            }
+        if let Some(key) = opts.unknown_key {
+            return Ok(err_pair(format!(
+                "{}: {key}",
+                AgentApiError::UnknownPostOption
+            )));
         }
-        if let Some(level) = opts.get::<Option<String>>("level")? {
+        if let Some(level) = opts.level {
             post.level = try_pair!(PostLevel::parse(&level).ok_or_else(|| format!(
-                "{UNKNOWN_POST_LEVEL} '{level}', expected one of: {}",
+                "{} '{level}', expected one of: {}",
+                AgentApiError::UnknownPostLevel,
                 POST_LEVELS.join(", ")
             )));
         }
-        if let Some(agent) = opts.get::<Option<UserDataRef<LuaAgent>>>("agent")? {
-            post.agent = Some(agent.identity());
-        }
+        post.agent = opts.agent;
     }
     try_pair!(send_post(lua, target, post));
     Ok((Some(true), None))
@@ -960,7 +1179,7 @@ lua_table! {
         display_width, truncate_text, focused_agent, post,
         manual flash, manual action, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_content, set_root_status_content, manual set_status_hint,
-        manual set_window_title,
+        manual set_window_title, manual set_assistant_label, manual set_thinking_label,
     ]
 }
 
@@ -986,11 +1205,9 @@ pub(crate) fn create_ui_table(
     let pending = pending_hint;
     t.set(
         "set_status_content",
-        lua.create_function(move |lua, value: mlua::Value| {
-            if matches!(value, mlua::Value::Nil) {
-                if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
-                    regions.remove_plugin(lua, &p);
-                }
+        lua.create_function(move |lua, spans: Option<Vec<StatusSpanSpec>>| {
+            let Some(spans) = spans else {
+                clear_plugin::<ClickRegions>(lua, &p);
                 let changed = lua
                     .app_data_mut::<StatusContentStore>()
                     .is_some_and(|mut store| store.set(Arc::clone(&p), Vec::new()));
@@ -998,55 +1215,26 @@ pub(crate) fn create_ui_table(
                     publish_status_content_snapshot(lua);
                 }
                 return Ok(());
-            }
-            let mlua::Value::Table(tbl) = value else {
-                return Err(mlua::Error::runtime("set_status_content expects a table"));
             };
-            let mut content = Vec::new();
-            for (index, entry) in tbl.sequence_values::<Table>().enumerate() {
-                let entry = entry?;
-                let text = match entry.get::<mlua::Value>(1)? {
-                    mlua::Value::String(value) => value.to_str()?.to_owned(),
-                    _ => {
-                        return Err(mlua::Error::runtime(
-                            "set_status_content text must be a string",
-                        ));
-                    }
-                };
-                let style = match entry.get::<mlua::Value>(2)? {
-                    mlua::Value::String(value) => value.to_str()?.to_owned(),
-                    _ => {
-                        return Err(mlua::Error::runtime(
-                            "set_status_content style_name must be a string",
-                        ));
-                    }
-                };
-                let click = match entry.get::<mlua::Value>(3) {
-                    Ok(mlua::Value::Function(func)) => {
-                        let id = lua
-                            .app_data_mut::<ClickRegions>()
+            let mut content = Vec::with_capacity(spans.len());
+            for (index, StatusSpanSpec { text, style, click }) in spans.into_iter().enumerate() {
+                let click = match click {
+                    Some(func) => Some(
+                        lua.app_data_mut::<ClickRegions>()
                             .ok_or_else(|| mlua::Error::runtime("click regions unavailable"))?
-                            .register(lua, &p, index, func)?;
-                        Some(id)
-                    }
-                    Ok(mlua::Value::Nil) | Err(_) => {
+                            .register(lua, &p, index, func)?,
+                    ),
+                    None => {
                         if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
                             regions.clear_entry(lua, &p, index)?;
                         }
                         None
                     }
-                    Ok(_) => {
-                        return Err(mlua::Error::runtime(
-                            "set_status_content click must be a function or nil",
-                        ));
-                    }
                 };
-                content.push(crate::api::util::command::StatusEntry { text, style, click });
+                content.push(StatusEntry { text, style, click });
             }
-            if content.is_empty()
-                && let Some(mut regions) = lua.app_data_mut::<ClickRegions>()
-            {
-                regions.remove_plugin(lua, &p);
+            if content.is_empty() {
+                clear_plugin::<ClickRegions>(lua, &p);
             }
             if let Some(mut regions) = lua.app_data_mut::<ClickRegions>() {
                 let len = content.len();
@@ -1070,60 +1258,39 @@ pub(crate) fn create_ui_table(
         })?,
     )?;
 
+    for (name, kind) in [
+        ("set_assistant_label", label::MessageLabel::Assistant),
+        ("set_thinking_label", label::MessageLabel::Thinking),
+    ] {
+        let p = Arc::clone(&plugin);
+        t.set(
+            name,
+            lua.create_function(move |lua, func: Option<Function>| {
+                label::set_policy(lua, kind, &p, func)
+            })?,
+        )?;
+    }
+
     let p = Arc::clone(&plugin);
     t.set(
         "set_status_hint",
-        lua.create_function(move |lua, value: mlua::Value| {
+        lua.create_function(move |lua, spans: Option<Vec<HintSpan>>| {
+            let spans: Option<Vec<(String, String)>> = spans.map(|spans| {
+                spans
+                    .into_iter()
+                    .map(|HintSpan(key, label)| (key, label))
+                    .collect()
+            });
             if crate::runtime::loading_plugin_is(lua, &p)
                 && let Some(pending) = &pending
             {
-                let spans = match value {
-                    mlua::Value::Nil => None,
-                    mlua::Value::Table(tbl) => Some(
-                        tbl.sequence_values::<Table>()
-                            .map(|entry| {
-                                let entry = entry?;
-                                Ok((
-                                    entry.get::<String>(1)?,
-                                    entry.get::<String>(2).unwrap_or_default(),
-                                ))
-                            })
-                            .collect::<LuaResult<_>>()?,
-                    ),
-                    _ => {
-                        return Err(mlua::Error::runtime(
-                            "set_status_hint expects a table or nil",
-                        ));
-                    }
-                };
                 *pending.lock_unpoisoned() = spans;
                 return Ok(());
             }
-            match value {
-                mlua::Value::Nil => {
-                    if let Some(mut store) = lua.app_data_mut::<HintStore>() {
-                        store.clear_plugin(&p);
-                    }
-                }
-                mlua::Value::Table(tbl) => {
-                    let spans: Vec<(String, String)> = tbl
-                        .sequence_values::<Table>()
-                        .map(|entry| {
-                            let entry = entry?;
-                            Ok((
-                                entry.get::<String>(1)?,
-                                entry.get::<String>(2).unwrap_or_default(),
-                            ))
-                        })
-                        .collect::<LuaResult<_>>()?;
-                    if let Some(mut store) = lua.app_data_mut::<HintStore>() {
-                        store.set(Arc::clone(&p), spans);
-                    }
-                }
-                _ => {
-                    return Err(mlua::Error::runtime(
-                        "set_status_hint expects a table or nil",
-                    ));
+            if let Some(mut store) = lua.app_data_mut::<HintStore>() {
+                match spans {
+                    Some(spans) => store.set(Arc::clone(&p), spans),
+                    None => store.clear_plugin(&p),
                 }
             }
             publish_hint_snapshot(lua);
@@ -1134,75 +1301,25 @@ pub(crate) fn create_ui_table(
     Ok(t)
 }
 
-pub(crate) fn try_parse_dimension(tbl: &Table, key: &str) -> Option<Dimension> {
-    if let Ok(s) = tbl.get::<String>(key)
-        && let Some(pct) = s.strip_suffix('%')
-        && let Ok(v) = pct.parse::<u16>()
-    {
-        return Some(Dimension::Percent(v));
-    }
-    if let Ok(v) = tbl.get::<u16>(key) {
-        return Some(Dimension::Abs(v));
-    }
-    None
-}
-
-pub(crate) fn parse_dimension(tbl: &Table, key: &str, default: Dimension) -> Dimension {
-    try_parse_dimension(tbl, key).unwrap_or(default)
-}
-
-fn parse_anchor(tbl: &Table) -> Anchor {
-    tbl.get::<String>("anchor")
-        .map(|s| Anchor::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_split(tbl: &Table) -> Split {
-    tbl.get::<String>("split")
-        .map(|s| Split::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_border(tbl: &Table) -> Border {
-    tbl.get::<String>("border")
-        .map(|s| Border::parse(&s))
-        .unwrap_or_default()
-}
-
-fn parse_title_pos(tbl: &Table) -> TitlePos {
-    tbl.get::<String>("title_pos")
-        .map(|s| TitlePos::parse(&s))
-        .unwrap_or_default()
-}
-
-fn segments_to_lua_lines(
-    lua: &Lua,
-    lines: &[Vec<makima_highlight::StyledSegment>],
-) -> LuaResult<Table> {
-    let result = lua.create_table_with_capacity(lines.len(), 0)?;
-    for (i, segs) in lines.iter().enumerate() {
-        let line_tbl = lua.create_table_with_capacity(segs.len(), 0)?;
-        for (j, seg) in segs.iter().enumerate() {
-            let span = lua.create_table_with_capacity(2, 0)?;
-            span.raw_set(1, seg.text.as_str())?;
-            let style = lua.create_table_with_capacity(0, 4)?;
-            let (r, g, b) = seg.fg;
-            style.raw_set("fg", format!("#{r:02x}{g:02x}{b:02x}"))?;
-            if seg.bold {
-                style.raw_set("bold", true)?;
-            }
-            if seg.italic {
-                style.raw_set("italic", true)?;
-            }
-            if seg.underline {
-                style.raw_set("underline", true)?;
-            }
-            span.raw_set(2, style)?;
-            line_tbl.raw_set(i32::try_from(j + 1).unwrap(), span)?;
-        }
-        result.raw_set(i32::try_from(i + 1).unwrap(), line_tbl)?;
-    }
-    Ok(result)
+fn highlighted_lines(lines: Vec<Vec<StyledSegment>>) -> Vec<SnapshotLine> {
+    lines
+        .into_iter()
+        .map(|segments| SnapshotLine {
+            spans: segments
+                .into_iter()
+                .map(|segment| SnapshotSpan {
+                    style: SpanStyle::Inline(InlineStyle {
+                        fg: Some(segment.fg),
+                        bold: segment.bold,
+                        italic: segment.italic,
+                        underline: segment.underline,
+                        ..InlineStyle::default()
+                    }),
+                    text: segment.text,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// Most spans become a named style string. `Highlight` tokens carry their
@@ -1210,41 +1327,31 @@ fn segments_to_lua_lines(
 ///
 /// No wildcard arm on `StyleToken`: adding a variant is a compile error
 /// here, so we can't forget to map it.
-fn span_style_to_lua(lua: &Lua, span: &makima_markdown::render::Span) -> LuaResult<mlua::Value> {
-    use makima_markdown::render::StyleToken;
-
-    let v = match &span.style {
-        StyleToken::Text => {
-            let name = emphasis_style_name(span.emphasis);
-            mlua::Value::String(lua.create_string(name)?)
-        }
-        StyleToken::InlineCode => mlua::Value::String(lua.create_string("inline_code")?),
+fn markdown_style(span: &MarkdownSpan) -> SpanStyle {
+    let name = match &span.style {
+        StyleToken::Text => emphasis_style_name(span.emphasis),
+        StyleToken::InlineCode => "inline_code",
         StyleToken::Highlight {
             fg,
             bold,
             italic,
             underline,
         } => {
-            let tbl = lua.create_table()?;
-            tbl.set("fg", format!("#{:02x}{:02x}{:02x}", fg.0, fg.1, fg.2))?;
-            if *bold {
-                tbl.set("bold", true)?;
-            }
-            if *italic {
-                tbl.set("italic", true)?;
-            }
-            if *underline {
-                tbl.set("underline", true)?;
-            }
-            mlua::Value::Table(tbl)
+            return SpanStyle::Inline(InlineStyle {
+                fg: Some(*fg),
+                bold: *bold,
+                italic: *italic,
+                underline: *underline,
+                ..InlineStyle::default()
+            });
         }
-        StyleToken::CodeBar => mlua::Value::String(lua.create_string("code_gutter")?),
-        StyleToken::Heading => mlua::Value::String(lua.create_string("heading")?),
-        StyleToken::ListMarker => mlua::Value::String(lua.create_string("list_marker")?),
-        StyleToken::TableBorder => mlua::Value::String(lua.create_string("table_border")?),
-        StyleToken::HorizontalRule => mlua::Value::String(lua.create_string("horizontal_rule")?),
+        StyleToken::CodeBar => "code_gutter",
+        StyleToken::Heading => "heading",
+        StyleToken::ListMarker => "list_marker",
+        StyleToken::TableBorder => "table_border",
+        StyleToken::HorizontalRule => "horizontal_rule",
     };
-    Ok(v)
+    SpanStyle::Named(name.to_owned())
 }
 
 /// Flatten `Emphasis` to a single named style. Strike wins over bold/italic
@@ -1264,949 +1371,21 @@ fn emphasis_style_name(e: makima_markdown::Emphasis) -> &'static str {
     }
 }
 
-fn markdown_lines_to_lua(lua: &Lua, lines: &[makima_markdown::render::Line]) -> LuaResult<Table> {
-    let result = lua.create_table_with_capacity(lines.len(), 0)?;
-    for (i, rendered) in lines.iter().enumerate() {
-        let line_tbl = lua.create_table_with_capacity(rendered.spans.len(), 0)?;
-        for (j, sp) in rendered.spans.iter().enumerate() {
-            let span_tbl = lua.create_table_with_capacity(2, 0)?;
-            span_tbl.raw_set(1, sp.text.as_str())?;
-            span_tbl.raw_set(2, span_style_to_lua(lua, sp)?)?;
-            line_tbl.raw_set(i32::try_from(j + 1).unwrap(), span_tbl)?;
-        }
-        result.raw_set(i32::try_from(i + 1).unwrap(), line_tbl)?;
-    }
-    Ok(result)
+fn markdown_lines(lines: Vec<MarkdownLine>) -> Vec<SnapshotLine> {
+    lines
+        .into_iter()
+        .map(|line| SnapshotLine {
+            spans: line
+                .spans
+                .into_iter()
+                .map(|span| SnapshotSpan {
+                    style: markdown_style(&span),
+                    text: span.text,
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use makima_highlight::StyledSegment;
-    use mlua::Lua;
-    use test_case::test_case;
-
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
-    const MISSING_KEY: &str = "missing";
-    const ORANGE_HEX: &str = "#ff8000";
-
-    #[test_case("show_all_thinking", BuiltinAction::ShowAllThinking ; "show")]
-    #[test_case("collapse_all_thinking", BuiltinAction::CollapseAllThinking ; "collapse")]
-    fn thinking_action_sends_builtin(name: &str, expected: BuiltinAction) {
-        let lua = Lua::new();
-        let (tx, rx) = flume::unbounded();
-        assert_eq!(action(&lua, tx, name.into()).unwrap(), (Some(true), None));
-        assert!(matches!(rx.try_recv(), Ok(UiAction::Builtin(actual)) if actual == expected));
-    }
-
-    #[test_case(false ; "no_target")]
-    #[test_case(true ; "delegated")]
-    fn editor_does_not_resolve_focus_without_a_pinned_subject(delegated: bool) {
-        struct Services;
-        impl crate::orchestration::OrchestrationServices for Services {
-            fn resolve_target(
-                &self,
-                _: Option<&makima_commands::CommandInvocation>,
-            ) -> Result<Option<crate::orchestration::TrustedTarget>, String> {
-                panic!("editor must not resolve current focus");
-            }
-        }
-        let lua = Lua::new();
-        lua.set_app_data(crate::orchestration::OrchestrationServicesSlot(Some(
-            Arc::new(Services),
-        )));
-        let scope = crate::runtime::TaskScope::detached(&lua);
-        if delegated {
-            crate::runtime::lock_cell(scope.handle()).delegated_tool = Some(Default::default());
-        }
-        let (tx, rx) = flume::unbounded();
-        assert_eq!(
-            smol::block_on(open_editor(lua.clone(), tx, "plan.md".into())).unwrap(),
-            -1
-        );
-        assert!(rx.is_empty());
-    }
-
-    #[test_case(false ; "active_own_agent")]
-    #[test_case(true ; "expired_turn")]
-    fn delegated_editor_uses_only_its_active_turn(expired: bool) {
-        struct Services;
-        impl crate::orchestration::OrchestrationServices for Services {
-            fn resolve_target(
-                &self,
-                _: Option<&makima_commands::CommandInvocation>,
-            ) -> Result<Option<crate::orchestration::TrustedTarget>, String> {
-                panic!("delegated editor must not resolve focus");
-            }
-
-            fn validate_target(&self, target: &AgentRef) -> Result<(), String> {
-                target.validate_live().map_err(|error| error.to_string())
-            }
-        }
-        use makima_agent::{
-            ActorBackend, AgentInput, AgentLimits, AgentManagerHandle, AgentRef, BackendResult,
-            ControlWork, CurrentManagedTurn, TurnContext, WorkKind, actor::ActorHistory,
-        };
-        use std::{future::Future, pin::Pin};
-
-        struct Backend(flume::Sender<CurrentManagedTurn>, flume::Receiver<()>);
-        impl ActorBackend for Backend {
-            fn run_turn<'a>(
-                &'a mut self,
-                _: ActorHistory<'a>,
-                context: TurnContext,
-                _: AgentInput,
-                _: WorkKind,
-            ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-                Box::pin(async move {
-                    self.0.send(context.managed_turn.unwrap()).unwrap();
-                    self.1.recv_async().await.unwrap();
-                    BackendResult::SetupFailed(None)
-                })
-            }
-            fn run_control<'a>(
-                &'a mut self,
-                _: ActorHistory<'a>,
-                _: TurnContext,
-                _: &'a ControlWork,
-            ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-                unreachable!()
-            }
-            fn run_compact<'a>(
-                &'a mut self,
-                _: ActorHistory<'a>,
-                _: TurnContext,
-                _: Option<&'a str>,
-            ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-                unreachable!()
-            }
-        }
-        smol::block_on(async {
-            let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
-            let (entered_tx, entered_rx) = flume::bounded(1);
-            let (release_tx, release_rx) = flume::bounded(1);
-            let root = manager
-                .create_root(Vec::new(), None, Box::new(Backend(entered_tx, release_rx)))
-                .await
-                .unwrap();
-            let ticket = manager
-                .actor(root.id())
-                .unwrap()
-                .admit_turn(
-                    AgentInput {
-                        message: "editor".into(),
-                        images: Vec::new(),
-                        preamble: Vec::new(),
-                        prompt: None,
-                    },
-                    None,
-                    String::new(),
-                )
-                .unwrap();
-            let turn = entered_rx.recv_async().await.unwrap();
-            if expired {
-                release_tx.send(()).unwrap();
-                ticket.wait().await;
-            }
-            let lua = Lua::new();
-            lua.set_app_data(crate::orchestration::OrchestrationServicesSlot(Some(
-                Arc::new(Services),
-            )));
-            let scope = crate::runtime::TaskScope::detached(&lua);
-            {
-                let mut cell = crate::runtime::lock_cell(scope.handle());
-                cell.delegated_tool = Some(Default::default());
-                cell.managed_turn = Some(turn);
-            }
-            let (tx, rx) = flume::unbounded();
-            let request = open_editor(lua.clone(), tx, "plan.md".into());
-            if expired {
-                assert_eq!(request.await.unwrap(), -1);
-                assert!(rx.is_empty());
-            } else {
-                let consume = async {
-                    let UiAction::OpenEditor {
-                        target, reply_tx, ..
-                    } = rx.recv_async().await.unwrap()
-                    else {
-                        panic!("expected editor request");
-                    };
-                    assert_eq!(target.unwrap().id(), root.id());
-                    reply_tx.send(0).unwrap();
-                };
-                let (code, ()) = futures_lite::future::zip(request, consume).await;
-                assert_eq!(code.unwrap(), 0);
-                release_tx.send(()).unwrap();
-                ticket.wait().await;
-            }
-            manager.shutdown(SHUTDOWN_TIMEOUT).await;
-        });
-    }
-
-    #[test]
-    fn standalone_editor_roundtrip_preserves_exit_code() {
-        smol::block_on(async {
-            let lua = Lua::new();
-            let (tx, rx) = flume::unbounded();
-            let request = open_editor(lua, tx, "plan.md".into());
-            let consume = async {
-                let UiAction::OpenEditor {
-                    target,
-                    path,
-                    reply_tx,
-                } = rx.recv_async().await.unwrap()
-                else {
-                    panic!("expected editor request");
-                };
-                assert!(target.is_none());
-                assert_eq!(path, PathBuf::from("plan.md"));
-                reply_tx.send(0).unwrap();
-            };
-            let (code, ()) = futures_lite::future::zip(request, consume).await;
-            assert_eq!(code.unwrap(), 0);
-        });
-    }
-
-    fn footer_entry(lua: &Lua, key: &str, label: &str) -> Table {
-        let t = lua.create_table().unwrap();
-        t.raw_set(1, key).unwrap();
-        t.raw_set(2, label).unwrap();
-        t
-    }
-
-    #[test]
-    fn parse_footer_missing_returns_empty() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert!(parse_footer(&tbl).unwrap().is_empty());
-    }
-
-    #[test]
-    fn parse_footer_non_table_value_returns_empty() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("footer", "not a table").unwrap();
-        assert!(parse_footer(&tbl).unwrap().is_empty());
-    }
-
-    #[test]
-    fn parse_footer_preserves_entry_order() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        let entries = lua.create_table().unwrap();
-        entries.raw_set(1, footer_entry(&lua, "q", "quit")).unwrap();
-        entries.raw_set(2, footer_entry(&lua, "j", "down")).unwrap();
-        entries.raw_set(3, footer_entry(&lua, "k", "up")).unwrap();
-        tbl.raw_set("footer", entries).unwrap();
-
-        let parsed = parse_footer(&tbl).unwrap();
-        assert_eq!(
-            parsed,
-            vec![
-                ("q".into(), "quit".into()),
-                ("j".into(), "down".into()),
-                ("k".into(), "up".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_footer_missing_label_errors() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        let entries = lua.create_table().unwrap();
-        let one_elem = lua.create_table().unwrap();
-        one_elem.raw_set(1, "q").unwrap();
-        entries.raw_set(1, one_elem).unwrap();
-        tbl.raw_set("footer", entries).unwrap();
-
-        assert!(parse_footer(&tbl).is_err());
-    }
-
-    #[test]
-    fn parse_footer_non_string_element_errors() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        let entries = lua.create_table().unwrap();
-        let bad = lua.create_table().unwrap();
-        bad.raw_set(1, "q").unwrap();
-        bad.raw_set(2, lua.create_table().unwrap()).unwrap();
-        entries.raw_set(1, bad).unwrap();
-        tbl.raw_set("footer", entries).unwrap();
-
-        assert!(parse_footer(&tbl).is_err());
-    }
-
-    #[test]
-    fn try_parse_dimension_numeric_is_abs() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", 42u16).unwrap();
-        assert_eq!(try_parse_dimension(&tbl, "width"), Some(Dimension::Abs(42)));
-    }
-
-    #[test_case("0%", Dimension::Percent(0) ; "zero_percent")]
-    #[test_case("50%", Dimension::Percent(50) ; "half_percent")]
-    #[test_case("100%", Dimension::Percent(100) ; "full_percent")]
-    #[test_case("200%", Dimension::Percent(200) ; "over_hundred_accepted")]
-    fn try_parse_dimension_percent_strings(input: &str, expected: Dimension) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", input).unwrap();
-        assert_eq!(try_parse_dimension(&tbl, "width"), Some(expected));
-    }
-
-    #[test]
-    fn try_parse_dimension_missing_key_is_none() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert!(try_parse_dimension(&tbl, MISSING_KEY).is_none());
-    }
-
-    #[test]
-    fn try_parse_dimension_non_numeric_string_is_none() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", "abc").unwrap();
-        assert!(try_parse_dimension(&tbl, "width").is_none());
-    }
-
-    #[test]
-    fn try_parse_dimension_malformed_percent_is_none() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", "xx%").unwrap();
-        assert!(try_parse_dimension(&tbl, "width").is_none());
-    }
-
-    #[test]
-    fn parse_dimension_missing_key_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        let default = Dimension::Percent(60);
-        assert_eq!(parse_dimension(&tbl, MISSING_KEY, default), default);
-    }
-
-    #[test]
-    fn parse_dimension_invalid_value_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("width", "garbage").unwrap();
-        let default = Dimension::Abs(80);
-        assert_eq!(parse_dimension(&tbl, "width", default), default);
-    }
-
-    #[test_case("NW", Anchor::NW ; "nw")]
-    #[test_case("NE", Anchor::NE ; "ne")]
-    #[test_case("SW", Anchor::SW ; "sw")]
-    #[test_case("SE", Anchor::SE ; "se")]
-    #[test_case("garbage", Anchor::NW ; "invalid_falls_back_to_default")]
-    fn parse_anchor_cases(input: &str, expected: Anchor) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("anchor", input).unwrap();
-        assert_eq!(parse_anchor(&tbl), expected);
-    }
-
-    #[test]
-    fn parse_anchor_missing_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert_eq!(parse_anchor(&tbl), Anchor::default());
-    }
-
-    #[test_case("none", Border::None ; "none")]
-    #[test_case("single", Border::Single ; "single")]
-    #[test_case("double", Border::Double ; "double")]
-    #[test_case("rounded", Border::Rounded ; "rounded")]
-    #[test_case("garbage", Border::Rounded ; "invalid_falls_back_to_default")]
-    fn parse_border_cases(input: &str, expected: Border) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("border", input).unwrap();
-        assert_eq!(parse_border(&tbl), expected);
-    }
-
-    #[test]
-    fn parse_border_missing_uses_default() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        assert_eq!(parse_border(&tbl), Border::default());
-    }
-
-    #[test_case("left", TitlePos::Left ; "left")]
-    #[test_case("center", TitlePos::Center ; "center")]
-    #[test_case("right", TitlePos::Right ; "right")]
-    #[test_case("garbage", TitlePos::Left ; "invalid_falls_back_to_default")]
-    fn parse_title_pos_cases(input: &str, expected: TitlePos) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set("title_pos", input).unwrap();
-        assert_eq!(parse_title_pos(&tbl), expected);
-    }
-
-    fn seg(text: &str, bold: bool) -> StyledSegment {
-        StyledSegment {
-            text: text.into(),
-            fg: (255, 128, 0),
-            bold,
-            italic: false,
-            underline: false,
-        }
-    }
-
-    #[test]
-    fn segments_to_lua_lines_empty_input() {
-        let lua = Lua::new();
-        let result = segments_to_lua_lines(&lua, &[]).unwrap();
-        assert_eq!(result.len().unwrap(), 0);
-    }
-
-    #[test]
-    fn segments_to_lua_lines_shape_and_fg_hex() {
-        let lua = Lua::new();
-        let lines = vec![vec![seg("fn ", true), seg("main", false)]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
-
-        assert_eq!(result.len().unwrap(), 1);
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(line.len().unwrap(), 2);
-
-        let span: Table = line.get(1).unwrap();
-        let text: String = span.get(1).unwrap();
-        assert_eq!(text, "fn ");
-        let style: Table = span.get(2).unwrap();
-        let fg: String = style.get("fg").unwrap();
-        assert_eq!(fg, ORANGE_HEX);
-        let bold: bool = style.get("bold").unwrap();
-        assert!(bold);
-        assert!(style.get::<Option<bool>>("italic").unwrap().is_none());
-
-        let span2: Table = line.get(2).unwrap();
-        let text2: String = span2.get(1).unwrap();
-        assert_eq!(text2, "main");
-        let style2: Table = span2.get(2).unwrap();
-        assert!(style2.get::<Option<bool>>("bold").unwrap().is_none());
-    }
-
-    #[test]
-    fn segments_to_lua_lines_preserves_utf8() {
-        let lua = Lua::new();
-        let utf8 = "héllo 🦀 ✨";
-        let lines = vec![vec![seg(utf8, false)]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
-        let line: Table = result.get(1).unwrap();
-        let span: Table = line.get(1).unwrap();
-        let text: String = span.get(1).unwrap();
-        assert_eq!(text, utf8);
-    }
-
-    const STYLE_BOLD: &str = "bold";
-    const STYLE_BOLD_ITALIC: &str = "bold_italic";
-    const STYLE_HEADING: &str = "heading";
-    const STYLE_LIST_MARKER: &str = "list_marker";
-    const STYLE_HR: &str = "horizontal_rule";
-    const STYLE_PLAIN: &str = "";
-    const STYLE_CODE: &str = "inline_code";
-    const STYLE_CODE_BAR: &str = "code_gutter";
-    const STYLE_ITALIC: &str = "italic";
-    const STYLE_STRIKE: &str = "strikethrough";
-    const STYLE_TABLE_BORDER: &str = "table_border";
-    const MD_WIDTH: u16 = 80;
-
-    fn render_markdown(lua: &Lua, input: &str) -> Table {
-        let lines = makima_markdown::render::render(input, MD_WIDTH);
-        markdown_lines_to_lua(lua, &lines).unwrap()
-    }
-
-    fn span_style(line: &Table, idx: usize) -> String {
-        let span: Table = line.get(idx).unwrap();
-        match span.get::<mlua::Value>(2).unwrap() {
-            mlua::Value::String(s) => s.to_str().unwrap().to_string(),
-            other => panic!("expected string style, got {other:?}"),
-        }
-    }
-
-    fn span_text(line: &Table, idx: usize) -> String {
-        let span: Table = line.get(idx).unwrap();
-        span.get::<String>(1).unwrap()
-    }
-
-    #[test]
-    fn markdown_returns_named_styles() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "hello **world**");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_text(&line, 1), "hello ");
-        assert_eq!(span_style(&line, 1), STYLE_PLAIN);
-        assert_eq!(span_text(&line, 2), "world");
-        assert_eq!(span_style(&line, 2), STYLE_BOLD);
-    }
-
-    #[test]
-    fn markdown_bold_italic_emits_bold_italic_not_collapsed_to_bold() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "***x***");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_style(&line, 1), STYLE_BOLD_ITALIC);
-    }
-
-    #[test]
-    fn markdown_unknown_constructs_fall_through_as_plain() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "a*b");
-        let line: Table = result.get(1).unwrap();
-        for i in 1..=line.len().unwrap() {
-            assert_eq!(span_style(&line, i as usize), STYLE_PLAIN);
-        }
-    }
-
-    #[test]
-    fn markdown_code_span_uses_inline_code_style() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "x `y` z");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_style(&line, 2), STYLE_CODE);
-    }
-
-    #[test]
-    fn markdown_heading_overrides_inline_emphasis_with_heading_style() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "# hello **world**");
-        let line: Table = result.get(1).unwrap();
-        for i in 1..=line.len().unwrap() {
-            assert_eq!(
-                span_style(&line, i as usize),
-                STYLE_HEADING,
-                "span {i} should be heading-styled"
-            );
-        }
-    }
-
-    #[test]
-    fn markdown_list_marker_styled_separately_from_item_content() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "- **item**");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_style(&line, 1), STYLE_LIST_MARKER);
-        assert_eq!(span_text(&line, 1), "• ");
-        assert_eq!(span_style(&line, 2), STYLE_BOLD);
-        assert_eq!(span_text(&line, 2), "item");
-    }
-
-    #[test]
-    fn markdown_horizontal_rule_emits_hr_span_filled_to_width() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "---");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(line.len().unwrap(), 1);
-        assert_eq!(span_style(&line, 1), STYLE_HR);
-        let text = span_text(&line, 1);
-        assert_eq!(text.chars().count(), MD_WIDTH as usize);
-        assert!(text.chars().all(|c| c == '─'));
-    }
-
-    #[test]
-    fn markdown_code_inside_bold_collapses_to_inline_code_at_lua_boundary() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "**`code`**");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_style(&line, 1), STYLE_CODE);
-    }
-
-    #[test]
-    fn markdown_multiline_emits_one_lua_line_per_logical_line() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "line one\nline two\nline three");
-        assert_eq!(result.len().unwrap(), 3);
-        let l1: Table = result.get(1).unwrap();
-        let l2: Table = result.get(2).unwrap();
-        let l3: Table = result.get(3).unwrap();
-        assert_eq!(span_text(&l1, 1), "line one");
-        assert_eq!(span_text(&l2, 1), "line two");
-        assert_eq!(span_text(&l3, 1), "line three");
-    }
-
-    #[test]
-    fn markdown_italic_alone_surfaces_as_italic_style() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "*italic*");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_text(&line, 1), "italic");
-        assert_eq!(span_style(&line, 1), STYLE_ITALIC);
-    }
-
-    #[test]
-    fn markdown_strikethrough_surfaces_as_strikethrough_style() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "~~gone~~");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_text(&line, 1), "gone");
-        assert_eq!(span_style(&line, 1), STYLE_STRIKE);
-    }
-
-    #[test]
-    fn markdown_ordered_list_marker_text_and_style() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "1. foo");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_text(&line, 1), "1. ");
-        assert_eq!(span_style(&line, 1), STYLE_LIST_MARKER);
-        assert_eq!(span_text(&line, 2), "foo");
-        assert_eq!(span_style(&line, 2), STYLE_PLAIN);
-    }
-
-    #[test]
-    fn markdown_ordered_list_marker_keeps_list_marker_style_with_bold_content() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "1. **item**");
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_style(&line, 1), STYLE_LIST_MARKER);
-        assert_eq!(span_style(&line, 2), STYLE_BOLD);
-        assert_eq!(span_text(&line, 2), "item");
-    }
-
-    #[test]
-    fn markdown_code_fence_emits_code_bar_prefix_with_highlight_span_tables() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "```rust\nfn x() {}\n```");
-        let lines = result.len().unwrap();
-        let code_line: Table = (1..=lines)
-            .find_map(|i| {
-                let line: Table = result.get(i).ok()?;
-                (line.len().ok()? > 0
-                    && line
-                        .get::<Table>(1)
-                        .and_then(|s| s.get::<String>(2))
-                        .ok()
-                        .is_some_and(|s| s == STYLE_CODE_BAR))
-                .then_some(line)
-            })
-            .expect("code bar line");
-        assert_eq!(span_style(&code_line, 1), STYLE_CODE_BAR);
-        let content_span: Table = code_line.get(2).unwrap();
-        let style = content_span.get::<mlua::Value>(2).unwrap();
-        assert!(
-            matches!(style, mlua::Value::Table(_)),
-            "highlight span style must be an inline table"
-        );
-    }
-
-    #[test_case("# a" ; "h1")]
-    #[test_case("## a" ; "h2")]
-    #[test_case("### a" ; "h3")]
-    #[test_case("###### a" ; "h6")]
-    fn markdown_heading_levels_all_surface_as_heading_style(input: &str) {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, input);
-        let line: Table = result.get(1).unwrap();
-        assert_eq!(span_style(&line, 1), STYLE_HEADING);
-    }
-
-    fn seg_full(text: &str, bold: bool, italic: bool, underline: bool) -> StyledSegment {
-        StyledSegment {
-            text: text.into(),
-            fg: (255, 128, 0),
-            bold,
-            italic,
-            underline,
-        }
-    }
-
-    #[test]
-    fn segments_to_lua_lines_modifier_flags_only_present_when_true() {
-        let lua = Lua::new();
-        let lines = vec![vec![
-            seg_full("a", false, true, true),
-            seg_full("b", false, false, false),
-        ]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
-        let line: Table = result.get(1).unwrap();
-        let s1: Table = line.get(1).unwrap();
-        let st1: Table = s1.get(2).unwrap();
-        assert!(st1.get::<bool>("italic").unwrap());
-        assert!(st1.get::<bool>("underline").unwrap());
-        let s2: Table = line.get(2).unwrap();
-        let st2: Table = s2.get(2).unwrap();
-        assert!(st2.get::<Option<bool>>("italic").unwrap().is_none());
-        assert!(st2.get::<Option<bool>>("underline").unwrap().is_none());
-    }
-
-    #[test]
-    fn segments_to_lua_lines_preserves_line_order() {
-        let lua = Lua::new();
-        let lines = vec![vec![seg("a", false)], vec![seg("b", false)]];
-        let result = segments_to_lua_lines(&lua, &lines).unwrap();
-        assert_eq!(result.len().unwrap(), 2);
-        let l1: Table = result.get(1).unwrap();
-        let l2: Table = result.get(2).unwrap();
-        let s1: Table = l1.get(1).unwrap();
-        let s2: Table = l2.get(1).unwrap();
-        assert_eq!(s1.get::<String>(1).unwrap(), "a");
-        assert_eq!(s2.get::<String>(1).unwrap(), "b");
-    }
-
-    #[test]
-    fn markdown_table_has_border_and_data_spans() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "| col1 | col2 |\n|------|------|\n| a    | b    |");
-        let mut saw_border = false;
-        let mut saw_plain = false;
-        for i in 1..=result.len().unwrap() {
-            let line: Table = result.get(i).unwrap();
-            for j in 1..=line.len().unwrap() {
-                let span: Table = line.get(j).unwrap();
-                if let mlua::Value::String(s) = span.get::<mlua::Value>(2).unwrap() {
-                    let s = s.to_str().unwrap();
-                    if s == STYLE_TABLE_BORDER {
-                        saw_border = true;
-                    } else if s == STYLE_PLAIN {
-                        saw_plain = true;
-                    }
-                }
-            }
-        }
-        assert!(saw_border, "table must have border spans");
-        assert!(saw_plain, "table must have data/content spans");
-    }
-
-    #[test]
-    fn markdown_large_input_does_not_panic() {
-        let lua = Lua::new();
-        let mut input = String::with_capacity(2048);
-        for i in 0..200 {
-            input.push_str(&format!(
-                "# h{i}\n\npara **b{i}** *i{i}* `c{i}` ~~s{i}~~\n\n- item {i}\n\n"
-            ));
-        }
-        assert!(input.len() >= 2000);
-        let result = render_markdown(&lua, &input);
-        assert!(result.len().unwrap() > 0);
-    }
-
-    #[test]
-    fn markdown_code_inside_heading_keeps_inline_code_style() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "# foo `bar`");
-        let line: Table = result.get(1).unwrap();
-        let bar_idx = (1..=line.len().unwrap())
-            .find(|&i| span_text(&line, i as usize) == "bar")
-            .expect("bar span");
-        assert_eq!(span_style(&line, bar_idx as usize), STYLE_CODE);
-        let foo_idx = (1..=line.len().unwrap())
-            .find(|&i| span_text(&line, i as usize).contains("foo"))
-            .expect("foo span");
-        assert_eq!(span_style(&line, foo_idx as usize), STYLE_HEADING);
-    }
-
-    #[test_case(false, false, false, false, "" ; "default_emphasis_is_empty")]
-    #[test_case(true, false, false, false, "bold" ; "bold_only")]
-    #[test_case(false, true, false, false, "italic" ; "italic_only")]
-    #[test_case(true, true, false, false, "bold_italic" ; "bold_and_italic")]
-    #[test_case(false, false, true, false, "strikethrough" ; "strike_only")]
-    #[test_case(true, false, true, false, "strikethrough" ; "strike_wins_over_bold")]
-    #[test_case(false, true, true, false, "strikethrough" ; "strike_wins_over_italic")]
-    #[test_case(false, false, false, true, "" ; "underline_alone_not_surfaced")]
-    #[test_case(true, false, false, true, "bold" ; "underline_ignored_with_bold")]
-    fn emphasis_style_name_combos(
-        bold: bool,
-        italic: bool,
-        strike: bool,
-        underline: bool,
-        expected: &str,
-    ) {
-        let e = makima_markdown::Emphasis {
-            bold,
-            italic,
-            strike,
-            underline,
-        };
-        assert_eq!(emphasis_style_name(e), expected);
-    }
-
-    #[test]
-    fn span_style_to_lua_highlight() {
-        let lua = Lua::new();
-        for (bold, italic, underline) in [(true, false, false), (true, true, true)] {
-            let span = makima_markdown::render::Span {
-                text: "tok".into(),
-                style: makima_markdown::render::StyleToken::Highlight {
-                    fg: (255, 128, 0),
-                    bold,
-                    italic,
-                    underline,
-                },
-                emphasis: makima_markdown::Emphasis::default(),
-            };
-            let val = span_style_to_lua(&lua, &span).unwrap();
-            let tbl = match val {
-                mlua::Value::Table(t) => t,
-                other => panic!("expected table, got {other:?}"),
-            };
-            assert_eq!(tbl.get::<String>("fg").unwrap(), ORANGE_HEX);
-            assert_eq!(tbl.get::<bool>("bold").unwrap(), bold);
-            assert_eq!(
-                tbl.get::<Option<bool>>("italic").unwrap().unwrap_or(false),
-                italic
-            );
-            assert_eq!(
-                tbl.get::<Option<bool>>("underline")
-                    .unwrap()
-                    .unwrap_or(false),
-                underline
-            );
-        }
-    }
-
-    #[test]
-    fn markdown_mixed_document_routes_styles_per_block_kind() {
-        let lua = Lua::new();
-        let result = render_markdown(&lua, "# Title\n\nBody **bold** here.\n\n- item");
-        assert!(result.len().unwrap() >= 5);
-
-        let heading_line: Table = result.get(1).unwrap();
-        for i in 1..=heading_line.len().unwrap() {
-            assert_eq!(span_style(&heading_line, i as usize), STYLE_HEADING);
-        }
-
-        let body_line: Table = result.get(3).unwrap();
-        let mut saw_bold = false;
-        for i in 1..=body_line.len().unwrap() {
-            if span_style(&body_line, i as usize) == STYLE_BOLD {
-                assert_eq!(span_text(&body_line, i as usize), "bold");
-                saw_bold = true;
-            }
-        }
-        assert!(saw_bold, "body line should contain a bold span");
-
-        let list_line: Table = result.get(5).unwrap();
-        assert_eq!(span_style(&list_line, 1), STYLE_LIST_MARKER);
-    }
-
-    #[test]
-    fn status_content_store_orders_plugins_and_tracks_changes() {
-        let mut store = StatusContentStore::new();
-        assert!(store.set(
-            Arc::from("zzz"),
-            vec![crate::api::util::command::StatusEntry {
-                text: "z".into(),
-                style: "muted".into(),
-                click: None
-            }]
-        ));
-        assert!(store.set(
-            Arc::from("aaa"),
-            vec![crate::api::util::command::StatusEntry {
-                text: "a".into(),
-                style: "accent".into(),
-                click: None
-            }]
-        ));
-        assert!(!store.set(
-            Arc::from("aaa"),
-            vec![crate::api::util::command::StatusEntry {
-                text: "a".into(),
-                style: "accent".into(),
-                click: None
-            }]
-        ));
-
-        let entries = store.snapshot_entries();
-        assert_eq!(entries[0].0.as_ref(), "aaa");
-        assert_eq!(entries[1].0.as_ref(), "zzz");
-        assert!(store.clear_plugin("aaa"));
-        assert!(!store.clear_plugin("aaa"));
-        assert_eq!(store.snapshot_entries()[0].0.as_ref(), "zzz");
-    }
-
-    #[test]
-    fn format_time_uses_explicit_clock_formats() {
-        let lua = Lua::new();
-        lua.set_app_data(ClockFormat::Hour12);
-        let ui = create_ui_table(&lua, None, Arc::from("test"), None).unwrap();
-        let f: mlua::Function = ui.get("format_time").unwrap();
-        let twelve: String = f.call((0_u64, "time")).unwrap();
-        lua.set_app_data(ClockFormat::Hour24);
-        let twenty_four: String = f.call((0_u64, "time")).unwrap();
-        assert!(twelve.contains("AM") || twelve.contains("PM"));
-        assert!(!twenty_four.contains("AM") && !twenty_four.contains("PM"));
-    }
-
-    #[test]
-    fn status_content_api_validates_strings_and_owns_plugin_entry() {
-        let lua = Lua::new();
-        lua.set_app_data(StatusContentStore::new());
-        let (writer, reader) = StatusContentWriter::new();
-        lua.set_app_data(writer);
-        let ui = create_ui_table(&lua, None, Arc::from("plug"), None).unwrap();
-        let other_ui = create_ui_table(&lua, None, Arc::from("other"), None).unwrap();
-        lua.globals().set("ui", ui).unwrap();
-        lua.globals().set("other_ui", other_ui).unwrap();
-
-        lua.load(r#"ui.set_status_content({ { "ready", "success" } })"#)
-            .exec()
-            .unwrap();
-        let snapshot = reader.load_full();
-        assert_eq!(snapshot.generation, 1);
-        assert_eq!(snapshot.entries[0].0.as_ref(), "plug");
-        assert_eq!(
-            snapshot.entries[0].1[0],
-            crate::api::util::command::StatusEntry {
-                text: "ready".into(),
-                style: "success".into(),
-                click: None
-            }
-        );
-
-        lua.load(r#"ui.set_status_content({ { "ready", "success" } })"#)
-            .exec()
-            .unwrap();
-        assert_eq!(reader.load_full().generation, 1);
-
-        for source in [
-            r#"ui.set_status_content({ { 1, "success" } })"#,
-            r#"ui.set_status_content({ { "ready", false } })"#,
-        ] {
-            assert!(lua.load(source).exec().is_err(), "{source}");
-        }
-        lua.load(r#"ui.set_status_content(nil)"#).exec().unwrap();
-
-        lua.load(r#"other_ui.set_status_content({ { "other", "muted" } })"#)
-            .exec()
-            .unwrap();
-        lua.load("ui.set_status_content({})").exec().unwrap();
-        let snapshot = reader.load_full();
-        assert_eq!(snapshot.generation, 3);
-        assert_eq!(snapshot.entries.len(), 1);
-        assert_eq!(snapshot.entries[0].0.as_ref(), "other");
-    }
-
-    #[test]
-    fn hint_store_set_and_clear() {
-        let mut store = HintStore::new();
-        store.set(Arc::from("plug"), vec![("a".into(), "b".into())]);
-        assert_eq!(store.snapshot_entries().len(), 1);
-
-        store.clear_plugin("plug");
-        assert!(store.snapshot_entries().is_empty());
-    }
-
-    #[test]
-    fn hint_store_deterministic_order() {
-        let mut store = HintStore::new();
-        store.set(Arc::from("zzz"), vec![("z".into(), "z".into())]);
-        store.set(Arc::from("aaa"), vec![("a".into(), "a".into())]);
-        let entries = store.snapshot_entries();
-        assert_eq!(entries[0].0.as_ref(), "aaa");
-        assert_eq!(entries[1].0.as_ref(), "zzz");
-    }
-
-    #[test]
-    fn hint_store_empty_clears() {
-        let mut store = HintStore::new();
-        store.set(Arc::from("plug"), vec![("a".into(), "b".into())]);
-        store.set(Arc::from("plug"), vec![]);
-        assert!(store.snapshot_entries().is_empty());
-    }
-}
+mod tests;

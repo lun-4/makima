@@ -11,16 +11,18 @@ use std::task::{Context, Poll};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bitflags::bitflags;
 use makima_config::Permission;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 
 use crate::template::Vars;
 use crate::{BufferSnapshot, ToolOutput};
 
-use super::hook::ToolHook;
+use super::hook::{InstalledPreToolCallHook, PreToolCallHook, ToolHook};
 use super::schema::sanitize_tool_input_schema;
 use super::{DescriptionContext, ToolContext};
+use crate::agent::compaction::{CompactionStrategy, InstalledCompactionStrategy};
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,11 +178,15 @@ impl Future for HeaderFuture {
     }
 }
 
-#[derive(Clone)]
+/// What a tool's `permission_scopes` callback returns. The host decides
+/// `ignore_command_head_case` itself.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct PermissionScopes {
     pub scopes: Vec<String>,
     pub deny_scopes: Vec<String>,
     pub force_prompt: bool,
+    #[serde(skip)]
     pub ignore_command_head_case: bool,
 }
 
@@ -314,6 +320,8 @@ pub struct ToolRegistry {
     /// registry rather than one per tool, so a tool arriving from a new place
     /// is hookable the day it lands.
     hook: ArcSwapOption<Box<dyn ToolHook>>,
+    pre_tool_call: ArcSwapOption<Box<dyn PreToolCallHook>>,
+    compaction: ArcSwapOption<Box<dyn CompactionStrategy>>,
 }
 
 /// `ArcSwapOption` needs a sized payload, hence the `Box`. Auto-deref hides
@@ -337,6 +345,8 @@ impl ToolRegistry {
         Self {
             tools: ArcSwap::from_pointee(Vec::new()),
             hook: ArcSwapOption::empty(),
+            pre_tool_call: ArcSwapOption::empty(),
+            compaction: ArcSwapOption::empty(),
         }
     }
 
@@ -352,13 +362,31 @@ impl ToolRegistry {
         self.hook.load_full()
     }
 
-    /// The process-wide registry. Every tool in it comes from a Lua plugin
-    /// or an MCP server; Rust itself registers nothing.
-    pub fn global() -> &'static Self {
-        Self::global_arc()
+    /// Installed like [`Self::set_hook`]; agents copy it onto their
+    /// [`ToolContext`](super::ToolContext).
+    pub fn set_pre_tool_call_hook(&self, hook: impl PreToolCallHook) {
+        let boxed: Box<dyn PreToolCallHook> = Box::new(hook);
+        self.pre_tool_call.store(Some(Arc::new(boxed)));
     }
 
-    pub fn global_arc() -> &'static Arc<Self> {
+    pub fn pre_tool_call_hook(&self) -> Option<InstalledPreToolCallHook> {
+        self.pre_tool_call.load_full()
+    }
+
+    /// Installed like [`Self::set_hook`]; every backend's compaction runs
+    /// through it.
+    pub fn set_compaction_strategy(&self, strategy: impl CompactionStrategy) {
+        let boxed: Box<dyn CompactionStrategy> = Box::new(strategy);
+        self.compaction.store(Some(Arc::new(boxed)));
+    }
+
+    pub fn compaction_strategy(&self) -> Option<InstalledCompactionStrategy> {
+        self.compaction.load_full()
+    }
+
+    /// The process-wide registry. Every tool in it comes from a Lua plugin
+    /// or an MCP server.
+    pub fn global() -> &'static Arc<Self> {
         static GLOBAL: LazyLock<Arc<ToolRegistry>> =
             LazyLock::new(|| Arc::new(ToolRegistry::new()));
         &GLOBAL
@@ -396,39 +424,6 @@ impl ToolRegistry {
         });
         if let Some(existing) = conflict {
             return Err(RegistryError::NameConflict { name, existing });
-        }
-        Ok(())
-    }
-
-    /// All-or-nothing: a name clash rolls back the whole batch so an MCP server
-    /// never ends up half-registered.
-    pub fn register_many(
-        &self,
-        entries: impl IntoIterator<Item = (Arc<dyn Tool>, ToolSource)>,
-    ) -> Result<(), RegistryError> {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let mut conflict = None;
-        self.tools.rcu(|current| {
-            conflict = None;
-            let mut next = Vec::clone(current);
-            for (tool, source) in &entries {
-                let name = tool.name();
-                if let Some(existing) = next.iter().find(|t| t.name() == name) {
-                    conflict = Some(RegistryError::NameConflict {
-                        name: name.to_owned(),
-                        existing: existing.source.as_log_field().into_owned(),
-                    });
-                    return Vec::clone(current);
-                }
-                next.push(RegisteredTool {
-                    tool: Arc::clone(tool),
-                    source: source.clone(),
-                });
-            }
-            next
-        });
-        if let Some(e) = conflict {
-            return Err(e);
         }
         Ok(())
     }

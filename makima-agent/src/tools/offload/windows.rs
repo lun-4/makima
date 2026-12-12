@@ -111,7 +111,7 @@ mod tests {
     use std::fs;
     use std::os::windows::fs::symlink_dir;
 
-    use makima_storage::id::{MakimaId, SessionRef};
+    use makima_domain::id::{MakimaId, SessionRef};
     use makima_storage::remove_offload_dir_from;
     use tempfile::TempDir;
     use test_case::test_case;

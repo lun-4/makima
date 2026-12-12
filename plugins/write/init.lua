@@ -30,19 +30,11 @@ local function existing_text(path)
   return utf8.len(text) ~= nil and text
 end
 
-local function write_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.write) or 10, keep = "head" }
-end
-
 local function build_view(content, path, ctx)
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, write_view_opts(ctx))
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "write"))
   view:set_highlight(content, path:match("%.([^%.]+)$") or "")
   view:finish()
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf
 end
 
@@ -81,7 +73,7 @@ makima.api.register_tool({
   restore = function(input, output, _is_error, ctx)
     local content = input.content or ""
     if content == "" then
-      return ToolView.restore(output, write_view_opts(ctx))
+      return ToolView.restore(output, ToolView.tool_opts(ctx, "write"))
     end
     return build_view(content, input.path or "", ctx)
   end,

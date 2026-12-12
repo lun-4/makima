@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use event_listener::Event;
 use makima_config::AgentConfig;
-use makima_storage::id::SessionRef;
+use makima_domain::id::SessionRef;
 #[cfg(any(unix, windows))]
 use makima_storage::remove_offload_dir_from;
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
@@ -26,14 +26,13 @@ use rustix::io::Errno;
 use thiserror::Error;
 use tracing::warn;
 
-use super::FILE_TRUNCATED_MARKER;
+use super::truncation::{FILE_TRUNCATED_MARKER, format_line_cut};
 
 #[cfg(windows)]
 mod windows;
 
 pub const MAX_OFFLOAD_FILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_OFFLOAD_SESSION_BYTES: u64 = 256 * 1024 * 1024;
-pub const LINE_CUT_PREFIX: &str = "[line cut: ";
 pub const OFFLOAD_FOOTER_PREFIX: &str = "[output truncated: ";
 const CLIPPED_NOTE: &str = "; saved search results also contain clipped lines";
 const INSPECTION_ADVICE: &str = "inspect with read or grep; use bash for long lines";
@@ -703,11 +702,6 @@ struct Budget {
     bytes: usize,
 }
 
-pub fn format_line_cut(kept: usize, of: usize, from_start: bool) -> String {
-    let end = if from_start { "first" } else { "last" };
-    format!("{LINE_CUT_PREFIX}{end} {kept} of {of} bytes]")
-}
-
 /// One oversized line cut to `bytes`, its marker included, keeping the start
 /// or the end. None when not even the marker fits.
 fn cut_line(line: &str, bytes: usize, from_start: bool) -> Option<String> {
@@ -808,7 +802,7 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(unix)]
-    use makima_storage::id::{MakimaId, SessionRef};
+    use makima_domain::id::{MakimaId, SessionRef};
     #[cfg(unix)]
     use makima_storage::sessions::SESSIONS_DIR;
     use tempfile::TempDir;
@@ -817,12 +811,13 @@ mod tests {
     #[cfg(unix)]
     use super::DiskBackend;
     use super::{
-        CLIPPED_NOTE, LINE_CUT_PREFIX, LimitOpts, MAX_OFFLOAD_FILE_BYTES,
-        MAX_OFFLOAD_SESSION_BYTES, OffloadBackend, OffloadError, OffloadStore, OutputLimitOptions,
-        OutputLimits, PreviewShape, READ_CLOSED, READ_TOO_LARGE, READ_UNSUPPORTED, cut_line,
-        limit_output, line_count,
+        CLIPPED_NOTE, INSPECTION_ADVICE, LimitOpts, MAX_OFFLOAD_FILE_BYTES,
+        MAX_OFFLOAD_SESSION_BYTES, OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadError,
+        OffloadStore, OutputLimitOptions, OutputLimits, PreviewShape, READ_CLOSED, READ_TOO_LARGE,
+        READ_UNSUPPORTED, cut_line, limit_output, line_count,
     };
     use crate::tools::FILE_TRUNCATED_MARKER;
+    use crate::tools::truncation::LINE_CUT_PREFIX;
 
     const TEST_BODY: &str = "stored body";
     const TRAILER: &str = "Exit code: 3";
@@ -962,32 +957,22 @@ mod tests {
         );
     }
 
-    #[test_case("", None; "empty_body")]
-    #[test_case("body\n", None; "single_newline")]
-    #[test_case("body\n\n", None; "multiple_newlines")]
-    #[test_case("\n\n", None; "only_newlines")]
-    #[test_case("body\n\n", Some(TRAILER); "with_trailer")]
-    #[test_case("body\n\n", Some(""); "empty_trailer")]
-    fn full_output_preserves_body(body: &str, trailer: Option<&str>) {
-        let options = OutputLimitOptions {
-            deadline: None,
-            trailer: trailer.map(str::to_owned),
-            shape: PreviewShape::Head,
-            lines_clipped: false,
-            limits: opts(PreviewShape::Head, 10, 100).limits,
-        };
-        let expected = match trailer.filter(|trailer| !trailer.is_empty()) {
-            Some(trailer) if body.is_empty() => trailer.to_owned(),
-            Some(trailer) => format!("{body}\n{trailer}"),
-            None => body.to_owned(),
-        };
-        assert_eq!(options.apply_trailer(body.to_owned()), expected);
-    }
-
-    #[test_case("body\n\n", Some(TRAILER); "with_trailer")]
-    #[test_case("body\n\n", None; "without_trailer")]
-    #[test_case("body\n\n", Some(""); "empty_trailer")]
-    fn full_output_preserves_body_through_hook(body: &str, trailer: Option<&str>) {
+    #[test_case("", None, false, &[""]; "empty_body")]
+    #[test_case("", Some(TRAILER), false, &[TRAILER]; "empty_body_with_trailer")]
+    #[test_case("body\n", None, false, &["body\n"]; "single_newline")]
+    #[test_case("body\n\n", None, false, &["body\n\n"]; "multiple_newlines")]
+    #[test_case("\n\n", None, false, &["\n\n"]; "only_newlines")]
+    #[test_case("body\n\n", Some(TRAILER), false, &["body\n\n\n", TRAILER]; "with_trailer")]
+    #[test_case("body\n\n", Some(""), false, &["body\n\n"]; "empty_trailer")]
+    #[test_case("body\n\n", Some(TRAILER), true, &["body\n\n\n", TRAILER]; "hook_with_trailer")]
+    #[test_case("body\n\n", None, true, &["body\n\n"]; "hook_without_trailer")]
+    #[test_case("body\n\n", Some(""), true, &["body\n\n"]; "hook_empty_trailer")]
+    fn full_output_preserves_body(
+        body: &str,
+        trailer: Option<&str>,
+        through_hook: bool,
+        expected: &[&str],
+    ) {
         let mut options = OutputLimitOptions {
             deadline: None,
             trailer: trailer.map(str::to_owned),
@@ -995,14 +980,12 @@ mod tests {
             lines_clipped: false,
             limits: opts(PreviewShape::Head, 10, 100).limits,
         };
-        let mut filtered = body.to_owned();
-        options.prepare_for_output_hook(&mut filtered);
-        options.recover_filtered_trailer(&mut filtered);
-        let expected = match trailer.filter(|trailer| !trailer.is_empty()) {
-            Some(trailer) => format!("{body}\n{trailer}"),
-            None => body.to_owned(),
-        };
-        assert_eq!(options.apply_trailer(filtered), expected);
+        let mut output = body.to_owned();
+        if through_hook {
+            options.prepare_for_output_hook(&mut output);
+            options.recover_filtered_trailer(&mut output);
+        }
+        assert_eq!(options.apply_trailer(output), expected.concat());
     }
 
     #[test]
@@ -1104,9 +1087,15 @@ mod tests {
     #[test]
     fn zero_budget_keeps_offload_metadata_without_preview() {
         let (_, store) = memory_store(0);
-        let output = limit_output(&numbered(20), &opts(PreviewShape::Head, 0, 0), Some(&store));
-        assert!(!output.is_empty());
-        assert!(!output.contains("line 1"));
+        let body = numbered(20);
+        let output = limit_output(&body, &opts(PreviewShape::Head, 0, 0), Some(&store));
+        let saved = format!("{OFFLOAD_FOOTER_PREFIX}{} bytes saved to ", body.len());
+        assert!(output.starts_with(&saved), "{output}");
+        assert!(
+            output.ends_with(&format!("; {INSPECTION_ADVICE}]")),
+            "{output}"
+        );
+        assert_eq!(line_count(&output), 1, "{output}");
     }
 
     #[test]

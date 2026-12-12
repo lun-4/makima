@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::arguments::{
     ArgumentKind, CommandArguments, CompletionEdit, CompletionPolicy, ParsedArgument, QuoteStyle,
-    encode_completion_value, parse_completion_prefix_arguments,
+    encode_completion_value, lex_tolerant, parse_completion_prefix_arguments,
 };
 use crate::completion_providers::CompletionProviders;
 use crate::dispatch::ResolvedCommand;
@@ -603,17 +603,35 @@ pub struct CompletionInput {
 }
 
 impl CompletionInput {
-    pub fn normalized(mut self, command: &str, cursor: usize) -> Self {
-        if command != MODEL_COMMAND_NAME {
+    pub fn normalized(mut self, is_model: bool, cursor: usize) -> Self {
+        if !is_model {
             return self;
         }
         let Some(prefix) = self.arguments.get(..cursor) else {
             return self;
         };
-        let Some(open) = prefix.rfind('{') else {
+        let token_start = match self.argument_range.as_ref() {
+            Some(range) => lex_tolerant(prefix)
+                .ok()
+                .and_then(|tokens| {
+                    tokens
+                        .get(self.argument_index)
+                        .map(|token| token.range.start)
+                })
+                .unwrap_or_else(|| {
+                    prefix[..range.start]
+                        .rfind(char::is_whitespace)
+                        .map_or(0, |index| index + 1)
+                }),
+            None => 0,
+        };
+        let Some(open) = prefix[token_start..]
+            .rfind('{')
+            .map(|open| token_start + open)
+        else {
             return self;
         };
-        if prefix[open..].contains('}') || prefix[..open].contains(['\'', '"', '\\']) {
+        if prefix[open..].contains('}') || prefix[token_start..open].contains(['\'', '"', '\\']) {
             return self;
         }
         let start = prefix[open + 1..]
@@ -627,7 +645,6 @@ impl CompletionInput {
             end - self.arguments[start..end].len() + self.arguments[start..end].trim_end().len();
         self.argument = Arc::from(&self.arguments[start..cursor]);
         self.argument_range = Some(start..end.max(cursor));
-        self.argument_index = 1;
         self
     }
 }
@@ -716,8 +733,20 @@ impl CompletionSession {
         input: CompletionInput,
         sink: Option<CompletionSnapshotSink>,
     ) -> CommandFuture<CompletionResult> {
+        let is_model = self.command.spec().name.as_ref() == MODEL_COMMAND_NAME
+            || self
+                .command
+                .spec()
+                .arguments
+                .positional()
+                .and_then(|schema| {
+                    schema
+                        .get(input.argument_index)
+                        .or_else(|| schema.last().filter(|argument| argument.variadic))
+                })
+                .is_some_and(|argument| argument.kind == ArgumentKind::Model);
         let cursor = input.argument_range.as_ref().map(|range| {
-            if input.argument_index == 1 {
+            if is_model || input.argument_index == 1 {
                 range.start + input.argument.len()
             } else {
                 range.end
@@ -725,11 +754,7 @@ impl CompletionSession {
         });
         let input = cursor.map_or_else(
             || input.clone(),
-            |cursor| {
-                input
-                    .clone()
-                    .normalized(self.command.spec().name.as_ref(), cursor)
-            },
+            |cursor| input.clone().normalized(is_model, cursor),
         );
         let core = Arc::clone(&self.owner.core);
         let (context, cancellation, request_id, providers, old_callback) = {

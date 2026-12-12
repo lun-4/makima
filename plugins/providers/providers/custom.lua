@@ -8,6 +8,7 @@
 -- `M.creator(notes)` the spec whose login adds a section, with {notes}
 -- after its own on the providers reference page.
 
+local anthropic = require("providers.anthropic")
 local chat = require("providers.chat_completions")
 local compat = require("providers.openai_compat")
 local http = require("providers.http")
@@ -15,6 +16,7 @@ local openai = require("providers.openai")
 local responses = require("providers.responses")
 local routes = require("providers.routes")
 local thinking = require("providers.thinking")
+local util = require("providers.util")
 
 local M = {}
 
@@ -95,32 +97,35 @@ local function responses_stream(client, _, ctx, request, emit)
   return responses.post_stream(ctx, client.base .. RESPONSES_PATH, client.headers(), body, emit)
 end
 
-local OPENAI = {
-  base_url = openai.def.base_url,
-  defaults = { context_window = 200000, max_output_tokens = 100000 },
-  stream = chat_stream,
-  list_models = compat.list_models({}),
-}
+local OPENAI_DEFAULTS = { context_window = 200000, max_output_tokens = 100000 }
+local OPENAI_LIST_MODELS = compat.list_models({})
+
+local function openai_protocol(stream)
+  return {
+    base_url = openai.def.base_url,
+    defaults = OPENAI_DEFAULTS,
+    stream = stream,
+    list_models = OPENAI_LIST_MODELS,
+  }
+end
+
+-- A protocol served by the route to built-in provider {id}.
+local function routed_protocol(id, defaults)
+  local route = routes.ROUTES[id]
+  return { base_url = route.def.base_url, defaults = defaults, stream = route.stream, list_models = route.list_models }
+end
 
 -- Each protocol's default base URL, limits for models nothing describes,
 -- stream and listing.
 M.PROTOCOLS = {
-  openai = OPENAI,
-  ["openai-responses"] = table.clone(OPENAI),
-  anthropic = {
-    base_url = routes.ROUTES.anthropic.def.base_url,
-    defaults = { context_window = 200000, max_output_tokens = 128000 },
-    stream = routes.ROUTES.anthropic.stream,
-    list_models = routes.ROUTES.anthropic.list_models,
-  },
-  google = {
-    base_url = routes.ROUTES.google.def.base_url,
-    defaults = { context_window = 1000000, max_output_tokens = 65536 },
-    stream = routes.ROUTES.google.stream,
-    list_models = routes.ROUTES.google.list_models,
-  },
+  openai = openai_protocol(chat_stream),
+  ["openai-responses"] = openai_protocol(responses_stream),
+  anthropic = routed_protocol(
+    "anthropic",
+    { context_window = anthropic.CONTEXT_WINDOW, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
+  ),
+  google = routed_protocol("google", { context_window = 1000000, max_output_tokens = 65536 }),
 }
-M.PROTOCOLS["openai-responses"].stream = responses_stream
 
 -- "My Cool Provider" -> "my-cool-provider".
 function M.slugify(name)
@@ -278,7 +283,7 @@ local function create(ui)
   if not base_url then
     return nil, url_err
   end
-  base_url = base_url:match("^%s*(.-)%s*$")
+  base_url = util.trim(base_url)
   if base_url == "" then
     return nil, http.config_error(M.EMPTY_URL)
   end

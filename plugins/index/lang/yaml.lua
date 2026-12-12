@@ -6,6 +6,7 @@
 -- owns them. Sequences of mappings are unwrapped one level so a list of objects
 -- still contributes its keys.
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local compact_ws = U.compact_ws
   local new_entry = U.new_entry
@@ -20,7 +21,7 @@ return function(U)
       return nil
     end
     local raw = get_text(key_node, source)
-    local cleaned = compact_ws(raw):gsub("^%s+", ""):gsub("%s+$", "")
+    local cleaned = trim(compact_ws(raw))
     cleaned = cleaned:gsub('^"(.-)"$', "%1"):gsub("^'(.-)'$", "%1")
     if cleaned == "" then
       return nil

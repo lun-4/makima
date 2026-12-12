@@ -137,25 +137,6 @@ end)
 
 -- ── builtin plugin_dev skill ──
 
-case("builtin_plugin_dev_skill_loads", function()
-  local builtin = require("plugin_dev")
-  eq(builtin.name, "makima-plugin-dev")
-  assert(#builtin.description > 0, "description should not be empty")
-  assert(builtin.content:find("# Writing makima plugins", 1, true), "content should contain the authoring guide")
-  assert(#builtin.reference_placeholder > 0, "reference_placeholder should not be empty")
-  assert(
-    builtin.content:find(builtin.reference_placeholder, 1, true),
-    "content should contain the reference path placeholder"
-  )
-  assert(builtin.content:find("makima.api.register_tool", 1, true), "index should list register_tool")
-end)
-
-case("builtin_plugin_dev_reference_loads", function()
-  local ref = require("plugin_dev_reference")
-  assert(ref.content:find("### `makima.api.register_tool", 1, true), "reference should document register_tool")
-  assert(ref.content:find("Shared helper modules", 1, true), "reference should include helper modules")
-end)
-
 case("builtin_index_line_numbers_match_reference", function()
   local builtin = require("plugin_dev")
   local ref = require("plugin_dev_reference")
@@ -171,17 +152,13 @@ case("builtin_index_line_numbers_match_reference", function()
     checked = checked + 1
   end
   assert(checked > 100, "expected the index to cover the reference, checked " .. checked)
+  assert(
+    builtin.content:find(builtin.reference_placeholder, 1, true),
+    "content should contain the reference path placeholder"
+  )
 end)
 
 -- ── builtin init skill ──
-
-case("builtin_init_skill_loads", function()
-  local skill = require("init_skill")
-  eq(skill.name, "init")
-  assert(#skill.description > 0, "description should not be empty")
-  eq(skill.disable_model_invocation, true)
-  assert(skill.content:find("# Init: generate AGENTS.md", 1, true), "content should contain the init guide")
-end)
 
 case("builtin_init_skill_is_model_hidden", function()
   local skill = require("init_skill")
@@ -191,14 +168,6 @@ case("builtin_init_skill_is_model_hidden", function()
 end)
 
 -- ── builtin skill-creator skill ──
-
-case("builtin_skill_creator_loads", function()
-  local skill = require("skill_creator")
-  eq(skill.name, "skill-creator")
-  assert(#skill.description > 0, "description should not be empty")
-  eq(skill.disable_model_invocation, nil)
-  assert(skill.content:find("# Creating makima skills", 1, true), "content should contain the guide")
-end)
 
 case("builtin_skill_creator_is_model_visible", function()
   local skill = require("skill_creator")

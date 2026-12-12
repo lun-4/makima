@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local compact_ws = U.compact_ws
   local new_entry = U.new_entry
@@ -29,7 +30,7 @@ return function(U)
       local content_node = node:field("heading_content")[1]
       if content_node then
         local level = heading_level(node, source)
-        local text = get_text(content_node, source):match("^%s*(.-)%s*$")
+        local text = trim(get_text(content_node, source))
         local prefix = string.rep("#", level)
         local entry = new_entry(SECTION.Heading, node, compact_ws(prefix .. " " .. text))
         entries[#entries + 1] = { level = level, entry = entry }

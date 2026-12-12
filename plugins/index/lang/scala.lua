@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local find_child = U.find_child
   local compact_ws = U.compact_ws
@@ -170,7 +171,7 @@ return function(U)
   local function extract_import(node, source)
     local text = get_text(node, source)
     local cleaned = text:match("^import (.+)") or text
-    cleaned = cleaned:gsub(";%s*$", ""):match("^%s*(.-)%s*$")
+    cleaned = trim((cleaned:gsub(";%s*$", "")))
     return new_import_entry(node, expand_import(cleaned, "."))
   end
 
@@ -182,7 +183,7 @@ return function(U)
     else
       local text = get_text(node, source)
       name = text:match("^package (.+)") or text
-      name = name:match("^%s*(.-)%s*$")
+      name = trim(name)
     end
     return new_entry(SECTION.Module, node, name)
   end

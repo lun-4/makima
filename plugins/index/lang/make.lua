@@ -1,4 +1,5 @@
 return function(U)
+  local trim = U.trim
   local get_text = U.get_text
   local compact_ws = U.compact_ws
   local find_child = U.find_child
@@ -24,7 +25,7 @@ return function(U)
   local ASSIGNMENT_PATTERN = "^[%w_.%-]+%s*[:+?!]?="
 
   local function trimmed(node, source)
-    return (compact_ws(get_text(node, source)):gsub("^%s+", ""):gsub("%s+$", ""))
+    return trim(compact_ws(get_text(node, source)))
   end
 
   -- Make grammar nodes swallow the blank lines that follow them; report the

@@ -6,12 +6,21 @@ use std::sync::{Arc, Mutex, Weak};
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::{AgentId, AgentManagerHandle, AgentRef};
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Function, Lua, Result as LuaResult, Table, UserData, UserDataRef, Value};
+use mlua::{
+    AnyUserData, FromLua, Function, IntoLua, Lua, Result as LuaResult, UserData, UserDataRef, Value,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use crate::agent_autocmd::AGENT_CLOSED_EVENT;
-use crate::agent_errors::DELEGATED_REGISTRATION;
+use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, lookup_agent};
+use crate::api::registry::PluginRegistry;
+use crate::api::util::convert::json_to_lua;
 use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+use crate::api::util::lua_serde::{
+    OneOrMany, error_text, from_lua, from_lua_data, table_expected, to_lua,
+};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{self, TrustedTarget};
 use crate::runtime::{enqueue_callback, event_depth};
@@ -19,6 +28,12 @@ use crate::runtime::{enqueue_callback, event_depth};
 static NEXT_AUTOCMD_ID: AtomicU64 = AtomicU64::new(1);
 
 const WILDCARD_PATTERN: &str = "*";
+const CREATE_OPTS_TYPE: &str = "autocmd options";
+const EXEC_OPTS_TYPE: &str = "exec_autocmds options";
+const CALLBACK_KEY: &str = "callback";
+const AGENT_KEY: &str = "agent";
+const PATTERN_KEY: &str = "pattern";
+const DATA_KEY: &str = "data";
 const CALLBACK_WRAPPER: &str = r#"
 local callback, ev, keep = ...
 return function(ctx)
@@ -159,10 +174,6 @@ impl AutocmdStore {
         }
     }
 
-    pub fn clear_plugin(&mut self, plugin: &str) {
-        self.retain(|e| e.plugin.as_ref() != plugin);
-    }
-
     fn revoke(&mut self, revoked: impl Fn(&AutocmdEntry) -> bool) {
         self.retain(|entry| {
             let keep = !revoked(entry);
@@ -192,6 +203,14 @@ impl AutocmdStore {
     }
 }
 
+impl PluginRegistry for AutocmdStore {
+    type Released = ();
+
+    fn clear_plugin(&mut self, plugin: &str) {
+        self.retain(|e| e.plugin.as_ref() != plugin);
+    }
+}
+
 fn pattern_matches(patterns: Option<&[String]>, fired: Option<&str>) -> bool {
     match patterns {
         None => true,
@@ -213,7 +232,7 @@ pub(crate) fn dispatch(
     lua: &Lua,
     event: &str,
     pattern: Option<&str>,
-    data: Value,
+    data: EventData<'_>,
     agent: Option<&AgentRef>,
 ) {
     let snapshot = {
@@ -275,11 +294,93 @@ fn event_target(lua: &Lua, agent: &AgentRef) -> Option<TrustedTarget> {
     })
 }
 
+/// An event's `ev.data`: a host event's JSON document, or whatever Lua value
+/// a plugin passed to `exec_autocmds`.
+pub(crate) enum EventData<'a> {
+    Host(&'a JsonValue),
+    Plugin(Value),
+}
+
+/// The ids every agent event adds to its `data`; `None` clears the key.
+#[derive(Serialize)]
+struct AgentEventIds {
+    agent_id: String,
+    parent_id: Option<String>,
+    session_id: Option<String>,
+}
+
+impl EventData<'_> {
+    fn into_lua_for(
+        self,
+        lua: &Lua,
+        agent: Option<&AgentRef>,
+        target: Option<&TrustedTarget>,
+    ) -> LuaResult<Value> {
+        let json = match self {
+            Self::Plugin(value) => return Ok(value),
+            Self::Host(json) => json,
+        };
+        let Some(agent) = agent else {
+            return json_to_lua(lua, json);
+        };
+        let JsonValue::Object(fields) = json else {
+            return json_to_lua(lua, json);
+        };
+        let ids = AgentEventIds {
+            agent_id: agent.id().to_string(),
+            parent_id: agent
+                .snapshot()
+                .ok()
+                .and_then(|node| node.parent_id)
+                .map(|id| id.to_string()),
+            session_id: match target {
+                Some(target) => target.template.session_id.clone(),
+                None => {
+                    orchestration::services(lua).and_then(|services| services.session_id(agent))
+                }
+            }
+            .map(|id| id.to_string()),
+        };
+        let mut fields = fields.clone();
+        if let JsonValue::Object(ids) = serde_json::to_value(ids).map_err(mlua::Error::external)? {
+            fields.extend(ids);
+        }
+        json_to_lua(lua, &JsonValue::Object(fields))
+    }
+}
+
+#[derive(Serialize)]
+struct AutocmdEventFields<'a> {
+    id: u64,
+    event: &'a str,
+    #[serde(rename = "match")]
+    pattern: Option<&'a str>,
+}
+
+/// The `ev` a callback receives: `{ id, event, match, data, agent }`. `data`
+/// is any Lua value and `agent` a handle, so both are set by hand.
+struct AutocmdEvent<'a> {
+    fields: AutocmdEventFields<'a>,
+    data: Value,
+    agent: Option<AnyUserData>,
+}
+
+impl IntoLua for AutocmdEvent<'_> {
+    fn into_lua(self, lua: &Lua) -> LuaResult<Value> {
+        let value = to_lua(lua, &self.fields)?;
+        if let Value::Table(ev) = &value {
+            ev.set(DATA_KEY, self.data)?;
+            ev.set(AGENT_KEY, self.agent)?;
+        }
+        Ok(value)
+    }
+}
+
 fn dispatch_snapshot(
     lua: &Lua,
     event: &str,
     pattern: Option<&str>,
-    data: Value,
+    data: EventData<'_>,
     agent: Option<&AgentRef>,
     snapshot: Vec<AutocmdEntry>,
 ) -> LuaResult<()> {
@@ -295,35 +396,23 @@ fn dispatch_snapshot(
     }
     let target = agent.and_then(|agent| event_target(lua, agent));
     let handle = match agent {
-        Some(agent) => match lookup_agent(agent.manager(), agent.id(), lua) {
-            Ok(handle) => Value::UserData(lua.create_userdata(handle)?),
-            Err(_) => Value::Nil,
-        },
-        None => Value::Nil,
+        Some(agent) => lookup_agent(agent.manager(), agent.id(), lua)
+            .ok()
+            .map(|handle| lua.create_userdata(handle))
+            .transpose()?,
+        None => None,
     };
-    if let (Some(agent), Value::Table(data)) = (agent, &data) {
-        data.set("agent_id", agent.id().to_string())?;
-        data.set(
-            "parent_id",
-            agent
-                .snapshot()
-                .ok()
-                .and_then(|node| node.parent_id)
-                .map(|id| id.to_string()),
-        )?;
-        let session_id = match &target {
-            Some(target) => target.template.session_id.clone(),
-            None => orchestration::services(lua).and_then(|services| services.session_id(agent)),
-        };
-        data.set("session_id", session_id.map(|id| id.to_string()))?;
-    }
+    let data = data.into_lua_for(lua, agent, target.as_ref())?;
     for entry in snapshot {
-        let ev = lua.create_table()?;
-        ev.set("id", entry.id)?;
-        ev.set("event", event)?;
-        ev.set("match", pattern)?;
-        ev.set("data", data.clone())?;
-        ev.set("agent", handle.clone())?;
+        let ev = AutocmdEvent {
+            fields: AutocmdEventFields {
+                id: entry.id,
+                event,
+                pattern,
+            },
+            data: data.clone(),
+            agent: handle.clone(),
+        };
         let keep = RevocationKeepalive {
             _revocation: entry.revocation,
         };
@@ -336,13 +425,62 @@ fn dispatch_snapshot(
     Ok(())
 }
 
-fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
-    match value {
-        Value::String(s) => Ok(vec![s.to_str()?.to_owned()]),
-        Value::Table(t) => t.sequence_values::<String>().collect(),
-        _ => Err(mlua::Error::runtime(format!(
-            "{what} must be a string or string[]"
-        ))),
+fn event_names(value: Value) -> LuaResult<Vec<String>> {
+    from_lua::<OneOrMany<String>>(value).map(|OneOrMany(names)| names)
+}
+
+#[derive(Deserialize)]
+struct AutocmdFields {
+    #[serde(default)]
+    once: bool,
+    pattern: Option<OneOrMany<String>>,
+}
+
+/// `create_autocmd` options; `callback` and `agent` are read by hand.
+struct AutocmdOpts {
+    callback: Function,
+    agent: Option<UserDataRef<LuaAgent>>,
+    once: bool,
+    patterns: Option<Vec<String>>,
+}
+
+impl FromLua for AutocmdOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(opts) = &value else {
+            return Err(table_expected(&value, CREATE_OPTS_TYPE));
+        };
+        let callback = opts.get(CALLBACK_KEY)?;
+        let agent = opts.get(AGENT_KEY)?;
+        let fields: AutocmdFields = from_lua_data(value)?;
+        Ok(Self {
+            callback,
+            agent,
+            once: fields.once,
+            patterns: fields.pattern.map(|OneOrMany(patterns)| patterns),
+        })
+    }
+}
+
+/// `exec_autocmds` options. `data` is any Lua value and is passed on as is,
+/// so neither key goes through a whole-table decode.
+#[derive(Default)]
+struct ExecOpts {
+    pattern: Option<String>,
+    data: Value,
+}
+
+impl FromLua for ExecOpts {
+    fn from_lua(value: Value, _: &Lua) -> LuaResult<Self> {
+        let Value::Table(opts) = &value else {
+            return Err(table_expected(&value, EXEC_OPTS_TYPE));
+        };
+        let pattern = from_lua(opts.get(PATTERN_KEY)?).map_err(|error| {
+            mlua::Error::runtime(format!("{PATTERN_KEY}: {}", error_text(&error)))
+        })?;
+        Ok(Self {
+            pattern,
+            data: opts.get(DATA_KEY)?,
+        })
     }
 }
 
@@ -355,37 +493,43 @@ fn parse_string_or_seq(value: Value, what: &str) -> LuaResult<Vec<String>> {
 ///
 /// Agent events fire for every agent, children included: `"TurnStart"`,
 /// `"TurnEnd"`, `"AgentIdle"`, `"ConfigChanged"`, `"AgentClosed"`,
-/// `"ToolStart"`, `"ToolDone"`, `"AutoCompacting"` and `"CompactionDone"`.
+/// `"ToolStart"`, `"ToolDone"`, `"CompactionStarted"` and `"CompactionDone"`.
 /// Their `ev.agent` is the agent's handle (nil once it has left the graph),
 /// `ctx` is a trusted context pinned to it, and `ev.data` carries `agent_id`,
 /// `session_id` and `parent_id` (nil for a root, so `if ev.data.parent_id then
 /// return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
-/// `text` (the message that started the turn), `origin` and `selection`;
-/// `"TurnEnd"` carries the same fields as
+/// `text` (the message that started the turn), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 /// `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
 /// `context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
 /// a compaction) settled, not after a config change alone, and adds `settled`;
-/// `"ConfigChanged"` adds `generation`, `selection` and `mode`;
+/// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
+/// is the model as `Agent:config` reports it);
 /// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
 /// `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
 /// reads, and, for a call that ran, `input` (the input the tool received) and
 /// `duration_ms`. A call that never ran, like a cancelled one, has neither.
-/// `"AutoCompacting"` adds `context_size` and `context_window`.
+/// `"CompactionStarted"` fires when any compaction begins (manual, automatic
+/// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
+/// `context_size` and `context_window`.
 /// `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
-/// `"cancelled"`), and after a compaction inside a turn also
-/// `context_size_before`, `context_size_after`, `context_window` and
-/// `summary`, the text that replaced the history; a compaction inside a turn
-/// that fails ends the turn, so it reports as a failed `"TurnEnd"`.
+/// `"cancelled"`), `context_size` and `summary`, the text that replaced the
+/// history, for a completed one, and `error` for a failed one.
 ///
 /// Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 /// `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
-/// `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"` and
-/// `"StoreChanged"`. `"SessionReset"` and `"SessionFocusChanged"` carry
+/// `"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
+/// `"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 /// `data.session_id`: the session left behind, and the one now focused, which
 /// also has `data.previous_session_id` except on initial startup.
 /// `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 /// directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
-/// and, for registrations, `data.key`. Plugins can fire their own events with
+/// and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
+/// every `init.lua` and bundled plugin has loaded (again after each config
+/// reload, which loads them again) and carries `data.plugins`, the names of
+/// the bundled plugins loaded. Init files run before bundled plugins, so a
+/// registration where the last one wins is overridden by the bundled plugin
+/// unless it is made in a `"PluginsLoaded"` callback, as with the bundled
+/// `model_labels` plugin's `makima.ui.set_assistant_label` policy. Plugins can fire their own events with
 /// `exec_autocmds`.
 ///
 /// @param event string|string[] Event name or list of names.
@@ -410,27 +554,20 @@ fn create_autocmd(
     #[ctx] pending: PendingAutocmdStore,
     #[ctx] plugin: Arc<str>,
     event: Value,
-    opts: Table,
+    opts: AutocmdOpts,
 ) -> LuaResult<Pair<u64>> {
     if crate::runtime::in_delegated_tool(lua) {
-        return Ok(err_pair(DELEGATED_REGISTRATION));
+        return Ok(err_pair(AgentApiError::DelegatedRegistration));
     }
     try_pair!(crate::runtime::validate_plugin_effect(lua));
-    let events = parse_string_or_seq(event, "event")?;
-    let patterns = match opts.get::<Value>("pattern")? {
-        Value::Nil => None,
-        v => Some(parse_string_or_seq(v, "pattern")?),
-    };
-    let agent = opts
-        .get::<Option<UserDataRef<LuaAgent>>>("agent")?
-        .map(|agent| agent.listen(lua));
+    let events = event_names(event)?;
     let entry = AutocmdEntry::new(
         next_autocmd_id(),
-        opts.get("callback")?,
+        opts.callback,
         Arc::clone(&plugin),
-        opts.get::<Option<bool>>("once")?.unwrap_or(false),
-        patterns,
-        agent,
+        opts.once,
+        opts.patterns,
+        opts.agent.map(|agent| agent.listen(lua)),
     );
     let id = entry.id;
     let register = |store: &mut AutocmdStore| {
@@ -491,20 +628,10 @@ fn exec_autocmds(
     #[ctx] pending: PendingAutocmdStore,
     #[ctx] plugin: Arc<str>,
     event: Value,
-    opts: Option<Table>,
+    opts: Option<ExecOpts>,
 ) -> LuaResult<()> {
-    let events = parse_string_or_seq(event, "event")?;
-    let (pattern, data) = match opts {
-        Some(opts) => {
-            let pattern = match opts.get::<Value>("pattern")? {
-                Value::Nil => None,
-                Value::String(s) => Some(s.to_str()?.to_owned()),
-                _ => return Err(mlua::Error::runtime("pattern must be a string")),
-            };
-            (pattern, opts.get::<Value>("data")?)
-        }
-        None => (None, Value::Nil),
-    };
+    let events = event_names(event)?;
+    let ExecOpts { pattern, data } = opts.unwrap_or_default();
     for event in events {
         if crate::runtime::loading_plugin_is(lua, &plugin) {
             let snapshot = {
@@ -515,12 +642,18 @@ fn exec_autocmds(
                 lua,
                 &event,
                 pattern.as_deref(),
-                data.clone(),
+                EventData::Plugin(data.clone()),
                 None,
                 snapshot,
             )?;
         } else {
-            dispatch(lua, &event, pattern.as_deref(), data.clone(), None);
+            dispatch(
+                lua,
+                &event,
+                pattern.as_deref(),
+                EventData::Plugin(data.clone()),
+                None,
+            );
         }
     }
     Ok(())
@@ -536,9 +669,9 @@ lua_table! {
 mod tests {
     use super::*;
     use crate::api::util::command::UiAction;
+    use crate::bundle::BUNDLE;
     use crate::orchestration::OrchestrationServices;
-    use crate::runtime::block_on_or_fail;
-    use crate::test_support::spawn_host_for_tests;
+    use crate::test_support::{HANG_GUARD, block_on_bounded, spawn_host_for_tests};
     use makima_agent::actor::EffectiveAgentConfig;
     use makima_agent::agent::RunSettings;
     use makima_agent::manager::ResidentAgent;
@@ -547,7 +680,7 @@ mod tests {
     use makima_agent::tools::test_support::stub_ctx;
     use makima_agent::{ActorBackend, AgentMode, ManagerError};
     use makima_commands::CommandInvocation;
-    use std::{path::PathBuf, time::Duration};
+    use std::path::PathBuf;
     use test_case::test_case;
 
     const PLUGIN: &str = "owner";
@@ -556,8 +689,6 @@ mod tests {
     const CALLBACK_GATE: &str = "/callback-gate";
     const STALE_REJECTED: &str = "stale callback rejected";
     const FRESH_CLOSED: &str = "fresh callback closed replacement";
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
     struct CallbackTarget(TrustedTarget);
 
@@ -578,7 +709,7 @@ mod tests {
 
     #[test_case(EVENT; "turn_end")]
     fn queued_callback_cannot_close_replacement_but_fresh_invocation_can(event: &str) {
-        block_on_or_fail(async {
+        block_on_bounded(async {
             let template = stub_ctx(&AgentMode::Build);
             let config = EffectiveAgentConfig::new(
                 RunSettings {
@@ -599,7 +730,7 @@ mod tests {
                 .await
                 .unwrap();
             let old = agent.incarnation().unwrap();
-            let (events, host) = spawn_host_for_tests(&[]);
+            let (events, host) = spawn_host_for_tests(BUNDLE, &[]);
             events.install_orchestration_services(Arc::new(CallbackTarget(TrustedTarget {
                 target: agent.clone(),
                 template,
@@ -644,7 +775,7 @@ mod tests {
                 target,
                 path,
                 reply_tx: release,
-            } = actions.recv_timeout(CALLBACK_TIMEOUT).unwrap()
+            } = actions.recv_timeout(HANG_GUARD).unwrap()
             else {
                 panic!("callback did not reach its suspension gate");
             };
@@ -667,7 +798,7 @@ mod tests {
             let before = manager.journal().checkpoint_snapshot().unwrap();
             release.send(0).unwrap();
             assert!(matches!(
-                actions.recv_timeout(CALLBACK_TIMEOUT).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == STALE_REJECTED
             ));
             replacement.validate_live().unwrap();
@@ -679,17 +810,11 @@ mod tests {
 
             events.fire_agent_autocmd(event, agent.clone(), serde_json::json!({ "fresh": true }));
             assert!(matches!(
-                actions.recv_timeout(CALLBACK_TIMEOUT).unwrap(),
+                actions.recv_timeout(HANG_GUARD).unwrap(),
                 UiAction::Flash(message) if message == FRESH_CLOSED
             ));
             assert!(!manager.is_live(agent.id()));
-            assert!(
-                manager
-                    .shutdown(CALLBACK_TIMEOUT)
-                    .await
-                    .timed_out
-                    .is_empty()
-            );
+            assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
         });
     }
 

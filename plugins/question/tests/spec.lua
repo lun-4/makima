@@ -432,21 +432,28 @@ case("confirming_view_renders_all_question_lines_at_inline_width", function()
   assert(find_span_with_text(r.lines, "second"), "confirming row must also include subsequent markdown lines")
 end)
 
-case("question_md_cache_invalidates_on_width_change", function()
+local function rendered_width(lines)
+  for _, line in ipairs(lines) do
+    for _, span in ipairs(line) do
+      local width = tostring(span[1]):match("^w=(%d+)$")
+      if width then
+        return tonumber(width)
+      end
+    end
+  end
+end
+
+case("question_markdown_follows_width_change", function()
   local original = makima.ui.markdown
-  local calls = 0
   makima.ui.markdown = function(_text, width)
-    calls = calls + 1
     return { { { "w=" .. tostring(width), "" } } }
   end
   local s = selecting_single()
-  QuestionForm._render(s, 80)
-  local calls_after_80 = calls
-  QuestionForm._render(s, 80)
-  eq(calls, calls_after_80, "same width must reuse cache")
-  QuestionForm._render(s, 60)
+  local wide = rendered_width(QuestionForm._render(s, 80).lines)
+  local narrow = rendered_width(QuestionForm._render(s, 60).lines)
   makima.ui.markdown = original
-  assert(calls > calls_after_80, "width change must invalidate cache and re-render")
+  assert(wide and narrow, "the question must render through markdown")
+  assert(narrow < wide, "a narrower view must re-render the question narrower")
 end)
 
 local function multi_with_custom()

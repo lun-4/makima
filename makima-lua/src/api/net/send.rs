@@ -3,6 +3,7 @@
 //! swapped out without touching the Lua API.
 
 use makima_domain::LockExt;
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -10,20 +11,18 @@ use std::time::Duration;
 
 use futures_lite::future;
 use futures_lite::io::AsyncReadExt;
-#[cfg(unix)]
-use isahc::config::Dialer;
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::error::ErrorKind;
+#[cfg(unix)]
+use isahc::net::Dialer;
 use isahc::{AsyncBody, HttpClient, Request};
 use makima_lua_macro::{lua_class, lua_fn};
-use mlua::{
-    Lua, Result as LuaResult, String as LuaString, Table, UserDataFields, UserDataRefMut,
-    Value as LuaValue,
-};
+use mlua::{Lua, Result as LuaResult, String as LuaString, UserDataFields, UserDataRefMut};
+use serde::Deserialize;
 use smol::Timer;
 
 use crate::api::net::parse_http_url;
-use crate::api::util::convert::bytes_arg;
+use crate::api::util::lua_serde::{LuaBytes, from_lua_serde, stringish_map, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::register_defer_close;
 
@@ -36,14 +35,17 @@ const LOW_SPEED_BYTES_PER_SEC: u32 = 1;
 const USER_AGENT_HEADER: &str = "user-agent";
 const USER_AGENT: &str = concat!("makima/", env!("CARGO_PKG_VERSION"));
 const HEADER_VALUE_SEPARATOR: &str = ", ";
+const CONNECT_TIMEOUT_FIELD: &str = "connect_timeout";
+const LOW_SPEED_TIMEOUT_FIELD: &str = "low_speed_timeout";
+const IDLE_TIMEOUT_FIELD: &str = "idle_timeout";
 const CLOSED_ERR: &str = "response is closed";
 /// Starts the error for a connection that was never established: refused, or
-/// a host name that does not resolve. `http.classify` reads it back to pick
-/// the retry budget.
-const CONNECT_FAILED_ERR: &str = "could not connect";
-/// The error for a read that got no byte within `idle_timeout`.
-/// `http.classify` reads it back to pick the retry budget.
-const IDLE_TIMEOUT_ERR: &str = "idle timeout waiting for response body";
+/// a host name that does not resolve. Plugins read it through
+/// `makima.api.provider_contract`.
+pub(crate) const CONNECT_FAILED_ERR: &str = "could not connect";
+/// The error for a read that got no byte within `idle_timeout`. Plugins read
+/// it through `makima.api.provider_contract`.
+pub(crate) const IDLE_TIMEOUT_ERR: &str = "idle timeout waiting for response body";
 #[cfg(not(unix))]
 const UNIX_SOCKET_UNSUPPORTED_ERR: &str = "unix_socket is not supported on this platform";
 
@@ -69,44 +71,53 @@ struct SendParams {
     unix_socket: Option<PathBuf>,
 }
 
-impl SendParams {
-    fn from_table(request: &Table) -> LuaResult<Self> {
-        let headers = match request.get::<Option<Table>>("headers")? {
-            Some(tbl) => tbl.pairs::<String, String>().collect::<LuaResult<_>>()?,
-            None => Vec::new(),
-        };
-        let body = match request.get::<LuaValue>("body")? {
-            LuaValue::Nil => Vec::new(),
-            body => bytes_arg(&body, "net.send body")?,
-        };
+/// The `makima.net.send` request table.
+#[derive(Deserialize)]
+struct SendRequest {
+    url: String,
+    method: Option<String>,
+    #[serde(default, deserialize_with = "stringish_map")]
+    headers: HashMap<String, String>,
+    body: Option<LuaBytes>,
+    connect_timeout: Option<f64>,
+    low_speed_timeout: Option<f64>,
+    idle_timeout: Option<f64>,
+    unix_socket: Option<PathBuf>,
+}
+
+from_lua_serde!(SendRequest);
+
+impl TryFrom<SendRequest> for SendParams {
+    type Error = mlua::Error;
+
+    fn try_from(request: SendRequest) -> LuaResult<Self> {
         Ok(Self {
-            url: request.get("url")?,
-            method: request
-                .get::<Option<String>>("method")?
-                .unwrap_or_else(|| DEFAULT_METHOD.to_string()),
-            headers,
-            body,
-            connect_timeout: timeout_field(
-                request,
-                "connect_timeout",
+            url: request.url,
+            method: request.method.unwrap_or_else(|| DEFAULT_METHOD.to_string()),
+            headers: request.headers.into_iter().collect(),
+            body: request.body.unwrap_or_default().0,
+            connect_timeout: timeout(
+                request.connect_timeout,
+                CONNECT_TIMEOUT_FIELD,
                 DEFAULT_CONNECT_TIMEOUT_SECS,
             )?,
-            low_speed_timeout: timeout_field(
-                request,
-                "low_speed_timeout",
+            low_speed_timeout: timeout(
+                request.low_speed_timeout,
+                LOW_SPEED_TIMEOUT_FIELD,
                 DEFAULT_LOW_SPEED_TIMEOUT_SECS,
             )?,
-            idle_timeout: timeout_field(request, "idle_timeout", DEFAULT_IDLE_TIMEOUT_SECS)?,
-            unix_socket: request
-                .get::<Option<String>>("unix_socket")?
-                .map(PathBuf::from),
+            idle_timeout: timeout(
+                request.idle_timeout,
+                IDLE_TIMEOUT_FIELD,
+                DEFAULT_IDLE_TIMEOUT_SECS,
+            )?,
+            unix_socket: request.unix_socket,
         })
     }
 }
 
-fn timeout_field(request: &Table, field: &str, default_secs: f64) -> LuaResult<Duration> {
-    let secs = request.get::<Option<f64>>(field)?.unwrap_or(default_secs);
-    Duration::try_from_secs_f64(secs)
+fn timeout(secs: Option<f64>, field: &str, default_secs: f64) -> LuaResult<Duration> {
+    Duration::try_from_secs_f64(secs.unwrap_or(default_secs))
         .map_err(|e| mlua::Error::runtime(format!("net.send {field}: {e}")))
 }
 
@@ -123,7 +134,7 @@ type SharedBody = Arc<Mutex<BodyState>>;
 
 pub(crate) struct LuaResponse {
     status: u16,
-    headers: Vec<(String, String)>,
+    headers: HashMap<String, String>,
     /// Shared with the opening task's close hook, so the transfer ends with
     /// that task even while Lua still holds the handle.
     body: SharedBody,
@@ -287,8 +298,8 @@ async fn open(params: SendParams) -> Result<LuaResponse, String> {
 /// end
 /// res:close()
 #[lua_fn(guard = Net)]
-async fn send(lua: Lua, request: Table) -> LuaResult<Pair<LuaResponse>> {
-    let params = SendParams::from_table(&request)?;
+async fn send(lua: Lua, request: SendRequest) -> LuaResult<Pair<LuaResponse>> {
+    let params = SendParams::try_from(request)?;
     let response = try_pair!(open(params).await);
     let body = Arc::clone(&response.body);
     // Outside a task scope nothing ends the handle but `close` and GC.
@@ -329,13 +340,7 @@ fn close(_lua: &Lua, this: &mut LuaResponse) -> LuaResult<()> {
 
 fn response_fields<F: UserDataFields<LuaResponse>>(fields: &mut F) {
     fields.add_field_method_get("status", |_, this| Ok(this.status));
-    fields.add_field_method_get("headers", |lua, this| {
-        lua.create_table_from(
-            this.headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        )
-    });
+    fields.add_field_method_get("headers", |lua, this| to_lua(lua, &this.headers));
 }
 
 lua_class! {
@@ -350,22 +355,23 @@ lua_class! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread::{self, JoinHandle};
 
     use flume::{Receiver, Sender};
     use futures_lite::future::poll_once;
+    use mlua::Value as LuaValue;
     use test_case::test_case;
 
     use super::*;
     use crate::api::net::{NON_HTTP_URL_ERR, create_net_table};
     use crate::plugin_permissions::PluginPermissions;
     use crate::runtime::TaskScope;
+    use crate::test_support::refused_addr;
+    use crate::test_support::{HANG_GUARD, bounded};
 
-    /// Only guards against hangs; generous so a loaded runner cannot trip it.
-    const TEST_TIMEOUT: Duration = Duration::from_secs(30);
     const SHORT_IDLE_SECS: f64 = 0.2;
     const CHUNKED_HEAD: &[u8] =
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: a\r\nX-Test: b\r\n\r\n";
@@ -380,17 +386,8 @@ mod tests {
     const EXPECT_CONTINUE: &str = "100-continue";
     const FTP_URL: &str = "ftp://example.com/";
 
-    async fn bounded<T>(fut: impl Future<Output = T>) -> T {
-        future::or(fut, async {
-            Timer::after(TEST_TIMEOUT).await;
-            panic!("test timed out after {TEST_TIMEOUT:?}");
-        })
-        .await
-    }
-
     fn recv<T>(rx: &Receiver<T>) -> T {
-        rx.recv_timeout(TEST_TIMEOUT)
-            .expect("server step timed out")
+        rx.recv_timeout(HANG_GUARD).expect("server step timed out")
     }
 
     fn params(url: &str) -> SendParams {
@@ -438,7 +435,7 @@ mod tests {
 
     /// Accepts one connection and hands it, with the parsed request, to
     /// `handler`. The listener comes back from the join handle.
-    fn serve<T: Send + 'static>(
+    pub(in crate::api::net) fn serve<T: Send + 'static>(
         handler: impl FnOnce(TcpStream, String, Vec<u8>) -> T + Send + 'static,
     ) -> (String, JoinHandle<(TcpListener, T)>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -454,6 +451,17 @@ mod tests {
 
     fn steps() -> (Sender<()>, Receiver<()>) {
         flume::bounded(1)
+    }
+
+    #[test]
+    fn numeric_header_values_become_text() {
+        let lua = mlua::Lua::new();
+        let request: LuaValue = lua
+            .load("return { url = 'http://127.0.0.1/', headers = { ['content-length'] = 10 } }")
+            .eval()
+            .unwrap();
+        let request: SendRequest = crate::api::util::lua_serde::from_lua(request).unwrap();
+        assert_eq!(request.headers["content-length"], "10");
     }
 
     #[test]
@@ -478,10 +486,9 @@ mod tests {
             release_tx.send(()).unwrap();
             let mut response = pending.await.unwrap();
             assert_eq!(response.status, 200);
-            assert!(
-                response
-                    .headers
-                    .contains(&("x-test".to_string(), "a, b".to_string()))
+            assert_eq!(
+                response.headers.get("x-test").map(String::as_str),
+                Some("a, b")
             );
             assert_eq!(response.next_chunk().await.unwrap(), Some(CHUNKS[0]));
             assert_eq!(response.next_chunk().await.unwrap(), None);
@@ -606,7 +613,7 @@ mod tests {
             stream.write_all(&chunk(CHUNKS[0])).unwrap();
             recv(&dropped_rx);
             stream.write_all(&chunk(CHUNKS[1])).unwrap();
-            stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
             stream.read(&mut [0u8; 1])
         });
         smol::block_on(bounded(async {
@@ -641,9 +648,8 @@ mod tests {
 
     #[test]
     fn refused_connection_is_a_connect_failure() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        drop(listener);
+        let refused = refused_addr();
+        let url = format!("http://{}/", refused.addr);
         let err = smol::block_on(bounded(open(params(&url)))).err().unwrap();
         assert!(err.starts_with(CONNECT_FAILED_ERR), "{err}");
     }

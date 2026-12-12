@@ -10,11 +10,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use super::{ActorInner, ActorWork, PendingQueueEntry, TurnAdmission, TurnOrigin};
+use super::{
+    ActorInner, ActorWork, ExtractedCompaction, PendingQueueEntry, TurnAdmission, TurnOrigin,
+};
 use crate::agent::CompactSettlements;
+use crate::cancel::CancelToken;
 use crate::types::TurnId;
 use crate::{AgentInput, ExtractedCommand};
-use makima_storage::id::MakimaId;
+use makima_domain::id::MakimaId;
 
 /// Neutral projection of one queued item, enough for the TUI to draw the
 /// queue panel without importing UI types.
@@ -29,7 +32,6 @@ impl From<&ActorWork> for QueueProjection {
     fn from(work: &ActorWork) -> Self {
         match work {
             ActorWork::Compact { instructions, .. } => Self::Compact(instructions.clone()),
-            ActorWork::Control(control) => Self::Control(control.name.clone()),
             ActorWork::HistoryEdit(_) => Self::Control("rewind".into()),
             ActorWork::Turn(admission) => Self::Turn(admission.correlation.clone()),
         }
@@ -81,7 +83,7 @@ impl ActorQueue {
             .any(Self::runs_during_input_hold)
     }
 
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(debug_assertions)]
     pub(super) fn unheld_len(&self) -> usize {
         self.items
             .lock_unpoisoned()
@@ -166,7 +168,7 @@ impl ActorQueue {
         match work {
             ActorWork::Turn(a) => Some(Cow::Borrowed(a.correlation.as_str())),
             ActorWork::Compact { run_id, .. } => Some(Cow::Owned(super::run_correlation(*run_id))),
-            ActorWork::Control(_) | ActorWork::HistoryEdit(_) => None,
+            ActorWork::HistoryEdit(_) => None,
         }
     }
 
@@ -268,7 +270,10 @@ impl ActorQueue {
     }
 
     /// Extracts a same-policy compaction without crossing ordered work.
-    pub(crate) fn pop_interrupt(&self, generation: u64) -> Option<(ExtractedCommand, MakimaId)> {
+    pub(crate) fn pop_interrupt(
+        &self,
+        generation: u64,
+    ) -> Option<(ExtractedCommand, MakimaId, u64)> {
         let mut items = self.items.lock_unpoisoned();
         match items.front() {
             Some(ActorWork::Compact {
@@ -281,8 +286,17 @@ impl ActorQueue {
             ActorWork::Compact {
                 instructions,
                 journal_id,
+                run_id,
                 ..
-            } => Some((ExtractedCommand::Compact(instructions), journal_id)),
+            } => Some((
+                ExtractedCommand::Compact {
+                    instructions,
+                    op: Some(journal_id),
+                    cancel: None,
+                },
+                journal_id,
+                run_id,
+            )),
             _ => unreachable!("front was matched as compact"),
         }
     }
@@ -302,6 +316,7 @@ pub struct InterruptQueue {
     cancellation_generation: u64,
     policy_generation: u64,
     settlements: CompactSettlements,
+    cancel: CancelToken,
 }
 
 impl InterruptQueue {
@@ -310,12 +325,14 @@ impl InterruptQueue {
         cancellation_generation: u64,
         policy_generation: u64,
         settlements: CompactSettlements,
+        cancel: CancelToken,
     ) -> Self {
         Self {
             inner,
             cancellation_generation,
             policy_generation,
             settlements,
+            cancel,
         }
     }
 }
@@ -325,12 +342,27 @@ impl crate::InterruptSource for InterruptQueue {
         Box::pin(async { self.poll() })
     }
 
+    /// An extracted compaction keeps its own cancellation route: cancelling
+    /// its run correlation fires a child of the turn's token.
     fn poll(&self) -> Option<ExtractedCommand> {
-        let state = self.inner.state.lock_unpoisoned();
+        let mut state = self.inner.state.lock_unpoisoned();
         if state.cancellation_generation != self.cancellation_generation {
             return None;
         }
-        let (command, journal_id) = self.inner.queue.pop_interrupt(self.policy_generation)?;
+        let (mut command, journal_id, run_id) =
+            self.inner.queue.pop_interrupt(self.policy_generation)?;
+        if let ExtractedCommand::Compact { cancel, .. } = &mut command {
+            if let Some(handle) = state.compactions.get(&journal_id) {
+                handle.mark_started();
+            }
+            let (trigger, token) = self.cancel.child();
+            state.extracted_compaction = Some(ExtractedCompaction {
+                journal_id,
+                correlation: super::run_correlation(run_id),
+                trigger,
+            });
+            *cancel = Some(token);
+        }
         self.settlements
             .lock_unpoisoned()
             .push((journal_id, self.policy_generation));
@@ -342,12 +374,11 @@ impl crate::InterruptSource for InterruptQueue {
 mod tests {
     use super::ActorQueue;
     use crate::ExtractedCommand;
-    use crate::actor::{ActorWork, ControlWork};
-    use crate::types::{ActorWorkIdentity, ActorWorkKind, AgentId};
-    use makima_storage::id::MakimaId;
+    use crate::actor::{ActorIdentity, ActorWork, TurnAdmission, TurnTicket};
+    use crate::types::{ActorWorkIdentity, ActorWorkKind, AgentId, TurnId};
+    use makima_domain::id::MakimaId;
 
     const INSTRUCTIONS: &str = "retain decisions";
-    const CONTROL: &str = "boundary";
 
     fn compact(generation: u64) -> ActorWork {
         ActorWork::Compact {
@@ -375,7 +406,7 @@ mod tests {
         let extracted = queue.pop_interrupt(generation);
         assert_eq!(extracted.is_some(), compatible);
         assert_eq!(queue.len(), usize::from(!compatible));
-        if let Some((ExtractedCommand::Compact(instructions), _)) = extracted {
+        if let Some((ExtractedCommand::Compact { instructions, .. }, _, _)) = extracted {
             assert_eq!(instructions.as_deref(), Some(INSTRUCTIONS));
         } else {
             assert!(!compatible);
@@ -383,25 +414,34 @@ mod tests {
     }
 
     #[test]
-    fn compaction_interrupt_does_not_cross_control_boundary() {
+    fn compaction_interrupt_does_not_cross_queued_turn() {
         let queue = ActorQueue::new();
-        queue.push(ActorWork::Control(ControlWork {
-            name: CONTROL.into(),
-            correlation: CONTROL.into(),
+        let turn_id = TurnId::generate();
+        queue.push(ActorWork::Turn(Box::new(TurnAdmission {
+            turn_id,
+            input: None,
+            event_sender: None,
+            correlation: String::new(),
             work: ActorWorkIdentity::new(
                 AgentId::generate(),
-                ActorWorkKind::Control { operation_id: 0 },
+                ActorWorkKind::Turn {
+                    operation_id: 0,
+                    turn_id,
+                },
                 0,
             ),
-            payload: None,
-        }));
+            generation: 1,
+            policy: None,
+            ticket: TurnTicket::new(turn_id, ActorIdentity::default()),
+            admission: None,
+        })));
         queue.push(compact(1));
         assert!(queue.pop_interrupt(1).is_none());
         assert_eq!(queue.len(), 2);
-        assert!(matches!(queue.pop(), Some(ActorWork::Control(_))));
+        assert!(matches!(queue.pop(), Some(ActorWork::Turn(_))));
         assert!(matches!(
             queue.pop_interrupt(1),
-            Some((ExtractedCommand::Compact(_), _))
+            Some((ExtractedCommand::Compact { .. }, _, _))
         ));
         assert!(queue.is_empty());
     }
@@ -414,12 +454,12 @@ mod tests {
         assert!(queue.pop_interrupt(2).is_none());
         assert!(matches!(
             queue.pop_interrupt(1),
-            Some((ExtractedCommand::Compact(_), _))
+            Some((ExtractedCommand::Compact { .. }, _, _))
         ));
         assert!(queue.pop_interrupt(1).is_none());
         assert!(matches!(
             queue.pop_interrupt(2),
-            Some((ExtractedCommand::Compact(_), _))
+            Some((ExtractedCommand::Compact { .. }, _, _))
         ));
         assert!(queue.is_empty());
     }

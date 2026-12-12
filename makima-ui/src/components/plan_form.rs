@@ -1,7 +1,7 @@
 use crate::click::{ClickTarget, HitTarget};
-use crate::components::form::{form_height, render_form, selected_prefix};
 use crate::components::hint_line;
 use crate::components::keybindings::key;
+use crate::components::modal::{framed_height, render_form};
 use crate::theme::{self, Theme};
 use crate::wrap::Measure;
 
@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use makima_providers::{ModelOption, ModelSelection};
+use makima_providers::{ModelId, ModelIdPatch, ModelOption, ModelSelectionPatch};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -89,7 +89,7 @@ pub struct PlanForm {
     visibility: Visibility,
     selected: usize,
     parallel: bool,
-    implementation_selection: ModelSelection,
+    implementation_selection: ModelSelectionPatch,
     plan_path: Option<PathBuf>,
 }
 
@@ -99,7 +99,7 @@ impl PlanForm {
             visibility: Visibility::Hidden,
             selected: 0,
             parallel: false,
-            implementation_selection: ModelSelection::default(),
+            implementation_selection: ModelSelectionPatch::default(),
             plan_path: None,
         }
     }
@@ -149,7 +149,7 @@ impl PlanForm {
     pub fn reset(&mut self) {
         self.visibility = Visibility::Hidden;
         self.selected = 0;
-        self.implementation_selection = ModelSelection::default();
+        self.implementation_selection = ModelSelectionPatch::default();
         self.plan_path = None;
     }
 
@@ -165,20 +165,20 @@ impl PlanForm {
         changed
     }
 
-    pub fn implementation_selection(&self) -> &ModelSelection {
+    pub fn implementation_selection(&self) -> &ModelSelectionPatch {
         &self.implementation_selection
     }
 
-    pub fn set_implementation_selection(&mut self, selection: ModelSelection) {
+    pub fn set_implementation_selection(&mut self, selection: ModelSelectionPatch) {
         self.implementation_selection = selection;
         self.selected = self
             .selected
             .min(Self::menu_len(!self.implementation_selection.is_empty()) - 1);
     }
 
-    pub fn clear_model_if_current(&mut self, current_model: &str) {
-        if self.implementation_selection.spec.as_deref() == Some(current_model) {
-            self.implementation_selection.spec = None;
+    pub fn clear_model_if_current(&mut self, current_model: &ModelId) {
+        if self.implementation_selection.model_id().as_ref() == Some(current_model) {
+            self.implementation_selection.model = ModelIdPatch::default();
             self.selected = self
                 .selected
                 .min(Self::menu_len(!self.implementation_selection.is_empty()) - 1);
@@ -201,9 +201,9 @@ impl PlanForm {
         ]))
     }
 
-    pub fn height(&self, width: u16, current_model: &str) -> u16 {
+    pub fn height(&self, width: u16, current_model: &ModelId) -> u16 {
         if self.is_visible() {
-            form_height(self.lines(current_model), width)
+            framed_height(self.lines(current_model), width)
         } else {
             0
         }
@@ -246,7 +246,7 @@ impl PlanForm {
         }
     }
 
-    pub fn view(&self, frame: &mut Frame, area: Rect, current_model: &str) -> Vec<HitTarget> {
+    pub fn view(&self, frame: &mut Frame, area: Rect, current_model: &ModelId) -> Vec<HitTarget> {
         if !self.is_visible() {
             return Vec::new();
         }
@@ -310,7 +310,7 @@ impl PlanForm {
             row = row.saturating_add(rows);
         }
         let t = theme::current();
-        render_form(&t, FORM_LABEL, frame, area, lines, (0, 0));
+        render_form(&t, FORM_LABEL, frame, area, lines);
         hits
     }
 
@@ -322,7 +322,7 @@ impl PlanForm {
         true
     }
 
-    fn lines(&self, current_model: &str) -> Vec<Line<'static>> {
+    fn lines(&self, current_model: &ModelId) -> Vec<Line<'static>> {
         let t = theme::current();
         let staged = &self.implementation_selection;
         let menu_len = Self::menu_len(!staged.is_empty());
@@ -335,19 +335,25 @@ impl PlanForm {
             }
             lines.push(Line::from(spans));
         }
-        let (spec, tag) = match staged.spec.as_deref() {
-            Some(spec) => (spec, MODEL_STAGED_TAG),
-            None => (current_model, MODEL_CURRENT_TAG),
+        let (model, tag) = match staged.model_id() {
+            Some(model) => (model, MODEL_STAGED_TAG),
+            None => (current_model.clone(), MODEL_CURRENT_TAG),
         };
         lines.push(Line::from(self.row_spans(
             &t,
             MODEL_ROW,
-            format!("{MODEL_LABEL}: {spec}"),
+            format!("{MODEL_LABEL}: {model}"),
             tag,
         )));
         let overrides: Vec<String> = ModelOption::ALL
             .into_iter()
-            .filter_map(|option| Some(format!("{}={}", option.key(), option.get(staged)?)))
+            .filter_map(|option| {
+                Some(format!(
+                    "{}={}",
+                    option.key(),
+                    option.get(&staged.settings)?
+                ))
+            })
             .collect();
         if !overrides.is_empty() {
             lines.push(Line::from(vec![
@@ -433,14 +439,24 @@ pub(super) fn wrapped_key_hits(
     hits
 }
 
+fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, Style) {
+    if is_selected {
+        ("▸ ", t.active)
+    } else {
+        ("  ", Style::new().fg(t.foreground))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MODEL_ROW, ModelSelection, PlanForm, PlanFormAction, USE_CURRENT_LABEL, USE_CURRENT_ROW,
+        MODEL_ROW, ModelSelectionPatch, PlanForm, PlanFormAction, USE_CURRENT_LABEL,
+        USE_CURRENT_ROW,
     };
     use crate::click::ClickTarget;
     use crate::components::keybindings::key;
     use crate::components::{buffer_text, key};
+    use crate::model_id;
     use crate::wrap::Measure;
     use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::Terminal;
@@ -457,11 +473,10 @@ mod tests {
     const PLAN_PATH: &str = "plan.md";
     const REPLACEMENT_PLAN_PATH: &str = "replacement-plan.md";
 
-    fn selection(spec: Option<&str>, options: &[(&str, &str)]) -> ModelSelection {
-        let mut selection = ModelSelection {
-            spec: spec.map(Into::into),
-            ..ModelSelection::default()
-        };
+    fn selection(spec: Option<&str>, options: &[(&str, &str)]) -> ModelSelectionPatch {
+        let mut selection = spec
+            .map(|spec| ModelSelectionPatch::from(model_id(spec)))
+            .unwrap_or_default();
         for (key, value) in options {
             selection.set_option(key, value).unwrap();
         }
@@ -475,12 +490,12 @@ mod tests {
         let mut form = PlanForm::new();
         form.on_plan_ready();
         form.parallel = true;
-        let height = form.height(width, CURRENT_MODEL);
+        let height = form.height(width, &model_id(CURRENT_MODEL));
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut hits = Vec::new();
         terminal
             .draw(|frame| {
-                hits = form.view(frame, frame.area(), CURRENT_MODEL);
+                hits = form.view(frame, frame.area(), &model_id(CURRENT_MODEL));
             })
             .unwrap();
         for target in [
@@ -500,7 +515,7 @@ mod tests {
         }
         terminal
             .draw(|frame| {
-                hits = form.view(frame, Rect::new(0, 0, width, 3), CURRENT_MODEL);
+                hits = form.view(frame, Rect::new(0, 0, width, 3), &model_id(CURRENT_MODEL));
             })
             .unwrap();
         assert!(
@@ -528,12 +543,12 @@ mod tests {
             &[]
         };
         form.set_implementation_selection(selection(spec, options));
-        let height = form.height(width, CURRENT_MODEL);
+        let height = form.height(width, &model_id(CURRENT_MODEL));
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut hits = Vec::new();
         terminal
             .draw(|frame| {
-                hits = form.view(frame, frame.area(), CURRENT_MODEL);
+                hits = form.view(frame, frame.area(), &model_id(CURRENT_MODEL));
             })
             .unwrap();
         let row_targets: Vec<_> = hits
@@ -548,7 +563,7 @@ mod tests {
             (0..=USE_CURRENT_ROW as u16).collect::<Vec<_>>()
         );
 
-        let lines = form.lines(CURRENT_MODEL);
+        let lines = form.lines(&model_id(CURRENT_MODEL));
         let inner_width = width - 2;
         let mut measure = Measure::new(inner_width);
         let mut y = 1;
@@ -570,16 +585,16 @@ mod tests {
             PlanFormAction::UseCurrentModel
         );
         assert!(!form.select_row(USE_CURRENT_ROW + 1));
-        form.set_implementation_selection(ModelSelection::default());
+        form.set_implementation_selection(ModelSelectionPatch::default());
         assert!(!form.select_row(USE_CURRENT_ROW));
     }
 
     fn render(form: &PlanForm, width: u16) -> String {
-        let height = form.height(width, CURRENT_MODEL);
+        let height = form.height(width, &model_id(CURRENT_MODEL));
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
-                form.view(frame, frame.area(), CURRENT_MODEL);
+                form.view(frame, frame.area(), &model_id(CURRENT_MODEL));
             })
             .unwrap();
         buffer_text(terminal.backend().buffer())
@@ -681,11 +696,11 @@ mod tests {
     #[test]
     fn height_reflects_visibility() {
         let mut form = PlanForm::new();
-        assert_eq!(form.height(WIDE, CURRENT_MODEL), 0);
+        assert_eq!(form.height(WIDE, &model_id(CURRENT_MODEL)), 0);
         form.on_plan_ready();
-        assert!(form.height(WIDE, CURRENT_MODEL) > 0);
+        assert!(form.height(WIDE, &model_id(CURRENT_MODEL)) > 0);
         form.hide();
-        assert_eq!(form.height(WIDE, CURRENT_MODEL), 0);
+        assert_eq!(form.height(WIDE, &model_id(CURRENT_MODEL)), 0);
     }
 
     #[test_case(80, true, None, MODEL_ROW - 1, "Implement plan" ; "parallel_at_80_cols")]
@@ -742,7 +757,7 @@ mod tests {
         let options = [("thinking", "off"), ("fast", "false")];
         form.set_implementation_selection(selection(Some(OTHER_MODEL), &options));
         form.selected = USE_CURRENT_ROW;
-        form.clear_model_if_current(OTHER_MODEL);
+        form.clear_model_if_current(&model_id(OTHER_MODEL));
         assert_eq!(form.implementation_selection(), &selection(None, &options));
         assert_eq!(form.selected, USE_CURRENT_ROW);
     }
@@ -757,7 +772,7 @@ mod tests {
             &[("thinking", "off"), ("fast", "false")],
         ));
         form.selected = USE_CURRENT_ROW;
-        form.set_implementation_selection(ModelSelection::default());
+        form.set_implementation_selection(ModelSelectionPatch::default());
         assert!(form.implementation_selection().is_empty());
         assert!(form.parallel());
         assert_eq!(form.selected, MODEL_ROW);
@@ -787,7 +802,7 @@ mod tests {
         let mut form = PlanForm::new();
         form.set_implementation_selection(selection(Some(OTHER_MODEL), &[]));
         form.selected = USE_CURRENT_ROW;
-        form.clear_model_if_current(OTHER_MODEL);
+        form.clear_model_if_current(&model_id(OTHER_MODEL));
         assert!(form.implementation_selection().is_empty());
         assert_eq!(form.selected, MODEL_ROW);
     }
@@ -848,42 +863,15 @@ mod tests {
         assert_eq!(form.parallel(), initial);
     }
 
-    #[test_case(key(KeyCode::Esc)              ; "esc")]
-    #[test_case(key::QUIT.to_key_event()      ; "ctrl_c")]
-    #[test_case(key::PLAN_TOGGLE.to_key_event(); "ctrl_t")]
-    fn dismiss(k: KeyEvent) {
+    #[test_case(key(KeyCode::Esc) => PlanFormAction::Hide ; "esc_hides")]
+    #[test_case(key::QUIT.to_key_event() => PlanFormAction::Hide ; "ctrl_c_hides")]
+    #[test_case(key::PLAN_TOGGLE.to_key_event() => PlanFormAction::Hide ; "ctrl_t_hides")]
+    #[test_case(key::OPEN_EDITOR.to_key_event() => PlanFormAction::OpenEditor ; "ctrl_o_opens_editor")]
+    #[test_case(key(KeyCode::Char('x')) => PlanFormAction::Consumed ; "unknown_key_consumed")]
+    #[test_case(key(KeyCode::Tab) => PlanFormAction::Passthrough ; "tab_passes_through")]
+    fn ready_form_key_action(k: KeyEvent) -> PlanFormAction {
         let mut form = PlanForm::new();
         form.on_plan_ready();
-        assert_eq!(form.handle_key(k), PlanFormAction::Hide);
-    }
-
-    #[test]
-    fn ctrl_o_opens_editor() {
-        let mut form = PlanForm::new();
-        form.on_plan_ready();
-        assert_eq!(
-            form.handle_key(key::OPEN_EDITOR.to_key_event()),
-            PlanFormAction::OpenEditor
-        );
-    }
-
-    #[test]
-    fn unknown_key_consumed() {
-        let mut form = PlanForm::new();
-        form.on_plan_ready();
-        assert_eq!(
-            form.handle_key(key(KeyCode::Char('x'))),
-            PlanFormAction::Consumed
-        );
-    }
-
-    #[test]
-    fn tab_passes_through() {
-        let mut form = PlanForm::new();
-        form.on_plan_ready();
-        assert_eq!(
-            form.handle_key(key(KeyCode::Tab)),
-            PlanFormAction::Passthrough
-        );
+        form.handle_key(k)
     }
 }

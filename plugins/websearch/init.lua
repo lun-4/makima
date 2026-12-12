@@ -5,6 +5,7 @@ local parse_sse_response = require("parse_sse")
 local providers = require("providers")
 local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
+local trim = require("makima.lines").trim
 
 local opts = makima.api.register_options(output_limits.extend({
   provider = {
@@ -27,13 +28,8 @@ end
 -- An exported but blank variable is still truthy in lua, and a blank key
 -- means an empty auth header instead of the keyless path that would work.
 local function api_key()
-  local key = (makima.uv.os_getenv(provider.env) or ""):match("^%s*(.-)%s*$")
+  local key = trim(makima.uv.os_getenv(provider.env) or "")
   return key ~= "" and key or nil
-end
-
-local function web_view_opts(ctx)
-  local tol = ctx:tool_output_lines()
-  return { max_lines = (tol and tol.web) or 3, keep = "head" }
 end
 
 makima.api.register_tool({
@@ -67,7 +63,7 @@ makima.api.register_tool({
   end,
 
   restore = function(_input, output, _is_error, ctx)
-    return ToolView.restore(output, web_view_opts(ctx))
+    return ToolView.restore(output, ToolView.tool_opts(ctx, "web"))
   end,
 
   handler = function(input, ctx)
@@ -130,7 +126,7 @@ makima.api.register_tool({
     return {
       llm_output = llm_output,
       output_limits = { max_lines = max_lines, max_bytes = max_bytes },
-      body = ToolView.restore(text, web_view_opts(ctx)),
+      body = ToolView.restore(text, ToolView.tool_opts(ctx, "web")),
     }
   end,
 })

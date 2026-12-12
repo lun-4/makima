@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::login::{AuthSpec, AuthStatus, InteractionService};
 use crate::provider::{BoxFuture, unconfigured};
 use crate::{
-    AgentError, Model, ModelInfo, PreparedProvider, ProviderBackend, ProviderRegistry,
+    AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
     RegisteredProvider,
 };
 
@@ -71,6 +71,7 @@ pub fn offline_registry(providers: Vec<(&str, Vec<ModelInfo>)>) -> ProviderRegis
                 docs: None,
             })
             .collect(),
+        ModelTiers::default(),
     )
 }
 

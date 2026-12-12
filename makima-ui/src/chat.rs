@@ -4,24 +4,34 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 
+use crate::app::COMPACTION_FAILED;
 use crate::components::keybindings::key;
-use crate::components::messages::{MessagesPanel, PromptProgress};
+use crate::components::messages::labels::MessageLabels;
+use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
 use crate::components::tool_display::append_annotation;
-use crate::components::{DisplayMessage, DisplayRole, RetryInfo, ToolRole, ToolStatus};
+use crate::components::{
+    DisplayMessage, DisplayRole, LabelOrigin, RetryInfo, ToolRole, ToolStatus,
+};
 use crate::markdown::truncate_output;
 
 use crate::selection::Selection;
+#[cfg(test)]
+use crate::update::LatestVersion;
 use makima_agent::session::AnswerKey;
 use makima_agent::tools::{ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
 use makima_agent::{
-    AgentEvent, AgentId, AgentRef, BufferSnapshot, Post, PostLevel, ToolDoneEvent, ToolOutput,
-    ToolStartEvent, TurnId,
+    AgentEvent, AgentId, AgentRef, BufferSnapshot, CompactionStatus, Post, PostLevel,
+    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnId,
 };
 use makima_config::{ToolKey, ToolOutputLines, UiConfig};
+use makima_domain::id::MakimaId;
 use makima_lua::WinView;
-use makima_providers::{ContentBlock, ImageSource, Message, ObservationSource, Role};
-use makima_storage::id::MakimaId;
+use makima_providers::{
+    ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
+};
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -41,11 +51,40 @@ pub(crate) const COMPLETION_PREVIEW_CHARS: usize = 512;
 pub(crate) const COMPLETION_TRUNCATED: &str = "... [truncated]";
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
 const NUDGE_TEXT: &str = "Model stalled after tool calls, nudging...";
+const COMPACTION_ROW_PREFIX: &str = "compaction-";
+pub(crate) const COMPACTING_TEXT: &str = "Compacting context";
+pub(crate) const COMPACTED_TEXT: &str = "Context compacted";
+pub(crate) const COMPACTION_CANCELLED: &str = "Compaction cancelled";
+
+/// The compaction a chat's in-progress row stands for.
+struct CompactionRow {
+    id: String,
+    strategy: String,
+    context_size: u32,
+}
+
+fn compaction_row_event(id: String, header: String) -> ToolStartEvent {
+    ToolStartEvent {
+        id,
+        tool: Arc::from(COMPACTION_TOOL),
+        summary: header,
+        render_header: None,
+        annotation: None,
+        input: None,
+        raw_input: None,
+        output: None,
+    }
+}
 
 pub enum ChatEventResult {
     Continue,
     Done,
     ControlComplete,
+    /// A compaction settled; `error` says why a failed one failed.
+    CompactionDone {
+        status: CompactionStatus,
+        error: Option<String>,
+    },
     QueueItemConsumed {
         text: String,
         images: Vec<ImageSource>,
@@ -68,19 +107,20 @@ pub struct Chat {
     pub cost: Option<f64>,
     pub context_size: u32,
     pub(crate) retry_info: Option<RetryInfo>,
-    pub model_id: Option<String>,
+    pub model_id: Option<ModelId>,
     /// Compatibility identity retained for display and persistence.
     pub subagent_id: Option<String>,
     pub agent_id: Option<AgentId>,
     pub(crate) parent_agent_id: Option<AgentId>,
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
-    pub opts: Option<makima_providers::RequestOptions>,
+    pub opts: Option<makima_providers::ModelSettings>,
     pending_turn_usage: Option<String>,
     messages_panel: MessagesPanel,
     finished: bool,
     started_at: Option<SystemTime>,
     turn: Option<TurnId>,
+    compaction: Option<CompactionRow>,
 }
 
 impl Chat {
@@ -105,6 +145,7 @@ impl Chat {
             finished: false,
             started_at: None,
             turn: None,
+            compaction: None,
         }
     }
 
@@ -181,15 +222,22 @@ impl Chat {
                     self.messages_panel.set_turn_usage_on_last_tool(usage);
                 }
             }
-            AgentEvent::AutoCompacting { .. } => {
+            AgentEvent::CompactionStarted {
+                strategy,
+                context_size,
+                ..
+            } => self.start_compaction_row(strategy, context_size),
+            AgentEvent::CompactionDone {
+                status,
+                context_size,
+                summary,
+                error,
+                ..
+            } => {
                 self.messages_panel.flush();
-                self.messages_panel.push(DisplayMessage::new(
-                    DisplayRole::Assistant,
-                    "Auto-compacting conversation...".into(),
-                ));
-            }
-            AgentEvent::CompactionDone { .. } => {
-                self.messages_panel.flush();
+                let header = self.compaction_header(status, context_size, error.as_deref());
+                self.settle_compaction_row(header, status, summary);
+                return ChatEventResult::CompactionDone { status, error };
             }
             AgentEvent::QueueItemConsumed {
                 text,
@@ -246,9 +294,14 @@ impl Chat {
                 id,
                 snapshot,
                 theme_gen,
+                agent,
             } => {
-                self.messages_panel
-                    .tool_header_snapshot(&id, snapshot, theme_gen);
+                self.messages_panel.tool_header_snapshot(
+                    &id,
+                    snapshot,
+                    theme_gen,
+                    parse_agent_link(agent.as_deref()),
+                );
             }
             AgentEvent::Nudge => {
                 self.messages_panel.flush();
@@ -341,11 +394,24 @@ impl Chat {
         self.messages_panel.tick()
     }
 
+    /// Labels this chat's messages as its agent, or as {root} for a main
+    /// chat that has not learned its agent yet.
+    pub(crate) fn sync_labels(
+        &mut self,
+        root: Option<AgentId>,
+        labels: &mut MessageLabels,
+    ) -> Dirty {
+        match self.agent_id.or(root) {
+            Some(agent) => self.messages_panel.sync_labels(agent, labels),
+            None => Dirty::NO,
+        }
+    }
+
     pub fn take_splash_event(&mut self) -> Option<bool> {
         self.messages_panel.take_splash_event()
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&makima_lua::SplashFrame> {
         self.messages_panel.splash_frame()
     }
@@ -355,19 +421,24 @@ impl Chat {
         self.messages_panel.set_splash_frame(frame);
     }
 
-    #[doc(hidden)]
-    pub fn splash_pull_suppressed(&self) -> bool {
-        self.messages_panel.splash_pull_suppressed()
-    }
-
-    #[doc(hidden)]
-    pub fn splash_shown_flag(&self) -> bool {
-        self.messages_panel.splash_shown_flag()
-    }
-
     #[cfg(test)]
     pub(crate) fn advance_splash_past_fade(&mut self) {
         self.messages_panel.advance_splash_past_fade();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_splash(&mut self, by: Duration) {
+        self.messages_panel.advance_splash(by);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latest_version(&mut self, latest_version: LatestVersion) {
+        self.messages_panel.set_latest_version(latest_version);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn await_splash_reply(&mut self, timeout: Duration) {
+        self.messages_panel.await_splash_reply(timeout);
     }
 
     pub fn cadence(&self) -> Cadence {
@@ -401,10 +472,6 @@ impl Chat {
         self.messages_panel.scroll_to_line(line);
     }
 
-    pub fn segment_heights(&self) -> Vec<u16> {
-        self.messages_panel.segment_heights()
-    }
-
     pub fn segment_search_texts(&self) -> Vec<String> {
         self.messages_panel.segment_search_texts()
     }
@@ -421,8 +488,8 @@ impl Chat {
         self.messages_panel.result_navigation_at(row, area)
     }
 
-    pub fn post_agent_at(&self, row: u16, area: Rect) -> Option<AgentId> {
-        self.messages_panel.post_agent_at(row, area)
+    pub fn agent_link_at(&self, row: u16, area: Rect) -> Option<AgentId> {
+        self.messages_panel.agent_link_at(row, area)
     }
 
     pub fn handle_click(&mut self, row: u16, area: Rect) {
@@ -448,9 +515,14 @@ impl Chat {
         tool_id: &str,
         snapshot: BufferSnapshot,
         theme_gen: Option<u64>,
+        agent: Option<&str>,
     ) {
-        self.messages_panel
-            .tool_header_snapshot(tool_id, snapshot, theme_gen);
+        self.messages_panel.tool_header_snapshot(
+            tool_id,
+            snapshot,
+            theme_gen,
+            parse_agent_link(agent),
+        );
     }
 
     pub fn stream_reset(&mut self) {
@@ -462,11 +534,87 @@ impl Chat {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        if self.compaction.is_some() {
+            self.settle_compaction_row(
+                COMPACTION_CANCELLED.into(),
+                CompactionStatus::Cancelled,
+                None,
+            );
+        }
         self.messages_panel.cancel_in_progress();
     }
 
-    pub fn fail_in_progress_with_message(&mut self, message: String) {
-        self.messages_panel.fail_in_progress_with_message(message);
+    fn start_compaction_row(&mut self, strategy: String, context_size: u32) {
+        let id = format!("{COMPACTION_ROW_PREFIX}{}", self.message_count());
+        self.messages_panel.tool_start(compaction_row_event(
+            id.clone(),
+            format!("{COMPACTING_TEXT} ({strategy})…"),
+        ));
+        self.compaction = Some(CompactionRow {
+            id,
+            strategy,
+            context_size,
+        });
+    }
+
+    fn compaction_header(
+        &self,
+        status: CompactionStatus,
+        context_size: Option<u32>,
+        error: Option<&str>,
+    ) -> String {
+        match status {
+            CompactionStatus::Completed => {
+                let sizes = context_size.map(|after| match &self.compaction {
+                    Some(row) => format!(
+                        "{} → {} tokens",
+                        format_tokens(row.context_size),
+                        format_tokens(after)
+                    ),
+                    None => format!("{} tokens", format_tokens(after)),
+                });
+                let details: Vec<&str> = self
+                    .compaction
+                    .as_ref()
+                    .map(|row| row.strategy.as_str())
+                    .into_iter()
+                    .chain(sizes.as_deref())
+                    .collect();
+                if details.is_empty() {
+                    COMPACTED_TEXT.into()
+                } else {
+                    format!("{COMPACTED_TEXT} ({})", details.join(", "))
+                }
+            }
+            CompactionStatus::Cancelled => COMPACTION_CANCELLED.into(),
+            CompactionStatus::Failed => {
+                format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default())
+            }
+        }
+    }
+
+    /// Replaces the running compaction's row with how it ended, or adds the
+    /// row when the compaction ended before it began.
+    fn settle_compaction_row(
+        &mut self,
+        header: String,
+        status: CompactionStatus,
+        summary: Option<String>,
+    ) {
+        let id = match self.compaction.take() {
+            Some(row) => row.id,
+            None => format!("{COMPACTION_ROW_PREFIX}{}", self.message_count()),
+        };
+        self.messages_panel
+            .tool_start(compaction_row_event(id.clone(), header));
+        self.messages_panel.tool_done(ToolDoneEvent {
+            id,
+            tool: Arc::from(COMPACTION_TOOL),
+            output: ToolOutput::Markdown(summary.unwrap_or_default().into()),
+            is_error: status != CompactionStatus::Completed,
+            annotation: None,
+            written_path: None,
+        });
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
@@ -624,6 +772,7 @@ impl Chat {
 }
 
 /// {posts} must all belong to the chat {messages} come from.
+#[cfg(test)]
 pub fn history_to_display(
     messages: &[Message],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
@@ -688,7 +837,7 @@ pub(crate) fn history_to_display_with_notes(
                 turn += 1;
                 // An empty `display_text` marks a message the transcript never
                 // shows, so its attachments must not sneak in either.
-                if msg.display_text.as_deref() == Some("") {
+                if msg.is_synthetic() {
                     continue;
                 }
                 let images = user_images(msg);
@@ -702,10 +851,16 @@ pub(crate) fn history_to_display_with_notes(
                 }
             }
             Role::Assistant => {
+                let labelled = |role, text: &String| DisplayMessage {
+                    label_origin: message_ids
+                        .get(boundary)
+                        .map_or(LabelOrigin::Unset, |id| LabelOrigin::Message(*id)),
+                    ..DisplayMessage::new(role, text.clone())
+                };
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            display.push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
+                            display.push(labelled(DisplayRole::Assistant, text));
                         }
                         ContentBlock::Image { source } => {
                             display.push(DisplayMessage::with_images(
@@ -715,8 +870,7 @@ pub(crate) fn history_to_display_with_notes(
                             ));
                         }
                         ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                            display
-                                .push(DisplayMessage::new(DisplayRole::Thinking, thinking.clone()));
+                            display.push(labelled(DisplayRole::Thinking, thinking));
                         }
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -793,7 +947,7 @@ pub(crate) fn history_to_display_with_notes(
                                 result_agent: None,
                                 result_expanded: false,
                                 result_preview: None,
-                                post_agent: None,
+                                agent_link: None,
                                 timestamp: None,
                                 turn_usage: None,
                                 truncated_lines,
@@ -801,6 +955,8 @@ pub(crate) fn history_to_display_with_notes(
                                 render_header: None,
                                 snapshot_theme_gen: 0,
                                 thinking_collapsed: false,
+                                label_origin: Default::default(),
+                                label: None,
                             });
                         }
                         _ => {}
@@ -905,9 +1061,13 @@ fn push_posts_at(
     );
 }
 
+fn parse_agent_link(id: Option<&str>) -> Option<AgentId> {
+    id.and_then(|id| id.parse().ok())
+}
+
 fn post_message(post: &Post) -> DisplayMessage {
     DisplayMessage {
-        post_agent: post.agent.as_deref().and_then(|id| id.parse().ok()),
+        agent_link: parse_agent_link(post.agent.as_deref()),
         ..DisplayMessage::new(DisplayRole::Post(post.level), post.text.clone())
     }
 }
@@ -1028,6 +1188,7 @@ mod tests {
         AgentEvent, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use makima_config::UiConfig;
+    use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 
@@ -1174,7 +1335,7 @@ mod tests {
                     ..Default::default()
                 },
                 usage: Default::default(),
-                model: String::new(),
+                model: crate::components::test_model().id,
                 cost: None,
                 context_size: None,
                 context_window: 0,
@@ -1398,7 +1559,7 @@ mod tests {
             DisplayRole::Post(PostLevel::Warn)
         );
         assert_eq!(display[expected_index].text, POST_TEXT);
-        assert_eq!(display[expected_index].post_agent, Some(agent_id));
+        assert_eq!(display[expected_index].agent_link, Some(agent_id));
     }
 
     #[test]
@@ -1869,7 +2030,8 @@ mod tests {
         );
 
         chat.handle_event(
-            AgentEvent::AutoCompacting {
+            AgentEvent::CompactionStarted {
+                strategy: String::new(),
                 context_size: 0,
                 context_window: 0,
             },
@@ -1894,10 +2056,12 @@ mod tests {
 
         chat.handle_event(
             AgentEvent::CompactionDone {
-                context_size_before: 0,
-                context_size_after: 0,
-                context_window: 0,
-                summary: String::new(),
+                status: CompactionStatus::Completed,
+                context_size: None,
+                summary: None,
+                error: None,
+                cost: None,
+                reported: false,
             },
             None,
         );

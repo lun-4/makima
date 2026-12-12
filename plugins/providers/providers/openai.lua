@@ -6,6 +6,7 @@ local compat = require("providers.openai_compat")
 local http = require("providers.http")
 local responses = require("providers.responses")
 local thinking = require("providers.thinking")
+local usage = require("providers.usage")
 
 local M = {}
 
@@ -20,10 +21,11 @@ M.EMPTY_MODELS_ERROR = "Codex models response listed no visible models; the endp
 M.TIMEOUT_ERROR = "device authorization timed out"
 -- The backend hides models newer than this Codex CLI version, so bump it
 -- when a fresh model is missing from the list.
-M.CODEX_CLIENT_VERSION = "0.169.0"
+M.CODEX_CLIENT_VERSION = "0.177.3"
 -- Offline fallback; the backend's `/models` is the source of truth. Codex
 -- models match by their `-codex` substring, so they are not listed.
 M.PLAN_MODELS = {
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6.1-sol",
@@ -58,9 +60,9 @@ local IMAGE = "image"
 local CODEX_MARKER = "-codex"
 local CODEX_WINDOW = 272000
 local GPT_5_6_PLAN_WINDOW = 372000
--- GPT-6.1 and GPT-6.2 Sol default to 500k in Codex (max 1M).
+-- GPT-6.1, GPT-6.2 Sol and GPT-6.3 Astra default to 500k in Codex (max 1M).
 local PLAN_WINDOW_500K = 500000
-local PLAN_WINDOW_500K_PREFIXES = { "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol" }
+local PLAN_WINDOW_500K_PREFIXES = { "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra" }
 local GPT_5_6_PREFIX = "gpt-5.6-"
 local DEFAULT_INTERVAL = 5
 local POLL_MARGIN = 3
@@ -75,7 +77,6 @@ local PENDING_STATUS = { [403] = true, [404] = true }
 local SECONDS_PER_HOUR = 3600
 local SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
 local SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
-local MAX_PERCENT = 100
 local CHATGPT_METHOD = { id = "chatgpt", label = "ChatGPT login" }
 M.FAST_PENDING = "pending"
 local CODEX_ALIAS = { id = "openai-codex", label = "OpenAI Codex (ChatGPT login)", method = CHATGPT_METHOD.id }
@@ -134,6 +135,7 @@ M.def = {
   },
   models = {
     row("gpt-6.2-sol", "strong", pricing(2.00, 10.00, 2.50, 0.10), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
+    row("gpt-6.3-astra", "strong", pricing(8.00, 40.00, 10.00, 0.40), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-6.2-astra", "strong", pricing(8.00, 40.00, 10.00, 0.40), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-6-luna", "weak", pricing(0.10, 0.50, 0.125, 0.01), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-5.6-luna", "weak", pricing(1.00, 6.00, 1.25, 0.10), GPT_5_6_MAX_OUTPUT, GPT_5_6_WINDOW),
@@ -501,13 +503,13 @@ end
 
 local function usage_window(seconds)
   if seconds == SECONDS_PER_WEEK then
-    return { Weekly = {} }
+    return usage.weekly()
   elseif seconds % SECONDS_PER_DAY == 0 then
-    return { Days = math.floor(seconds / SECONDS_PER_DAY) }
+    return usage.days(math.floor(seconds / SECONDS_PER_DAY))
   elseif seconds % SECONDS_PER_HOUR == 0 then
-    return { Hours = math.floor(seconds / SECONDS_PER_HOUR) }
+    return usage.hours(math.floor(seconds / SECONDS_PER_HOUR))
   end
-  return { Other = seconds .. "-second usage" }
+  return usage.other(seconds .. "-second usage")
 end
 
 -- The backend's quota windows as usage limits, skipping incomplete ones.
@@ -523,7 +525,7 @@ function M.parse_usage(body)
     then
       limits[#limits + 1] = {
         kind = usage_window(window.limit_window_seconds),
-        percentage = math.clamp(math.floor(window.used_percent + 0.5), 0, MAX_PERCENT),
+        percentage = usage.percent(window.used_percent),
         reset_at = type(window.reset_at) == "number" and window.reset_at * MILLIS or nil,
       }
     end

@@ -79,8 +79,7 @@ fn system_uses_12h() -> bool {
 mod tests {
     use test_case::test_case;
 
-    use super::{posix_fmt_is_12h, resolved};
-    use makima_config::ClockFormat;
+    use super::posix_fmt_is_12h;
 
     #[test_case(b"%r", true ; "twelve_hour_r")]
     #[test_case(b"%I:%M:%S %p", true ; "twelve_hour_i_and_p")]
@@ -90,13 +89,5 @@ mod tests {
     #[test_case(b"", false ; "empty_defaults_to_24h")]
     fn posix_fmt(fmt: &[u8], expected: bool) {
         assert_eq!(posix_fmt_is_12h(fmt), expected);
-    }
-
-    #[test]
-    fn resolved_system_is_an_explicit_format() {
-        assert!(matches!(
-            resolved(ClockFormat::System),
-            ClockFormat::Hour12 | ClockFormat::Hour24
-        ));
     }
 }

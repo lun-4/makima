@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, Result as LuaResult, Table, Value};
+use mlua::{Lua, Result as LuaResult, Value};
+use serde::Serialize;
 
-use crate::api::autocmd;
+use crate::api::autocmd::{self, EventData};
+use crate::api::registry::PluginRegistry;
 
 /// Autocmd event fired on every store change. `data` carries `registry` and,
 /// for registrations, `key`.
@@ -44,9 +46,23 @@ impl Store {
         Ok(())
     }
 
-    /// Remove every entry owned by a plugin and return the registries that
-    /// lost at least one entry.
-    pub(crate) fn clear_plugin(&mut self, plugin: &str) -> Vec<String> {
+    pub(crate) fn drain(&mut self) -> Vec<(String, String, Arc<str>, Value)> {
+        std::mem::take(&mut self.entries)
+            .into_iter()
+            .flat_map(|(registry, entries)| {
+                entries
+                    .into_iter()
+                    .map(move |(key, entry)| (registry.clone(), key, entry.owner, entry.value))
+            })
+            .collect()
+    }
+}
+
+impl PluginRegistry for Store {
+    type Released = Vec<String>;
+
+    /// Returns the registries that lost at least one entry.
+    fn clear_plugin(&mut self, plugin: &str) -> Vec<String> {
         let mut changed = Vec::new();
         for (name, entries) in &mut self.entries {
             let previous_len = entries.len();
@@ -59,15 +75,56 @@ impl Store {
         changed
     }
 
-    pub(crate) fn drain(&mut self) -> Vec<(String, String, Arc<str>, Value)> {
-        std::mem::take(&mut self.entries)
-            .into_iter()
-            .flat_map(|(registry, entries)| {
-                entries
-                    .into_iter()
-                    .map(move |(key, entry)| (registry.clone(), key, entry.owner, entry.value))
-            })
-            .collect()
+    fn settle(lua: &Lua, changed: Vec<String>) {
+        for registry in changed {
+            dispatch_changed(lua, &registry, None);
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct StoreChanged<'a> {
+    registry: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+}
+
+pub(crate) fn dispatch_changed(lua: &Lua, registry: &str, key: Option<&str>) {
+    match serde_json::to_value(StoreChanged { registry, key }) {
+        Ok(data) => autocmd::dispatch(lua, STORE_CHANGED, None, EventData::Host(&data), None),
+        Err(error) => tracing::warn!(registry, %error, "failed to build StoreChanged data"),
+    }
+}
+
+/// Replaces {plugin}'s live entries with the ones its load registered, then
+/// fires one event per registered key and one per registry that only lost
+/// entries.
+pub(crate) fn commit_pending(lua: &Lua, plugin: &str, pending: &PendingStore) {
+    let candidate = pending.lock_unpoisoned().drain();
+    let registered: Vec<(String, String)> = candidate
+        .iter()
+        .map(|(registry, key, _, _)| (registry.clone(), key.clone()))
+        .collect();
+    let mut removed = match lua.app_data_mut::<Store>() {
+        Some(mut store) => {
+            let removed = store.clear_plugin(plugin);
+            for (registry, key, owner, value) in candidate {
+                store
+                    .register(registry, key, owner, value)
+                    .expect("candidate store was validated during plugin load");
+            }
+            removed
+        }
+        None => Vec::new(),
+    };
+    removed.sort_unstable();
+    removed.dedup();
+    removed.retain(|registry| !registered.iter().any(|(r, _)| r == registry));
+    for registry in removed {
+        dispatch_changed(lua, &registry, None);
+    }
+    for (registry, key) in registered {
+        dispatch_changed(lua, &registry, Some(&key));
     }
 }
 
@@ -116,10 +173,7 @@ fn register(
         .ok_or_else(|| mlua::Error::runtime("store not initialized"))?;
     store.register(registry.clone(), key.clone(), plugin, value)?;
     drop(store);
-    let data = lua.create_table()?;
-    data.set("registry", registry)?;
-    data.set("key", key)?;
-    autocmd::dispatch(lua, STORE_CHANGED, None, Value::Table(data), None);
+    dispatch_changed(lua, &registry, Some(&key));
     Ok(())
 }
 
@@ -135,21 +189,21 @@ fn collect(
     #[ctx] pending: PendingStore,
     #[ctx] plugin: Arc<str>,
     registry: String,
-) -> LuaResult<Table> {
-    let result = lua.create_table()?;
+) -> LuaResult<HashMap<String, Value>> {
+    let mut result = HashMap::new();
     let loading = crate::runtime::loading_plugin_is(lua, &plugin);
     if let Some(store) = lua.app_data_ref::<Store>()
         && let Some(entries) = store.entries.get(&registry)
     {
         for (key, entry) in entries {
             if !loading || entry.owner != plugin {
-                result.set(key.as_str(), entry.value.clone())?;
+                result.insert(key.clone(), entry.value.clone());
             }
         }
     }
     if loading && let Some(entries) = pending.lock_unpoisoned().entries.get(&registry) {
         for (key, entry) in entries {
-            result.set(key.as_str(), entry.value.clone())?;
+            result.insert(key.clone(), entry.value.clone());
         }
     }
     Ok(result)

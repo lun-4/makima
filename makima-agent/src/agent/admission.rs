@@ -8,7 +8,7 @@ use makima_providers::{ContentBlock, Message, Role};
 use tracing::warn;
 
 use super::instructions::{Instructions, load_instructions};
-use super::run::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
+use super::turn_types::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
 use crate::actor::{ActorError, AdmissionPreparation, EffectiveAgentConfig, PreparedReadiness};
 use crate::context::{ContextBinding, ContextPolicy, ContextUpdate, RootContext};
 use crate::mcp::McpSession;
@@ -113,7 +113,7 @@ impl TurnSetup {
     fn prompt_inputs(&self, input: &AgentInput, config: &EffectiveAgentConfig) -> TurnPromptInputs {
         let cwd = config.context.cwd().to_path_buf();
         let instructions = if self.instructions {
-            load_instructions(&cwd.to_string_lossy())
+            load_instructions(&cwd, makima_storage::paths::config_dir().ok().as_deref())
         } else {
             Instructions::default()
         };
@@ -318,6 +318,7 @@ fn prompt_message(message: PromptMessage) -> Message {
 
 #[cfg(test)]
 mod tests {
+    use makima_domain::ModelId;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -374,7 +375,7 @@ mod tests {
         EffectiveAgentConfig::new(
             RunSettings {
                 provider: Arc::new(NullProvider),
-                model: Model::from_spec(MODEL).unwrap(),
+                model: Model::from_id(ModelId::parse(MODEL).unwrap()),
                 fast: false,
                 workflow: false,
                 thinking: Default::default(),

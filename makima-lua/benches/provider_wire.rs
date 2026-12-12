@@ -11,12 +11,16 @@ use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use makima_agent::tools::ToolRegistry;
-use makima_lua::PluginHost;
+use makima_domain::Timeouts;
+use makima_lua::{Bundle, PluginHost};
 use makima_providers::{
-    Invocation, InvocationPurpose, PreparedProvider, RequestDelivery, RequestOptions, Timeouts,
+    Invocation, InvocationPurpose, ModelId, ModelSettings, ModelTiers, PreparedProvider,
+    RequestDelivery,
 };
 use serde_json::Value;
 use tempfile::TempDir;
+
+static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 const SYSTEM: &str = "You are a coding agent.";
 
@@ -34,12 +38,14 @@ fn invocation() -> Invocation {
 fn provider_wire(c: &mut Criterion) {
     let dir = TempDir::new().unwrap();
     wire::configure(dir.path(), &wire::serve());
-    let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
-    let providers = host.provider_registry(Timeouts::default()).unwrap();
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let providers = host
+        .provider_registry(Timeouts::default(), ModelTiers::default())
+        .unwrap();
     let prepared: Vec<(&str, PreparedProvider)> = [wire::OPENAI, wire::ANTHROPIC]
         .into_iter()
         .map(|id| {
-            let model = providers.model(&format!("{id}/{}", wire::MODEL)).unwrap();
+            let model = providers.model(&ModelId::new(id, wire::MODEL)).unwrap();
             (id, smol::block_on(providers.prepare(model)).unwrap())
         })
         .collect();
@@ -59,7 +65,7 @@ fn provider_wire(c: &mut Criterion) {
                         SYSTEM,
                         &tools,
                         &events_tx,
-                        RequestOptions::default(),
+                        ModelSettings::default(),
                         None,
                         &invocation,
                         RequestDelivery::untracked(),

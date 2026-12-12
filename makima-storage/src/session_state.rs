@@ -1,9 +1,7 @@
-use crate::{
-    id::{AgentId, MakimaId, TurnId},
-    sessions::StoredRule,
-};
+use crate::sessions::StoredRule;
 use imbl::{OrdMap, OrdSet};
-use makima_domain::{ModelSelection, StoredThinking, TokenUsage};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
+use makima_domain::{ModelId, ModelSelectionPatch, StoredThinking, StoredTokenUsage};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
@@ -17,6 +15,8 @@ pub const MAX_STORED_TURN_RESULTS: usize = 128;
 pub const MAX_PLUGIN_VALUE_DEPTH: usize = 64;
 pub const MAX_PLUGIN_VALUE_BYTES: usize = 256 * 1024;
 pub const MAX_INLINE_TURN_RESULT_BYTES: usize = 64 * 1024;
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredStateRecord {
@@ -47,6 +47,10 @@ pub enum StateChange {
         promoted: Option<MakimaId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preambles: Vec<MakimaId>,
+        /// The last history message before the turn's input, so a message can
+        /// be traced back to the turn that produced it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_message: Option<MakimaId>,
     },
     JoinedInput {
         turn: TurnId,
@@ -87,6 +91,10 @@ pub enum StateChange {
     },
     Compaction {
         epoch: u64,
+        /// Why the history was replaced; absent on records written before
+        /// plugins could replace history, which were all compactions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     CompactQueued {
         id: MakimaId,
@@ -104,12 +112,25 @@ fn plugin_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Val
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredAgentConfig {
     pub cwd: String,
-    pub model: String,
+    pub model: ModelId,
     pub thinking: Option<StoredThinking>,
     pub fast: bool,
     pub workflow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
     pub mode: StoredModeSnapshot,
-    pub options: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub options: StoredOptions,
+}
+
+/// Session option values, and the model fast mode waits on: the user asked
+/// for fast while that model's support was still unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredOptions {
+    #[serde(rename = "options")]
+    pub values: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fast_model: Option<ModelId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +162,7 @@ pub struct StoredAgentRecord {
     pub spawned_by_tool_use_id: Option<String>,
     pub spec: Option<StoredAgentSpec>,
     pub restorable: Result<(), String>,
-    pub usage: TokenUsage,
+    pub usage: StoredTokenUsage,
     pub created_seq: u64,
     pub updated_seq: u64,
     pub legacy: bool,
@@ -149,8 +170,12 @@ pub struct StoredAgentRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredAgentSpec {
-    pub model: ModelSelection,
+    pub model: ModelSelectionPatch,
     pub system: String,
+    /// `system` is the whole system prompt rather than an addition to the
+    /// mode prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_system: bool,
     pub tools: Vec<Value>,
     pub audience: String,
     pub mcp: bool,
@@ -161,6 +186,43 @@ pub struct StoredAgentSpec {
     pub inherit_provider: bool,
     pub mode_ceiling: StoredModeCeiling,
     pub plugin: Option<String>,
+    /// A fork's frozen request inputs: `system` is the exact system prompt and
+    /// each schema keeps the descriptor reactivation resolves it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<StoredForkInputs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredForkInputs {
+    pub tools: Vec<StoredForkTool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredForkTool {
+    pub schema: Value,
+    pub descriptor: StoredToolDescriptor,
+}
+
+/// Where a published tool schema was routed, enough to find its current
+/// registration again. Never a live binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredToolDescriptor {
+    pub route: StoredToolRoute,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<MakimaId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredToolRoute {
+    Local,
+    Native,
+    Mcp,
+    ToolSearch,
+    Attachment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,14 +281,77 @@ pub struct StoredTurnResult {
 pub struct StoredTurnOutcome {
     pub agent_id: AgentId,
     pub turn_id: TurnId,
-    pub usage: TokenUsage,
+    pub usage: StoredTokenUsage,
     pub num_turns: u32,
     pub cost: Option<f64>,
     pub list_cost: Option<f64>,
     pub context_size: u32,
     pub context_window: u32,
+    /// Set when `context_size` is the provider's measurement of the request
+    /// behind the turn's final reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_tip: Option<MeasuredTip>,
     #[serde(flatten)]
     pub status: StoredTurnStatus,
+}
+
+/// Where a history ended. Process-local epochs do not survive a restart, so
+/// the tip is built from the durable message ids: a replacement mints new
+/// ids and an edit mints one for each changed message, which changes
+/// `digest` even when the count and the last id stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryTip {
+    pub len: usize,
+    pub message_id: MakimaId,
+    pub digest: u64,
+}
+
+impl HistoryTip {
+    /// The tip of a history whose messages have {ids}; `None` when empty.
+    pub fn of(ids: &[MakimaId]) -> Option<Self> {
+        let message_id = *ids.last()?;
+        Some(Self {
+            len: ids.len(),
+            message_id,
+            digest: stable_digest(ids.iter().flat_map(MakimaId::as_bytes)),
+        })
+    }
+}
+
+/// A digest that stays the same across runs, for what a store keeps.
+pub fn stable_digest<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> u64 {
+    bytes.into_iter().fold(FNV_OFFSET_BASIS, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// What a provider measured: the messages its request carried, and a
+/// fingerprint of the rest of that request (model, system prompt, tools and
+/// options), which a measurement is only reused under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredTip {
+    #[serde(flatten)]
+    pub tip: HistoryTip,
+    #[serde(default)]
+    pub request: u64,
+}
+
+/// A provider-measured context size: the request ending at `tip` and sent
+/// with the inputs `request` fingerprints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextMeasurement {
+    pub tip: HistoryTip,
+    pub request: u64,
+    pub context_size: u32,
+}
+
+impl ContextMeasurement {
+    pub fn measured(&self) -> MeasuredTip {
+        MeasuredTip {
+            tip: self.tip,
+            request: self.request,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +392,8 @@ pub enum StoredTurnFailureKind {
     InvalidResponse,
     Internal,
     Compaction,
+    ContextOverflow,
+    Aborted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +460,9 @@ pub struct StoredScopeState {
     pub results: VecDeque<(TurnId, StoredTurnResult)>,
     pub deliveries: BTreeMap<(AgentId, TurnId), StoredDeliveryOp>,
     pub compacts: BTreeMap<MakimaId, Option<String>>,
+    /// The agent's last measured context size. Unlike `results` it is never
+    /// evicted, so a long-lived agent keeps it.
+    pub last_measurement: Option<ContextMeasurement>,
 }
 
 impl StoredScopeState {
@@ -389,6 +519,7 @@ struct ReducedScope {
     deliveries: OrdMap<(AgentId, TurnId), Arc<StoredDeliveryOp>>,
     delivery_sequences: OrdMap<(AgentId, TurnId), u64>,
     compacts: OrdMap<MakimaId, Arc<Option<String>>>,
+    last_measurement: Option<ContextMeasurement>,
 }
 
 impl ReducedScope {
@@ -453,6 +584,7 @@ impl ReducedScope {
                 .iter()
                 .map(|(id, instructions)| (*id, instructions.as_ref().clone()))
                 .collect(),
+            last_measurement: self.last_measurement,
         }
     }
 }
@@ -597,6 +729,7 @@ impl SessionStateReducer {
                 input,
                 promoted,
                 preambles,
+                ..
             } => {
                 if !preambles.is_empty() {
                     Arc::make_mut(&mut scope.preambles).retain(|(id, _)| !preambles.contains(id));
@@ -673,6 +806,13 @@ impl SessionStateReducer {
                 if results.len() > MAX_STORED_TURN_RESULTS {
                     results.pop_front();
                 }
+                if let Some(measured) = result.outcome.measured_tip {
+                    scope.last_measurement = Some(ContextMeasurement {
+                        tip: measured.tip,
+                        request: measured.request,
+                        context_size: result.outcome.context_size,
+                    });
+                }
             }
             StateChange::Delivery { id, op } => {
                 scope.delivery_sequences.insert(*id, seq);
@@ -682,7 +822,7 @@ impl SessionStateReducer {
                     scope.deliveries.insert(*id, Arc::new(op.clone()));
                 }
             }
-            StateChange::Compaction { epoch } => {
+            StateChange::Compaction { epoch, .. } => {
                 let agent = record
                     .agent
                     .ok_or(StateFoldError::MissingCompactionAgent { seq })?;
@@ -813,18 +953,19 @@ pub fn validate_plugin_value(value: &Value, seq: u64) -> Result<(), StateFoldErr
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH, MAX_STORED_TURN_RESULTS, SessionStateView,
-        StateChange, StateFoldError, StoredAgentConfig, StoredAgentRecord, StoredDelivery,
-        StoredDeliveryOp, StoredStateRecord, StoredTurnResult,
+        ContextMeasurement, HistoryTip, MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH,
+        MAX_STORED_TURN_RESULTS, MeasuredTip, SessionStateView, StateChange, StateFoldError,
+        StoredAgentConfig, StoredAgentRecord, StoredDelivery, StoredDeliveryOp, StoredStateRecord,
+        StoredTurnResult,
     };
-    use crate::id::{AgentId, MakimaId, TurnId};
+    use makima_domain::id::{AgentId, MakimaId, TurnId};
     use serde_json::{Value, json};
 
     use test_case::test_case;
 
     const SLOT: &str = "test.slot";
     fn config() -> Value {
-        json!({"cwd":"/saved", "model":"test/model", "thinking":{"kind":"off"},
+        json!({"cwd":"/saved", "model":{"provider":"test", "id":"model"}, "thinking":{"kind":"off"},
             "fast":true, "workflow":false, "options":{"key":"value"},
             "mode":{"id":"custom", "label":"Custom", "system_prompt":"saved prompt",
                 "restrict_write_to":"plan.md", "tools":[]}})
@@ -901,6 +1042,29 @@ mod tests {
         let scope = &restored.scopes[&Some(agent)];
         assert!(scope.turn_inputs.is_empty());
         assert_eq!(scope.admitted.contains_key(&turn), !terminal);
+    }
+
+    #[test_case(Some(MakimaId::generate()) ; "anchored")]
+    #[test_case(None ; "unanchored")]
+    fn turn_input_anchor_round_trips_and_stays_off_the_wire_when_absent(
+        after_message: Option<MakimaId>,
+    ) {
+        let change = StateChange::TurnInput {
+            turn: TurnId::generate(),
+            input: None,
+            promoted: None,
+            preambles: Vec::new(),
+            after_message,
+        };
+        let encoded = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            encoded.get("after_message").is_some(),
+            after_message.is_some()
+        );
+        assert_eq!(
+            serde_json::from_value::<StateChange>(encoded).unwrap(),
+            change
+        );
     }
 
     #[test_case(false, Some("keep the API notes"); "pending_with_instructions")]
@@ -1072,6 +1236,46 @@ mod tests {
         assert_eq!(
             view.scopes[&Some(child)].results.front().unwrap().0,
             child_turn
+        );
+    }
+
+    /// Outcomes without a measurement leave it alone, and evicting the
+    /// result that carried it does not drop it.
+    #[test]
+    fn last_measurement_survives_result_eviction() {
+        const MEASURED: u32 = 170_000;
+        const REQUEST: u64 = 7;
+        let agent = AgentId::generate();
+        let tip = HistoryTip::of(&[MakimaId::generate()]).unwrap();
+        let measured_turn = TurnId::generate();
+        let mut measured = result(agent, measured_turn);
+        measured["outcome"]["measured_tip"] = json!(MeasuredTip {
+            tip,
+            request: REQUEST
+        });
+        measured["outcome"]["context_size"] = json!(MEASURED);
+        let mut records = vec![state(
+            0,
+            Some(agent),
+            json!({"kind":"turn","turn":measured_turn,"result":measured}),
+        )];
+        for seq in 1..=MAX_STORED_TURN_RESULTS as u64 {
+            let turn = TurnId::generate();
+            records.push(state(
+                seq,
+                Some(agent),
+                json!({"kind":"turn","turn":turn,"result":result(agent, turn)}),
+            ));
+        }
+        let scope = &fold(&records).scopes[&Some(agent)];
+        assert!(scope.results.iter().all(|(turn, _)| *turn != measured_turn));
+        assert_eq!(
+            scope.last_measurement,
+            Some(ContextMeasurement {
+                tip,
+                request: REQUEST,
+                context_size: MEASURED
+            })
         );
     }
 

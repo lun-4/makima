@@ -1041,16 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_float_number_coerced_to_integer() {
-        const INT_PRIM: ParamSchema = ParamSchema::Primitive {
-            kind: ParamKind::Integer,
-            description: "",
-        };
-        assert_eq!(validate(&INT_PRIM, json!(20.0)).unwrap(), json!(20));
-        assert!(validate(&INT_PRIM, json!(20.5)).is_err());
-    }
-
-    #[test]
     fn extra_keys_dropped() {
         const SCHEMA: ParamSchema = ParamSchema::Object {
             properties: &[("name", &STR_PRIM, true, &[])],
@@ -1060,17 +1050,18 @@ mod tests {
         assert!(out.get("extra").is_none());
     }
 
-    #[test_case(ParamKind::String,  json!("hello"), json!(42)    ; "string_accepts_string_rejects_int")]
-    #[test_case(ParamKind::Integer, json!(7),        json!("no") ; "integer_accepts_int_rejects_string")]
-    #[test_case(ParamKind::Bool,    json!(true),     json!(1)    ; "bool_accepts_bool_rejects_int")]
-    fn roundtrip_primitive(kind: ParamKind, good: Value, bad: Value) {
+    #[test_case(ParamKind::String,  json!("hello"), json!("hello"), json!(42)   ; "string_accepts_string_rejects_int")]
+    #[test_case(ParamKind::Integer, json!(7),       json!(7),       json!("no") ; "integer_accepts_int_rejects_string")]
+    #[test_case(ParamKind::Integer, json!(20.0),    json!(20),      json!(20.5) ; "integer_coerces_whole_float_rejects_fraction")]
+    #[test_case(ParamKind::Bool,    json!(true),    json!(true),    json!(1)    ; "bool_accepts_bool_rejects_int")]
+    fn roundtrip_primitive(kind: ParamKind, good: Value, accepted: Value, bad: Value) {
         let schema = ParamSchema::Primitive {
             kind,
             description: "",
         };
         let json_schema = to_json_schema(&schema);
         let recovered = try_from_json(&json_schema).expect("try_from_json failed");
-        assert!(validate(recovered, good).is_ok());
+        assert_eq!(validate(recovered, good).unwrap(), accepted);
         assert!(validate(recovered, bad).is_err());
     }
 
@@ -1232,7 +1223,16 @@ mod tests {
     #[test_case(json!({"type": "integer"}) ; "type_integer_root")]
     #[test_case(json!({"type": "boolean"}) ; "type_boolean_root")]
     #[test_case(json!({"type": "array", "items": {"type": "string"}}) ; "type_array_root")]
-    fn sanitize_typed_root_is_unchanged(input: Value) {
+    #[test_case(json!({"type": "string", "description": "A string value"}) ; "primitive_with_description")]
+    #[test_case(json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}, "required": ["command"], "additionalProperties": false}) ; "primitive_properties_not_wrapped")]
+    #[test_case(json!({"type": "object", "properties": {"path": {"type": "string"}, "count": {"type": "integer"}}, "required": ["path"], "additionalProperties": false}) ; "valid_object")]
+    #[test_case(json!({"type": ["string", "null"]}) ; "type_union")]
+    #[test_case(json!({"type": ["object", "null"], "properties": {}}) ; "nullable_object_union")]
+    #[test_case(json!({"type": ["array", "null"], "items": {"type": "string"}}) ; "nullable_array_union")]
+    #[test_case(json!({"type": "object", "properties": {"mode": {"enum": [1, 2, 3]}, "name": {"type": ["string", "null"]}, "tags": {"items": {"type": "string"}}}}) ; "nested_unrecognized")]
+    #[test_case(json!({"type": "object", "properties": {ANY_PROP: {}}}) ; "nested_empty_any")]
+    #[test_case(json!({"type": "object", "properties": {ANY_PROP: {"description": ANY_DESCRIPTION}}}) ; "nested_description_only_any")]
+    fn sanitize_leaves_valid_schema_unchanged(input: Value) {
         let result = sanitize_tool_input_schema(input.clone());
         assert_eq!(result, input);
     }
@@ -1247,119 +1247,14 @@ mod tests {
         assert_eq!(result, expected, "{ROOT_IS_NEVER_EMPTY}");
     }
 
-    #[test_case(json!({}) ; "empty_schema_any")]
-    #[test_case(json!({"description": ANY_DESCRIPTION}) ; "description_only_any")]
-    fn sanitize_keeps_nested_any_open(any_schema: Value) {
-        let input = json!({"type": "object", "properties": { ANY_PROP: any_schema }});
-        assert_eq!(sanitize_tool_input_schema(input.clone()), input);
-    }
-
     #[test_case(json!({"type": "object", "required": {}}), json!({"type": "object", "properties": {}, "required": []}) ; "required_object")]
     #[test_case(json!({"type": "object", "required": {"foo": true}}), json!({"type": "object", "properties": {}, "required": []}) ; "required_object_with_content")]
-    fn sanitize_required_object_to_array(input: Value, expected: Value) {
-        let result = sanitize_tool_input_schema(input);
-        assert_eq!(result, expected);
-    }
-
     #[test_case(json!({"type": "array", "prefixItems": [{"type": "string"}]}), json!({"type": "array", "items": {"type": "string"}}) ; "prefixitems_to_items")]
-    fn sanitize_prefixitems_to_items(input: Value, expected: Value) {
-        let result = sanitize_tool_input_schema(input);
-        assert_eq!(result, expected);
-    }
-
     #[test_case(json!({"type": "object", "properties": {"foo": {"type": "string"}}, "required": ["foo", "bar"]}), json!({"type": "object", "properties": {"foo": {"type": "string"}}, "required": ["foo"]}) ; "required_filters_missing_props")]
-    fn sanitize_required_filters_missing_properties(input: Value, expected: Value) {
-        let result = sanitize_tool_input_schema(input);
-        assert_eq!(result, expected);
-    }
-
     #[test_case(json!({"type": "object", "properties": {"foo": {"type": "string", "prefixItems": [{"type": "integer"}]}}}), json!({"type": "object", "properties": {"foo": {"type": "array", "items": {"type": "integer"}}}}) ; "nested_prefixitems")]
-    fn sanitize_nested_prefixitems(input: Value, expected: Value) {
-        let result = sanitize_tool_input_schema(input);
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn sanitize_does_not_wrap_primitive_properties() {
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "timeout": {"type": "integer"}
-            },
-            "required": ["command"],
-            "additionalProperties": false
-        });
-        let result = sanitize_tool_input_schema(input.clone());
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn sanitize_preserves_valid_schema() {
-        let valid = json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "count": {"type": "integer"}
-            },
-            "required": ["path"],
-            "additionalProperties": false
-        });
-        let result = sanitize_tool_input_schema(valid.clone());
-        assert_eq!(result, valid);
-    }
-
-    #[test]
-    fn sanitize_leaves_primitive_with_description_unchanged() {
-        let input = json!({
-            "type": "string",
-            "description": "A string value"
-        });
-        let result = sanitize_tool_input_schema(input.clone());
-        assert_eq!(result, input);
-    }
-
-    #[test_case(json!({"type": ["string", "null"]}) ; "type_union")]
-    #[test_case(json!({"type": ["object", "null"], "properties": {}}) ; "nullable_object_union")]
-    #[test_case(json!({"type": ["array", "null"], "items": {"type": "string"}}) ; "nullable_array_union")]
-    fn sanitize_leaves_unrecognized_untouched(input: Value) {
-        let result = sanitize_tool_input_schema(input.clone());
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn sanitize_leaves_nested_unrecognized_untouched() {
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "mode": {"enum": [1, 2, 3]},
-                "name": {"type": ["string", "null"]},
-                "tags": {"items": {"type": "string"}}
-            }
-        });
-        let result = sanitize_tool_input_schema(input.clone());
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn sanitize_keeps_type_union_when_converting_prefix_items() {
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "pair": {"type": ["array", "null"], "prefixItems": [{"type": "string"}]}
-            }
-        });
-        let result = sanitize_tool_input_schema(input);
-        assert_eq!(
-            result["properties"]["pair"],
-            json!({"type": ["array", "null"], "items": {"type": "string"}})
-        );
-    }
-
-    #[test]
-    fn sanitize_does_not_close_open_objects() {
-        let result = sanitize_tool_input_schema(json!({"type": "object"}));
-        assert_eq!(result, json!({"type": "object", "properties": {}}));
-        assert!(result.get("additionalProperties").is_none());
+    #[test_case(json!({"type": "object", "properties": {"pair": {"type": ["array", "null"], "prefixItems": [{"type": "string"}]}}}), json!({"type": "object", "properties": {"pair": {"type": ["array", "null"], "items": {"type": "string"}}}}) ; "prefixitems_keep_type_union")]
+    #[test_case(json!({"type": "object"}), json!({"type": "object", "properties": {}}) ; "open_object_stays_open")]
+    fn sanitize_rewrites(input: Value, expected: Value) {
+        assert_eq!(sanitize_tool_input_schema(input), expected);
     }
 }

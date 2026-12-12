@@ -96,10 +96,12 @@ The rules:
 | [`makima.agent.AgentRef`](#makima-agent-AgentRef) | Visibility-only identity. |
 | [`makima.agent.AgentSubscription`](#makima-agent-AgentSubscription) | An autocmd filtered to one agent. |
 | [`makima.agent.AgentTurn`](#makima-agent-AgentTurn) | An exact-turn ticket with repeatable retained result reads. |
+| [`makima.agent.AgentCompaction`](#makima-agent-AgentCompaction) | A queued compaction from `Agent:compact`. |
 | [`makima.async`](#makima-async) | Tools for running things concurrently in Lua plugins. |
 | [`makima.async.Semaphore`](#makima-async-Semaphore) | A counting semaphore for limiting how many tasks run at once. |
 | [`makima.async.Permit`](#makima-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`makima.base64`](#makima-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
+| [`makima.compaction`](#makima-compaction) | Named compaction strategies. |
 | [`makima.crypto`](#makima-crypto) | Hashing on binary strings. |
 | [`makima.env`](#makima-env) | Paths to makima's own directories (config, state, logs, cache), and whether |
 | [`makima.fn`](#makima-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job |
@@ -165,7 +167,7 @@ LuaCtx:model()
 
 Read the executing turn's admitted selection. This can differ from Agent:config(ctx).model, which reads committed configuration. Trusted command/event contexts without an executing turn return an unsupported-capability error.
 
-**Returns:** (`table?`, `string?`) Complete normalized selection {spec, thinking, fast}; thinking is a setting string or budget integer. Disabled values are off and false.
+**Returns:** (`table?`, `string?`) The reported selection: the model as makima.model.info describes it plus thinking and fast; thinking is a setting string or budget integer. Disabled values are off and false.
 
 ---
 
@@ -434,6 +436,7 @@ only in compact mode so Python and other code callers get complete text.
     - `output_limits` (`table`) Bounds raw plain-text `llm_output` after the handler or `ctx:finish` returns.
     - `body` (`BufHandle`) Rich rendered body shown in the UI.
     - `header` (`BufHandle`) One-line header shown before the body.
+    - `agent` (`string`) Durable agent id (`agent:id()`, not a handle). The header row becomes a link that opens that agent's chat. Sent with `header`, so return one too.
     - `format` (`string`) "plain" (default) or "markdown".
     - `annotation` (`string`) Short label shown next to the tool call.
     - `written_path` (`string`) Path of a file written by the tool.
@@ -450,7 +453,7 @@ only in compact mode so Python and other code callers get complete text.
   - `resumable` (`boolean`) Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
-  - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
+  - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
   - `start` (`function`) Optional. Called when the tool call starts, before the handler runs.
   - `describe` (`function`) Optional. Returns a custom description string for the current context.
   - `examples` (`table`) Optional. Array of example input objects for documentation.
@@ -544,9 +547,20 @@ browsing memory files or toggling settings.
   - `argument_hint` (`string`) Optional. Short hint describing the command arguments.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
-    `type` of `string`, `integer`, `enum`, `file`, or
-    `directory`. Enum descriptors also require a
+    `type` of `string`, `integer`, `enum`, `file`,
+    `directory`, or `model`. Enum descriptors also require a
     non-empty `choices` array of distinct strings.
+    A `model` token is `provider/model-id` text with
+    optional `key=value` options (trailing tokens on a
+    variadic argument, or the brace form
+    `provider/model-id{key=value,...}`). The handler
+    receives each token parsed in `opts.values`: a
+    selection table `{provider, id, thinking, fast}`
+    with absent fields nil, or `{query, thinking, fast}`
+    when the text has no `/` and names no exact model.
+    `fargs` keeps the raw text. Trailing options complete only on a
+    variadic model argument; the brace form completes
+    in any position.
     `optional` and `variadic` are false by default.
     A required scalar consumes exactly one value. An
     optional scalar consumes zero or one value. A
@@ -586,7 +600,7 @@ browsing memory files or toggling settings.
     keeps inner whitespace and source quotes. For typed
     commands, `opts.fargs` is the decoded token array
     and `opts.values` is a name-keyed table. String,
-    enum, file, and directory values are strings.
+    enum, file, directory, and model values are strings.
     Integer values are Lua integers. A missing optional
     scalar is `nil`. A missing optional variadic is an
     empty array. A variadic value is always an array.
@@ -603,9 +617,11 @@ browsing memory files or toggling settings.
     or a provider table. A provider table contains exactly
     one of `items` and `get_items`, and may set `mode` to
     `"replace"` or `"extend"` (`"replace"` is the default).
-    Defaults are enum choices in the core and file or
-    directory discovery in the TUI. String and integer
-    defaults are empty. Provider callbacks receive the
+    Defaults are enum choices in the core, file or
+    directory discovery and model specs/options in
+    the TUI. String and integer defaults are empty.
+    Frontends that supply no model default (headless,
+    ACP) offer no model completions. Provider callbacks receive the
     typed argument name, type, parsed preceding values,
     and the command completion context. Raw commands do
     not have argument completion providers.
@@ -949,37 +965,43 @@ can await, and it never blocks the event that fired it. `ev` is
 
 Agent events fire for every agent, children included: `"TurnStart"`,
 `"TurnEnd"`, `"AgentIdle"`, `"ConfigChanged"`, `"AgentClosed"`,
-`"ToolStart"`, `"ToolDone"`, `"AutoCompacting"` and `"CompactionDone"`.
+`"ToolStart"`, `"ToolDone"`, `"CompactionStarted"` and `"CompactionDone"`.
 Their `ev.agent` is the agent's handle (nil once it has left the graph),
 `ctx` is a trusted context pinned to it, and `ev.data` carries `agent_id`,
 `session_id` and `parent_id` (nil for a root, so `if ev.data.parent_id then
 return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
-`text` (the message that started the turn), `origin` and `selection`;
-`"TurnEnd"` carries the same fields as
+`text` (the message that started the turn), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
 `context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
-`"ConfigChanged"` adds `generation`, `selection` and `mode`;
+`"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
+is the model as `Agent:config` reports it);
 `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
 reads, and, for a call that ran, `input` (the input the tool received) and
 `duration_ms`. A call that never ran, like a cancelled one, has neither.
-`"AutoCompacting"` adds `context_size` and `context_window`.
+`"CompactionStarted"` fires when any compaction begins (manual, automatic
+or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
+`context_size` and `context_window`.
 `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
-`"cancelled"`), and after a compaction inside a turn also
-`context_size_before`, `context_size_after`, `context_window` and
-`summary`, the text that replaced the history; a compaction inside a turn
-that fails ends the turn, so it reports as a failed `"TurnEnd"`.
+`"cancelled"`), `context_size` and `summary`, the text that replaced the
+history, for a completed one, and `error` for a failed one.
 
 Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
-`"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"` and
-`"StoreChanged"`. `"SessionReset"` and `"SessionFocusChanged"` carry
+`"SessionPickerRequested"`, `"SplashShown"`, `"SplashHidden"`,
+`"StoreChanged"` and `"PluginsLoaded"`. `"SessionReset"` and `"SessionFocusChanged"` carry
 `data.session_id`: the session left behind, and the one now focused, which
 also has `data.previous_session_id` except on initial startup.
 `"SessionCwdChanged"` carries `data.cwd`, the session's new working
 directory, after `/cd` moves it. `"StoreChanged"` carries `data.registry`
-and, for registrations, `data.key`. Plugins can fire their own events with
+and, for registrations, `data.key`. `"PluginsLoaded"` fires once after
+every `init.lua` and bundled plugin has loaded (again after each config
+reload, which loads them again) and carries `data.plugins`, the names of
+the bundled plugins loaded. Init files run before bundled plugins, so a
+registration where the last one wins is overridden by the bundled plugin
+unless it is made in a `"PluginsLoaded"` callback, as with the bundled
+`model_labels` plugin's `makima.ui.set_assistant_label` policy. Plugins can fire their own events with
 `exec_autocmds`.
 
 **Parameters:**
@@ -1191,8 +1213,10 @@ makima.api.get_session_options()
 ```
 
 Lists the definitions of every option `Agent:set_option` accepts: the
-built-in `workflow` and `yolo` toggles and every plugin's options. A
-session's current values are in `Agent:config(ctx).options`.
+built-in `workflow` and `yolo` toggles and every plugin's options. The
+per-agent `compaction` option is not listed: it takes any strategy name
+`makima.compaction.register` registered. A session's current values are in
+`Agent:config(ctx).options`.
 
 **Returns:** table Array of `{id, name, description, category, values, owner, persistent}`, where `values` is an array of `{value, name}` and `owner` is "builtin" or the plugin name.
 
@@ -1281,7 +1305,9 @@ number, or a function read at prepare and after each `reload_auth` or
 (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
 `tools`, `thinking`, `fast`, `session_id` and `invocation`
 (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
-`previous`). `previous` is `{ id, relation, shared }` on every request of
+`previous`). `purpose` is `compaction` for the requests of the temporary
+agents a compaction strategy runs, `isolated` for an isolated turn and
+`agent` otherwise. `previous` is `{ id, relation, shared }` on every request of
 a conversation started from another: `relation` is `continues` (after a
 cancel or rewind) or `branches` (a fork, isolated turn or compaction
 summary), and the first `shared` messages equal those of the last request
@@ -1423,6 +1449,31 @@ Requires the `fs_write` [plugin permission](#plugin-permissions).
 
 ```lua
 makima.api.save_provider_config("my-llm", { protocol = "openai", base_url = "http://localhost:8000/v1" })
+```
+
+---
+
+### `makima.api.provider_contract()` {#makima-api-provider_contract}
+
+```lua
+makima.api.provider_contract()
+```
+
+The names the provider host reads in what a provider returns, and the
+error texts `makima.net.send` fails with, so providers never spell them
+by hand.
+
+**Returns:** table `config_kind` (the `kind` of an error only the user can fix),
+`retry` (each retry class an error may name, by name), `delivery` (the
+`request_delivery_marker` values `auto` and `manual`) and `send_errors`
+(`connect`, which starts the error of a connection never made, and
+`idle_timeout`, the error of a stalled read).
+
+**Example:**
+
+```lua
+local contract = makima.api.provider_contract()
+return { kind = contract.config_kind, message = "set OPENAI_API_KEY" }
 ```
 
 
@@ -1587,7 +1638,7 @@ Look up the model that the current agent is using, or pick a cheaper one.
 You might want a cheaper model for simple subtasks (summaries, classification)
 without hard-coding a model name.
 
-The returned table has the same fields as `makima.model.info`.
+The returned table is the model, as `makima.model.info` describes it.
 
 **Parameters:**
 
@@ -1595,17 +1646,17 @@ The returned table has the same fields as `makima.model.info`.
 - `{opts?}` (`table?`) Optional fields:
   - `tier` (`string?`) target tier, one of `"weak"`, `"medium"`, `"strong"`.
     Clamped to the parent tier so you cannot escalate.
-  - `spec` (`string?`) exact model spec string, e.g. `"claude-3-5-haiku-20241022"`.
-    Takes precedence over `tier`.
+  - `model` (`table|string?`) an exact model: any table carrying `provider`
+    and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 
-**Returns:** (`table?`, `string?`) Model table on success, or `(nil, err)` on failure.
+**Returns:** (`table?`, `string?`) The model on success, or `(nil, err)` on failure.
 
 **Example:**
 
 ```lua
 local model, err = makima.agent.resolve_model(ctx, { tier = "weak" })
 if err then error(err) end
-print(model.spec, model.tier)
+print(model.provider, model.id, model.tier)
 ```
 
 ---
@@ -1668,7 +1719,8 @@ available.
   - `only` (`string[]?`) include only these tool names.
   - `except` (`string[]?`) exclude these tool names.
   - `workflow` (`boolean?`) use workflow-mode descriptions. Default: `false`.
-  - `spec` (`string?`) evaluate capability exclusions against this model spec.
+  - `model` (`table|string?`) evaluate capability exclusions against this
+    model: any table carrying `provider` and `id`, or its text.
 
 **Returns:** (`table?`, `string?`) Array of tool definition tables, or `(nil, err)` on failure.
 
@@ -1881,10 +1933,15 @@ Requires an active managed turn or a trusted manager-backed parent.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Active agent context or trusted pinned parent.
 - `{opts}` (`table`) Optional creation fields:
-  - `model` (`string|table`) a spec or `{spec, thinking, fast}` selection, validated
+  - `model` (`table|string`) a `{provider, id, thinking, fast}` selection (any model or
+    reported selection passes, its other keys ignored) or `"provider/model-id"` text, validated
     like `Agent:set_model`; omitted fields inherit, thinking is capped at the
     parent's level, and `Agent:config(ctx).model` results can be passed as is.
-  - `system` (`string`) custom text appended after the admitted mode's prompt contribution; defaults to empty and does not inherit the parent's full system prompt.
+  - `system` (`string|table`) custom text appended after the admitted mode's prompt contribution; defaults to empty and does not inherit the parent's full system prompt.
+    `{ replace = "..." }` sends the string as the whole system prompt instead, with no
+    mode prompt and no model identity line.
+  - `messages` (`array`) seed history in the shape `Agent:history` returns; the child's
+    first turn sends it before its input. Unanswered tool calls at the end are closed.
   - `tools` (`array`) request definitions; omitted inherits permitted parent tools.
   - `local_tools` (`table`) name-keyed Lua tool specs with description, input_schema,
     handler(input), and optional capture_input for successful input capture.
@@ -1903,7 +1960,15 @@ Requires an active managed turn or a trusted manager-backed parent.
     parent once per settled turn. A wait in the parent's own turn returns
     the result directly and withdraws the queued notification.
   - `inherit_provider` (`boolean`) defaults to false; reuse the caller's provider
-    and model, ignoring model.spec, when true.
+    and model, ignoring model.provider and model.id, when true.
+  - `compaction` (`string`) `makima.compaction` strategy name; must be registered.
+    Defaults to the parent's choice (admitted for a turn ctx, committed otherwise).
+  - `temporary` (`boolean`) defaults to false; forced on for children of a temporary agent.
+    A temporary agent is silent, never journaled or restored, hidden from `list`, never
+    auto-compacts, never prompts (an authentication error fails its turn and a call
+    that needs permission is denied), and closes when the creating host task ends. Its spend is charged
+    once to the creating turn's usage (or the creating agent's cumulative usage
+    outside a turn) and to the session's per-model spend.
 
   Any other option key is an error.
 
@@ -2005,7 +2070,7 @@ Read the committed configuration without reactivating a dormant agent.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) `{ version, model, mode, options }`. version is the committed config generation; model is the normalized selection `{spec, thinking, fast}` (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow is the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
+**Returns:** (`table?`, `string?`) `{ version, model, mode, options }`. version is the committed config generation; model is the reported selection: `{provider, id, thinking, fast}` plus every `makima.model.info` field when the model resolves, and only those four when its provider is no longer loaded (thinking is a setting string or budget integer, disabled options are "off" and false); mode is the registered mode name; options maps every other session option id (workflow, yolo, plugin options such as `bash.auto_mode`) to its value. workflow and compaction (the agent's `makima.compaction` strategy name) are the agent's own; yolo and plugin options belong to the session, so a child reads its root's. The committed config is what the next turn admits; `ctx:model()` and `ctx:mode()` describe the turn already running.
 
 ---
 
@@ -2015,13 +2080,13 @@ Read the committed configuration without reactivating a dormant agent.
 Agent:available_models({ctx})
 ```
 
-List authenticated, policy-filtered model spec strings without changing focus.
+List the authenticated, policy-filtered models without changing focus.
 
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
-**Returns:** (`table?`, `string?`) Array of available model spec strings.
+**Returns:** (`table?`, `string?`) Array of models, each as `makima.model.info` describes it.
 
 ---
 
@@ -2043,6 +2108,82 @@ Snapshots are bounded history views, not an archive immune to compaction.
 - `{opts}` (`table`) Required last_messages (1..1000) and max_bytes (2..1048576); optional through_turn. max_bytes bounds compact JSON of the messages array, not metadata.
 
 **Returns:** (`table?`, `string?`) agent_id, through_turn, messages, epoch, total_messages, omitted_messages, omitted_tool_groups, compacted, bytes, truncated. Tool-call/response groups are indivisible; omitted_tool_groups counts omitted groups, not calls. compacted identifies a history containing a compaction summary, independently of bounded truncation.
+
+---
+
+### `Agent:history()` {#Agent-history}
+
+```lua
+Agent:history({ctx})
+```
+
+Read the whole history as provider messages, uncapped. A ctx of this
+agent's own running turn sees the live history, including the turn's
+messages so far; any other ctx sees what was committed before a running
+turn started. A dormant agent is read from its checkpoint without
+reactivation. A spawned agent with no turn yet returns its seed messages.
+A compaction strategy's ctx sees the history the compaction started from.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+
+**Returns:** (`table?`, `string?`) Array of messages `{ role, content, display_text?, kind? }`; content is an array of blocks tagged by `type` (text, thinking, tool_use, tool_result, image, ...). The same shape `Agent:replace_history` and spawn's `messages` accept.
+
+---
+
+### `Agent:replace_history()` {#Agent-replace_history}
+
+```lua
+Agent:replace_history({ctx}, {messages}, {opts?})
+```
+
+Replace this agent's whole history. The replacement is journaled like a
+compaction and starts a fresh provider conversation. Only an idle agent can
+be replaced; a busy one returns the busy error. With the ctx of a
+compaction of this agent the call records the compaction's result
+instead, which the host installs when the strategy returns; a second call
+raises and fails the compaction, even one with malformed arguments.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{messages}` (`table`) Provider messages in the shape `Agent:history` returns. Tool results whose tool call is not in the list are dropped; an empty list is rejected.
+- `{opts?}` (`table?`) `reason` (string, default "compaction") is journaled with the replacement. `continue` applies to a compaction inside a turn: `true` or nil sends the default continue message after the replacement, a string sends that text, `false` sends nothing.
+
+**Returns:** (`boolean?`, `string?`) Success.
+
+---
+
+### `Agent:fork()` {#Agent-fork}
+
+```lua
+Agent:fork({ctx}, {opts?})
+```
+
+Spawn a child, like `spawn`, that continues this agent's conversation on a
+copy of its history (`Agent:history` rules for {ctx}), with dangling tool
+calls closed on the copy only. Its requests send this agent's system
+prompt, tools, model and options verbatim: the ones of its last request
+when they are still what its next turn would send and that request's
+messages still begin the copy, so the provider can reuse its cache;
+otherwise what its next turn would send. The fork runs in this agent's
+mode and authorization, with its compaction strategy, and compacts like
+any agent: a durable fork whose copy is above the compaction threshold
+compacts it before its first request. Its tools stay
+bound to the registrations they had at fork time: a tool unloaded or
+replaced since then fails the call as unavailable. The source's
+`structured_output` stays in the sent tools but the fork cannot call it,
+so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
+reactivation each tool is bound to its current registration and tools
+that no longer exist are dropped.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context; the fork is a child of its agent.
+- `{opts?}` (`table?`) `temporary` (boolean, default false) as for `makima.agent.spawn`.
+
+**Returns:** ([`Agent?`](#makima-agent-Agent), `string?`) The fork.
 
 ---
 
@@ -2107,6 +2248,26 @@ A failed reactivation admits no turn.
 
 ---
 
+### `Agent:compact()` {#Agent-compact}
+
+```lua
+Agent:compact({ctx}, {opts?})
+```
+
+Queue a compaction of this agent, run by its selected strategy, and get
+the handle its settlement resolves. An idle agent compacts as soon as it
+can; a busy one at its next safe point. A strategy cannot compact the
+agent it is compacting.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{opts?}` (`table?`) `instructions` (string) steers this one compaction, next to the configured `compaction_instructions`.
+
+**Returns:** ([`AgentCompaction?`](#makima-agent-AgentCompaction), `string?`) The compaction handle, or an admission error.
+
+---
+
 ### `Agent:add_tool()` {#Agent-add_tool}
 
 ```lua
@@ -2156,9 +2317,9 @@ Switch model through a reserved actor configuration operation.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
-- `{patch}` (`string|table`) Spec string or partial spec/thinking/fast selection.
+- `{patch}` (`table|string`) Partial selection `{provider?, id?, thinking?, fast?}` (provider and id together; any model or reported selection passes, its other keys ignored), or `"provider/model-id"` text.
 
-**Returns:** (`table?`, `string?`) Complete normalized committed selection {spec, thinking, fast}, accepted as a subsequent patch subject to destination policy.
+**Returns:** (`table?`, `string?`) The committed selection, reported as `Agent:config` reports `model`; it is accepted as a subsequent patch, subject to destination policy.
 
 ---
 
@@ -2185,9 +2346,11 @@ Switch mode through the actor configuration FIFO.
 Agent:set_option({ctx}, {id}, {value})
 ```
 
-Set one option: workflow, yolo or a plugin option. Model, thinking, fast
-and mode have typed setters (`set_model`, `set_mode`) and are refused
-here. workflow applies to this agent. yolo and plugin options belong to
+Set one option: workflow, compaction, yolo or a plugin option. Model,
+thinking, fast and mode have typed setters (`set_model`, `set_mode`) and
+are refused here. workflow and compaction apply to this agent; compaction
+must name a registered `makima.compaction` strategy, and children spawned
+later inherit it. yolo and plugin options belong to
 the session, so they are set on its root and refused on a child. Plugin
 options run their owner's validator first.
 See [Configuration changes](/docs/modes/#configuration-changes).
@@ -2197,6 +2360,36 @@ See [Configuration changes](/docs/modes/#configuration-changes).
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{id}` (`string`) Option id.
 - `{value}` (`string`) Selectable value id.
+
+**Returns:** (`boolean?`, `string?`) Success.
+
+---
+
+### `Agent:set_pre_tool_call_hook()` {#Agent-set_pre_tool_call_hook}
+
+```lua
+Agent:set_pre_tool_call_hook({ctx}, {hook?})
+```
+
+Judge every tool call this agent makes before it runs, nested ones
+(`batch`, `code_execution`) and MCP tools included. The hook runs before
+global `tool.<name>.input` slots and permission prompts. One hook per
+agent: a new call replaces it and `nil` removes it. It lives in memory and
+is cleared when the plugin that set it unloads or reloads, or when the
+agent closes or is reactivated. Forks do not copy it.
+The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
+input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
+ctx. It answers `nil` to run the call, `{ reject = text }` to return
+`text` as the tool's error, `{ input = table }` to run it with that input,
+or `{ abort = reason }` to reject it, reject every call of the turn that
+has not started yet, and fail the turn with `error.kind = "aborted"`.
+It fails closed: a hook that raises, times out or answers anything else
+rejects the call. See [Hooks](/docs/hooks/#per-agent-pre-tool-call-hook).
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context, with the same authority as `set_option`.
+- `{hook?}` (`function?`) Hook to install, or nil to remove it.
 
 **Returns:** (`boolean?`, `string?`) Success.
 
@@ -2462,8 +2655,13 @@ duration_ms (immutable elapsed milliseconds for this turn), usage,
 input_tokens, output_tokens (per-turn counters), output (captured array),
 origin. usage contains input_tokens, output_tokens, cache_creation_input_tokens
 and cache_read_input_tokens; top-level input_tokens includes cached tokens.
-captured is the last output when present. Failed results include error,
-user_message and retryable; cancelled results include cancellation_reason.
+captured is the last output when present. Completed results include reason
+("end_turn", "max_tokens" when the last reply stopped at the token limit,
+"max_turns" or "compact"). Failed results include error
+({ kind, message }), user_message and retryable; cancelled results include
+error ({ kind = "cancelled" }) and cancellation_reason. error.kind is one of
+"context_overflow", "aborted", "cancelled", "provider", "tool", "compaction"
+or "internal".
 origin contains kind ("user", "plugin", or "internal"), plugin?,
 plugin_generation?, source_agent?, source_turn?. It conveys provenance only.
 
@@ -2542,6 +2740,42 @@ subtrees it delegated. UI cancellation leaves those child subtrees open.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 
 **Returns:** (`boolean?`, `string?`) Success or error.
+
+
+## makima.agent.AgentCompaction {#makima-agent-AgentCompaction}
+
+A queued compaction from `Agent:compact`. Dropping it does not cancel
+the compaction. Results are `{ status, context_size?, error? }`.
+
+---
+
+### `AgentCompaction:result()` {#AgentCompaction-result}
+
+```lua
+AgentCompaction:result()
+```
+
+Read how the compaction settled without waiting.
+
+**Returns:** (`table?`, `string?`) `{ status, context_size?, error? }`, or nil without an error while it has not settled.
+
+---
+
+### `AgentCompaction:wait()` {#AgentCompaction-wait}
+
+```lua
+AgentCompaction:wait({ctx}, {opts?})
+```
+
+Wait until the compaction settles. Timeout stops waiting, not the
+compaction.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{opts?}` (`table?`) timeout is a nonnegative integer number of seconds. Zero returns nil, nil while pending; a positive timeout returns nil and "agent turn wait timed out".
+
+**Returns:** (`table?`, `string?`) `{ status, context_size?, error? }`: status is "completed", "failed" or "cancelled"; context_size estimates the installed history of a completed one; error says why it failed.
 
 
 ## makima.async {#makima-async}
@@ -2908,6 +3142,101 @@ Throws if {str} is not valid Base64.
 
 ```lua
 makima.base64.decode("aGVsbG8=") -- "hello"
+```
+
+
+## makima.compaction {#makima-compaction}
+
+Named compaction strategies. The host decides when an agent's context
+is compacted; the strategy the agent selected decides how.
+
+---
+
+### `makima.compaction.register()` {#makima-compaction-register}
+
+```lua
+makima.compaction.register({name}, {run}, {opts?})
+```
+
+Register compaction strategy {name}. An agent selects a strategy by name
+with its `compaction` option (`Agent:set_option`, the `compaction` spawn
+option, or `agent.compaction_strategy` in config); an agent whose strategy
+is gone uses `summary`, with one warning per agent. The host decides when
+to compact (the context threshold, `/compact`, `Agent:compact`) and runs
+the strategy as `run(agent, ctx, opts)`, as the plugin that registered it,
+with `opts = { instructions?, context_size, context_window?, request_tokens }`.
+`instructions` joins the configured `compaction_instructions` and the
+ones of this request. `request_tokens` estimates a request that carries
+the history with the agent's system prompt and tools, as `agent:fork(ctx)`
+sends it before its own message.
+
+The optional `reserve` of the third argument is how many tokens the
+strategy needs free below the context window to compact in, for example
+room for a reply the agent writes on a fork. An agent that selected the
+strategy compacts once its context leaves less than that free; the
+reserve only ever raises the configured `compaction_buffer`, and never
+past half the window. `instruct` and `auto` reserve 16384 tokens.
+
+The strategy succeeds by calling `agent:replace_history(ctx, messages)`
+exactly once; its return value is ignored. Returning without calling it,
+raising, or calling it twice (even when the second error is caught) fails
+the compaction and keeps the history. The host installs the replacement
+with the message that follows it in one commit: inside a turn the
+continue message (`replace_history`'s `continue` option), between turns
+only `post_compaction_instructions`.
+
+`ctx` belongs to the compaction: `agent:history(ctx)` returns the history
+as it stood when the compaction started, `agent:fork(ctx)` forks from it
+with the agent's request inputs, and agents it spawns run under the
+compaction's lease and charge their spend to the compaction. Sending to
+or compacting `agent` itself raises. When the strategy returns or the
+compaction is cancelled, its temporary agents close and every later call
+with `ctx` (an `AgentTurn:wait` included) raises the error value
+`{ kind = "cancelled" }`, so a strategy that catches it cannot keep the
+compaction alive and a kept `ctx` cannot outlive it.
+
+`summary`, `instruct` and `auto` are reserved for bundled plugins. A
+plugin's strategies are replaced when it reloads and removed when it
+unloads. This function is only available while the calling plugin is
+loading.
+
+**Parameters:**
+
+- `{name}` (`string`) Strategy name.
+- `{run}` (`function`) Strategy, called as `run(agent, ctx, opts)`.
+- `{opts?}` (`table?`) `{ reserve? }`, a whole number of tokens.
+
+**Example:**
+
+```lua
+makima.compaction.register("keep_last", function(agent, ctx, opts)
+  local history = assert(agent:history(ctx))
+  assert(agent:replace_history(ctx, { history[#history] }))
+end, { reserve = 8192 })
+```
+
+---
+
+### `makima.compaction.get()` {#makima-compaction-get}
+
+```lua
+makima.compaction.get({name})
+```
+
+Look up compaction strategy {name}, for example to run one strategy from
+another. While a plugin loads, its own strategies registered so far are
+visible to it.
+
+**Parameters:**
+
+- `{name}` (`string`) Strategy name.
+
+**Returns:** function? The strategy, or nil when no plugin registered {name}.
+
+**Example:**
+
+```lua
+local summary = makima.compaction.get("summary")
 ```
 
 
@@ -4565,25 +4894,85 @@ Model catalog reads that address no agent. `Agent:config`,
 ### `makima.model.info()` {#makima-model-info}
 
 ```lua
-makima.model.info({spec})
+makima.model.info({model})
 ```
 
-Describes a model by spec without addressing any agent. Unknown specs
-return an error.
+Describes a model without addressing any agent. Unknown providers return
+an error.
 
 **Parameters:**
 
-- `{spec}` (`string`) Model spec, e.g. `"anthropic/claude-sonnet-4-20250514"`.
+- `{model}` (`table|string`) The model's `{provider, id}`, or any table that
 
-**Returns:** (`table|nil`, `string|nil`) `{spec, provider, id, tier, supports_thinking,
-  supports_fast, context_window, max_output_tokens, pricing}`, or nil and an
-  error. `max_output_tokens` is nil when unknown. `pricing` is
-  `{input, output, cache_write, cache_read}` in USD per million tokens.
+  carries them (a model or a selection); or its `"provider/model-id"` text.
+
+
+**Returns:** (`table|nil`, `string|nil`) The model: `{provider, id, tier,
+  thinking_support, vision, fast_support, tool_examples, pricing,
+  pricing_schedule, context_window, max_output_tokens, free}`, or nil and
+  an error. `thinking_support` is `"no"`, `"yes"` or `"required"`;
+  `fast_support` is a boolean or `"pending"`. Fields the provider leaves
+  unknown are nil. `pricing` is `{input, output, cache_write, cache_read,
+  fast}` in USD per million tokens.
 
 **Example:**
 
 ```lua
-local info = assert(makima.model.info("anthropic/claude-sonnet-4-20250514"))
+local info = assert(makima.model.info({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+```
+
+---
+
+### `makima.model.format()` {#makima-model-format}
+
+```lua
+makima.model.format({model})
+```
+
+Formats a model as its canonical `"provider/model-id"` text, the form used
+for display and config. Inverse of `makima.model.parse`.
+
+**Parameters:**
+
+- `{model}` (`table|string`) The model's `{provider, id}`, or any table that
+
+  carries them (a model, a selection or a report; other keys are ignored);
+
+
+  or its `"provider/model-id"` text.
+
+
+**Returns:** (`string|nil`, `string|nil`) The text, or nil and an error when the
+  model is malformed.
+
+**Example:**
+
+```lua
+local text = assert(makima.model.format({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
+```
+
+---
+
+### `makima.model.parse()` {#makima-model-parse}
+
+```lua
+makima.model.parse({text})
+```
+
+Reads the canonical `"provider/model-id"` text, splitting on the first
+`/` so the id may contain more. Inverse of `makima.model.format`.
+
+**Parameters:**
+
+- `{text}` (`string`) The model text.
+
+**Returns:** (`table|nil`, `string|nil`) `{provider, id}`, or nil and an error when
+  the text has no `/` or an empty half.
+
+**Example:**
+
+```lua
+local model = assert(makima.model.parse("synthetic/hf:zai-org/GLM-4.7-Flash"))
 ```
 
 ---
@@ -4885,7 +5274,7 @@ The returned table:
 
 `usage` includes subagent spend. Costs are the values recorded when each
 turn was billed and stay nil when unpriced. `models` is sorted by total
-tokens, descending, then spec. Model, mode and options are on the agent:
+tokens, descending, then provider and id. Model, mode and options are on the agent:
 `Agent:config(ctx)`; per-turn context size and list price are on the
 `TurnEnd` autocmd.
 
@@ -5074,26 +5463,26 @@ local _, err = makima.session.set_title({ id = id, title = "refactor" })
 ### `makima.session.set_default_thinking()` {#makima-session-set_default_thinking}
 
 ```lua
-makima.session.set_default_thinking({mode})
+makima.session.set_default_thinking({settings})
 ```
 
 Persists the default thinking setting for new sessions without changing
 any live session. Every frontend starts a blank session on it, ahead of
-`always_thinking`. `mode` is a thinking setting as `Agent:set_model`
-accepts it. It returns once the value is on disk, with the write error
+`always_thinking`. `settings.thinking` is a thinking setting as
+`Agent:set_model` accepts it. It returns once the value is on disk, with the write error
 when it is not, or an error when a newer choice replaced it. Print saves nothing, so there it returns an error and
 leaves the saved default alone.
 
 **Parameters:**
 
-- `{mode}` (`string`) The thinking setting.
+- `{settings}` (`table`) Model settings `{thinking}`; a selection or a reported model passes too.
 
-**Returns:** (`table|nil`, `string|nil`) `{mode}` with the normalized setting, or nil and an error.
+**Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
 
 **Example:**
 
 ```lua
-makima.session.set_default_thinking("medium")
+makima.session.set_default_thinking({ thinking = "medium" })
 ```
 
 ---
@@ -5101,26 +5490,26 @@ makima.session.set_default_thinking("medium")
 ### `makima.session.confirm_default_thinking()` {#makima-session-confirm_default_thinking}
 
 ```lua
-makima.session.confirm_default_thinking({mode})
+makima.session.confirm_default_thinking({settings})
 ```
 
 Waits for the default thinking recorded so far to be written and answers
-whether the files hold `mode`. Setting the main agent's thinking with
+whether the files hold `settings.thinking`. Setting the main agent's thinking with
 `Agent:set_model` records it as the default; this reports that save's
 outcome without recording again, so it cannot overwrite a newer choice
 another agent or process made since. It errors when that choice replaced
-`mode`, or when the write failed. Print saves nothing, so there it returns an error.
+that setting, or when the write failed. Print saves nothing, so there it returns an error.
 
 **Parameters:**
 
-- `{mode}` (`string`) The thinking setting that was just applied.
+- `{settings}` (`table`) Model settings `{thinking}` that were just applied; `Agent:config(ctx).model` passes as is.
 
-**Returns:** (`table|nil`, `string|nil`) `{mode}` with the normalized setting, or nil and an error.
+**Returns:** (`table|nil`, `string|nil`) `{thinking}` with the normalized setting, or nil and an error.
 
 **Example:**
 
 ```lua
-local _, err = makima.session.confirm_default_thinking("medium")
+local _, err = makima.session.confirm_default_thinking({ thinking = "medium" })
 ```
 
 ---
@@ -7614,6 +8003,50 @@ makima.ui.set_window_title("makima: " .. session_name)
 makima.ui.set_window_title("")
 ```
 
+---
+
+### `makima.ui.set_assistant_label()` {#makima-ui-set_assistant_label}
+
+```lua
+makima.ui.set_assistant_label({fn})
+```
+
+Sets the label before assistant messages (`makima>` by default, from `[agent] identity_name`). Global: the last registration wins. Each message keeps the label of the model that wrote it, so a model switch relabels only later messages. The bundled `model_labels` plugin loads after `init.lua` and sets both labels, so to override it from `init.lua` either register inside a `PluginsLoaded` autocmd or turn the plugin off with `plugins.model_labels.enabled = false`.
+
+**Parameters:**
+
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+
+**Example:**
+
+```lua
+makima.ui.set_assistant_label(function(_, m)
+  return m.model.id
+end)
+```
+
+---
+
+### `makima.ui.set_thinking_label()` {#makima-ui-set_thinking_label}
+
+```lua
+makima.ui.set_thinking_label({fn})
+```
+
+Sets the label before thinking blocks and on the collapsed thinking indicator (`thinking>` by default). Global and separate from the assistant label: the last registration of each wins. The bundled `model_labels` plugin loads after `init.lua` and sets both labels, so to override it from `init.lua` either register inside a `PluginsLoaded` autocmd or turn the plugin off with `plugins.model_labels.enabled = false`.
+
+**Parameters:**
+
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+
+**Example:**
+
+```lua
+makima.ui.set_thinking_label(function(_, m)
+  return m.model.id .. "[thinking]"
+end)
+```
+
 
 ## makima.ui.Win {#makima-ui-Win}
 
@@ -8237,6 +8670,28 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
 ```
 
+### `require("makima.lines")`
+
+```lua
+-- Line and whitespace helpers the plugins share. Lines split on "\n" only, so
+-- `read`, `edit` and the matchers number line N the same way.
+
+-- {text} cut at every "\n": n newlines give n + 1 pieces, so "a\n" is
+-- { "a", "" } and "" is { "" }.
+function M.split(text)
+
+-- The lines of file {content}: a final "\n" ends the last line instead of
+-- starting an empty one, so "a\n" is { "a" } and "" is {}.
+-- Options:
+-- - `strip_cr`: drop one "\r" at the end of each line, for CRLF files.
+-- - `empty_line`: "" is { "" }, one empty line an edit can replace or
+--   insert, as a text without a final newline would be.
+function M.of(content, opts)
+
+-- {text} without surrounding whitespace.
+function M.trim(text)
+```
+
 ### `require("makima.list_picker")`
 
 ```lua
@@ -8403,7 +8858,8 @@ function M.has(s, substr, msg)
 
 -- Absolute so a caller that resolves it again (a tool's ctx:resolve_path)
 -- gets the same spelling: a rooted path without a drive is not absolute on
--- Windows and resolves against the cwd's drive.
+-- Windows and resolves against the cwd's drive. `mkdir` fails on a name that
+-- exists, so a parallel run or a leftover dir never hands out a shared one.
 function M.mktmpdir(prefix)
 function M.rmtree(dir)
 
@@ -8501,12 +8957,46 @@ function TextInput:click(rendered, row, col)
 function Toast.show(text, opts)
 ```
 
+### `require("makima.tool_text")`
+
+```lua
+-- Text the tool plugins share with each other and with the model.
+
+local M = {}
+
+-- Marks a failed tool result wherever the model meets one: a batch child or
+-- a call `code_execution`'s `gather` kept going past.
+M.ERROR_PREFIX = "[ERROR] "
+M.CANCELLED = "cancelled"
+-- The rule under a tool's header.
+M.SEPARATOR = "──────"
+
+-- {text} rendered as Markdown wrapped at {width}, or nil when rendering fails.
+function M.markdown(text, width)
+  local ok, lines = pcall(makima.ui.markdown, text, width)
+  return ok and type(lines) == "table" and lines or nil
+end
+
+-- The Markdown lines of {text}, else {text} as one plain line.
+function M.markdown_or_plain(text, width)
+  local lines = M.markdown(text, width)
+  if not lines or #lines == 0 then
+    return { { { text, "" } } }
+  end
+  return lines
+end
+
+return M
+```
+
 ### `require("makima.tool_view")`
 
 ```lua
 -- The shared truncate/expand body that tool plugins render through.
 --
--- Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
+-- A view that can collapse wires its buf's click to `toggle`; a caller with
+-- its own click targets registers its handler after `new`, which replaces
+-- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
 -- click landed outside it (the header). The handler lives on the buf
 -- itself, so any wrapper of the same buf (a batch child's foreign handle)
 -- reaches the same toggle. Expansion is never stored: the UI records
@@ -8523,6 +9013,10 @@ function ToolView.line_nr_fmt(max_line_nr)
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
 -- max_line_bytes (optional) per-line byte cap applied at render time.
 function ToolView.new(buf, opts)
+
+-- Options for a view sized by the `[tool_output_lines]` setting {key} of
+-- {ctx}, kept from the head. Fields of {extra} win.
+function ToolView.tool_opts(ctx, key, extra)
 function ToolView:set_header(lines)
 function ToolView:clear()
 function ToolView:append(line)
@@ -8531,6 +9025,12 @@ function ToolView:append_text(text)
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
 function ToolView:set_highlight(content, ext)
+
+-- Syntax-highlights {text} as {ext} (with `makima.ui.highlight` {hl_opts})
+-- and redraws. {line_for}`(i, spans)` returns the index into `all_lines`
+-- that highlighted row {i} replaces and the new line, or nil to leave it;
+-- lines past the expansion cap are not kept, so they stay as they are.
+function ToolView:highlight(text, ext, line_for, hl_opts)
 
 -- Content rows on screen, for callers with their own per-row click targets. A
 -- single hidden line is drawn as itself instead of a notice, so it counts as

@@ -5,6 +5,7 @@ pub mod pkce;
 pub mod registration;
 pub mod token;
 
+use std::io::Read;
 use std::time::Duration;
 
 use base64::Engine;
@@ -12,6 +13,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_lite::future;
 use isahc::HttpClient;
 use isahc::config::{Configurable, RedirectPolicy};
+use isahc::http::Request;
 use makima_storage::StateDir;
 use makima_storage::auth::{McpAuthData, load_mcp_auth, save_mcp_auth};
 use tracing::{info, warn};
@@ -22,6 +24,8 @@ use self::discovery::parse_www_authenticate;
 use super::config::OauthClientConfig;
 use super::error::McpError;
 
+/// Bounds what a misbehaving OAuth server can make us buffer.
+const MAX_RESPONSE_BODY: u64 = 1_048_576;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// In-band refresh blocks requests waiting on the transport's auth lock, so it
@@ -322,6 +326,39 @@ fn build_http_client(timeout: Duration) -> Result<HttpClient, isahc::Error> {
         .redirect_policy(RedirectPolicy::Limit(super::http::MAX_REDIRECTS))
         .timeout(timeout)
         .build()
+}
+
+/// Sends `request` off the executor and reads at most [`MAX_RESPONSE_BODY`] of
+/// the answer. A non-success status is `ServerRejected` with whatever of the
+/// body could be read.
+async fn send_for_body<B>(client: &HttpClient, request: Request<B>) -> Result<String, OAuthError>
+where
+    B: Into<isahc::Body> + Send + 'static,
+{
+    let client = client.clone();
+    smol::unblock(move || {
+        let mut response = client
+            .send(request)
+            .map_err(|e| OAuthError::Network(e.to_string()))?;
+        let status = response.status();
+        let mut body = String::new();
+        let read = response
+            .body_mut()
+            .take(MAX_RESPONSE_BODY)
+            .read_to_string(&mut body);
+        if !status.is_success() {
+            if let Err(error) = read {
+                warn!(status = status.as_u16(), %error, "OAuth error response body unreadable");
+            }
+            return Err(OAuthError::ServerRejected {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        read.map_err(|e| OAuthError::Network(e.to_string()))?;
+        Ok(body)
+    })
+    .await
 }
 
 fn build_authorization_url(

@@ -1,12 +1,8 @@
-use std::io::Read;
-
 use isahc::HttpClient;
 use isahc::http::Request;
 use serde::Deserialize;
 
 use super::OAuthError;
-
-const MAX_RESPONSE_BODY: usize = 1_048_576;
 
 #[derive(Debug)]
 pub struct WwwAuthenticateInfo {
@@ -231,31 +227,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
         .body(())
         .map_err(|e| OAuthError::Other(e.to_string()))?;
 
-    let mut response = smol::unblock({
-        let client = client.clone();
-        move || {
-            client
-                .send(req)
-                .map_err(|e| OAuthError::Network(e.to_string()))
-        }
-    })
-    .await?;
-
-    if !response.status().is_success() {
-        let mut body = String::new();
-        let _ = response.body_mut().read_to_string(&mut body);
-        return Err(OAuthError::ServerRejected {
-            status: response.status().as_u16(),
-            body,
-        });
-    }
-
-    let mut body = String::new();
-    response
-        .body_mut()
-        .take(MAX_RESPONSE_BODY as u64)
-        .read_to_string(&mut body)
-        .map_err(|e| OAuthError::Network(e.to_string()))?;
+    let body = super::send_for_body(client, req).await?;
     serde_json::from_str(&body).map_err(|e| OAuthError::InvalidResponse(e.to_string()))
 }
 

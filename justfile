@@ -9,7 +9,7 @@ build *ARGS:
 
 # Types only, no codegen, no lints. Add `-p <crate>` to make it cheaper still.
 check *ARGS:
-    cargo check --workspace --tests --benches {{ARGS}}
+    cargo check --workspace --tests {{ARGS}}
 
 run *ARGS:
     cargo run {{ARGS}}
@@ -53,5 +53,5 @@ bridge-check:
 bench *ARGS:
     cargo bench -p makima-lua {{ARGS}}
 
-# Full CI check
-ci: fmt-check lint pylint test gen-docs-check machete
+# Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`)
+ci: fmt-check lint pylint test machete

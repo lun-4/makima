@@ -1,4 +1,4 @@
-use makima_agent::session_options::{
+use makima_agent::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, SessionOptionCategory, SessionOptionsSnapshot,
     THINKING_OPTION_ID,
 };
@@ -124,19 +124,24 @@ pub fn session_config_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_domain::ModelId;
+
+    fn test_model() -> ModelId {
+        ModelId::new("test", "model")
+    }
 
     #[test]
     fn full_snapshot_maps_order_and_categories() {
-        let definitions = makima_agent::session_coordinator::builtin_option_definitions(
-            "test/model",
-            ["test/model".into()],
+        let definitions = makima_agent::session::coordinator::builtin_option_definitions(
+            &test_model(),
+            [test_model()],
             true,
             false,
             true,
             makima_agent::ThinkingConfig::Off,
         );
         let options =
-            makima_agent::session_options::SessionOptions::new(definitions, &Default::default())
+            makima_agent::session::options::SessionOptions::new(definitions, &Default::default())
                 .unwrap();
 
         let projected = session_config_options(&options.snapshot(), false);
@@ -164,16 +169,16 @@ mod tests {
 
     #[test]
     fn supported_toggle_options_project_as_boolean() {
-        let definitions = makima_agent::session_coordinator::builtin_option_definitions(
-            "test/model",
-            ["test/model".into()],
+        let definitions = makima_agent::session::coordinator::builtin_option_definitions(
+            &test_model(),
+            [test_model()],
             true,
             false,
             true,
             makima_agent::ThinkingConfig::Off,
         );
         let options =
-            makima_agent::session_options::SessionOptions::new(definitions, &Default::default())
+            makima_agent::session::options::SessionOptions::new(definitions, &Default::default())
                 .unwrap();
 
         let projected = session_config_options(&options.snapshot(), true);
@@ -191,16 +196,16 @@ mod tests {
 
     #[test]
     fn legacy_projection_keeps_toggle_select_domains() {
-        let definitions = makima_agent::session_coordinator::builtin_option_definitions(
-            "test/model",
-            ["test/model".into()],
+        let definitions = makima_agent::session::coordinator::builtin_option_definitions(
+            &test_model(),
+            [test_model()],
             true,
             false,
             true,
             makima_agent::ThinkingConfig::Off,
         );
         let options =
-            makima_agent::session_options::SessionOptions::new(definitions, &Default::default())
+            makima_agent::session::options::SessionOptions::new(definitions, &Default::default())
                 .unwrap();
 
         let wire =

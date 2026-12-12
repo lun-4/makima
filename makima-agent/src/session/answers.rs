@@ -3,9 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use flume::{Receiver, RecvError, Sender, TryRecvError};
 use makima_domain::LockExt;
-use makima_storage::id::{AgentId, MakimaId};
+use makima_domain::id::{AgentId, MakimaId};
 use serde::Serialize;
 use thiserror::Error;
+
+use crate::permissions::PermissionAnswer;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct AnswerKey {
@@ -45,6 +47,14 @@ impl AnswerRouter {
         let tx = self.0.lock_unpoisoned().remove(&key).ok_or(AnswerError)?;
         tx.try_send(payload).map_err(|_| AnswerError)
     }
+
+    /// Denies permission asks the client can no longer answer, such as after
+    /// its input closed. An ask that is already gone needs no answer.
+    pub fn refuse_permissions(&self, keys: impl IntoIterator<Item = AnswerKey>) {
+        for key in keys {
+            let _ = self.answer(key, PermissionAnswer::Deny.encode());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -83,7 +93,7 @@ mod tests {
     use test_case::test_case;
 
     use super::AnswerRouter;
-    use makima_storage::id::AgentId;
+    use makima_domain::id::AgentId;
 
     const FIRST: &str = "first response";
     const SECOND: &str = "second response";

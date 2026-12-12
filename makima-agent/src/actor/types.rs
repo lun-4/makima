@@ -1,20 +1,35 @@
 //! Backend trait and the dependency-neutral work shapes the scheduler moves.
 
-use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 
-use makima_providers::{CompleteModelSelection, TokenUsage};
+use makima_providers::{ModelSelection, ModelSettings, TokenUsage};
+use makima_storage::session_state::ContextMeasurement;
 use std::sync::Arc;
 
 use crate::actor::{ActorHistory, TurnResult};
+use crate::agent::compaction::CompactionReport;
 use crate::agent::isolated_turn::IsolatedPrompt;
+use crate::agent::request_inputs::RequestInputs;
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::journal::SessionJournal;
 use crate::manager::{CurrentManagedTurn, ManagerInner, WorkAdmission};
 use crate::tools::offload::OffloadStore;
 use crate::types::{ActorWorkIdentity, AgentId, TurnFailure, TurnId, TurnOutcome};
 use crate::{AgentMode, HistorySnapshot, InterruptSource, ModeDef, RunSettings};
+
+/// Names one actor instance: an agent's replacement actor gets a new one, so
+/// tickets and commits from the old actor never match the new one.
+#[derive(Clone, Debug, Default)]
+pub struct ActorIdentity(Arc<()>);
+
+impl PartialEq for ActorIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ActorIdentity {}
 
 #[derive(Clone)]
 pub(crate) struct ManagedTurnAdmission {
@@ -23,6 +38,8 @@ pub(crate) struct ManagedTurnAdmission {
     pub(crate) reservation: u64,
     pub(crate) work: Option<WorkAdmission>,
     pub(crate) is_child: bool,
+    /// Never journaled: no history binding, admissions, terminals or context updates.
+    pub(crate) temporary: bool,
     pub(crate) parent_delivery: Option<super::delivery::ParentDelivery>,
 }
 
@@ -33,6 +50,8 @@ pub struct EffectiveAgentConfig {
     pub mode: AgentMode,
     pub mode_def: Option<crate::ModeDef>,
     pub context: super::AgentContextSnapshot,
+    /// `makima.compaction` strategy name; `None` defers to the configured default.
+    pub compaction: Option<String>,
     pub(super) mode_authority: Option<super::ModeCeiling>,
 }
 
@@ -44,6 +63,7 @@ impl EffectiveAgentConfig {
             mode_def: None,
             mode_authority: None,
             context: super::AgentContextSnapshot::new(".".into()),
+            compaction: None,
         }
     }
 
@@ -56,12 +76,14 @@ impl EffectiveAgentConfig {
         self
     }
 
-    pub fn model_selection(&self) -> CompleteModelSelection {
-        CompleteModelSelection {
-            spec: self.model.spec().into(),
-            thinking: self.thinking,
-            fast: self.fast,
-        }
+    pub fn model_selection(&self) -> ModelSelection {
+        ModelSelection::new(
+            self.model.id.clone(),
+            ModelSettings {
+                thinking: self.thinking,
+                fast: self.fast,
+            },
+        )
     }
 
     /// Sets creation authority independently of the initial runtime mode.
@@ -83,6 +105,11 @@ impl EffectiveAgentConfig {
         self.mode_def = mode_def;
         self
     }
+
+    pub fn with_compaction(mut self, compaction: Option<String>) -> Self {
+        self.compaction = compaction;
+        self
+    }
 }
 
 impl std::ops::Deref for EffectiveAgentConfig {
@@ -101,6 +128,7 @@ impl ManagedTurnAdmission {
             reservation: 0,
             work: None,
             is_child: false,
+            temporary: false,
             parent_delivery: None,
         }
     }
@@ -110,7 +138,6 @@ impl ManagedTurnAdmission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkKind {
     Turn,
-    Control,
     Compact,
 }
 
@@ -139,14 +166,21 @@ pub struct TurnContext {
     pub inbox: Option<Arc<dyn super::TurnInbox>>,
     pub managed_turn: Option<CurrentManagedTurn>,
     pub admission: Option<crate::agent::TurnAdmissionSnapshot>,
+    /// Settles the compactions an accepted turn runs; absent outside actors.
+    pub compactions: Option<super::CompactionSettler>,
+    /// The agent's last provider measurement, which the check before a turn
+    /// prefers over an estimate while the history still ends at its tip.
+    pub measurement: Option<ContextMeasurement>,
+    /// The request the agent's next turn would send, assembled under a
+    /// standalone compaction's lease.
+    pub request_inputs: Option<RequestInputs>,
 }
 
 /// The terminal result of one backend execution. `EnteredRun` is the only
 /// variant that represents an admitted turn's real outcome; it is delivered
 /// exactly once to the admission's sink and never again. `SetupFailed`
 /// reports a turn that could not even start and is synthesized into exactly
-/// one `TurnOutcome::Failed` by the actor. Control and compact variants
-/// belong to no turn.
+/// one `TurnOutcome::Failed` by the actor. `Compacted` belongs to no turn.
 #[derive(Debug)]
 pub enum BackendResult {
     /// The backend entered the run and produced a real outcome.
@@ -155,22 +189,17 @@ pub enum BackendResult {
     /// `TurnOutcome::Failed` for the admission, carrying the backend's
     /// failure when it has a specific one, and delivers it once.
     SetupFailed(Option<TurnFailure>),
-    ControlDone,
-    ControlFailed,
-    CompactDone,
-    /// A control that compacted the history ended this way.
-    ControlCompacted(super::CompactionStatus),
+    /// A standalone compaction ended. The runner settles it, reporting on
+    /// the sender when the backend has one.
+    Compacted(CompactionReport, Option<crate::EventSender>),
 }
 
-/// A standalone control operation. Carries the actor admission that identified
-/// it so its events settle under the same identity.
-#[derive(Debug, Clone)]
-pub struct ControlWork {
-    pub name: String,
-    pub correlation: String,
-    pub work: ActorWorkIdentity,
-    /// Host data for the backend; dropped with the work if it never runs.
-    pub payload: Option<Arc<dyn Any + Send + Sync>>,
+impl BackendResult {
+    /// A compaction that completed without a strategy run, for backends
+    /// that compact by other means.
+    pub fn compacted(outcome: crate::agent::compaction::CompactionOutcome) -> Self {
+        Self::Compacted(CompactionReport::unrun(outcome), None)
+    }
 }
 
 /// A turn admitted by the host. Holds the agent input plus the admission's
@@ -210,6 +239,8 @@ pub enum ActorLifecycle {
 pub enum ActorStatus {
     Idle,
     Running(TurnId),
+    /// A standalone compaction, by queue operation id.
+    Compacting(u64),
 }
 
 /// A point-in-time projection of every actor lens: lifecycle, status, active
@@ -293,6 +324,11 @@ pub trait ActorBackend: Send {
         None
     }
 
+    /// Assembles the next request while idle, the way `run_turn` does.
+    fn request_assembler(&self) -> Option<crate::agent::request_inputs::RequestAssembler> {
+        None
+    }
+
     /// Executes one accepted turn. Returns `EnteredRun` with the authoritative
     /// outcome, or `SetupFailed` for a turn that never entered.
     fn run_turn<'a>(
@@ -301,15 +337,6 @@ pub trait ActorBackend: Send {
         context: TurnContext,
         input: crate::AgentInput,
         work: WorkKind,
-    ) -> std::pin::Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>>;
-
-    /// Executes a standalone control operation. Never carries a [`TurnId`]
-    /// and must not produce a [`TurnOutcome`].
-    fn run_control<'a>(
-        &'a mut self,
-        history: ActorHistory<'a>,
-        context: TurnContext,
-        control: &'a ControlWork,
     ) -> std::pin::Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>>;
 
     /// Executes a compact operation. No [`TurnId`], no outcome.

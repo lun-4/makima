@@ -8,16 +8,18 @@ use futures_lite::future::or;
 use makima_storage::session_state::{StoredAgentConfig, StoredAgentRecord, StoredAgentSpec};
 
 use crate::actor::{
-    EffectiveAgentConfig, TranscriptRequest, TranscriptSnapshot, TurnAdmissionOptions,
+    CompactionHandle, EffectiveAgentConfig, TranscriptRequest, TranscriptSnapshot,
+    TurnAdmissionOptions,
 };
+use crate::agent::compaction::CompactionOutcome;
 use crate::state::StateAccess;
 use crate::{
     ActorBackend, ActorError, ActorSnapshot, AgentActorHandle, AgentId, AgentInput, CallScope,
-    EventSender, HistorySnapshot, ReasonedCancelTrigger, SharedMessages, TurnId, TurnOutcome,
-    TurnTicket,
+    EventSender, HistorySnapshot, ReasonedCancelTrigger, RunLedger, SharedMessages, TurnId,
+    TurnOutcome, TurnTicket,
 };
 
-use super::{ReactivationError, SubmitError, WakeError};
+use super::{ReactivationError, SubmitError, TemporaryUsage, WakeError};
 
 #[derive(Clone)]
 pub enum RetainedTurn {
@@ -91,6 +93,26 @@ pub struct SpawnRestoration {
     pub restorable: Result<(), String>,
 }
 
+/// How a spawned child is published.
+pub enum SpawnPublication {
+    Durable(Option<Box<SpawnRestoration>>),
+    /// Kept out of the journal, hidden from listings, and charged to the
+    /// creating ledger. Children of a temporary agent must be temporary.
+    Temporary(UsageLedger),
+}
+
+/// Where a temporary agent's spend is charged besides its own turns.
+#[derive(Clone)]
+pub enum UsageLedger {
+    /// The creating turn's ledger.
+    Run(Arc<RunLedger>),
+    /// A compaction invocation's accumulator: the agent works for that
+    /// compaction, and its requests say so.
+    Compaction(Arc<RunLedger>),
+    /// The creating agent's cumulative usage, when it has no open run.
+    Agent(AgentId),
+}
+
 #[derive(Clone)]
 pub struct ReactivationInput {
     pub record: StoredAgentRecord,
@@ -121,6 +143,12 @@ pub struct ResidentInitialization {
 }
 
 impl ResidentInitialization {
+    /// Sets the restored child's result routing; see
+    /// [`AgentActorHandle::configure_parent_delivery`] for a fresh one.
+    pub fn configure_parent_delivery(&self, auto_deliver: bool) -> Result<(), ActorError> {
+        self.actor.configure_restored_parent_delivery(auto_deliver)
+    }
+
     /// Owns durable initialization and activation completion even if its waiter is dropped.
     /// Complete fallible host registration first. `work` must not invalidate the actor;
     /// its publication must remain bound to the caller's cancellation authority.
@@ -153,49 +181,11 @@ pub struct AgentNodeSnapshot {
     pub metadata: AgentMetadata,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SubmitWhen {
-    /// Joins compatible work or admits a new turn.
-    #[default]
-    Join,
-    /// Admits a distinct turn behind existing work.
-    Queue,
-    /// Admits a distinct turn only when the actor is idle.
-    Idle,
-}
-
 #[derive(Clone, Default)]
 pub struct SubmitOptions {
-    pub when: SubmitWhen,
     pub admission: TurnAdmissionOptions,
     pub presentation: Option<EventSender>,
     pub correlation: String,
-}
-
-impl SubmitOptions {
-    pub(crate) fn submit_to(
-        mut self,
-        actor: &AgentActorHandle,
-        input: AgentInput,
-    ) -> Result<(TurnTicket, u64), ActorError> {
-        match self.when {
-            SubmitWhen::Join => {
-                actor.submit_presented(input, self.presentation, self.correlation, self.admission)
-            }
-            SubmitWhen::Queue | SubmitWhen::Idle => {
-                if self.admission.existing_only {
-                    return Err(ActorError::Busy);
-                }
-                self.admission.idle_only |= self.when == SubmitWhen::Idle;
-                actor.admit_turn_presented(
-                    input,
-                    self.presentation,
-                    self.correlation,
-                    self.admission,
-                )
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -277,7 +267,12 @@ impl AgentRef {
         options: SubmitOptions,
     ) -> Result<(TurnTicket, u64), SubmitError> {
         let actor = self.manager.resident_actor(self.agent_id)?;
-        Ok(options.submit_to(&actor, input)?)
+        Ok(actor.submit_presented(
+            input,
+            options.presentation,
+            options.correlation,
+            options.admission,
+        )?)
     }
 
     pub fn snapshot(&self) -> Result<AgentNodeSnapshot, super::ManagerError> {
@@ -320,9 +315,16 @@ pub struct CurrentManagedTurn {
     pub(crate) mode: Option<crate::AgentMode>,
     pub(crate) mode_def: Option<crate::ModeDef>,
     pub(crate) context: Option<crate::actor::AgentContextSnapshot>,
+    pub(crate) compaction: Option<String>,
+    pub(crate) temporary: Option<Arc<TemporaryUsage>>,
 }
 
 impl CurrentManagedTurn {
+    /// The spend sink of a temporary agent's turn; `None` for durable agents.
+    pub(crate) fn temporary_usage(&self) -> Option<&TemporaryUsage> {
+        self.temporary.as_deref()
+    }
+
     pub fn capture_new_invocation_state_access(&self) -> StateAccess {
         self.token.manager.journal().state_access(
             self.token.agent_id,
@@ -351,6 +353,11 @@ impl CurrentManagedTurn {
 
     pub fn policy_snapshot(&self) -> Option<&Arc<crate::RunSettings>> {
         self.policy.as_ref()
+    }
+
+    /// The compaction strategy the turn was admitted with.
+    pub fn compaction(&self) -> Option<&str> {
+        self.compaction.as_deref()
     }
 
     pub fn mode_definition(&self) -> Option<&crate::ModeDef> {
@@ -457,25 +464,36 @@ impl TurnPermitLease {
             .manager
             .register_turn_wait(current, self, child_id, ticket, timeout)
     }
+
+    /// Wait for a descendant's compaction, lending this lease's permit while
+    /// it runs.
+    pub fn observe_compaction(
+        &self,
+        current: &CurrentManagedTurn,
+        child_id: AgentId,
+        handle: CompactionHandle,
+        timeout: Option<Duration>,
+    ) -> Result<ManagedCompactionWait, super::ManagerError> {
+        current
+            .token
+            .manager
+            .register_compaction_wait(current, self, child_id, handle, timeout)
+    }
 }
 
-pub struct ManagedPromptWait {
-    pub(crate) inner: Arc<super::PromptWaitInner>,
-    pub(crate) ticket: TurnTicket,
+/// A wait that lends its caller's permit until it settles, then waits for
+/// the permit to come back.
+pub struct ManagedWait<T> {
+    pub(crate) inner: Arc<super::PromptWaitInner<T>>,
     pub(crate) _cancel: ReasonedCancelTrigger,
 }
 
-impl ManagedPromptWait {
-    pub async fn wait_result(self) -> Result<crate::TurnResult, PromptWaitError> {
-        self.wait_owned().await?;
-        Ok(self.ticket.wait_result().await)
-    }
-
-    pub async fn wait(self) -> Result<TurnOutcome, PromptWaitError> {
+impl<T: Clone> ManagedWait<T> {
+    pub async fn wait(self) -> Result<T, PromptWaitError> {
         self.wait_owned().await
     }
 
-    async fn wait_owned(&self) -> Result<TurnOutcome, PromptWaitError> {
+    async fn wait_owned(&self) -> Result<T, PromptWaitError> {
         let result = self.inner.wait_result().await;
         self.inner.lease.wait_until_owned().await;
         result
@@ -483,7 +501,7 @@ impl ManagedPromptWait {
 
     /// Waits with the parent lease until the call moves. A moved call keeps the
     /// original watcher and timeout, but no longer waits for the parent permit.
-    pub async fn wait_for_call(self, call: &CallScope) -> Result<TurnOutcome, PromptWaitError> {
+    pub async fn wait_for_call(self, call: &CallScope) -> Result<T, PromptWaitError> {
         if let Some(result) = or(
             async {
                 call.moved().await;
@@ -505,6 +523,28 @@ impl ManagedPromptWait {
             self.inner.wait_result(),
         )
         .await
+    }
+}
+
+pub type ManagedCompactionWait = ManagedWait<CompactionOutcome>;
+
+pub struct ManagedPromptWait {
+    pub(crate) wait: ManagedWait<TurnOutcome>,
+    pub(crate) ticket: TurnTicket,
+}
+
+impl ManagedPromptWait {
+    pub async fn wait_result(self) -> Result<crate::TurnResult, PromptWaitError> {
+        self.wait.wait_owned().await?;
+        Ok(self.ticket.wait_result().await)
+    }
+
+    pub async fn wait(self) -> Result<TurnOutcome, PromptWaitError> {
+        self.wait.wait().await
+    }
+
+    pub async fn wait_for_call(self, call: &CallScope) -> Result<TurnOutcome, PromptWaitError> {
+        self.wait.wait_for_call(call).await
     }
 }
 

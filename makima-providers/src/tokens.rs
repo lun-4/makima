@@ -42,8 +42,13 @@ pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
 /// schemas, which a server checking `prompt + max_tokens <= context_window`
 /// counts too.
 pub fn estimate_prompt_tokens(messages: &[Message], system: &str, tools: &Value) -> u32 {
-    let overhead = (system.len() + json_len(tools)) / CHARS_PER_TOKEN;
-    estimate_message_tokens(messages).saturating_add(overhead as u32)
+    estimate_message_tokens(messages).saturating_add(estimate_overhead_tokens(system, tools))
+}
+
+/// The system prompt and tool schemas every request carries on top of its
+/// messages.
+pub fn estimate_overhead_tokens(system: &str, tools: &Value) -> u32 {
+    ((system.len() + json_len(tools)) / CHARS_PER_TOKEN) as u32
 }
 
 /// Serialized length without building the string, since this runs over the

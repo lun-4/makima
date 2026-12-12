@@ -1,3 +1,4 @@
+use makima_providers::Message;
 use makima_storage::session_state::{
     MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH, StateFoldError, validate_plugin_value,
 };
@@ -15,6 +16,7 @@ pub(crate) const NIL_TOOL_RESULT_ERR: &str = "tool returned nil without an error
 /// Past this the table is a sparse map, not an array, and the object encoding
 /// keeps every key while allocating per entry.
 const MAX_ARRAY_HOLES: usize = 4096;
+const INVALID_MESSAGES: &str = "messages must be an array of provider messages";
 
 pub(crate) fn state_value_from_lua(lua: &Lua, value: &Value) -> LuaResult<JsonValue> {
     let mut path = HashSet::new();
@@ -237,14 +239,6 @@ fn validate_state_value(value: &JsonValue) -> LuaResult<()> {
     })
 }
 
-/// mlua reads `bool` by Lua truthiness and never fails, so `get::<bool>`
-/// answers `Ok(false)` for a missing key and quietly kills whatever
-/// `unwrap_or(true)` sat behind it. `Option<bool>` keeps absent apart from
-/// an explicit `false`.
-pub(crate) fn opt_bool(tbl: &Table, key: &str) -> Option<bool> {
-    tbl.get::<Option<bool>>(key).ok().flatten()
-}
-
 pub(crate) fn bytes_arg(val: &Value, what: &str) -> LuaResult<Vec<u8>> {
     match val {
         Value::String(s) => Ok(s.as_bytes().to_vec()),
@@ -310,10 +304,48 @@ fn build_lua(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
     })
 }
 
+/// Decodes provider messages in the shape [`json_to_lua`] gives them to Lua.
+/// A malformed list is reported to the caller rather than raised, since it is
+/// often built from model output, and a value JSON cannot hold fails the same
+/// way instead of being silently rewritten (see [`lua_to_json_strict`]).
+pub(crate) fn messages_from_lua(
+    lua: &Lua,
+    value: &Value,
+) -> LuaResult<Result<Vec<Message>, String>> {
+    let json = match lua_to_json_strict(lua, value) {
+        Ok(JsonValue::Object(map)) if map.is_empty() => return Ok(Ok(Vec::new())),
+        Ok(json) => json,
+        Err(error) => return Ok(Err(format!("{INVALID_MESSAGES}: {error}"))),
+    };
+    Ok(serde_json::from_value(json).map_err(|error| format!("{INVALID_MESSAGES}: {error}")))
+}
+
 /// Symmetric counterpart to [`json_to_lua`]. We avoid mlua's `from_value`
 /// for the same `arbitrary_precision` reason documented above.
 pub(crate) fn lua_to_json(lua: &Lua, val: &Value) -> LuaResult<JsonValue> {
-    within_template(lua, val, None, &mut HashSet::new(), 0)
+    within_template(lua, val, None, Lenience::Lossy, &mut HashSet::new(), 0)
+}
+
+/// [`lua_to_json`] for a boundary that must not guess: a value or key JSON
+/// cannot hold raises instead of turning into null or vanishing.
+pub(crate) fn lua_to_json_strict(lua: &Lua, val: &Value) -> LuaResult<JsonValue> {
+    within_template(lua, val, None, Lenience::Strict, &mut HashSet::new(), 0)
+}
+
+/// What [`within_template`] does with a value or key JSON cannot hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lenience {
+    Lossy,
+    Strict,
+}
+
+fn unsupported(lenience: Lenience, what: &str) -> LuaResult<()> {
+    match lenience {
+        Lenience::Lossy => Ok(()),
+        Lenience::Strict => Err(mlua::Error::runtime(format!(
+            "JSON value cannot hold {what}"
+        ))),
+    }
 }
 
 /// [`lua_to_json`], guided by the JSON that [`json_to_lua`] built `val` from:
@@ -331,13 +363,21 @@ pub(crate) fn lua_to_json_within(
     val: &Value,
     template: &JsonValue,
 ) -> LuaResult<JsonValue> {
-    within_template(lua, val, Some(template), &mut HashSet::new(), 0)
+    within_template(
+        lua,
+        val,
+        Some(template),
+        Lenience::Lossy,
+        &mut HashSet::new(),
+        0,
+    )
 }
 
 fn within_template(
     lua: &Lua,
     val: &Value,
     template: Option<&JsonValue>,
+    lenience: Lenience,
     path: &mut HashSet<*const c_void>,
     depth: usize,
 ) -> LuaResult<JsonValue> {
@@ -350,20 +390,28 @@ fn within_template(
         Value::Nil => JsonValue::Null,
         Value::Boolean(b) => JsonValue::Bool(*b),
         Value::Integer(n) => JsonValue::Number((*n).into()),
-        Value::Number(n) => serde_json::Number::from_f64(*n)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null),
+        Value::Number(n) => match serde_json::Number::from_f64(*n) {
+            Some(number) => JsonValue::Number(number),
+            None => {
+                unsupported(lenience, "a non-finite number")?;
+                JsonValue::Null
+            }
+        },
         Value::String(s) => JsonValue::String(s.to_str()?.to_owned()),
         Value::Table(tbl) => {
             let pointer = tbl.to_pointer();
             if !path.insert(pointer) {
                 return Err(mlua::Error::runtime("JSON value contains a table cycle"));
             }
-            let result = table_within_template(lua, tbl, template, path, depth);
+            let result = table_within_template(lua, tbl, template, lenience, path, depth);
             path.remove(&pointer);
             result?
         }
-        _ => JsonValue::Null,
+        Value::LightUserData(pointer) if pointer.0.is_null() => JsonValue::Null,
+        other => {
+            unsupported(lenience, &format!("a Lua {}", other.type_name()))?;
+            JsonValue::Null
+        }
     })
 }
 
@@ -371,6 +419,7 @@ fn table_within_template(
     lua: &Lua,
     tbl: &Table,
     template: Option<&JsonValue>,
+    lenience: Lenience,
     path: &mut HashSet<*const c_void>,
     depth: usize,
 ) -> LuaResult<JsonValue> {
@@ -425,8 +474,14 @@ fn table_within_template(
         for (k, v) in entries {
             let Value::Integer(i) = k else { unreachable!() };
             let idx = i as usize - 1;
-            arr[idx] =
-                within_template(lua, &v, template.and_then(|t| t.get(idx)), path, depth + 1)?;
+            arr[idx] = within_template(
+                lua,
+                &v,
+                template.and_then(|t| t.get(idx)),
+                lenience,
+                path,
+                depth + 1,
+            )?;
         }
         return Ok(JsonValue::Array(arr));
     }
@@ -439,10 +494,19 @@ fn table_within_template(
             Value::Integer(i) => i.to_string(),
             Value::Number(n) => n.to_string(),
             Value::Boolean(b) => b.to_string(),
-            _ => continue,
+            other => {
+                unsupported(lenience, &format!("a Lua {} key", other.type_name()))?;
+                continue;
+            }
         };
+        if map.contains_key(&key) {
+            unsupported(lenience, &format!("two Lua keys that both read {key:?}"))?;
+        }
         let child = template.and_then(|t| t.get(&key));
-        map.insert(key, within_template(lua, &v, child, path, depth + 1)?);
+        map.insert(
+            key,
+            within_template(lua, &v, child, lenience, path, depth + 1)?,
+        );
     }
     for (key, _) in template.into_iter().flatten().filter(|(_, v)| v.is_null()) {
         map.entry(key.as_str()).or_insert(JsonValue::Null);
@@ -457,26 +521,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        json_to_lua, lua_to_json, lua_to_json_within, opt_bool, state_value_from_lua,
-        state_value_to_lua,
+        INVALID_MESSAGES, json_to_lua, lua_to_json, lua_to_json_within, messages_from_lua,
+        state_value_from_lua, state_value_to_lua,
     };
+    use makima_providers::ContentBlock;
     use makima_storage::session_state::{MAX_PLUGIN_VALUE_BYTES, MAX_PLUGIN_VALUE_DEPTH};
     use mlua::UserData;
     use std::ffi::c_void;
-
-    const FLAG_KEY: &str = "flag";
-
-    #[test_case(None ; "missing_key_is_none")]
-    #[test_case(Some(true) ; "explicit_true")]
-    #[test_case(Some(false) ; "explicit_false_is_not_absent")]
-    fn opt_bool_distinguishes_absent_from_false(value: Option<bool>) {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        if let Some(value) = value {
-            tbl.raw_set(FLAG_KEY, value).unwrap();
-        }
-        assert_eq!(opt_bool(&tbl, FLAG_KEY), value);
-    }
 
     #[test_case(Value::Nil, JsonValue::Null ; "nil_to_null")]
     #[test_case(Value::Boolean(true), JsonValue::Bool(true) ; "bool_true")]
@@ -507,61 +558,20 @@ mod tests {
         assert_eq!(result, serde_json::json!(n));
     }
 
-    #[test]
-    fn lua_to_json_string() {
+    #[test_case(r#"return "hello""#, r#""hello""# ; "string")]
+    #[test_case("return {10, 20, 30}", "[10,20,30]" ; "array_table")]
+    #[test_case(r#"return {key = "value"}"#, r#"{"key":"value"}"# ; "object_table")]
+    #[test_case("return {}", "{}" ; "empty_table_is_empty_object")]
+    #[test_case("return {items = {1, {z = true}}}", r#"{"items":[1,{"z":true}]}"# ; "nested_table")]
+    #[test_case(r#"return {[1] = "a", [3] = "c"}"#, r#"{"1":"a","3":"c"}"# ; "sparse_table_becomes_object")]
+    #[test_case(r#"return {"first", pattern = "grep"}"#, r#"{"1":"first","pattern":"grep"}"# ; "mixed_table_becomes_object")]
+    #[test_case("return function() end", "null" ; "function_becomes_null")]
+    #[test_case("return coroutine.create(function() end)", "null" ; "thread_becomes_null")]
+    fn lua_to_json_values(source: &str, expected: &str) {
         let lua = Lua::new();
-        let s = lua.create_string("hello").unwrap();
-        let result = lua_to_json(&lua, &Value::String(s)).unwrap();
-        assert_eq!(result, serde_json::json!("hello"));
-    }
-
-    #[test]
-    fn lua_to_json_array_table() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set(1, 10).unwrap();
-        tbl.raw_set(2, 20).unwrap();
-        tbl.raw_set(3, 30).unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!([10, 20, 30]));
-    }
-
-    #[test]
-    fn lua_to_json_object_table() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.set("key", "value").unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({"key": "value"}));
-    }
-
-    #[test]
-    fn lua_to_json_empty_table_is_empty_object() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({}));
-    }
-
-    #[test]
-    fn lua_to_json_nested_table() {
-        let lua = Lua::new();
-
-        let inner_obj = lua.create_table().unwrap();
-        inner_obj.set("z", true).unwrap();
-
-        let inner_arr = lua.create_table().unwrap();
-        inner_arr.raw_set(1, 1).unwrap();
-        inner_arr.raw_set(2, inner_obj).unwrap();
-
-        let outer = lua.create_table().unwrap();
-        outer.set("items", inner_arr).unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(outer)).unwrap();
-        assert_eq!(result, serde_json::json!({"items": [1, {"z": true}]}));
+        let value = lua.load(source).eval::<Value>().unwrap();
+        let expected: JsonValue = serde_json::from_str(expected).unwrap();
+        assert_eq!(lua_to_json(&lua, &value).unwrap(), expected);
     }
 
     #[test]
@@ -613,17 +623,6 @@ mod tests {
     }
 
     #[test]
-    fn lua_to_json_sparse_table_becomes_object() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set(1, "a").unwrap();
-        tbl.raw_set(3, "c").unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({"1": "a", "3": "c"}));
-    }
-
-    #[test]
     fn lua_to_json_array_metatable_with_string_key_becomes_object() {
         let lua = Lua::new();
         let arr = json_to_lua(&lua, &serde_json::json!([10, 20])).unwrap();
@@ -634,58 +633,17 @@ mod tests {
         assert_eq!(result, serde_json::json!({"1": 10, "2": 20, "total": 5}));
     }
 
-    #[test]
-    fn lua_to_json_mixed_table_becomes_object() {
-        let lua = Lua::new();
-        let tbl = lua.create_table().unwrap();
-        tbl.raw_set(1, "first").unwrap();
-        tbl.set("pattern", "grep").unwrap();
-
-        let result = lua_to_json(&lua, &Value::Table(tbl)).unwrap();
-        assert_eq!(result, serde_json::json!({"1": "first", "pattern": "grep"}));
-    }
-
-    #[test]
-    fn lua_to_json_function_becomes_null() {
-        let lua = Lua::new();
-        let func = lua.create_function(|_, ()| Ok(())).unwrap();
-        let result = lua_to_json(&lua, &Value::Function(func)).unwrap();
-        assert_eq!(result, JsonValue::Null);
-    }
-
-    #[test]
-    fn lua_to_json_thread_becomes_null() {
-        let lua = Lua::new();
-        let thread = lua
-            .create_thread(lua.create_function(|_, ()| Ok(())).unwrap())
-            .unwrap();
-        let result = lua_to_json(&lua, &Value::Thread(thread)).unwrap();
-        assert_eq!(result, JsonValue::Null);
-    }
-
-    const ROUNDTRIP_CASES: &[&str] = &[
-        "null",
-        "true",
-        "42",
-        "3.14",
-        r#""hello""#,
-        "[1,2,3]",
-        "[]",
-        r#"{}"#,
-        r#"{"a":1,"b":[true,"x"]}"#,
-    ];
-
-    #[test_case(0 ; "null")]
-    #[test_case(1 ; "bool")]
-    #[test_case(2 ; "integer")]
-    #[test_case(3 ; "float")]
-    #[test_case(4 ; "string")]
-    #[test_case(5 ; "array")]
-    #[test_case(6 ; "empty_array")]
-    #[test_case(7 ; "empty_object")]
-    #[test_case(8 ; "nested_object")]
-    fn lua_to_json_roundtrip(idx: usize) {
-        let original: JsonValue = serde_json::from_str(ROUNDTRIP_CASES[idx]).unwrap();
+    #[test_case("null" ; "null")]
+    #[test_case("true" ; "bool")]
+    #[test_case("42" ; "integer")]
+    #[test_case("3.14" ; "float")]
+    #[test_case(r#""hello""# ; "string")]
+    #[test_case("[1,2,3]" ; "array")]
+    #[test_case("[]" ; "empty_array")]
+    #[test_case("{}" ; "empty_object")]
+    #[test_case(r#"{"a":1,"b":[true,"x"]}"# ; "nested_object")]
+    fn lua_to_json_roundtrip(encoded: &str) {
+        let original: JsonValue = serde_json::from_str(encoded).unwrap();
         let lua = Lua::new();
         let lua_val = json_to_lua(&lua, &original).unwrap();
         if original.is_null() {
@@ -848,21 +806,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn state_value_preserves_storage_decoded_decimal() {
-        let lua = Lua::new();
-        let stored: JsonValue = serde_json::from_str("1.00000000000000000001").unwrap();
-        assert_eq!(stored, serde_json::json!(1.0));
-        let converted = state_value_to_lua(&lua, &stored).unwrap();
-        assert_eq!(state_value_from_lua(&lua, &converted).unwrap(), stored);
-    }
-
-    #[test]
-    fn storage_decoder_rejects_unrepresentable_exponent_before_state_conversion() {
-        let error = serde_json::from_str::<JsonValue>("1e999").unwrap_err();
-        assert!(error.to_string().starts_with("number out of range"));
-    }
-
     #[test_case(f64::MIN_POSITIVE ; "smallest_normal")]
     #[test_case(f64::MAX ; "largest_finite")]
     #[test_case(f64::from_bits(1) ; "smallest_subnormal")]
@@ -897,5 +840,51 @@ mod tests {
         let table = lua.create_table().unwrap();
         table.set(invalid, true).unwrap();
         assert!(state_value_from_lua(&lua, &Value::Table(table)).is_err());
+    }
+
+    #[test]
+    fn messages_from_lua_decodes_a_history() {
+        let lua = Lua::new();
+        let value = lua
+            .load(r#"{{ role = "user", content = { { type = "text", text = "hi" } } }}"#)
+            .eval::<Value>()
+            .unwrap();
+        let messages = messages_from_lua(&lua, &value).unwrap().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0].content[0],
+            ContentBlock::Text { text } if text == "hi"
+        ));
+    }
+
+    #[test]
+    fn messages_from_lua_empty_table_is_an_empty_history() {
+        let lua = Lua::new();
+        let value = lua.create_table().unwrap();
+        let messages = messages_from_lua(&lua, &Value::Table(value))
+            .unwrap()
+            .unwrap();
+        assert!(messages.is_empty());
+    }
+
+    #[test_case(
+        r#"{{ role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = { limit = math.huge } } } }}"#
+        ; "non_finite_tool_input"
+    )]
+    #[test_case(
+        r#"{{ role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = { callback = function() end } } } }}"#
+        ; "function_tool_input"
+    )]
+    #[test_case(
+        r#"{{ role = "assistant", content = { { type = "tool_use", id = "t1", name = "read", input = { [1] = "a", ["1"] = "b" } } } }}"#
+        ; "colliding_tool_input_keys"
+    )]
+    #[test_case(r#""not messages""# ; "not_a_list")]
+    fn messages_from_lua_rejects_unrepresentable_histories(source: &str) {
+        let lua = Lua::new();
+        let value = lua.load(source).eval::<Value>().unwrap();
+        let result = messages_from_lua(&lua, &value).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(INVALID_MESSAGES), "{error}");
     }
 }

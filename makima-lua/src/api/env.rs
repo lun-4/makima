@@ -10,6 +10,8 @@ use crate::plugin_permissions::PluginPermissions;
 
 pub(crate) struct StateDirOverride(pub(crate) PathBuf);
 
+pub(crate) struct ProvidersFileOverride(pub(crate) PathBuf);
+
 /// Present when makima was started with `--no-project`.
 pub(crate) struct NoProject;
 
@@ -19,6 +21,15 @@ pub(crate) fn host_state_dir(lua: &Lua) -> Result<StateDir, String> {
     match lua.app_data_ref::<StateDirOverride>() {
         Some(dir) => Ok(StateDir::from_path(dir.0.clone())),
         None => StateDir::resolve().map_err(|error| error.to_string()),
+    }
+}
+
+/// The `providers.toml` this host reads and writes: the override a test
+/// installed, or the user's.
+pub(crate) fn host_providers_file(lua: &Lua) -> PathBuf {
+    match lua.app_data_ref::<ProvidersFileOverride>() {
+        Some(path) => path.0.clone(),
+        None => makima_config::providers::file_path(),
     }
 }
 

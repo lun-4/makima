@@ -1,5 +1,4 @@
 use makima_domain::LockExt;
-use std::mem;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -7,8 +6,8 @@ use makima_commands::{
     ArgumentKind, CommandArguments, CommandId, CommandRegistry, CompletionCandidate,
     CompletionInput, CompletionItem, CompletionItemNavigation, CompletionPolicy,
     CompletionProviders, CompletionResult, CompletionSession, CompletionSnapshot,
-    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, PositionalArgument, QuoteStyle,
-    RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, classify_input,
+    CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, MODEL_COMMAND_NAME, PositionalArgument,
+    QuoteStyle, RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, classify_input,
     encode_completion_value, lex_strict, lex_tolerant,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
@@ -16,7 +15,7 @@ use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Nucleo, Utf32String};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
@@ -25,6 +24,7 @@ use crate::components::coherent_completion::{Publication, Published};
 use crate::components::file_completion::{
     CompletionGridItem, CompletionGridState, render_completion_grid,
 };
+use crate::components::list_view::{accent_match, highlighted_spans};
 use crate::{
     repaint::{Cadence, Dirty},
     theme,
@@ -563,6 +563,18 @@ impl CommandPalette {
         self.set_argument_completions(range, vec![item]);
     }
 
+    /// Blocks until the background matcher has answered, so a fixture starts
+    /// from a palette that owes no `PENDING` frame.
+    #[cfg(test)]
+    pub(crate) fn settle_matcher(&mut self) {
+        let timeout = u64::try_from(MATCHER_SETTLE_TIMEOUT.as_millis()).unwrap();
+        assert!(
+            !self.nucleo.tick(timeout).running,
+            "command matcher did not settle"
+        );
+        let _ = self.tick_commands();
+    }
+
     #[cfg(test)]
     pub(crate) fn set_argument_completions(
         &mut self,
@@ -671,6 +683,18 @@ impl CommandPalette {
         };
         let arguments = command_args(input);
         let arguments_start = input.len() - arguments.len();
+        let is_model = command.spec().name.as_ref() == MODEL_COMMAND_NAME
+            || (typed
+                && command
+                    .spec()
+                    .arguments
+                    .positional()
+                    .and_then(|schema| {
+                        schema
+                            .get(index)
+                            .or_else(|| schema.last().filter(|argument| argument.variadic))
+                    })
+                    .is_some_and(|argument| argument.kind == ArgumentKind::Model));
         let completion_input = CompletionInput {
             arguments: Arc::from(arguments),
             argument: Arc::from(argument.as_str()),
@@ -678,7 +702,7 @@ impl CommandPalette {
             argument_range: Some(start - arguments_start..end - arguments_start),
             mode: Arc::from(mode),
         }
-        .normalized(command.spec().name.as_ref(), cursor - arguments_start);
+        .normalized(is_model, cursor - arguments_start);
         let Some(range) = completion_input.argument_range.as_ref() else {
             self.cancel_arguments();
             return abandoned;
@@ -1398,9 +1422,7 @@ impl CommandPalette {
             return vec![Span::styled(desc.to_string(), desc_style)];
         };
         let t = theme::current();
-        let target_style = desc_style
-            .fg(t.accent.fg.unwrap_or_default())
-            .add_modifier(Modifier::BOLD);
+        let target_style = accent_match(desc_style, &t);
         vec![
             Span::styled(desc.to_string(), desc_style),
             Span::styled(ALIAS_NOTE, desc_style),
@@ -1726,33 +1748,8 @@ impl CommandPalette {
         if indices.is_empty() {
             return vec![Span::styled(text.to_string(), base)];
         }
-
-        let t = theme::current();
-        let highlight = base
-            .fg(t.accent.fg.unwrap_or_default())
-            .add_modifier(Modifier::BOLD);
-
-        let mut spans = Vec::new();
-        let mut in_match = false;
-        let mut run = String::new();
-
-        for (i, ch) in text.chars().enumerate() {
-            let is_match = indices.binary_search(&(i as u32)).is_ok();
-            if is_match != in_match && !run.is_empty() {
-                spans.push(Span::styled(
-                    mem::take(&mut run),
-                    if in_match { highlight } else { base },
-                ));
-            }
-            in_match = is_match;
-            run.push(ch);
-        }
-
-        if !run.is_empty() {
-            spans.push(Span::styled(run, if in_match { highlight } else { base }));
-        }
-
-        spans
+        let matched = accent_match(base, &theme::current());
+        highlighted_spans(text, indices, base, matched, usize::MAX).0
     }
 }
 
@@ -2009,6 +2006,23 @@ mod tests {
         }
     }
 
+    /// Parks on the completion's own reply channel instead of spinning; the
+    /// reply is queued back so `poll_arguments` applies it as it would live.
+    fn settle_arguments(palette: &mut CommandPalette) {
+        while let Some(pending) = palette.pending_arguments.as_mut() {
+            let (reply_tx, reply_rx) = flume::bounded(1);
+            match pending.rx.recv_timeout(MATCHER_SETTLE_TIMEOUT) {
+                Ok(result) => reply_tx.send(result).unwrap(),
+                Err(flume::RecvTimeoutError::Disconnected) => {}
+                Err(flume::RecvTimeoutError::Timeout) => {
+                    panic!("argument completion did not settle")
+                }
+            }
+            pending.rx = reply_rx;
+            let _ = palette.poll_arguments();
+        }
+    }
+
     fn settle(palette: &mut CommandPalette) {
         let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
         while palette.command_publication.is_pending() {
@@ -2168,10 +2182,7 @@ mod tests {
         );
         let input = format!("/cd {typed_argument}");
         palette.sync_arguments(&input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         let action = palette.handle_key(KeyEvent::new(key, KeyModifiers::NONE), &input);
         if exact {
@@ -2201,10 +2212,7 @@ mod tests {
         let publisher = started.recv().unwrap();
         publisher.finish_with(Vec::new()).unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), input),
@@ -2222,10 +2230,7 @@ mod tests {
             gated_directory_palette_with_policy(CompletionPolicy::Disabled);
         let input = "/cd missing";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(matches!(
             palette.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), input),
@@ -2246,10 +2251,7 @@ mod tests {
         settle(&mut palette);
         assert!(!palette.filtered.is_empty());
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         let rows = rendered_rows(&mut palette, 40, 10, 8).join("\n");
         assert!(!rows.contains("/cd"));
@@ -2264,10 +2266,7 @@ mod tests {
         let publisher = started.recv().unwrap();
         publisher.finish_with(Vec::new()).unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         palette.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), input);
         assert_eq!(
@@ -2312,10 +2311,7 @@ mod tests {
             .unwrap();
         publisher.finish().unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
         assert!(palette.argument_items.is_empty());
         assert!(!palette.argument_publication.is_pending());
         for key in [KeyCode::Left, KeyCode::Up, KeyCode::Down] {
@@ -2384,10 +2380,7 @@ mod tests {
             .cancel()
             .unwrap();
         release.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(palette.argument_items.is_empty());
         assert!(palette.argument_range.is_none());
@@ -2613,10 +2606,7 @@ mod tests {
             .unwrap();
         let _ = palette.poll_arguments();
         release_tx.send(()).unwrap();
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         let CommandAction::Complete { text, cursor } =
             palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input)
@@ -2777,10 +2767,7 @@ mod tests {
         let mut palette = provider_free_typed_palette();
         let input = "/sessions anything";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert!(palette.typed_argument_owned);
         assert!(palette.argument_items.is_empty());
@@ -3110,6 +3097,78 @@ mod tests {
         );
     }
 
+    #[test_case("/pickmodel openai/gpt-5{thi", "/pickmodel openai/gpt-5{thinking=high"; "variadic_first")]
+    #[test_case("/picktyped a b openai/gpt-5{thi", "/picktyped a b openai/gpt-5{thinking=high"; "index2")]
+    #[test_case("/picktyped x hello{world openai/gpt", "/picktyped x hello{world openai/gpt-5"; "earlier_brace_ignored")]
+    fn model_kind_brace_completion_inserts_option_only(input: &str, expected: &str) {
+        use crate::components::arg_completion::ModelArgSource;
+        use arc_swap::ArcSwapOption;
+
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        let source = Arc::new(ModelArgSource::new(
+            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
+                "openai/gpt-5",
+            )])))),
+            crate::model_capabilities::test_support::seeded(
+                &[(
+                    "openai/gpt-5",
+                    crate::model_capabilities::test_support::ALL_OPTIONS,
+                )],
+                &[],
+            ),
+        ));
+        let mut variadic = PositionalArgument::optional("model", ArgumentKind::Model);
+        variadic.variadic = true;
+        let mut reg_first = registration("/pickmodel", "Pick model");
+        reg_first.spec.arguments = CommandArguments::Positional(Arc::from([variadic]));
+        reg_first.argument_completions = vec![None];
+        let mut reg_typed = registration("/picktyped", "Pick typed");
+        reg_typed.spec.arguments = CommandArguments::Positional(Arc::from([
+            PositionalArgument::required("first", ArgumentKind::String),
+            PositionalArgument::required("second", ArgumentKind::String),
+            PositionalArgument::required("model", ArgumentKind::Model),
+        ]));
+        reg_typed.argument_completions = vec![None, None, None];
+        producer.replace(vec![reg_first, reg_typed]).unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let defaults = CompletionProviders::default().with(
+            CompletionKind::Model,
+            Arc::clone(&source) as Arc<dyn makima_commands::CommandCompletion>,
+        );
+        let mut palette = CommandPalette::with_defaults(registry, target, defaults, Arc::from(""));
+        palette.sync_arguments(input, input.len(), "insert");
+        settle_arguments(&mut palette);
+        let items = palette.argument_match_items();
+        let wanted = expected.rsplit([' ', '{']).next().unwrap_or(expected);
+        let item = items
+            .iter()
+            .find(|item| {
+                item.insertion.as_ref() == "thinking=high"
+                    || item.insertion.as_ref() == wanted
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "thinking=high not offered for {input:?}: items={items:?} kind={:?} range={:?} pending={}",
+                    palette.argument_kind,
+                    palette.argument_range,
+                    palette.pending_arguments.is_some()
+                )
+            });
+        palette.select_for_test(item);
+        let action = palette.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), input);
+        let CommandAction::Complete { text, cursor } = action else {
+            panic!("expected argument completion");
+        };
+        assert_eq!(text, expected);
+        let inserted = if expected.contains("thinking=high") {
+            "thinking=high"
+        } else {
+            expected.rsplit(' ').next().unwrap()
+        };
+        assert_eq!(cursor, expected.rfind(inserted).unwrap() + inserted.len());
+    }
+
     #[test_case("/model openai/gpt-5{thi", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "open_brace")]
     #[test_case("/model openai/gpt-5{", None, "thinking=high", "/model openai/gpt-5{thinking=high"; "empty_open_brace")]
     #[test_case("/model openai/gpt-5{fast=false,", None, "thinking=high", "/model openai/gpt-5{fast=false,thinking=high"; "empty_comma")]
@@ -3135,9 +3194,9 @@ mod tests {
         argument.variadic = true;
         registration.spec.arguments = CommandArguments::Positional(Arc::from([argument]));
         registration.argument_completions = vec![Some(Arc::new(ModelArgSource::new(
-            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![
-                "openai/gpt-5".into(),
-            ])))),
+            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![crate::model_id(
+                "openai/gpt-5",
+            )])))),
             crate::model_capabilities::test_support::seeded(
                 &[(
                     "openai/gpt-5",
@@ -3150,12 +3209,7 @@ mod tests {
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
         let mut palette = CommandPalette::new(registry, target);
         palette.sync_arguments(input, cursor.unwrap_or(input.len()), "insert");
-        let deadline = std::time::Instant::now() + MATCHER_SETTLE_TIMEOUT;
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
         let items = palette.argument_match_items();
         let item = items
             .iter()
@@ -3211,10 +3265,7 @@ mod tests {
         let mut palette = CommandPalette::new(registry, target);
         let input = "/choose choice640";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert_eq!(palette.argument_items.len(), 1);
         assert_eq!(palette.argument_items[0].item.label.as_ref(), "choice640");
@@ -3265,10 +3316,7 @@ mod tests {
         );
         let input = "/choose special";
         palette.sync_arguments(input, input.len(), "insert");
-        while palette.pending_arguments.is_some() {
-            let _ = palette.poll_arguments();
-            std::thread::yield_now();
-        }
+        settle_arguments(&mut palette);
 
         assert_eq!(palette.argument_items.len(), 1);
         assert_eq!(palette.argument_items[0].item.label.as_ref(), "special");

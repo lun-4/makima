@@ -488,26 +488,19 @@ mod tests {
         }
     }
 
-    #[test_case(0, 0 ; "header_maps_to_zero")]
-    #[test_case(1, 1 ; "first_snapshot_line_is_row_one")]
-    #[test_case(4, 4 ; "later_line_offsets_from_base")]
-    fn buf_row_maps_source_lines_through_snapshot_base(source_line: usize, expected: usize) {
-        let seg = seg_with_base(5, Some(1));
+    #[test_case(Some(1), 0, 0 ; "header_maps_to_zero")]
+    #[test_case(Some(1), 1, 1 ; "first_snapshot_line_is_row_one")]
+    #[test_case(Some(1), 4, 4 ; "later_line_offsets_from_base")]
+    #[test_case(Some(3), 2, 0 ; "pre_snapshot_line_maps_outside_the_buf")]
+    #[test_case(Some(3), 5, 3 ; "later_base_shifts_rows")]
+    #[test_case(None, 2, 0 ; "zero_without_snapshot")]
+    fn buf_row_maps_source_lines_through_snapshot_base(
+        base: Option<usize>,
+        source_line: usize,
+        expected: usize,
+    ) {
+        let seg = seg_with_base(6, base);
         assert_eq!(seg.buf_row(source_line), expected);
-    }
-
-    #[test]
-    fn buf_row_is_zero_without_snapshot() {
-        let seg = seg_with_base(3, None);
-        assert_eq!(seg.buf_row(2), 0);
-    }
-
-    #[test]
-    fn buf_row_tracks_base_when_lines_precede_snapshot() {
-        let seg = seg_with_base(6, Some(3));
-        assert_eq!(seg.buf_row(2), 0, "pre-snapshot lines map outside the buf");
-        assert_eq!(seg.buf_row(3), 1);
-        assert_eq!(seg.buf_row(5), 3);
     }
 
     #[test]

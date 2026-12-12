@@ -31,6 +31,7 @@ impl App {
                     IsolatedTurnEvent::TextDelta(text) | IsolatedTurnEvent::ThinkingDelta(text) => {
                         BtwEvent::TextDelta(text)
                     }
+                    IsolatedTurnEvent::Discard => BtwEvent::Discard,
                     IsolatedTurnEvent::Done | IsolatedTurnEvent::Cancelled => BtwEvent::Done,
                     IsolatedTurnEvent::Error(error) => BtwEvent::Error(error),
                 };

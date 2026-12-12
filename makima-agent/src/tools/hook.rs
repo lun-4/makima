@@ -5,12 +5,14 @@
 //! on the [`Tool`](super::Tool) trait, so a tool is hookable because dispatch
 //! reached it, not because whoever wrote it remembered to ask.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde_json::Value;
 
 use super::registry::BoxFuture;
-use super::{CallOrigin, ToolOutputMode};
+use super::{CallOrigin, ToolContext, ToolOutputMode};
+use crate::AgentId;
 use crate::cancel::CancelToken;
 use makima_config::Permission;
 
@@ -18,6 +20,8 @@ use makima_config::Permission;
 pub const OUTPUT_TEXT: &str = "text";
 pub const OUTPUT_TRAILER: &str = "trailer";
 pub const OUTPUT_IS_ERROR: &str = "is_error";
+/// What the model reads when a [`PreToolCallHook`] could not give an answer.
+pub const HOOK_FAILED_REJECTION: &str = "tool call rejected: the agent's pre-tool-call hook failed";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum HookStage {
@@ -82,6 +86,42 @@ pub enum Verdict {
     Replaced(Value),
     Denied(String),
 }
+
+/// Set by a [`PreToolVerdict::Abort`] and shared by every call of one turn,
+/// nested ones included. The first reason wins.
+pub type ToolAbort = Arc<OnceLock<String>>;
+
+pub struct PreToolCall<'a> {
+    pub agent_id: AgentId,
+    pub tool: &'a str,
+    pub tool_id: &'a str,
+    pub input: &'a Value,
+    pub origin: CallOrigin,
+    pub ctx: &'a ToolContext,
+    pub deadline: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PreToolVerdict {
+    Run,
+    Replace(Value),
+    Reject(String),
+    /// Rejects the call and every call of the turn that has not started yet,
+    /// then fails the turn.
+    Abort(String),
+}
+
+/// One gate per agent that runs before the global input slot and the
+/// permission check. Unlike [`ToolHook`] it fails closed: an implementation
+/// that cannot answer must reject with [`HOOK_FAILED_REJECTION`].
+pub trait PreToolCallHook: Send + Sync + 'static {
+    /// Synchronous so agents without a hook never leave the calling thread.
+    fn hooks(&self, agent: AgentId) -> bool;
+
+    fn run<'a>(&'a self, call: PreToolCall<'a>) -> BoxFuture<'a, PreToolVerdict>;
+}
+
+pub type InstalledPreToolCallHook = Arc<Box<dyn PreToolCallHook>>;
 
 pub trait ToolHook: Send + Sync + 'static {
     /// Synchronous and allocation free, because dispatch asks it for every

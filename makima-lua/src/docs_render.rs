@@ -5,8 +5,8 @@
 
 use mlua::{Lua, Table};
 
+use crate::bundle::Bundle;
 use crate::docs::{DocKind, FnDoc, ModuleDoc, api_docs};
-use crate::loader::lib_dir;
 use crate::plugin_permissions::Permission;
 
 const SKILL_MODULE: &str = "plugin_dev";
@@ -16,7 +16,10 @@ const NAME: &str = "makima-plugin-dev";
 const DESCRIPTION: &str = "Write or modify makima plugins or init.lua config in Lua: custom tools, slash commands, keymaps, UI. Authoring guide, real example, indexed makima Lua API reference. Load before any makima plugin work.";
 const REFERENCE_PLACEHOLDER: &str = "__MAKIMA_REFERENCE_PATH__";
 
-const EXAMPLE: &str = include_str!("../../plugins/glob/init.lua");
+const EXAMPLE_PLUGIN: &str = "glob";
+const EXAMPLE_FILE: &str = "init.lua";
+const HELPERS_PLUGIN: &str = "lib";
+const HELPERS_DIR: &str = "lib/makima";
 
 const PERMISSIONS_ANCHOR: &str = "plugin-permissions";
 const REFERENCE_URL: &str = "/docs/lua-api/";
@@ -298,17 +301,20 @@ const FULL_SOURCE_MAX_BYTES: usize = 1024;
 /// One guide for both readers, so the skill and the website cannot drift.
 /// The caller fills the two slots that differ: permission rules spelled out
 /// for the skill and linked for the site, and the agent-only notes.
-fn guide(permissions: &str, agent_notes: &str) -> String {
+fn guide(bundle: Bundle, permissions: &str, agent_notes: &str) -> String {
     let body = GUIDE
         .replace("{PERMISSIONS}", permissions)
         .replace("{AGENT_NOTES}", agent_notes);
-    format!("{body}{EXAMPLE}```\n")
+    let example = bundle
+        .file(EXAMPLE_PLUGIN, EXAMPLE_FILE)
+        .unwrap_or_default();
+    format!("{body}{example}```\n")
 }
 
 /// The skill carries the guide, example, and a line-numbered index into
 /// {reference}; the skill plugin writes the full reference to disk so the
 /// model reads only the sections it needs.
-fn skill_content(reference: &str) -> String {
+fn skill_content(bundle: Bundle, reference: &str) -> String {
     format!(
         "{guide}\n# Full API reference\n\n\
          The complete Lua API reference - every function with parameters, return\n\
@@ -321,7 +327,7 @@ fn skill_content(reference: &str) -> String {
          Signatures use Neovim notation: `{{path}}` is required, `{{opts?}}` is\n\
          optional, `{{...}}` is variadic.\n{}",
         reference_index(reference),
-        guide = guide(permissions_section(false).trim_end(), AGENT_NOTES),
+        guide = guide(bundle, permissions_section(false).trim_end(), AGENT_NOTES),
     )
 }
 
@@ -329,7 +335,11 @@ fn skill_content(reference: &str) -> String {
 /// `makima-plugin-dev` skill from here instead of generated files on disk.
 /// Rendering repeats per runtime, but Lua's `loaded` table caches the result
 /// and the cost is a one-shot string build at plugin load.
-pub(crate) fn virtual_module(lua: &Lua, modname: &str) -> Option<mlua::Result<Table>> {
+pub(crate) fn virtual_module(
+    lua: &Lua,
+    modname: &str,
+    bundle: Bundle,
+) -> Option<mlua::Result<Table>> {
     if modname != SKILL_MODULE && modname != REFERENCE_MODULE {
         return None;
     }
@@ -339,9 +349,9 @@ pub(crate) fn virtual_module(lua: &Lua, modname: &str) -> Option<mlua::Result<Ta
             table.set("name", NAME)?;
             table.set("description", DESCRIPTION)?;
             table.set("reference_placeholder", REFERENCE_PLACEHOLDER)?;
-            table.set("content", skill_content(&reference()))?;
+            table.set("content", skill_content(bundle, &reference(bundle)))?;
         } else {
-            table.set("content", reference())?;
+            table.set("content", reference(bundle))?;
         }
         Ok(table)
     };
@@ -350,13 +360,13 @@ pub(crate) fn virtual_module(lua: &Lua, modname: &str) -> Option<mlua::Result<Ta
 
 /// The body of the website's "Lua API" page: full render with anchors and
 /// an overview table, plus the shared helper modules.
-pub fn site_page() -> String {
-    format!("{}\n{}", render(false), helpers_section())
+pub fn site_page(bundle: Bundle) -> String {
+    format!("{}\n{}", render(false), helpers_section(bundle))
 }
 
 /// The body of the website's "Plugins" page: the guide the skill hands the
 /// model, with the permission rules linked instead of copied.
-pub fn guide_page() -> String {
+pub fn guide_page(bundle: Bundle) -> String {
     let permissions = format!(
         "## Permissions and plugin.toml\n\n\
          Sensitive APIs are gated per plugin file, and a plugin without a\n\
@@ -369,14 +379,14 @@ pub fn guide_page() -> String {
          The agent gets the same document on disk through the builtin\n\
          `makima-plugin-dev` skill, so asking it to write a plugin for you works\n\
          without pasting any of this.\n",
-        guide(&permissions, ""),
+        guide(bundle, &permissions, ""),
     )
 }
 
 /// The full API reference plus the shared helper modules: the exact document
 /// the skill plugin writes to disk.
-fn reference() -> String {
-    format!("{}\n---\n\n{}", render(true), helpers_section())
+fn reference(bundle: Bundle) -> String {
+    format!("{}\n---\n\n{}", render(true), helpers_section(bundle))
 }
 
 /// Index of {reference}: every `##`/`###` heading with its 1-based line
@@ -466,12 +476,12 @@ fn skeleton(src: &str) -> String {
     out
 }
 
-fn helpers() -> Vec<(String, &'static str)> {
-    let makima = lib_dir()
-        .get_dir("makima")
-        .expect("plugins/lib/makima embedded");
-    let mut helpers: Vec<(String, &'static str)> = makima
-        .files()
+fn helpers(bundle: Bundle) -> Vec<(String, &'static str)> {
+    let mut helpers: Vec<(String, &'static str)> = bundle
+        .plugin(HELPERS_PLUGIN)
+        .and_then(|lib| lib.get_dir(HELPERS_DIR))
+        .into_iter()
+        .flat_map(|makima| makima.files())
         .filter_map(|file| {
             let path = file.path();
             let stem = path.file_stem()?.to_str()?;
@@ -483,9 +493,9 @@ fn helpers() -> Vec<(String, &'static str)> {
     helpers
 }
 
-fn helpers_section() -> String {
+fn helpers_section(bundle: Bundle) -> String {
     let mut out = String::from(HELPERS_INTRO);
-    for (name, src) in helpers() {
+    for (name, src) in helpers(bundle) {
         let body = if src.len() <= FULL_SOURCE_MAX_BYTES {
             src.to_owned()
         } else {
@@ -730,6 +740,8 @@ fn render(compact: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::bundle::BUNDLE;
+
     use super::{
         AGENT_NOTES, PERMISSIONS_ANCHOR, REFERENCE_URL, guide_page, reference, reference_index,
         site_page, skeleton, skill_content,
@@ -764,14 +776,14 @@ mod tests {
     /// may leak out of [`AGENT_NOTES`] into the shared guide.
     #[test]
     fn only_the_skill_speaks_to_the_agent() {
-        let skill = skill_content("");
+        let skill = skill_content(BUNDLE, "");
         assert!(skill.contains(AGENT_NOTES.trim_end()));
         assert!(
             skill.contains(AGENT_VOICE),
             "the notes must say \"{AGENT_VOICE}\", or the check below proves nothing"
         );
         assert!(
-            !guide_page().contains(AGENT_VOICE),
+            !guide_page(BUNDLE).contains(AGENT_VOICE),
             "website guide should never say \"{AGENT_VOICE}\""
         );
     }
@@ -779,17 +791,20 @@ mod tests {
     #[test]
     fn guide_permission_link_has_an_anchor_in_the_reference() {
         let link = format!("{REFERENCE_URL}#{PERMISSIONS_ANCHOR}");
-        assert!(guide_page().contains(&link), "guide should link {link}");
         assert!(
-            site_page().contains(&format!("{{#{PERMISSIONS_ANCHOR}}}")),
+            guide_page(BUNDLE).contains(&link),
+            "guide should link {link}"
+        );
+        assert!(
+            site_page(BUNDLE).contains(&format!("{{#{PERMISSIONS_ANCHOR}}}")),
             "lua api page should carry the {PERMISSIONS_ANCHOR} anchor for {link}"
         );
     }
 
     #[test]
     fn plugin_dev_index_points_at_reference_headings() {
-        let reference = reference();
-        let content = skill_content(&reference);
+        let reference = reference(BUNDLE);
+        let content = skill_content(BUNDLE, &reference);
         assert!(content.contains(super::REFERENCE_PLACEHOLDER));
         let lines: Vec<&str> = reference.lines().collect();
         let mut checked = 0;

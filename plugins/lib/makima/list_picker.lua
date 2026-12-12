@@ -8,6 +8,7 @@ local NO_MATCHES_LABEL = "  (no matches)"
 local TITLE_MIN_WIDTH = 4
 local COLUMN_SEPARATOR_WIDTH = 1
 local AGE_ELLIPSIS_MIN_WIDTH = 6
+local ELLIPSIS = "…"
 local NANOS_PER_MS = 1000000
 local NANOS_PER_SEC = 1000000000
 local TICK_MS = 1000
@@ -148,7 +149,7 @@ local function elide_left(text, max_width)
   local ellipsis = ""
   if max_width >= AGE_ELLIPSIS_MIN_WIDTH then
     keep = max_width - 1
-    ellipsis = "…"
+    ellipsis = ELLIPSIS
   end
   return ellipsis .. table.concat(chars, "", math.max(#chars - keep + 1, 1))
 end
@@ -160,18 +161,7 @@ local function truncate_label(label, max_width)
   if dispw(label) <= max_width then
     return label
   end
-  local chars = {}
-  local width = 0
-  for _, cp in utf8.codes(label) do
-    local ch = utf8.char(cp)
-    local cw = dispw(ch)
-    if width + cw > max_width - 1 then
-      break
-    end
-    width = width + cw
-    chars[#chars + 1] = ch
-  end
-  return table.concat(chars) .. "…"
+  return makima.ui.truncate_text(label, max_width - 1).head .. ELLIPSIS
 end
 
 local function render_lines(items, selected, width, query, reference)

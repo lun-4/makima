@@ -4,8 +4,6 @@
 
 local ToolView = require("makima.tool_view")
 
-local DEFAULT_MAX_LINES = 10
-
 local M = {}
 
 function M.list(path, ctx)
@@ -44,14 +42,10 @@ function M.list(path, ctx)
 end
 
 function M.view(text, ctx)
-  local tol = ctx:tool_output_lines()
   local buf = makima.ui.buf()
-  local view = ToolView.new(buf, { max_lines = (tol and tol.read) or DEFAULT_MAX_LINES, keep = "head" })
+  local view = ToolView.new(buf, ToolView.tool_opts(ctx, "read"))
   view:append_text(text)
   view:finish()
-  buf:on("click", function()
-    view:toggle()
-  end)
   return buf
 end
 

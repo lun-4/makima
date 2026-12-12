@@ -1,5 +1,6 @@
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Value};
+use mlua::{Lua, LuaSerdeExt, Result as LuaResult, String as LuaString, Value};
+use serde_saphyr::NonFiniteFloatPolicy;
 
 use super::util::pair::{Pair, pair, try_pair};
 
@@ -12,9 +13,8 @@ use super::util::pair::{Pair, pair, try_pair};
 /// local s, err = makima.yaml.encode({ name = "makima", tags = { "ai", "agent" } })
 /// print(s)
 #[lua_fn]
-fn encode(lua: &Lua, value: Value) -> LuaResult<Pair<String>> {
-    let serde_val: serde_yaml::Value = try_pair!(lua.from_value(value));
-    Ok(pair(serde_yaml::to_string(&serde_val)))
+fn encode(_lua: &Lua, value: Value) -> LuaResult<Pair<String>> {
+    Ok(pair(serde_saphyr::to_string(&value)))
 }
 
 /// Parse a YAML string into a Lua value. Mappings become tables and
@@ -26,8 +26,16 @@ fn encode(lua: &Lua, value: Value) -> LuaResult<Pair<String>> {
 /// local t, err = makima.yaml.decode("name: makima\nversion: 1")
 /// print(t.name) -- makima
 #[lua_fn]
-fn decode(lua: &Lua, str: String) -> LuaResult<Pair<Value>> {
-    let value = try_pair!(serde_yaml::from_str::<serde_yaml::Value>(&str));
+fn decode(lua: &Lua, str: LuaString) -> LuaResult<Pair<Value>> {
+    // The YAML 1.2 core schema: `yes` stays a string and `.inf` is a float.
+    let options = serde_saphyr::options! {
+        strict_booleans: true,
+        non_finite_float_policy: NonFiniteFloatPolicy::PassThrough,
+    };
+    let value: serde_value::Value = try_pair!(serde_saphyr::from_slice_with_options(
+        &str.as_bytes(),
+        options
+    ));
     Ok((Some(lua.to_value(&value)?), None))
 }
 
@@ -46,7 +54,8 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use mlua::Lua;
+    use mlua::{Lua, Value};
+    use test_case::test_case;
 
     fn lua_with_yaml() -> Lua {
         let lua = Lua::new();
@@ -55,59 +64,27 @@ mod tests {
         lua
     }
 
-    #[test]
-    fn decode_string() {
-        let lua = lua_with_yaml();
-        let result: i64 = lua
-            .load(r#"local t, err = yaml.decode('x: 42'); return t.x"#)
+    #[test_case("yaml.decode('x: 42').x", "42" ; "decode_mapping")]
+    #[test_case("type(yaml.decode('x: yes').x)", "string" ; "yaml_1_1_boolean_stays_string")]
+    #[test_case("type(yaml.decode('x: true').x)", "boolean" ; "yaml_1_2_boolean")]
+    #[test_case("type(yaml.decode('x: .inf').x)", "number" ; "infinity_is_a_float")]
+    #[test_case("yaml.decode('200: ok')[200]", "ok" ; "decode_keeps_integer_keys")]
+    fn evaluates_to(expr: &str, expected: &str) {
+        let result: String = lua_with_yaml()
+            .load(format!("return tostring({expr})"))
             .eval()
             .unwrap();
-        assert_eq!(result, 42);
+        assert_eq!(result, expected);
     }
 
-    #[test]
-    fn decode_error_returns_nil_and_message() {
-        let lua = lua_with_yaml();
-        let (is_nil, has_err): (bool, bool) = lua
-            .load(r#"local t, err = yaml.decode(":\n  - :\n  bad"); return t == nil, err ~= nil"#)
+    #[test_case(r#"yaml.decode(":\n  - :\n  bad")"# ; "decode_invalid")]
+    #[test_case("yaml.encode((function() local bad = {}; bad.self_ref = bad; return bad end)())" ; "encode_cycle")]
+    fn failure_returns_nil_and_message(call: &str) {
+        let (value, err): (Value, Option<String>) = lua_with_yaml()
+            .load(format!("return {call}"))
             .eval()
             .unwrap();
-        assert!(is_nil);
-        assert!(has_err);
-    }
-
-    #[test]
-    fn roundtrip() {
-        let lua = lua_with_yaml();
-        let result: String = lua
-            .load(
-                r#"
-                local t = {name = "test", count = 3}
-                local s = yaml.encode(t)
-                local t2 = yaml.decode(s)
-                return t2.name .. ":" .. tostring(t2.count)
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert_eq!(result, "test:3");
-    }
-
-    #[test]
-    fn encode_error_returns_nil_and_message() {
-        let lua = lua_with_yaml();
-        let (is_nil, has_err): (bool, bool) = lua
-            .load(
-                r#"
-                local bad = {}
-                bad.self_ref = bad
-                local s, err = yaml.encode(bad)
-                return s == nil, err ~= nil
-                "#,
-            )
-            .eval()
-            .unwrap();
-        assert!(is_nil);
-        assert!(has_err);
+        assert!(value.is_nil());
+        assert!(err.is_some());
     }
 }

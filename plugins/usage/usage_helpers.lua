@@ -250,7 +250,8 @@ function M.lines(state, session, now)
     lines[#lines + 1] = {}
     append(lines, PREFIX .. "Per model", "keybind_section")
     for _, model in ipairs(session.models) do
-      append(lines, usage_row(model.model or EMPTY, model))
+      local label = model.provider and makima.model.format(model) or EMPTY
+      append(lines, usage_row(label, model))
     end
   end
   return lines

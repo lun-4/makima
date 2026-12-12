@@ -4,7 +4,7 @@ use makima_lua::{SplashFrame, SplashStyle};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use makima_lua::SplashRow;
 
@@ -53,7 +53,7 @@ impl ColorTransition {
         Self {
             from: rgb,
             to: rgb,
-            start: Instant::now() - std::time::Duration::from_secs_f32(COLOR_TRANSITION_SECS),
+            start: Instant::now() - Duration::from_secs_f32(COLOR_TRANSITION_SECS),
         }
     }
 
@@ -125,7 +125,13 @@ impl Splash {
     /// Push the entry-fade clock forward (test helper for "settled" states).
     #[cfg(test)]
     pub fn advance_past_fade(&mut self) {
-        self.start -= std::time::Duration::from_secs_f32(FADE_DURATION);
+        self.advance(Duration::from_secs_f32(FADE_DURATION));
+    }
+
+    /// Moves the splash clock forward by `by` (test helper for timelines).
+    #[cfg(test)]
+    pub fn advance(&mut self, by: Duration) {
+        self.start -= by;
     }
 
     /// `(elapsed_secs, fade)` handed to the Lua renderer each pull.
@@ -255,11 +261,14 @@ fn ease_out_cubic(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BUNDLE;
     use makima_lua::SplashRow;
+    use ratatui::buffer::Cell;
     use std::time::Duration;
     use test_case::test_case;
 
     const EXPLICIT_FG: (u8, u8, u8) = (10, 20, 30);
+    const SENTINEL: &str = "x";
 
     fn transition_at(from: (u8, u8, u8), to: (u8, u8, u8), offset: Duration) -> (u8, u8, u8) {
         let mut ct = ColorTransition::new(Color::Rgb(from.0, from.1, from.2));
@@ -326,13 +335,19 @@ mod tests {
         splash.cadence()
     }
 
-    fn blit_frame(frame: SplashFrame) -> String {
-        use crate::components::buffer_text;
+    /// Row 0 after blitting one segment over a buffer prefilled with
+    /// `SENTINEL`, so unpainted cells stay visible.
+    fn blit_first_row(glyphs: &str, style: SplashStyle) -> String {
         let area = Rect::new(0, 0, 80, 20);
-        let mut buf = Buffer::empty(area);
-        let splash = Splash::new(true);
-        splash.blit(area, &mut buf, &frame, Color::Blue);
-        buffer_text(&buf)
+        let mut buf = Buffer::filled(area, Cell::new(SENTINEL));
+        let rows = frame(vec![SplashRow {
+            glyphs: glyphs.into(),
+            style,
+        }]);
+        Splash::new(true).blit(area, &mut buf, &rows, Color::Blue);
+        (0..glyphs.chars().count() as u16)
+            .map(|x| buf[(x, 0)].symbol())
+            .collect()
     }
 
     fn frame(rows: Vec<SplashRow>) -> SplashFrame {
@@ -343,27 +358,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blit_skips_field_spaces_but_paints_text_segments() {
-        // one background row: field glyphs with spaces in between
-        let rows = frame(vec![SplashRow {
-            glyphs: ". : + *".into(),
-            style: SplashStyle::Field,
-        }]);
-        let text = blit_frame(rows);
-        assert!(!text.contains('\u{0}'), "no null bytes");
-        // '.', ':', '+', '*' land, the spaces between them do not
-        assert!(text.contains('.'), "field glyphs painted");
-        // A second, text row paints every char incl. a styled space.
-        let rows = frame(vec![SplashRow {
-            glyphs: "ab cd".into(),
-            style: SplashStyle::Rgba {
-                fg: Some(EXPLICIT_FG),
-                bold: false,
-            },
-        }]);
-        let text = blit_frame(rows);
-        assert!(text.contains('a') && text.contains(' ') && text.contains('d'));
+    #[test_case(". : + *", SplashStyle::Field, ".x:x+x*" ; "field_skips_spaces")]
+    #[test_case("ab cd", SplashStyle::Rgba { fg: Some(EXPLICIT_FG), bold: false }, "ab cd" ; "text_paints_spaces")]
+    fn blit_skips_field_spaces_but_paints_text_segments(
+        glyphs: &str,
+        style: SplashStyle,
+        expected: &str,
+    ) {
+        assert_eq!(blit_first_row(glyphs, style), expected);
     }
 
     /// A segment without `fg` degrades to the host theme's foreground on the
@@ -439,6 +441,9 @@ mod tests {
         m
     }
 
+    /// A hang detector, not a budget: the first frame waits on a cold Lua JIT.
+    const HOST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn is_text(glyph: char) -> bool {
         !" .:+*".contains(glyph)
     }
@@ -450,31 +455,25 @@ mod tests {
     /// screen with `" .:+*"` glyphs via the blit LUT).
     #[test]
     fn test_splash_lua_matches_rust_golden() {
-        use crate::update;
         use makima_lua::test_support::spawn_host_for_tests;
+        use makima_storage::version::CURRENT;
         use std::collections::HashMap;
 
         let golden = cells_map(include_str!("splash_golden.txt"));
         assert!(!golden.is_empty(), "golden fixture missing");
-        let (handle, _guard) = spawn_host_for_tests(&["splashes_default"]);
-        handle.set_version(update::CURRENT, None);
+        let (handle, _guard) = spawn_host_for_tests(BUNDLE, &["splashes_default"]);
+        handle.set_version(CURRENT, None);
 
-        // Back off between pulls so the host's render queue (which every
-        // timed-out pull refills during JIT warmup) can drain under load.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let frame = loop {
-            if let Some(f) = handle.splash_frame(80, 20, 10.0, 1.0) {
-                let all: String = f.rows.iter().map(|r| r.glyphs.as_str()).collect();
-                if all.contains(update::CURRENT) {
-                    break f;
-                }
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "splash never rendered the version"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        };
+        // The version rides the priority lane ahead of this request, so the
+        // one reply already carries it.
+        let frame = handle
+            .request_splash_frame(80, 20, 10.0, 1.0)
+            .expect("splash host is running")
+            .recv_timeout(HOST_REPLY_TIMEOUT)
+            .expect("splash host replied")
+            .expect("splash rendered a frame");
+        let all: String = frame.rows.iter().map(|r| r.glyphs.as_str()).collect();
+        assert!(all.contains(CURRENT), "splash never rendered the version");
         let area = Rect::new(0, 0, 80, 20);
         let mut buf = Buffer::empty(area);
         let splash = Splash::new(true);

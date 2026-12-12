@@ -103,23 +103,14 @@ mod tests {
     #[test_case(0.0, 20, 0  ; "ratio_zero")]
     #[test_case(0.5, 20, 10 ; "ratio_half")]
     #[test_case(1.0, 20, 20 ; "ratio_full")]
+    #[test_case(1.5, 20, 20 ; "ratio_over_one_clamped")]
+    #[test_case(-0.5, 20, 0 ; "ratio_negative_clamped")]
     fn render_filled_cell_count(ratio: f64, width: u16, expected_filled: usize) {
         let terminal = render_gauge(ratio, width);
         assert_eq!(
             filled_count(&terminal),
             expected_filled,
             "expected {expected_filled} filled cells for ratio {ratio}"
-        );
-    }
-
-    #[test_case(1.5 ; "ratio_over_one_clamped")]
-    #[test_case(-0.5 ; "ratio_negative_clamped")]
-    fn render_clamps_ratio(ratio: f64) {
-        let terminal = render_gauge(ratio, 20);
-        let filled = filled_count(&terminal);
-        assert!(
-            (0..=20).contains(&filled),
-            "clamped ratio should produce 0..=20 filled cells, got {filled}"
         );
     }
 

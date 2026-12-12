@@ -1,4 +1,5 @@
 local fr = require("makima.fuzzy_replace")
+local text_lines = require("makima.lines")
 local th = require("makima.test_helpers")
 
 local case = th.case
@@ -9,23 +10,47 @@ local R = "REPLACED"
 local NO_MATCH = fr.NO_MATCH
 local MULTIPLE_MATCHES = fr.MULTIPLE_MATCHES
 local EMPTY_OLD_STRING = fr.EMPTY_OLD_STRING
+local OUT_OF_RANGE = "out of range"
 
 -- fuzzy_replace unit tests
 
-case("exact_match", function()
-  local result = fr.replace("fn foo() {}\nfn bar() {}", "fn foo() {}", R, false)
-  has(result, R)
-end)
+local MATCH_STRATEGY_CASES = {
+  { name = "exact_match", content = "fn foo() {}\nfn bar() {}", old = "fn foo() {}", want = R .. "\nfn bar() {}" },
+  { name = "trimmed_boundary", content = "fn foo() {}", old = "\nfn foo() {}\n", want = R },
+  {
+    name = "different_indentation",
+    content = "    fn f() {\n        bar();\n    }",
+    old = "fn f() {\n    bar();\n}",
+    want = "    " .. R,
+  },
+  { name = "whitespace_collapsed", content = "let   x  =   1;", old = "let x = 1;", want = R },
+  {
+    name = "whitespace_substring",
+    content = "    let   x  =   compute(a,  b);",
+    old = "compute(a, b)",
+    want = "    let   x  =   " .. R .. ";",
+  },
+  { name = "escaped_newline", content = 'let s = "hello\nworld";', old = 'let s = "hello\\nworld";', want = R },
+  { name = "escaped_tab", content = "col1\tcol2\tcol3", old = "col1\\tcol2\\tcol3", want = R },
+  {
+    name = "block_anchor_fuzzy_middle",
+    content = "fn test() {\n    let x = 1;\n    let y = 2;\n}",
+    old = "fn test() {\n    let x = 99;\n    let y = 2;\n}",
+    want = R,
+  },
+  {
+    name = "context_aware_partial_middle",
+    content = "fn h() {\n    validate();\n    process();\n    save();\n    respond();\n}",
+    old = "fn h() {\n    validate();\n    WRONG();\n    save();\n    respond();\n}",
+    want = R,
+  },
+}
 
-case("trimmed_boundary", function()
-  local result = fr.replace("fn foo() {}", "\nfn foo() {}\n", R, false)
-  has(result, R)
-end)
-
-case("different_indentation", function()
-  local result = fr.replace("    fn f() {\n        bar();\n    }", "fn f() {\n    bar();\n}", R, false)
-  has(result, R)
-end)
+for _, c in ipairs(MATCH_STRATEGY_CASES) do
+  case(c.name, function()
+    eq(fr.replace(c.content, c.old, R, false), c.want)
+  end)
+end
 
 case("fuzzy_match_reindents_new_string", function()
   local content = "class Foo\n  def bar\n    baz(\n      a,\n    )\n  end\nend\n"
@@ -126,46 +151,6 @@ case("exact_match_keeps_new_string_indentation", function()
   local content = "  a\n  b\n"
   local result = fr.replace(content, "  a\n  b", "  a\n      b", false)
   eq(result, "  a\n      b\n")
-end)
-
-case("whitespace_collapsed", function()
-  local result = fr.replace("let   x  =   1;", "let x = 1;", R, false)
-  has(result, R)
-end)
-
-case("whitespace_substring", function()
-  local result = fr.replace("    let   x  =   compute(a,  b);", "compute(a, b)", R, false)
-  has(result, R)
-end)
-
-case("escaped_newline", function()
-  local result = fr.replace('let s = "hello\nworld";', 'let s = "hello\\nworld";', R, false)
-  has(result, R)
-end)
-
-case("escaped_tab", function()
-  local result = fr.replace("col1\tcol2\tcol3", "col1\\tcol2\\tcol3", R, false)
-  has(result, R)
-end)
-
-case("block_anchor_fuzzy_middle", function()
-  local result = fr.replace(
-    "fn test() {\n    let x = 1;\n    let y = 2;\n}",
-    "fn test() {\n    let x = 99;\n    let y = 2;\n}",
-    R,
-    false
-  )
-  has(result, R)
-end)
-
-case("context_aware_partial_middle", function()
-  local result = fr.replace(
-    "fn h() {\n    validate();\n    process();\n    save();\n    respond();\n}",
-    "fn h() {\n    validate();\n    WRONG();\n    save();\n    respond();\n}",
-    R,
-    false
-  )
-  has(result, R)
 end)
 
 case("no_match", function()
@@ -343,11 +328,11 @@ case("replace_lines_range_replace_and_delete", function()
   eq(r3, "aaa\nddd\neee\n")
 
   local _, e1 = replace_lines(content, 0, 1, "x")
-  has(e1, "out of range")
+  has(e1, OUT_OF_RANGE)
   local _, e2 = replace_lines(content, 2, 6, "x")
-  has(e2, "out of range")
+  has(e2, OUT_OF_RANGE)
   local _, e3 = replace_lines(content, 3, 2, "x")
-  has(e3, "out of range")
+  has(e3, OUT_OF_RANGE)
 end)
 
 case("replace_lines_insert_mode", function()
@@ -363,9 +348,9 @@ case("replace_lines_insert_mode", function()
   eq(r3, "aaa\nbbb\nccc\nEND\n")
 
   local _, e1 = replace_lines(content, 0, nil, "x")
-  has(e1, "out of range")
+  has(e1, OUT_OF_RANGE)
   local _, e2 = replace_lines(content, 5, nil, "x")
-  has(e2, "out of range")
+  has(e2, OUT_OF_RANGE)
 
   local r4 = replace_lines(content, 2, nil, "")
   eq(r4, "aaa\n\nbbb\nccc\n")
@@ -384,9 +369,9 @@ case("insert_after_mode", function()
   eq(r3, "aaa\nbbb\nccc\nEND\n")
 
   local _, e1 = insert_after(content, -1, "x")
-  has(e1, "out of range")
+  has(e1, OUT_OF_RANGE)
   local _, e2 = insert_after(content, 4, "x")
-  has(e2, "out of range")
+  has(e2, OUT_OF_RANGE)
 end)
 
 case("edit_lines_keeps_crlf_line_endings", function()
@@ -414,6 +399,20 @@ case("line_endings_follow_the_majority_when_mixed", function()
   eq(edit_lines("a\r\nb\r\nc\r\nd\n", 1, 1, "X"), "X\r\nb\r\nc\r\nd\r\n")
   eq(edit_lines("a\r\nb\nc\nd\n", 1, 1, "X"), "X\nb\nc\nd\n")
   eq(edit_lines("a\r\nb\n", 1, 1, "X"), "X\nb\n")
+end)
+
+-- `read` numbers a file with `lines.of(content, { strip_cr = true })`; line N
+-- there must be the line `edit_lines` replaces as line N, CRLF or not.
+case("edit_lines_numbers_lines_as_read_shows_them", function()
+  for _, content in ipairs({ "a\r\nb\r\nc\r\n", "a\nb\nc", "a\r\n\r\nc\r\n", "a\nb\r\nc\n" }) do
+    local shown = text_lines.of(content, { strip_cr = true })
+    for n = 1, #shown do
+      local expected = table.clone(shown)
+      table.remove(expected, n)
+      local kept = text_lines.of(edit_lines(content, n, n, ""), { strip_cr = true })
+      eq(table.concat(kept, "|"), table.concat(expected, "|"), ("line %d of %q"):format(n, content))
+    end
+  end
 end)
 
 -- Long-line protection: a line over the cap may have been shown cut, so

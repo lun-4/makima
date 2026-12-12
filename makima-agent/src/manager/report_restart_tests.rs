@@ -1,22 +1,24 @@
 use super::{
     AgentLimits, AgentManagerHandle, AgentResidency, ManagerError, ReactivationError, ResidentAgent,
 };
+use crate::CompactionOutcome;
+use crate::test_util::HANG_GUARD;
 use crate::{
-    ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, ControlWork,
-    DoneReason, History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId,
-    TurnOutcome, WorkKind,
+    ActorBackend, AgentActorHandle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
+    History, ModeDef, ModeId, RunSettings, ToolOutput, TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActorHistory, ChildDelivery, EffectiveAgentConfig, MAX_DELIVERY_PREVIEW_BYTES,
         MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, TurnProvenance, TurnResult,
     },
     journal::{JournalChange, JournalCommit, SessionJournal},
-    session_recovery::{
+    session::recovery::{
         CONTINUATION_DISABLED, RecoveredSession, RecoveryCandidate, tests::for_each_durable_prefix,
     },
-    session_writer::{SessionWriter, forget},
+    session::writer::{SessionWriter, forget},
     test_util::MockBackend,
 };
 use futures_lite::future::or;
+use makima_domain::ModelId;
 use makima_providers::{Message, Model, ObservationSource, TokenUsage, provider::unconfigured};
 use makima_storage::{
     checkpoint::CheckpointPublication,
@@ -28,7 +30,6 @@ use makima_storage::{
     test_util::test_record,
 };
 use std::{
-    collections::BTreeMap,
     future::Future,
     path::Path,
     pin::Pin,
@@ -36,7 +37,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -50,7 +50,6 @@ const UNPUBLISHED: &str = "unpublished-after-checkpoint";
 const PLUGIN_VERSION: u32 = 1;
 const PRESENTATION_ID: u64 = 71;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
-const TIMEOUT: Duration = Duration::from_secs(30);
 const FAILURE_REPORT_TIMEOUT: &str = "restored child failure report did not settle";
 const FAILURE_REPORT_MISSING: &str = "restored child failure report did not execute";
 const QUEUED_RECORD_MISSING: &str = "recovery report record is missing from the log";
@@ -62,7 +61,6 @@ type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 enum Progress {
     Turn(TurnId),
     Compacted,
-    Controlled,
     Dropped,
 }
 struct ReportBackend {
@@ -130,17 +128,6 @@ impl ActorBackend for ReportBackend {
             ))
         })
     }
-    fn run_control<'a>(
-        &'a mut self,
-        _: ActorHistory<'a>,
-        _: TurnContext,
-        _: &'a ControlWork,
-    ) -> Pin<Box<dyn Future<Output = BackendResult> + Send + 'a>> {
-        Box::pin(async move {
-            self.progress.send(Progress::Controlled).unwrap();
-            BackendResult::ControlDone
-        })
-    }
     fn run_compact<'a>(
         &'a mut self,
         mut history: ActorHistory<'a>,
@@ -153,14 +140,14 @@ impl ActorBackend for ReportBackend {
                 .await
                 .unwrap();
             self.progress.send(Progress::Compacted).unwrap();
-            BackendResult::CompactDone
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
         })
     }
 }
 fn seed() -> (StoredSession, Arc<SessionJournal>, Arc<ChildDelivery>) {
     let root = AgentId::generate();
     let child = AgentId::generate();
-    let mut session = StoredSession::new(MODEL, ".");
+    let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
     session.bind_root_id(root).unwrap();
     let journal = Arc::new(SessionJournal::default());
     let records: Vec<_> = [(root, None), (child, Some(root))]
@@ -177,12 +164,13 @@ fn seed() -> (StoredSession, Arc<SessionJournal>, Arc<ChildDelivery>) {
         .collect();
     let config = StoredAgentConfig {
         cwd: ".".into(),
-        model: MODEL.into(),
+        model: ModelId::parse(MODEL).unwrap(),
         thinking: None,
         fast: true,
         workflow: false,
+        compaction: None,
         mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
-        options: BTreeMap::new(),
+        options: Default::default(),
     };
     let history = History::new(vec![Message::user(INITIAL.into())]);
     let delivery = Arc::new(ChildDelivery {
@@ -276,7 +264,7 @@ fn resident_agent(
         config: EffectiveAgentConfig::new(
             RunSettings {
                 provider: unconfigured(),
-                model: Model::from_spec(MODEL).unwrap(),
+                model: Model::from_id(ModelId::parse(MODEL).unwrap()),
                 fast: true,
                 workflow: false,
                 thinking: Default::default(),
@@ -333,7 +321,7 @@ fn report_count(session: &StoredSession, child: AgentId, turn: TurnId) -> usize 
 #[test_case(true, true; "resident_withdrawn")]
 fn report_restart_preserves_published_prefix_and_terminal_dedup(resident: bool, withdraw: bool) {
     smol::block_on(or(scenario(resident, withdraw), async {
-        smol::Timer::after(TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("disk-backed report restart did not settle");
     }));
 }
@@ -446,11 +434,9 @@ async fn scenario(resident: bool, withdraw: bool) {
         let (actor, start) = activate(&manager, parent, &executions, &progress, None).await;
         manager.deliver(parent, Arc::clone(&delivery)).unwrap();
         assert!(actor.inner.state.lock().unwrap().deliveries.is_empty());
+        let drained = actor.next_drain();
         start.send(()).unwrap();
-        actor
-            .push_control(SUMMARY.into(), SUMMARY.into(), None)
-            .unwrap();
-        assert_eq!(events.recv_async().await.unwrap(), Progress::Controlled);
+        drained.recv_async().await.unwrap();
         manager.wait_settled().await;
         if compact {
             let epoch = journal.snapshot().histories[&parent].epoch;
@@ -478,7 +464,7 @@ async fn scenario(resident: bool, withdraw: bool) {
 #[test_case(false; "dormant")]
 fn restored_child_failure_reaches_parent_exactly_once(resident: bool) {
     smol::block_on(or(restored_child_failure_scenario(resident), async {
-        smol::Timer::after(TIMEOUT).await;
+        smol::Timer::after(HANG_GUARD).await;
         panic!("{FAILURE_REPORT_TIMEOUT}");
     }));
 }
@@ -490,7 +476,7 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
     let (session, child, turn) = smol::block_on(or(
         write_consumed_report(directory.path(), failure),
         async {
-            smol::Timer::after(TIMEOUT).await;
+            smol::Timer::after(HANG_GUARD).await;
             panic!("{FAILURE_REPORT_TIMEOUT}");
         },
     ));
@@ -573,12 +559,10 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
                 let (progress, events) = flume::unbounded();
                 let (actor, start) =
                     activate(&manager, parent, &executions, &progress, failure).await;
+                let drained = actor.next_drain();
                 start.send(()).unwrap();
                 if consumed {
-                    actor
-                        .push_control(REPORT.into(), REPORT.into(), None)
-                        .unwrap();
-                    assert_eq!(events.recv_async().await.unwrap(), Progress::Controlled);
+                    drained.recv_async().await.unwrap();
                 } else {
                     wait_for_report(&journal, parent, &events).await;
                 }
@@ -614,7 +598,7 @@ fn child_report_survives_every_durable_prefix(failure: Option<&'static str>) {
                 crash(manager, &events, true).await;
             },
             async {
-                smol::Timer::after(TIMEOUT).await;
+                smol::Timer::after(HANG_GUARD).await;
                 panic!("{FAILURE_REPORT_TIMEOUT}");
             },
         ));
@@ -676,8 +660,7 @@ async fn complete_child(manager: &AgentManagerHandle, child: AgentId, turn: Turn
             resident.initialize = Some(Box::new(|input| {
                 Box::pin(async move {
                     input
-                        .actor
-                        .configure_restored_parent_delivery(true)
+                        .configure_parent_delivery(true)
                         .map_err(|error| ReactivationError::Initialization(error.to_string()))
                 })
             }));
@@ -699,6 +682,7 @@ async fn seed_recovery_failure(directory: &Path) -> (StoredSession, AgentId, Tur
     record.spec = Some(StoredAgentSpec {
         model: Default::default(),
         system: String::new(),
+        replace_system: false,
         tools: Vec::new(),
         audience: "general_sub".into(),
         mcp: false,
@@ -712,6 +696,7 @@ async fn seed_recovery_failure(directory: &Path) -> (StoredSession, AgentId, Tur
             tools: None,
         },
         plugin: None,
+        fork: None,
     });
     journal
         .commit(JournalCommit {
@@ -797,7 +782,7 @@ async fn restored_child_failure_scenario(resident: bool) {
     let error = manager
         .ensure_resident_with(child, |_| async {
             Err(ReactivationError::ModelUnavailable {
-                model: MODEL.into(),
+                model: ModelId::parse(MODEL).unwrap(),
                 reason: REACTIVATION_FAILURE.into(),
             })
         })
