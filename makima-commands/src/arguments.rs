@@ -279,10 +279,9 @@ impl CommandArguments {
         let mut hint = String::new();
         if let Some((index, tokens)) = last
             && lists_model_options(schema, index)
-            && let Ok(selections) = parse_model_selections(
+            && let Ok(selection) = parse_model_selection(
                 &input[tokens[0].range.start..tokens[tokens.len() - 1].range.end],
             )
-            && let Some(selection) = selections.last()
         {
             ModelOption::ALL
                 .into_iter()
