@@ -422,6 +422,8 @@ t.case("the_child_environment_drops_a_parent_claude_session_and_api_keys", funct
     CLAUDE_CODE_PLUGIN_DIRS = "/plugins",
     CLAUDE_CODE_SESSION_ID = "parent",
     CLAUDE_CODE_CHILD_SESSION = "1",
+    CLAUDE_CODE_SIMPLE = "1",
+    CLAUDE_CODE_EFFORT_LEVEL = "low",
     CLAUDE_CONFIG_DIR = "/config",
     CLAUDE_CODE_CLIENT_CERT = "/cert.pem",
     CLAUDE_CODE_SKIP_FOUNDRY_AUTH = "1",
@@ -438,6 +440,8 @@ t.case("the_child_environment_drops_a_parent_claude_session_and_api_keys", funct
   t.eq(env.CLAUDE_CODE_PLUGIN_DIRS, nil)
   t.eq(env.CLAUDE_CODE_SESSION_ID, nil)
   t.eq(env.CLAUDE_CODE_CHILD_SESSION, nil)
+  t.eq(env.CLAUDE_CODE_SIMPLE, nil)
+  t.eq(env.CLAUDE_CODE_EFFORT_LEVEL, nil)
   t.eq(env.MCP_TOOL_TIMEOUT, nil)
   t.eq(env.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1")
 end)

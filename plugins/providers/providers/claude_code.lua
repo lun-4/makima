@@ -57,6 +57,8 @@ local DROPPED_ENV = {
   -- instead of the user's Claude login.
   ANTHROPIC_API_KEY = true,
   ANTHROPIC_AUTH_TOKEN = true,
+  CLAUDE_CODE_SIMPLE = true,
+  CLAUDE_CODE_EFFORT_LEVEL = true,
   -- Would cut off Makima tools that wait on the user, such as a permission prompt.
   MCP_TOOL_TIMEOUT = true,
 }
