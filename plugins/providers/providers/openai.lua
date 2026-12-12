@@ -21,10 +21,11 @@ M.EMPTY_MODELS_ERROR = "Codex models response listed no visible models; the endp
 M.TIMEOUT_ERROR = "device authorization timed out"
 -- The backend hides models newer than this Codex CLI version, so bump it
 -- when a fresh model is missing from the list.
-M.CODEX_CLIENT_VERSION = "0.169.0"
+M.CODEX_CLIENT_VERSION = "0.177.3"
 -- Offline fallback; the backend's `/models` is the source of truth. Codex
 -- models match by their `-codex` substring, so they are not listed.
 M.PLAN_MODELS = {
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6.1-sol",
@@ -59,9 +60,9 @@ local IMAGE = "image"
 local CODEX_MARKER = "-codex"
 local CODEX_WINDOW = 272000
 local GPT_5_6_PLAN_WINDOW = 372000
--- GPT-6.1 and GPT-6.2 Sol default to 500k in Codex (max 1M).
+-- GPT-6.1, GPT-6.2 Sol and GPT-6.3 Astra default to 500k in Codex (max 1M).
 local PLAN_WINDOW_500K = 500000
-local PLAN_WINDOW_500K_PREFIXES = { "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol" }
+local PLAN_WINDOW_500K_PREFIXES = { "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra" }
 local GPT_5_6_PREFIX = "gpt-5.6-"
 local DEFAULT_INTERVAL = 5
 local POLL_MARGIN = 3
@@ -134,6 +135,7 @@ M.def = {
   },
   models = {
     row("gpt-6.2-sol", "strong", pricing(2.00, 10.00, 2.50, 0.10), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
+    row("gpt-6.3-astra", "strong", pricing(8.00, 40.00, 10.00, 0.40), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-6.2-astra", "strong", pricing(8.00, 40.00, 10.00, 0.40), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-6-luna", "weak", pricing(0.10, 0.50, 0.125, 0.01), GPT_5_6_MAX_OUTPUT, GPT_6_WINDOW),
     row("gpt-5.6-luna", "weak", pricing(1.00, 6.00, 1.25, 0.10), GPT_5_6_MAX_OUTPUT, GPT_5_6_WINDOW),
