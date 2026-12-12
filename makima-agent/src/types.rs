@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use event_listener::Event;
 use flume::{Receiver, Sender, TrySendError};
@@ -19,6 +20,7 @@ use makima_providers::{
 };
 use makima_storage::session_state::MeasuredTip;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
@@ -470,6 +472,17 @@ pub struct ToolDoneEvent {
     pub is_error: bool,
     pub annotation: Option<String>,
     pub written_path: Option<String>,
+    /// `None` for a call that never started executing, like a denied one.
+    #[serde(skip)]
+    pub run: Option<ToolRun>,
+}
+
+/// What a call executed with and how long the execution alone took, without
+/// the wait for a permission or a file lock before it.
+#[derive(Debug, Clone)]
+pub struct ToolRun {
+    pub input: Arc<Value>,
+    pub duration: Duration,
 }
 
 const UNKNOWN_TOOL: &str = "unknown";
@@ -484,6 +497,7 @@ impl ToolDoneEvent {
             is_error: true,
             annotation: None,
             written_path: None,
+            run: None,
         }
     }
 
@@ -1624,6 +1638,7 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_providers::ImageMediaType;
     use test_case::test_case;
 
     #[test]
@@ -1955,6 +1970,7 @@ mod tests {
                 is_error: false,
                 annotation: None,
                 written_path: None,
+                run: None,
             },
             ToolDoneEvent {
                 id: "t2".into(),
@@ -1963,6 +1979,7 @@ mod tests {
                 is_error: true,
                 annotation: None,
                 written_path: None,
+                run: None,
             },
         ]);
         assert!(matches!(msg.role, Role::User));
@@ -1991,6 +2008,7 @@ mod tests {
             is_error: false,
             annotation: None,
             written_path: None,
+            run: None,
         };
 
         let msg = tool_results(vec![
@@ -2077,6 +2095,16 @@ mod tests {
         total_lines: 10,
         instructions: instructed("").instructions,
     } ; "read_code")]
+    #[test_case(ToolOutput::Image {
+        source: ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")),
+        text: "a picture".into(),
+    } ; "image")]
+    #[test_case(ToolOutput::GrepResult {
+        entries: vec![GrepFileEntry {
+            path: "a.rs".into(),
+            groups: Vec::new(),
+        }],
+    } ; "grep")]
     fn text_len_matches_as_text(output: ToolOutput) {
         assert_eq!(output.text_len(), output.as_text().len());
     }
@@ -2108,6 +2136,7 @@ mod tests {
             is_error: false,
             annotation: None,
             written_path: Some("/plans/slug.md".into()),
+            run: None,
         };
         assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
 
@@ -2232,6 +2261,7 @@ mod tests {
             is_error,
             annotation: None,
             written_path,
+            run: None,
         };
         assert_eq!(event.written_path(), expected);
     }

@@ -600,6 +600,7 @@ impl MessagesPanel {
                 is_error: true,
                 annotation: None,
                 written_path: None,
+                run: None,
             });
         }
     }

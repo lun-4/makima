@@ -11,7 +11,6 @@ use makima_agent::{
 };
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
-use makima_domain::id::SessionRef;
 use makima_providers::{Message, Model, ModelId};
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::sessions::HistorySnapshot;
@@ -280,15 +279,6 @@ impl OrchestrationServices for AgentOrchestration {
             actor_identity,
         });
         Ok(())
-    }
-
-    fn session_id(&self, target: &AgentRef) -> Option<SessionRef> {
-        self.targets
-            .lock_unpoisoned()
-            .roots
-            .iter()
-            .find(|entry| entry.target.target.same_manager(target))
-            .and_then(|entry| entry.target.template.session_id.clone())
     }
 
     fn template(&self, target: &AgentRef) -> Result<ToolContext, String> {

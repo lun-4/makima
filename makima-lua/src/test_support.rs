@@ -606,7 +606,6 @@ pub(crate) fn hostless_handle(
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
-        tool_calls: Default::default(),
         command_generations: Arc::default(),
     }
 }

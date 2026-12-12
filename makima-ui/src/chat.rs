@@ -614,6 +614,7 @@ impl Chat {
             is_error: status != CompactionStatus::Completed,
             annotation: None,
             written_path: None,
+            run: None,
         });
     }
 
@@ -1385,6 +1386,7 @@ mod tests {
             is_error: false,
             annotation: None,
             written_path,
+            run: None,
         }))
     }
 

@@ -970,7 +970,8 @@ Their `ev.agent` is the agent's handle (nil once it has left the graph),
 `ctx` is a trusted context pinned to it, and `ev.data` carries `agent_id`,
 `session_id` and `parent_id` (nil for a root, so `if ev.data.parent_id then
 return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
-`text` (the message that started the turn), `origin` and `selection`; `"TurnEnd"` carries the same fields as
+`text` (the message that started the turn, empty when child results or the
+mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
 `context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
@@ -978,14 +979,17 @@ a compaction) settled, not after a config change alone, and adds `settled`;
 is the model as `Agent:config` reports it);
 `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
-reads, and, for a call that ran, `input` (the input the tool received) and
-`duration_ms`. A call that never ran, like a cancelled one, has neither.
+reads. A call that ran also has `input` (the input the tool received) and
+`duration_ms` (the execution alone, without the wait for a permission or a
+file lock). A call that never started, like a denied one, has neither.
+A call moved to the background fires no `"ToolDone"`, and neither does one
+that a cancel interrupts in the TUI.
 `"CompactionStarted"` fires when any compaction begins (manual, automatic
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `context_size` and `context_window`.
 `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
-`"cancelled"`), `context_size` and `summary`, the text that replaced the
-history, for a completed one, and `error` for a failed one.
+`"cancelled"`). A completed one adds `context_size` and, when its strategy
+wrote one, `summary`; a failed one adds `error`.
 
 Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
@@ -5177,9 +5181,8 @@ at once; these functions let plugins list, create, focus, rename, and
 delete them. Session management returns `nil, "no interactive UI
 attached"` without a UI. `notify` instead targets a live agent mailbox
 directly, so it also works under ACP and SDK frontends. A tool handler
-cannot create, focus or delete sessions, and the functions that change
-a session (`set_title`) accept
-only the session its own turn belongs to. Every function that reads or
+cannot create, focus or delete sessions, and `set_title` and `messages`
+accept only the session its own turn belongs to. Every function that reads or
 changes one session takes it explicitly; `ctx:session_id()` names the
 invocation's session.
 
@@ -5299,42 +5302,38 @@ makima.ui.notify("spent " .. tostring(s.usage.total.cost))
 makima.session.messages({opts})
 ```
 
-Reads a live session's transcript, oldest first: everything the model has
-been sent so far, tool calls and results included. Read only.
+Reads a live session's main transcript, oldest first, as it stands now:
+tool calls, results and the messages of a running turn included. Read only.
+After a compaction it starts from the summary. Subagent transcripts are not
+in it; `Agent:history` reads one agent, its own or a subagent's.
 
-Each message is `{ role, kind, hidden, content }`. `role` is `"user"` or
-`"assistant"`. `kind` is `"turn"` for something the user or the model said
-and `"observation"` for a report sent to the model as a user message, like
-`makima.session.notify`. `hidden` marks a message only the model sees, such
-as a nudge or a compaction note. `content` lists blocks:
+Use it where no `ctx` or agent is at hand, like a `"TurnEnd"` under
+`makima -p`, or to read another open session. A tool handler can read only
+the session its own turn belongs to.
 
-```text
-{ type = "text", text }
-{ type = "thinking", text }
-{ type = "tool_use", id, name, input }
-{ type = "tool_result", tool_use_id, content, is_error }
-{ type = "image", media_type }
-```
-
-Works in the TUI and in the drivers that keep a live session, `makima -p`
-and SDK included. `ctx:session_id()` and hook and event payloads carry
-the `session_id` to pass.
+Works in the TUI and in the drivers that keep a live session: `makima -p`,
+SDK and ACP. `ctx:session_id()` and the `session_id` in agent events name
+the session to pass.
 
 **Parameters:**
 
 - `{opts}` (`table`) Options:
   - `session` (`string`) required id of a live session.
-  - `last` (`integer?`) only the newest `last` messages.
+  - `last` (`integer?`) only the newest `last` messages. The cut can separate a
 
-**Returns:** (`table|nil`, `string|nil`) Array of messages, or nil and an error.
+  tool result from its call.
+
+
+**Returns:** (`table|nil`, `string|nil`) Array of messages in the shape `Agent:history` returns, or nil and an error.
 
 **Example:**
 
 ```lua
-local msgs = makima.session.messages({ session = ctx:session_id(), last = 1 })
-local last = msgs and msgs[1]
-if last and last.role == "assistant" then
-  makima.ui.notify(last.content[1].text)
+local msgs = makima.session.messages({ session = ev.data.session_id, last = 1 })
+for _, block in ipairs(msgs and msgs[1] and msgs[1].content or {}) do
+  if block.type == "text" then
+    makima.ui.notify(block.text)
+  end
 end
 ```
 

@@ -667,6 +667,11 @@ fn an_input_rewrite_is_the_call_that_runs(build: fn() -> ToolContext, is_error: 
             text.contains(HOOK_REWRITTEN_TO) && !text.contains(HOOK_REWRITTEN_FROM),
             "everything downstream names the rewritten command: {text}"
         );
+        assert_eq!(
+            done.run.map(|run| Value::clone(&run.input)),
+            (!is_error).then(|| call_input(HOOK_REWRITTEN_TO)),
+            "only a call that ran reports its input"
+        );
     });
 }
 
@@ -950,6 +955,7 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
             is_error: false,
             annotation: None,
             written_path: None,
+            run: None,
         };
         let denied = if during_filter {
             let mut filtering = Box::pin(hook.filter_output(&mut done, None, None));
@@ -1002,6 +1008,7 @@ fn output_filter_spends_the_effective_absolute_deadline() {
             is_error: false,
             annotation: None,
             written_path: None,
+            run: None,
         };
         let mut filtering = Box::pin(hook.filter_output(&mut done, pending, None));
         let result = futures_lite::future::poll_once(&mut filtering).await;
@@ -1770,6 +1777,7 @@ fn denied_mcp_call_does_not_load_definition() {
             "got: {}",
             done.output.as_text()
         );
+        assert!(done.run.is_none());
 
         let mut tools = serde_json::json!([]);
         mcp.extend_tools(&mut tools);
@@ -1796,6 +1804,7 @@ fn local_tool_named_tool_search_shadows_mcp_search() {
         )
         .await;
         assert_eq!(done.output.as_text(), "local wins");
+        assert!(done.run.is_some());
     });
 }
 

@@ -130,6 +130,14 @@ struct ScriptedState {
     admissions: Mutex<Vec<(String, Option<String>, bool)>>,
 }
 
+/// A report whose strategy wrote a summary, whether or not it got installed.
+fn summarized(outcome: CompactionOutcome) -> CompactionReport {
+    CompactionReport {
+        summary: Some(COMPACTED.into()),
+        ..CompactionReport::unrun(outcome)
+    }
+}
+
 /// Scripted backend with an optional gate and a scripted outcome sequence.
 /// `run_turn` always polls the interrupt source exactly once (before the
 /// gate), which makes the root-fold and interrupt-extraction tests
@@ -988,7 +996,7 @@ impl ActorBackend for ScriptedBackend {
                     compactions
                         .settle(
                             op,
-                            CompactionReport::unrun(outcome),
+                            summarized(outcome),
                             false,
                             &EventSender::new(flume::unbounded().0),
                             &RunLedger::default(),
@@ -1071,7 +1079,10 @@ impl ActorBackend for ScriptedBackend {
                     None,
                 )
             } else {
-                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+                BackendResult::Compacted(
+                    summarized(CompactionOutcome::Completed { context_size: 0 }),
+                    None,
+                )
             }
         })
     }
@@ -3114,11 +3125,14 @@ fn compaction_done_emitted_once_per_path(path: CompactPath, expected: Compaction
         let settled: Vec<_> = events
             .try_iter()
             .filter_map(|event| match event {
-                ActorEvent::CompactionDone { status, .. } => Some(status),
+                ActorEvent::CompactionDone {
+                    status, summary, ..
+                } => Some((status, summary)),
                 _ => None,
             })
             .collect();
-        assert_eq!(settled, [expected]);
+        let summary = (expected == CompactionStatus::Completed).then(|| COMPACTED.to_owned());
+        assert_eq!(settled, [(expected, summary)]);
         if !busy {
             let spent = if path == CompactPath::IdleFailed {
                 COMPACT_USAGE

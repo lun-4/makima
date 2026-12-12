@@ -38,6 +38,7 @@ fn tool_done_transitions_plan_to_ready(
         is_error: false,
         annotation: None,
         written_path,
+        run: None,
     }))));
 
     assert_eq!(app.state.plan.is_ready(), expect_ready);

@@ -16,7 +16,6 @@ use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::checkpoint::CheckpointPublication;
 use serde_json::json;
 
-use crate::agent_autocmd::ToolCalls;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::fs::{FsBackend, RealFs};
 use crate::api::keymap::KeymapReader;
@@ -569,7 +568,6 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
-            tool_calls: self.inner.tool_calls.clone(),
             #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
@@ -611,9 +609,6 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
-    /// Calls whose `ToolStart` was dispatched and whose `ToolDone` has not
-    /// arrived yet, so the done payload can name the input and the duration.
-    pub(crate) tool_calls: ToolCalls,
     #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }

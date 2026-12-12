@@ -13,15 +13,14 @@ use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadStore};
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, Deadline, ToolOutputMode, ToolRegistry, TurnToolBindings};
 use makima_agent::{
-    ActorBackend, ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentInput, AgentLimits,
-    AgentManagerHandle, AgentMode, AgentRef, Envelope, HistorySnapshot, SharedMessages,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnAdmissionOptions, TurnCancellationReason,
-    TurnId, TurnOutcome,
+    ActorBackend, AgentEvent, AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef,
+    Envelope, HistorySnapshot, SharedMessages, ToolDoneEvent, ToolOutput, ToolRun,
+    TurnAdmissionOptions,
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Permission, PluginHost, PluginPermissions, UiAction};
-use makima_providers::{Message, TokenUsage};
+use makima_providers::Message;
 use test_case::test_case;
 
 const PROBE_SCHEMA: &str = r#"{ type = "object", properties = {}, additionalProperties = false }"#;
@@ -39,6 +38,7 @@ const NOT_EVENT: &str = "expected an event, got another UI action";
 const EVENT_TOOL_ID: &str = "call-1";
 const TOOL_COMMAND: &str = "cargo test";
 const TOOL_TEXT: &str = "ok";
+const TOOL_DURATION: Duration = Duration::from_millis(1500);
 const PROMPT: &str = "fix the build";
 /// Generous on purpose. A bound a slow machine can trip is a bound that fails
 /// for the wrong reason, and this one is only reached when something is stuck.
@@ -1647,19 +1647,6 @@ fn envelope(event: AgentEvent) -> Envelope {
     }
 }
 
-fn tool_start() -> AgentEvent {
-    AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: EVENT_TOOL_ID.into(),
-        tool: "bash".into(),
-        summary: String::new(),
-        render_header: None,
-        annotation: None,
-        input: None,
-        raw_input: Some(serde_json::json!({ "command": TOOL_COMMAND })),
-        output: None,
-    }))
-}
-
 fn tool_done() -> AgentEvent {
     AgentEvent::ToolDone(Box::new(ToolDoneEvent {
         id: EVENT_TOOL_ID.into(),
@@ -1668,6 +1655,10 @@ fn tool_done() -> AgentEvent {
         is_error: false,
         annotation: None,
         written_path: None,
+        run: Some(ToolRun {
+            input: Arc::new(serde_json::json!({ "command": TOOL_COMMAND })),
+            duration: TOOL_DURATION,
+        }),
     }))
 }
 
@@ -1687,60 +1678,23 @@ fn tool_done_payload_carries_the_call() {
                 tostring(ev.data.bytes),
                 tostring(ev.data.is_error),
                 tostring(ev.data.input.command),
-                tostring(ev.data.duration_ms ~= nil),
+                tostring(ev.data.duration_ms),
             }, "|"))
         end })
         "#,
     );
     let flashes = host.ui_action_rx();
     let handle = host.event_handle();
-    makima_lua::agent_autocmd::dispatch(&handle, &root, &envelope(tool_start()));
     makima_lua::agent_autocmd::dispatch(&handle, &root, &envelope(tool_done()));
 
     assert_eq!(
         flash(&flashes),
-        format!("{}|false|{TOOL_COMMAND}|true", TOOL_TEXT.len())
+        format!(
+            "{}|false|{TOOL_COMMAND}|{}",
+            TOOL_TEXT.len(),
+            TOOL_DURATION.as_millis()
+        )
     );
-}
-
-/// A headless driver dispatches through `HeadlessObserver`, so the end of a
-/// turn there has to forget the calls that turn never finished.
-#[test]
-fn headless_turn_outcome_forgets_unfinished_calls() {
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let root = event_root(&host);
-    let observer = HeadlessObserver::new(host.event_handle(), MakimaId::generate());
-    observer.install(root.clone(), Arc::default());
-    load(
-        &host,
-        "tool_done",
-        r#"
-        makima.api.create_autocmd("ToolDone", { callback = function(ev)
-            makima.ui.flash(tostring(ev.data.input ~= nil))
-        end })
-        "#,
-    );
-    let flashes = host.ui_action_rx();
-    let turn_id = TurnId::generate();
-    let kind = ActorWorkKind::Turn {
-        operation_id: 0,
-        turn_id,
-    };
-    observer.observe(&Envelope {
-        event: tool_start(),
-        subagent: None,
-        identity: Some(ActorWorkIdentity::new(root.id(), kind, 0)),
-    });
-    observer.observe(&envelope(AgentEvent::TurnOutcome(TurnOutcome::cancelled(
-        root.id(),
-        turn_id,
-        TokenUsage::default(),
-        0,
-        TurnCancellationReason::User,
-    ))));
-    observer.observe(&envelope(tool_done()));
-
-    assert_eq!(flash(&flashes), "false");
 }
 
 /// A headless driver answers `session.messages` from the history mirror it
@@ -1834,6 +1788,7 @@ fn turn_end_after_shutdown_keeps_its_session_id() {
         |_| Ok::<_, String>(Box::new(support::idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
+    manager.journal().bind_session(session.id()).unwrap();
     support::install_root(&host, root.clone(), template);
     load(
         &host,

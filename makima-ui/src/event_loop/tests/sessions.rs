@@ -1042,14 +1042,22 @@ fn live_session_response_counts_committed_root_history() {
 }
 
 /// The event loop owns its sessions' histories, so it answers a plugin's
-/// transcript read itself: the newest `last` of an open session, and the
-/// not-live error for an id it does not have.
+/// transcript read itself: the newest `last` of the session asked for, focused
+/// or not, and the not-live error for an id it does not have.
 #[test]
-fn messages_request_reads_an_open_session() {
+fn messages_request_reads_the_session_it_names() {
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     with_event_loop(|event_loop| {
-        let runtime = &event_loop.sessions[event_loop.focused];
+        let mut session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        session.save(&event_loop.ctx.storage).unwrap();
+        let runtime = event_loop.ctx.spawn_active_runtime(session).unwrap();
+        let background = event_loop.push_runtime(runtime);
+        assert_ne!(background, event_loop.focused);
+        let runtime = &event_loop.sessions[background];
         let id = runtime.id();
         runtime
             .handles

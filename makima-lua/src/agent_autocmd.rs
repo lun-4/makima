@@ -4,14 +4,11 @@
 //! for every agent, children included, whichever way makima was started.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use makima_agent::{
     ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef, DoneReason,
-    Envelope, TurnId, TurnOutcome,
+    Envelope, TurnOutcome,
 };
-use makima_domain::LockExt;
 use serde_json::{Value, json};
 
 use mlua::Lua;
@@ -37,63 +34,8 @@ pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
         Some(subagent) => root.manager().reference(subagent.agent_id),
         None => root.clone(),
     };
-    if let Some((event, data)) = envelope_autocmd(
-        &envelope.event,
-        agent.id(),
-        envelope.identity.and_then(|identity| identity.turn_id()),
-        &handle.tool_calls,
-        Instant::now(),
-    ) {
+    if let Some((event, data)) = envelope_autocmd(&envelope.event) {
         handle.fire_agent_autocmd(event, agent, data);
-    }
-}
-
-/// What `ToolDone` cannot carry itself: the input a call ran with and when the
-/// frontend saw it start. `ToolStart` is the only event with both, so the host
-/// holds them until the matching `ToolDone` reads them back. A call that never
-/// reports done has neither.
-#[derive(Clone, Default)]
-pub struct ToolCalls(Arc<Mutex<HashMap<(AgentId, String), StartedCall>>>);
-
-struct StartedCall {
-    input: Option<Value>,
-    started: Instant,
-    turn_id: Option<TurnId>,
-}
-
-impl ToolCalls {
-    fn start(
-        &self,
-        agent: AgentId,
-        id: &str,
-        turn_id: Option<TurnId>,
-        input: Option<Value>,
-        started: Instant,
-    ) {
-        self.0.lock_unpoisoned().insert(
-            (agent, id.to_owned()),
-            StartedCall {
-                input,
-                started,
-                turn_id,
-            },
-        );
-    }
-
-    fn finish(&self, agent: AgentId, id: &str) -> Option<StartedCall> {
-        self.0.lock_unpoisoned().remove(&(agent, id.to_owned()))
-    }
-
-    fn finish_turn(&self, agent: AgentId, turn_id: TurnId) {
-        self.0
-            .lock_unpoisoned()
-            .retain(|(call_agent, _), call| *call_agent != agent || call.turn_id != Some(turn_id));
-    }
-
-    fn close_agent(&self, agent: AgentId) {
-        self.0
-            .lock_unpoisoned()
-            .retain(|(call_agent, _), _| *call_agent != agent);
     }
 }
 
@@ -153,16 +95,9 @@ impl IdleFilter {
     }
 }
 
-fn envelope_autocmd(
-    event: &AgentEvent,
-    agent: AgentId,
-    turn_id: Option<TurnId>,
-    tool_calls: &ToolCalls,
-    now: Instant,
-) -> Option<(&'static str, Value)> {
+fn envelope_autocmd(event: &AgentEvent) -> Option<(&'static str, Value)> {
     match event {
         AgentEvent::ToolStart(e) => {
-            tool_calls.start(agent, &e.id, turn_id, e.raw_input.clone(), now);
             Some((TOOL_START_EVENT, json!({ "tool_id": e.id, "tool": e.tool })))
         }
         AgentEvent::ToolDone(e) => {
@@ -172,26 +107,11 @@ fn envelope_autocmd(
                 "is_error": e.is_error,
                 "bytes": e.output.text_len(),
             });
-            if let Some(call) = tool_calls.finish(agent, &e.id) {
-                if let Some(input) = call.input {
-                    data["input"] = input;
-                }
-                data["duration_ms"] =
-                    json!(now.saturating_duration_since(call.started).as_millis() as u64);
+            if let Some(run) = &e.run {
+                data["input"] = Value::clone(&run.input);
+                data["duration_ms"] = json!(run.duration.as_millis() as u64);
             }
             Some((TOOL_DONE_EVENT, data))
-        }
-        AgentEvent::ToolMoved { id, .. } => {
-            tool_calls.finish(agent, id);
-            None
-        }
-        AgentEvent::TurnOutcome(outcome) => {
-            tool_calls.finish_turn(agent, outcome.turn_id());
-            None
-        }
-        AgentEvent::SubagentClosed => {
-            tool_calls.close_agent(agent);
-            None
         }
         AgentEvent::CompactionStarted {
             strategy,
@@ -287,9 +207,10 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use makima_agent::{
-        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
-        TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
+        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolRun, TurnCancellationReason,
+        TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
     };
+    use std::sync::Arc;
     use std::time::Duration;
 
     use makima_providers::TokenUsage;
@@ -395,20 +316,14 @@ mod tests {
         assert_eq!(data["context_size"], json!(context_size));
         assert_eq!(data["summary"], SUMMARY);
         assert!(
-            envelope_autocmd(
-                &AgentEvent::CompactionDone {
-                    status,
-                    context_size,
-                    summary: None,
-                    error: None,
-                    cost: None,
-                    reported: false,
-                },
-                AgentId::generate(),
-                None,
-                &ToolCalls::default(),
-                Instant::now()
-            )
+            envelope_autocmd(&AgentEvent::CompactionDone {
+                status,
+                context_size,
+                summary: None,
+                error: None,
+                cost: None,
+                reported: false,
+            })
             .is_none()
         );
     }
@@ -417,17 +332,11 @@ mod tests {
     fn compaction_start_fires_compaction_started() {
         const STRATEGY: &str = "summary";
         const WINDOW: u32 = 200_000;
-        let (event, data) = envelope_autocmd(
-            &AgentEvent::CompactionStarted {
-                strategy: STRATEGY.into(),
-                context_size: CONTEXT_SIZE,
-                context_window: WINDOW,
-            },
-            AgentId::generate(),
-            None,
-            &ToolCalls::default(),
-            Instant::now(),
-        )
+        let (event, data) = envelope_autocmd(&AgentEvent::CompactionStarted {
+            strategy: STRATEGY.into(),
+            context_size: CONTEXT_SIZE,
+            context_window: WINDOW,
+        })
         .unwrap();
         assert_eq!(event, COMPACTION_STARTED_EVENT);
         assert_eq!(
@@ -439,159 +348,42 @@ mod tests {
     const TOOL_ID: &str = "t1";
     const TOOL_NAME: &str = "bash";
     const CALL_DURATION: Duration = Duration::from_millis(1500);
-    const LONG_CALL: Duration = Duration::from_secs(7200);
     const TOOL_COMMAND: &str = "cargo test";
     const TOOL_OUTPUT: &str = "ok";
     const SUMMARY: &str = "the summary";
     const PROMPT: &str = "fix the build";
 
-    fn tool_start() -> AgentEvent {
-        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+    /// A budget plugin charges what ran, so a call that never started has no
+    /// input or duration to charge.
+    #[test_case(true ; "ran")]
+    #[test_case(false ; "never_started")]
+    fn tool_done_carries_the_call_only_when_it_ran(ran: bool) {
+        let input = json!({ "command": TOOL_COMMAND });
+        let (event, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(ToolDoneEvent {
             id: TOOL_ID.into(),
             tool: TOOL_NAME.into(),
-            summary: String::new(),
-            render_header: None,
-            annotation: None,
-            input: None,
-            raw_input: Some(json!({ "command": TOOL_COMMAND })),
-            output: None,
-        }))
-    }
-
-    fn tool_done(output: &str) -> AgentEvent {
-        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: TOOL_ID.into(),
-            tool: TOOL_NAME.into(),
-            output: ToolOutput::Plain(output.into()),
-            is_error: false,
+            output: ToolOutput::Plain(TOOL_OUTPUT.to_owned().into()),
+            is_error: !ran,
             annotation: None,
             written_path: None,
-        }))
-    }
-
-    /// A plugin charging a budget off `ToolDone` needs the call itself, and
-    /// only `ToolStart` ever carries it, so the pairing is what to pin.
-    #[test]
-    fn tool_done_carries_the_call_it_started() {
-        let calls = ToolCalls::default();
-        let agent = AgentId::generate();
-        let started = Instant::now();
-        envelope_autocmd(&tool_start(), agent, None, &calls, started).unwrap();
-        let (event, data) = envelope_autocmd(
-            &tool_done(TOOL_OUTPUT),
-            agent,
-            None,
-            &calls,
-            started + CALL_DURATION,
-        )
+            run: ran.then(|| ToolRun {
+                input: Arc::new(input.clone()),
+                duration: CALL_DURATION,
+            }),
+        })))
         .unwrap();
         assert_eq!(event, TOOL_DONE_EVENT);
-        assert_eq!(data["input"]["command"], TOOL_COMMAND);
-        assert_eq!(data["bytes"], TOOL_OUTPUT.len());
-        assert_eq!(data["is_error"], false);
-        assert_eq!(data["duration_ms"], CALL_DURATION.as_millis() as u64);
-    }
-
-    #[test]
-    fn tool_done_without_a_start_carries_no_call() {
-        let (_, data) = envelope_autocmd(
-            &tool_done(TOOL_OUTPUT),
-            AgentId::generate(),
-            None,
-            &ToolCalls::default(),
-            Instant::now(),
-        )
-        .unwrap();
-        assert!(data.get("input").is_none() && data.get("duration_ms").is_none());
-        assert_eq!(data["bytes"], TOOL_OUTPUT.len());
-    }
-
-    #[test]
-    fn calls_with_the_same_id_are_scoped_to_the_agent() {
-        let calls = ToolCalls::default();
-        let first = AgentId::generate();
-        let second = AgentId::generate();
-        let mut other = tool_start();
-        if let AgentEvent::ToolStart(start) = &mut other {
-            start.raw_input = Some(json!({ "command": SUMMARY }));
+        let mut expected = json!({
+            "tool_id": TOOL_ID,
+            "tool": TOOL_NAME,
+            "is_error": !ran,
+            "bytes": TOOL_OUTPUT.len(),
+        });
+        if ran {
+            expected["input"] = input;
+            expected["duration_ms"] = json!(CALL_DURATION.as_millis() as u64);
         }
-        let started = Instant::now();
-        let done = started + CALL_DURATION;
-        envelope_autocmd(&tool_start(), first, None, &calls, started);
-        envelope_autocmd(&other, second, None, &calls, started);
-        let (_, first_done) =
-            envelope_autocmd(&tool_done(TOOL_OUTPUT), first, None, &calls, done).unwrap();
-        let (_, second_done) =
-            envelope_autocmd(&tool_done(TOOL_OUTPUT), second, None, &calls, done).unwrap();
-        assert_eq!(first_done["input"]["command"], TOOL_COMMAND);
-        assert_eq!(second_done["input"]["command"], SUMMARY);
-        let expected = CALL_DURATION.as_millis() as u64;
-        assert_eq!(first_done["duration_ms"], expected);
-        assert_eq!(second_done["duration_ms"], expected);
-    }
-
-    #[test]
-    fn starting_another_call_does_not_expire_a_long_running_call() {
-        let calls = ToolCalls::default();
-        let agent = AgentId::generate();
-        let started = Instant::now();
-        envelope_autocmd(&tool_start(), agent, None, &calls, started);
-        calls.start(agent, SUMMARY, None, None, started + CALL_DURATION);
-        let (_, done) = envelope_autocmd(
-            &tool_done(TOOL_OUTPUT),
-            agent,
-            None,
-            &calls,
-            started + LONG_CALL,
-        )
-        .unwrap();
-        assert_eq!(done["input"]["command"], TOOL_COMMAND);
-        assert_eq!(done["duration_ms"], LONG_CALL.as_millis() as u64);
-    }
-
-    #[test]
-    fn moved_calls_and_finished_turns_are_cleaned_up() {
-        let calls = ToolCalls::default();
-        let agent = AgentId::generate();
-        let other = AgentId::generate();
-        let turn = TurnId::generate();
-        let next_turn = TurnId::generate();
-        calls.start(agent, TOOL_ID, Some(turn), None, Instant::now());
-        calls.start(agent, SUMMARY, Some(next_turn), None, Instant::now());
-        calls.start(other, TOOL_ID, Some(turn), None, Instant::now());
-        envelope_autocmd(
-            &AgentEvent::ToolMoved {
-                id: TOOL_ID.into(),
-                tool: TOOL_NAME.into(),
-                summary: String::new(),
-            },
-            agent,
-            Some(turn),
-            &calls,
-            Instant::now(),
-        );
-        assert!(calls.finish(agent, TOOL_ID).is_none());
-        calls.start(agent, TOOL_ID, Some(turn), None, Instant::now());
-        let ActorEvent::End(mut result) = completed_turn(DoneReason::EndTurn) else {
-            unreachable!();
-        };
-        if let TurnOutcome::Completed {
-            agent_id, turn_id, ..
-        } = &mut result.outcome
-        {
-            *agent_id = agent;
-            *turn_id = turn;
-        }
-        envelope_autocmd(
-            &AgentEvent::TurnOutcome(result.outcome),
-            agent,
-            Some(turn),
-            &calls,
-            Instant::now(),
-        );
-        assert!(calls.finish(agent, TOOL_ID).is_none());
-        assert!(calls.finish(agent, SUMMARY).is_some());
-        assert!(calls.finish(other, TOOL_ID).is_some());
+        assert_eq!(data, expected);
     }
 
     #[test]

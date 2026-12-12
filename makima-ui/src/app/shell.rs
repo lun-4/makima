@@ -149,6 +149,7 @@ impl App {
                     is_error,
                     annotation: None,
                     written_path: None,
+                    run: None,
                 });
             }
         }

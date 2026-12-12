@@ -17,7 +17,6 @@ use super::tool_call::{
     strip_traceback,
 };
 use super::{COMMAND_HANDLER_UNAVAILABLE, DISPATCH_POLL_INTERVAL, INTERRUPT_DEADLINE_MSG};
-use crate::agent_autocmd::ToolCalls;
 use crate::agent_errors::AgentApiError;
 use crate::api::r#fn::deliver_job_event;
 use crate::api::fs::FsBackend;
@@ -80,7 +79,6 @@ pub(crate) struct LuaThread {
     pub ui_action_rx: flume::Receiver<UiAction>,
     pub modes: Arc<makima_agent::ModeRegistry>,
     pub session_options: makima_agent::session::coordinator::SessionOptionCatalog,
-    pub tool_calls: ToolCalls,
 }
 
 /// Pulls one `splash.render` frame. The shared Lua keeps the last task's
@@ -1165,6 +1163,5 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
         ui_action_rx,
         modes,
         session_options,
-        tool_calls: ToolCalls::default(),
     })
 }

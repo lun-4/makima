@@ -27,7 +27,6 @@ use makima_commands::{
     InputDispatch, ResolutionError, TargetHandle,
 };
 use makima_domain::LockExt;
-use makima_domain::id::SessionRef;
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, Model};
 use makima_storage::StateDir;
@@ -795,13 +794,6 @@ pub trait OrchestrationServices: Send + Sync + 'static {
 
     fn template(&self, _target: &AgentRef) -> Result<ToolContext, String> {
         Err("host target template is unavailable".into())
-    }
-
-    /// The session {target}'s graph belongs to. Unlike [`Self::template`] it
-    /// outlives the graph: `makima -p` shuts the graph down as the turn ends,
-    /// before `TurnEnd` reaches Lua.
-    fn session_id(&self, _target: &AgentRef) -> Option<SessionRef> {
-        None
     }
 
     fn available_models(&self, _target: &AgentRef) -> Result<Vec<Model>, String> {

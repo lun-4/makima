@@ -224,36 +224,30 @@ async fn read(
     .await
 }
 
-/// Reads a live session's transcript, oldest first: everything the model has
-/// been sent so far, tool calls and results included. Read only.
+/// Reads a live session's main transcript, oldest first, as it stands now:
+/// tool calls, results and the messages of a running turn included. Read only.
+/// After a compaction it starts from the summary. Subagent transcripts are not
+/// in it; `Agent:history` reads one agent, its own or a subagent's.
 ///
-/// Each message is `{ role, kind, hidden, content }`. `role` is `"user"` or
-/// `"assistant"`. `kind` is `"turn"` for something the user or the model said
-/// and `"observation"` for a report sent to the model as a user message, like
-/// `makima.session.notify`. `hidden` marks a message only the model sees, such
-/// as a nudge or a compaction note. `content` lists blocks:
+/// Use it where no `ctx` or agent is at hand, like a `"TurnEnd"` under
+/// `makima -p`, or to read another open session. A tool handler can read only
+/// the session its own turn belongs to.
 ///
-/// ```text
-/// { type = "text", text }
-/// { type = "thinking", text }
-/// { type = "tool_use", id, name, input }
-/// { type = "tool_result", tool_use_id, content, is_error }
-/// { type = "image", media_type }
-/// ```
-///
-/// Works in the TUI and in the drivers that keep a live session, `makima -p`
-/// and SDK included. `ctx:session_id()` and hook and event payloads carry
-/// the `session_id` to pass.
+/// Works in the TUI and in the drivers that keep a live session: `makima -p`,
+/// SDK and ACP. `ctx:session_id()` and the `session_id` in agent events name
+/// the session to pass.
 ///
 /// @param opts table Options:
 ///   `session` (string) required id of a live session.
-///   `last` (integer?) only the newest `last` messages.
-/// @return (table|nil, string|nil) Array of messages, or nil and an error.
+///   `last` (integer?) only the newest `last` messages. The cut can separate a
+///   tool result from its call.
+/// @return (table|nil, string|nil) Array of messages in the shape `Agent:history` returns, or nil and an error.
 /// @example
-/// local msgs = makima.session.messages({ session = ctx:session_id(), last = 1 })
-/// local last = msgs and msgs[1]
-/// if last and last.role == "assistant" then
-///   makima.ui.notify(last.content[1].text)
+/// local msgs = makima.session.messages({ session = ev.data.session_id, last = 1 })
+/// for _, block in ipairs(msgs and msgs[1] and msgs[1].content or {}) do
+///   if block.type == "text" then
+///     makima.ui.notify(block.text)
+///   end
 /// end
 #[lua_fn]
 async fn messages(
@@ -262,6 +256,9 @@ async fn messages(
     opts: MessagesOpts,
 ) -> LuaResult<Pair<Value>> {
     let id = try_pair!(required_session(opts.session));
+    if let Some(denial) = delegated_tool_denial(&lua, id) {
+        return Ok(err_pair(denial));
+    }
     let last = opts.last;
     if let Some(session) = lua.app_data_ref::<HeadlessSession>() {
         return match (session.messages)(id) {
@@ -427,7 +424,8 @@ fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
     Ok(lua.app_data_ref::<NoPreferences>().is_none())
 }
 
-/// Delegated tools may change only the session their turn belongs to.
+/// Delegated tools may change, or read the transcript of, only the session
+/// their turn belongs to.
 fn delegated_tool_denial(lua: &Lua, session: MakimaId) -> Option<&'static str> {
     let tool = crate::runtime::delegated_tool(lua)?;
     (tool.session != Some(session)).then_some(AgentApiError::DelegatedForeignSession.message())
@@ -439,9 +437,8 @@ lua_table! {
     /// delete them. Session management returns `nil, "no interactive UI
     /// attached"` without a UI. `notify` instead targets a live agent mailbox
     /// directly, so it also works under ACP and SDK frontends. A tool handler
-    /// cannot create, focus or delete sessions, and the functions that change
-    /// a session (`set_title`) accept
-    /// only the session its own turn belongs to. Every function that reads or
+    /// cannot create, focus or delete sessions, and `set_title` and `messages`
+    /// accept only the session its own turn belongs to. Every function that reads or
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
@@ -456,7 +453,7 @@ mod tests {
     use std::fs;
 
     use crate::session_snapshot::not_live;
-    use makima_providers::{ContentBlock, ImageMediaType, ImageSource, Role};
+    use makima_providers::{ContentBlock, Role};
 
     use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
@@ -467,7 +464,7 @@ mod tests {
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
     use makima_storage::defaults::SUPERSEDED;
     use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
-    use mlua::{Table, Value};
+    use mlua::{LuaSerdeExt, Table, Value};
     use serde_json::json;
     use test_case::test_case;
 
@@ -735,78 +732,32 @@ mod tests {
         assert_eq!(first_text(&messages), OTHER_TEXT);
     }
 
-    /// Every block type a plugin can meet, so the documented shape is pinned:
-    /// an image keeps only its media type and redacted thinking is left out.
+    /// One transcript shape for plugins: what `messages` returns is the
+    /// provider message `Agent:history` returns, `display_text` included.
     #[test]
-    fn messages_describe_each_block_type() {
-        const TOOL_USE_ID: &str = "t1";
-        const TOOL_NAME: &str = "bash";
-        const EXPECTED: &str = "user/turn/false=text,image:image/png\n\
-            assistant/turn/false=thinking,tool_use:bash\n\
-            user/turn/false=tool_result:t1:error\n\
-            user/turn/true=text\n\
-            user/observation/false=text";
-        const DESCRIBE: &str = r#"
-            local out = {}
-            for _, m in ipairs(session.messages({ session = id })) do
-                local blocks = {}
-                for _, b in ipairs(m.content) do
-                    local parts = { b.type }
-                    for _, field in ipairs({ "media_type", "name", "tool_use_id", "data" }) do
-                        if b[field] ~= nil then parts[#parts + 1] = field == "data" and "data" or b[field] end
-                    end
-                    if b.is_error then parts[#parts + 1] = "error" end
-                    blocks[#blocks + 1] = table.concat(parts, ":")
-                end
-                out[#out + 1] = m.role .. "/" .. m.kind .. "/" .. tostring(m.hidden)
-                    .. "=" .. table.concat(blocks, ",")
-            end
-            return table.concat(out, "\n")
-        "#;
+    fn messages_have_the_provider_shape() {
         let id = MakimaId::generate();
-        let mut prompt = Message::user(FIRST.into());
-        prompt.content.push(ContentBlock::Image {
-            source: ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")),
-        });
-        let lua = lua_with_headless(
-            id,
-            vec![
-                prompt,
-                Message {
-                    role: Role::Assistant,
-                    content: vec![
-                        ContentBlock::Thinking {
-                            thinking: OTHER_TEXT.into(),
-                            signature: None,
-                        },
-                        ContentBlock::RedactedThinking {
-                            data: OTHER_TEXT.into(),
-                        },
-                        ContentBlock::ToolUse {
-                            id: TOOL_USE_ID.into(),
-                            name: TOOL_NAME.into(),
-                            input: json!({}),
-                            thought_signature: None,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::ToolResult {
-                        tool_use_id: TOOL_USE_ID.into(),
-                        content: OTHER_TEXT.into(),
-                        is_error: true,
-                    }],
-                    ..Default::default()
-                },
-                Message::synthetic(OTHER_TEXT.into()),
-                Message::observation(OTHER_TEXT.into()),
-            ],
-        );
-        lua.globals().set("id", id.to_string()).unwrap();
-        let described: String = smol::block_on(lua.load(DESCRIBE).eval_async()).unwrap();
-        assert_eq!(described, EXPECTED);
+        let mut interrupt = Message::user(FIRST.into());
+        interrupt.display_text = Some(OTHER_TEXT.into());
+        let history = vec![
+            interrupt,
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: OTHER_TEXT.into(),
+                        signature: None,
+                    },
+                    ContentBlock::Text { text: FIRST.into() },
+                ],
+                ..Default::default()
+            },
+            Message::observation(OTHER_TEXT.into()),
+        ];
+        let lua = lua_with_headless(id, history.clone());
+        let code = format!("return session.messages({{ session = '{id}' }})");
+        let messages: Value = smol::block_on(lua.load(&code).eval_async()).unwrap();
+        assert_eq!(lua.from_value::<Vec<Message>>(messages).unwrap(), history);
     }
 
     #[test]

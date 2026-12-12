@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use makima_agent::{AgentEvent, AgentRef, Envelope, SharedMessages};
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, StoredTokenUsage};
-use makima_providers::{ContentBlock, Message, MessageKind, Role, TokenUsage};
+use makima_providers::{Message, TokenUsage};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -80,56 +80,12 @@ pub fn session_usage(
     })
 }
 
-fn block_json(block: &ContentBlock) -> Option<Value> {
-    Some(match block {
-        ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
-        ContentBlock::Thinking { thinking, .. } => json!({ "type": "thinking", "text": thinking }),
-        ContentBlock::RedactedThinking { .. } => return None,
-        ContentBlock::ToolUse {
-            id, name, input, ..
-        } => {
-            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
-        }
-        ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-        } => json!({
-            "type": "tool_result",
-            "tool_use_id": tool_use_id,
-            "content": content,
-            "is_error": is_error,
-        }),
-        ContentBlock::Image { source } => {
-            json!({ "type": "image", "media_type": source.media_type.mime() })
-        }
-    })
-}
-
-/// An image keeps only its media type. A plugin reading history wants to know
-/// one was there, and the base64 payload would cost megabytes per call.
-fn message_json(message: &Message) -> Value {
-    let content: Vec<_> = message.content.iter().filter_map(block_json).collect();
-    json!({
-        "role": match message.role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        },
-        "kind": match message.kind {
-            MessageKind::Turn => "turn",
-            MessageKind::Observation => "observation",
-        },
-        "hidden": message.display_text.as_deref() == Some(""),
-        "content": content,
-    })
-}
-
 /// The newest `last` of {messages} (all of them without `last`), oldest first,
-/// as the array `makima.session.messages()` returns. Only the kept tail is
-/// serialized.
+/// as the array `makima.session.messages()` returns: the provider shape
+/// `Agent:history` has. Only the kept tail is serialized.
 pub fn messages_json(messages: &[Message], last: Option<usize>) -> Value {
     let skip = last.map_or(0, |count| messages.len().saturating_sub(count));
-    Value::Array(messages[skip..].iter().map(message_json).collect())
+    json!(messages[skip..])
 }
 
 /// Tracks headless session status and dispatches Lua autocmds.
