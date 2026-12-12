@@ -380,7 +380,7 @@ Talks to the server at the `base_url` saved by `makima auth login llama-cpp`, el
 ### Claude Agent
 
 - **Id**: `claude-agent`
-- **API**: `your installed `claude``
+- **API**: `local claude executable`
 - **Login**: `makima auth login claude-agent` (Claude Code login)
 
 | Tier | Model | Pricing (in/out per 1M tokens) | Limits |
