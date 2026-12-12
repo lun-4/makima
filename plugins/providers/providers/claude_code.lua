@@ -71,7 +71,7 @@ end
 local function empty_list()
   return makima.json.decode("[]")
 end
-local NULL = makima.json.decode("null")
+local NULL = makima.state.null
 
 local function hex(bytes)
   return (bytes:gsub(".", function(byte)

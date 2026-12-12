@@ -33,7 +33,7 @@ M.CONTINUE_TEXT = "Continue."
 M.INTERRUPTED_RESULTS =
   "An interruption cut these tool calls off for you, but Makima had already run them. Their results:"
 
-local NULL = makima.json.decode("null")
+local NULL = makima.state.null
 local RETRY_NONE = "none"
 local NEXT = "next"
 local AGENT = "agent"

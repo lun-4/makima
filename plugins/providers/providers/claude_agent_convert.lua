@@ -28,7 +28,7 @@ local RATE_LIMITED = 429
 local REJECTED = "rejected"
 local RETRY_NONE = "none"
 local PLAN_WINDOWS = { "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet" }
-local NULL = makima.json.decode("null")
+local NULL = makima.state.null
 
 local function encode(value)
   return assert(makima.json.encode(value))

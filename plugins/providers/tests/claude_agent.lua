@@ -17,7 +17,7 @@ local WEEK_RESET = "2026-02-09T00:00:00+00:00"
 local WEEK_RESET_MS = 1770595200000
 local DENIED_EXIT = "Claude Code exited with code 1: boom"
 local NO_SESSION = "No conversation found with session ID: " .. SESSION
-local NULL = makima.json.decode("null")
+local NULL = makima.state.null
 local TOOL_CALL_PREFIX = "cli-"
 local HANDSHAKE_PREFIX = "mcp-"
 
@@ -241,6 +241,11 @@ local function fake_claude(turns, opts)
       return nil, "stdin is closed"
     end
     local message = makima.json.decode(data)
+    if message.type == "control_request" and message.request.subtype == "apply_flag_settings" then
+      fake.flag_settings = data
+    elseif message.type == "user" then
+      fake.user_line = data
+    end
     fake.written[#fake.written + 1] = message
     if message.type == "control_request" then
       local subtype = message.request.subtype
@@ -470,6 +475,7 @@ t.case("a_turn_streams_text_and_returns_the_reply", function()
     )
 
     local init = fake:requests("initialize")[1]
+    t.has(fake.user_line, '"parent_tool_use_id":null')
     t.same(init.systemPrompt, { "You are terse." })
     t.eq(makima.json.encode(init.skills), "[]")
     t.eq(init.sdkMcpServers, nil)
@@ -868,6 +874,21 @@ t.case("a_session_that_cannot_be_resumed_starts_over_from_the_history", function
     t.eq(has_arg(gone, "--resume=" .. SESSION), true)
     t.eq(has_arg(fresh, "--resume=" .. SESSION), false)
     t.has(fresh:messages("user")[1].message.content[1].text, "<conversation-checkpoint>")
+  end)
+end)
+
+t.case("adaptive_thinking_clears_the_previous_effort_on_the_wire", function()
+  local function reply(f)
+    f:text_reply("m" .. #f.turns, "done")
+  end
+  local fake = fake_claude({ reply, reply })
+  with_fakes({ fake }, function()
+    local convs = new_conversations()
+    local first = request("c1", { user("one") }, { thinking = { kind = "effort", level = "high" } })
+    local result = assert(convs:step(first, t.recorder(), delivered))
+    local history = { user("one"), result.message, user("two") }
+    assert(convs:step(request("c1", history), t.recorder(), delivered))
+    t.has(fake.flag_settings, '"effortLevel":null')
   end)
 end)
 
