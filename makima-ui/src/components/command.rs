@@ -461,7 +461,13 @@ impl CommandPalette {
         };
         let name = command_input.split_whitespace().next()?;
         let command = self.registry.resolve_for(&self.target, name).ok()?;
-        let hint = command.spec().arguments.pending_hint(command_args(input))?;
+        let spec = command.spec();
+        let args = command_args(input);
+        let hint = if args.trim().is_empty() {
+            spec.argument_hint()
+        } else {
+            spec.arguments.pending_hint(args)
+        }?;
         Some(if input.ends_with(char::is_whitespace) {
             hint.to_string()
         } else {
@@ -2085,6 +2091,10 @@ mod tests {
     #[test_case("/deploy prod ", Some("[model] [thinking=value] [fast=true|false]") ; "after_first")]
     #[test_case("/deploy prod a/x thinking=high", Some(" [fast=true|false]") ; "inside_model_options")]
     #[test_case("/deploy prod a/x thinking=high fast=true ", None ; "complete")]
+    #[test_case("/project:read", Some(" <file>") ; "markdown_hint")]
+    #[test_case("/project:read main.rs", None ; "markdown_argument_started")]
+    #[test_case("/prompt  ", Some("<topic> [style]") ; "mcp_hint")]
+    #[test_case("/prompt rust ", None ; "mcp_arguments_started")]
     #[test_case("/unknown ", None ; "unknown_command")]
     fn argument_ghost_shows_what_is_left(input: &str, expected: Option<&str>) {
         let registry = CommandRegistry::new();
@@ -2095,7 +2105,11 @@ mod tests {
             PositionalArgument::optional("model", ArgumentKind::Model),
         ]));
         deploy.argument_completions = vec![None, None];
-        producer.replace(vec![deploy]).unwrap();
+        let mut read = registration("/project:read", "Read");
+        read.spec.docs.argument_hint = Some(Arc::from("<file>"));
+        let mut prompt = registration("/prompt", "Prompt");
+        prompt.spec.docs.argument_hint = Some(Arc::from("<topic> [style]"));
+        producer.replace(vec![deploy, read, prompt]).unwrap();
         let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
         let palette = CommandPalette::new(registry, target);
         assert_eq!(palette.argument_ghost(input).as_deref(), expected);
