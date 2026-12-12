@@ -324,6 +324,7 @@ end
 -- Installs {fakes} as the processes `claude_code.spawn` hands out, in order.
 local function with_fakes(fakes, fn)
   local original = claude_code.spawn
+  local original_clock = claude_code.clock
   local spawned = {}
   claude_code.spawn = function(argv, opts)
     local fake = table.remove(fakes, 1)
@@ -339,6 +340,7 @@ local function with_fakes(fakes, fn)
   end
   local ok, err = pcall(fn, spawned)
   claude_code.spawn = original
+  claude_code.clock = original_clock
   if not ok then
     error(err, 0)
   end
@@ -1049,6 +1051,31 @@ t.case("aliases_can_think_before_any_discovery", function()
   for _, model in ipairs(claude_agent.MODELS) do
     t.eq(model.supports_thinking, true)
   end
+end)
+
+t.case("discovery_shares_one_deadline_across_models_and_unrelated_output", function()
+  local fake = fake_claude({}, { models = { { value = "opus" }, { value = "haiku" } } })
+  with_fakes({ fake }, function()
+    local now = 0
+    claude_code.clock = function()
+      return now
+    end
+    local read = fake.process.read_line
+    local waits = {}
+    function fake.process:read_line(timeout)
+      waits[#waits + 1] = timeout
+      now = now + 6
+      if #waits == 4 then
+        return '{"type":"system"}'
+      end
+      return read(self)
+    end
+    local models = claude_agent.provider().discover(t.provider_ctx({}), {})
+    t.same(waits, { 30, 24, 18, 12, 6 })
+    t.eq(#fake:requests("get_context_usage"), 1)
+    t.same(models, claude_agent.MODELS)
+    t.eq(fake.killed, true)
+  end)
 end)
 
 t.case("discovery_lists_each_model_once_with_its_context_window", function()

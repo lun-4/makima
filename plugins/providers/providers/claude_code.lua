@@ -9,6 +9,8 @@ local M = {}
 M.SERVER_NAME = "makima"
 M.TOOL_PREFIX = "mcp__" .. M.SERVER_NAME .. "__"
 M.MINIMUM_VERSION = { 2, 1, 345 }
+M.clock = os.clock
+M.PROBE_TIMEOUT = "Claude Code probe timed out"
 M.READY_TIMEOUT_SECS = 30
 M.CONTROL_TIMEOUT_SECS = 60
 M.STOP_TIMEOUT_SECS = 5
@@ -254,6 +256,7 @@ function M.start(launch, environ)
   end
   return setmetatable({
     process = process,
+    deadline = launch.deadline,
     tools = M.tool_definitions(launch.tools or {}),
     backlog = {},
     next_request = 0,
@@ -288,9 +291,19 @@ function Session:next(timeout)
   return self:read(timeout)
 end
 
+function Session:expired()
+  return self.deadline and M.clock() >= self.deadline
+end
+
 -- Like `next`, but past the backlog.
 function Session:read(timeout)
   while true do
+    if self.deadline then
+      timeout = math.min(timeout or math.huge, self.deadline - M.clock())
+      if timeout <= 0 then
+        return nil, M.PROBE_TIMEOUT
+      end
+    end
     local line, err = self.process:read_line(timeout)
     if not line then
       if err then
@@ -334,6 +347,9 @@ end
 -- caller is abandoned, except Claude Code's own control requests, which
 -- {on_request} answers.
 function Session:request(subtype, fields, on_request, timeout)
+  if self:expired() then
+    return nil, M.PROBE_TIMEOUT
+  end
   local request_id, send_err = self:send_request(subtype, fields)
   if not request_id then
     return nil, send_err
@@ -432,7 +448,10 @@ function Session:stop()
   if not self.ended then
     self.ended = true
     self.process:close_stdin()
-    while self.process:read_line(M.STOP_TIMEOUT_SECS) do
+    local deadline = math.min(self.deadline or math.huge, M.clock() + M.STOP_TIMEOUT_SECS)
+    local remaining = deadline - M.clock()
+    while remaining > 0 and self.process:read_line(remaining) do
+      remaining = deadline - M.clock()
     end
   end
   self.process:kill()

@@ -138,7 +138,9 @@ end
 -- Starts Claude Code without a prompt, makes no model call, and runs {use}
 -- on its session and `initialize` answer.
 local function probe(command, use)
-  local session, err = claude_code.start({ command = command, persist = false }, makima.uv.os_environ())
+  local deadline = claude_code.clock() + claude_code.READY_TIMEOUT_SECS
+  local launch = { command = command, persist = false, deadline = deadline }
+  local session, err = claude_code.start(launch, makima.uv.os_environ())
   if not session then
     return nil, err
   end
@@ -146,6 +148,9 @@ local function probe(command, use)
   local value, use_err
   if init then
     value, use_err = use(session, init)
+  end
+  if session:expired() then
+    value, use_err = nil, claude_code.PROBE_TIMEOUT
   end
   session:stop()
   return value, init_err or use_err
@@ -156,6 +161,9 @@ end
 local function context_windows(session, models)
   local windows = {}
   for _, row in ipairs(models) do
+    if session:expired() then
+      break
+    end
     if session:request("set_model", { model = row.value }) then
       local context = session:request("get_context_usage", { detail = "summary" })
       local tokens = type(context) == "table" and tonumber(context.rawMaxTokens)
