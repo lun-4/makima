@@ -283,9 +283,12 @@ function Translator:stream_event(event)
     end
   elseif kind == "content_block_delta" then
     local delta = event.delta
-    if delta.type == "text_delta" and delta.text ~= "" then
+    if type(delta) ~= "table" then
+      return {}
+    end
+    if delta.type == "text_delta" and type(delta.text) == "string" and delta.text ~= "" then
       return { { type = "text_delta", text = delta.text } }
-    elseif delta.type == "thinking_delta" and delta.thinking ~= "" then
+    elseif delta.type == "thinking_delta" and type(delta.thinking) == "string" and delta.thinking ~= "" then
       return { { type = "thinking_delta", text = delta.thinking } }
     end
   elseif kind == "content_block_stop" and self.thinking_blocks[event.index] then

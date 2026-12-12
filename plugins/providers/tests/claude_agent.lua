@@ -472,6 +472,19 @@ t.case("versions_older_than_the_minimum_are_refused", function()
   t.has(claude_code.version_error(nil), "did not report")
 end)
 
+t.case("stream_deltas_require_nonempty_strings", function()
+  local translator = convert.translator({})
+  local function events(delta)
+    return translator:stream_event({ type = "content_block_delta", delta = delta })
+  end
+  t.same(events(nil), {})
+  t.same(events({ type = "text_delta" }), {})
+  t.same(events({ type = "thinking_delta" }), {})
+  t.same(events({ type = "text_delta", text = false }), {})
+  t.same(events({ type = "thinking_delta", thinking = "" }), {})
+  t.same(events({ type = "thinking_delta", thinking = "part" }), { { type = "thinking_delta", text = "part" } })
+end)
+
 t.case("a_turn_streams_text_and_returns_the_reply", function()
   local fake = fake_claude({
     function(f)
