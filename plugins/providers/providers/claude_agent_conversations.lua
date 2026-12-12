@@ -517,7 +517,7 @@ function Conversations:open(conversation, request, key)
       pending = {},
       answers = {},
     }
-    local init, init_err = session:initialize(request.system, function(message)
+    local init, init_err = session:close_on_error(session.initialize, request.system, function(message)
       handle_request(live, message)
     end)
     if not init then

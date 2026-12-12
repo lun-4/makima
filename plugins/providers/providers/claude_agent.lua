@@ -144,16 +144,18 @@ local function probe(command, use)
   if not session then
     return nil, err
   end
-  local init, init_err = session:initialize("")
-  local value, use_err
-  if init then
-    value, use_err = use(session, init)
-  end
+  local value, probe_err = session:close_on_error(function(s)
+    local init, init_err = s:initialize("")
+    if not init then
+      return nil, init_err
+    end
+    return use(s, init)
+  end)
   if session:expired() then
-    value, use_err = nil, claude_code.PROBE_TIMEOUT
+    value, probe_err = nil, claude_code.PROBE_TIMEOUT
   end
   session:stop()
-  return value, init_err or use_err
+  return value, probe_err
 end
 
 -- Each model's context window from Claude Code's own accounting; a model it

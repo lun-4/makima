@@ -245,6 +245,7 @@ Session.__index = Session
 -- reports to the model as its own.
 -- The process belongs to the plugin, so it outlives the call that started it.
 function M.start(launch, environ)
+  local tools = M.tool_definitions(launch.tools or {})
   local process, err = M.spawn(M.args(launch), {
     cwd = launch.cwd,
     env = M.env(environ),
@@ -257,11 +258,20 @@ function M.start(launch, environ)
   return setmetatable({
     process = process,
     deadline = launch.deadline,
-    tools = M.tool_definitions(launch.tools or {}),
+    tools = tools,
     backlog = {},
     next_request = 0,
     ended = false,
   }, Session)
+end
+
+function Session:close_on_error(fn, ...)
+  local ok, value, err = pcall(fn, self, ...)
+  if not ok then
+    self:close()
+    error(value, 0)
+  end
+  return value, err
 end
 
 function Session:send(message)
