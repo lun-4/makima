@@ -233,11 +233,11 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "- **`/model <spec>`**: a full `provider/id` spec is used as-is, even if it is not in the discovered list. A fragment is fuzzy-matched against the discovered specs, and a unique match switches to it. Zero or multiple matches flash a note and keep the current model."
+        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches flash a note and keep the current model."
     );
     doc_line!(
         out,
-        "- **`/model [spec] [thinking=value] [fast=true|false]`**: options change the thinking level and fast mode together with the spec, as one change to the selected agent. Options without a spec keep the current model, so `/model thinking=high` only changes thinking. The same options also fit in braces after the spec, as in `/model openai/gpt-5{{thinking=high,fast=true}}`; braces are understood by `/model` only. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports."
+        "- **`/model [model] [thinking=value] [fast=true|false]`**: the selected agent applies the model, thinking level and fast mode in one change. Omitting the model keeps the current one, so `/model thinking=high` only changes thinking. Any `model` argument accepts options in braces immediately after the model name, as in `/model openai/gpt-5{{thinking=high,fast=true}}`. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports."
     );
     doc_line!(
         out,

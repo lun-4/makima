@@ -33,7 +33,7 @@ const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
 const STANDARD_COMMANDS_ALREADY_REGISTERED: &str = "standard commands are already registered";
 const LOCAL_COMMAND_ATTACHMENTS: &str = "local commands cannot include non-text content";
 pub const NONINTERACTIVE_MODEL_USAGE: &str =
-    "Usage: /model [spec] [thinking=value] [fast=true|false]";
+    "Usage: /model [model] [thinking=value] [fast=true|false]";
 pub const FAST_UNSUPPORTED: &str = "Fast mode is unsupported by the current model";
 pub const CONTEXT_RELOADED: &str = "Recorded context reloaded";
 pub const SESSION_RESET_UNSUPPORTED: &str = "this frontend cannot replace the session";
