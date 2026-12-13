@@ -63,6 +63,7 @@ export type Invocation = {
   attempt: number,
   purpose: "agent" | "compaction" | "isolated",
   agent_id: string?,
+  cwd: string?,
 }
 
 -- `tools` holds `{ name, description, input_schema, input_examples? }`.

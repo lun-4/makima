@@ -20,6 +20,7 @@ pub(crate) mod model;
 pub(crate) mod net;
 pub(crate) mod options;
 pub(crate) mod perf;
+pub(crate) mod process;
 pub(crate) mod provider;
 pub(crate) mod registry;
 pub(crate) mod session;
@@ -127,6 +128,10 @@ pub(crate) fn create_makima_global(
     makima.set(
         "fn",
         r#fn::create_fn_table(lua, Arc::clone(&plugin), permissions, ui_action_tx.clone())?,
+    )?;
+    makima.set(
+        "process",
+        process::create_process_table(lua, Arc::clone(&plugin), permissions)?,
     )?;
     split::split__register(&makima, lua)?;
     makima.set("async", r#async::create_async_table(lua)?)?;

@@ -499,6 +499,9 @@ pub struct Invocation {
     pub agent_id: Option<Arc<str>>,
     /// The conversation this one started from, on every request under it.
     pub previous: Option<ConversationLink>,
+    /// The agent's working directory, for a provider whose backend runs
+    /// somewhere; `None` where the request has none, such as an isolated turn.
+    pub cwd: Option<Arc<str>>,
 }
 
 /// Why the host will never send another request for a conversation id.

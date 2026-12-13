@@ -130,6 +130,8 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::model::DOCS,
         &api::net::DOCS,
         &api::net::send::RESPONSE_DOCS,
+        &api::process::DOCS,
+        &api::process::PROCESS_DOCS,
         &api::session::DOCS,
         &api::session_option::DOCS,
         &api::provider::DOCS,

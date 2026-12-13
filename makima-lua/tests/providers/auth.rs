@@ -406,6 +406,7 @@ fn bundled_stream_errors_carry_a_retry_class() {
         purpose: InvocationPurpose::Agent,
         agent_id: None,
         previous: None,
+        cwd: None,
     };
     let error = smol::block_on(bounded(prepared.provider.stream_message(
         &prepared.model,
