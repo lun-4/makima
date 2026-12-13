@@ -16,13 +16,13 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | Command | Description | Mode | Arguments | Frontends |
 |---------|-------------|------|-----------|-----------|
 | `/tasks` | Browse and search tasks | none |  | TUI only |
-| `/compact` | Summarize and compact conversation history | raw (optional) | <instructions> | all |
+| `/compact` | Summarize and compact conversation history | raw (optional) | [instructions] | all |
 | `/new` | Start a new session | none |  | all |
 | `/clear` | Alias for `/new` | none |  | all |
 | `/help` | Show keybindings | none |  | TUI only |
 | `/queue` | Remove items from queue | none |  | TUI only |
-| `/model` | Switch model | typed | [spec] [thinking=value] [fast=true\|false] | all |
-| `/theme` | Switch color theme | typed | <theme> | TUI only |
+| `/model` | Switch model | typed | [model] [thinking=value] [fast=true\|false] | all |
+| `/theme` | Switch color theme | typed | [theme] | TUI only |
 | `/mcp` | Configure MCP servers | none |  | TUI only |
 | `/login` | Authenticate with an LLM provider | none |  | TUI only |
 | `/cd` | Change working directory. Quote paths containing spaces. | typed | [path] | all |
@@ -45,7 +45,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 |---------|-------------|------|-----------|-----------|
 | `/automode` | Toggle bash auto mode (classifier gates every bash command) | none |  | all |
 | `/build` | Switch to build mode (full tool access) | none |  | all |
-| `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [<objective>\|pause\|resume\|clear] | TUI only |
+| `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [objective] | TUI only |
 | `/memory` | View, edit, and delete memory files | none |  | TUI only |
 | `/options` | Browse and change session options | none |  | TUI only |
 | `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |
@@ -83,8 +83,8 @@ Completion callbacks receive the typed argument name as `ctx.argument`, its type
 
 `/model` and `/theme` also accept an argument. While you type it, the palette lists the possible values (model specs, theme names), and submitting resolves the argument without opening the picker:
 
-- **`/model <spec>`**: a full `provider/id` spec is used as-is, even if it is not in the discovered list. A fragment is fuzzy-matched against the discovered specs, and a unique match switches to it. Zero or multiple matches flash a note and keep the current model.
-- **`/model [spec] [thinking=value] [fast=true|false]`**: options change the thinking level and fast mode together with the spec, as one change to the selected agent. Options without a spec keep the current model, so `/model thinking=high` only changes thinking. The same options also fit in braces after the spec, as in `/model openai/gpt-5{thinking=high,fast=true}`; braces are understood by `/model` only. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports.
+- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches flash a note and keep the current model.
+- **`/model [model] [thinking=value] [fast=true|false]`**: the selected agent applies the model, thinking level and fast mode in one change. Omitting the model keeps the current one, so `/model thinking=high` only changes thinking. Any `model` argument accepts options in braces immediately after the model name, as in `/model openai/gpt-5{thinking=high,fast=true}`. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports.
 - **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names flash a note and leave the current theme. With no argument, the picker opens and previews each theme as you navigate.
 
 ## Sessions

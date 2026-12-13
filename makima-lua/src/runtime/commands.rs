@@ -386,18 +386,13 @@ pub(super) fn command_registrations(
         .into_iter()
         .flatten()
         .map(|(name, entry)| {
-            let schema = entry.arguments.positional().map(Arc::from);
-            let argument_completions = schema
-                .as_deref()
-                .into_iter()
-                .flatten()
+            let schema: Option<Arc<[_]>> = entry.arguments.positional().map(Arc::from);
+            let argument_completions = entry
+                .argument_completions
+                .iter()
                 .enumerate()
-                .map(|(index, _)| {
-                    let Some(completion) = entry
-                        .argument_completions
-                        .get(index)
-                        .and_then(Option::as_ref)
-                    else {
+                .map(|(index, completion)| {
+                    let Some(completion) = completion else {
                         return Ok(None);
                     };
                     let callbacks = completion_callbacks(lua, completion, schema.clone())?;
@@ -408,7 +403,7 @@ pub(super) fn command_registrations(
                     Ok(Some(Arc::new(LuaCommandCompletion {
                         plugin: Arc::clone(plugin),
                         command: Arc::clone(name),
-                        argument_index: Some(index),
+                        argument_index: schema.is_some().then_some(index),
                         directory_navigation,
                         callbacks: Some(callbacks),
                         command_generation: entry.generation,
@@ -426,7 +421,7 @@ pub(super) fn command_registrations(
                     arguments: entry.arguments.clone(),
                     docs: CommandDocs {
                         summary: Arc::clone(&entry.description),
-                        argument_hint: entry.argument_hint.clone(),
+                        argument_hint: None,
                     },
                     required_capabilities: if entry.tui_only {
                         TargetCapabilities::from_capability(TargetCapability::InteractiveUi)

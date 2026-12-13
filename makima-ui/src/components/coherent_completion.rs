@@ -116,6 +116,10 @@ impl<K: PartialEq, T> Published<K, T> {
         self.pending = None;
     }
 
+    pub(super) fn key(&self) -> Option<&K> {
+        self.committed.as_ref().map(|entry| &entry.key)
+    }
+
     pub(super) fn value(&self) -> Option<&T> {
         self.committed.as_ref().map(|entry| &entry.value)
     }

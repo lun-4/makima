@@ -6,12 +6,18 @@ use std::{
 
 use thiserror::Error;
 
-use crate::spec::{ModelQuery, parse_model_selection};
+use makima_domain::{ModelOption, ModelSelectionError};
+
+use crate::dispatch::CommandError;
+use crate::spec::{ModelQuery, parse_model_selection, parse_model_selections};
+
+const MODEL_OPTION_FREE_VALUE: &str = "value";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticArgumentKind {
     String,
     Integer,
+    Model,
     Enum(&'static [&'static str]),
     File,
     Directory,
@@ -28,7 +34,10 @@ pub struct StaticPositionalArgument {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticCommandArguments {
     Positional(&'static [StaticPositionalArgument]),
-    Raw { required: bool },
+    Raw {
+        required: bool,
+        name: Option<&'static str>,
+    },
 }
 
 impl StaticPositionalArgument {
@@ -61,6 +70,7 @@ impl From<StaticArgumentKind> for ArgumentKind {
         match kind {
             StaticArgumentKind::String => Self::String,
             StaticArgumentKind::Integer => Self::Integer,
+            StaticArgumentKind::Model => Self::Model,
             StaticArgumentKind::Enum(choices) => {
                 Self::Enum(choices.iter().copied().map(Arc::from).collect())
             }
@@ -195,10 +205,28 @@ impl PositionalArgument {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandArguments {
     Positional(Arc<[PositionalArgument]>),
-    Raw { required: bool },
+    /// Unparsed text; `name` describes it in usage hints.
+    Raw {
+        required: bool,
+        name: Option<Arc<str>>,
+    },
 }
 
 impl CommandArguments {
+    pub fn raw(required: bool) -> Self {
+        Self::Raw {
+            required,
+            name: None,
+        }
+    }
+
+    pub fn named_raw(required: bool, name: impl Into<Arc<str>>) -> Self {
+        Self::Raw {
+            required,
+            name: Some(name.into()),
+        }
+    }
+
     pub fn positional(&self) -> Option<&[PositionalArgument]> {
         match self {
             Self::Positional(arguments) => Some(arguments),
@@ -212,7 +240,7 @@ impl CommandArguments {
     ) -> Result<Option<ParsedArguments>, ArgumentParseError> {
         match self {
             Self::Positional(schema) => parse_positional(input, Arc::clone(schema)).map(Some),
-            Self::Raw { required } => {
+            Self::Raw { required, .. } => {
                 if *required && input.trim().is_empty() {
                     return Err(ArgumentParseError::MissingRaw);
                 }
@@ -222,33 +250,93 @@ impl CommandArguments {
     }
 
     pub fn usage_hint(&self) -> Option<Arc<str>> {
-        let Self::Positional(arguments) = self else {
-            return None;
+        let mut hint = String::new();
+        match self {
+            Self::Raw { required, name } => push_usage(&mut hint, name.as_deref()?, !required),
+            Self::Positional(arguments) => push_arguments(&mut hint, arguments, 0),
+        }
+        (!hint.is_empty()).then(|| Arc::from(hint))
+    }
+
+    /// The usage hint for what `input` has not reached yet: the arguments
+    /// after the last one begun, preceded by the options a model argument
+    /// still lacks.
+    pub fn pending_hint(&self, input: &str) -> Option<Arc<str>> {
+        let schema = match self {
+            Self::Raw { .. } => return self.usage_hint().filter(|_| input.trim().is_empty()),
+            Self::Positional(schema) => schema,
         };
-        if arguments.is_empty() {
+        let tokens = lex_tolerant(input).ok()?;
+        let groups = group_tokens(schema, input, &tokens);
+        let last = match groups.last() {
+            Some((Some(index), tokens)) => Some((*index, *tokens)),
+            Some((None, _)) => return None,
+            None => None,
+        };
+        if open_model_brace(schema, input, input.len()).is_some() {
             return None;
         }
         let mut hint = String::new();
-        for (index, argument) in arguments.iter().enumerate() {
-            if index != 0 {
-                hint.push(' ');
-            }
-            if argument.optional {
-                hint.push('[');
-            } else {
-                hint.push('<');
-            }
-            hint.push_str(&argument.name);
-            if argument.optional {
-                hint.push(']');
-            } else {
-                hint.push('>');
-            }
-            if argument.variadic {
-                hint.push_str("...");
-            }
+        if let Some((index, tokens)) = last
+            && lists_model_options(schema, index)
+            && let Ok(selection) = parse_model_selection(
+                &input[tokens[0].range.start..tokens[tokens.len() - 1].range.end],
+            )
+        {
+            ModelOption::ALL
+                .into_iter()
+                .filter(|option| option.get(&selection.settings).is_none())
+                .for_each(|option| push_model_option(&mut hint, option));
         }
-        Some(Arc::from(hint))
+        let next = last.map_or(0, |(index, _)| index + 1);
+        if last.is_none_or(|(index, _)| !schema[index].variadic) {
+            push_arguments(&mut hint, schema, next);
+        }
+        (!hint.is_empty()).then(|| Arc::from(hint))
+    }
+}
+
+fn push_usage(hint: &mut String, name: &str, optional: bool) {
+    let (open, close) = if optional { ('[', ']') } else { ('<', '>') };
+    hint.push(open);
+    hint.push_str(name);
+    hint.push(close);
+}
+
+/// Trailing options read as positional slots unless nothing follows them, so
+/// only a single model argument in last place lists its options.
+fn lists_model_options(schema: &[PositionalArgument], index: usize) -> bool {
+    let argument = &schema[index];
+    argument.kind == ArgumentKind::Model && !argument.variadic && index + 1 == schema.len()
+}
+
+fn push_arguments(hint: &mut String, schema: &[PositionalArgument], from: usize) {
+    for (index, argument) in schema.iter().enumerate().skip(from) {
+        push_separator(hint);
+        push_usage(hint, &argument.name, argument.optional);
+        if argument.variadic {
+            hint.push_str("...");
+        } else if lists_model_options(schema, index) {
+            ModelOption::ALL
+                .into_iter()
+                .for_each(|option| push_model_option(hint, option));
+        }
+    }
+}
+
+fn push_model_option(hint: &mut String, option: ModelOption) {
+    let value = if option.accepts_free_input() {
+        MODEL_OPTION_FREE_VALUE.to_owned()
+    } else {
+        option.presets().join("|")
+    };
+    push_separator(hint);
+    push_usage(hint, &format!("{}={value}", option.key()), true);
+}
+
+fn push_separator(hint: &mut String) {
+    if !hint.is_empty() {
+        hint.push(' ');
     }
 }
 
@@ -485,6 +573,149 @@ impl fmt::Display for CountExpectation {
     }
 }
 
+/// Walks tokens in order and names the schema argument each one belongs to.
+/// A model argument takes its first token, then the option tokens and open
+/// brace groups that follow it; as the last argument it takes every token left.
+#[derive(Default)]
+struct ArgumentCursor {
+    next: usize,
+    current: Option<usize>,
+    open_brace: bool,
+}
+
+impl ArgumentCursor {
+    fn advance(&mut self, schema: &[PositionalArgument], raw: &str) -> Option<usize> {
+        let continues = self
+            .current
+            .and_then(|index| schema.get(index).map(|argument| (index, argument)))
+            .is_some_and(|(index, argument)| {
+                argument.variadic
+                    || (argument.kind == ArgumentKind::Model
+                        && (self.open_brace || index + 1 == schema.len() || is_model_option(raw)))
+            });
+        if !continues {
+            self.current = (self.next < schema.len()).then_some(self.next);
+            self.next += 1;
+            self.open_brace = false;
+        }
+        let index = self.current?;
+        if schema[index].kind == ArgumentKind::Model && !raw.starts_with(['\'', '"', '\\']) {
+            if let Some(open) = raw.rfind('{') {
+                self.open_brace = !raw[open..].contains('}');
+            } else if raw.contains('}') {
+                self.open_brace = false;
+            }
+        }
+        Some(index)
+    }
+}
+
+fn is_model_option(raw: &str) -> bool {
+    raw.split_once('=')
+        .is_some_and(|(key, _)| ModelOption::from_key(key).is_some())
+}
+
+/// The schema argument that owns the token at `token_index` of `input`; an
+/// index past the last token stands for a new token at the end.
+pub fn argument_for_token<'a>(
+    schema: &'a [PositionalArgument],
+    input: &str,
+    token_index: usize,
+) -> Option<(usize, &'a PositionalArgument)> {
+    let tokens = lex_tolerant(input).unwrap_or_default();
+    let mut cursor = ArgumentCursor::default();
+    let mut index = None;
+    for position in 0..=token_index {
+        let raw = tokens
+            .get(position)
+            .map_or("", |token| &input[token.range.clone()]);
+        index = cursor.advance(schema, raw);
+    }
+    index.map(|index| (index, &schema[index]))
+}
+
+/// The open `{` of the model selection being written at `position`: the brace
+/// must sit in a token of a model argument, outside quotes, and not be closed
+/// before `position`.
+pub fn open_model_brace(
+    schema: &[PositionalArgument],
+    arguments: &str,
+    position: usize,
+) -> Option<usize> {
+    let prefix = arguments.get(..position)?;
+    let tokens = lex_tolerant(prefix).ok()?;
+    let (index, tokens) = group_tokens(schema, prefix, &tokens).pop()?;
+    if schema[index?].kind != ArgumentKind::Model {
+        return None;
+    }
+    let token = tokens
+        .iter()
+        .rev()
+        .find(|token| prefix[token.range.clone()].contains(['{', '}']))?;
+    let raw = &prefix[token.range.clone()];
+    if raw.starts_with(['\'', '"', '\\']) {
+        return None;
+    }
+    let open = raw.rfind('{')?;
+    (!raw[open..].contains('}')).then_some(token.range.start + open)
+}
+
+/// Groups tokens by the schema argument that owns them; `None` collects the
+/// tokens past the schema.
+fn group_tokens<'t>(
+    schema: &[PositionalArgument],
+    input: &str,
+    tokens: &'t [ParsedToken],
+) -> Vec<(Option<usize>, &'t [ParsedToken])> {
+    let mut cursor = ArgumentCursor::default();
+    let mut groups: Vec<(Option<usize>, std::ops::Range<usize>)> = Vec::new();
+    for (position, token) in tokens.iter().enumerate() {
+        let index = cursor.advance(schema, &input[token.range.clone()]);
+        match groups.last_mut() {
+            Some((last, range)) if *last == index => range.end = position + 1,
+            _ => groups.push((index, position..position + 1)),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(index, range)| (index, &tokens[range]))
+        .collect()
+}
+
+fn parse_group(
+    index: usize,
+    argument: &PositionalArgument,
+    input: &str,
+    tokens: &[ParsedToken],
+) -> Result<Vec<ArgumentValue>, ArgumentParseError> {
+    if argument.kind != ArgumentKind::Model {
+        return tokens
+            .iter()
+            .map(|token| parse_value(index, argument, token))
+            .collect();
+    }
+    let span = tokens[0].range.start..tokens[tokens.len() - 1].range.end;
+    let invalid = |message: Arc<str>| ArgumentParseError::Invalid {
+        index,
+        name: Arc::clone(&argument.name),
+        expected: Arc::from(argument.kind.type_name()),
+        message,
+        span: span.clone(),
+    };
+    let selections = parse_model_selections(&input[span.clone()]).map_err(|error| {
+        invalid(match error {
+            CommandError::Producer(message) => message,
+            error => Arc::from(error.to_string()),
+        })
+    })?;
+    if !argument.variadic && selections.len() > 1 {
+        return Err(invalid(Arc::from(
+            ModelSelectionError::MultipleModels.to_string(),
+        )));
+    }
+    Ok(selections.into_iter().map(ArgumentValue::Model).collect())
+}
+
 pub fn parse_completion_prefix_arguments(
     input: &str,
     schema: &[PositionalArgument],
@@ -497,10 +728,10 @@ pub fn parse_completion_prefix_arguments(
     let preceding_count = argument_range.map_or_else(
         || {
             let active_is_last = !input.ends_with(char::is_whitespace) && !tokens.is_empty();
-            let variadic_active = schema
+            let spans_tokens = schema
                 .get(argument_index)
-                .is_some_and(|argument| argument.variadic);
-            if variadic_active {
+                .is_some_and(|argument| argument.variadic || argument.kind == ArgumentKind::Model);
+            if spans_tokens {
                 tokens.len().saturating_sub(usize::from(active_is_last))
             } else {
                 argument_index.min(tokens.len())
@@ -508,35 +739,25 @@ pub fn parse_completion_prefix_arguments(
         },
         |range| tokens.partition_point(|token| token.range.end <= range.start),
     );
-    let mut parsed: Vec<ParsedArgument> = Vec::new();
-    for (index, token) in tokens.iter().take(preceding_count).enumerate() {
-        let Some(argument) = schema
-            .get(index)
-            .or_else(|| schema.last().filter(|argument| argument.variadic))
-        else {
-            break;
-        };
-        let Ok(value) = parse_value(index, argument, token) else {
-            continue;
-        };
-        if argument.variadic
-            && parsed
-                .last()
-                .is_some_and(|previous| previous.name == argument.name)
-        {
-            let previous = parsed.last_mut().expect("checked above");
-            let mut values = previous.values.to_vec();
-            values.push(value);
-            previous.values = values.into();
-        } else {
-            parsed.push(ParsedArgument {
+    group_tokens(schema, input, &tokens[..preceding_count])
+        .into_iter()
+        .map_while(|(index, tokens)| Some((index?, tokens)))
+        .filter_map(|(index, tokens)| {
+            let argument = &schema[index];
+            let values = match parse_group(index, argument, input, tokens) {
+                Ok(values) => values,
+                Err(_) => tokens
+                    .iter()
+                    .filter_map(|token| parse_value(index, argument, token).ok())
+                    .collect(),
+            };
+            (!values.is_empty()).then(|| ParsedArgument {
                 name: Arc::clone(&argument.name),
-                values: Arc::from([value]),
+                values: values.into(),
                 variadic: argument.variadic,
-            });
-        }
-    }
-    parsed.into()
+            })
+        })
+        .collect()
 }
 
 pub fn parse_positional(
@@ -544,59 +765,37 @@ pub fn parse_positional(
     schema: Arc<[PositionalArgument]>,
 ) -> Result<ParsedArguments, ArgumentParseError> {
     let tokens = lex_strict(input)?;
+    let groups = group_tokens(&schema, input, &tokens);
+    let count_error = || ArgumentParseError::Count {
+        expected: positional_count_expectation(&schema),
+        actual: groups
+            .iter()
+            .map(|(owner, tokens)| match owner {
+                Some(index) if schema[*index].kind == ArgumentKind::Model => 1,
+                _ => tokens.len(),
+            })
+            .sum(),
+    };
     let mut arguments = Vec::with_capacity(schema.len());
-    let mut token_index = 0;
+    let mut groups_iter = groups.iter().peekable();
     for (index, argument) in schema.iter().enumerate() {
-        let count = if argument.variadic {
-            tokens.len().saturating_sub(token_index)
-        } else {
-            usize::from(token_index < tokens.len())
-        };
-        if count == 0 && !argument.optional {
-            return Err(ArgumentParseError::Count {
-                expected: positional_count_expectation(&schema),
-                actual: tokens.len(),
-            });
-        }
-        if !argument.variadic && count == 1 {
-            arguments.push(ParsedArgument {
-                name: Arc::clone(&argument.name),
-                values: Arc::from([parse_value(index, argument, &tokens[token_index])?]),
-                variadic: false,
-            });
-            token_index += 1;
-        } else if argument.variadic {
-            let values = tokens[token_index..]
-                .iter()
-                .map(|token| parse_value(index, argument, token))
-                .collect::<Result<Vec<_>, _>>()?;
-            arguments.push(ParsedArgument {
-                name: Arc::clone(&argument.name),
-                values: values.into(),
-                variadic: true,
-            });
-            token_index = tokens.len();
-        } else {
-            let values = argument
+        let values = match groups_iter.next_if(|(owner, _)| *owner == Some(index)) {
+            Some((_, tokens)) => parse_group(index, argument, input, tokens)?,
+            None if !argument.optional => return Err(count_error()),
+            None => argument
                 .kind
                 .default_value()
-                .map(|value| Arc::from([ArgumentValue::Enum(Arc::from(value))]))
-                .unwrap_or_else(|| Arc::from([]));
-            arguments.push(ParsedArgument {
-                name: Arc::clone(&argument.name),
-                values,
-                variadic: false,
-            });
-        }
-        if argument.variadic {
-            break;
-        }
-    }
-    if token_index != tokens.len() {
-        return Err(ArgumentParseError::Count {
-            expected: positional_count_expectation(&schema),
-            actual: tokens.len(),
+                .map(|value| vec![ArgumentValue::Enum(Arc::from(value))])
+                .unwrap_or_default(),
+        };
+        arguments.push(ParsedArgument {
+            name: Arc::clone(&argument.name),
+            values: values.into(),
+            variadic: argument.variadic,
         });
+    }
+    if groups_iter.next().is_some() {
+        return Err(count_error());
     }
     Ok(ParsedArguments::new(tokens, arguments))
 }
@@ -762,6 +961,7 @@ mod tests {
     use super::*;
     use crate::spec::ModelName;
     use makima_domain::{Effort, ModelId, ModelSettingsPatch, ThinkingConfig};
+    use test_case::test_case;
 
     #[test]
     fn lexer_decodes_quotes_and_fragments() {
@@ -796,14 +996,14 @@ mod tests {
 
     #[test]
     fn raw_invocation_checks_trimmed_presence() {
-        let required = CommandArguments::Raw { required: true };
+        let required = CommandArguments::raw(true);
         assert!(matches!(
             required.parse_invocation(" \t\n"),
             Err(ArgumentParseError::MissingRaw)
         ));
         assert_eq!(required.parse_invocation("  hello  ").unwrap(), None);
 
-        let optional = CommandArguments::Raw { required: false };
+        let optional = CommandArguments::raw(false);
         assert_eq!(optional.parse_invocation(" \t\n").unwrap(), None);
     }
 
@@ -856,38 +1056,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_argument_kind_parses_each_token_as_a_selection() {
+    type Selection<'a> = (&'a str, Option<Effort>, Option<bool>);
+
+    fn models(entries: &[Selection]) -> Vec<(Option<ModelName>, ModelSettingsPatch)> {
+        entries
+            .iter()
+            .map(|(model, effort, fast)| {
+                let (provider, id) = model.split_once('/').unwrap();
+                (
+                    Some(ModelName::Id(ModelId::new(provider, id))),
+                    ModelSettingsPatch {
+                        thinking: effort.map(ThinkingConfig::Effort),
+                        fast: *fast,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn model_values(values: &[ArgumentValue]) -> Vec<(Option<ModelName>, ModelSettingsPatch)> {
+        values
+            .iter()
+            .map(|value| match value {
+                ArgumentValue::Model(query) => (query.model.clone(), query.settings),
+                _ => panic!("model argument must parse as model values"),
+            })
+            .collect()
+    }
+
+    #[test_case("a/x", &[("a/x", None, None)] ; "bare")]
+    #[test_case("a/x thinking=high", &[("a/x", Some(Effort::High), None)] ; "trailing_option")]
+    #[test_case("a/x{thinking=high} b/y", &[("a/x", Some(Effort::High), None), ("b/y", None, None)] ; "braces")]
+    #[test_case("a/x b/y thinking=high c/z", &[("a/x", None, None), ("b/y", Some(Effort::High), None), ("c/z", None, None)] ; "option_attaches_to_previous")]
+    #[test_case("a/x{fast=false, thinking=high}", &[("a/x", Some(Effort::High), Some(false))] ; "spaced_braces")]
+    fn variadic_model_argument_groups_selections(input: &str, expected: &[Selection]) {
         let mut model = PositionalArgument::optional("model", ArgumentKind::Model);
         model.variadic = true;
-        let schema: Arc<[PositionalArgument]> = Arc::from([model]);
-        assert_eq!(ArgumentKind::Model.type_name(), "model");
-        let high = ModelSettingsPatch {
-            thinking: Some(ThinkingConfig::Effort(Effort::High)),
-            fast: None,
-        };
-        let gpt = || Some(ModelName::Id(ModelId::new("openai", "gpt-5")));
-        for (input, expected) in [
-            ("openai/gpt-5", vec![(gpt(), ModelSettingsPatch::default())]),
-            (
-                "openai/gpt-5 thinking=high",
-                vec![(gpt(), ModelSettingsPatch::default()), (None, high)],
-            ),
-            ("openai/gpt-5{thinking=high}", vec![(gpt(), high)]),
-        ] {
-            let parsed = parse_positional(input, schema.clone()).unwrap();
-            let values: Vec<_> = parsed
-                .variadic("model")
-                .unwrap()
-                .iter()
-                .map(|value| match value {
-                    ArgumentValue::Model(query) => (query.model.clone(), query.settings),
-                    _ => panic!("model argument must parse as model values"),
-                })
-                .collect();
-            assert_eq!(values, expected);
+        let parsed = parse_positional(input, Arc::from([model])).unwrap();
+        assert_eq!(
+            model_values(parsed.variadic("model").unwrap()),
+            models(expected)
+        );
+    }
+
+    #[test_case("a/x thinking=high rest", true ; "option_then_string")]
+    #[test_case("a/x rest", true ; "string_after_model")]
+    #[test_case("a/x b/y rest", false ; "second_model_is_extra")]
+    fn single_model_argument_hands_off_after_its_options(input: &str, ok: bool) {
+        let schema: Arc<[PositionalArgument]> = Arc::from([
+            PositionalArgument::required("model", ArgumentKind::Model),
+            PositionalArgument::required("rest", ArgumentKind::String),
+        ]);
+        let parsed = parse_positional(input, schema);
+        assert_eq!(parsed.is_ok(), ok, "{parsed:?}");
+        if let Ok(parsed) = parsed {
+            assert_eq!(
+                parsed.get("rest"),
+                Some(&ArgumentValue::String(Arc::from("rest")))
+            );
         }
-        assert!(parse_positional("/no-provider", schema).is_err());
+    }
+
+    #[test_case("a/x b/y" ; "two_models")]
+    #[test_case("/no-provider" ; "malformed_model")]
+    fn last_single_model_argument_rejects(input: &str) {
+        let schema: Arc<[PositionalArgument]> =
+            Arc::from([PositionalArgument::optional("model", ArgumentKind::Model)]);
+        assert!(parse_positional(input, schema).is_err());
     }
 
     #[test]

@@ -1343,7 +1343,7 @@ fn prompt_argument_hint(arguments: &[McpPromptArg]) -> Option<Arc<str>> {
                 if argument.required {
                     format!("<{}>", argument.name)
                 } else {
-                    format!("[<{}>]", argument.name)
+                    format!("[{}]", argument.name)
                 }
             })
             .collect::<Vec<_>>()
@@ -1362,7 +1362,7 @@ fn prompt_registration(
         spec: CommandSpec {
             name: Arc::from(format!("/{}", info.display_name)),
             aliases: Arc::from([]),
-            arguments: makima_commands::CommandArguments::Raw { required: false },
+            arguments: makima_commands::CommandArguments::raw(false),
             docs: CommandDocs {
                 summary: Arc::from(info.description.as_str()),
                 argument_hint: prompt_argument_hint(&info.arguments),

@@ -714,9 +714,12 @@ pub fn validate_registrations(
                     )));
                 }
             }
-        } else if !registration.argument_completions.is_empty() {
+        } else if let CommandArguments::Raw { name, .. } = &registration.spec.arguments
+            && (registration.argument_completions.len() > 1
+                || (name.is_none() && !registration.argument_completions.is_empty()))
+        {
             return Err(RegistrationError::InvalidArgumentSchema(Arc::from(
-                "raw commands cannot have argument completion providers",
+                "raw commands take at most one argument completion provider, and only with a name",
             )));
         }
         for (spelling, alias) in std::iter::once((&registration.spec.name, false))

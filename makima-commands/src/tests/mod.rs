@@ -313,7 +313,7 @@ fn registration_with(
         spec: CommandSpec {
             name: Arc::from(name),
             aliases: aliases.iter().copied().map(Arc::from).collect(),
-            arguments: CommandArguments::Raw { required: false },
+            arguments: CommandArguments::raw(false),
             docs: CommandDocs {
                 summary: Arc::from("test command"),
                 argument_hint: None,

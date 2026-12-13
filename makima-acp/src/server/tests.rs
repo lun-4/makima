@@ -4626,7 +4626,7 @@ fn available_command_projection_tracks_registry_generation() {
             spec: makima_commands::CommandSpec {
                 name: Arc::from("/review"),
                 aliases: Arc::from([]),
-                arguments: makima_commands::CommandArguments::Raw { required: false },
+                arguments: makima_commands::CommandArguments::raw(false),
                 docs: makima_commands::CommandDocs {
                     summary: Arc::from("Review code"),
                     argument_hint: Some(Arc::from("<path>")),

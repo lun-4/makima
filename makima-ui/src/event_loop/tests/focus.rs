@@ -322,7 +322,7 @@ fn restored_custom_turn_commands_have_no_root_authority(isolated: bool) {
                 spec: makima_commands::CommandSpec {
                     name: Arc::from("/restored-turn"),
                     aliases: Arc::from([]),
-                    arguments: makima_commands::CommandArguments::Raw { required: false },
+                    arguments: makima_commands::CommandArguments::raw(false),
                     docs: makima_commands::CommandDocs {
                         summary: Arc::from(PROMPT),
                         argument_hint: None,

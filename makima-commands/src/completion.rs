@@ -7,16 +7,14 @@ use std::sync::{Arc, Mutex, Weak};
 use thiserror::Error;
 
 use crate::arguments::{
-    ArgumentKind, CommandArguments, CompletionEdit, CompletionPolicy, ParsedArgument, QuoteStyle,
-    encode_completion_value, lex_tolerant, parse_completion_prefix_arguments,
+    ArgumentKind, CommandArguments, CompletionEdit, CompletionPolicy, ParsedArgument,
+    PositionalArgument, QuoteStyle, encode_completion_value, open_model_brace,
+    parse_completion_prefix_arguments,
 };
 use crate::completion_providers::CompletionProviders;
 use crate::dispatch::ResolvedCommand;
 use crate::registry::{RegistryInner, normalize};
-use crate::spec::{
-    CommandFuture, CommandId, CompletionSessionId, InvocationTargetId, MODEL_COMMAND_NAME,
-    ProducerId,
-};
+use crate::spec::{CommandFuture, CommandId, CompletionSessionId, InvocationTargetId, ProducerId};
 
 pub const MAX_COMPLETION_CANDIDATES: usize = 640;
 
@@ -172,6 +170,8 @@ pub struct CompletionContext {
     pub argument_name: Option<Arc<str>>,
     pub argument_kind: Option<ArgumentKind>,
     pub argument_range: Option<Range<usize>>,
+    /// The open `{` of the model selection at the cursor, when completing inside one.
+    pub model_brace: Option<usize>,
     pub preceding_arguments: Arc<[ParsedArgument]>,
     pub completion_policy: CompletionPolicy,
     pub enum_default: Option<Arc<str>>,
@@ -250,16 +250,19 @@ fn completion_argument_metadata(
     argument_index: usize,
     argument_range: Option<&Range<usize>>,
 ) -> CompletionArgumentMetadata {
-    let CommandArguments::Positional(schema) = &command.spec().arguments else {
-        return (
-            None,
-            None,
-            Arc::from([]),
-            CompletionPolicy::Default,
-            None,
-            None,
-            CompletionNavigation::Stay,
-        );
+    let schema = match &command.spec().arguments {
+        CommandArguments::Positional(schema) => schema,
+        CommandArguments::Raw { name, .. } => {
+            return (
+                name.clone(),
+                None,
+                Arc::from([]),
+                CompletionPolicy::Default,
+                None,
+                None,
+                CompletionNavigation::Stay,
+            );
+        }
     };
     let descriptor = schema
         .get(argument_index)
@@ -603,37 +606,13 @@ pub struct CompletionInput {
 }
 
 impl CompletionInput {
-    pub fn normalized(mut self, is_model: bool, cursor: usize) -> Self {
-        if !is_model {
-            return self;
-        }
-        let Some(prefix) = self.arguments.get(..cursor) else {
-            return self;
-        };
-        let token_start = match self.argument_range.as_ref() {
-            Some(range) => lex_tolerant(prefix)
-                .ok()
-                .and_then(|tokens| {
-                    tokens
-                        .get(self.argument_index)
-                        .map(|token| token.range.start)
-                })
-                .unwrap_or_else(|| {
-                    prefix[..range.start]
-                        .rfind(char::is_whitespace)
-                        .map_or(0, |index| index + 1)
-                }),
-            None => 0,
-        };
-        let Some(open) = prefix[token_start..]
-            .rfind('{')
-            .map(|open| token_start + open)
-        else {
+    /// Narrows the completed text to the option under the cursor when it sits
+    /// inside an open model brace group.
+    pub fn normalized(mut self, schema: &[PositionalArgument], cursor: usize) -> Self {
+        let Some(open) = open_model_brace(schema, &self.arguments, cursor) else {
             return self;
         };
-        if prefix[open..].contains('}') || prefix[token_start..open].contains(['\'', '"', '\\']) {
-            return self;
-        }
+        let prefix = &self.arguments[..cursor];
         let start = prefix[open + 1..]
             .rfind(',')
             .map_or(open + 1, |comma| open + comma + 2);
@@ -733,18 +712,17 @@ impl CompletionSession {
         input: CompletionInput,
         sink: Option<CompletionSnapshotSink>,
     ) -> CommandFuture<CompletionResult> {
-        let is_model = self.command.spec().name.as_ref() == MODEL_COMMAND_NAME
-            || self
-                .command
-                .spec()
-                .arguments
-                .positional()
-                .and_then(|schema| {
-                    schema
-                        .get(input.argument_index)
-                        .or_else(|| schema.last().filter(|argument| argument.variadic))
-                })
-                .is_some_and(|argument| argument.kind == ArgumentKind::Model);
+        let is_model = self
+            .command
+            .spec()
+            .arguments
+            .positional()
+            .and_then(|schema| {
+                schema
+                    .get(input.argument_index)
+                    .or_else(|| schema.last().filter(|argument| argument.variadic))
+            })
+            .is_some_and(|argument| argument.kind == ArgumentKind::Model);
         let cursor = input.argument_range.as_ref().map(|range| {
             if is_model || input.argument_index == 1 {
                 range.start + input.argument.len()
@@ -752,10 +730,18 @@ impl CompletionSession {
                 range.end
             }
         });
+        let schema = self
+            .command
+            .spec()
+            .arguments
+            .positional()
+            .unwrap_or_default();
         let input = cursor.map_or_else(
             || input.clone(),
-            |cursor| input.clone().normalized(is_model, cursor),
+            |cursor| input.clone().normalized(schema, cursor),
         );
+        let model_brace =
+            cursor.and_then(|cursor| open_model_brace(schema, &input.arguments, cursor));
         let core = Arc::clone(&self.owner.core);
         let (context, cancellation, request_id, providers, old_callback) = {
             let mut state = core.state.lock_unpoisoned();
@@ -788,6 +774,7 @@ impl CompletionSession {
                 argument_name,
                 argument_kind,
                 argument_range: input.argument_range,
+                model_brace,
                 preceding_arguments,
                 completion_policy,
                 enum_default,
@@ -1014,13 +1001,12 @@ fn providers_for(
     }
 
     let custom = context.argument_name.as_deref().and_then(|name| {
-        let descriptor_index = state
-            .command
-            .spec()
-            .arguments
-            .positional()?
-            .iter()
-            .position(|argument| argument.name.as_ref() == name)?;
+        let descriptor_index = match &state.command.spec().arguments {
+            CommandArguments::Positional(schema) => schema
+                .iter()
+                .position(|argument| argument.name.as_ref() == name)?,
+            CommandArguments::Raw { .. } => 0,
+        };
         state
             .argument_completions
             .get(descriptor_index)

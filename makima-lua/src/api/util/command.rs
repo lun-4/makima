@@ -205,7 +205,6 @@ pub(crate) struct CommandEntry {
     pub generation: u64,
     pub handler: RegistryKey,
     pub description: Arc<str>,
-    pub argument_hint: Option<Arc<str>>,
     pub arguments: CommandArguments,
     pub tui_only: bool,
     pub argument_completions: Vec<Option<ArgumentCompletion>>,

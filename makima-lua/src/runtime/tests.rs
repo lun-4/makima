@@ -1091,7 +1091,6 @@ fn command_registration_propagates_completion_callback_clone_errors() {
             generation: 0,
             handler: enqueue_dummy(&lua),
             description: Arc::from("complete"),
-            argument_hint: None,
             arguments: CommandArguments::Positional(Arc::from([
                 makima_commands::PositionalArgument::required(
                     "value",
@@ -1207,8 +1206,7 @@ fn lua_command_handler_generation_rejects_stale_requests() {
             generation: 2,
             handler: new,
             description: Arc::from("new"),
-            argument_hint: None,
-            arguments: CommandArguments::Raw { required: false },
+            arguments: CommandArguments::raw(false),
             tui_only: false,
             argument_completions: Vec::new(),
         },
@@ -1228,7 +1226,7 @@ fn lua_command_rejects_attachments_before_handler_dispatch() {
             spec: CommandSpec {
                 name: Arc::from("/lua-command"),
                 aliases: Arc::from([]),
-                arguments: CommandArguments::Raw { required: false },
+                arguments: CommandArguments::raw(false),
                 docs: CommandDocs {
                     summary: Arc::from("Lua command"),
                     argument_hint: None,
@@ -1288,7 +1286,7 @@ fn enqueue_async_task_inherits_command_invocation() {
             spec: CommandSpec {
                 name: Arc::from("/capture"),
                 aliases: Arc::from([]),
-                arguments: CommandArguments::Raw { required: false },
+                arguments: CommandArguments::raw(false),
                 docs: CommandDocs {
                     summary: Arc::from("capture"),
                     argument_hint: None,
