@@ -855,6 +855,44 @@ t.case("idle_and_waiting_processes_expire_without_another_step", function()
   end)
 end)
 
+-- A tool may run past the limit, so its result must still reach Claude, and
+-- Claude must not read the expiry as the user stopping the call.
+t.case("a_result_after_the_waiting_process_expired_reaches_claude", function()
+  local result = "finished late"
+  local clock = { now = 0 }
+  local expired = fake_claude({
+    function(f)
+      f:text_reply("m1", "ready")
+    end,
+    function(f)
+      f:tool_reply("m2", { "toolu_1" })
+    end,
+  })
+  local successor = fake_claude({
+    function(f)
+      f:text_reply("m3", "done")
+    end,
+  }, { session = FORKED_SESSION })
+  with_fakes({ expired, successor }, function()
+    local convs = new_conversations(nil, clock)
+    local ready = assert(convs:step(request("c1", { user("hello") }), t.recorder(), delivered))
+    local history = { user("hello"), ready.message, user("read") }
+    local call = assert(convs:step(request("c1", history), t.recorder(), delivered))
+    clock.now = conversations.LIMITS.orphan_secs
+    tick()
+    t.eq(expired.killed, true)
+    t.eq(#expired:requests("interrupt"), 0)
+    history[#history + 1] = call.message
+    history[#history + 1] = {
+      role = "user",
+      content = { { type = "tool_result", tool_use_id = "toolu_1", content = result } },
+    }
+    assert(convs:step(request("c1", history), t.recorder(), delivered))
+    t.eq(has_arg(successor, "--resume-session-at=uuid-m1"), true)
+    t.has(assert(makima.json.encode(successor:messages("user"))), result)
+  end)
+end)
+
 t.case("the_last_cancelled_conversation_expires_without_another_step", function()
   local clock = { now = 0 }
   local records = conversations.memory_records()
