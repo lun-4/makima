@@ -16,6 +16,7 @@ use mlua::Lua;
 use crate::EventHandle;
 use crate::api::agent::{origin_json, result_json, selection_json};
 use crate::runtime::{HostId, Request, RequestTx};
+use crate::session_snapshot::messages_json;
 
 pub const TURN_START_EVENT: &str = "TurnStart";
 pub const TURN_END_EVENT: &str = "TurnEnd";
@@ -174,14 +175,14 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
         ActorEvent::CompactionDone {
             status,
             context_size,
-            summary,
+            messages,
             error,
         } => Some((
             COMPACTION_DONE_EVENT,
             json!({
                 "status": status.as_str(),
                 "context_size": context_size,
-                "summary": summary,
+                "messages": messages.map(|messages| messages_json(&messages, None)),
                 "error": error,
             }),
         )),
@@ -213,7 +214,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use makima_providers::TokenUsage;
+    use makima_providers::{Message, TokenUsage};
     use test_case::test_case;
 
     use super::*;
@@ -304,17 +305,18 @@ mod tests {
         context_size: Option<u32>,
         expected: &str,
     ) {
+        let installed = vec![Message::user(SUMMARY.into())];
         let (event, data) = actor_autocmd(ActorEvent::CompactionDone {
             status,
             context_size,
-            summary: Some(SUMMARY.into()),
+            messages: Some(Arc::new(installed.clone())),
             error: None,
         })
         .unwrap();
         assert_eq!(event, COMPACTION_DONE_EVENT);
         assert_eq!(data["status"], expected);
         assert_eq!(data["context_size"], json!(context_size));
-        assert_eq!(data["summary"], SUMMARY);
+        assert_eq!(data["messages"], json!(installed));
         assert!(
             envelope_autocmd(&AgentEvent::CompactionDone {
                 status,

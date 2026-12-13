@@ -266,19 +266,18 @@ impl ActorState {
             CompactionOutcome::Failed { message } => Some(message.clone()),
             _ => None,
         };
-        let summary = report.installed_summary();
         info!(agent_id = %inner.agent_id, ?status, context_size, error, "compaction settled");
         self.emit(ActorEvent::CompactionDone {
             status,
             context_size,
-            summary: summary.clone(),
+            messages: report.installed_messages(),
             error: error.clone(),
         });
         if let Some(events) = events.or(inner.context_event_sender.as_ref()) {
             let _ = events.send(AgentEvent::CompactionDone {
                 status,
                 context_size,
-                summary,
+                summary: report.installed_summary(),
                 error,
                 cost: totals.cost,
                 reported: handle.as_ref().is_some_and(CompactionHandle::is_reported),

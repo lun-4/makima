@@ -177,8 +177,8 @@ pub enum ActorEvent {
     CompactionDone {
         status: CompactionStatus,
         context_size: Option<u32>,
-        /// The summary the new history starts from, when it has one.
-        summary: Option<String>,
+        /// The history a completed compaction installed.
+        messages: Option<Arc<Vec<Message>>>,
         error: Option<String>,
     },
     Close {

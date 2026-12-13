@@ -988,8 +988,9 @@ that a cancel interrupts in the TUI.
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `context_size` and `context_window`.
 `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
-`"cancelled"`). A completed one adds `context_size` and, when its strategy
-wrote one, `summary`; a failed one adds `error`.
+`"cancelled"`). A completed one adds `context_size` and `messages`, the
+history the compaction installed, in the shape `Agent:history` returns; a
+failed one adds `error`.
 
 Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
@@ -5304,8 +5305,9 @@ makima.session.messages({opts})
 
 Reads a live session's main transcript, oldest first, as it stands now:
 tool calls, results and the messages of a running turn included. Read only.
-After a compaction it starts from the summary. Subagent transcripts are not
-in it; `Agent:history` reads one agent, its own or a subagent's.
+After a compaction it starts from the history the compaction installed.
+Subagent transcripts are not in it; `Agent:history` reads one agent, its
+own or a subagent's.
 
 Use it where no `ctx` or agent is at hand, like a `"TurnEnd"` under
 `makima -p`, or to read another open session. A tool handler can read only

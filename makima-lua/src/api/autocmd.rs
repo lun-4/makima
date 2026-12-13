@@ -516,8 +516,9 @@ impl FromLua for ExecOpts {
 /// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 /// `context_size` and `context_window`.
 /// `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
-/// `"cancelled"`). A completed one adds `context_size` and, when its strategy
-/// wrote one, `summary`; a failed one adds `error`.
+/// `"cancelled"`). A completed one adds `context_size` and `messages`, the
+/// history the compaction installed, in the shape `Agent:history` returns; a
+/// failed one adds `error`.
 ///
 /// Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 /// `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,

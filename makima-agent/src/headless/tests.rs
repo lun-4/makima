@@ -2578,12 +2578,13 @@ fn managed_manual_compaction(fail: bool) {
         } else {
             assert_eq!(terminal, ManualCompactionEvent::Completed);
         }
-        let ended = bounded(async {
+        let (ended, installed) = bounded(async {
             loop {
-                if let ActorEvent::CompactionDone { status, .. } =
-                    events.recv_async().await.unwrap()
+                if let ActorEvent::CompactionDone {
+                    status, messages, ..
+                } = events.recv_async().await.unwrap()
                 {
-                    return status;
+                    return (status, messages);
                 }
             }
         })
@@ -2597,6 +2598,7 @@ fn managed_manual_compaction(fail: bool) {
             }
         );
         bounded(actor.runtime_barrier()).await.unwrap();
+        assert_eq!(installed, (!fail).then(|| actor.committed_history()));
         let transcript = actor
             .transcript(crate::actor::TranscriptRequest {
                 through_turn: None,

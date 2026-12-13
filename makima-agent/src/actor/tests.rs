@@ -130,10 +130,11 @@ struct ScriptedState {
     admissions: Mutex<Vec<(String, Option<String>, bool)>>,
 }
 
-/// A report whose strategy wrote a summary, whether or not it got installed.
-fn summarized(outcome: CompactionOutcome) -> CompactionReport {
+/// A report whose strategy rewrote the history, whether or not it got
+/// installed.
+fn rewritten(outcome: CompactionOutcome) -> CompactionReport {
     CompactionReport {
-        summary: Some(COMPACTED.into()),
+        messages: Some(Arc::new(vec![Message::user(COMPACTED.into())])),
         ..CompactionReport::unrun(outcome)
     }
 }
@@ -996,7 +997,7 @@ impl ActorBackend for ScriptedBackend {
                     compactions
                         .settle(
                             op,
-                            summarized(outcome),
+                            rewritten(outcome),
                             false,
                             &EventSender::new(flume::unbounded().0),
                             &RunLedger::default(),
@@ -1075,12 +1076,13 @@ impl ActorBackend for ScriptedBackend {
                         outcome: CompactionOutcome::failed(COMPACT_FAILURE),
                         usage,
                         summary: None,
+                        messages: None,
                     },
                     None,
                 )
             } else {
                 BackendResult::Compacted(
-                    summarized(CompactionOutcome::Completed { context_size: 0 }),
+                    rewritten(CompactionOutcome::Completed { context_size: 0 }),
                     None,
                 )
             }
@@ -3126,13 +3128,14 @@ fn compaction_done_emitted_once_per_path(path: CompactPath, expected: Compaction
             .try_iter()
             .filter_map(|event| match event {
                 ActorEvent::CompactionDone {
-                    status, summary, ..
-                } => Some((status, summary)),
+                    status, messages, ..
+                } => Some((status, messages)),
                 _ => None,
             })
             .collect();
-        let summary = (expected == CompactionStatus::Completed).then(|| COMPACTED.to_owned());
-        assert_eq!(settled, [(expected, summary)]);
+        let installed = (expected == CompactionStatus::Completed)
+            .then(|| Arc::new(vec![Message::user(COMPACTED.into())]));
+        assert_eq!(settled, [(expected, installed)]);
         if !busy {
             let spent = if path == CompactPath::IdleFailed {
                 COMPACT_USAGE
@@ -5597,6 +5600,7 @@ fn billed_compaction() -> CompactionReport {
         },
         usage,
         summary: None,
+        messages: None,
     }
 }
 
