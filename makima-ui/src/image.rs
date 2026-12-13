@@ -16,16 +16,38 @@ const MAX_IMAGE_PIXELS: usize = 8_000_000;
 pub(crate) const MAX_ENCODED_IMAGE_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
 /// Decoder allocation bound: [`MAX_IMAGE_PIXELS`] at four bytes (RGBA) each.
 pub(crate) const MAX_DECODE_ALLOC: u64 = (MAX_IMAGE_PIXELS * 4) as u64;
+/// Stands in for `#`, which `shell_words` reads as the start of a comment. No
+/// path contains it.
+const HASH_PLACEHOLDER: &str = "\0";
 
 pub(crate) fn within_pixel_limit(pixels: u64) -> bool {
     pixels <= MAX_IMAGE_PIXELS as u64
 }
 
+/// Reads `text` as one shell word, since terminals quote a dropped path in
+/// different ways. Unless that names a file, `text` is taken as a raw path.
 pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
-    let trimmed = text.trim().trim_matches('\'');
-    let (path_str, was_file_uri) = match trimmed.strip_prefix("file://") {
-        Some(rest) => (rest.replace("\\ ", " "), true),
-        None => (trimmed.replace("\\ ", " "), false),
+    let text = text.trim();
+    shell_word(text)
+        .and_then(|word| image_path(&word))
+        .filter(|(path, _)| path.is_file())
+        .or_else(|| image_path(&text.trim_matches('\'').replace("\\ ", " ")))
+}
+
+fn shell_word(text: &str) -> Option<String> {
+    // Backslash is the path separator on Windows, not an escape.
+    if cfg!(windows) {
+        return None;
+    }
+    let text = text.replace('#', HASH_PLACEHOLDER);
+    let [word] = shell_words::split(&text).ok()?.try_into().ok()?;
+    Some(word.replace(HASH_PLACEHOLDER, "#"))
+}
+
+fn image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
+    let (path_str, was_file_uri) = match text.strip_prefix("file://") {
+        Some(rest) => (rest, true),
+        None => (text, false),
     };
     if path_str.contains("://") {
         return None;
@@ -38,7 +60,7 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
     let path = if let Some(rest) = path_str.strip_prefix("~/") {
         makima_storage::paths::home()?.join(rest)
     } else {
-        PathBuf::from(&path_str)
+        PathBuf::from(path_str)
     };
     let media_type = media_type_for(&path)?;
     Some((path, media_type))
@@ -73,7 +95,10 @@ fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, S
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use tempfile::tempdir;
     use test_case::test_case;
 
     #[test_case("file:///home/user/photo.png",      "/home/user/photo.png",  ImageMediaType::Png  ; "file_uri_png")]
@@ -95,11 +120,42 @@ mod tests {
         assert_eq!(media, expected_media);
     }
 
+    #[cfg_attr(unix, test_case("{dir}/image\\ \\(14\\).png", "image (14).png" ; "escaped_parens"))]
+    #[cfg_attr(unix, test_case("{dir}/a\\&b\\'c.png", "a&b'c.png" ; "escaped_metachars"))]
+    #[cfg_attr(unix, test_case("'{dir}/it'\\''s (1).png'", "it's (1).png" ; "single_quoted_with_quote"))]
+    #[cfg_attr(unix, test_case("\"{dir}/image (14).png\"", "image (14).png" ; "double_quoted"))]
+    #[cfg_attr(unix, test_case("\"{dir}/shot #1.png\"", "shot #1.png" ; "double_quoted_hash"))]
+    #[cfg_attr(unix, test_case("file://{dir}/image\\ \\(14\\).png", "image (14).png" ; "file_uri_escaped"))]
+    #[cfg_attr(unix, test_case("{dir}/a\\b.png", "a\\b.png" ; "raw_backslash"))]
+    #[test_case("{dir}/image (14).png", "image (14).png" ; "raw_parens")]
+    #[test_case("{dir}/it's.png", "it's.png" ; "raw_quote")]
+    #[test_case("{dir}/shot #1.png", "shot #1.png" ; "raw_hash")]
+    #[test_case("file://{dir}/image (14).png", "image (14).png" ; "file_uri_raw")]
+    fn try_parse_image_path_existing_file(dropped: &str, file_name: &str) {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join(file_name);
+        fs::write(&file, b"").unwrap();
+        let dropped = dropped.replace("{dir}", dir.path().to_str().unwrap());
+        let (path, media) = try_parse_image_path(&dropped).expect("should parse");
+        assert_eq!(path, file);
+        assert_eq!(media, ImageMediaType::Png);
+    }
+
     #[test]
-    fn try_parse_image_path_tilde() {
-        let (path, media) = try_parse_image_path("~/Pictures/photo.jpg").expect("should parse");
+    fn try_parse_image_path_ignores_existing_file_before_hash() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        fs::write(&file, b"").unwrap();
+        let text = format!("{} # comment", file.display());
+        assert!(try_parse_image_path(&text).is_none());
+    }
+
+    #[test_case("~/Pictures/photo.jpg", "Pictures/photo.jpg" ; "plain")]
+    #[test_case("~/my photo.jpg",       "my photo.jpg"       ; "raw_space")]
+    fn try_parse_image_path_tilde(input: &str, expected_in_home: &str) {
+        let (path, media) = try_parse_image_path(input).expect("should parse");
         let home = makima_storage::paths::home().unwrap();
-        assert_eq!(path, home.join("Pictures/photo.jpg"));
+        assert_eq!(path, home.join(expected_in_home));
         assert_eq!(media, ImageMediaType::Jpeg);
     }
 
