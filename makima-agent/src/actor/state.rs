@@ -270,6 +270,7 @@ impl ActorState {
         self.emit(ActorEvent::CompactionDone {
             status,
             context_size,
+            messages: report.installed_messages(),
             error: error.clone(),
         });
         if let Some(events) = events.or(inner.context_event_sender.as_ref()) {

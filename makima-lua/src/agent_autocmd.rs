@@ -16,6 +16,7 @@ use mlua::Lua;
 use crate::EventHandle;
 use crate::api::agent::{origin_json, result_json, selection_json};
 use crate::runtime::{HostId, Request, RequestTx};
+use crate::session_snapshot::messages_json;
 
 pub const TURN_START_EVENT: &str = "TurnStart";
 pub const TURN_END_EVENT: &str = "TurnEnd";
@@ -24,18 +25,19 @@ pub const AGENT_CLOSED_EVENT: &str = "AgentClosed";
 pub const CONFIG_CHANGED_EVENT: &str = "ConfigChanged";
 pub const COMPACTION_STARTED_EVENT: &str = "CompactionStarted";
 pub const COMPACTION_DONE_EVENT: &str = "CompactionDone";
+pub const TOOL_START_EVENT: &str = "ToolStart";
+pub const TOOL_DONE_EVENT: &str = "ToolDone";
 pub const SESSION_CWD_CHANGED_EVENT: &str = "SessionCwdChanged";
 
 /// Fires the autocmd for one envelope a frontend read from {root}'s graph.
 pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
-    let Some((event, data)) = envelope_autocmd(&envelope.event) else {
-        return;
-    };
     let agent = match &envelope.subagent {
         Some(subagent) => root.manager().reference(subagent.agent_id),
         None => root.clone(),
     };
-    handle.fire_agent_autocmd(event, agent, data);
+    if let Some((event, data)) = envelope_autocmd(&envelope.event) {
+        handle.fire_agent_autocmd(event, agent, data);
+    }
 }
 
 /// Fires the lifecycle autocmds of every agent in {manager}'s graph until
@@ -96,8 +98,22 @@ impl IdleFilter {
 
 fn envelope_autocmd(event: &AgentEvent) -> Option<(&'static str, Value)> {
     match event {
-        AgentEvent::ToolStart(e) => Some(("ToolStart", json!({ "tool_id": e.id, "tool": e.tool }))),
-        AgentEvent::ToolDone(e) => Some(("ToolDone", json!({ "tool_id": e.id, "tool": e.tool }))),
+        AgentEvent::ToolStart(e) => {
+            Some((TOOL_START_EVENT, json!({ "tool_id": e.id, "tool": e.tool })))
+        }
+        AgentEvent::ToolDone(e) => {
+            let mut data = json!({
+                "tool_id": e.id,
+                "tool": e.tool,
+                "is_error": e.is_error,
+                "bytes": e.output.text_len(),
+            });
+            if let Some(run) = &e.run {
+                data["input"] = Value::clone(&run.input);
+                data["duration_ms"] = json!(run.duration.as_millis() as u64);
+            }
+            Some((TOOL_DONE_EVENT, data))
+        }
         AgentEvent::CompactionStarted {
             strategy,
             context_size,
@@ -120,6 +136,7 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
             turn_id,
             provenance,
             config,
+            text,
             ..
         } => Some((
             TURN_START_EVENT,
@@ -127,6 +144,7 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
                 "turn_id": turn_id.to_string(),
                 "origin": origin_json(&provenance),
                 "selection": config.map(|commit| selection_json(&commit.config)),
+                "text": text,
             }),
         )),
         ActorEvent::End(result) => {
@@ -157,10 +175,16 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
         ActorEvent::CompactionDone {
             status,
             context_size,
+            messages,
             error,
         } => Some((
             COMPACTION_DONE_EVENT,
-            json!({ "status": status.as_str(), "context_size": context_size, "error": error }),
+            json!({
+                "status": status.as_str(),
+                "context_size": context_size,
+                "messages": messages.map(|messages| messages_json(&messages, None)),
+                "error": error,
+            }),
         )),
         ActorEvent::Close { lifecycle, .. } => Some((
             AGENT_CLOSED_EVENT,
@@ -184,10 +208,13 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use makima_agent::{
-        AgentId, CompactionStatus, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
-        TurnProvenance, TurnResult,
+        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolRun, TurnCancellationReason,
+        TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
     };
-    use makima_providers::TokenUsage;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use makima_providers::{Message, TokenUsage};
     use test_case::test_case;
 
     use super::*;
@@ -278,15 +305,18 @@ mod tests {
         context_size: Option<u32>,
         expected: &str,
     ) {
+        let installed = vec![Message::user(SUMMARY.into())];
         let (event, data) = actor_autocmd(ActorEvent::CompactionDone {
             status,
             context_size,
+            messages: Some(Arc::new(installed.clone())),
             error: None,
         })
         .unwrap();
         assert_eq!(event, COMPACTION_DONE_EVENT);
         assert_eq!(data["status"], expected);
         assert_eq!(data["context_size"], json!(context_size));
+        assert_eq!(data["messages"], json!(installed));
         assert!(
             envelope_autocmd(&AgentEvent::CompactionDone {
                 status,
@@ -315,6 +345,61 @@ mod tests {
             data,
             json!({ "strategy": STRATEGY, "context_size": CONTEXT_SIZE, "context_window": WINDOW })
         );
+    }
+
+    const TOOL_ID: &str = "t1";
+    const TOOL_NAME: &str = "bash";
+    const CALL_DURATION: Duration = Duration::from_millis(1500);
+    const TOOL_COMMAND: &str = "cargo test";
+    const TOOL_OUTPUT: &str = "ok";
+    const SUMMARY: &str = "the summary";
+    const PROMPT: &str = "fix the build";
+
+    /// A budget plugin charges what ran, so a call that never started has no
+    /// input or duration to charge.
+    #[test_case(true ; "ran")]
+    #[test_case(false ; "never_started")]
+    fn tool_done_carries_the_call_only_when_it_ran(ran: bool) {
+        let input = json!({ "command": TOOL_COMMAND });
+        let (event, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            id: TOOL_ID.into(),
+            tool: TOOL_NAME.into(),
+            output: ToolOutput::Plain(TOOL_OUTPUT.to_owned().into()),
+            is_error: !ran,
+            annotation: None,
+            written_path: None,
+            run: ran.then(|| ToolRun {
+                input: Arc::new(input.clone()),
+                duration: CALL_DURATION,
+            }),
+        })))
+        .unwrap();
+        assert_eq!(event, TOOL_DONE_EVENT);
+        let mut expected = json!({
+            "tool_id": TOOL_ID,
+            "tool": TOOL_NAME,
+            "is_error": !ran,
+            "bytes": TOOL_OUTPUT.len(),
+        });
+        if ran {
+            expected["input"] = input;
+            expected["duration_ms"] = json!(CALL_DURATION.as_millis() as u64);
+        }
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn turn_start_carries_the_message_that_started_it() {
+        let (name, data) = actor_autocmd(ActorEvent::Start {
+            agent_id: AgentId::generate(),
+            turn_id: TurnId::generate(),
+            provenance: TurnProvenance::default(),
+            config: None,
+            text: PROMPT.into(),
+        })
+        .unwrap();
+        assert_eq!(name, TURN_START_EVENT);
+        assert_eq!(data["text"], PROMPT);
     }
 
     /// Idle after a config-only commit settles no new work, so only the idle

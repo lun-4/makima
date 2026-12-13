@@ -1629,6 +1629,7 @@ makima.api.register_tool({
             focus = function() return makima.session.focus(input.session) end,
             delete = function() return makima.session.delete(input.session) end,
             read = function() return makima.session.read({}) end,
+            messages = function() return makima.session.messages({ session = input.session }) end,
         }
         local _, err = calls[input.call]()
         return tostring(err)
@@ -1637,6 +1638,7 @@ makima.api.register_tool({
 "#;
 
 #[test_case::test_case("set_title", AgentApiError::DelegatedForeignSession.message() ; "set_title")]
+#[test_case::test_case("messages", AgentApiError::DelegatedForeignSession.message() ; "messages")]
 #[test_case::test_case("new", AgentApiError::DelegatedSessionLifecycle.message() ; "new")]
 #[test_case::test_case("focus", AgentApiError::DelegatedSessionLifecycle.message() ; "focus")]
 #[test_case::test_case("delete", AgentApiError::DelegatedSessionLifecycle.message() ; "delete")]

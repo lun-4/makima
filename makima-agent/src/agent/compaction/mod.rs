@@ -99,12 +99,13 @@ impl CompactionOutcome {
 
 /// What one compaction produced, and the spend of everything it ran, which
 /// settlement charges to whoever compacted. `summary` is the assistant text
-/// of the checkpoint it installed.
+/// of the checkpoint it installed, `messages` the whole history it installed.
 #[derive(Debug)]
 pub struct CompactionReport {
     pub outcome: CompactionOutcome,
     pub usage: Arc<RunLedger>,
     pub summary: Option<String>,
+    pub messages: Option<Arc<Vec<Message>>>,
 }
 
 impl CompactionReport {
@@ -113,14 +114,22 @@ impl CompactionReport {
             outcome,
             usage: Arc::default(),
             summary: None,
+            messages: None,
         }
+    }
+
+    fn completed(&self) -> bool {
+        matches!(self.outcome, CompactionOutcome::Completed { .. })
     }
 
     /// The summary to report, which only a completed compaction installed.
     pub fn installed_summary(&self) -> Option<String> {
-        matches!(self.outcome, CompactionOutcome::Completed { .. })
-            .then(|| self.summary.clone())
-            .flatten()
+        self.completed().then(|| self.summary.clone()).flatten()
+    }
+
+    /// The history to report, which only a completed compaction installed.
+    pub fn installed_messages(&self) -> Option<Arc<Vec<Message>>> {
+        self.completed().then(|| self.messages.clone()).flatten()
     }
 }
 
@@ -525,6 +534,7 @@ async fn compact(
         outcome,
         usage: Arc::clone(&usage),
         summary: None,
+        messages: None,
     };
     let Some(strategy) = strategy else {
         return report(CompactionError::NoStrategy.into());
@@ -621,6 +631,7 @@ async fn compact(
     }
     CompactionReport {
         summary,
+        messages: Some(Arc::clone(&history.snapshot().messages)),
         ..report(CompactionOutcome::Completed { context_size })
     }
 }

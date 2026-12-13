@@ -71,7 +71,7 @@ impl AgentApiError {
                 "delegated tool handlers cannot change session modes, global modes or preferences; address the tool's own agent through ctx instead"
             }
             Self::DelegatedForeignSession => {
-                "delegated tool handlers can only change the session their turn belongs to"
+                "delegated tool handlers can only use the session their turn belongs to"
             }
             Self::DelegatedSessionLifecycle => {
                 "delegated tool handlers cannot create, focus or delete sessions"

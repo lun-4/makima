@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use event_listener::Event;
 use flume::{Receiver, Sender, TrySendError};
@@ -19,6 +20,7 @@ use makima_providers::{
 };
 use makima_storage::session_state::MeasuredTip;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
@@ -27,6 +29,8 @@ use crate::session::AnswerKey;
 
 pub const NO_FILES_FOUND: &str = "No files found";
 const CHECKPOINT_FAILED_PREFIX: &str = "failed to checkpoint completed turn";
+const TODO_LIST_TEXT: &str = "ok";
+const INSTRUCTIONS_HEADER: &str = "\n\n---\nInstructions from: ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepFileEntry {
@@ -133,11 +137,18 @@ pub struct InstructionBlock {
 
 fn append_instructions(out: &mut String, blocks: &[InstructionBlock]) {
     for block in blocks {
-        out.push_str("\n\n---\nInstructions from: ");
+        out.push_str(INSTRUCTIONS_HEADER);
         out.push_str(&block.path);
         out.push('\n');
         out.push_str(&block.content);
     }
+}
+
+fn instructions_len(blocks: &[InstructionBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| INSTRUCTIONS_HEADER.len() + block.path.len() + 1 + block.content.len())
+        .sum()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,7 +345,7 @@ impl ToolOutput {
     pub fn as_text(&self) -> String {
         match self {
             Self::Diff { summary, .. } => summary.clone(),
-            Self::TodoList(_) => "ok".into(),
+            Self::TodoList(_) => TODO_LIST_TEXT.into(),
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
                 let mut out = t.text.clone();
                 if let Some(blocks) = &t.instructions {
@@ -350,6 +361,21 @@ impl ToolOutput {
                 out
             }
             _ => self.as_display_text(),
+        }
+    }
+
+    /// `as_text().len()`, without building the text for the variants that
+    /// already hold it.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Diff { summary, .. } => summary.len(),
+            Self::TodoList(_) => TODO_LIST_TEXT.len(),
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
+                t.text.len() + t.instructions.as_deref().map_or(0, instructions_len)
+            }
+            Self::Image { text, .. } => text.len(),
+            Self::Instructions { blocks } => instructions_len(blocks),
+            Self::ReadCode { .. } | Self::GrepResult { .. } => self.as_text().len(),
         }
     }
 
@@ -446,6 +472,17 @@ pub struct ToolDoneEvent {
     pub is_error: bool,
     pub annotation: Option<String>,
     pub written_path: Option<String>,
+    /// `None` for a call that never started executing, like a denied one.
+    #[serde(skip)]
+    pub run: Option<ToolRun>,
+}
+
+/// What a call executed with and how long the execution alone took, without
+/// the wait for a permission or a file lock before it.
+#[derive(Debug, Clone)]
+pub struct ToolRun {
+    pub input: Arc<Value>,
+    pub duration: Duration,
 }
 
 const UNKNOWN_TOOL: &str = "unknown";
@@ -460,6 +497,7 @@ impl ToolDoneEvent {
             is_error: true,
             annotation: None,
             written_path: None,
+            run: None,
         }
     }
 
@@ -1600,6 +1638,7 @@ impl SessionEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use makima_providers::ImageMediaType;
     use test_case::test_case;
 
     #[test]
@@ -1931,6 +1970,7 @@ mod tests {
                 is_error: false,
                 annotation: None,
                 written_path: None,
+                run: None,
             },
             ToolDoneEvent {
                 id: "t2".into(),
@@ -1939,6 +1979,7 @@ mod tests {
                 is_error: true,
                 annotation: None,
                 written_path: None,
+                run: None,
             },
         ]);
         assert!(matches!(msg.role, Role::User));
@@ -1967,6 +2008,7 @@ mod tests {
             is_error: false,
             annotation: None,
             written_path: None,
+            run: None,
         };
 
         let msg = tool_results(vec![
@@ -2022,6 +2064,51 @@ mod tests {
         assert_eq!(output.as_display_text(), expected);
     }
 
+    fn instructed(text: &str) -> TextOutput {
+        TextOutput {
+            text: text.into(),
+            instructions: Some(vec![InstructionBlock {
+                path: "AGENTS.md".into(),
+                content: "do stuff".into(),
+            }]),
+            state: None,
+        }
+    }
+
+    #[test_case(ToolOutput::Plain(instructed("plain")) ; "plain_with_instructions")]
+    #[test_case(ToolOutput::Markdown("markdown".to_owned().into()) ; "markdown")]
+    #[test_case(ToolOutput::ReadDir(instructed("dir")) ; "read_dir")]
+    #[test_case(ToolOutput::Diff {
+        path: "a.rs".into(),
+        before: "old".into(),
+        after: "new".into(),
+        summary: "Updated".into(),
+    } ; "diff")]
+    #[test_case(ToolOutput::TodoList(Vec::new()) ; "todo_list")]
+    #[test_case(ToolOutput::Instructions {
+        blocks: instructed("").instructions.unwrap(),
+    } ; "instructions")]
+    #[test_case(ToolOutput::ReadCode {
+        path: "a.rs".into(),
+        start_line: 1,
+        lines: vec!["fn main()".into()],
+        total_lines: 10,
+        instructions: instructed("").instructions,
+    } ; "read_code")]
+    #[test_case(ToolOutput::Image {
+        source: ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")),
+        text: "a picture".into(),
+    } ; "image")]
+    #[test_case(ToolOutput::GrepResult {
+        entries: vec![GrepFileEntry {
+            path: "a.rs".into(),
+            groups: Vec::new(),
+        }],
+    } ; "grep")]
+    fn text_len_matches_as_text(output: ToolOutput) {
+        assert_eq!(output.text_len(), output.as_text().len());
+    }
+
     #[test]
     fn read_code_as_text_includes_instructions() {
         let output = ToolOutput::ReadCode {
@@ -2049,6 +2136,7 @@ mod tests {
             is_error: false,
             annotation: None,
             written_path: Some("/plans/slug.md".into()),
+            run: None,
         };
         assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
 
@@ -2173,6 +2261,7 @@ mod tests {
             is_error,
             annotation: None,
             written_path,
+            run: None,
         };
         assert_eq!(event.written_path(), expected);
     }

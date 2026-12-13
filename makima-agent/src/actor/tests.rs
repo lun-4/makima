@@ -130,6 +130,15 @@ struct ScriptedState {
     admissions: Mutex<Vec<(String, Option<String>, bool)>>,
 }
 
+/// A report whose strategy rewrote the history, whether or not it got
+/// installed.
+fn rewritten(outcome: CompactionOutcome) -> CompactionReport {
+    CompactionReport {
+        messages: Some(Arc::new(vec![Message::user(COMPACTED.into())])),
+        ..CompactionReport::unrun(outcome)
+    }
+}
+
 /// Scripted backend with an optional gate and a scripted outcome sequence.
 /// `run_turn` always polls the interrupt source exactly once (before the
 /// gate), which makes the root-fold and interrupt-extraction tests
@@ -988,7 +997,7 @@ impl ActorBackend for ScriptedBackend {
                     compactions
                         .settle(
                             op,
-                            CompactionReport::unrun(outcome),
+                            rewritten(outcome),
                             false,
                             &EventSender::new(flume::unbounded().0),
                             &RunLedger::default(),
@@ -1067,11 +1076,15 @@ impl ActorBackend for ScriptedBackend {
                         outcome: CompactionOutcome::failed(COMPACT_FAILURE),
                         usage,
                         summary: None,
+                        messages: None,
                     },
                     None,
                 )
             } else {
-                BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+                BackendResult::Compacted(
+                    rewritten(CompactionOutcome::Completed { context_size: 0 }),
+                    None,
+                )
             }
         })
     }
@@ -1446,6 +1459,31 @@ fn text_attempt_retry_and_reconcile_returns_last_response(streamed: bool) {
     output.append_text(LATE);
     ticket.resolve(outcome);
     assert_eq!(ticket.peek_result().unwrap().text, FINAL);
+}
+
+#[test]
+fn turn_start_carries_the_admitted_message() {
+    const PROMPT: &str = "fix the build";
+    smol::block_on(async {
+        let (actor, task) = spawn(ScriptedBackend::new());
+        let events = actor.subscribe_events();
+        actor
+            .submit(
+                input(PROMPT),
+                None,
+                PROMPT.into(),
+                super::TurnAdmissionOptions::default(),
+            )
+            .unwrap();
+        let text = loop {
+            if let ActorEvent::Start { text, .. } = events.recv_async().await.unwrap() {
+                break text;
+            }
+        };
+        assert_eq!(text, PROMPT);
+        actor.close();
+        task.await;
+    });
 }
 
 #[test_case::test_case(false; "complete")]
@@ -3089,11 +3127,15 @@ fn compaction_done_emitted_once_per_path(path: CompactPath, expected: Compaction
         let settled: Vec<_> = events
             .try_iter()
             .filter_map(|event| match event {
-                ActorEvent::CompactionDone { status, .. } => Some(status),
+                ActorEvent::CompactionDone {
+                    status, messages, ..
+                } => Some((status, messages)),
                 _ => None,
             })
             .collect();
-        assert_eq!(settled, [expected]);
+        let installed = (expected == CompactionStatus::Completed)
+            .then(|| Arc::new(vec![Message::user(COMPACTED.into())]));
+        assert_eq!(settled, [(expected, installed)]);
         if !busy {
             let spent = if path == CompactPath::IdleFailed {
                 COMPACT_USAGE
@@ -5558,6 +5600,7 @@ fn billed_compaction() -> CompactionReport {
         },
         usage,
         summary: None,
+        messages: None,
     }
 }
 

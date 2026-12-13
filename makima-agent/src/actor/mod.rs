@@ -156,6 +156,8 @@ pub enum ActorEvent {
         turn_id: TurnId,
         provenance: TurnProvenance,
         config: Option<ConfigCommit>,
+        /// The message that started the turn, empty when none did.
+        text: String,
     },
     End(TurnResult),
     SubmissionConsumed(PendingSubmission),
@@ -175,6 +177,8 @@ pub enum ActorEvent {
     CompactionDone {
         status: CompactionStatus,
         context_size: Option<u32>,
+        /// The history a completed compaction installed.
+        messages: Option<Arc<Vec<Message>>>,
         error: Option<String>,
     },
     Close {

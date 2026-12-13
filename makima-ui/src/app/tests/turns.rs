@@ -451,6 +451,7 @@ fn tool_lifecycle_events_name_the_tool() {
         is_error: false,
         annotation: None,
         written_path: None,
+        run: None,
     }))));
 
     let (event, data) = probe.try_recv_autocmd().expect("ToolDone fired");
@@ -754,6 +755,7 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
         is_error: false,
         annotation: None,
         written_path: None,
+        run: None,
     }))));
     rendered(&mut app);
     for c in LATE_TEXT.chars() {

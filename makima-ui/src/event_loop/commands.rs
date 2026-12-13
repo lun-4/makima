@@ -10,7 +10,7 @@ use makima_commands::{
 };
 use makima_domain::id::{MakimaId, MakimaIdParseError};
 use makima_lua::orchestration::PinnedCommandTarget;
-use makima_lua::session_snapshot::{SessionSnapshot, session_usage};
+use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
 use makima_lua::{SessionRequest, UiReply};
 use makima_providers::ModelSelectionPatch;
 use makima_storage::StateDir;
@@ -313,6 +313,13 @@ impl EventLoop<'_> {
             SessionRequest::Read { id } => Some(
                 self.position(id)
                     .map(|idx| self.session_snapshot_json(idx))
+                    .ok_or_else(|| NOT_LIVE_ERR.into()),
+            ),
+            SessionRequest::Messages { id, last } => Some(
+                self.position(id)
+                    .map(|idx| {
+                        messages_json(&self.sessions[idx].handles.history.load().messages, last)
+                    })
                     .ok_or_else(|| NOT_LIVE_ERR.into()),
             ),
             SessionRequest::New { prompt, focus } => {

@@ -2,10 +2,12 @@
 //! the UI event loop, which owns live runtimes and storage. `notify` posts
 //! directly to the agent mailbox so synchronous callbacks can use it.
 
+use std::sync::Arc;
+
 use makima_agent::SessionMailbox;
 use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_fn, lua_table};
-use makima_providers::{ModelSettingsPatch, ThinkingConfig};
+use makima_providers::{Message, ModelSettingsPatch, ThinkingConfig};
 use makima_storage::defaults::DefaultsStore;
 use mlua::{Lua, Result as LuaResult, Value};
 use serde::Deserialize;
@@ -16,6 +18,7 @@ use crate::api::util::command::{SessionRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::session_snapshot::messages_json;
 
 /// Answers `makima.session.read` for a driver that has no UI to ask. Takes the
 /// session id from Lua and returns a serialized
@@ -23,7 +26,17 @@ use crate::api::util::pair::{Pair, err_pair, try_pair};
 pub type SessionSnapshotFn =
     Box<dyn Fn(MakimaId) -> Result<serde_json::Value, String> + Send + Sync + 'static>;
 
-pub struct SessionSnapshotSlot(pub SessionSnapshotFn);
+/// Answers `makima.session.messages` for a driver that has no UI to ask, from
+/// the session's own history mirror.
+pub type SessionMessagesFn =
+    Box<dyn Fn(MakimaId) -> Result<Arc<Vec<Message>>, String> + Send + Sync + 'static>;
+
+/// The session reads a headless driver answers itself, since it owns its one
+/// session and has no event loop to round-trip through.
+pub struct HeadlessSession {
+    pub snapshot: SessionSnapshotFn,
+    pub messages: SessionMessagesFn,
+}
 
 /// Present in print, which saves nothing.
 pub(crate) struct NoPreferences;
@@ -51,6 +64,12 @@ struct ReadOpts {
 }
 
 #[derive(Deserialize)]
+struct MessagesOpts {
+    session: Option<String>,
+    last: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct NewSessionOpts {
     prompt: Option<String>,
     #[serde(default)]
@@ -70,7 +89,7 @@ struct SetTitleOpts {
     title: String,
 }
 
-from_lua_serde!(ReadOpts, SetTitleOpts);
+from_lua_serde!(ReadOpts, MessagesOpts, SetTitleOpts);
 
 /// The session id an options table must name: missing or malformed is an error.
 fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
@@ -192,14 +211,67 @@ async fn read(
     opts: ReadOpts,
 ) -> LuaResult<Pair<Value>> {
     let id = try_pair!(required_session(opts.session));
-    if let Some(slot) = lua.app_data_ref::<SessionSnapshotSlot>() {
-        return match (slot.0)(id) {
+    if let Some(session) = lua.app_data_ref::<HeadlessSession>() {
+        return match (session.snapshot)(id) {
             Ok(value) => Ok((Some(json_to_lua(&lua, &value)?), None)),
             Err(msg) => Ok(err_pair(msg)),
         };
     }
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Session {
         req: SessionRequest::Read { id },
+        reply_tx,
+    })
+    .await
+}
+
+/// Reads a live session's main transcript, oldest first, as it stands now:
+/// tool calls, results and the messages of a running turn included. Read only.
+/// After a compaction it starts from the history the compaction installed.
+/// Subagent transcripts are not in it; `Agent:history` reads one agent, its
+/// own or a subagent's.
+///
+/// Use it where no `ctx` or agent is at hand, like a `"TurnEnd"` under
+/// `makima -p`, or to read another open session. A tool handler can read only
+/// the session its own turn belongs to.
+///
+/// Works in the TUI and in the drivers that keep a live session: `makima -p`,
+/// SDK and ACP. `ctx:session_id()` and the `session_id` in agent events name
+/// the session to pass.
+///
+/// @param opts table Options:
+///   `session` (string) required id of a live session.
+///   `last` (integer?) only the newest `last` messages. The cut can separate a
+///   tool result from its call.
+/// @return (table|nil, string|nil) Array of messages in the shape `Agent:history` returns, or nil and an error.
+/// @example
+/// local msgs = makima.session.messages({ session = ev.data.session_id, last = 1 })
+/// for _, block in ipairs(msgs and msgs[1] and msgs[1].content or {}) do
+///   if block.type == "text" then
+///     makima.ui.notify(block.text)
+///   end
+/// end
+#[lua_fn]
+async fn messages(
+    lua: Lua,
+    #[ctx] tx: Option<flume::Sender<UiAction>>,
+    opts: MessagesOpts,
+) -> LuaResult<Pair<Value>> {
+    let id = try_pair!(required_session(opts.session));
+    if let Some(denial) = delegated_tool_denial(&lua, id) {
+        return Ok(err_pair(denial));
+    }
+    let last = opts.last;
+    if let Some(session) = lua.app_data_ref::<HeadlessSession>() {
+        return match (session.messages)(id) {
+            Ok(history) => Ok((
+                Some(json_to_lua(&lua, &messages_json(&history, last))?),
+                None,
+            )),
+            Err(msg) => Ok(err_pair(msg)),
+        };
+    }
+    ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Session {
+        req: SessionRequest::Messages { id, last },
         reply_tx,
     })
     .await
@@ -353,7 +425,8 @@ fn saves_defaults(lua: &Lua) -> LuaResult<bool> {
     Ok(lua.app_data_ref::<NoPreferences>().is_none())
 }
 
-/// Delegated tools may change only the session their turn belongs to.
+/// Delegated tools may change, or read the transcript of, only the session
+/// their turn belongs to.
 fn delegated_tool_denial(lua: &Lua, session: MakimaId) -> Option<&'static str> {
     let tool = crate::runtime::delegated_tool(lua)?;
     (tool.session != Some(session)).then_some(AgentApiError::DelegatedForeignSession.message())
@@ -365,13 +438,12 @@ lua_table! {
     /// delete them. Session management returns `nil, "no interactive UI
     /// attached"` without a UI. `notify` instead targets a live agent mailbox
     /// directly, so it also works under ACP and SDK frontends. A tool handler
-    /// cannot create, focus or delete sessions, and the functions that change
-    /// a session (`set_title`) accept
-    /// only the session its own turn belongs to. Every function that reads or
+    /// cannot create, focus or delete sessions, and `set_title` and `messages`
+    /// accept only the session its own turn belongs to. Every function that reads or
     /// changes one session takes it explicitly; `ctx:session_id()` names the
     /// invocation's session.
     "makima.session" => pub(crate) fn create_session_table(tx: Option<flume::Sender<UiAction>>),
-    DOCS [list(tx), list_all(tx), live(tx), read(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
+    DOCS [list(tx), list_all(tx), live(tx), read(tx), messages(tx), focus(tx), delete(tx), new(tx), notify(), set_title(tx), set_default_thinking, confirm_default_thinking, saves_defaults]
 }
 
 #[cfg(test)]
@@ -380,7 +452,9 @@ mod tests {
     use crate::api::env::StateDirOverride;
     use crate::api::util::command::NO_UI_ERR;
     use std::fs;
-    use std::sync::Arc;
+
+    use crate::session_snapshot::not_live;
+    use makima_providers::{ContentBlock, Role};
 
     use makima_agent::session::coordinator::{
         SessionCheckpoint, SessionCoordinatorHandle, SessionCoordinatorParams,
@@ -391,7 +465,7 @@ mod tests {
     use makima_storage::checkpoint::{CheckpointWriter, accept_all};
     use makima_storage::defaults::SUPERSEDED;
     use makima_storage::sessions::{Prefs, read_prefs, write_prefs};
-    use mlua::{Table, Value};
+    use mlua::{LuaSerdeExt, Table, Value};
     use serde_json::json;
     use test_case::test_case;
 
@@ -605,5 +679,140 @@ mod tests {
             smol::block_on(lua.load("return session.set_title('oops')").eval_async());
         let error = result.unwrap_err().to_string();
         assert!(error.contains(WRONG_TYPE_ERR), "{error}");
+    }
+
+    const OTHER_TEXT: &str = "other";
+    const FIRST: &str = "first";
+
+    /// A Lua runtime the way a headless driver sets it up: {id} is the one
+    /// live session, and its transcript is {messages}.
+    fn lua_with_headless(id: MakimaId, messages: Vec<Message>) -> Lua {
+        let lua = lua_with_session(None);
+        let messages = Arc::new(messages);
+        lua.set_app_data(HeadlessSession {
+            snapshot: Box::new(|want| Err(not_live(want))),
+            messages: Box::new(move |want| {
+                if want == id {
+                    Ok(Arc::clone(&messages))
+                } else {
+                    Err(not_live(want))
+                }
+            }),
+        });
+        lua
+    }
+
+    fn first_text(messages: &Table) -> String {
+        messages
+            .get::<Table>(1)
+            .unwrap()
+            .get::<Table>("content")
+            .unwrap()
+            .get::<Table>(1)
+            .unwrap()
+            .get::<String>("text")
+            .unwrap()
+    }
+
+    #[test]
+    fn messages_takes_an_explicit_session_and_keeps_the_newest() {
+        let id = MakimaId::generate();
+        let lua = lua_with_headless(
+            id,
+            vec![
+                Message::user(FIRST.into()),
+                Message::user(OTHER_TEXT.into()),
+            ],
+        );
+
+        let code = format!("return session.messages({{ session = '{id}', last = 1 }})");
+        let (messages, error): (Table, Option<String>) =
+            smol::block_on(lua.load(&code).eval_async()).unwrap();
+        assert_eq!(error, None);
+        assert_eq!(messages.raw_len(), 1);
+        assert_eq!(first_text(&messages), OTHER_TEXT);
+    }
+
+    /// One transcript shape for plugins: what `messages` returns is the
+    /// provider message `Agent:history` returns, `display_text` included.
+    #[test]
+    fn messages_have_the_provider_shape() {
+        let id = MakimaId::generate();
+        let mut interrupt = Message::user(FIRST.into());
+        interrupt.display_text = Some(OTHER_TEXT.into());
+        let history = vec![
+            interrupt,
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: OTHER_TEXT.into(),
+                        signature: None,
+                    },
+                    ContentBlock::Text { text: FIRST.into() },
+                ],
+                ..Default::default()
+            },
+            Message::observation(OTHER_TEXT.into()),
+        ];
+        let lua = lua_with_headless(id, history.clone());
+        let code = format!("return session.messages({{ session = '{id}' }})");
+        let messages: Value = smol::block_on(lua.load(&code).eval_async()).unwrap();
+        assert_eq!(lua.from_value::<Vec<Message>>(messages).unwrap(), history);
+    }
+
+    #[test]
+    fn messages_of_a_session_that_is_not_live_is_an_error_pair() {
+        let id = MakimaId::generate();
+        let lua = lua_with_headless(MakimaId::generate(), Vec::new());
+        let code = format!("return session.messages({{ session = '{id}' }})");
+        let (value, error): (Value, Option<String>) =
+            smol::block_on(lua.load(&code).eval_async()).unwrap();
+        assert!(value.is_nil());
+        assert_eq!(error, Some(not_live(id)));
+    }
+
+    /// Without a headless provider the UI owns the session, so the request
+    /// carries the id and `last` and the reply comes back as the result.
+    #[test]
+    fn messages_asks_the_ui_with_the_id_and_last() {
+        const LAST: usize = 2;
+        let id = MakimaId::generate();
+        let (tx, rx) = flume::unbounded::<UiAction>();
+        let lua = lua_with_session(Some(tx));
+        let ui = std::thread::spawn(move || {
+            let Ok(UiAction::Session {
+                req: SessionRequest::Messages { id: asked, last },
+                reply_tx,
+            }) = rx.recv()
+            else {
+                panic!("expected a messages request");
+            };
+            assert_eq!((asked, last), (id, Some(LAST)));
+            reply_tx
+                .send(Ok(messages_json(&[Message::user(FIRST.into())], last)))
+                .unwrap();
+        });
+        let code = format!("return session.messages({{ session = '{id}', last = {LAST} }})");
+        let (messages, error): (Table, Option<String>) =
+            smol::block_on(lua.load(&code).eval_async()).unwrap();
+        ui.join().unwrap();
+        assert_eq!(error, None);
+        assert_eq!(first_text(&messages), FIRST);
+    }
+
+    #[test]
+    fn messages_without_a_session_is_an_error_pair() {
+        let lua = lua_with_session(None);
+        let (value, error): (Value, Option<String>) = smol::block_on(
+            lua.load("return session.messages({ last = 1 })")
+                .eval_async(),
+        )
+        .unwrap();
+        assert!(value.is_nil());
+        assert_eq!(
+            error.as_deref(),
+            Some(AgentApiError::SessionRequired.message())
+        );
     }
 }

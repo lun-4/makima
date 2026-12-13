@@ -2954,6 +2954,7 @@ impl App {
                     is_error: true,
                     annotation: None,
                     written_path: None,
+                    run: None,
                 };
                 let chat_idx = envelope
                     .subagent

@@ -27,7 +27,7 @@ use crate::tools::{
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, SessionMailbox, ToolDoneEvent,
-    ToolOutput, ToolStartEvent,
+    ToolOutput, ToolRun, ToolStartEvent,
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
@@ -190,6 +190,7 @@ async fn run_call(
                 is_error: true,
                 annotation: None,
                 written_path: None,
+                run: None,
             };
         }
     };
@@ -606,6 +607,13 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     Resolved { name, route }
 }
 
+fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
+    Some(ToolRun {
+        input: Arc::new(input.clone()),
+        duration: started.elapsed(),
+    })
+}
+
 fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
     ToolDoneEvent {
         id,
@@ -614,6 +622,7 @@ fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
         is_error: true,
         annotation: None,
         written_path: None,
+        run: None,
     }
 }
 
@@ -821,6 +830,7 @@ async fn run_inner(
                 is_error: true,
                 annotation: None,
                 written_path: None,
+                run: None,
             }
         }
     }
@@ -861,6 +871,7 @@ async fn run_native_tool(
         is_error: true,
         annotation: None,
         written_path: None,
+        run: None,
     };
 
     if !entry.tool.audience().contains(ctx.audience) {
@@ -999,6 +1010,7 @@ async fn run_native_tool(
         None => (ctx.clone(), None, None),
     };
     exec_ctx.tool_claim = claim;
+    let execution_started = Instant::now();
     let (result_tx, result_rx) = flume::bounded(1);
     let completion = async move {
         let _guard = guard;
@@ -1024,6 +1036,7 @@ async fn run_native_tool(
         Ok(result) => result,
         Err(_) => return done_error("Tool completion owner disconnected".into()),
     };
+    let run = finished_run(input, execution_started);
     let elapsed = started.elapsed();
     match result.output {
         Ok(output) => {
@@ -1040,6 +1053,7 @@ async fn run_native_tool(
                 is_error: false,
                 annotation: result.annotation,
                 written_path: result.written_path,
+                run,
             }
         }
         Err(message) => {
@@ -1050,7 +1064,10 @@ async fn run_native_tool(
                 error = %message,
                 "tool failed"
             );
-            done_error(message)
+            ToolDoneEvent {
+                run,
+                ..done_error(message)
+            }
         }
     }
 }
@@ -1107,6 +1124,7 @@ fn run_tool_search(
     let tool_id: Arc<str> = Arc::from(TOOL_SEARCH_TOOL_NAME);
     let query = input["query"].as_str().unwrap_or_default();
     emit_raw_start(ctx, origin, &id, &tool_id, query.to_owned(), input);
+    let started = Instant::now();
     let (output, is_error) = match ctx.turn_bindings.search_mcp_tools(mcp, query, origin) {
         Ok(out) => (out, false),
         Err(e) => (e, true),
@@ -1118,6 +1136,7 @@ fn run_tool_search(
         is_error,
         annotation: None,
         written_path: None,
+        run: finished_run(input, started),
     }
 }
 
@@ -1140,6 +1159,7 @@ async fn run_local_tool(
         tool_use_id: Some(id.clone()),
         ..ctx.clone()
     };
+    let started = Instant::now();
     let (output, is_error) = match local(input.clone(), tool_ctx).await {
         Ok(output) => (output, false),
         Err(e) => {
@@ -1154,6 +1174,7 @@ async fn run_local_tool(
         is_error,
         annotation: None,
         written_path: None,
+        run: finished_run(input, started),
     }
 }
 
@@ -1233,6 +1254,7 @@ async fn execute_mcp_tool(
         is_error,
         annotation: None,
         written_path: None,
+        run: None,
     };
 
     let perm_tool = match ToolKey::parse(&tool) {
@@ -1289,10 +1311,14 @@ async fn execute_mcp_tool(
         return done(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"), true);
     };
     mcp.mark_loaded(&tool, origin);
-    match mcp.call_bound_tool(binding, input).await {
+    let started = Instant::now();
+    let result = mcp.call_bound_tool(binding, input).await;
+    let run = finished_run(input, started);
+    let done = match result {
         Ok(text) => done(text, false),
         Err(e) => done(e.to_string(), true),
-    }
+    };
+    ToolDoneEvent { run, ..done }
 }
 
 /// Flags doom-loop repeats, then runs the calls in parallel.
@@ -1576,6 +1602,7 @@ async fn execute_tool_calls(
                     is_error: false,
                     annotation: None,
                     written_path: None,
+                    run: None,
                 });
             }
             Next::Closed => {

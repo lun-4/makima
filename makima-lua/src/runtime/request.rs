@@ -50,10 +50,9 @@ pub(crate) type TestHook =
 pub(crate) enum Request {
     /// Sent after the loads so native codegen never interleaves with them.
     WarmJit,
-    /// Headless drivers send one so `makima.session.read` works without a UI.
-    InstallSessionSnapshot {
-        provider: crate::api::session::SessionSnapshotFn,
-    },
+    /// Headless drivers send one so `makima.session.read` and `messages` work
+    /// without a UI.
+    InstallHeadlessSession(crate::api::session::HeadlessSession),
     InstallOrchestrationServices(crate::orchestration::OrchestrationServicesSlot),
     NotifyStateRestored(makima_agent::AgentRef),
     ReactivateAgent {

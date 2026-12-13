@@ -705,6 +705,7 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
             is_error: false,
             annotation: None,
             written_path: None,
+            run: None,
         },
     ))));
 

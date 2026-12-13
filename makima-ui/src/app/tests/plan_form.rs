@@ -15,6 +15,7 @@ fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
         is_error: false,
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
+        run: None,
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
     if expect_form {
@@ -45,6 +46,7 @@ fn re_edit_keeps_plan_form_visible() {
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
+        run: None,
     }))));
     assert!(matches!(app.state.plan, PlanState::Ready(_)));
     assert!(app.plan_form.is_visible());
@@ -149,6 +151,7 @@ fn plan_submit_availability_gates_auto_open(
         is_error: false,
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
+        run: None,
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
     assert_eq!(app.state.plan.is_ready(), expect_form);
@@ -1334,6 +1337,7 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
             is_error: false,
             annotation: None,
             written_path: None,
+            run: None,
         })),
         subagent: Some(info.clone()),
         identity: Some(work_identity(1)),
@@ -1388,6 +1392,7 @@ fn outer_task_done_does_not_duplicate_stamped_child_completion() {
         is_error: false,
         annotation: None,
         written_path: None,
+        run: None,
     }))));
 
     assert_eq!(app.chats[1].message_count(), count_after_outcome);

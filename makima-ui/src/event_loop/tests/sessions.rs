@@ -1040,3 +1040,49 @@ fn live_session_response_counts_committed_root_history() {
         },
     );
 }
+
+/// The event loop owns its sessions' histories, so it answers a plugin's
+/// transcript read itself: the newest `last` of the session asked for, focused
+/// or not, and the not-live error for an id it does not have.
+#[test]
+fn messages_request_reads_the_session_it_names() {
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    with_event_loop(|event_loop| {
+        let mut session = AppSession::new(
+            event_loop.ctx.model_slot.load().model.id.clone(),
+            &event_loop.ctx.workspace_cwd,
+        );
+        session.save(&event_loop.ctx.storage).unwrap();
+        let runtime = event_loop.ctx.spawn_active_runtime(session).unwrap();
+        let background = event_loop.push_runtime(runtime);
+        assert_ne!(background, event_loop.focused);
+        let runtime = &event_loop.sessions[background];
+        let id = runtime.id();
+        runtime
+            .handles
+            .history
+            .store(Arc::new(HistorySnapshot::new(vec![
+                Message::user(FIRST.into()),
+                Message::user(SECOND.into()),
+            ])));
+        let (reply_tx, reply_rx) = flume::bounded(2);
+        event_loop.handle_session_request(
+            SessionRequest::Messages { id, last: Some(1) },
+            reply_tx.clone(),
+        );
+        event_loop.handle_session_request(
+            SessionRequest::Messages {
+                id: MakimaId::generate(),
+                last: None,
+            },
+            reply_tx,
+        );
+
+        let messages = reply_rx.try_recv().unwrap().unwrap();
+        let messages = messages.as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["content"][0]["text"], SECOND);
+        assert_eq!(reply_rx.try_recv().unwrap(), Err(NOT_LIVE_ERR.into()));
+    });
+}

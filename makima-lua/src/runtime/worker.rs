@@ -408,9 +408,8 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         Request::SaveNoPreferences => {
                             rt.lua.set_app_data(crate::api::session::NoPreferences);
                         }
-                        Request::InstallSessionSnapshot { provider } => {
-                            rt.lua
-                                .set_app_data(crate::api::session::SessionSnapshotSlot(provider));
+                        Request::InstallHeadlessSession(session) => {
+                            rt.lua.set_app_data(session);
                         }
                         Request::LoadSource {
                             name,

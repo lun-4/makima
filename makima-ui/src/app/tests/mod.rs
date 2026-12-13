@@ -1237,6 +1237,7 @@ fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
         is_error,
         annotation: None,
         written_path: None,
+        run: None,
     }))));
 }
 
@@ -2153,6 +2154,7 @@ fn plan_app() -> App {
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
+        run: None,
     }))));
     app.update(done_event());
     app
@@ -2183,6 +2185,7 @@ fn rewrite_plan(app: &mut App) {
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
+        run: None,
     }))));
 }
 

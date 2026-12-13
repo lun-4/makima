@@ -335,7 +335,11 @@ impl EventData<'_> {
                 .map(|id| id.to_string()),
             session_id: target
                 .and_then(|target| target.template.session_id.as_ref())
-                .map(ToString::to_string),
+                .map(ToString::to_string)
+                .or_else(|| {
+                    let id = agent.manager().journal().session_id()?;
+                    Some(id.to_string())
+                }),
         };
         let mut fields = fields.clone();
         if let JsonValue::Object(ids) = serde_json::to_value(ids).map_err(mlua::Error::external)? {
@@ -494,21 +498,27 @@ impl FromLua for ExecOpts {
 /// `ctx` is a trusted context pinned to it, and `ev.data` carries `agent_id`,
 /// `session_id` and `parent_id` (nil for a root, so `if ev.data.parent_id then
 /// return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
-/// `origin` and `selection`; `"TurnEnd"` carries the same fields as
+/// `text` (the message that started the turn, empty when child results or the
+/// mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 /// `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
 /// `context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
 /// a compaction) settled, not after a config change alone, and adds `settled`;
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 /// is the model as `Agent:config` reports it);
-/// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`.
+/// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+/// `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
+/// reads. A call that ran also has `input` (the input the tool received) and
+/// `duration_ms` (the execution alone, without the wait for a permission or a
+/// file lock). A call that never started, like a denied one, has neither.
+/// A call moved to the background fires no `"ToolDone"`, and neither does one
+/// that a cancel interrupts in the TUI.
 /// `"CompactionStarted"` fires when any compaction begins (manual, automatic
 /// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 /// `context_size` and `context_window`.
 /// `"CompactionDone"` adds `status` (`"completed"`, `"failed"` or
-/// `"cancelled"`), and after a compaction inside a turn also
-/// `context_size_before`, `context_size_after` and `context_window`; a
-/// compaction inside a turn that fails ends the turn, so it reports as a
-/// failed `"TurnEnd"`.
+/// `"cancelled"`). A completed one adds `context_size` and `messages`, the
+/// history the compaction installed, in the shape `Agent:history` returns; a
+/// failed one adds `error`.
 ///
 /// Host events with no agent, where `ctx` is nil: `"SessionReset"`,
 /// `"SessionFocusChanged"`, `"SessionCwdChanged"`, `"ProviderChanged"`,
