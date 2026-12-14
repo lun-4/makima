@@ -86,6 +86,80 @@ case("status_gradient_has_exact_low_mid_high_colors", function()
   eq(spans[5][2], "#ff5c5c")
 end)
 
+local FIGURES = "5h30%"
+local FIGURES_STYLE = "#8a84ce"
+local FIRST = "provider:1:0"
+local NEW_INSTANCE = "provider:2:0"
+local NEW_LOGIN = "provider:1:1"
+local NEW_INSTANCE_THEN_LOGIN = "provider:2:1"
+local OTHER_PROVIDER = "other:2:0"
+
+local function snapshot(status, provider_id)
+  return {
+    provider_id = provider_id or FIRST,
+    status = status,
+    limits = status == "ready" and { { window = { kind = "hours", value = 5 }, percentage = 30 } } or nil,
+  }
+end
+
+local function status_after(snapshots)
+  local shown = { spans = {} }
+  for _, state in ipairs(snapshots) do
+    shown = h.next_status(shown, state)
+  end
+  local first = shown.spans[1]
+  return text(shown.spans), first and first[2]
+end
+
+case("status_keeps_the_last_figures_through_a_refresh", function()
+  local shown, style = status_after({ snapshot("ready"), snapshot("loading") })
+  eq(shown, FIGURES)
+  eq(style, FIGURES_STYLE)
+end)
+
+case("status_keeps_the_figures_for_a_new_instance_of_the_provider", function()
+  local history = { snapshot("ready"), snapshot("loading", NEW_INSTANCE) }
+  local shown, style = status_after(history)
+  eq(shown, FIGURES)
+  eq(style, FIGURES_STYLE)
+  history[#history + 1] = snapshot("error", NEW_INSTANCE)
+  shown, style = status_after(history)
+  eq(shown, FIGURES)
+  eq(style, "status_dim")
+end)
+
+case("status_dims_the_figures_from_a_failed_refresh_until_one_succeeds", function()
+  local history = { snapshot("loading"), snapshot("ready"), snapshot("loading"), snapshot("error") }
+  for _, status in ipairs({ "error", "loading" }) do
+    history[#history + 1] = snapshot(status)
+    local shown, style = status_after(history)
+    eq(shown, FIGURES)
+    eq(style, "status_dim", status)
+  end
+  history[#history + 1] = snapshot("ready")
+  local _, style = status_after(history)
+  eq(style, FIGURES_STYLE)
+end)
+
+case("status_is_empty_without_figures_for_the_current_provider", function()
+  for name, snapshots in pairs({
+    first_load = { snapshot("loading") },
+    first_load_failed = { snapshot("loading"), snapshot("error") },
+    unsupported = { snapshot("ready"), snapshot("unsupported") },
+    other_provider_loading = { snapshot("ready"), snapshot("loading", OTHER_PROVIDER) },
+    other_provider_failed = { snapshot("ready"), snapshot("error", OTHER_PROVIDER) },
+    back_to_the_first_provider = { snapshot("ready"), snapshot("loading", OTHER_PROVIDER), snapshot("loading") },
+    new_login = { snapshot("ready"), snapshot("loading", NEW_LOGIN) },
+    new_login_on_a_new_instance = {
+      snapshot("ready"),
+      snapshot("loading", NEW_INSTANCE),
+      snapshot("loading", NEW_INSTANCE_THEN_LOGIN),
+    },
+  }) do
+    eq(status_after(snapshots), "", name)
+  end
+end)
+
 case("reset_text_routes_absolute_dates_by_style", function()
   local original = makima.ui.format_time
   local calls = {}

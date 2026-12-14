@@ -103,10 +103,6 @@ impl StatusContentStore {
         self.roots.len() != len
     }
 
-    pub fn has_plugin_content(&self, plugin: &str) -> bool {
-        self.content.contains_key(plugin)
-    }
-
     fn snapshot_entries(&self) -> StatusContentEntries {
         self.content
             .iter()
