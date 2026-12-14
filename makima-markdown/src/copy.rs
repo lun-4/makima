@@ -4,16 +4,16 @@
 //! document, a quote or list item, the text of one block, a table cell, a code block or
 //! a code span. Markup inside that context is kept, also where it is only partly
 //! selected. The markup of the context itself, and of everything around it, is left out.
-//! Bold, italics and strikethrough are no contexts but belong to the text, so they are
-//! always kept.
+//! Bold, italics, strikethrough and links are no contexts but belong to the text, so they
+//! are always kept. Only the URL of a link is a context, so that it can be copied alone.
 
 use std::iter;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Tag};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
 use crate::mask::mask;
-use crate::parse::{ESCAPED_PIPE, code_in_span, events, parse};
+use crate::parse::{ESCAPED_PIPE, code_in_span, events, has_url, link_target, parse};
 use crate::render::{Line, Source, rendered_text};
 use crate::{Block, InlineLine, InlineSpan, Row, SpanKind, code_lines, split_fence};
 
@@ -113,35 +113,57 @@ pub fn starts_with_text(markdown: &str) -> bool {
     matches!(parse(markdown).first(), None | Some(Block::Line(_)))
 }
 
-/// The delimiters of emphasis or of a code span.
+/// The delimiters of emphasis, a code span or a link.
 struct Formatting {
     open: Range<usize>,
     close: Range<usize>,
-    is_code: bool,
+    /// Code or a URL. Alone, it is copied without any formatting.
+    verbatim: Range<usize>,
 }
 
 fn formatting(text: &str) -> Vec<Formatting> {
-    let delimited = |range: &Range<usize>, inner: Range<usize>, is_code| Formatting {
-        open: range.start..inner.start,
-        close: inner.end..range.end,
-        is_code,
-    };
-    let masked = mask(text);
-    events(&masked)
-        .filter_map(|(event, range)| {
-            let len = match event {
-                Event::Code(_) => {
-                    let code = code_in_span(text, range.clone());
-                    return Some(delimited(&range, code, true));
+    let mut found: Vec<Formatting> = Vec::new();
+    let mut links = Vec::new();
+    // Where the text of a link ends.
+    let mut inner_end = 0;
+    for (event, range) in events(&mask(text)) {
+        let mut add = |inner: Range<usize>, verbatim| {
+            found.push(Formatting {
+                open: range.start..inner.start,
+                close: inner.end..range.end,
+                verbatim,
+            });
+        };
+        match &event {
+            Event::Code(_) => {
+                let code = code_in_span(text, range.clone());
+                add(code.clone(), code);
+            }
+            Event::Start(Tag::Strong | Tag::Strikethrough) => {
+                add(range.start + 2..range.end - 2, 0..0);
+            }
+            Event::Start(Tag::Emphasis) => add(range.start + 1..range.end - 1, 0..0),
+            Event::Start(Tag::Link { link_type, .. }) if has_url(*link_type) => {
+                inner_end = range.start + 1;
+                add(inner_end..inner_end, 0..0);
+                links.push(found.len() - 1);
+            }
+            Event::End(TagEnd::Link) => {
+                let is_link = |&mut link: &mut usize| found[link].open.start == range.start;
+                if let Some(link) = links.pop_if(is_link) {
+                    let link = &mut found[link];
+                    link.close = inner_end..range.end;
+                    let target = link_target(text, link.open.end, link.close.clone());
+                    link.verbatim = target.unwrap_or(link.open.end..inner_end);
                 }
-                Event::Start(Tag::Strong | Tag::Strikethrough) => 2,
-                Event::Start(Tag::Emphasis) => 1,
-                _ => return None,
-            };
-            let inner = range.start + len..range.end - len;
-            Some(delimited(&range, inner, false))
-        })
-        .collect()
+            }
+            _ => {}
+        }
+        if !matches!(event, Event::Start(_)) {
+            inner_end = range.end;
+        }
+    }
+    found
 }
 
 struct Copier<'a> {
@@ -172,11 +194,12 @@ impl Copier<'_> {
             .iter()
             .map(|block| text_line(block).filter(|line| !line.range.is_empty()))
             .collect();
-        let is_code = self.formatting.iter().any(|f| {
-            f.is_code && f.open.end <= self.range.start && self.range.end <= f.close.start
-        });
+        let is_verbatim = self
+            .formatting
+            .iter()
+            .any(|f| f.verbatim.start <= self.range.start && self.range.end <= f.verbatim.end);
         match (blocks, text_lines) {
-            (_, Some(lines)) if is_code => {
+            (_, Some(lines)) if is_verbatim => {
                 let ranges = lines.into_iter().map(|line| &line.range);
                 Some(ranges.map(|range| self.part(range).to_owned()).collect())
             }
@@ -194,7 +217,7 @@ impl Copier<'_> {
                 let (Some(cell), None) = (cells.next(), cells.next()) else {
                     return None;
                 };
-                let copied = if is_code {
+                let copied = if is_verbatim {
                     self.part(&cell).to_owned()
                 } else {
                     self.line(&cell)
@@ -346,6 +369,14 @@ impl Copier<'_> {
             return String::new();
         }
 
+        // A link that is cut in its URL is copied as a whole.
+        let is_cut = |close: &Range<usize>| start < close.start && close.contains(&end);
+        if self.range.end <= range.end
+            && let Some(link) = self.formatting.iter().find(|f| is_cut(&f.close))
+        {
+            end = link.close.start;
+        }
+
         let mut copied = String::new();
         if self.range.start >= range.start {
             for f in &self.formatting {
@@ -354,11 +385,8 @@ impl Copier<'_> {
                 }
             }
         }
-        let in_code = |at: usize| {
-            let is_in = |f: &Formatting| f.is_code && f.open.end <= at && at <= f.close.start;
-            self.formatting.iter().any(is_in)
-        };
-        if is_escaped(self.text, start) && !in_code(start) {
+        let is_verbatim = |at: usize| self.formatting.iter().any(|f| f.verbatim.contains(&at));
+        if is_escaped(self.text, start) && !is_verbatim(start) {
             start -= 1;
         }
         copied.push_str(&self.text[start..end]);
@@ -535,9 +563,11 @@ mod tests {
     const DOCUMENTS: &[&str] = &[
         "Ab: **cd** `ef`.\ng *h*\n\n- i\n- **j** k\n\n  l\n  - [ ] m\n- n \\*o\\*\n\np",
         "## A `b` *c*\n\n1. d\n   ```\n   e;\n\n     f\n   ```\n2. g\n\n> h\n> - i\n>\n> **j\n> k** l\n\nm",
-        "a [b *c*](d) <e> **`f` g** _h_ i~~j~~<br>k\n\n    l\n\n    m\n\n***n** o* \\_p_ q",
+        "a <e> **`f` g** _h_ i~~j~~<br>k\n\n    l\n\n    m\n\n***n** o* \\_p_ q",
     ];
-    const TABLES: &[&str] = &[
+    /// Here, the header of a table and the URL of a link are copied without being selected.
+    const TABLES_AND_LINKS: &[&str] = &[
+        "a [b *c*](d) ![e](f) **[g`h`](i \"j\")**\n- [k][l] <mn:o>\n\n[L]: p",
         "a\n\n| b | c |\n|---|---|\n| **d** e | `f` |\n| g<br>h | |\ni\n\n- j\n\n  | k |\n  |---|\n  | l |",
     ];
 
@@ -625,14 +655,38 @@ mod tests {
     }
 
     #[test]
-    fn copied_tables_hold_what_was_selected() {
-        each_selection(TABLES, |document, lines, from, to| {
+    fn copied_tables_and_links_hold_what_was_selected() {
+        each_selection(TABLES_AND_LINKS, |document, lines, from, to| {
             let selection = Selection::new(lines, from, to);
             let copied = selection.map_or_else(String::new, |s| s.copy(document));
             for (letter, ..) in letters(lines, from, to) {
-                assert!(copied.contains(letter), "{letter} in {copied:?}");
+                assert!(
+                    copied.contains(letter),
+                    "{letter} of {document:?} in {copied:?}"
+                );
             }
         });
+    }
+
+    const LINK: &str = "a [b **c**](https://d.e/f) g";
+    #[test_case(LINK, "b", "[b](https://d.e/f)"; "text")]
+    #[test_case(LINK, "b c", "[b **c**](https://d.e/f)"; "all_of_its_text")]
+    #[test_case(LINK, "c (htt", "[**c**](https://d.e/f)"; "cut_in_the_url")]
+    #[test_case(LINK, "a b c (https://d.e/f) g", LINK; "with_text_around_it")]
+    #[test_case(LINK, "https://d.e/f", "https://d.e/f"; "url")]
+    #[test_case(LINK, "d.e/f) g", "d.e/f) g"; "url_and_text")]
+    #[test_case("[https://a.b](https://a.b) c", "https://a.b", "https://a.b"; "shown_once")]
+    #[test_case("[https://a.b](https://a.b) c", "b c", "[b](https://a.b) c"; "shown_once_and_text")]
+    #[test_case("a <https://b.c> d", "https://b.c", "https://b.c"; "angle_brackets")]
+    #[test_case("a <https://b.c> d", "a https://b.c", "a <https://b.c>"; "angle_brackets_and_text")]
+    #[test_case("[a <bc:d> e](f) g", "a bc:d", "[a <bc:d>](f)"; "url_in_the_text")]
+    #[test_case("a https://b.c/_d_ e", "b.c/_d_ e", "b.c/_d_ e"; "bare_url")]
+    #[test_case("[a][b] c\n\n[b]: d", "a", "a"; "reference")]
+    #[test_case("[a][b] c\n\n[b]: d", "a][b] c\n\n[b]: d", "a][b] c\n\n[b]: d"; "cut_reference")]
+    #[test_case("- [a](b)\n- c", "a (b)\n• c", "- [a](b)\n- c"; "in_a_list")]
+    #[test_case("|a|\n|-|\n|[b](c)|", "b", "[b](c)"; "in_a_cell")]
+    fn copied_links(markdown: &str, selected: &str, expected: &str) {
+        assert_eq!(copy_drawn(markdown, NO_WRAP, selected), expected);
     }
 
     /// Delimiters and the blanks in front of them can follow the last character.

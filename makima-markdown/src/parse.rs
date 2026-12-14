@@ -2,9 +2,10 @@ use std::iter::Peekable;
 use std::mem;
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, OffsetIter, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag, TagEnd};
 
 use crate::mask::{is_line_break, mask};
+use crate::url::next_url;
 use crate::{Block, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind};
 
 /// Quotes and list items recurse, so a long run of markers must not set the stack depth.
@@ -72,6 +73,30 @@ fn columns(text: &str) -> usize {
 
 fn blanks(text: &str) -> usize {
     text.len() - text.trim_start_matches(BLANKS).len()
+}
+
+/// A reference has its URL elsewhere, often further down than the text has streamed in, so
+/// it does not count as a link.
+pub(crate) fn has_url(link: LinkType) -> bool {
+    matches!(
+        link,
+        LinkType::Inline | LinkType::Autolink | LinkType::Email
+    )
+}
+
+/// The part in parentheses of a link with its text from `start` to `close`, unless the text
+/// is the URL already.
+pub(crate) fn link_target(text: &str, start: usize, close: Range<usize>) -> Option<Range<usize>> {
+    let url = text[close.clone()].strip_prefix("](")?.strip_suffix(')')?;
+    (url != &text[start..close.start]).then_some(close.start + 1..close.end)
+}
+
+fn text_kind(links: &[usize]) -> SpanKind {
+    if links.is_empty() {
+        SpanKind::Text
+    } else {
+        SpanKind::Link
+    }
 }
 
 /// A code span without its backticks, and without the blank on each side that is only
@@ -406,6 +431,8 @@ impl Reader<'_> {
     fn inline(&mut self, mut lines: Vec<InlineLine>) -> Vec<InlineLine> {
         let mut emphasis = Emphasis::default();
         let mut outer = Vec::new();
+        // Where the texts of the open links start. A link can have a URL in its text.
+        let mut links = Vec::new();
         while let Some((event, range)) = self.events.next_if(|(event, _)| is_inline(event)) {
             match event {
                 Event::Start(tag) => {
@@ -414,21 +441,35 @@ impl Reader<'_> {
                         Tag::Strong => emphasis = emphasis.merge(Emphasis::BOLD),
                         Tag::Emphasis => emphasis = emphasis.merge(Emphasis::ITALIC),
                         Tag::Strikethrough => emphasis = emphasis.merge(Emphasis::STRIKE),
-                        // A link is shown as written, around what its text says.
+                        Tag::Link { link_type, .. } if has_url(link_type) => {
+                            self.cursor = range.start + 1;
+                            links.push(self.cursor);
+                        }
+                        // An image or a reference is shown as written, around what its
+                        // text says.
                         _ => {
-                            let bracket = self.text[range.clone()].find(['[', '<']).unwrap_or(0);
+                            let bracket = self.text[range.clone()].find('[').unwrap_or(0);
                             self.cursor = range.start + bracket + 1;
                             let open = range.start..self.cursor;
-                            self.push(&mut lines, open, SpanKind::Text, emphasis);
+                            self.push(&mut lines, open, text_kind(&links), emphasis);
                         }
                     }
                     continue;
                 }
                 Event::End(tag) => {
                     emphasis = outer.pop().unwrap_or_default();
-                    if matches!(tag, TagEnd::Link | TagEnd::Image) {
-                        let close = self.cursor..range.end;
-                        self.push(&mut lines, close, SpanKind::Text, emphasis);
+                    let close = self.cursor..range.end;
+                    match tag {
+                        TagEnd::Link if links.last() == Some(&(range.start + 1)) => {
+                            links.pop();
+                            if let Some(target) = link_target(self.text, range.start + 1, close) {
+                                self.push(&mut lines, target, SpanKind::LinkTarget, emphasis);
+                            }
+                        }
+                        TagEnd::Link | TagEnd::Image => {
+                            self.push(&mut lines, close, text_kind(&links), emphasis);
+                        }
+                        _ => {}
                     }
                 }
                 Event::Code(_) => self.push_code(&mut lines, range.clone(), emphasis),
@@ -460,8 +501,14 @@ impl Reader<'_> {
                     } else {
                         0
                     };
-                    let text = range.start + skip..range.end;
-                    self.push(&mut lines, text, SpanKind::Text, emphasis);
+                    let mut text = range.start + skip..range.end;
+                    let is_prose = links.is_empty() && matches!(event, Event::Text(_));
+                    while is_prose && let Some(url) = next_url(self.text, text.clone()) {
+                        self.push(&mut lines, text.start..url.start, SpanKind::Text, emphasis);
+                        text.start = url.end;
+                        self.push(&mut lines, url, SpanKind::Link, emphasis);
+                    }
+                    self.push(&mut lines, text, text_kind(&links), emphasis);
                 }
             }
             self.cursor = range.end;

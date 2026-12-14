@@ -67,6 +67,11 @@ fn style_for_token(
             let style = apply_emphasis(base, emphasis, preserve_base_color, t);
             overlay_style(style, t.inline_code)
         }
+        StyleToken::Link => {
+            let style = apply_emphasis(base, emphasis, preserve_base_color, t);
+            overlay_style(style, t.link)
+        }
+        StyleToken::LinkTarget => t.tool_dim,
         StyleToken::Heading => apply_emphasis(t.heading, emphasis, true, t),
         StyleToken::Highlight {
             fg,
@@ -342,6 +347,9 @@ mod tests {
     #[test_case("~~struck~~", "struck", |t| t.strikethrough.fg, Modifier::CROSSED_OUT ; "strikethrough")]
     #[test_case("## ***hi***", "hi", |t| t.heading.fg, Modifier::BOLD | Modifier::ITALIC ; "heading_emphasis_keeps_heading_color")]
     #[test_case("## foo `bar`", "bar", |t| t.inline_code.fg, Modifier::empty() ; "heading_inline_code_uses_code_color")]
+    #[test_case("[docs](https://x.y)", "docs", |t| t.link.fg, Modifier::empty() ; "link")]
+    #[test_case("[docs](https://x.y)", "(https://x.y)", |t| t.tool_dim.fg, Modifier::empty() ; "link_target")]
+    #[test_case("see **https://x.y**", "https://x.y", |t| t.link.fg, Modifier::BOLD ; "bold_bare_url")]
     #[test_case("**a `code` b**", "code", |t| t.inline_code.fg, Modifier::BOLD ; "inline_code_inside_bold_keeps_bold")]
     fn inline_span_uses_theme_style(
         input: &str,

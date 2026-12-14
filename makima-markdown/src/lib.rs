@@ -14,6 +14,7 @@ mod parse;
 pub mod render;
 #[cfg(test)]
 mod test_documents;
+mod url;
 
 use std::ops::Range;
 
@@ -68,7 +69,13 @@ impl Emphasis {
 pub enum SpanKind {
     Text,
     Code,
-    Checkbox { checked: bool },
+    Checkbox {
+        checked: bool,
+    },
+    /// The text of a link, or a bare URL.
+    Link,
+    /// The URL of a link with the parentheses around it.
+    LinkTarget,
 }
 
 /// Text to draw in one style: `range` of the source, without its delimiters.

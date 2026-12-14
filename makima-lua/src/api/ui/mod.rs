@@ -618,7 +618,7 @@ async fn highlight(
 
 /// Renders Markdown into styled lines ready to display in a buffer.
 /// Each span's style is either a named string ("bold", "heading",
-/// "inline_code", etc.) or a `{fg, bold?, italic?, underline?}` table
+/// "inline_code", "link", etc.) or a `{fg, bold?, italic?, underline?}` table
 /// for syntax-highlighted code blocks.
 ///
 /// @param text string Markdown source.
@@ -1348,6 +1348,8 @@ fn markdown_style(span: &MarkdownSpan) -> SpanStyle {
         StyleToken::CodeBar => "code_gutter",
         StyleToken::QuoteBar => "quote_bar",
         StyleToken::Heading => "heading",
+        StyleToken::Link => "link",
+        StyleToken::LinkTarget => "link_target",
         StyleToken::ListMarker => "list_marker",
         StyleToken::TableBorder => "table_border",
         StyleToken::HorizontalRule => "horizontal_rule",

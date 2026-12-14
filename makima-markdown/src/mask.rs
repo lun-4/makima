@@ -4,10 +4,14 @@
 //! the bytes that cause the unwanted reading are replaced. The copy has the same
 //! length, so its ranges are valid in the original, and only the original is drawn.
 
+use std::borrow::Cow;
 use std::ops::Range;
+
+use crate::url::next_url;
 
 /// Punctuation without a meaning in Markdown.
 const INERT: &str = ",";
+const INERT_LETTER: &str = "x";
 const CLOSING_PUNCTUATION: &str = ".,:;!?)]}`\"'%。，、：；！？）】》」』”’…";
 const OPENING_PUNCTUATION: &str = "([{`\"'（【《「『“‘";
 
@@ -18,6 +22,11 @@ pub(crate) fn mask(text: &str) -> String {
     let mut masked = text.to_owned();
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
+        let without_urls = mask_urls(line);
+        if let Cow::Owned(line) = &without_urls {
+            masked.replace_range(offset..offset + line.len(), line);
+        }
+        let line = without_urls.as_ref();
         let mut replace = |range: Range<usize>, with: &str| {
             let with = with.repeat(range.len());
             masked.replace_range(offset + range.start..offset + range.end, &with);
@@ -35,6 +44,21 @@ pub(crate) fn is_line_break(tag: &str) -> bool {
     tag.strip_prefix('<')
         .and_then(|tag| tag.strip_suffix('>'))
         .is_some_and(|tag| tag.trim_end_matches(['/', ' ']).eq_ignore_ascii_case("br"))
+}
+
+/// Emphasis in a bare URL would take characters out of it. In angle brackets it is read as
+/// a URL already.
+fn mask_urls(line: &str) -> Cow<'_, str> {
+    let mut masked = Cow::Borrowed(line);
+    let mut at = 0;
+    while let Some(url) = next_url(line, at..line.len()) {
+        at = url.end;
+        if !line[..url.start].ends_with('<') {
+            let with = INERT_LETTER.repeat(url.len());
+            masked.to_mut().replace_range(url, &with);
+        }
+    }
+    masked
 }
 
 /// On its own, a carriage return does not end a line.
@@ -62,10 +86,14 @@ fn mask_underline(line: &str, mut replace: impl FnMut(Range<usize>, &str)) {
 /// A tag at the start of a line would open an HTML block, in which Markdown is not read.
 fn mask_html_block(line: &str, mut replace: impl FnMut(Range<usize>, &str)) {
     let html = line.trim_start_matches(|c| CONTAINER_MARKERS.contains(c));
-    let is_tag = html
-        .strip_prefix('<')
-        .is_some_and(|tag| tag.starts_with(|c: char| c.is_ascii_alphabetic() || "/!?".contains(c)));
-    if !is_tag {
+    let Some(tag) = html.strip_prefix('<') else {
+        return;
+    };
+    let name = tag.trim_start_matches('/');
+    let after_name = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+    let is_tag = after_name.len() < name.len()
+        && (after_name.is_empty() || after_name.starts_with([' ', '\t', '\r', '\n', '/', '>']));
+    if !is_tag && !tag.starts_with(['!', '?']) {
         return;
     }
     let start = line.len() - html.len();

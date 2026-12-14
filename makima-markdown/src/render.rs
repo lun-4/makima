@@ -46,6 +46,10 @@ pub enum StyleToken {
     CodeBar,
     QuoteBar,
     Heading,
+    /// The text of a link, or a bare URL.
+    Link,
+    /// The URL behind the text of a link.
+    LinkTarget,
     ListMarker,
     TableBorder,
     HorizontalRule,
@@ -532,36 +536,38 @@ fn render_line(line: &InlineLine, kind: LineKind, lines: &mut Vec<Line>, ctx: &R
 /// Code keeps its own token inside headings so consumers can layer code colours on
 /// top. The Lua bridge collapses to one name per span.
 fn inline_spans(line: &InlineLine, ctx: &RenderCtx<'_>, style: &StyleToken) -> Vec<Span> {
-    line.spans
-        .iter()
-        .map(|span| {
-            let style = match span.kind {
-                SpanKind::Code => StyleToken::InlineCode,
-                _ => style.clone(),
-            };
-            let source = match span.kind {
-                SpanKind::Checkbox { .. } => Source::Marker {
+    let mut spans = Vec::new();
+    for InlineSpan {
+        range,
+        kind,
+        emphasis,
+    } in &line.spans
+    {
+        let (text, style) = match kind {
+            SpanKind::Checkbox { checked } => {
+                let text = if *checked { CHECKED_BOX } else { UNCHECKED_BOX };
+                let source = Source::Marker {
                     depth: ctx.depth.saturating_sub(1),
-                    start: Some(span.range.start),
-                },
-                SpanKind::Text | SpanKind::Code => Source::Text(span.range.clone()),
-            };
-            Span {
-                text: drawn_text(span, ctx.text).to_owned(),
-                style,
-                emphasis: span.emphasis,
-                source,
+                    start: Some(range.start),
+                };
+                spans.push(Span::new(text, style.clone()).with_source(source));
+                continue;
             }
-        })
-        .collect()
-}
-
-fn drawn_text<'a>(span: &InlineSpan, text: &'a str) -> &'a str {
-    match span.kind {
-        SpanKind::Checkbox { checked: true } => CHECKED_BOX,
-        SpanKind::Checkbox { checked: false } => UNCHECKED_BOX,
-        SpanKind::Text | SpanKind::Code => &text[span.range.clone()],
+            SpanKind::Text => (&ctx.text[range.clone()], style.clone()),
+            SpanKind::Code => (&ctx.text[range.clone()], StyleToken::InlineCode),
+            SpanKind::Link => (&ctx.text[range.clone()], StyleToken::Link),
+            SpanKind::LinkTarget => {
+                let text = &ctx.text[range.clone()];
+                if text.starts_with('(') {
+                    spans.push(Span::new(" ", style.clone()));
+                }
+                (text, StyleToken::LinkTarget)
+            }
+        };
+        let source = Source::Text(range.clone());
+        spans.push(Span::with_emphasis(text, style, *emphasis).with_source(source));
     }
+    spans
 }
 
 /// Draws the bar of one quote level in front of `line`, wrapping it if needed.
@@ -759,9 +765,9 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
     result
 }
 
-fn cell_display_width(cell: &Cell, text: &str) -> usize {
+fn cell_display_width(cell: &Cell, ctx: &RenderCtx<'_>) -> usize {
     cell.iter()
-        .map(|line| line.spans.iter().map(|s| drawn_text(s, text).width()).sum())
+        .map(|line| spans_width(&inline_spans(line, ctx, &StyleToken::Text)))
         .max()
         .unwrap_or(0)
 }
@@ -872,7 +878,7 @@ fn render_table(
     let mut col_widths = vec![0usize; col_count];
     for row in rows {
         for (c, cell) in row.cells.iter().enumerate() {
-            col_widths[c] = col_widths[c].max(cell_display_width(cell, ctx.text));
+            col_widths[c] = col_widths[c].max(cell_display_width(cell, ctx));
         }
     }
 
@@ -1490,7 +1496,7 @@ mod tests {
     #[test_case("<a x=\"*b*\">", &["<a x=\"*b*\">"]; "markup_in_a_tag")]
     #[test_case("a<br>b <BR /> c<br>\nd", &["a", "b ", "c", "d"]; "br")]
     #[test_case("a\n<br>\nb \\<br>", &["a", "", "b <br>"]; "br_alone_and_escaped")]
-    #[test_case("[`a`](b_c_d)\n![e](f)\n<g:h>", &["[a](b_c_d)", "![e](f)", "<g:h>"]; "links")]
+    #[test_case("![`a`](b)\n[c][d]", &["![a](b)", "[c][d]"]; "images_and_missing_references")]
     #[test_case("[a]\n\n[a]: _b_\n'c'\n\nd", &["[a]", "", "[a]: _b_", "'c'", "", "d"]; "link_definition")]
     #[test_case("> - [a]: b\n>\n> c", &["│ • [a]: b", "│ ", "│ c"]; "link_definition_in_containers")]
     #[test_case("&amp; \\*a\\*", &["&amp; *a*"]; "entities_and_escapes")]
@@ -1500,6 +1506,25 @@ mod tests {
     #[test_case("```rust", &["```rust"]; "fence_without_a_line_end")]
     fn layout(text: &str, expected: &[&str]) {
         assert_eq!(lines_text(&render(text, 12)), expected);
+    }
+
+    #[test_case("[a](b)", &[("a", StyleToken::Link), (" ", StyleToken::Text), ("(b)", StyleToken::LinkTarget)]; "link")]
+    #[test_case("[a `b`](<c d> \"e\")", &[("a ", StyleToken::Link), ("b", StyleToken::InlineCode), (" ", StyleToken::Text), ("(<c d> \"e\")", StyleToken::LinkTarget)]; "code_and_title")]
+    #[test_case("# [a](b)", &[("a", StyleToken::Link), (" ", StyleToken::Heading), ("(b)", StyleToken::LinkTarget)]; "heading")]
+    #[test_case("[a:b](a:b) <cd:e>", &[("a:b", StyleToken::Link), (" ", StyleToken::Text), ("cd:e", StyleToken::Link)]; "text_is_the_url")]
+    #[test_case("<ab:c> d", &[("ab:c", StyleToken::Link), (" d", StyleToken::Text)]; "angle_brackets_at_the_start")]
+    #[test_case("[a][b] [b]\n\n[b]: c", &[("[a][b] [b]", StyleToken::Text)]; "references")]
+    #[test_case("[![a](b)](c)", &[("![a](b)", StyleToken::Link), (" ", StyleToken::Text), ("(c)", StyleToken::LinkTarget)]; "image_in_a_link")]
+    #[test_case("[a <bc:d> e](f)", &[("a ", StyleToken::Link), ("bc:d", StyleToken::Link), (" e", StyleToken::Link), (" ", StyleToken::Text), ("(f)", StyleToken::LinkTarget)]; "url_in_the_text")]
+    #[test_case("[a](https://b.c)d", &[("a", StyleToken::Link), (" ", StyleToken::Text), ("(https://b.c)", StyleToken::LinkTarget), ("d", StyleToken::Text)]; "letter_after_a_link")]
+    #[test_case("a https://b.c/_d_/e. f", &[("a ", StyleToken::Text), ("https://b.c/_d_/e", StyleToken::Link), (". f", StyleToken::Text)]; "bare_url")]
+    #[test_case("`https://a.b` c", &[("https://a.b", StyleToken::InlineCode), (" c", StyleToken::Text)]; "url_in_code")]
+    #[test_case("https://a.b/__init__.py **c**", &[("https://a.b/__init__.py", StyleToken::Link), (" ", StyleToken::Text), ("c", StyleToken::Text)]; "url_and_bold")]
+    fn link_styles(text: &str, expected: &[(&str, StyleToken)]) {
+        let lines = render(text, 0);
+        let spans = lines[0].spans.iter();
+        let spans: Vec<_> = spans.map(|s| (s.text.as_str(), s.style.clone())).collect();
+        assert_eq!(spans, expected);
     }
 
     #[test_case("1. a\n1. b\n5) c", &["1. a", "2. b", "5) c"]; "numbers_count_up")]
@@ -1522,6 +1547,7 @@ mod tests {
 
     #[test_case("a\n|b|\n|-|", &["a", "", "╭───╮", "│ b │", "╰───╯"]; "header_only")]
     #[test_case("|a|\n|-|\nb\nc", &["", "╭───╮", "│ a │", "╰───╯", "", "b", "c"]; "text_below")]
+    #[test_case("|a|\n|-|\n|[b](c)|", &["", "╭───────╮", "│ a     │", "├───────┤", "│ b (c) │", "╰───────╯"]; "link")]
     #[test_case("|a|\n|-|\n|b<br>c|", &["", "╭───╮", "│ a │", "├───┤", "│ b │", "│ c │", "╰───╯"]; "br")]
     #[test_case("|a|\n|-|\n|b|c|", &["", "╭─────╮", "│ a   │", "├─────┤", "│ b|c │", "╰─────╯"]; "extra_cell")]
     #[test_case("|`a|b`|\n|-|\n|`c\\|d`|", &["", "╭─────╮", "│ a|b │", "├─────┤", "│ c|d │", "╰─────╯"]; "pipe_in_code")]
