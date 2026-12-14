@@ -121,7 +121,7 @@ fn atomic_write_at(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     persist(tmp, path)
 }
 
-pub(crate) fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), StorageError> {
+pub fn atomic_write_owner_only(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     let path = atomic_destination(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;

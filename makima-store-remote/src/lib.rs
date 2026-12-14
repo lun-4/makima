@@ -1,8 +1,10 @@
 //! The remote [`Store`](makima_storage::store::Store): a JSON-RPC protocol
 //! over one WebSocket, the `storage serve` side that wraps a local
-//! `SqliteStore`, and the `RemoteStore` client.
+//! `SqliteStore`, the `RemoteStore` client, and the discovery file that
+//! points makimas sharing a state dir at the server.
 
 pub mod client;
+pub mod discovery;
 pub mod protocol;
 pub mod server;
 

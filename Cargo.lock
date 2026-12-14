@@ -3396,8 +3396,10 @@ dependencies = [
  "event-listener",
  "futures-lite",
  "getrandom 0.3.4",
+ "libc",
  "makima-domain",
  "makima-storage",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "smol",
@@ -3405,6 +3407,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
