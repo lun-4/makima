@@ -569,6 +569,7 @@ impl RecoveryCandidate {
                         source_turn: None,
                     },
                     duration_ms: 0,
+                    background_calls: Vec::new(),
                 };
                 let mut commit = Vec::new();
                 if let Some(child) = child

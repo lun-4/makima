@@ -27,7 +27,7 @@ local ticket = {
     return TURN_ID
   end,
   wait = function()
-    return { status = "completed", text = REPORT, turn_id = TURN_ID }
+    return { status = "completed", text = REPORT, turn_id = TURN_ID, background_calls = { { id = BACKGROUND_CALL_ID } } }
   end,
 }
 local agent = {
@@ -124,6 +124,8 @@ local ok, err = pcall(function()
   eq(tools.task_wait.header({ task_id = AGENT_ID }), DESCRIPTION, "task_wait start header")
   local waited = assert_link("task_wait", { task_id = AGENT_ID, turn_id = TURN_ID }, AGENT_ID)
   eq(waited.header:get_lines()[1][1][1], DESCRIPTION, "task_wait header")
+  local running = makima.json.decode(waited.llm_output).result.background_calls
+  eq(running[1].id, BACKGROUND_CALL_ID, "task_wait running calls")
   assert_link("task_send", { task_id = AGENT_ID, message = "more" }, AGENT_ID)
   assert_link("task_stop", { task_id = AGENT_ID }, AGENT_ID)
   assert_link("task_despawn", { task_id = AGENT_ID }, AGENT_ID)

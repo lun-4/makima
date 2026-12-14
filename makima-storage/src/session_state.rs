@@ -281,6 +281,8 @@ pub struct StoredTurnResult {
     pub output: StoredPayload<Vec<Value>>,
     pub provenance: StoredTurnProvenance,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_calls: Vec<StoredCall>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

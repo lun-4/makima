@@ -38,6 +38,7 @@ fn typed_completion_notices_render_once_and_skip_withdrawn(
             },
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     app.handle_actor_event(ActorEvent::Delivery(DeliveryEvent {
@@ -120,6 +121,7 @@ fn completion_notice_navigates_to_child(
                     },
                     provenance: Default::default(),
                     duration_ms: 0,
+                    background_calls: Vec::new(),
                 },
             }),
             status: DeliveryStatus::Executed {

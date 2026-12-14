@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use makima_providers::TokenUsage;
 use makima_storage::session_state::{
-    SessionStateView, StoredCallResult, StoredCallStatus, StoredDeliveryOp,
+    SessionStateView, StoredCall, StoredCallResult, StoredCallStatus, StoredDeliveryOp,
 };
 use test_case::test_case;
 
@@ -43,6 +43,7 @@ fn delivery(agent_id: AgentId) -> Arc<ChildDelivery> {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     })
 }
@@ -57,7 +58,14 @@ fn oversized_completion_offload_preserves_envelope(closed: bool) {
         store.request_close();
     }
     let mut envelope = (*delivery(AgentId::generate())).clone();
-    envelope.result.text = "\u{0001}".repeat(super::MAX_DELIVERY_PREVIEW_BYTES);
+    let long = "\u{0001}".repeat(super::MAX_DELIVERY_PREVIEW_BYTES);
+    let call = StoredCall {
+        tool_use_id: long.clone(),
+        tool: long.clone(),
+        summary: long.clone(),
+    };
+    envelope.result.background_calls = vec![call; super::PREVIEW_CALLS + 1];
+    envelope.result.text = long;
     envelope.result.provenance.plugin = Some(LABEL.into());
     envelope.label = Some(LABEL.into());
     envelope.result.provenance.origin = crate::actor::TurnOrigin::Plugin;
@@ -80,6 +88,8 @@ fn oversized_completion_offload_preserves_envelope(closed: bool) {
     ] {
         assert_eq!(value[field], canonical[field]);
     }
+    let calls = value["background_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), super::PREVIEW_CALLS);
     let reference = &value["output"][0];
     assert_eq!(reference["truncated"], true);
     assert_eq!(reference["full_result"]["turn_id"], canonical["turn_id"]);

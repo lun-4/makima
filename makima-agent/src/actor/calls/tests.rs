@@ -422,6 +422,28 @@ fn a_result_joins_the_turn_another_result_started() {
     });
 }
 
+#[test]
+fn a_turn_result_lists_the_calls_that_still_run() {
+    smol::block_on(async {
+        let root = Root::new(vec![calls([moves(0), moves(1)]), reply()], 2).await;
+        let turn = root.submit().await;
+        root.wait_started(2).await;
+        bounded(turn.wait()).await;
+        let running = |turn: &TurnTicket| -> Vec<_> {
+            let calls = turn.peek_result().unwrap().background_calls;
+            calls.into_iter().map(|call| call.tool_use_id).collect()
+        };
+        assert_eq!(running(&turn), ["0", "1"]);
+
+        root.requests.drain();
+        root.ends[&0].send(End::Success).unwrap();
+        root.next_request().await;
+        root.settled().await;
+        assert_eq!(running(&root.actor.latest_ticket().unwrap()), ["1"]);
+        root.finish().await;
+    });
+}
+
 /// The receipt waits for the other calls of its reply, so a call can end first.
 #[test]
 fn a_call_that_ends_before_its_receipt_is_saved_answers_after_it() {

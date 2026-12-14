@@ -1345,6 +1345,7 @@ fn history_replacement_serializes_concurrent_child_report() {
                 output: Vec::new(),
                 provenance: Default::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         };
         super::super::delivery::admit_delivery(&actor.inner, Arc::new(report)).unwrap();

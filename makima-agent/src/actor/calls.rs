@@ -111,6 +111,18 @@ impl Drop for RegisteredCall {
     }
 }
 
+impl ActorInner {
+    pub(super) fn background_calls(&self) -> Vec<StoredCall> {
+        self.state
+            .lock_unpoisoned()
+            .calls
+            .iter()
+            .filter(|call| call.scope.runs_in_background())
+            .map(|call| call.scope.stored())
+            .collect()
+    }
+}
+
 impl AgentActorHandle {
     pub(crate) fn register_call(&self, turn: TurnId, scope: Arc<CallScope>) -> RegisteredCall {
         let key = scope.key();

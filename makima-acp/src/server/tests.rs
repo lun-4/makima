@@ -1509,6 +1509,7 @@ fn acp_reload_active_session_keeps_state_published_during_shutdown() {
             output: Vec::new(),
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         }
         .to_stored(seed.id, None)
         .unwrap();

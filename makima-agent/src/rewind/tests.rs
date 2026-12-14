@@ -125,6 +125,7 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
                         output: Vec::new(),
                         provenance: TurnProvenance::default(),
                         duration_ms: 0,
+                        background_calls: Vec::new(),
                     },
                     None,
                 )

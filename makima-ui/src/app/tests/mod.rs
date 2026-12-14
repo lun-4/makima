@@ -1491,6 +1491,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             source_turn: None,
         },
         duration_ms: 0,
+        background_calls: Vec::new(),
     };
     let seq = session.next_state_seq();
     session.push_state(StoredStateRecord {

@@ -4514,6 +4514,7 @@ fn queued_result(text: &str) -> Arc<ChildDelivery> {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     })
 }
@@ -7275,6 +7276,7 @@ fn rewind_admission_preserves_running_children_and_delivery_consumption() {
                 output: Vec::new(),
                 provenance: TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         let report_id = (child.id(), envelope.result.outcome.turn_id());

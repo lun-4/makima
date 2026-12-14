@@ -267,6 +267,7 @@ impl AgentManagerHandle {
                     ..Default::default()
                 },
                 duration_ms: 0,
+                background_calls: Vec::new(),
             };
             let report = parent
                 .map(|(parent, label)| {

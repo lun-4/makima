@@ -191,6 +191,7 @@ fn seed() -> (StoredSession, Arc<SessionJournal>, Arc<ChildDelivery>) {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     });
     let mut changes: Vec<_> = records
@@ -940,6 +941,7 @@ fn inbox_delivery(child: AgentId, text: String) -> ChildDelivery {
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     }
 }

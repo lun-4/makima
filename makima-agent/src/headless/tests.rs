@@ -3896,6 +3896,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
         output: Vec::new(),
         provenance: TurnProvenance::default(),
         duration_ms: 0,
+        background_calls: Vec::new(),
     };
     let stored = result.to_stored(session_id, Some(&store)).unwrap();
     assert!(matches!(&stored.text, StoredPayload::Offloaded(_)));

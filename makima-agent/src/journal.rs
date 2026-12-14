@@ -134,6 +134,7 @@ pub(crate) fn restored_preview_bytes(delivery: &StoredDelivery) -> usize {
             output,
             provenance: delivery.result.provenance.clone().into(),
             duration_ms: delivery.result.duration_ms,
+            background_calls: delivery.result.background_calls.clone(),
         },
     };
     let preview = if offloaded_output {
@@ -1844,12 +1845,13 @@ impl SessionJournal {
         expected: &Arc<Mutex<RuntimeResult>>,
         error: String,
     ) {
-        let (mut outcome, provenance, duration_ms) = {
+        let (mut outcome, provenance, duration_ms, background_calls) = {
             let runtime = expected.lock_unpoisoned();
             (
                 StoredTurnOutcome::from(runtime.result.outcome.clone()),
                 runtime.result.provenance.clone().into(),
                 runtime.result.duration_ms,
+                runtime.result.background_calls.clone(),
             )
         };
         let diagnostic = format!("{CONVERSION_FAILED}{error}");
@@ -1868,6 +1870,7 @@ impl SessionJournal {
             output: StoredPayload::Inline(Vec::new()),
             provenance,
             duration_ms,
+            background_calls,
         };
         let mut state = self.lock();
         if state

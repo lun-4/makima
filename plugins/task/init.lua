@@ -222,6 +222,7 @@ local function project_result(result)
     turn_id = result.turn_id,
     status = result.status,
     cancellation_reason = result.cancellation_reason,
+    background_calls = result.background_calls,
   }
 end
 

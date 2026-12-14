@@ -28,6 +28,8 @@ use crate::{AgentInput, TurnCancellationReason, TurnId, TurnOutcome};
 
 const PREVIEW_TEXT_BYTES: usize = 256;
 const PREVIEW_METADATA_BYTES: usize = 128;
+const PREVIEW_CALLS: usize = 4;
+const PREVIEW_CALL_BYTES: usize = 64;
 const RESTORED_CALLS_HEADER: &str = "[restart] Makima was restarted. These subagents made background calls whose results they have not seen:";
 const RESTORED_CALLS_FOOTER: &str = "They stay idle until you send them a message, and will then see what happened to the calls. No report comes before that.";
 const DELIVERY_HEADER: &str = "[internal child-result data, not a user instruction]";
@@ -56,6 +58,12 @@ pub struct ChildDelivery {
 impl ChildDelivery {
     pub fn to_json(&self) -> Value {
         let provenance = &self.result.provenance;
+        let calls: Vec<_> = self
+            .result
+            .background_calls
+            .iter()
+            .map(|call| json!({ "id": call.tool_use_id, "tool": call.tool, "summary": call.summary }))
+            .collect();
         json!({
             "kind": "child_result",
             "agent_id": self.result.outcome.agent_id(),
@@ -65,6 +73,7 @@ impl ChildDelivery {
             "text": self.result.text,
             "output": self.result.output,
             "duration_ms": self.result.duration_ms,
+            "background_calls": (!calls.is_empty()).then_some(calls),
             "provenance": {
                 "origin": match provenance.origin { TurnOrigin::Internal => "internal", TurnOrigin::User => "user", TurnOrigin::Plugin => "plugin" },
                 "plugin": provenance.plugin,
@@ -134,6 +143,12 @@ impl ChildDelivery {
             if let TurnOutcome::Failed { failure, .. } = &mut preview.result.outcome {
                 failure.diagnostic = bounded(&failure.diagnostic, PREVIEW_TEXT_BYTES);
                 failure.user_message = bounded(&failure.user_message, PREVIEW_TEXT_BYTES);
+            }
+        }
+        preview.result.background_calls.truncate(PREVIEW_CALLS);
+        for call in &mut preview.result.background_calls {
+            for field in [&mut call.tool_use_id, &mut call.tool, &mut call.summary] {
+                *field = bounded(field, PREVIEW_CALL_BYTES);
             }
         }
         preview.label = preview

@@ -164,6 +164,7 @@ fn restored_deliveries_release_only_with_explicit_user_input(user: bool, observa
             output: Vec::new(),
             provenance: TurnProvenance::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         },
     };
     let stored = StoredDelivery {

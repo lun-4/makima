@@ -694,6 +694,7 @@ fn restored_actor_hydrates_exact_history_and_tickets_before_start() {
             output: Vec::new(),
             provenance: Default::default(),
             duration_ms: 0,
+            background_calls: Vec::new(),
         };
         let pending_turn = TurnId::generate();
         let seen_turn = TurnId::generate();
@@ -785,6 +786,7 @@ fn restored_actor_shuts_down_when_start_gate_drops_unfired() {
                 output: Vec::new(),
                 provenance: Default::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         let (start, ready) = flume::bounded(1);
@@ -2190,6 +2192,7 @@ fn busy_parent_consumes_delivery_without_reordering_config_fifo() {
                 output: Vec::new(),
                 provenance: super::TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();
@@ -3774,6 +3777,7 @@ fn managed_child_result_continuation_journals_one_internal_admission() {
                             ..Default::default()
                         },
                         duration_ms: 0,
+                        background_calls: Vec::new(),
                     },
                 }),
             )
@@ -7027,6 +7031,7 @@ fn delivery_arrival_during_finalization() {
                 output: Vec::new(),
                 provenance: super::TurnProvenance::default(),
                 duration_ms: 0,
+                background_calls: Vec::new(),
             },
         });
         super::delivery::admit_delivery(&parent.inner, envelope).unwrap();

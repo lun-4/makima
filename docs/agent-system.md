@@ -212,6 +212,8 @@ The actor of the agent that makes a tool call holds the call while it runs. Ctrl
 
 The result of a moved call enters the delivery queue that also holds child reports. Scheduling, batching and wakes are therefore the same for both. An active turn takes waiting results before its next request. This includes a continuation that started for earlier deliveries, whereas such a continuation takes only the child reports it started for. The limits on waiting child reports do not apply to results, and results do not count towards them.
 
+A turn ends without waiting for the agent's background calls. `TurnTicket::seal` copies the calls that still run into `TurnResult::background_calls`, so a child report and the Lua turn result both list them. The truncated preview of a report keeps the first few entries.
+
 A registered call shares the work reservation of its turn. The agent stays active until the result is delivered, so a capacity limit cannot prevent the turn that the result starts. Closing the agent cancels its calls and discards their results. Shutting its actor down, when the session is suspended or the agent is detached, first records each call as interrupted and then cancels it. The cancel keeps a call that never ends from delaying the suspend until its timeout. `SessionMailbox` carries only `makima.session.notify` messages for the root.
 
 A call can end before its receipt is saved, because the receipt waits for the other calls of the same reply. `AgentCall` then keeps the result until `save_receipts` has written the receipt. The result never precedes its receipt in the history or in the log.
