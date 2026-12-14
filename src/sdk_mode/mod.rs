@@ -1854,6 +1854,8 @@ impl EventPump {
             .subagent
             .as_ref()
             .map(|s| s.parent_tool_use_id.clone());
+        // A `stream_event` cannot name its agent, so only the root's are sent.
+        let stream_partial = self.include_partial_messages && envelope.subagent.is_none();
         // A running prompt keeps its spend for its own result, even when a
         // command settles meanwhile.
         let in_turn = envelope
@@ -1870,21 +1872,21 @@ impl EventPump {
 
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let model = self.model_id();
                     let events = self.synth.text_delta(&model, text);
                     self.emit_stream(events)?;
                 }
             }
             AgentEvent::ThinkingDelta { text } => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let model = self.model_id();
                     let events = self.synth.thinking_delta(&model, text);
                     self.emit_stream(events)?;
                 }
             }
             AgentEvent::ThinkingBlockEnd => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let events = self.synth.thinking_block_end();
                     self.emit_stream(events)?;
                 }
@@ -1893,7 +1895,7 @@ impl EventPump {
                 let name = ts.tool.to_string();
                 let input = ts.raw_input.clone().unwrap_or(Value::Null);
 
-                if self.include_partial_messages {
+                if stream_partial {
                     let model = self.model_id();
                     let events = self.synth.tool_use(
                         &model,
@@ -1920,7 +1922,7 @@ impl EventPump {
                 )?;
             }
             AgentEvent::TurnComplete(tc) => {
-                if self.include_partial_messages {
+                if stream_partial {
                     let events = self.synth.finish_message(&tc.usage);
                     self.emit_stream(events)?;
                 }
