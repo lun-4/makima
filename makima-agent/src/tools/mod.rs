@@ -23,11 +23,11 @@ pub use file_locks::FileWriteLocks;
 pub use file_tracker::{FileReadTracker, STALE_READ_MSG};
 pub use hook::{Authority, HookCall, HookStage, ToolAbort, ToolHook, Verdict};
 pub use names::{
-    BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME, EFFICIENT_TOOLS,
-    GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME, QUESTION_TOOL_NAME,
-    READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME, VIEW_IMAGE_TOOL_NAME,
-    WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name, capability_exclusions,
-    is_builtin_tool, is_file_write_tool,
+    BASH_TOOL_NAME, BATCH_TOOL_NAME, BUNDLED_TOOLS, CODE_EXECUTION_TOOL_NAME, EDIT_TOOL_NAME,
+    EFFICIENT_TOOLS, GLOB_TOOL_NAME, GREP_TOOL_NAME, MEMORY_TOOL_NAME, MULTIEDIT_TOOL_NAME,
+    QUESTION_TOOL_NAME, READ_TOOL_NAME, TASK_SPAWN_TOOL_NAME, TODOWRITE_TOOL_NAME,
+    VIEW_IMAGE_TOOL_NAME, WRITE_TOOL_NAME, all_builtin_tool_names, canonical_tool_name,
+    capability_exclusions, is_builtin_tool, is_file_write_tool,
 };
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes,

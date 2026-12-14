@@ -6,22 +6,25 @@ use std::env;
 use std::path::PathBuf;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 
+use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
 use makima_agent::model_tiers;
-use makima_agent::tools::ToolRegistry;
+use makima_agent::tools::{BUNDLED_TOOLS, ToolRegistry};
 use makima_config::project::ProjectConfig;
-use makima_config::{Config, PermissionsConfig, load_permissions};
+use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
 use makima_lua::PluginHost;
 use makima_storage::StateDir;
 use tracing::warn;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, TrustAction};
+use crate::cli::{AuthAction, Cli, Command, McpAction, TrustAction, tool_name_forms};
 use crate::project_trust;
 use crate::update;
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
+const UNKNOWN_DISALLOWED_ERR: &str = "unknown tool in --disallowed-tools";
+const MCP_DISALLOWED_ERR: &str = "--disallowed-tools does not support MCP tools yet";
 
 fn startup_cwd() -> Result<PathBuf> {
     env::current_dir().context(CWD_ERR)
@@ -90,6 +93,46 @@ fn unmatched_permission_rules(permissions: &PermissionsConfig) -> Vec<String> {
             format!("{UNMATCHED_RULE_WARNING}: {rule}")
         })
         .collect()
+}
+
+/// Fails on a `--disallowed-tools` name that is no tool, so a script cannot
+/// carry on with a tool it meant to block. A bundled tool that is turned off
+/// passes, being blocked already. Call once every plugin has registered its
+/// tools.
+fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
+    let (mcp, unknown): (Vec<&str>, Vec<&str>) = cli
+        .disallowed_tools
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            !name.is_empty()
+                && !tool_name_forms(name).iter().any(|form| {
+                    registry.get(form).is_some() || BUNDLED_TOOLS.contains(&form.as_str())
+                })
+        })
+        .partition(|name| {
+            *name == TOOL_SEARCH_TOOL_NAME
+                || internal_tool_name(name)
+                    .split_once('.')
+                    .is_some_and(|(server, _)| is_valid_server_name(server))
+        });
+    let mut errors = Vec::new();
+    if !unknown.is_empty() {
+        let mut available = registry.names();
+        available.sort_unstable();
+        errors.push(format!(
+            "{UNKNOWN_DISALLOWED_ERR}: '{}'. Available tools: {}",
+            unknown.join("', '"),
+            available.join(", ")
+        ));
+    }
+    if !mcp.is_empty() {
+        errors.push(format!("{MCP_DISALLOWED_ERR}: '{}'", mcp.join("', '")));
+    }
+    if !errors.is_empty() {
+        bail!(errors.join("\n"));
+    }
+    Ok(())
 }
 
 pub fn dispatch(mut cli: Cli) -> Result<()> {
@@ -211,6 +254,7 @@ mod tests {
     use test_case::test_case;
 
     use makima_config::RawConfig;
+    use makima_lua::ui_sink::{HeadlessUi, HostUi};
 
     const ALLOWED: &str = "Read";
     const ALLOWED_NORMALIZED: &str = "read";
@@ -219,6 +263,7 @@ mod tests {
     const EXISTING_ALLOWED: &str = "grep";
     const EXISTING_DISALLOWED: &str = "read";
     const UNKNOWN_TOOL: &str = "Bogus";
+    const CAPITALS_TOOL: &str = "myDeploy";
     const MAX_TURNS: &str = "3";
     const MAX_TURNS_VALUE: u32 = 3;
 
@@ -266,7 +311,7 @@ mod tests {
             );
             assert_eq!(
                 config.agent.disabled_tools,
-                [DISALLOWED_NORMALIZED],
+                [DISALLOWED, DISALLOWED_NORMALIZED],
                 "{global:?}"
             );
         }
@@ -291,7 +336,7 @@ mod tests {
         assert_eq!(config.agent.allowed_tools, [ALLOWED_NORMALIZED]);
         assert_eq!(
             config.agent.disabled_tools,
-            [EXISTING_DISALLOWED, DISALLOWED_NORMALIZED]
+            [EXISTING_DISALLOWED, DISALLOWED, DISALLOWED_NORMALIZED]
         );
     }
 
@@ -354,12 +399,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unknown_disallowed_tool_is_skipped_in_every_mode() {
-        for (global, subcommand) in MODES {
-            let config = overridden(global, subcommand, &["--disallowed-tools", UNKNOWN_TOOL]);
-            assert!(config.agent.disabled_tools.is_empty(), "{global:?}");
-        }
+    /// Runs the check with {CAPITALS_TOOL} as the only registered tool, so a
+    /// bundled one is there by name alone, as when its plugin is off.
+    fn check_disallowed(names: &str) -> Result<()> {
+        let registry = Arc::new(ToolRegistry::new());
+        let host = PluginHost::with_jit(
+            BUNDLE,
+            Arc::clone(&registry),
+            true,
+            HostUi::Sink(Box::new(HeadlessUi)),
+        )
+        .expect("live host boots");
+        let tool = format!(
+            r#"makima.api.register_tool({{
+                name = "{CAPITALS_TOOL}", description = "Deploys",
+                schema = {{ type = "object", properties = {{}} }},
+                handler = function() return "" end,
+            }})"#
+        );
+        host.load_source("deploy", &tool).expect("tool registers");
+        let cli = Cli::parse_from(["makima", "--disallowed-tools", names]);
+        check_disallowed_tools(&cli, &registry)
+    }
+
+    #[test_case(CAPITALS_TOOL ; "plugin_tool_with_capitals")]
+    #[test_case("task_spawn,plan_submit" ; "plugin_named_differently")]
+    #[test_case("insert_lines" ; "off_by_default")]
+    #[test_case("Bash,TodoWrite" ; "pascal_case")]
+    #[test_case("" ; "empty")]
+    fn known_disallowed_tools_pass(names: &str) {
+        check_disallowed(names).unwrap();
+    }
+
+    #[test_case("bash,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown")]
+    #[test_case("WebFetch,Task", UNKNOWN_DISALLOWED_ERR, "WebFetch', 'Task" ; "pascal_case_of_no_tool")]
+    #[test_case("providers", UNKNOWN_DISALLOWED_ERR, "providers" ; "plugin_without_tools")]
+    #[test_case("Bash(./run.sh:*)", UNKNOWN_DISALLOWED_ERR, "Bash(./run.sh:*)" ; "claude_code_rule")]
+    #[test_case("srv.get", MCP_DISALLOWED_ERR, "srv.get" ; "mcp_qualified")]
+    #[test_case("srv__get", MCP_DISALLOWED_ERR, "srv__get" ; "mcp_wire")]
+    #[test_case("mcp__my_srv__get", MCP_DISALLOWED_ERR, "mcp__my_srv__get" ; "mcp_claude_code")]
+    #[test_case(TOOL_SEARCH_TOOL_NAME, MCP_DISALLOWED_ERR, TOOL_SEARCH_TOOL_NAME ; "mcp_search")]
+    #[test_case("srv__get,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown_beside_mcp")]
+    #[test_case("Bogus,srv__get", MCP_DISALLOWED_ERR, "srv__get" ; "mcp_beside_unknown")]
+    fn other_disallowed_tools_fail(names: &str, error: &str, rejected: &str) {
+        let message = check_disallowed(names).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("{error}: '{rejected}'")),
+            "{message}"
+        );
     }
 
     #[test]
@@ -378,8 +465,6 @@ mod tests {
     /// The flags have to survive the real loader, not just the override step.
     #[test]
     fn load_config_applies_the_cli_overrides() {
-        use makima_agent::tools::ToolRegistry;
-        use makima_lua::ui_sink::{HeadlessUi, HostUi};
         use tempfile::tempdir;
 
         let dir = tempdir().expect("tempdir");

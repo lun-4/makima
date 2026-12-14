@@ -384,6 +384,27 @@ fn edit_sub_tools_follow_edit_opts(opts: serde_json::Value, on: &[&str], off: &[
 }
 
 #[test]
+fn bundled_tools_lists_what_the_bundle_registers() {
+    let edit = PluginFileConfig {
+        enabled: None,
+        opts: EDIT_SUB_TOOLS
+            .iter()
+            .map(|tool| (tool.to_string(), json!(true)))
+            .collect(),
+    };
+    let (reg, _host) = builtins_host_with(&PluginsConfig::from_plugins(HashMap::from([(
+        "edit".to_owned(),
+        edit,
+    )])));
+    let mut registered = reg.names();
+    registered.sort_unstable();
+    assert_eq!(
+        registered.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+        BUNDLED_TOOLS
+    );
+}
+
+#[test]
 fn undeclared_opts_fail_the_load() {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
