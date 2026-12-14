@@ -65,6 +65,7 @@ pub fn run(
     for warning in super::unmatched_permission_rules(&config.permissions) {
         eprintln!("warning: {warning}");
     }
+    super::check_disallowed_tools(cli, ToolRegistry::global())?;
 
     let lua_event_handle = plugin_host.event_handle();
     let yolo = config.permissions.yolo;

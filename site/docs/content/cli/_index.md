@@ -72,7 +72,11 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 
 ### Tool name lists
 
-`--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Makima lowercases PascalCase to snake_case and checks the result against the built-in tool names, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. Unknown names in `--allowed-tools` error out with the list of valid names; `--disallowed-tools` skips them. The opt-in edit tools (`edit_lines`, `insert_lines`, `multiedit`) are always valid names here, even while disabled; listing one does nothing until you enable the tool in config.
+`--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Makima lowercases PascalCase to snake_case, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. An unknown name in either list stops Makima with an error that lists the tools to choose from. The optional edit tools (`edit_lines`, `insert_lines`, `multiedit`) are valid names even while their option is off; listing one does nothing until you turn the option on.
+
+`--allowed-tools` knows only the built-in tools. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a script never carries on with a tool it meant to block. That includes Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
+
+`--disallowed-tools` cannot block MCP tools yet, and their names are an error too. Use a [deny rule](/docs/permissions/#mcp-tool-permissions) to refuse their calls instead.
 
 ### Permission modes (SDK)
 

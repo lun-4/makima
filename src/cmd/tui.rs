@@ -347,6 +347,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             eprintln!("warning: {warning}");
         }
     }
+    super::check_disallowed_tools(&cli, ToolRegistry::global())?;
 
     if cli.is_sdk_mode() || cli.print {
         let sdk = cli.is_sdk_mode();
@@ -493,6 +494,11 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 sessions = StartupSessions::Reload(reloaded);
                 stack = new_stack;
                 warnings = new_warnings;
+                warnings.extend(
+                    super::check_disallowed_tools(&cli, ToolRegistry::global())
+                        .err()
+                        .map(|error| error.to_string()),
+                );
                 focused = f;
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis() as u64,

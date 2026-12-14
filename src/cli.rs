@@ -220,7 +220,8 @@ impl Cli {
     }
 
     /// `--allowed-tools` replaces the allowlist and rejects an unknown name;
-    /// `--disallowed-tools` adds to the denylist and skips one.
+    /// `--disallowed-tools` adds to the denylist unchecked, because plugins
+    /// have yet to register their tools.
     pub fn apply_tool_flags(&self, agent: &mut AgentConfig) -> Result<()> {
         if !self.allowed_tools.is_empty() {
             agent.allowed_tools = self
@@ -232,7 +233,7 @@ impl Cli {
         agent.disabled_tools.extend(
             self.disallowed_tools
                 .iter()
-                .filter_map(|t| normalize_tool_name(t).ok()),
+                .flat_map(|name| tool_name_forms(name)),
         );
         Ok(())
     }
@@ -361,7 +362,14 @@ pub enum AuthAction {
     Status,
 }
 
-fn normalize_tool_name(name: &str) -> Result<String> {
+/// The names a tool from the command line may be registered under: as written,
+/// which can have capitals for a plugin's tool, or Claude Code's PascalCase in
+/// snake_case.
+pub fn tool_name_forms(name: &str) -> [String; 2] {
+    [name.to_owned(), snake_case(name)]
+}
+
+fn snake_case(name: &str) -> String {
     let mut result = String::with_capacity(name.len() + 4);
     for (i, c) in name.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -373,6 +381,11 @@ fn normalize_tool_name(name: &str) -> Result<String> {
             result.push(c);
         }
     }
+    result
+}
+
+fn normalize_tool_name(name: &str) -> Result<String> {
+    let result = snake_case(name);
     if !is_builtin_tool(&result) {
         bail!(
             "unknown tool '{}'. Valid tools: {}",

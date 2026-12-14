@@ -37,6 +37,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
+use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{Effort, StoredThinking};
@@ -119,6 +120,8 @@ const PROMPT_ID: u64 = 3;
 const NO_INIT: &str = "the SDK never emitted its init event";
 const RESUME_TOOL: &str = "parity_resume_command";
 const RESUME_COMMAND: &str = "/parity_resumed";
+const DISALLOWED_TOOLS_FLAG: &str = "--disallowed-tools";
+const UNKNOWN_TOOL: &str = "not_a_tool";
 const RESUME_OUTPUT: &str = "resumed command ran";
 const HELD_PROMPT: &str = "held prompt";
 const PLAN_CONTENT: &str = "Implement the saved plan.";
@@ -183,7 +186,7 @@ const SAVED_LOW_OVER_ALWAYS_HIGH: Setup = Setup {
 #[test_case(Frontend::Acp, BLANK => OFF_EFFORT ; "acp_without_always_thinking_stays_off")]
 #[test_case(Frontend::Acp, SAVED_LOW_OVER_ALWAYS_HIGH => LOW ; "acp_sends_saved_thinking")]
 fn first_request_carries_session_thinking(frontend: Frontend, setup: Setup) -> String {
-    let body = first_request(frontend, setup);
+    let body = first_request(frontend, setup, &[]);
     let effort = body["reasoning_effort"]
         .as_str()
         .unwrap_or_default()
@@ -198,16 +201,44 @@ fn first_request_carries_session_thinking(frontend: Frontend, setup: Setup) -> S
     effort
 }
 
-/// Runs one turn through {frontend} with an isolated home and returns the
-/// first chat-completions body it sent.
-fn first_request(frontend: Frontend, setup: Setup) -> Value {
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn disallowed_tools_are_not_offered(frontend: Frontend) {
+    let blocked = format!("{TASK_SPAWN_TOOL_NAME},{RESUME_TOOL}");
+    let body = first_request(frontend, BLANK, &[DISALLOWED_TOOLS_FLAG, &blocked]);
+    let names = tool_names(&body);
+    assert!(names.contains(&BASH_TOOL_NAME), "{names:?}");
+    for tool in [TASK_SPAWN_TOOL_NAME, RESUME_TOOL] {
+        assert!(!names.contains(&tool), "{tool} is offered: {names:?}");
+    }
+}
+
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn unknown_disallowed_tool_stops_startup(frontend: Frontend) {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let args = with_flags(&[DISALLOWED_TOOLS_FLAG, UNKNOWN_TOOL], frontend);
+    let output = makima_command(home.path(), home.path(), args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(UNKNOWN_TOOL), "{stderr}");
+}
+
+/// Runs one turn through {frontend} with an isolated home and {flags}, and
+/// returns the first chat-completions body it sent.
+fn first_request(frontend: Frontend, setup: Setup, flags: &[&str]) -> Value {
     let (base_url, bodies) = mock_server();
     let home = TempDir::new().unwrap();
     write_config(home.path(), &base_url, setup);
     let work = home.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
 
-    let mut child = spawn_makima(home.path(), &work, frontend_args(frontend));
+    let mut child = spawn_makima(home.path(), &work, with_flags(flags, frontend));
     let mut stdin = child.stdin.take().unwrap();
     match frontend {
         Frontend::Print => drop(stdin),
@@ -1419,6 +1450,12 @@ fn frontend_args(frontend: Frontend) -> Vec<String> {
         Frontend::Acp => &["acp", "--yolo", "-m", spec.as_str()],
     };
     args.iter().map(|arg| arg.to_string()).collect()
+}
+
+/// {flags} come first, because ACP takes the global ones before its subcommand.
+fn with_flags(flags: &[&str], frontend: Frontend) -> Vec<String> {
+    let flags = flags.iter().map(|flag| flag.to_string());
+    flags.chain(frontend_args(frontend)).collect()
 }
 
 /// `initialize`, `session/new`, then `session/prompt` on the new session id.
