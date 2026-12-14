@@ -87,6 +87,7 @@ fn style_for_token(
             s
         }
         StyleToken::CodeBar => t.code_gutter,
+        StyleToken::QuoteBar => t.quote_bar(),
         StyleToken::ListMarker => t.list_marker,
         StyleToken::TableBorder => t.table_border,
         StyleToken::HorizontalRule => t.horizontal_rule,
@@ -156,12 +157,16 @@ fn prefix_line(prefix: &str, style: Style) -> Line<'static> {
 }
 
 /// Inline block kinds (paragraph, heading, list) share line 1 with their
-/// prefix. Standalone kinds (code, table, hr) need a separate leader line.
-fn shares_line_with_prefix(kind: &LineKind) -> bool {
+/// prefix. Standalone kinds (code, table, hr) and quotes need a separate leader
+/// line.
+fn shares_line_with_prefix(line: &RLine) -> bool {
     matches!(
-        kind,
+        line.kind,
         LineKind::Paragraph | LineKind::Heading | LineKind::ListItem | LineKind::Blank
-    )
+    ) && line
+        .spans
+        .first()
+        .is_none_or(|s| s.style != StyleToken::QuoteBar)
 }
 
 pub fn plain_lines(
@@ -212,7 +217,7 @@ pub(crate) fn paint_semantic(
         return lines;
     }
 
-    if shares_line_with_prefix(&semantic[0].kind) {
+    if shares_line_with_prefix(&semantic[0]) {
         if !prefix.is_empty() {
             lines[0].spans.insert(0, prefix_span(prefix, prefix_style));
         }
@@ -395,6 +400,13 @@ mod tests {
         let input = "| a | b |\n| --- | --- |\n| 1 | 2 |";
         let lines = text_to_lines(input, "p> ", style, style, TEST_WIDTH);
         assert_eq!(lines[0].spans[0].content, "p> ");
+    }
+
+    #[test]
+    fn prefix_emits_standalone_line_for_quote() {
+        let style = Style::default();
+        let lines = text_to_lines("> quoted", "p> ", style, style, TEST_WIDTH);
+        assert_eq!(lines_text(&lines), ["p> ", "│ quoted"]);
     }
 
     #[test]

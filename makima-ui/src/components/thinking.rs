@@ -81,17 +81,20 @@ fn tail_start(text: &str, min_lines: usize) -> usize {
     };
     let start = newline + 1;
     let code_start = code_block_start(text, start);
-    if code_start != start || !text[start..].trim_start().starts_with('|') {
+    if code_start != start {
         return code_start;
     }
-    let mut table_start = start;
+    let Some(marker @ ('|' | '>')) = text[start..].trim_start().chars().next() else {
+        return start;
+    };
+    let mut block_start = start;
     for line in text[..start].split_inclusive('\n').rev() {
-        if !line.trim_start().starts_with('|') {
+        if !line.trim_start().starts_with(marker) {
             break;
         }
-        table_start -= line.len();
+        block_start -= line.len();
     }
-    code_block_start(text, table_start)
+    code_block_start(text, block_start)
 }
 
 fn is_blank(line: &Line<'_>) -> bool {
@@ -121,6 +124,9 @@ mod tests {
     #[test_case(format!("intro\n````rust\n{}```\nmore", "let a = 1;\n".repeat(MANY)); "open_fence")]
     #[test_case(format!("| head | value |\n| --- | --- |\n{}", "| row | value |\n".repeat(MANY)); "table")]
     #[test_case("| h |\n|---|\n| v |\na\nb\nc\n\nd".to_owned(); "text_after_table")]
+    #[test_case(format!("intro\n> ```rust\n{}> ```\n> after", "> let a = 1;\n".repeat(MANY)); "quoted_fence")]
+    #[test_case(format!("> | head | value |\n> | --- | --- |\n{}", "> | row | value |\n".repeat(MANY)); "quoted_table")]
+    #[test_case("> one two three four five six\n>\n>> nested\n\n".repeat(MANY); "quotes")]
     fn tail_matches_full_render(text: String) {
         let mut live = LiveTail::default();
         for end in text.char_indices().map(|(end, _)| end).chain([text.len()]) {

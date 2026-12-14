@@ -115,9 +115,13 @@ pub(super) fn extract_selection_text(
 mod tests {
     use super::super::segment::Segment;
     use super::{COPY_CHUNK_ROWS, SegmentCache, extract_selection_text};
+    use crate::markdown::text_to_lines;
     use crate::selection::{Selection, SelectionZone};
+    use crate::theme;
     use ratatui::layout::Rect;
+    use ratatui::style::Style;
     use ratatui::text::Line;
+    use test_case::test_case;
 
     /// What dragging the mouse over one whole segment copies.
     fn copy_whole_segment(lines: Vec<Line<'static>>, width: u16) -> String {
@@ -148,6 +152,39 @@ mod tests {
             copy_whole_segment(vec![Line::from("a\u{4f60}\u{597d}")], 2),
             "a\u{4f60}"
         );
+    }
+
+    #[test_case("> one two three four", "one two three four"; "word_wrap")]
+    #[test_case("> abcdefghijklmnopqrst", "abcdefghijklmnopqrst"; "cut_through_word")]
+    #[test_case(">> one two three\n> four", "one two three\nfour"; "nested")]
+    #[test_case("> - one two three four", "• one two three four"; "list_indent")]
+    #[test_case("> one\n>\n> two", "one\n\ntwo"; "blank_line")]
+    #[test_case("> a\n> ```\n> abcdefghijklmn\n> ```", "a\n\nabcdefghijklmn"; "code_block")]
+    #[test_case("> | a |\n> |---|", "╭───╮\n│ a │\n╰───╯"; "table_keeps_its_border")]
+    fn copying_a_quote_drops_its_bars(text: &str, expected: &str) {
+        const WIDTH: u16 = 12;
+        let _guard = theme::theme_test_guard();
+        let style = Style::default();
+        let lines = text_to_lines(text, "", style, style, WIDTH, None);
+        assert_eq!(copy_whole_segment(lines, WIDTH), expected);
+    }
+
+    /// A resize leaves segments off screen wrapped for the old width.
+    #[test_case("> ", "", 24, 12; "quote_narrower_now")]
+    #[test_case("> ", "", 12, 24; "quote_wider_now")]
+    #[test_case("```\n", "\n```", 24, 12; "code_narrower_now")]
+    fn copying_a_stale_segment_keeps_its_spaces(
+        open: &str,
+        close: &str,
+        wrapped_for: u16,
+        width: u16,
+    ) {
+        const TEXT: &str = "abcdefghijklmnopqrstuvwxyz one two three";
+        let _guard = theme::theme_test_guard();
+        let style = Style::default();
+        let text = format!("{open}{TEXT}{close}");
+        let lines = text_to_lines(&text, "", style, style, wrapped_for, None);
+        assert_eq!(copy_whole_segment(lines, width), TEXT);
     }
 
     /// Blank rows are held back until content follows them, and the first row

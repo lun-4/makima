@@ -411,6 +411,7 @@ pub fn style_by_name(name: &str) -> Style {
         "list_marker" => t.list_marker,
         "horizontal_rule" => t.horizontal_rule,
         "code_gutter" => t.code_gutter,
+        "quote_bar" => t.quote_bar(),
         "table_border" => t.table_border,
         "keyword" | "index_keyword" => t.index_keyword,
         "section" | "index_section" => t.index_section,
@@ -1007,6 +1008,12 @@ impl Theme {
         load_bundled(DEFAULT_THEME)
             .unwrap_or_else(|e| panic!("default theme must be a bundled theme: {e}"))
     }
+
+    /// Bold tells the bar apart from a table border, which is dim too, when
+    /// copying strips it.
+    pub(crate) fn quote_bar(&self) -> Style {
+        self.tool_dim.add_modifier(Modifier::BOLD)
+    }
 }
 
 pub(crate) fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
@@ -1548,6 +1555,7 @@ mode_build = "#112233"
         assert_eq!(style_by_name("bold"), t.bold);
         assert_eq!(style_by_name("italic"), t.italic);
         assert_eq!(style_by_name("bold_italic"), t.bold_italic);
+        assert_eq!(style_by_name("quote_bar"), t.quote_bar());
         assert_eq!(style_by_name("diff_old"), t.diff_old);
         assert_eq!(style_by_name("diff_new"), t.diff_new);
         assert_eq!(style_by_name("item_selected"), t.item_selected);
